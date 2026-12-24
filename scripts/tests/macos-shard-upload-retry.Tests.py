@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Shard evidence survives a transient artifact-upload failure (#1157).
 
-The action that verifies a part of the app is parsed, not grepped, and its steps
-are executed by a small model of the GitHub Actions step runner: `if:` conditions
+The action that verifies a part of the app is parsed, not grepped, and its steps, those
+of the two actions it uses included, are executed by a small model of the GitHub Actions step runner: `if:` conditions
 (`always()`, `steps.<id>.outcome == '...'`, `steps.<id>.outputs.<name> != ''`, `&&`), `continue-on-error`, step
 outcomes and the job conclusion. Each upload-artifact step consumes the next
 scripted outcome, every other step succeeds, the claim of the part included. The job
@@ -22,15 +22,26 @@ import unittest
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-ACTION = ROOT / ".github" / "actions" / "verify-macos-part" / "action.yml"
+ACTIONS = ROOT / ".github" / "actions"
 WORKFLOW = ROOT / ".github" / "workflows" / "macos-player-preview.yml"
 LOST = "OKP_EVIDENCE_LOST=true"
 UPLOAD = "actions/upload-artifact@"
 SHARD_SCRIPT = "verify-macos-shards.py run-shard"
 
 
-def verify_steps():
-    return yaml.safe_load(ACTION.read_text())["runs"]["steps"]
+def verify_steps(action="verify-macos-part"):
+    """The steps in the order they run; those of a nested action see its inputs."""
+    steps = []
+    for step in yaml.safe_load((ACTIONS / action / "action.yml").read_text())["runs"]["steps"]:
+        if not str(step.get("uses", "")).startswith("./.github/actions/"):
+            steps.append(step)
+            continue
+        for nested in verify_steps(pathlib.Path(step["uses"]).name):
+            text = yaml.safe_dump(nested)
+            for name, value in step["with"].items():
+                text = text.replace(f"inputs.{name}", strip_expr(str(value)))
+            steps.append(yaml.safe_load(text))
+    return steps
 
 
 def jobs_fail_on_lost_evidence():

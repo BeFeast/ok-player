@@ -2,6 +2,10 @@
 set -Eeuo pipefail
 # Build with the existing Apple SDK and a caller-supplied app-local runtime.
 #
+#   build-macos-preview.sh        runs every unit test, builds the app and packages it
+#   build-macos-preview.sh app    leaves out scripts/macos-unit-tests.sh, for a caller that
+#                                 runs its stages elsewhere (the hosted workflow)
+#
 # Optional inputs:
 #   OKP_MACOS_BUILD_NUMBER  CI run number, the second part of CFBundleVersion (default 0);
 #                           a test build adds 1000000 to it
@@ -12,6 +16,8 @@ set -Eeuo pipefail
 #                           without them the app is signed ad hoc
 #   OKP_MACOS_JELLYFIN_HELPER
 #                           optional override for the pinned distribution Keychain client
+#   OKP_MACOS_WORK          folder for intermediate files, without spaces in its path
+#                           (default: a temporary one that is deleted)
 #   OKP_SIGNING_MODE        optional; when set it must agree with OKP_CODESIGN_IDENTITY
 #
 # Info.plist OKPUpdateSigningMode follows the identity that actually signs the app.
@@ -22,6 +28,11 @@ set -Eeuo pipefail
 : "${OKP_MPV_PREFIX:?Set the extracted runtime prefix}"
 : "${OKP_MACOS_OUTPUT:?Set an empty output directory}"
 : "${CARGO_TARGET_DIR:?Set an isolated Cargo target directory}"
+case "${1:-all}" in
+  all) unit_tests=true ;;
+  app) unit_tests=false ;;
+  *) echo "usage: build-macos-preview.sh [app]" >&2; exit 64 ;;
+esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 if test "${OKP_CODESIGN_IDENTITY:--}" = -; then signing_mode=ad-hoc; else signing_mode=self-signed; fi
 if test -n "${OKP_SIGNING_MODE:-}" && test "$OKP_SIGNING_MODE" != "$signing_mode"; then
@@ -39,8 +50,12 @@ mkdir -p "$OKP_MACOS_OUTPUT"
 output="$(cd "$OKP_MACOS_OUTPUT" && pwd)"
 app="$output/OK Player.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
-work="$(mktemp -d)"
-trap 'rm -rf -- "$work"' EXIT
+if test -z "${OKP_MACOS_WORK:-}"; then
+  OKP_MACOS_WORK="$(mktemp -d)"
+  trap 'rm -rf -- "$OKP_MACOS_WORK"' EXIT
+fi
+export OKP_MACOS_WORK
+work="$OKP_MACOS_WORK"
 # The dylibs are prepared in a directory without spaces in its path, so SwiftPM can link
 # and test against them, and copied into the bundle afterwards.
 frameworks="$work/Frameworks"
@@ -48,11 +63,9 @@ mkdir -p "$frameworks"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 export SDKROOT
-DYLD_LIBRARY_PATH="$OKP_MPV_PREFIX/lib" cargo test --manifest-path "$root/rust/Cargo.toml" --locked --lib -p okp-ffi --features live-mpv --target aarch64-apple-darwin 2>&1 | tee "$output/tests.log"
-# The session's own tests drive the pinned libmpv through the session and its C ABI.
-DYLD_LIBRARY_PATH="$OKP_MPV_PREFIX/lib" cargo test --manifest-path "$root/rust/Cargo.toml" --locked -p okp-session --target aarch64-apple-darwin 2>&1 | tee -a "$output/tests.log"
-# The core's macOS-only tests (Platform::current) and the document-type generator's.
-cargo test --manifest-path "$root/rust/Cargo.toml" --locked --features signed-updates --lib -p okp-core --target aarch64-apple-darwin 2>&1 | tee -a "$output/tests.log"
+if $unit_tests; then
+  bash "$root/scripts/macos-unit-tests.sh" ffi session core 2>&1 | tee "$output/tests.log"
+fi
 cargo build --manifest-path "$root/rust/Cargo.toml" --locked --release -p okp-core --features signed-updates \
   --bin okp-updater --target aarch64-apple-darwin 2>&1 | tee "$output/updater-build.log"
 cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/okp-updater" "$app/Contents/MacOS/"
@@ -90,13 +103,16 @@ for binary in "$frameworks/"*.dylib; do relocate "$binary"; done
 # The package's two generated inputs: the C header of the FFI it links and the shell's
 # colours, which come from the shared brand palette.
 cp "${headers[0]}" "$package/Sources/COKPCore/okp_core.h"
+cp "${headers[0]}" "$output/okp_core.h"
 mkdir -p "$package/Sources/OKPlayerShell/Generated"
 python3 "$root/scripts/generate-macos-palette.py" "$root/brand/palette.json" "$package/Sources/OKPlayerShell/Generated/Palette.swift"
 swiftpm=(--package-path "$package" --scratch-path "$work/swiftpm" -Xlinker "-L$frameworks")
 swift build -c release --product ok-player "${swiftpm[@]}" \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks 2>&1 | tee "$output/swift-build.log"
-# The test bundle loads the same dylibs from the staging directory.
-swift test "${swiftpm[@]}" -Xlinker -rpath -Xlinker "$frameworks" 2>&1 | tee "$output/swift-test.log"
+if $unit_tests; then
+  # The test bundle loads the same dylibs from the staging directory.
+  bash "$root/scripts/macos-unit-tests.sh" swift 2>&1 | tee "$output/swift-test.log"
+fi
 cp "$(swift build -c release --show-bin-path "${swiftpm[@]}")/ok-player" "$app/Contents/MacOS/ok-player"
 relocate "$app/Contents/MacOS/ok-player"
 cp "$frameworks/"*.dylib "$app/Contents/Frameworks/"
@@ -106,7 +122,7 @@ python3 "$root/scripts/generate-macos-info-plist.py" "$package/Info.plist" "$app
   --document-types "$work/document-types.plist" | tee "$output/version.txt"
 plutil -insert OKPPackageKind -string "ZIP preview" "$app/Contents/Info.plist"
 plutil -insert OKPUpdateSigningMode -string "$signing_mode" "$app/Contents/Info.plist"
-plutil -lint "$app/Contents/Info.plist" | tee -a "$output/tests.log"
+plutil -lint "$app/Contents/Info.plist" | tee -a "$output/build.log"
 icon_file="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")"
 cp "$package/Resources/$icon_file" "$package/Resources/WelcomeIcon.png" "$app/Contents/Resources/"
 cp "$root/LICENSE" "$root/LICENSE.LGPL-3.0" "$root/THIRD-PARTY-NOTICES.md" "$app/Contents/Resources/"

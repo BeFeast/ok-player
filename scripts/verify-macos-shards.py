@@ -632,10 +632,20 @@ def cmd_run_shard(args):
 
 CLAIM_PREFIX = "macos-claim-"
 EVIDENCE_PREFIX = "macos-verify-shard-"
+UNIT_CLAIM_PREFIX = "macos-unit-claim-"
+UNIT_EVIDENCE_PREFIX = "macos-unit-tests-"
+# The unit tests are parts too, claimed by number: (name, stages of scripts/macos-unit-tests.sh).
+# They are evidence about the commit, not about one archive, so a Mac can start with the
+# Rust ones before the app is built. The Swift ones need the library of the built app.
+UNIT_PARTS = {
+    1: ("Rust session and FFI", ("ffi", "session-build", "session")),
+    2: ("Rust core", ("core",)),
+    3: ("Swift", ("swift-inputs", "swift-build", "swift")),
+}
 # The step of the build job after which the app is in GitHub's artifact storage.
 HANDOVER_STEP = "Hand the app over to the verification"
 PART_ARTIFACT = re.compile(
-    rf"^(?:(?P<claim>{CLAIM_PREFIX})|{EVIDENCE_PREFIX})(?P<part>\d+)(?:-(?P<outcome>passed|failed))?"
+    rf"^(?:(?P<claim>{CLAIM_PREFIX}|{UNIT_CLAIM_PREFIX})|{EVIDENCE_PREFIX}|{UNIT_EVIDENCE_PREFIX})(?P<part>\d+)(?:-(?P<outcome>passed|failed))?"
     r"-(?P<archive>[0-9a-f]{12})-a(?P<attempt>\d+)-g(?P<generation>\d+)(?:-u\d+)?-")
 # How long a claim that no artifact shows may still be on its way: longer than the 3 minutes
 # after which upload-artifact gives up on an answer and asks again. See next_part.
@@ -643,7 +653,7 @@ GHOST_SECONDS = 240
 # When to look for a claim that seemed to fail. Another Mac's claim shows within seconds.
 CLAIM_PAUSES = (0, 10, 20)
 # Every run of the repository shares 1,000 requests an hour.
-GATE_POLL_SECONDS = 60
+BUILD_POLL_SECONDS = 60
 EVIDENCE_POLL_SECONDS = 45
 UNREADABLE_SECONDS = 180
 
@@ -653,13 +663,18 @@ def archive_id(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
 
 
-def claim_name(part, archive, attempt, generation, suffix):
-    return f"{CLAIM_PREFIX}{part}-{archive}-a{attempt}-g{generation}-{suffix}"
+def unit_id(source_sha):
+    """What stands in the names of the unit test parts instead of the archive."""
+    return source_sha[:12]
 
 
-def evidence_prefix(part, outcome, archive, attempt, generation):
+def claim_name(part, archive, attempt, generation, suffix, units=False):
+    return f"{UNIT_CLAIM_PREFIX if units else CLAIM_PREFIX}{part}-{archive}-a{attempt}-g{generation}-{suffix}"
+
+
+def evidence_prefix(part, outcome, archive, attempt, generation, units=False):
     """The name of an evidence artifact up to its suffix; a repeated upload adds -u2 or -u3."""
-    return f"{EVIDENCE_PREFIX}{part}-{outcome}-{archive}-a{attempt}-g{generation}"
+    return f"{UNIT_EVIDENCE_PREFIX if units else EVIDENCE_PREFIX}{part}-{outcome}-{archive}-a{attempt}-g{generation}"
 
 
 class PartBoard:
@@ -674,13 +689,15 @@ class PartBoard:
         # Of this attempt: the generations in which a part was claimed, and those with a result.
         self.claims = {part: set() for part in range(1, total + 1)}
         self.results = {part: set() for part in self.claims}
-        self.passed = set()
+        self.passed, self.failed = set(), set()
         for match in filter(None, map(PART_ARTIFACT.match, names)):
             part, generation = int(match["part"]), int(match["generation"])
             if match["archive"] != archive or part not in self.claims:
                 continue
             if int(match["attempt"]) == attempt:
                 (self.claims if match["claim"] else self.results)[part].add(generation)
+                if match["outcome"] == "failed":
+                    self.failed.add(part)
             if match["outcome"] == "passed":
                 self.passed.add(part)
 
@@ -697,6 +714,10 @@ class PartBoard:
                 if claims and (part in self.unsettled() or len(claims) > 1 and claims - self.results[part])]
 
 
+def unit_board(names, source_sha, attempt):
+    return PartBoard(names, len(UNIT_PARTS), unit_id(source_sha), attempt)
+
+
 def part_order(total, worker):
     """Where a Mac starts looking: the build Mac (0) in front, helper 1 at the end, others between."""
     parts = list(range(1, total + 1))
@@ -707,7 +728,7 @@ def part_order(total, worker):
     return sorted(parts, key=lambda part: (abs(part - (total + 1) / 2), part))
 
 
-def next_part(read_names, total, archive, attempt, worker, tried, sleep=time.sleep, now=time.time):
+def next_part(read_names, total, archive, attempt, worker, tried, sleep=time.sleep, now=time.time, only=None):
     """(part, generation) for this Mac to claim, or None when nothing is left to take.
 
     `tried` maps the parts this Mac failed to claim to the last generation it tried and when.
@@ -715,10 +736,10 @@ def next_part(read_names, total, archive, attempt, worker, tried, sleep=time.sle
     part, and nobody can claim it under that name. Once nothing else is left and the claim
     has not shown for GHOST_SECONDS, the part is offered under the next generation.
     """
-    order = part_order(total, worker)
+    order = [only] if only else part_order(total, worker)
     while True:
         try:
-            available = PartBoard(read_names(), total, archive, attempt).open()
+            available = [part for part in PartBoard(read_names(), total, archive, attempt).open() if part in order]
         except Exception as error:  # noqa: BLE001 - the claim itself decides, not this list
             print(f"::warning::could not read the claims of this run: {error}", flush=True)
             available = None
@@ -771,47 +792,72 @@ def artifact_names(github, run_id):
 def cmd_next_part(args):
     """Settle the claim this Mac just tried, if any, and choose the next one if it is not its own."""
     _, github = run_github(args)
-    archive, suffix = archive_id(args.zip), f"{args.source_sha}-{args.run_id}"
+    units = args.unit is not None
+    archive = unit_id(args.source_sha) if units else archive_id(args.zip)
+    total = len(UNIT_PARTS) if units else args.total
+    what, suffix = "unit test part" if units else "part", f"{args.source_sha}-{args.run_id}"
     state = json.loads(args.state.read_text()) if args.state.is_file() else {"tried": {}}
     pending = state.pop("pending", None)
     # What the action does next: upload a claim, or run the part it owns, or nothing.
     outputs = {"claim": "", "part": ""}
     if pending and args.claimed and owns_claim(github, args.run_id, pending, args.claimed == "success"):
         outputs.update(part=pending["part"], suffix=suffix, **{
-            outcome: evidence_prefix(pending["part"], outcome, archive, args.attempt, pending["generation"])
+            outcome: evidence_prefix(pending["part"], outcome, archive, args.attempt, pending["generation"], units)
             for outcome in ("passed", "failed")})
-        print(f"This Mac runs part {pending['part']} of {args.total}.", flush=True)
+        print(f"This Mac runs {what} {pending['part']} of {total}.", flush=True)
+    elif not units and units_failed(github, args):
+        print("A unit test failed, so this run is red already: no further part starts.", flush=True)
     else:
         if pending and args.claimed:
             state["tried"][str(pending["part"])] = [pending["generation"], time.time()]
         tried = {int(part): last for part, last in state["tried"].items()}
-        found = next_part(lambda: artifact_names(github, args.run_id), args.total, archive,
-                          args.attempt, args.worker, tried)
+        found = next_part(lambda: artifact_names(github, args.run_id), total, archive,
+                          args.attempt, args.worker, tried, only=args.unit)
         if found:
             part, generation = found
-            outputs["claim"] = claim_name(part, archive, args.attempt, generation, suffix)
+            outputs["claim"] = claim_name(part, archive, args.attempt, generation, suffix, units)
             claim = json.dumps({"part": part, "worker": args.worker, "id": uuid.uuid4().hex,
                                 "runner": os.environ.get("RUNNER_NAME", "")}) + "\n"
             args.claim_file.write_text(claim)
             state["pending"] = {"part": part, "generation": generation, "name": outputs["claim"], "claim": claim}
-            print(f"Claiming part {part} of {args.total}.", flush=True)
+            print(f"Claiming {what} {part} of {total}.", flush=True)
         else:
-            print("Every part of the verification is claimed or done.", flush=True)
+            print(f"Unit test part {args.unit} is claimed or done." if units
+                  else "Every part of the verification is claimed or done.", flush=True)
     args.state.write_text(json.dumps(state))
     write_github_output(args.github_output, outputs)
     return 0
 
 
-def cmd_open_parts(args):
-    """Tell a Mac whether there is a part nobody took: before it prepares itself, and at its end."""
-    _, github = run_github(args)
+def units_failed(github, args):
+    """Whether a Mac of this attempt already reported a failed unit test."""
     try:
-        left = PartBoard(artifact_names(github, args.run_id), args.total,
-                         archive_id(args.zip), args.attempt).open()
+        return bool(unit_board(artifact_names(github, args.run_id), args.source_sha, args.attempt).failed)
+    except Exception as error:  # noqa: BLE001 - unknown is not failed, and the aggregate decides
+        print(f"::warning::could not read the unit test results of this run: {error}", flush=True)
+        return False
+
+
+def cmd_open_parts(args):
+    """Tell a Mac whether there is a part nobody took: before it prepares itself, and at its end.
+
+    Before the app is built there is no archive, and so no scenario anybody could have taken.
+    """
+    _, github = run_github(args)
+    built = args.zip.is_file()
+    try:
+        names = artifact_names(github, args.run_id)
+        units = unit_board(names, args.source_sha, args.attempt)
+        left = [f"unit tests {part}" for part in units.open()]
+        if units.failed:
+            print("A unit test failed, so this run is red already.", flush=True)
+            left = []
+        elif args.total:
+            left += PartBoard(names, args.total, archive_id(args.zip), args.attempt).open() if built else ["all scenarios"]
     except Exception as error:  # noqa: BLE001 - unreadable means look again when claiming
         print(f"::warning::could not read the claims of this run: {error}", flush=True)
         # At the end nothing is known to be missing, and the aggregate decides.
-        left = [] if args.fail else range(1, args.total + 1)
+        left = [] if args.fail else ["not known"]
     print(f"Parts nobody has taken yet: {', '.join(map(str, left)) or 'none'}", flush=True)
     if args.fail:
         # A red job is what a rerun of the failed jobs starts again.
@@ -821,7 +867,7 @@ def cmd_open_parts(args):
 
 
 def cmd_wait_for_build(args, sleep=time.sleep):
-    """Hold the extra Macs back until the build job has stored the app; 1 when it never will."""
+    """Wait until the build job has stored the app; 1 when it never will."""
     bridge, github = run_github(args)
     while True:
         try:
@@ -834,12 +880,16 @@ def cmd_wait_for_build(args, sleep=time.sleep):
         if build:
             steps = {step.get("name"): step.get("conclusion") for step in build.get("steps") or []}
             if steps.get(HANDOVER_STEP) == "success":
-                print("The app is built; two more Macs can help to verify it.", flush=True)
+                print("The app is built.", flush=True)
+                if args.github_output:
+                    write_github_output(args.github_output, {"built": "true"})
                 return 0
             if build.get("status") == "completed" or bridge._failed_steps(build):
                 print("The build stored no app, so there is nothing to verify.", flush=True)
                 return 1
-        sleep(GATE_POLL_SECONDS)
+        if args.once:
+            return 0
+        sleep(BUILD_POLL_SECONDS)
 
 
 def evidence_is_coming(bridge, jobs, board):
@@ -862,7 +912,9 @@ def cmd_wait_for_evidence(args, sleep=time.sleep, clock=time.monotonic):
         try:
             # Jobs first: a Mac stores its evidence before its job ends.
             jobs = github.jobs(args.run_id)
-            board = PartBoard(artifact_names(github, args.run_id), args.total, args.archive, args.attempt)
+            names = artifact_names(github, args.run_id)
+            board = PartBoard(names, args.total, args.archive, args.attempt)
+            units = unit_board(names, args.source_sha, args.attempt)
         except bridge.BridgeError as error:
             print(f"::warning::could not read this run: {error}", flush=True)
             if clock() - readable >= UNREADABLE_SECONDS:
@@ -870,11 +922,15 @@ def cmd_wait_for_evidence(args, sleep=time.sleep, clock=time.monotonic):
                 return 0
         else:
             readable = clock()
-            missing = ", ".join(map(str, sorted({*board.unsettled(), *board.running()})))
+            missing = ", ".join([f"unit tests {part}" for part in sorted({*units.unsettled(), *units.running()})]
+                                + [str(part) for part in sorted({*board.unsettled(), *board.running()})])
             if not missing:
                 print("Every part has a result.", flush=True)
                 return 0
-            if not evidence_is_coming(bridge, jobs, board):
+            if units.failed:
+                print("A unit test failed: nothing that is still missing can change the result.", flush=True)
+                return 0
+            if not any(evidence_is_coming(bridge, jobs, each) for each in (units, board)):
                 print(f"No Mac is working on part(s) {missing} any more.", flush=True)
                 return 0
             print(f"Waiting for part(s) {missing}.", flush=True)
@@ -884,8 +940,9 @@ def cmd_wait_for_evidence(args, sleep=time.sleep, clock=time.monotonic):
         sleep(EVIDENCE_POLL_SECONDS)
 
 
-def current_evidence(shard_dirs, archive):
-    """The result that counts for each part: of this app, and of the last attempt that has one.
+def current_evidence(shard_dirs, archive, source=""):
+    """The result that counts for each part: of this app or, for unit tests, of this commit,
+    and of the last attempt that has one.
 
     A repeated upload leaves the same result twice, and a claim given up for lost can make two
     Macs run a part. One result stands for all while they agree that the part passed. If one
@@ -896,8 +953,8 @@ def current_evidence(shard_dirs, archive):
         match = PART_ARTIFACT.match(shard_dir.name)
         if not match:
             kept.append(shard_dir)
-        elif match["archive"] == archive:
-            attempts = latest.setdefault(int(match["part"]), {})
+        elif match["archive"] in (archive, source):
+            attempts = latest.setdefault((match["archive"], int(match["part"])), {})
             attempts.setdefault(int(match["attempt"]), {})[match["generation"]] = shard_dir
     for attempts in latest.values():
         results = list(attempts[max(attempts)].values())
@@ -917,6 +974,83 @@ def copy_tree_no_overwrite(source, destination):
                 raise FileExistsError(f"Duplicate artifact entry: {rel.as_posix()}")
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+
+
+def cmd_run_unit(args):
+    """Run one stage of a unit test part and record it; a stage after a failed one does not run."""
+    name, stages = UNIT_PARTS[args.part]
+    if args.stage not in stages:
+        raise SystemExit(f"{args.stage} is no stage of unit test part {args.part}")
+    path = args.output / "unit-meta" / f"unit-{args.part}.json"
+    record = json.loads(path.read_text()) if path.is_file() else {
+        "part": args.part, "name": name, "source_sha": args.source_sha, "stages": []}
+    if any(stage["exit"] for stage in record["stages"]):
+        print(f"::error::{args.stage} does not run: an earlier stage of this part failed.", flush=True)
+        return 1
+    logs = args.output / "unit-tests"
+    logs.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    with (logs / f"{args.stage}.log").open("w", encoding="utf-8") as log, subprocess.Popen(
+            ["bash", str(args.script), args.stage], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", bufsize=1) as process:
+        for line in process.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            log.write(line)
+        code = process.wait()
+    record["stages"].append({"stage": args.stage, "exit": code, "seconds": round(time.monotonic() - started, 1)})
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return 1 if code else 0
+
+
+def unit_problems(record, part, source_sha):
+    """Why the record of a unit test part is no proof that it passed; empty when it is."""
+    name, stages = UNIT_PARTS[part]
+    ran = record.get("stages") or []
+    problems = [f"Unit tests '{name}': stage {stage.get('stage')} ended with exit {stage.get('exit')}"
+                for stage in ran if stage.get("exit") != 0]
+    missing = [stage for stage in stages if stage not in [entry.get("stage") for entry in ran]]
+    if missing:
+        problems.append(f"Unit tests '{name}': did not run: {', '.join(missing)}")
+    if record.get("source_sha") != source_sha:
+        problems.append(f"Unit tests '{name}' ran on {record.get('source_sha')!r}, expected {source_sha!r}")
+    return problems
+
+
+def cmd_unit_result(args):
+    """Say how a part this Mac took ended, for the name of its evidence. Always 0."""
+    try:
+        record = json.loads((args.output / "unit-meta" / f"unit-{args.part}.json").read_text())
+    except (OSError, ValueError):
+        record = {}
+    problems = unit_problems(record, args.part, args.source_sha)
+    for problem in problems:
+        print(f"::error::{problem}", flush=True)
+    write_github_output(args.github_output, {"outcome": "failure" if problems else "success"})
+    if problems and args.github_env:
+        write_github_output(args.github_env, {"OKP_UNIT_FAILED": "true"})
+    return 0
+
+
+def merge_units(shard_dirs, merged, source_sha):
+    """Copy the unit test evidence into the artifact; (errors, records)."""
+    errors, records = [], {}
+    for shard_dir in shard_dirs:
+        for path in sorted((shard_dir / "unit-meta").glob("unit-*.json")):
+            record = json.loads(path.read_text(encoding="utf-8"))
+            part = record.get("part")
+            if part not in UNIT_PARTS or part in records:
+                errors.append(f"Unexpected or duplicate unit test result {path.name} in {shard_dir.name}")
+                continue
+            records[part] = record
+            errors += unit_problems(record, part, source_sha)
+            for log in sorted((shard_dir / "unit-tests").glob("*.log")):
+                target = merged / "unit-tests" / log.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(log, target)
+    errors += [f"Unit tests '{name}' have no result" for part, (name, _) in UNIT_PARTS.items() if part not in records]
+    return errors, records
 
 
 def discover_shard_dirs(shards_dir):
@@ -1029,11 +1163,10 @@ def classify_earlier_jobs(bridge, jobs, annotations, source_sha):
     """Diagnosis of the build and verify jobs, or None while none of them failed.
 
     The aggregate job is still running when it asks, so it and any unfinished job are
-    left out: only a finished build or verify job explains a missing artifact. A helper
-    that never got a Mac explains nothing either: the other Macs do its work.
+    left out: only a finished build or verify job explains a missing artifact.
     """
     finished = [job for job in jobs if job.get("status") == "completed"
-                and job.get("name") not in (bridge.AGGREGATE_JOB, bridge.GATE_JOB)
+                and job.get("name") != bridge.AGGREGATE_JOB
                 and not bridge.spare_helper(job)]
     if not any(job.get("conclusion") in ("failure", "cancelled", "timed_out") for job in finished):
         return None
@@ -1115,7 +1248,12 @@ def cmd_aggregate(args):
         found = archive_id(archive)
         if args.archive and args.build_result == "success" and found != args.archive:
             errors.append(f"The downloaded app archive is {found}, but this attempt built {args.archive}")
-        shard_dirs = current_evidence(shard_dirs, found)
+        shard_dirs = current_evidence(shard_dirs, found, unit_id(args.source_sha))
+    unit_records = {}
+    if args.build_result == "success":
+        # The unit tests are asked for in every mode, also when no scenario is.
+        unit_errors, unit_records = merge_units(shard_dirs, merged, args.source_sha)
+        errors += unit_errors
     verify_shards_dir = merged / "verify-shards"
 
     if mode != "skip" and args.build_result == "success":
@@ -1272,6 +1410,9 @@ def cmd_aggregate(args):
         f"verify_result={args.verify_result}",
         f"shards_collected={len(manifests)}",
     ]
+    for part, record in sorted(unit_records.items()):
+        summary_lines.append(f"unit tests {part} ({record['name']}): " + ", ".join(
+            f"{stage['stage']} exit={stage['exit']} {stage['seconds']}s" for stage in record["stages"]))
     for manifest in sorted(manifests, key=lambda item: item["shard"]):
         summary_lines.append(
             f"shard {manifest['shard']}/{manifest['total']}: "
@@ -1367,23 +1508,43 @@ def main(argv=None):
         if mac:
             command.add_argument("--total", type=int, required=True)
             command.add_argument("--zip", type=Path, required=True)
+            command.add_argument("--source-sha", required=True)
             command.add_argument("--github-output", type=Path)
         return command
 
     next_parser = run_command("next-part", cmd_next_part, "choose the next part for this Mac to claim", mac=True)
-    next_parser.add_argument("--source-sha", required=True)
+    next_parser.add_argument("--unit", type=lambda text: int(text) if text else None, default=None,
+                             help="claim this part of the unit tests, not a part of the scenarios")
     next_parser.add_argument("--worker", type=int, required=True, help="0 is the build Mac, helpers count from 1")
     next_parser.add_argument("--state", type=Path, required=True, help="what this Mac tried so far")
     next_parser.add_argument("--claimed", default="", help="outcome of the upload of the last chosen claim")
     next_parser.add_argument("--claim-file", type=Path, required=True)
     open_parser = run_command("open-parts", cmd_open_parts, "is there a part nobody has claimed?", mac=True)
     open_parser.add_argument("--fail", action="store_true", help="exit 1 when there is")
-    run_command("wait-for-build", cmd_wait_for_build, "wait until the build job has stored the app")
+    build_parser = run_command("wait-for-build", cmd_wait_for_build, "wait until the build job has stored the app")
+    build_parser.add_argument("--once", action="store_true", help="look once and exit 0 when it can still come")
+    build_parser.add_argument("--github-output", type=Path, help="gets built=true once the app is stored")
     evidence_parser = run_command("wait-for-evidence", cmd_wait_for_evidence,
                                   "wait for the parts other Macs still work on")
     evidence_parser.add_argument("--total", type=int, required=True)
     evidence_parser.add_argument("--archive", required=True, help="first 12 digits of the app archive's SHA-256")
+    evidence_parser.add_argument("--source-sha", required=True)
     evidence_parser.add_argument("--minutes", type=int, default=55)
+
+    def unit_command(name, handler, text):
+        command = subparsers.add_parser(name, help=text)
+        command.set_defaults(handler=handler)
+        command.add_argument("--part", type=int, choices=UNIT_PARTS, required=True)
+        command.add_argument("--source-sha", required=True)
+        command.add_argument("--output", type=Path, required=True, help="evidence folder of the part")
+        return command
+
+    unit_parser = unit_command("run-unit", cmd_run_unit, "run one stage of a unit test part and record it")
+    unit_parser.add_argument("--stage", required=True)
+    unit_parser.add_argument("--script", type=Path, default=ROOT / "scripts" / "macos-unit-tests.sh")
+    result_parser = unit_command("unit-result", cmd_unit_result, "say how a unit test part ended")
+    result_parser.add_argument("--github-output", type=Path, required=True)
+    result_parser.add_argument("--github-env", type=Path)
 
     args = parser.parse_args(argv)
     if hasattr(args, "handler"):

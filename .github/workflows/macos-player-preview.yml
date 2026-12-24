@@ -20,22 +20,23 @@ name: macOS player preview
 # The Rust toolchain is the version the Rust workspace job pins, installed with rustup.
 #
 # Structure:
-#   1. `build` (macos-26): builds the app once, runs Rust and Swift unit tests, checks
-#      rpaths/signature/document-types and bounded smoke, and uploads the intermediate
-#      `macos-build-*` receipt. The same Mac then starts the 2x verification of the ZIP.
-#   2. `gate` (ubuntu-latest): waits until the receipt is there, so that no Mac is asked
-#      for before it has work.
-#   3. `helpers` (up to two more macos-26 Macs): join the verification when GitHub has them.
-#      The verification is cut into parts. Every Mac claims a part, runs its scenarios and
-#      negative controls, uploads `macos-verify-shard-*` and claims the next one, until none
-#      is left (.github/actions/verify-macos-part). A Mac that never comes costs only its help.
-#   4. `aggregate` (ubuntu-latest): starts when the build Mac finds no part to take, and
+#   1. `build` (macos-26): builds the app, checks rpaths/signature/document-types and a
+#      bounded smoke, and uploads the intermediate `macos-build-*` receipt.
+#   2. `helpers` (up to two more macos-26 Macs) are asked for at the same time and share the
+#      rest of the work with the build Mac when GitHub has them. That work is cut into parts:
+#      the unit tests (Rust session and FFI, Rust core, Swift) and the scenarios of the 2x
+#      verification with their negative controls. Every Mac claims a part, runs it, uploads
+#      `macos-unit-tests-*` or `macos-verify-shard-*` and claims the next one, until none is
+#      left (.github/actions/claim-macos-part). The Rust tests need no app, so a helper starts
+#      with them. A Mac that never comes costs only its help.
+#   3. `aggregate` (ubuntu-latest): starts when the build Mac finds no part to take, and
 #      waits only for parts a helper is still running. It names why an earlier job failed
 #      (no hosted runner, a failed step, or a failed upload; #1226), then merges the build
-#      receipt and all evidence into the canonical layout, fails if any part or scenario is
-#      missing, duplicated or failed, and publishes the single `macos-player-<sha>-<run_id>`
-#      artifact that scripts/mac-ci-bridge.py and scripts/publish-macos-beta.py expect.
-#      Its result is the verdict: the run itself is red when a helper got no Mac.
+#      receipt and all evidence into the canonical layout, fails if any unit test stage, part
+#      or scenario is missing, duplicated or failed, and publishes the single
+#      `macos-player-<sha>-<run_id>` artifact that scripts/mac-ci-bridge.py and
+#      scripts/publish-macos-beta.py expect. Its result is the verdict: the run itself is red
+#      when a helper got no Mac.
 #
 # It runs on pull requests that touch the macOS shell, its build inputs or the Rust crates
 # it links, on demand, and on pushes to mac-ci/** branches. Those branches are how Forgejo
@@ -75,6 +76,8 @@ on:
       - 'scripts/verify'
       - 'scripts/verify-macos*'
       - '.github/actions/verify-macos-part/**'
+      - '.github/actions/claim-macos-part/**'
+      - '.github/actions/store-macos-evidence/**'
       - 'brand/**'
       - 'rust/Cargo.toml'
       - 'rust/Cargo.lock'
@@ -101,13 +104,19 @@ env:
   FFMPEG_WHEEL_URL: https://files.pythonhosted.org/packages/2b/47/9f9b654f853598bae0850fa22bba168103e45d31b5a2a893ed474f28d54a/imageio_ffmpeg-0.8.1-py3-none-macosx_12_0_arm64.whl
   FFMPEG_WHEEL_SHA256: 5636d691e36e5274b13fe38182b1f627b2e35dcecc63944012c2470f9484fc45
   FFMPEG_WHEEL_MEMBER: imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0
+  RUST_TOOLCHAIN: 1.98.1
+  RUNTIME_URL: https://github.com/media-kit/libmpv-darwin-build/releases/download/v0.7.2/libmpv-libs_v0.7.2_macos-arm64-video-full.tar.gz
+  RUNTIME_SHA256: 9dfda56bd9ec860b8f66c9b73bba16a61cec9bcf3ffc5ad9630e180123bf0a4f
+  HEADERS_URL: https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz
+  HEADERS_SHA256: 29abc44f8ebee013bb2f9fe14d80b30db19b534c679056e4851ceadf5a5e8bf6
+  PROVENANCE_SHA256: 6889455464efd32cbe1fc75b6deb0a9a3719f7138dc1cdb82c925aaed1bd166b
 
 jobs:
   build:
     name: Build Apple Silicon app (GitHub-hosted)
     runs-on: macos-26
-    # The build takes 23 to 38 minutes, the verification after it 27 to 33 with two helpers
-    # and about 85 with none. The limits in scripts/mac-ci-bridge.py and macos-pr-check.yml
+    # Alone, with no helper, it needs about 15 minutes for the app, 20 for the unit tests and
+    # 80 for the scenarios. The limits in scripts/mac-ci-bridge.py and macos-pr-check.yml
     # have to leave room for this one.
     timeout-minutes: 135
     permissions:
@@ -117,13 +126,6 @@ jobs:
       verify_mode: ${{ steps.plan.outputs.mode }}
       shard_count: ${{ steps.plan.outputs.shard_count }}
       archive: ${{ steps.handover.outputs.archive }}
-    env:
-      RUST_TOOLCHAIN: 1.98.1
-      RUNTIME_URL: https://github.com/media-kit/libmpv-darwin-build/releases/download/v0.7.2/libmpv-libs_v0.7.2_macos-arm64-video-full.tar.gz
-      RUNTIME_SHA256: 9dfda56bd9ec860b8f66c9b73bba16a61cec9bcf3ffc5ad9630e180123bf0a4f
-      HEADERS_URL: https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz
-      HEADERS_SHA256: 29abc44f8ebee013bb2f9fe14d80b30db19b534c679056e4851ceadf5a5e8bf6
-      PROVENANCE_SHA256: 6889455464efd32cbe1fc75b6deb0a9a3719f7138dc1cdb82c925aaed1bd166b
     steps:
       # Full history and tags: the bundle version is derived from `git describe`.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -149,10 +151,11 @@ jobs:
           test "$(uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           receipt="$RUNNER_TEMP/receipt"
-          mkdir -p "$receipt" "$RUNNER_TEMP/target" "$RUNNER_TEMP/inputs"
+          mkdir -p "$receipt" "$RUNNER_TEMP/target" "$RUNNER_TEMP/work"
           {
             echo "OKP_MACOS_OUTPUT=$receipt"
             echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target"
+            echo "OKP_MACOS_WORK=$RUNNER_TEMP/work"
             echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN"
           } >> "$GITHUB_ENV"
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
@@ -162,111 +165,15 @@ jobs:
 
       - name: Assemble the pinned libmpv runtime from upstream
         shell: bash
-        run: |
-          set -Eeuo pipefail
-          inputs="$RUNNER_TEMP/inputs"
-          prefix="$RUNNER_TEMP/ok-player-macos-runtime"
-          curl --fail --silent --show-error --location --retry 3 "$RUNTIME_URL" -o "$inputs/libs.tar.gz"
-          printf '%s  %s\n' "$RUNTIME_SHA256" "$inputs/libs.tar.gz" | shasum -a 256 -c -
-          curl --fail --silent --show-error --location --retry 3 "$HEADERS_URL" -o "$inputs/mpv.tar.gz"
-          printf '%s  %s\n' "$HEADERS_SHA256" "$inputs/mpv.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$inputs/libs" "$inputs/mpv" "$prefix/lib" "$prefix/include/mpv"
-          tar -xzf "$inputs/libs.tar.gz" -C "$inputs/libs"
-          cp "$inputs/libs/libmpv-libs_v0.7.2_macos-arm64-video-full/"*.dylib "$prefix/lib/"
-          tar -xzf "$inputs/mpv.tar.gz" -C "$inputs/mpv" mpv-0.36.0/libmpv
-          for header in client render render_gl stream_cb; do
-            cp "$inputs/mpv/mpv-0.36.0/libmpv/$header.h" "$prefix/include/mpv/"
-          done
-          python3 -I - "$prefix" "$RUNTIME_URL" "$RUNTIME_SHA256" "$HEADERS_URL" "$HEADERS_SHA256" <<'PYTHON'
-          import hashlib, json, pathlib, struct, sys
-
-          prefix = pathlib.Path(sys.argv[1])
-
-          def load_commands(path):
-              # LC_ID_DYLIB, LC_LOAD_DYLIB and LC_RPATH, in load-command order.
-              data = path.read_bytes()
-              magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<8I", data, 0)
-              if magic != 0xFEEDFACF:
-                  raise SystemExit(f"{path.name} is not a 64-bit Mach-O file")
-              offset, result = 32, []
-              for _ in range(ncmds):
-                  cmd, size = struct.unpack_from("<2I", data, offset)
-                  if cmd in (0xC, 0xD, 0x8000001C):
-                      start = offset + struct.unpack_from("<I", data, offset + 8)[0]
-                      value = data[start:data.index(b"\0", start)].decode()
-                      result.append({"command": hex(cmd), "value": value})
-                  offset += size
-              return result
-
-          libraries = [
-              {
-                  "name": lib.name,
-                  "sha256": hashlib.sha256(lib.read_bytes()).hexdigest(),
-                  "load_commands": load_commands(lib),
-              }
-              for lib in sorted((prefix / "lib").glob("*.dylib"))
-          ]
-          provenance = {
-              "runtime": "media-kit/libmpv-darwin-build v0.7.2 macos-arm64-video-full",
-              "mpv_version": "0.36.0",
-              "upstream_url": sys.argv[2],
-              "upstream_sha256": sys.argv[3],
-              "matching_header_source": sys.argv[4],
-              "matching_header_archive_sha256": sys.argv[5],
-              "header_version_provenance": "https://github.com/media-kit/libmpv-darwin-build/blob/v0.7.2/packages.lock.nix",
-              "architecture": "arm64",
-              "libraries": libraries,
-              "native_execution": "pending",
-          }
-          (prefix / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
-          PYTHON
-          # Same provenance bytes as the Forgejo runtime package: same dylib set and contents.
-          printf '%s  %s\n' "$PROVENANCE_SHA256" "$prefix/provenance.json" | shasum -a 256 -c -
-          echo "OKP_MPV_PREFIX=$prefix" >> "$GITHUB_ENV"
+        run: bash scripts/macos-ci-inputs.sh runtime
 
       - name: Generate playback and subtitle fixtures with a pinned ffmpeg
         shell: bash
         run: |
           set -Eeuo pipefail
-          inputs="$RUNNER_TEMP/inputs"
-          curl --fail --silent --show-error --location --retry 3 "$FFMPEG_WHEEL_URL" -o "$inputs/ffmpeg.whl"
-          printf '%s  %s\n' "$FFMPEG_WHEEL_SHA256" "$inputs/ffmpeg.whl" | shasum -a 256 -c -
-          mkdir -p "$inputs/ffmpeg"
-          unzip -q -j "$inputs/ffmpeg.whl" "$FFMPEG_WHEEL_MEMBER" -d "$inputs/ffmpeg"
-          ffmpeg="$inputs/ffmpeg/${FFMPEG_WHEEL_MEMBER##*/}"
-          chmod +x "$ffmpeg"
-          echo "OKP_VERIFY_FFMPEG=$ffmpeg" >> "$GITHUB_ENV"
-          "$ffmpeg" -hide_banner -version > "$inputs/ffmpeg-version.txt"
-          head -n 1 "$inputs/ffmpeg-version.txt" | tee -a "$OKP_MACOS_OUTPUT/toolchain.txt"
-          "$ffmpeg" -nostdin -hide_banner -loglevel error \
-            -f lavfi -i testsrc2=size=640x360:rate=30:duration=12 \
-            -f lavfi -i sine=frequency=440:sample_rate=48000:duration=12 \
-            -map 0:v -map 1:a -c:v libx264 -profile:v high -pix_fmt yuv420p -threads 1 \
-            -c:a aac -b:a 96k -ac 1 -map_metadata -1 -fflags +bitexact -flags +bitexact \
-            -movflags +faststart "$inputs/smoke.mp4"
-          # A flat gray frame lets the OpenGL test distinguish white glyphs from video.
-          # Both cues leave a blank lead-in, then stay visible long enough for CI.
-          cat > "$inputs/subtitle-sidecar.srt" <<'SRT'
-          1
-          00:00:02,000 --> 00:00:09,000
-          EXTERNAL SRT
-          SRT
-          cat > "$inputs/embedded-rus.srt" <<'SRT'
-          1
-          00:00:02,000 --> 00:00:09,000
-          ВСТРОЕННЫЕ СУБТИТРЫ
-          SRT
-          "$ffmpeg" -nostdin -hide_banner -loglevel error \
-            -f lavfi -i color=c=0x303030:s=640x360:r=24:d=10 \
-            -c:v libx264 -pix_fmt yuv420p -threads 1 -movflags +faststart "$inputs/subtitle-sidecar.mp4"
-          "$ffmpeg" -nostdin -hide_banner -loglevel error \
-            -i "$inputs/subtitle-sidecar.mp4" -i "$inputs/subtitle-sidecar.srt" -i "$inputs/embedded-rus.srt" \
-            -map 0:v -map 1:s -map 2:s -c:v copy -c:s srt \
-            -metadata:s:s:0 language=eng -disposition:s:0 default \
-            -metadata:s:s:1 language=rus -disposition:s:1 0 "$inputs/subtitle-embedded.mkv"
-          echo "OKP_MACOS_SUBTITLE_FIXTURES=$inputs" >> "$GITHUB_ENV"
-          (cd "$inputs" && shasum -a 256 smoke.mp4 subtitle-sidecar.{mp4,srt} subtitle-embedded.mkv) \
-            | tee "$OKP_MACOS_OUTPUT/fixture-sha256.txt"
+          bash scripts/macos-ci-inputs.sh ffmpeg
+          export "$(grep '^OKP_VERIFY_FFMPEG=' "$GITHUB_ENV")"
+          bash scripts/macos-ci-inputs.sh fixtures
 
       - name: Signing identity self-test (throwaway certificate)
         shell: bash
@@ -293,7 +200,7 @@ jobs:
           if [[ "$GITHUB_REF_NAME" =~ ^mac-ci/.*-from-([0-9a-f]{40})$ ]]; then
             export OKP_MACOS_MAIN_REF="${BASH_REMATCH[1]}"
           fi
-          bash scripts/build-macos-preview.sh
+          bash scripts/build-macos-preview.sh app
 
       - name: Check bundled libraries, rpaths and signature
         shell: bash
@@ -403,20 +310,178 @@ jobs:
             ${{ runner.temp }}/receipt/ok-player-macos-arm64.zip
             ${{ runner.temp }}/receipt/*.log
             ${{ runner.temp }}/receipt/*.txt
+            ${{ runner.temp }}/receipt/okp_core.h
             ${{ runner.temp }}/receipt/snapshots/*.png
           if-no-files-found: warn
           retention-days: 1
 
-      # `gate` waits for this step by its name (HANDOVER_STEP in scripts/verify-macos-shards.py).
+      # The helpers wait for this step by its name (HANDOVER_STEP in scripts/verify-macos-shards.py).
       - name: Hand the app over to the verification
         id: handover
         shell: bash
         run: |
           set -Eeuo pipefail
           mkdir -p "$RUNNER_TEMP/build-artifact"
-          cp "$OKP_MACOS_OUTPUT/ok-player-macos-arm64.zip" "$OKP_MACOS_OUTPUT/SHA256SUMS.txt" "$RUNNER_TEMP/build-artifact/"
+          cp "$OKP_MACOS_OUTPUT/"{ok-player-macos-arm64.zip,SHA256SUMS.txt,okp_core.h} "$RUNNER_TEMP/build-artifact/"
           (cd "$RUNNER_TEMP/build-artifact" && shasum -a 256 -c SHA256SUMS.txt)
           echo "archive=$(cut -c1-12 "$RUNNER_TEMP/build-artifact/SHA256SUMS.txt")" >> "$GITHUB_OUTPUT"
+
+      # The app is on its way to the helpers, so the unit tests hold nobody up. Every part of
+      # them is claimed like a part of the scenarios: a Mac that is already here may have it.
+      - name: Take the Swift tests
+        id: unit_3
+        uses: ./.github/actions/claim-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+          unit: 3
+
+      - name: Take what the Swift tests need from the packaged app
+        if: steps.unit_3.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 3 --stage swift-inputs
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/3"
+
+      - name: Compile the Swift tests
+        if: steps.unit_3.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 3 --stage swift-build
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/3"
+
+      - name: Swift tests
+        if: steps.unit_3.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 3 --stage swift
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/3"
+
+      - name: Result of the Swift tests
+        id: unit_3_result
+        if: always() && steps.unit_3.outputs.part != ''
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py unit-result --part 3 --source-sha "$SOURCE_SHA"
+          --output "$RUNNER_TEMP/units/3" --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      - name: Store the result of the Swift tests
+        if: always() && steps.unit_3.outputs.part != ''
+        uses: ./.github/actions/store-macos-evidence
+        with:
+          part: ${{ steps.unit_3.outputs.part }}
+          outcome: ${{ steps.unit_3_result.outputs.outcome }}
+          passed: ${{ steps.unit_3.outputs.passed }}
+          failed: ${{ steps.unit_3.outputs.failed }}
+          suffix: ${{ steps.unit_3.outputs.suffix }}
+          path: ${{ runner.temp }}/units/3
+
+      - name: Take the Rust session and FFI tests
+        id: unit_1
+        uses: ./.github/actions/claim-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+          unit: 1
+
+      - name: Rust FFI tests
+        if: steps.unit_1.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 1 --stage ffi
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/1"
+
+      - name: Compile the Rust session tests
+        if: steps.unit_1.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 1 --stage session-build
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/1"
+
+      - name: Rust session tests
+        if: steps.unit_1.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 1 --stage session
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/1"
+
+      - name: Result of the Rust session and FFI tests
+        id: unit_1_result
+        if: always() && steps.unit_1.outputs.part != ''
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py unit-result --part 1 --source-sha "$SOURCE_SHA"
+          --output "$RUNNER_TEMP/units/1" --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      - name: Store the result of the Rust session and FFI tests
+        if: always() && steps.unit_1.outputs.part != ''
+        uses: ./.github/actions/store-macos-evidence
+        with:
+          part: ${{ steps.unit_1.outputs.part }}
+          outcome: ${{ steps.unit_1_result.outputs.outcome }}
+          passed: ${{ steps.unit_1.outputs.passed }}
+          failed: ${{ steps.unit_1.outputs.failed }}
+          suffix: ${{ steps.unit_1.outputs.suffix }}
+          path: ${{ runner.temp }}/units/1
+
+      - name: Take the Rust core tests
+        id: unit_2
+        uses: ./.github/actions/claim-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+          unit: 2
+
+      - name: Rust core tests
+        if: steps.unit_2.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 2 --stage core
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/2"
+
+      - name: Result of the Rust core tests
+        id: unit_2_result
+        if: always() && steps.unit_2.outputs.part != ''
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py unit-result --part 2 --source-sha "$SOURCE_SHA"
+          --output "$RUNNER_TEMP/units/2" --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      - name: Store the result of the Rust core tests
+        if: always() && steps.unit_2.outputs.part != ''
+        uses: ./.github/actions/store-macos-evidence
+        with:
+          part: ${{ steps.unit_2.outputs.part }}
+          outcome: ${{ steps.unit_2_result.outputs.outcome }}
+          passed: ${{ steps.unit_2.outputs.passed }}
+          failed: ${{ steps.unit_2.outputs.failed }}
+          suffix: ${{ steps.unit_2.outputs.suffix }}
+          path: ${{ runner.temp }}/units/2
+
+      # Ends the job: the run is red, and no Mac should verify the app for another hour.
+      - name: A unit test failed
+        if: env.OKP_UNIT_FAILED == 'true'
+        shell: bash
+        run: |
+          echo "::error::A unit test failed; the log of its stage is above and in the artifact."
+          exit 1
 
       # From here this Mac is what a helper is: the ZIP and nothing the build left behind.
       # The app has to run without the runtime it was linked against, and Launch Services
@@ -430,8 +495,8 @@ jobs:
           for app in "$OKP_MACOS_OUTPUT/OK Player.app" "$RUNNER_TEMP"/okp-relocated.*/"OK Player.app"; do
             test ! -d "$app" || { "$lsregister" -u "$app" || true; rm -rf "$app"; }
           done
-          rm -rf "$OKP_MPV_PREFIX" "$CARGO_TARGET_DIR"
-          printf '%s=\n' OKP_MPV_PREFIX OKP_MACOS_OUTPUT OKP_MACOS_SUBTITLE_FIXTURES >> "$GITHUB_ENV"
+          rm -rf "$OKP_MPV_PREFIX" "$CARGO_TARGET_DIR" "$OKP_MACOS_WORK"
+          printf '%s=\n' OKP_MPV_PREFIX OKP_MACOS_OUTPUT OKP_MACOS_SUBTITLE_FIXTURES OKP_MACOS_WORK >> "$GITHUB_ENV"
           command -v gpg >/dev/null || brew install gnupg
 
       # One step per part, and one to spare. A claim that is lost or breaks off is tried again
@@ -506,13 +571,12 @@ jobs:
 
       # Red, so that a rerun of the failed jobs has a Mac to start.
       - name: Upload of a claim failed and left a part to nobody
-        if: steps.plan.outputs.run_verify == 'true'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TOTAL: ${{ steps.plan.outputs.shard_count }}
         run: |
-          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" \
+          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" --source-sha "$SOURCE_SHA" \
             --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip"
 
       - name: Upload of the evidence failed
@@ -529,22 +593,26 @@ jobs:
           echo "::error::A scenario or negative control of a part this Mac ran did not end as expected."
           exit 1
 
-  gate:
-    name: Wait for the built app
-    runs-on: ubuntu-latest
-    # Up to 20 minutes until the build has a Mac, and the build.
-    timeout-minutes: 90
+  helpers:
+    name: Help verify the app at 2× (${{ matrix.helper }})
+    # Asked for together with the build Mac: until the app is built they run the Rust tests.
+    # A single scenario or a build without a smoke needs no help.
+    if: ${{ !startsWith(github.ref_name, 'mac-ci/verify/') && (github.event_name != 'workflow_dispatch' || inputs.run_smoke) }}
+    runs-on: macos-26
+    # The unit tests, the wait for a build that got its Mac late, and most of the scenarios.
+    timeout-minutes: 120
     permissions:
       contents: read
       actions: read
-    outputs:
-      mode: ${{ steps.plan.outputs.mode }}
-      shard_count: ${{ steps.plan.outputs.shard_count }}
+    strategy:
+      fail-fast: false
+      matrix:
+        helper: [1, 2]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ env.SOURCE_SHA }}
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Plan the verification
@@ -557,48 +625,22 @@ jobs:
             --ref-name "$GITHUB_REF_NAME" \
             --github-output "$GITHUB_OUTPUT"
 
-      # Fails when the build stores no app, so that a rerun of the failed jobs starts here too.
-      - name: Wait until the build has stored the app
-        if: steps.plan.outputs.mode == 'matrix'
+      # This step and the later wait end red when the build stores no app, so that a rerun of
+      # the failed jobs starts here too. The bridge knows both by name (WAIT_STEPS) and never
+      # calls them a cause.
+      - name: Is the app built already?
+        id: app
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/verify-macos-shards.py wait-for-build
-
-  helpers:
-    name: Help verify the app at 2× (${{ matrix.helper }})
-    needs: gate
-    if: needs.gate.outputs.mode == 'matrix'
-    runs-on: macos-26
-    # Four parts of 14 minutes at most, because the build Mac works too.
-    timeout-minutes: 100
-    permissions:
-      contents: read
-      actions: read
-    strategy:
-      fail-fast: false
-      matrix:
-        helper: [1, 2]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ env.SOURCE_SHA }}
-          fetch-depth: 1
-          persist-credentials: false
+        run: python3 scripts/verify-macos-shards.py wait-for-build --once --github-output "$GITHUB_OUTPUT"
 
       - name: Download built app receipt
+        if: steps.app.outputs.built == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: macos-build-${{ env.SOURCE_SHA }}-${{ github.run_id }}
           path: ${{ runner.temp }}/build-artifact
-
-      - name: Verify downloaded app archive checksum
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          test "$(uname -m)" = arm64
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          (cd "$RUNNER_TEMP/build-artifact" && shasum -a 256 -c SHA256SUMS.txt)
 
       # The others may have taken everything while this one waited for its Mac.
       - name: Is there still work?
@@ -606,29 +648,228 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TOTAL: ${{ needs.gate.outputs.shard_count }}
+          TOTAL: ${{ steps.plan.outputs.shard_count }}
         run: |
           set -Eeuo pipefail
-          python3 scripts/verify-macos-shards.py open-parts --total "$TOTAL" \
+          python3 scripts/verify-macos-shards.py open-parts --total "$TOTAL" --source-sha "$SOURCE_SHA" \
             --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip" --github-output "$GITHUB_OUTPUT"
 
-      - name: Fetch pinned ffmpeg for scenario fixtures
+      - name: Prepare directories and the pinned Rust toolchain
         if: steps.work.outputs.open == 'true'
         shell: bash
         run: |
           set -Eeuo pipefail
-          inputs="$RUNNER_TEMP/inputs"
-          mkdir -p "$inputs/ffmpeg"
-          curl --fail --silent --show-error --location --retry 3 "$FFMPEG_WHEEL_URL" -o "$inputs/ffmpeg.whl"
-          printf '%s  %s\n' "$FFMPEG_WHEEL_SHA256" "$inputs/ffmpeg.whl" | shasum -a 256 -c -
-          unzip -q -j "$inputs/ffmpeg.whl" "$FFMPEG_WHEEL_MEMBER" -d "$inputs/ffmpeg"
-          ffmpeg="$inputs/ffmpeg/${FFMPEG_WHEEL_MEMBER##*/}"
-          chmod +x "$ffmpeg"
-          echo "OKP_VERIFY_FFMPEG=$ffmpeg" >> "$GITHUB_ENV"
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p "$RUNNER_TEMP/receipt" "$RUNNER_TEMP/target" "$RUNNER_TEMP/work"
+          {
+            echo "OKP_MACOS_OUTPUT=$RUNNER_TEMP/receipt"
+            echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target"
+            echo "OKP_MACOS_WORK=$RUNNER_TEMP/work"
+            echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN"
+          } >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
 
-      - name: Make GnuPG available to the isolated update fixture
+      - name: Assemble the pinned libmpv runtime from upstream
         if: steps.work.outputs.open == 'true'
-        run: command -v gpg >/dev/null || brew install gnupg
+        shell: bash
+        run: bash scripts/macos-ci-inputs.sh runtime
+
+      - name: Generate playback and subtitle fixtures with a pinned ffmpeg
+        if: steps.work.outputs.open == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          bash scripts/macos-ci-inputs.sh ffmpeg
+          export "$(grep '^OKP_VERIFY_FFMPEG=' "$GITHUB_ENV")"
+          bash scripts/macos-ci-inputs.sh fixtures
+
+      - name: Take the Rust session and FFI tests
+        id: unit_1
+        if: steps.work.outputs.open == 'true'
+        uses: ./.github/actions/claim-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+          unit: 1
+
+      - name: Rust FFI tests
+        if: steps.unit_1.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 1 --stage ffi
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/1"
+
+      - name: Compile the Rust session tests
+        if: steps.unit_1.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 1 --stage session-build
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/1"
+
+      - name: Rust session tests
+        if: steps.unit_1.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 1 --stage session
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/1"
+
+      - name: Result of the Rust session and FFI tests
+        id: unit_1_result
+        if: always() && steps.unit_1.outputs.part != ''
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py unit-result --part 1 --source-sha "$SOURCE_SHA"
+          --output "$RUNNER_TEMP/units/1" --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      - name: Store the result of the Rust session and FFI tests
+        if: always() && steps.unit_1.outputs.part != ''
+        uses: ./.github/actions/store-macos-evidence
+        with:
+          part: ${{ steps.unit_1.outputs.part }}
+          outcome: ${{ steps.unit_1_result.outputs.outcome }}
+          passed: ${{ steps.unit_1.outputs.passed }}
+          failed: ${{ steps.unit_1.outputs.failed }}
+          suffix: ${{ steps.unit_1.outputs.suffix }}
+          path: ${{ runner.temp }}/units/1
+
+      - name: Take the Rust core tests
+        id: unit_2
+        if: steps.work.outputs.open == 'true'
+        uses: ./.github/actions/claim-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+          unit: 2
+
+      - name: Rust core tests
+        if: steps.unit_2.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 2 --stage core
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/2"
+
+      - name: Result of the Rust core tests
+        id: unit_2_result
+        if: always() && steps.unit_2.outputs.part != ''
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py unit-result --part 2 --source-sha "$SOURCE_SHA"
+          --output "$RUNNER_TEMP/units/2" --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      - name: Store the result of the Rust core tests
+        if: always() && steps.unit_2.outputs.part != ''
+        uses: ./.github/actions/store-macos-evidence
+        with:
+          part: ${{ steps.unit_2.outputs.part }}
+          outcome: ${{ steps.unit_2_result.outputs.outcome }}
+          passed: ${{ steps.unit_2.outputs.passed }}
+          failed: ${{ steps.unit_2.outputs.failed }}
+          suffix: ${{ steps.unit_2.outputs.suffix }}
+          path: ${{ runner.temp }}/units/2
+
+      # Ends the job: the run is red, and no Mac should verify the app for another hour.
+      - name: A Rust unit test failed
+        if: env.OKP_UNIT_FAILED == 'true'
+        shell: bash
+        run: |
+          echo "::error::A unit test failed; the log of its stage is above and in the artifact."
+          exit 1
+
+      - name: Wait until the build has stored the app
+        if: steps.work.outputs.open == 'true' && steps.app.outputs.built != 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/verify-macos-shards.py wait-for-build
+
+      - name: Download the app built meanwhile
+        if: steps.work.outputs.open == 'true' && steps.app.outputs.built != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-build-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/build-artifact
+
+      - name: Verify downloaded app archive checksum
+        if: steps.work.outputs.open == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          (cd "$RUNNER_TEMP/build-artifact" && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Take the Swift tests
+        id: unit_3
+        if: steps.work.outputs.open == 'true'
+        uses: ./.github/actions/claim-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+          unit: 3
+
+      - name: Take what the Swift tests need from the packaged app
+        if: steps.unit_3.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 3 --stage swift-inputs
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/3"
+
+      - name: Compile the Swift tests
+        if: steps.unit_3.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 3 --stage swift-build
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/3"
+
+      - name: Swift tests
+        if: steps.unit_3.outputs.part != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py run-unit --part 3 --stage swift
+          --source-sha "$SOURCE_SHA" --output "$RUNNER_TEMP/units/3"
+
+      - name: Result of the Swift tests
+        id: unit_3_result
+        if: always() && steps.unit_3.outputs.part != ''
+        shell: bash
+        run: >-
+          python3 scripts/verify-macos-shards.py unit-result --part 3 --source-sha "$SOURCE_SHA"
+          --output "$RUNNER_TEMP/units/3" --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      - name: Store the result of the Swift tests
+        if: always() && steps.unit_3.outputs.part != ''
+        uses: ./.github/actions/store-macos-evidence
+        with:
+          part: ${{ steps.unit_3.outputs.part }}
+          outcome: ${{ steps.unit_3_result.outputs.outcome }}
+          passed: ${{ steps.unit_3.outputs.passed }}
+          failed: ${{ steps.unit_3.outputs.failed }}
+          suffix: ${{ steps.unit_3.outputs.suffix }}
+          path: ${{ runner.temp }}/units/3
+
+      # Ends the job: the run is red, and no Mac should verify the app for another hour.
+      - name: A Swift unit test failed
+        if: env.OKP_UNIT_FAILED == 'true'
+        shell: bash
+        run: |
+          echo "::error::A unit test failed; the log of its stage is above and in the artifact."
+          exit 1
 
       - name: Import the stable signing identity, if configured
         if: steps.work.outputs.open == 'true'
@@ -640,12 +881,28 @@ jobs:
           set -Eeuo pipefail
           bash scripts/macos-signing-identity.sh import "$RUNNER_TEMP/signing" | tee -a "$GITHUB_ENV"
 
+      # From here this Mac is what the build Mac is: the ZIP and nothing the build left behind.
+      # The app has to run without the runtime it was linked against, and Launch Services
+      # must not know a second copy of it.
+      - name: Leave only the packaged app on this Mac
+        if: steps.work.outputs.open == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          for app in "$OKP_MACOS_OUTPUT/OK Player.app" "$RUNNER_TEMP"/okp-relocated.*/"OK Player.app"; do
+            test ! -d "$app" || { "$lsregister" -u "$app" || true; rm -rf "$app"; }
+          done
+          rm -rf "$OKP_MPV_PREFIX" "$CARGO_TARGET_DIR" "$OKP_MACOS_WORK"
+          printf '%s=\n' OKP_MPV_PREFIX OKP_MACOS_OUTPUT OKP_MACOS_SUBTITLE_FIXTURES OKP_MACOS_WORK >> "$GITHUB_ENV"
+          command -v gpg >/dev/null || brew install gnupg
+
       - name: Verify a part (1)
         if: steps.work.outputs.open == 'true'
         timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
-          total: ${{ needs.gate.outputs.shard_count }}
+          total: ${{ steps.plan.outputs.shard_count }}
           worker: ${{ matrix.helper }}
           token: ${{ github.token }}
 
@@ -654,7 +911,7 @@ jobs:
         timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
-          total: ${{ needs.gate.outputs.shard_count }}
+          total: ${{ steps.plan.outputs.shard_count }}
           worker: ${{ matrix.helper }}
           token: ${{ github.token }}
 
@@ -663,7 +920,7 @@ jobs:
         timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
-          total: ${{ needs.gate.outputs.shard_count }}
+          total: ${{ steps.plan.outputs.shard_count }}
           worker: ${{ matrix.helper }}
           token: ${{ github.token }}
 
@@ -672,7 +929,7 @@ jobs:
         timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
-          total: ${{ needs.gate.outputs.shard_count }}
+          total: ${{ steps.plan.outputs.shard_count }}
           worker: ${{ matrix.helper }}
           token: ${{ github.token }}
 
@@ -681,7 +938,7 @@ jobs:
         timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
-          total: ${{ needs.gate.outputs.shard_count }}
+          total: ${{ steps.plan.outputs.shard_count }}
           worker: ${{ matrix.helper }}
           token: ${{ github.token }}
 
@@ -690,7 +947,7 @@ jobs:
         timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
-          total: ${{ needs.gate.outputs.shard_count }}
+          total: ${{ steps.plan.outputs.shard_count }}
           worker: ${{ matrix.helper }}
           token: ${{ github.token }}
 
@@ -699,7 +956,7 @@ jobs:
         timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
-          total: ${{ needs.gate.outputs.shard_count }}
+          total: ${{ steps.plan.outputs.shard_count }}
           worker: ${{ matrix.helper }}
           token: ${{ github.token }}
 
@@ -714,9 +971,9 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TOTAL: ${{ needs.gate.outputs.shard_count }}
+          TOTAL: ${{ steps.plan.outputs.shard_count }}
         run: |
-          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" \
+          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" --source-sha "$SOURCE_SHA" \
             --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip"
 
       - name: Upload of the evidence failed
@@ -762,7 +1019,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TOTAL: ${{ needs.build.outputs.shard_count }}
           ARCHIVE: ${{ needs.build.outputs.archive }}
-        run: python3 scripts/verify-macos-shards.py wait-for-evidence --total "$TOTAL" --archive "$ARCHIVE"
+        run: python3 scripts/verify-macos-shards.py wait-for-evidence --total "$TOTAL" --archive "$ARCHIVE" --source-sha "$SOURCE_SHA"
 
       # Before any download: a build or shard that never got a macos-26 runner has no
       # artifact, and the summary says so instead of reporting only a missing ZIP.
@@ -795,6 +1052,15 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: macos-verify-shard-*-${{ env.SOURCE_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/shards
+          merge-multiple: false
+
+      - name: Download the unit test results
+        if: needs.build.outputs.archive != ''
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: macos-unit-tests-*-${{ env.SOURCE_SHA }}-${{ github.run_id }}
           path: ${{ runner.temp }}/shards
           merge-multiple: false
 

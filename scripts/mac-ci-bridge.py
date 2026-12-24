@@ -23,7 +23,7 @@ Environment:
 
 The bridge never reports success unless the build job and the aggregate job of the GitHub
 run passed and the run's build artifact holds the app archive with a matching SHA-256. The
-aggregate job has checked the result of every scenario. The conclusion of the whole run is
+aggregate job has checked the result of every unit test and scenario. The conclusion of the whole run is
 not asked for: it is red when GitHub had no Mac for a helper, whose work the others did. Of a run that failed it
 downloads the whole evidence instead. A failed, cancelled or
 timed-out run, or a run that never starts, is a failure. Before it looks for the
@@ -70,6 +70,8 @@ MACOS_PATHS = (
     "scripts/verify",
     "scripts/verify-macos*",
     ".github/actions/verify-macos-part/**",
+    ".github/actions/claim-macos-part/**",
+    ".github/actions/store-macos-evidence/**",
     "brand/**",
     "rust/Cargo.toml",
     "rust/Cargo.lock",
@@ -85,19 +87,20 @@ APP_ARCHIVE = "ok-player-macos-arm64.zip"
 CHECKSUMS = "SHA256SUMS.txt"
 ARTIFACT_PREFIX = "macos-player-"
 BUILD_PREFIX = "macos-build-"
+UNIT_PREFIX = "macos-unit-tests-"
 STATUS_CONTEXT = "macOS PR check / manual bridge"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NO_COMMIT = "0" * 40
 BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
 BUILD_JOB = "Build Apple Silicon app (GitHub-hosted)"
 AGGREGATE_JOB = "Aggregate macOS build and verification"
-# A job that only waits for the build, and the Macs that join the build Mac afterwards.
-GATE_JOB = "Wait for the built app"
+# The Macs that share the work with the build Mac, and the steps in which one asks for the app.
 HELPER_JOB = "Help verify the app at 2×"
+WAIT_STEPS = ("Is the app built already?", "Wait until the build has stored the app")
 # Timeout budgets for the GitHub-hosted workflow (.github/workflows/macos-player-preview.yml):
-#   The build Mac builds the app (23 to 38 minutes) and then verifies it. With two helpers
-#   that takes 27 to 33 minutes more, with none about 85, and its job may take 135. The
-#   Forgejo workflow passes 145 for the dedicated polling runner.
+#   The build Mac builds the app (about 15 minutes) and then shares the unit tests (20) and
+#   the scenarios (80) with the helpers. Alone it needs all of that, and its job may take
+#   135. The Forgejo workflow passes 145 for the dedicated polling runner.
 # Queue gaps while waiting for macos-26 runners do not count against the active budget,
 # but the hard wall-clock ceiling (82 min) keeps the run inside the 90 minutes a standard
 # Forgejo runner allows, with headroom for checkout and artifact collection. The dedicated
@@ -170,9 +173,17 @@ def unallocated(job, annotations):
 
 
 def spare_helper(job):
-    """A helper that ended without a step, whoever cancelled it: the other Macs do its work."""
-    return (str(job.get("name", "")).startswith(HELPER_JOB) and not job.get("steps")
-            and job.get("conclusion") in ("cancelled", "failure"))
+    """A helper whose end explains nothing: the other Macs do its work, or are the cause.
+
+    It never got a Mac, or was cancelled with the run, or waited for an app that the build
+    job never stored. A part it had taken is then missing, and the aggregate says so.
+    """
+    if not str(job.get("name", "")).startswith(HELPER_JOB):
+        return False
+    if job.get("conclusion") == "cancelled" or job.get("conclusion") == "failure" and not job.get("steps"):
+        return True
+    failed = _failed_steps(job)
+    return bool(failed) and all(step.get("name") in WAIT_STEPS for step in failed)
 
 
 def aggregate_job(run, jobs):
@@ -208,9 +219,7 @@ def diagnose(jobs, annotations, sha, deadline=False, deadline_reason=None):
 
     allocation, uploads, application, aggregate_failed = [], [], [], False
     for job in jobs:
-        # Neither is a cause: one job only waits for the build, and a helper without a Mac
-        # leaves its parts to the others.
-        if job.get("name") == GATE_JOB or spare_helper(job):
+        if spare_helper(job):
             continue
         missing, said, capacity = unallocated(job, annotations)
         if missing:
@@ -533,8 +542,7 @@ def jobs_progress_fingerprint(jobs):
 
 def has_active_job(run, jobs):
     """True when at least one job is actively executing rather than waiting in queue."""
-    statuses = [job.get("status") for job in jobs
-                if job.get("status") is not None and job.get("name") != GATE_JOB]
+    statuses = [job.get("status") for job in jobs if job.get("status") is not None]
     if statuses:
         return any(status == "in_progress" for status in statuses)
     return run.get("status") not in QUEUED_STATUSES
@@ -925,7 +933,9 @@ class Bridge:
         published = [a for a in available if a.get("name", "").startswith(ARTIFACT_PREFIX)]
         started = run.get("run_started_at") or ""
         newest = {a["name"]: a for a in published if (a.get("created_at") or started) >= started}
-        artifacts = build or list(newest.values())
+        # With the build go the logs of the unit tests, which other Macs may have run.
+        units = [a for a in available if re.match(rf"{UNIT_PREFIX}\d+-passed-", a.get("name", ""))]
+        artifacts = build + units if build else list(newest.values())
         if published and not artifacts:
             return False, ["The run's last attempt published no macOS artifact; "
                            "the one of an earlier attempt does not count."]
@@ -946,7 +956,7 @@ class Bridge:
                     if recorded_sha != expected_sha:
                         lines.append(f"source-sha.txt is {recorded_sha}, expected {expected_sha}.")
                         sha_mismatch = True
-                if APP_ARCHIVE in names and CHECKSUMS in names:
+                if artifact not in units and APP_ARCHIVE in names and CHECKSUMS in names:
                     digest = hashlib.sha256(bundle.read(names[APP_ARCHIVE])).hexdigest()
                     listed = checksum_for(bundle.read(names[CHECKSUMS]).decode(), APP_ARCHIVE)
                     if listed == digest and not sha_mismatch:
