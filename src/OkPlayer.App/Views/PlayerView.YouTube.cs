@@ -15,7 +15,10 @@ namespace OkPlayer.App.Views;
 // background, and only then is the engine given something to load.
 public sealed partial class PlayerView
 {
-    private readonly YouTubeResolver _youTubeResolver = new();
+    // yt-dlp and Deno change more often than the player; the shared core keeps newer copies of both.
+    private readonly YouTubeTools _youTubeTools =
+        new(AppFolder(Environment.SpecialFolder.LocalApplicationData), Log.Warn);
+    private readonly YouTubeResolver _youTubeResolver;
     private YouTubeVideo? _youTubeVideo; // the video the engine was last given, or null
 
     private YouTubeWindow? _youTubeWindow;
@@ -118,7 +121,11 @@ public sealed partial class PlayerView
         try
         {
             // Off the UI thread: looking for yt-dlp touches the disk, and PATH may name a dead network share.
-            YouTubeVideo video = await Task.Run(() => _youTubeResolver.ResolveAsync(link, open.Token), open.Token);
+            YouTubeVideo video = await Task.Run(() =>
+            {
+                _youTubeTools.Check(); // for a player that stays open for days; this lookup does not wait for it
+                return _youTubeResolver.ResolveAsync(link, open.Token);
+            }, open.Token);
             if (!IsCurrentOpen(open) || Video.Engine is not { } engine)
                 return;
             _opens.SourceFound();

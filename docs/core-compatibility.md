@@ -644,7 +644,9 @@ in the next start, Jellyfin, and the reference film. The Windows app loads the l
 not usable. Its Jellyfin window uses the Jellyfin binding to sign in and browse. To play,
 it hands its own libmpv engine to `okp_jellyfin_add_stream_protocol`, which adds the core's `okpjellyfin://`
 stream protocol. The caller passes the address of `mpv_stream_cb_add_ro`, so `okp-ffi` still loads without
-libmpv; with a library that lacks the export the app browses but does not play. The `live-mpv` exports have
+libmpv; with a library that lacks the export the app browses but does not play. `YouTubeTools` asks
+`okp_youtube_tools_request` for the player's own yt-dlp and Deno (`managed_tools`), which the core checks and
+updates in the background; without one the app runs the copy it bundles. The `live-mpv` exports have
 no C# binding.
 
 - **Sentinels are `Option`/enums, never magic values.** The convention noted for `Playlist`,
