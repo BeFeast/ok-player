@@ -33,6 +33,9 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     /// <summary>It came back from the last start and has not played since.</summary>
     public bool AwaitingPlay { get; init; }
 
+    /// <summary>It came back from the last start and could not open yet: nothing of it was played.</summary>
+    public bool NotOpened { get; init; }
+
     /// <summary>It has played to its end, and more of the queue follows.</summary>
     public bool Ended { get; init; }
 

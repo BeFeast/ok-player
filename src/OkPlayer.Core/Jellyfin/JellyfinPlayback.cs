@@ -17,18 +17,20 @@ public sealed record JellyfinPlayback(string Stream, string Title, double Start)
     /// <summary>The edition that was chosen, or null for a title with a single one.</summary>
     public string? Version { get; init; }
 
-    /// <summary>It comes from a saved playlist: its location opens again and again, and no place is kept in
-    /// it.</summary>
+    /// <summary>It comes from a saved playlist or from the queue of the last start: its location opens again and
+    /// again.</summary>
     public bool FromPlaylist { get; init; }
 
-    /// <summary>Which title of the server it is, when it comes from a saved playlist.</summary>
+    /// <summary>Which title of the server it is, when it is <see cref="FromPlaylist"/> and that is known.</summary>
     public Guid? SavedItem { get; init; }
 
     /// <summary>A song of the server. Its location opens again and again too.</summary>
     public bool Song => IsSong(Stream);
 
-    /// <summary>The location holds as long as the sign-in and the policy it was given under. No place is kept in
-    /// it.</summary>
+    /// <summary>A song, also one of a saved playlist. No place is kept in it.</summary>
+    public bool Audio => IsStream(Stream) && Stream.Contains("/Music.", StringComparison.Ordinal);
+
+    /// <summary>The location holds as long as the sign-in and the policy it was given under.</summary>
     public bool OpensAgain => FromPlaylist || Song;
 
     public static bool IsStream(string? location) =>

@@ -1232,6 +1232,28 @@ impl PendingQueue {
     }
 }
 
+/// The queue that waits for its account, open to be read. It stays on disk: it may wait
+/// longer than this process lives, and there is no moment without a copy.
+pub struct WaitingQueue(File, fs::Metadata);
+
+pub fn waiting(config_dir: &Path) -> io::Result<Option<WaitingQueue>> {
+    let (path, mut tries) = (state_path(config_dir, Slot::Jellyfin)?, 0);
+    loop {
+        match open_regular(&path) {
+            Ok(opened) => return Ok(opened.map(|(file, meta)| WaitingQueue(file, meta))),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if refused_for_now(&e, &mut tries) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+impl WaitingQueue {
+    pub fn read(self) -> io::Result<Option<ResumeQueue>> {
+        Ok(read_bytes(self.0, &self.1)?.and_then(|bytes| parse(&bytes)))
+    }
+}
+
 fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
     let (file, meta) = match open_regular(&claim) {
         Ok(Some(opened)) => opened,
@@ -1241,32 +1263,40 @@ fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if meta.len() > MAX_BYTES as u64 {
+    let Some(bytes) = read_bytes(file, &meta)? else {
         return Ok(None);
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    };
     // Only one launch can remove the document, and the queue is that one's.
     match claim.close() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         removed => removed?,
     }
-    if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
+    Ok(parse(&bytes))
+}
+
+fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Option<Vec<u8>>> {
+    if meta.len() > MAX_BYTES as u64 {
         return Ok(None);
     }
-    let Ok(doc) = serde_json::from_slice::<Document>(&bytes) else {
-        return Ok(None);
-    };
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn parse(bytes: &[u8]) -> Option<ResumeQueue> {
+    if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let doc = serde_json::from_slice::<Document>(bytes).ok()?;
     let queue = ResumeQueue {
         entries: doc.paths.into_owned(),
         index: doc.index,
         position: doc.position,
         playback: doc.playback,
     };
-    if doc.version != queue.version() || !queue.fingerprint().is_ok_and(|fp| fp == doc.current) {
-        return Ok(None);
-    }
-    Ok(Some(queue))
+    let current =
+        doc.version == queue.version() && queue.fingerprint().is_ok_and(|fp| fp == doc.current);
+    current.then_some(queue)
 }
 
 /// Discard the pending queue, if any, without opening it.

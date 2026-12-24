@@ -255,6 +255,8 @@ pub(crate) struct Viewing {
     /// Bumps when what was observed but not yet sent must be dropped.
     epoch: Cell<u64>,
     private: Cell<bool>,
+    /// The core does not follow this one. Asking again would only fail again.
+    refused: RefCell<Option<String>>,
     notice: RefCell<Option<Notice>>,
     on_stopped: RefCell<Option<Rc<dyn Fn()>>>,
     me: Weak<Viewing>,
@@ -267,6 +269,7 @@ impl Viewing {
             tracking: RefCell::default(),
             epoch: Cell::new(0),
             private: Cell::new(false),
+            refused: RefCell::default(),
             notice: RefCell::default(),
             on_stopped: RefCell::default(),
             me: me.clone(),
@@ -283,9 +286,16 @@ impl Viewing {
         *self.on_stopped.borrow_mut() = Some(handler);
     }
 
+    pub(crate) fn follows(&self, stream: &str) -> bool {
+        self.followed().as_deref() == Some(stream)
+    }
+
+    pub(crate) fn has_refused(&self, stream: &str) -> bool {
+        self.refused.borrow().as_deref() == Some(stream)
+    }
+
     /// The stream this follows, if any.
-    #[cfg(test)]
-    pub(crate) fn tracked(&self) -> Option<String> {
+    pub(crate) fn followed(&self) -> Option<String> {
         self.tracking.borrow().as_ref().map(|t| t.stream.clone())
     }
 
@@ -447,6 +457,7 @@ impl Viewing {
                 ended = !goes_on;
             }
             if ended {
+                *self.refused.borrow_mut() = Some(stream.to_owned());
                 *tracking = None;
             }
         }

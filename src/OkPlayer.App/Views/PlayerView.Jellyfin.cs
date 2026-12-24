@@ -67,7 +67,7 @@ public sealed partial class PlayerView
             var window = new JellyfinWindow(Jellyfin, EngineOpensJellyfin);
             window.Choosing += () =>
             {
-                _queueResume.Cancel();
+                _queueReturn.Choosing();
                 (_jellyfinChoice, _jellyfinSwitches) = (Choose(), _queueResume.PrivateSwitches); // the latest choice wins
             };
             window.PlayRequested += playback =>
@@ -158,7 +158,7 @@ public sealed partial class PlayerView
     /// the server has answered.</summary>
     private async Task OpenJellyfinFilmAsync(JellyfinVideo film)
     {
-        _queueResume.Cancel(); // else the queue of the last session would come over it
+        _queueReturn.Choosing(); // else the queue of the last session would come over it
         int chosen = Choose(); // the next song of what plays is no later choice
         ShowToast($"Opening \u201C{film.Title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.OpenAsync(

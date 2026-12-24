@@ -37,6 +37,8 @@ pub(super) struct Viewing {
     pub(super) posters: Option<super::posters::Cache>,
     data_directory: Option<PathBuf>,
     active: Vec<progress::Playback>,
+    /// What was open when the viewer cleared the places: it is not followed again.
+    cleared: HashSet<String>,
     copies: std::collections::HashMap<Uuid, progress::CopyProof>,
 }
 
@@ -314,7 +316,8 @@ impl Viewing {
     }
 
     pub(super) fn clear(&mut self) -> Result<Value, Failure> {
-        self.active.clear();
+        let open = self.active.drain(..).map(progress::Playback::into_stream);
+        self.cleared.extend(open);
         self.copies.clear();
         self.profile
             .as_mut()

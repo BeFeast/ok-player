@@ -188,5 +188,8 @@ internal sealed class JellyfinFixture : IDisposable
     public Task SignInAsync(bool remember = true) =>
         Service.SignInAsync(FakeJellyfin.Server, "Ada", FakeJellyfin.Password, remember);
 
+    /// <summary>Everything that was sent before this has reached the core: requests keep their order.</summary>
+    public Task SettleAsync() => Service.RecentAsync();
+
     public void Dispose() => Service.Dispose();
 }

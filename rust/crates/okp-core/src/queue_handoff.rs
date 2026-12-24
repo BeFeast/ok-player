@@ -20,7 +20,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -109,18 +108,20 @@ pub struct ShellQueueResume {
     /// For a quit before the restored item has loaded: a Jellyfin title that waits for
     /// its account, or an item that is loading.
     place: Option<Place>,
-    /// The Jellyfin document of the last start is on disk, or a thread puts it there.
+    /// The Jellyfin document of the last start is on disk.
     kept: bool,
     /// It is, and the queue in it is parked: what opens now does not replace it.
     aside: bool,
+    /// The title that did not open before its queue was parked.
+    parked: Option<PlaylistItem>,
     /// This process started in a private session, so what is on disk was never shown.
     unseen: bool,
     /// What the client opened of a restored queue. The addresses die with the sign-in and
     /// with the content policy; the references do not.
     opened: HashMap<String, JellyfinRef>,
-    // Bumped under its lock when that document is dropped. The thread publishes under
-    // the same lock and only if the count is unchanged, so it cannot come back.
-    dropped: Arc<Mutex<u64>>,
+    /// Films the viewer opened from the library. They play on when a new policy withdraws
+    /// what they were opened with.
+    films: HashMap<String, JellyfinRef>,
 }
 
 impl ShellQueueResume {
@@ -149,41 +150,30 @@ impl ShellQueueResume {
         let Some(profile) = self.profile.clone() else {
             return;
         };
-        // Claimed here, so that a slow reader never takes a later quit's queue.
+        // Claimed or opened here, so that a slow reader never takes a later quit's queue.
         // Without a saved queue these are two failed lookups and no thread.
-        let (claim, slot) = match queue_resume::claim(&profile) {
+        type Read = Box<dyn FnOnce() -> std::io::Result<Option<ResumeQueue>> + Send>;
+        let (read, waits): (Read, bool) = match queue_resume::claim(&profile) {
             Ok(Some(claim)) => {
                 // This version leaves one document. With both, a version that does not
                 // know the other one closed later.
-                drop_jellyfin(&profile, &self.dropped);
-                (claim, Slot::Shared)
+                drop_jellyfin(&profile);
+                (Box::new(move || claim.read()), false)
             }
-            _ => match queue_resume::claim_in(&profile, Slot::Jellyfin) {
-                Ok(Some(claim)) => (claim, Slot::Jellyfin),
+            _ => match queue_resume::waiting(&profile) {
+                Ok(Some(stored)) => (Box::new(move || stored.read()), true),
                 _ => return,
             },
         };
         let (send, receive) = mpsc::channel();
-        let dropped = Arc::clone(&self.dropped);
-        let count = *lock(&dropped);
         let reader = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
-                let Ok(Some(queue)) = claim.read() else {
-                    return;
-                };
-                // It may wait for an account longer than this process lives.
-                if slot == Slot::Jellyfin
-                    && let Ok(prepared) = queue_resume::prepare_in(&profile, slot, &queue)
-                {
-                    let dropped = lock(&dropped);
-                    if *dropped == count {
-                        let _ = prepared.commit_if_absent();
-                    }
+                if let Ok(Some(queue)) = read() {
+                    let _ = send.send(queue);
                 }
-                let _ = send.send(queue);
             });
-        self.kept = reader.is_ok() && slot == Slot::Jellyfin;
+        self.kept = waits;
         self.pending = reader.is_ok().then_some(receive);
     }
 
@@ -209,6 +199,13 @@ impl ShellQueueResume {
             self.unseen = false;
             self.drop_kept();
         }
+    }
+
+    /// Something was chosen that may open nothing in the end. A queue that is still being
+    /// read does not come over it now. One that waits for its account stays on disk until
+    /// something opens.
+    pub fn leave_unread(&mut self) {
+        self.pending = None;
     }
 
     /// History was cleared or something was removed from it. A queue that is
@@ -252,9 +249,12 @@ impl ShellQueueResume {
 
     /// The taken queue is loading `row`, `position` seconds in.
     pub fn restoring(&mut self, row: PlaylistItem, position: f64) {
-        // A title that waits is in front again, so what opens next replaces it.
-        if matches!(&row, PlaylistItem::Url(url) if jellyfin::is_resume_placeholder(url)) {
+        // A title that did not open is in front again, so what opens next replaces it.
+        if self.is_parked(&row)
+            || matches!(&row, PlaylistItem::Url(url) if jellyfin::is_resume_placeholder(url))
+        {
             self.kept |= std::mem::take(&mut self.aside);
+            self.parked = None;
         }
         self.place = Some(Place { row, position });
     }
@@ -268,8 +268,14 @@ impl ShellQueueResume {
     /// The shell parks the queue that waits, to play something over it. It stays on disk
     /// until the shell shows it again with [`Self::wait`] or closes.
     pub fn set_aside(&mut self) {
-        self.place = None;
+        self.parked = self.place.take().map(|place| place.row);
         self.aside |= std::mem::take(&mut self.kept);
+    }
+
+    /// Whether `row` was parked with [`Self::set_aside`]: it has not had its turn yet.
+    #[must_use]
+    pub fn is_parked(&self, row: &PlaylistItem) -> bool {
+        self.parked.as_ref() == Some(row)
     }
 
     /// The engine plays `row` and is `position` seconds in. When its source breaks off
@@ -279,6 +285,19 @@ impl ShellQueueResume {
             && place.row == *row
         {
             place.position = position;
+        }
+    }
+
+    /// The viewer opened the film `url` from the library: a quit can name it also when a
+    /// new content policy has withdrawn its address meanwhile.
+    pub fn opened_film(&mut self, url: &str) {
+        if let Some((profile, item, edition)) = jellyfin::resume_pin(url) {
+            let film = JellyfinRef {
+                profile,
+                item,
+                edition,
+            };
+            self.films.insert(url.to_owned(), film);
         }
     }
 
@@ -370,7 +389,7 @@ impl ShellQueueResume {
         if std::mem::take(&mut self.kept)
             && let Some(profile) = &self.profile
         {
-            drop_jellyfin(profile, &self.dropped);
+            drop_jellyfin(profile);
         }
     }
 
@@ -383,7 +402,7 @@ impl ShellQueueResume {
         if let Err(error) = queue_resume::clear(profile) {
             eprintln!("Could not drop the saved queue: {}", error.kind());
         }
-        drop_jellyfin(profile, &self.dropped);
+        drop_jellyfin(profile);
     }
 
     /// The shell closes: keep `front` for the next start, or make sure nothing
@@ -408,7 +427,6 @@ impl ShellQueueResume {
             }
             return None;
         }
-        let dropped = Arc::clone(&self.dropped);
         thread::Builder::new()
             .name("queue-quit".into())
             .spawn(move || {
@@ -417,7 +435,7 @@ impl ShellQueueResume {
                 else {
                     return;
                 };
-                if let Err(error) = save(&profile, &queue, deadline, &dropped) {
+                if let Err(error) = save(&profile, &queue, deadline) {
                     eprintln!("Could not keep the queue: {}", error.kind());
                 }
             })
@@ -440,8 +458,20 @@ impl ShellQueueResume {
         let current = list.current()?;
         let place = self.place.as_ref().filter(|place| place.row == *current);
         let place = place.map(|place| place.position);
-        let again = self.wait_again(list, false);
-        let gone = again.iter().any(|(row, _)| row == current);
+        let mut again = self.wait_again(list, false);
+        again.extend(list.items().iter().filter_map(|row| {
+            let PlaylistItem::Url(url) = row else {
+                return None;
+            };
+            let film = self.films.get(url)?;
+            jellyfin::resume_pin(url)
+                .is_none()
+                .then(|| (row.clone(), PlaylistItem::Url(film.unavailable_row())))
+        }));
+        // One that the server refused before stays unavailable while it is asked again.
+        let refused = matches!(current, PlaylistItem::Url(url)
+            if jellyfin::is_unavailable_playlist_stream(url));
+        let gone = refused || again.iter().any(|(row, _)| row == current);
         let mut list = list.clone();
         for (row, waits) in again {
             list.replace_item(&row, waits);
@@ -456,25 +486,14 @@ impl ShellQueueResume {
     }
 }
 
-fn lock(count: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
-    count.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn drop_jellyfin(profile: &Path, dropped: &Mutex<u64>) {
-    let mut dropped = lock(dropped);
-    *dropped = dropped.wrapping_add(1);
+fn drop_jellyfin(profile: &Path) {
     if let Err(error) = queue_resume::clear_in(profile, Slot::Jellyfin) {
         eprintln!("Could not drop the saved queue: {}", error.kind());
     }
 }
 
 /// One quit leaves one document.
-fn save(
-    profile: &Path,
-    queue: &ResumeQueue,
-    deadline: Instant,
-    dropped: &Mutex<u64>,
-) -> std::io::Result<()> {
+fn save(profile: &Path, queue: &ResumeQueue, deadline: Instant) -> std::io::Result<()> {
     let slot = if queue.current_is_jellyfin() {
         Slot::Jellyfin
     } else {
@@ -486,7 +505,7 @@ fn save(
     }
     prepared.commit()?;
     match slot {
-        Slot::Shared => drop_jellyfin(profile, dropped),
+        Slot::Shared => drop_jellyfin(profile),
         Slot::Jellyfin => queue_resume::clear(profile)?,
     }
     Ok(())

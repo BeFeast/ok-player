@@ -731,6 +731,160 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Null(_return.Front);
     });
 
+    // ---- its card in "Continue on Jellyfin" ----
+
+    private static JellyfinVideo Card(int item) => new(Item(item).Replace("-", ""), "Film", "Movie"); // as the server names it
+
+    [Fact]
+    public Task The_card_of_the_film_on_Home_leads_to_it_and_not_to_a_new_queue() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        _player.Choice++; // so that it does not load by itself
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.Equal((JellyfinCardClick.Retry, JellyfinCardClick.Open), (_return.ClickOn(Card(1), null), _return.ClickOn(Card(9), null)));
+
+        _player.Choice++;
+        _return.Open(_return.Front!.Row);
+        await SettledAsync();
+        Assert.Equal(JellyfinCardClick.Show, _return.ClickOn(Card(1), null));
+
+        var parked = new ParkedLane(MediaLane.Video, _player.Shown!, _player.Queue) { Position = 500 };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        Assert.Equal(JellyfinCardClick.BringBack, _return.ClickOn(Card(1), parked));
+        await _app.Service.SignOutAsync(); // it waits again
+        Assert.True(_return.Waits(parked.Source));
+        Assert.Equal(JellyfinCardClick.BringBack, _return.ClickOn(Card(1), parked));
+    });
+
+    [Fact]
+    public Task The_card_of_a_film_that_was_parked_before_the_sign_in_brings_it_back() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        var parked = new ParkedLane(MediaLane.Video, _film, _player.Queue) { Position = Left, NotOpened = true };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.Equal(JellyfinCardClick.BringBack, _return.ClickOn(Card(1), parked));
+    });
+
+    // ---- what is kept ----
+
+    [Fact]
+    public Task Closing_while_a_title_the_server_did_not_offer_is_tried_again_keeps_it() => Ui.RunAsync(async () =>
+    {
+        _gone.Add(Item(1));
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        string film = _player.Shown!;
+        _player.Choice++;
+        _return.Open(film); // Retry
+        Assert.True(_player.Active);
+        _player.Place = null; // the engine knows nothing of it yet
+        Resume.Cancel();
+        var kept = Quit()!.Value;
+        Assert.Equal((film, Left), (kept.Current, kept.Position));
+    });
+
+    [Theory]
+    [InlineData(false)] // a folder without media, a drive that is away, a playlist that cannot be read
+    [InlineData(true)]  // an album of the Jellyfin window
+    public Task A_choice_leaves_the_queue_that_waits_on_disk(bool song) => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        _return.Choosing();
+        _player.Choice++;
+        Assert.Equal((_film, Left), (_return.Front!.Row, _return.Front.Position));
+        if (song)
+            _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        Quit(isPrivate: true);
+        Assert.True(_core.OnDisk);
+
+        _player.Opens(File, new Playlist([File], File, sort: false)); // now something else is there
+        if (!song)
+            Assert.False(_core.OnDisk);
+    });
+
+    [Fact]
+    public void A_choice_wins_over_a_queue_that_is_still_being_read()
+    {
+        _core.Read([File, _film], 1, Left);
+        Assert.True(Resume.Reading);
+        _return.Choosing();
+        Assert.False(Resume.Reading);
+        Assert.Null(Resume.Take());
+    }
+
+    [Fact]
+    public Task A_film_that_could_open_but_has_not_is_kept_under_a_song() => Ui.RunAsync(async () =>
+    {
+        using var release = new ManualResetEventSlim();
+        await AskedAsync(release);
+        _player.Choice++; // a song that is not found
+        release.Set();
+        await SettledAsync();
+        var front = _return.Front!;
+        Assert.Equal(JellyfinQueueReturn.Ready, front.Reason);
+        var parked = new ParkedLane(MediaLane.Video, front.Row, _player.Queue) { Position = front.Position, NotOpened = true };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        var kept = Quit(parked)!.Value;
+        Assert.Equal((front.Row, Left), (kept.Current, kept.Position));
+    });
+
+    [Theory]
+    [InlineData(500.0, null, 500.0)]
+    [InlineData(null, 300.0, 300.0)] // it had still to go to its place in History
+    public Task An_album_of_the_server_cannot_be_kept_so_the_film_under_it_is(double? place, double? remembered, double kept) =>
+        Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string film = _player.Shown!;
+        var parked = new ParkedLane(MediaLane.Video, film, _player.Queue) { Position = place };
+        _player.ParkedQueue = _player.Queue;
+        const string album = "okpjellyfin://song/Music.audio";
+        _player.Opens(album, new Playlist([album, Song], album, sort: false), parks: true);
+        var front = _return.Close(parked, MediaLane.Music, autoAdvance: true, remembered)!;
+        Resume.Quit(front, privateSession: false, resume: true, TimeSpan.FromSeconds(1));
+        Assert.Equal((film, kept, MediaLane.Video), (_core.Kept!.Value.Current, _core.Kept.Value.Position, front.Lane));
+    });
+
+    [Fact]
+    public Task Only_the_account_that_answers_by_itself_leaves_the_viewer_on_the_page() => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        Assert.True(_player.KeptPage);
+        _player.Active = false;
+        _player.Choice++;
+        _return.Open(_player.Shown!); // Retry
+        Assert.False(_player.KeptPage);
+
+        _player.ShowWaiting(_player.Shown!);
+        await _app.Service.SignOutAsync();
+        await SettledAsync();
+        SaveSignIn();
+        _player.Choice++;
+        _return.Open(_return.Front!.Row);
+        await SettledAsync();
+        Assert.Equal((3, false), (_player.Loads.Count, _player.KeptPage));
+    });
+
+    [Fact]
+    public Task Neither_a_film_that_opened_once_nor_a_title_that_waits_keeps_the_libraries_from_being_listed() => Ui.RunAsync(async () =>
+    {
+        _app.Service.PlaylistInUse = () => _return.InUse;
+        await StartedAsync();
+        const string once = "okpjellyfin://once/Jellyfin.mkv";
+        _player.Opens(once, new Playlist([once, _core.Row(Theirs, 3)], once, sort: false));
+        await _app.Service.RefreshAsync();
+    });
+
     /// <summary>The player as its view tells and serves it.</summary>
     private sealed class Player : IQueueReturnPlayer
     {
@@ -742,6 +896,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         public int Choice { get; set; }
         public List<(string Stream, double Start, bool Paused)> Loads { get; } = [];
         public List<string> Said { get; } = [];
+        public bool KeptPage { get; private set; } // of the last load
         public JellyfinQueueReturn? Return { get; set; }
 
         /// <summary>The viewer opens something.</summary>
@@ -759,7 +914,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         public bool Load(JellyfinPlayback playback, bool paused, bool keepPage)
         {
             Opens(playback.Stream, Queue!);
-            Place = playback.Start;
+            (Place, KeptPage) = (playback.Start, keepPage);
             Loads.Add((playback.Stream, playback.Start, paused));
             return true;
         }

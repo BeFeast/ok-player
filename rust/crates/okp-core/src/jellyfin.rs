@@ -726,7 +726,26 @@ impl Jellyfin {
                         return Ok(result);
                     }
                     Action::Consent { enabled } => return self.viewing.configure_sync(enabled),
-                    Action::Observe(sample) => return self.viewing.observe(server, sample),
+                    Action::Observe(sample) => {
+                        // A shell cannot tell a song from a film that was unavailable before.
+                        if direct::saved::is_music(sample.stream()) {
+                            return Ok(json!({}));
+                        }
+                        if self.viewing.may_follow(&sample)
+                            && let Err(error) =
+                                direct::saved::follow(server, &mut self.viewing, sample.stream())
+                        {
+                            // The next sample asks again. An expired sign-in ends it.
+                            return if matches!(error, Failure::Unavailable) {
+                                Ok(
+                                    json!({"error":error.message(), "expired":false, "watching":true}),
+                                )
+                            } else {
+                                Err(error)
+                            };
+                        }
+                        return self.viewing.observe(server, sample);
+                    }
                     Action::ClearViewing => {
                         self.comparison = None;
                         self.catalogue.forget_history();

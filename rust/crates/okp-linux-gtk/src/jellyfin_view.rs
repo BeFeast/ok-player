@@ -628,6 +628,8 @@ pub(crate) struct LibrarySurface {
     private_policy: Cell<bool>,
     /// The client signed in and then got no policy: it takes no other sign-in.
     unusable_client: Cell<bool>,
+    /// The restored title that was open when the viewer cleared the history.
+    cleared_title: RefCell<Option<String>>,
     /// The waiting title the viewer chose while signed out.
     chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
     /// Bumps when the queue is asked for again: an answer to an earlier request is void.
@@ -885,6 +887,7 @@ impl LibrarySurface {
             earlier_profiles: RefCell::default(),
             private_policy: Cell::new(false),
             unusable_client: Cell::new(false),
+            cleared_title: RefCell::new(None),
             chosen_title: RefCell::new(None),
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
@@ -1571,6 +1574,10 @@ impl LibrarySurface {
         playhead: Option<Playhead>,
         private: bool,
     ) {
+        if !private {
+            self.leave_private_policy(open);
+            self.follow_restored(open, playhead);
+        }
         self.viewing.follow(open, playhead, private);
         if self.shelves_private.replace(private) != private {
             self.shelves_changed();
@@ -1593,6 +1600,9 @@ impl LibrarySurface {
     /// The viewer cleared the history: the places in films go too, on the server's account
     /// here only, never on Jellyfin. Takes no borrow of the player state.
     pub(crate) fn clear_viewing(&self) {
+        if let Some(stream) = self.viewing.followed() {
+            *self.cleared_title.borrow_mut() = Some(stream);
+        }
         self.viewing.forget();
         if self.model.borrow().user.is_some() && self.viewing_writable.get() {
             // A shelf still on its way tells of places that are gone by then.
@@ -3219,6 +3229,7 @@ impl LibrarySurface {
                 stream: fresh.to_owned(),
                 ..film
             });
+            me.state.borrow_mut().queue_resume.opened_film(fresh);
             if !crate::music_lane::return_parked_film(&me.state, &spent, fresh) {
                 me.tell("OK Player could not start this Jellyfin stream.");
                 return;
@@ -3301,6 +3312,7 @@ impl LibrarySurface {
         if artwork {
             self.fetch_artwork(vec![id.to_owned()]);
         }
+        self.state.borrow_mut().queue_resume.opened_film(stream);
         *self.playing.borrow_mut() = Some(PlayingVideo {
             stream: stream.to_owned(),
             id: id.to_owned(),

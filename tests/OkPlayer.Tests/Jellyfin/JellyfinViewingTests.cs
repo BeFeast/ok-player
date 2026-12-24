@@ -55,6 +55,45 @@ public sealed class JellyfinViewingTests : IDisposable
         await Until(() => Observed.Count == 1);
     }
 
+    [Fact]
+    public async Task A_title_of_a_queue_that_came_back_is_followed_from_its_first_play()
+    {
+        var back = new JellyfinPlayback("okpjellyfin://back/Jellyfin.mkv", "Back", 77.5) { FromPlaylist = true };
+        await _app.SignInAsync();
+        int saved = 0;
+        Service.ViewingSaved += () => Interlocked.Increment(ref saved);
+        Service.Watch(back);
+        Service.Observe(77.5, Length, playing: false); // it is only shown
+        Service.SetPlaying(false);
+        Service.StopWatching();
+        await _app.SettleAsync();
+        Assert.Empty(Observed);
+
+        Service.Watch(back);
+        Service.Observe(77.5, Length, playing: false);
+        Service.Observe(78, Length, playing: true);
+        Service.Observe(500, Length, playing: false); // from now on a pause counts too
+        Service.StopWatching(); // another film opens
+        await Until(() => Volatile.Read(ref saved) == 1);
+        Assert.Equal(new Told(back.Stream, 78, true, false, false), Observed[0]);
+        Assert.Equal(new Told(back.Stream, 500, false, true, false), Observed[^1]);
+    }
+
+    [Theory]
+    [InlineData("okpjellyfin://p/Music.flac", false)] // a song of a saved playlist
+    [InlineData("okpjellyfin://p/Jellyfin.mkv", true)]
+    public async Task Neither_a_song_of_a_queue_nor_a_film_in_a_private_session_is_followed(string stream, bool isPrivate)
+    {
+        await _app.SignInAsync();
+        _app.Private = isPrivate;
+        await Service.PrivateChangedAsync();
+        Service.Watch(new JellyfinPlayback(stream, "Title", 0) { FromPlaylist = true });
+        Service.Observe(100, Length, playing: true);
+        Service.StopWatching();
+        await _app.SettleAsync();
+        Assert.Empty(Observed);
+    }
+
     /// <summary>Holds the answer to an action until <see cref="Release"/>, like a server that does not reply.</summary>
     private sealed class Stuck : IDisposable
     {

@@ -8,6 +8,13 @@ public enum PlayerPage { Home, History, Loading, Video }
 /// seek or close anything.</summary>
 public sealed class HomeNavigation
 {
+    private const double BarInset = 62;       // what a bar covers above the footer
+    private const double SecondBarInset = 56; // another one above it
+
+    /// <summary>What the page leaves free at its end for the bars that lead back to media.</summary>
+    /// <param name="bars">How many are shown.</param>
+    public static double InsetFor(int bars) => bars <= 0 ? 0 : BarInset + (bars - 1) * SecondBarInset;
+
     /// <summary>History, rather than Home, is the page beside the video.</summary>
     public bool HistoryOpen { get; private set; }
 

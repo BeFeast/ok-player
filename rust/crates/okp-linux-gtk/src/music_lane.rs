@@ -409,6 +409,12 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
     if loaded {
         state.pending_resume = None;
     }
+    // A title of the last start keeps its place also when it does not open now.
+    if crate::queue_resume::has_opened(&state)
+        && let Some(row) = current_history_source(&state)
+    {
+        state.queue_resume.restoring(row, start.max(0.0));
+    }
     loaded
 }
 
@@ -421,8 +427,8 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
         return None;
     }
     let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
-    // A film that waits for its account has a place, and the engine has nothing of it.
-    let waits = current_history_source(state).filter(waits_for_account);
+    // A film that did not open yet has a place, and the engine has nothing of it.
+    let waits = current_history_source(state).filter(|_| crate::queue_resume::title_waits(state));
     let set_aside = waits.is_some();
     let position = match waits {
         Some(row) => state.queue_resume.place_of(&row),
@@ -434,7 +440,7 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     if set_aside {
         state.queue_resume.set_aside();
     }
-    let paused = playback.is_some_and(|playback| playback.paused);
+    let paused = set_aside || playback.is_some_and(|playback| playback.paused);
     let title = display_title(&crate::nfo_title::current_media_title(state));
     let lane = state.lanes.active();
     let queue = std::mem::take(&mut state.playlist);

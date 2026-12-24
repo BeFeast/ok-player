@@ -34,6 +34,13 @@ internal sealed class FakeQueueCore
 
     public ResumedQueue Take(string[] items, int index, double position)
     {
+        Read(items, index, position);
+        return Resume.Take()!;
+    }
+
+    /// <summary>The player has started, and this queue has been read but not shown yet.</summary>
+    public void Read(string[] items, int index, double position)
+    {
         (_saved, _savedAt) = (new JsonObject
         {
             ["items"] = new JsonArray([.. items.Select(item => (JsonNode)item)]), ["index"] = index, ["repeat"] = "off",
@@ -41,7 +48,6 @@ internal sealed class FakeQueueCore
         }, position);
         Resume.Launch(named: false, privateSession: false, resume: true);
         Resume.PlayerReady();
-        return Resume.Take()!;
     }
 
     private string Answer(string text)
@@ -62,6 +68,9 @@ internal sealed class FakeQueueCore
                 (_saved, _place) = (null, null);
                 if (!_private)
                     DropKept();
+                break;
+            case "leaveUnread":
+                _saved = null;
                 break;
             case "setAside":
                 (_place, _aside, _kept) = (null, _aside || _kept, false);
@@ -131,8 +140,6 @@ internal sealed class FakeQueueCore
             return null;
         string current = Current(request);
         double? place = _place is { } known && known.Row == current ? known.Position : null;
-        if (request.GetProperty("playing").GetBoolean() && current.EndsWith("/Unavailable", StringComparison.Ordinal))
-            return null; // nobody plays that
         if (request.GetProperty("playing").GetBoolean() && request.GetProperty("position").ValueKind == JsonValueKind.Number)
             place = request.GetProperty("position").GetDouble();
         return place is { } position ? (Items(request), current, position) : null;

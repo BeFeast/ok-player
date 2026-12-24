@@ -80,24 +80,27 @@ public sealed partial class PlayerView
             shown.Poster = poster;
     }
 
-    /// <summary>Play it where it was left. The film that is loaded is shown where it is, and the one that is parked
-    /// comes back with its queue.</summary>
+    /// <summary>Play it where it was left. The film that is loaded is shown where it is, the one that is parked comes back
+    /// with its queue, and one that waits in front is asked for again.</summary>
     private void OnJellyfinCardClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string id } || JellyfinCards.FirstOrDefault(card => card.Id == id) is not { } card)
             return;
-        if (MediaActive && _jellyfinQueue.Is(_currentPath, card.Film))
+        switch (_queueReturn.ClickOn(card.Film, _lanes.Parked))
         {
-            Choose(); // a playlist that is still being read does not replace it
-            ReturnToVideo();
-        }
-        else if (_lanes.Parked is { } parked && _jellyfinQueue.Is(parked.Source, card.Film))
-        {
-            _ = ReturnToParkedAsync();
-        }
-        else
-        {
-            _ = OpenJellyfinFilmAsync(card.Film);
+            case JellyfinCardClick.Show:
+                Choose(); // a playlist that is still being read does not replace it
+                ReturnToVideo();
+                break;
+            case JellyfinCardClick.Retry:
+                RetryWaiting();
+                break;
+            case JellyfinCardClick.BringBack:
+                _ = ReturnToParkedAsync();
+                break;
+            default:
+                _ = OpenJellyfinFilmAsync(card.Film);
+                break;
         }
     }
 

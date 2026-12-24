@@ -25,6 +25,12 @@ pub(in crate::jellyfin) struct Sample {
     stopped: bool,
 }
 
+impl Sample {
+    pub(in crate::jellyfin) fn stream(&self) -> &str {
+        &self.stream
+    }
+}
+
 pub(super) struct CopyProof {
     file: VerifiedFile,
     revision: String,
@@ -73,6 +79,16 @@ fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
 }
 
 impl Viewing {
+    /// Whether this sample is the first one of a stream that nobody follows yet. A stream
+    /// that only stopped or is shown paused was not watched.
+    pub(in crate::jellyfin) fn may_follow(&self, sample: &Sample) -> bool {
+        sample.playing
+            && !sample.stopped
+            && self.writable()
+            && !self.cleared.contains(&sample.stream)
+            && self.active.iter().all(|open| open.stream != sample.stream)
+    }
+
     pub(in crate::jellyfin) fn open(
         &mut self,
         server: &Server,
@@ -313,6 +329,10 @@ impl Viewing {
 }
 
 impl Playback {
+    pub(super) fn into_stream(self) -> String {
+        self.stream
+    }
+
     fn report(
         &self,
         server: &Server,
