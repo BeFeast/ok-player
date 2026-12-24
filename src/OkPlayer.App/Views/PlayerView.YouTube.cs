@@ -167,8 +167,10 @@ public sealed partial class PlayerView
         }
     }
 
-    /// <summary>The title of an entry whose address does not name it, or null.</summary>
-    private string? TitleOf(string path) => _jellyfinQueue.TitleOf(path) ?? _youTubePlaylists.TitleOf(path);
+    /// <summary>The title of an entry whose address does not name it: from Jellyfin, a saved playlist or one of YouTube.
+    /// Null for every other.</summary>
+    private string? TitleOf(string path) =>
+        _jellyfinQueue.TitleOf(path) ?? _playlistTitles.GetValueOrDefault(path) ?? _youTubePlaylists.TitleOf(path);
 
     /// <summary>Read a playlist and open it as the queue. Until then, and when it cannot be read, what plays goes
     /// on.</summary>

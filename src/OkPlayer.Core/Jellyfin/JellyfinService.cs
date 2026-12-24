@@ -118,7 +118,7 @@ public sealed partial class JellyfinService(
     /// <summary>Read the libraries again.</summary>
     public async Task RefreshAsync()
     {
-        if (_watching is not null) // the core would lose track of the film
+        if (_watching is not null || PlaylistPlays) // the core would lose track of the film, or withdraw the queue
             throw new JellyfinException(JellyfinFailureKind.Failed, "Library refresh is available after playback finishes.");
         await ApplyPolicyAsync(Current());
     }
@@ -257,7 +257,8 @@ public sealed partial class JellyfinService(
             }
             while (session.Private != isPrivate()); // switched while the server was answering
             Libraries = reply.Libraries;
-            _viewing = new Viewing(reply.Viewing, reply.Viewing && reply.Writable, reply.Sync, reply.RevokePending);
+            _viewing = new Viewing(reply.Viewing, reply.Viewing && reply.Writable, reply.Sync, reply.RevokePending,
+                reply.PlaylistProfile, []);
             _ready = true;
         }
         catch (JellyfinException e) when (_session == session && _ready)

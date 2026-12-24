@@ -238,6 +238,9 @@
                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8D6;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Playlists&#x2026;" Click="OnPlaylistsClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE90B;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="SendToScribeItem" Text="Send to Scribe&#x2026;" Click="OnSendToScribeClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F2;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -1029,6 +1032,7 @@
                                 <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
                                 <MenuFlyoutSeparator />
                                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M" />
+                                <MenuFlyoutItem Text="Playlists&#x2026;" Click="OnPlaylistsClick" />
                                 <MenuFlyoutItem Text="Playlist / Queue" IsEnabled="False" />
                                 <MenuFlyoutItem Text="In Focus" Click="OnInFocusClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}"
                                                 KeyboardAcceleratorTextOverride="Ctrl+Shift+J" />

@@ -87,6 +87,60 @@ fn original_and_edited_queue_round_trip_independently() {
 }
 
 #[test]
+fn renaming_keeps_the_identity_the_place_and_the_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = PlaylistLibrary::new(dir.path()).unwrap();
+    let copy = library
+        .save_snapshot("Evening", &[local(), concert()])
+        .unwrap();
+    let link = library.save_original("Live", MUSIC_LINK).unwrap();
+    let mut expected = library.list().unwrap();
+
+    library.rename(copy, "Été ♫").unwrap();
+    library.rename(link, "Radio").unwrap();
+    expected[0].label = "Été ♫".into();
+    expected[1].label = "Radio".into();
+    assert_eq!(library.list().unwrap(), expected);
+
+    for label in ["", "  ", "https://cdn.example/x", "a\nb"] {
+        let error = library.rename(copy, label).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    let error = library.rename(Uuid::new_v4(), "Lost").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(library.list().unwrap(), expected);
+}
+
+#[test]
+fn the_refused_entries_are_the_ones_that_reject_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = PlaylistLibrary::new(dir.path()).unwrap();
+    let mut short = video(1);
+    short.source = PlaylistSource::YouTube {
+        url: "https://youtu.be/fixture0001?si=discard".into(),
+    };
+    let mut address = local();
+    address.label = "https://cdn.example/x?token=1".into();
+    let mut stream = video(2);
+    stream.source = PlaylistSource::YouTube {
+        url: "https://media.example/direct.mp4".into(),
+    };
+    let relative = PlaylistEntry {
+        label: "Relative".into(),
+        source: PlaylistSource::Local {
+            path: "a.flac".into(),
+        },
+    };
+    let entries = [local(), short, address, stream, concert(), relative];
+    let refused = refused_entries(&entries);
+    assert_eq!(refused, [2, 3, 5]);
+    for (index, entry) in entries.iter().enumerate() {
+        let saved = library.save_snapshot("One", std::slice::from_ref(entry));
+        assert_eq!(saved.is_err(), refused.contains(&index), "{index}");
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn opening_the_original_refetches_membership_without_editing_a_saved_copy() {
     let Some(spec) = ToolSpec::yt_dlp() else {

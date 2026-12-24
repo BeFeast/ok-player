@@ -276,6 +276,7 @@ public sealed partial class PlayerView : UserControl
         _scribeWindow?.Shutdown();
         CloseMusicLibrary();
         _lyrics.Dispose();
+        ClosePlaylists();
         _clipDialog?.Stop();
         CloseSaveVideo();
         CloseInFocus();
@@ -1796,6 +1797,7 @@ public sealed partial class PlayerView : UserControl
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);
+        PlaylistsPrivateChanged();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
@@ -2934,7 +2936,7 @@ public sealed partial class PlayerView : UserControl
         // so the file would never actually start (the loading spinner would hang forever). Scan off the UI
         // thread instead; the playlist fills in a moment later. Until then, treat playback as single-file.
         _playlist = null;
-        _ = BuildFolderPlaylistAsync(key, _openGeneration);
+        _folderListing = BuildFolderPlaylistAsync(key, _openGeneration);
     }
 
     /// <summary>Enumerate the file's folder off the UI thread and build the folder-as-playlist around it, then

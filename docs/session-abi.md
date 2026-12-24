@@ -886,8 +886,10 @@ ignored. Jellyfin titles always come from the current authenticated grant.
 `okp_playlist_library_request` performs one operation against the application
 profile on a worker thread. `load` returns the saved records. `saveOriginal`
 stores a canonical YouTube playlist page. `saveSnapshot` stores the visible
-order, duplicates, labels and stable media identities. `replaceSnapshot` and
-`remove` apply only to the specified UUID. The shell calls these operations
+order, duplicates, labels and stable media identities. `replaceSnapshot`,
+`rename` and `remove` apply only to the specified UUID. A single unsuitable
+entry rejects the whole save: `refusedEntries` returns the positions of such
+entries, so that the shell can name them first. The shell calls these operations
 only outside private sessions. A profile or visibility change invalidates
 Jellyfin playback grants and hides playlists bound to another scope.
 
