@@ -814,7 +814,7 @@ class ScopeTests(unittest.TestCase):
             "scripts/macos-signing-identity.sh", "scripts/tests/macos-signing-identity.Tests.sh",
             "scripts/mac-ci-bridge.py", "brand/palette.json",
             "rust/Cargo.lock", "rust/crates/okp-session/src/lib.rs", "rust/crates/okp-ffi/src/live.rs",
-            "rust/crates/okp-mpv/src/player.rs", "rust/crates/okp-core/src/branding.rs",
+            "rust/crates/okp-mpv/src/player.rs", "rust/crates/okp-core/src/branding.rs", "rust/crates/okp-pairing/src/lib.rs",
             ".github/workflows/macos-player-preview.yml", ".forgejo/workflows/macos-pr-check.yml",
         ]
         skips = [
