@@ -234,24 +234,25 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
 
 - `scope` diffs the pull request against its merge base. When nothing the Mac build
   reads changed (the bridge's `MACOS_PATHS`: `macos/`, the macOS scripts, `brand/`,
-  the Cargo manifest and lock file, okp-ffi, okp-session, okp-mpv, okp-core and both
-  workflow files), the check passes at once.
+  the Cargo manifest and lock file, okp-ffi, okp-session, okp-mpv, okp-core, both
+  workflow files and the action that verifies a part), the check passes at once.
 - Otherwise `run` pushes the head commit to `mac-ci/pr-<number>-from-<base>` on the GitHub
   mirror. The base is the commit of Forgejo's `main` it stands on; the build tells a commit
   of `main` from a test build by it.
   That push starts `.github/workflows/macos-player-preview.yml`; no GitHub pull request
   is opened. The bridge waits up to 140 minutes (82 when started by hand), prints the
-  run link, fails unless the
-  run concluded `success` and its `ok-player-macos-arm64.zip` matches
-  `SHA256SUMS.txt`, prints the failing job's log tail when it did not, and deletes the
+  run link, fails unless the run's build job and aggregate job passed and its
+  `ok-player-macos-arm64.zip` matches `SHA256SUMS.txt`, prints the failing job's log tail when it did not, and deletes the
   branch. Before it looks for the ZIP, the check summary names the cause of a failed
   run: a hosted runner allocation failure (a job that GitHub never gave a runner and
   that ran no step, with or without GitHub's arm64 capacity notice), the bridge
   deadline, a failed build, test or verification step, or a failed artifact upload
-  after the build ran. When a missing runner is the only cause, the bridge has GitHub
+  after the build ran. The conclusion of the whole run does not decide: GitHub calls it
+  failed when a helper Mac never came, although the others did its work, and the bridge
+  cancels such a helper as soon as the aggregate job is done. When the build itself got no runner, the bridge has GitHub
   run the failed jobs again, up to five times while the time allows, and keeps the jobs that
   passed. Otherwise the check stays red until the same commit completes the build and
-  every verification shard in one run. Reading GitHub's notices needs **Checks** read
+  every part of the verification in one run. Reading GitHub's notices needs **Checks** read
   access (a classic `repo` token has it); without them, the bridge infers the
   allocation failure from the job. The GitHub run's aggregate job names the same cause
   in its summary and log before it downloads any artifact, and skips the build receipt
@@ -363,6 +364,16 @@ loads a library from outside the app or keeps a build rpath, or if the signature
 not verify. The bounded smoke runs as in the Forgejo workflow, but the step also fails
 unless the app wrote both window snapshots. The artifact carries the same files plus
 the generated fixture's SHA-256.
+
+The Mac that built the app then verifies it. The scenarios and negative controls are cut
+into six parts, and every Mac of the run claims one part after another until none is left
+(`.github/actions/verify-macos-part`). Up to two more Macs join when GitHub has them; one
+that comes late finds nothing to do and ends. A claim is an artifact whose name can exist
+only once in an attempt of the run, so no part runs twice. The build Mac deletes the built
+app, the runtime and the build tree first, and verifies the packaged ZIP as the helpers do.
+The aggregate job starts when the build Mac is done, waits only for parts a helper is still
+running, and fails if any scenario has no result, a wrong one or two. Rerunning the failed
+jobs repeats the parts that have no passed result for the same archive.
 
 ## Hosted scenario verification
 

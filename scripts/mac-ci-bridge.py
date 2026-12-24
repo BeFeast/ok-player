@@ -21,8 +21,10 @@ Environment:
                        changes) and read and cancel Actions runs on the mirror
   FORGEJO_TOKEN        Forgejo token, only for --forgejo-status
 
-The bridge never reports success unless the GitHub run concluded `success` and its
-build artifact holds the app archive with a matching SHA-256. Of a run that failed it
+The bridge never reports success unless the build job and the aggregate job of the GitHub
+run passed and the run's build artifact holds the app archive with a matching SHA-256. The
+aggregate job has checked the result of every scenario. The conclusion of the whole run is
+not asked for: it is red when GitHub had no Mac for a helper, whose work the others did. Of a run that failed it
 downloads the whole evidence instead. A failed, cancelled or
 timed-out run, or a run that never starts, is a failure. Before it looks for the
 artifact, the bridge names why a run failed (see `diagnose`): GitHub gave a job no
@@ -67,6 +69,7 @@ MACOS_PATHS = (
     "scripts/mac-ci-bridge.py",
     "scripts/verify",
     "scripts/verify-macos*",
+    ".github/actions/verify-macos-part/**",
     "brand/**",
     "rust/Cargo.toml",
     "rust/Cargo.lock",
@@ -88,29 +91,31 @@ NO_COMMIT = "0" * 40
 BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
 BUILD_JOB = "Build Apple Silicon app (GitHub-hosted)"
 AGGREGATE_JOB = "Aggregate macOS build and verification"
+# A job that only waits for the build, and the Macs that join the build Mac afterwards.
+GATE_JOB = "Wait for the built app"
+HELPER_JOB = "Help verify the app at 2×"
 # Timeout budgets for the GitHub-hosted workflow (.github/workflows/macos-player-preview.yml):
-#   build (50 min) + verify shards (30 min) + aggregate (10 min) = 90 min at most, and 15
-#   more: the shards need not start together, and a shard that waits for its Mac counts as
-#   active time while another one runs. The Forgejo workflow passes the 105 for the
-#   dedicated polling runner. A usual run needs about 55: 23 to 32 for the build, 22 to 28
-#   for the longest shard, under one to aggregate.
+#   The build Mac builds the app (23 to 38 minutes) and then verifies it. With two helpers
+#   that takes 27 to 33 minutes more, with none about 85, and its job may take 135. The
+#   Forgejo workflow passes the 135 for the dedicated polling runner.
 # Queue gaps while waiting for macos-26 runners do not count against the active budget,
 # but the hard wall-clock ceiling (82 min) keeps the run inside the 90 minutes a standard
 # Forgejo runner allows, with headroom for checkout and artifact collection. The dedicated
 # polling runner allows more; the Forgejo workflow passes its ceiling.
 # A run with zero job/step state changes for 55 min is cancelled as stalled. The whole
-# build is one step, so this has to be longer than the build job may take.
+# build is one step, and so is each part of the verification, so this has to be longer
+# than the limit of either.
 DEFAULT_ACTIVE_TIMEOUT_MINUTES = 75
 DEFAULT_MAX_TIMEOUT_MINUTES = 82
 DEFAULT_STALL_TIMEOUT_MINUTES = 55
 # GitHub gives up on a job that waited 15 minutes for a macos-26 runner. The bridge has
-# the failed jobs run again while what they still need fits: a verify shard, or the build
-# and the shards after it. The time is the real limit: on the polling runner it is enough
+# the failed jobs run again while what they still need fits: the build and the verification
+# after it, or less when the build passed. The time is the real limit: on the polling runner it is enough
 # to ask for the build for well over an hour. The count only stops a run that GitHub
 # refuses at once every time.
 MAX_ALLOCATION_RERUNS = 5
 SHARD_RERUN_MINUTES = 30
-BUILD_RERUN_MINUTES = 55
+BUILD_RERUN_MINUTES = 65
 QUEUED_STATUSES = ("queued", "waiting", "pending", "requested")
 # GitHub's own words on a job it could not place on a hosted runner, and the notice
 # it adds while macOS arm64 capacity is short.
@@ -162,6 +167,26 @@ def unallocated(job, annotations):
     return said or inferred, said, capacity
 
 
+def spare_helper(job, annotations):
+    """A helper that never got a Mac. The Macs that did have one take its parts."""
+    return str(job.get("name", "")).startswith(HELPER_JOB) and unallocated(job, annotations)[0]
+
+
+def aggregate_job(run, jobs):
+    """The finished aggregate job of the run's current attempt, or None."""
+    attempt = run.get("run_attempt") or 1
+    return next((job for job in jobs if job.get("name") == AGGREGATE_JOB
+                 and job.get("status") == "completed" and job.get("conclusion") in ("success", "failure")
+                 and (job.get("run_attempt") or 1) == attempt), None)
+
+
+def verified(run, jobs):
+    """Whether the app was built and the aggregate job found every scenario's result in order."""
+    aggregate = aggregate_job(run, jobs)
+    built = any(job.get("name") == BUILD_JOB and job.get("conclusion") == "success" for job in jobs)
+    return bool(aggregate and aggregate["conclusion"] == "success" and built)
+
+
 def diagnose(jobs, annotations, sha, deadline=False, deadline_reason=None):
     """Classify a failed run from its jobs and their check-run annotations."""
     retry = (f"The check stays failed until {head_label(sha)} completes the build and every "
@@ -180,6 +205,10 @@ def diagnose(jobs, annotations, sha, deadline=False, deadline_reason=None):
 
     allocation, uploads, application, aggregate_failed = [], [], [], False
     for job in jobs:
+        # Neither is a cause: one job only waits for the build, and a helper without a Mac
+        # leaves its parts to the others.
+        if job.get("name") == GATE_JOB or spare_helper(job, annotations):
+            continue
         missing, said, capacity = unallocated(job, annotations)
         if missing:
             allocation.append((job, said, capacity))
@@ -277,7 +306,13 @@ def last_built(github, repo, ref, head):
     # The branch is `ref`, or `ref` with the base commit that `with_base` adds.
     branch = re.compile(re.escape(ref) + r"(-from-[0-9a-f]{40})?")
     built = {sha for name, sha in github.passed_runs() if branch.fullmatch(name)}
-    return next((sha for sha in history.stdout.split() if sha in built), None)
+    # GitHub calls a run red when a helper got no Mac, although every check passed.
+    red = {}
+    for run in github.red_runs():
+        if branch.fullmatch(run.get("head_branch") or ""):
+            red.setdefault(run.get("head_sha"), []).append(run)
+    return next((sha for sha in history.stdout.split() if sha in built
+                 or any(verified(run, github.jobs(run["id"])) for run in red.get(sha, ()))), None)
 
 
 def scope(args):
@@ -377,6 +412,13 @@ class GitHub:
             yield from ((run.get("head_branch") or "", run.get("head_sha")) for run in runs)
             if len(runs) < 100:
                 return
+
+    def red_runs(self):
+        """The newest finished bridge runs that GitHub does not call passed."""
+        found = self._json("GET", f"actions/workflows/{Path(WORKFLOW_PATH).name}/runs"
+                                  "?event=push&status=completed&per_page=100")
+        return [run for run in found.get("workflow_runs", [])
+                if run.get("conclusion") in ("cancelled", "failure")]
 
     def runs(self, ref, sha):
         # Filtered here, not by GitHub: its filtered lists come from an index that has
@@ -488,7 +530,8 @@ def jobs_progress_fingerprint(jobs):
 
 def has_active_job(run, jobs):
     """True when at least one job is actively executing rather than waiting in queue."""
-    statuses = [job.get("status") for job in jobs if job.get("status") is not None]
+    statuses = [job.get("status") for job in jobs
+                if job.get("status") is not None and job.get("name") != GATE_JOB]
     if statuses:
         return any(status == "in_progress" for status in statuses)
     return run.get("status") not in QUEUED_STATUSES
@@ -611,14 +654,20 @@ class Bridge:
                     )
                 completed = run.get("status") == "completed"
                 conclusion = run.get("conclusion") if completed else "timed out (bridge deadline)"
-                passed = conclusion == "success"
+                passed = completed and conclusion == "success"
                 diagnosis, jobs = None, []
                 if not passed:
                     # Read the jobs before cancelling and before looking for the artifact:
                     # a job that never got a runner explains a missing ZIP.
                     jobs = self._jobs(run_id)
-                    diagnosis = diagnose(jobs, self._annotations(jobs), sha,
-                                         deadline=not completed, deadline_reason=deadline_reason)
+                    if verified(run, jobs):
+                        passed, conclusion = True, "success (every check is done; not every Mac was needed)"
+                    else:
+                        if not completed and deadline_reason is None:
+                            conclusion = "failure"
+                        diagnosis = diagnose(jobs, self._annotations(jobs), sha,
+                                             deadline=deadline_reason is not None,
+                                             deadline_reason=deadline_reason)
                 left = wall_clock - (self.clock() - started)
                 if (diagnosis and diagnosis.kind == "runner_allocation"
                         and reruns < MAX_ALLOCATION_RERUNS
@@ -641,7 +690,7 @@ class Bridge:
             if not completed:
                 self._cancel(run_id)
                 finished = True
-            if diagnosis and completed:
+            if diagnosis and deadline_reason is None:
                 self._print_failure(jobs, diagnosis.quiet_jobs)
             app_ok, lines = self._collect(run, download_dir, diagnosis, expected_sha=sha, passed=passed)
             report += lines
@@ -742,6 +791,7 @@ class Bridge:
         last_fingerprint = None
         last_state = None
         last_summary = None
+        settled_polls, told_to_end = 0, False
 
         while True:
             now = self.clock()
@@ -755,6 +805,20 @@ class Bridge:
                 return run, None
 
             jobs = self._poll_jobs(run["id"])
+            aggregate = aggregate_job(run, jobs or [])
+            if aggregate:
+                # The verdict is there. What is left is a helper that ends in a moment, or one
+                # that would wait up to 20 minutes for a Mac to find nothing to do.
+                settled_polls += 1
+                waiting = any(job.get("status") in QUEUED_STATUSES for job in jobs)
+                if (waiting or settled_polls > 2) and verified(run, jobs):
+                    return run, None
+                if settled_polls > 10:
+                    return run, None
+                if (waiting or settled_polls > 2) and not told_to_end:
+                    # Red already. GitHub reruns failed jobs only once the run has ended.
+                    self._cancel(run["id"])
+                    told_to_end = True
             if jobs is not None:
                 if has_active_job(run, jobs):
                     active_elapsed += dt
