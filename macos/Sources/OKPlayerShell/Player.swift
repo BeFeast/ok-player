@@ -1042,7 +1042,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Drop the previous playback readout here. A later notice in
             // the batch that restores the browser belongs to the new page.
             if statusLayer.toast.content?.revealPath == nil { statusLayer.toast.dismiss() }
-            let closeWindow = navigation.externalLaunch && !navigation.inCorner
+            let closeWindow = navigation.closesWindowAtEnd(unsavedEdit: settings.window?.hasUnsavedEdit == true)
             let result = client.dispatch(.close)
             if case .accepted = result {
                 if closeWindow { window.close() }
