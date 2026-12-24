@@ -379,11 +379,22 @@ fn version(source: &Value) -> Option<Version<'_>> {
     })
 }
 
+/// The edition a play request asks for.
+#[derive(Clone, Copy)]
+pub(super) enum Wanted<'a> {
+    /// The only one there is, or a list to choose from.
+    Any,
+    Version(&'a str),
+    /// The one a place was kept in, by its revision. When the server no longer
+    /// has it, this is the same as `Any`.
+    Kept(&'a str),
+}
+
 pub(super) fn prepare(
     server: &Arc<Server>,
     id: &str,
     row: &Value,
-    choice: Option<&str>,
+    wanted: Wanted<'_>,
     selection: Option<&options::Selection>,
     handoff: &mut Option<Handoff>,
     viewing: &mut super::viewing::Viewing,
@@ -400,6 +411,18 @@ pub(super) fn prepare(
     }
     // UserData is item-wide. Never assume the same timeline across editions.
     let multiple = sources.len() > 1;
+    let kept = match wanted {
+        Wanted::Kept(edition) => sources
+            .iter()
+            .filter(|source| options::revision(source, multiple) == edition)
+            .find_map(|source| versions.iter().find(|v| source["Id"] == v.id))
+            .map(|v| v.id),
+        _ => None,
+    };
+    let choice = match wanted {
+        Wanted::Version(id) => Some(id),
+        _ => kept,
+    };
     let selected = match choice {
         Some(id) => versions
             .iter()
@@ -456,6 +479,9 @@ pub(super) fn prepare(
         selected.container
     );
     let mut reply = json!({"stream":location, "canResume":!multiple && (choice.is_none() || selection.is_some())});
+    if let Some(id) = kept {
+        reply["version"] = id.into();
+    }
     let original = super::viewing::Original {
         item,
         row,

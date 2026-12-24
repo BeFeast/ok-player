@@ -172,9 +172,10 @@ public sealed partial class JellyfinService(
     public async Task<JellyfinPlayResult> PlayAsync(JellyfinVideo video, string? version = null)
     {
         JellyfinPlayReply reply;
+        string? edition = video.Edition;
         try
         {
-            reply = await AskAsync(JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+            reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
         }
         catch (JellyfinException e) when (e.Message == JellyfinRequests.Refused)
         {
@@ -182,7 +183,7 @@ public sealed partial class JellyfinService(
             var found = (await SearchAsync(video.Title)).FirstOrDefault(listed => listed.Id == video.Id)
                 ?? throw new JellyfinException(JellyfinFailureKind.Failed, "This title is not in your Jellyfin libraries any more.");
             video = found;
-            reply = await AskAsync(JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+            reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
         }
         if (reply.Versions is { Count: > 0 } versions)
             return new JellyfinPlayResult(null, versions);
@@ -192,7 +193,7 @@ public sealed partial class JellyfinService(
         return new JellyfinPlayResult(
             new JellyfinPlayback(reply.Stream!, video.Title, reply.ResumeAt ?? (reply.CanResume ? video.Position : 0))
             {
-                Video = video, Version = version,
+                Video = video, Version = version ?? reply.Version,
             }, []);
     }
 

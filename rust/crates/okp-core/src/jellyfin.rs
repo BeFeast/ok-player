@@ -236,6 +236,8 @@ enum Action {
         selection: Option<direct::options::Selection>,
         id: String,
         version: Option<String>,
+        /// The `edition` of the listed row, to go on where its place was kept.
+        edition: Option<String>,
     },
     Logout,
 }
@@ -712,7 +714,7 @@ impl Jellyfin {
                             server,
                             &id,
                             &entry.row,
-                            Some(&entry.version),
+                            direct::Wanted::Version(&entry.version),
                             Some(&entry.selection),
                             &mut self.handoff,
                             &mut self.viewing,
@@ -894,15 +896,21 @@ impl Jellyfin {
                     Action::Play {
                         id,
                         version,
+                        edition,
                         selection,
                         allow_copy,
                     } => {
                         let row = self.catalogue.row(&id)?;
+                        let wanted = match (&version, &edition) {
+                            (Some(version), _) => direct::Wanted::Version(version),
+                            (None, Some(edition)) => direct::Wanted::Kept(edition),
+                            (None, None) => direct::Wanted::Any,
+                        };
                         let result = direct::prepare(
                             server,
                             &id,
                             row,
-                            version.as_deref(),
+                            wanted,
                             selection.as_ref(),
                             &mut self.handoff,
                             &mut self.viewing,

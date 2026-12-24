@@ -504,7 +504,7 @@ fn reopen(location: &str) -> Option<Pending> {
             &server,
             &pin.item.simple().to_string(),
             &row,
-            Some(&pin.edition),
+            Wanted::Version(&pin.edition),
             None,
             &mut handoff,
             &mut Default::default(),

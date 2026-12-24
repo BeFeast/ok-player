@@ -1222,6 +1222,26 @@ from its `history.json`. Shelf dismissals apply to a movie or series,
 history dismissals to one item. An old server Resume row cannot undo a
 dismissal. Undo or a newer viewing can bring the title back.
 
+Replies to browse requests for `resume` and `recent`, and to `history`,
+carry `home` with two lists: `continuing`, newest first, and `recent`. The
+newest mark of a title decides, whether it was made here or on the server.
+A title with several editions (`multiple`) follows these rules:
+
+- A place kept on this computer belongs to one edition. The row has that
+  place, its `duration` and an opaque `edition`. To go on there, send
+  `play {id, edition}` with the value from the row. The reply has the
+  `version` it found and `resumeAt`. If the server no longer has that
+  edition, the reply is the usual list of `versions`.
+- The server keeps one mark for all editions. A title that only the server
+  knows, or that was watched elsewhere later, is listed in `continuing`
+  without `edition`. Its `position` is the server's mark for the title as a
+  whole. Never name an edition for it or offer to resume there: send `play`
+  without `edition` and let the viewer choose. The chosen edition starts at
+  the place kept here for that very edition, or at the beginning.
+- A title that was watched to the end here is not in `continuing`. In
+  `recent` it is `played` and has no place, whatever older mark the server
+  still has.
+
 Optional `viewing.cache_directory` enables a separate cache of primary JPEG
 thumbnails (up to 128 MiB and 2,048 files). Each lookup requires a current
 catalogue grant, a verified profile, and a matching server, account, item and
@@ -1339,6 +1359,8 @@ then repeat `play` with the chosen `version` ID. The client checks the
 version against fresh metadata. A matching local edition can return its
 own `resumeAt` in seconds. Without that evidence multiple editions start
 at zero because the catalogue position is shared by the whole item.
+`play` also accepts the `edition` of a listed row in place of a `version`,
+see the Home rules above. A `version` wins when both are sent.
 
 Pass the returned `stream` to the normal session `open` as a URL within
 60 seconds. Prefer the verified `resumeAt`. Use the catalogue position in

@@ -17,7 +17,7 @@ extension JellyfinTitle {
         return [first, lengthLabel, genres?.prefix(2).joined(separator: " / ") ?? ""]
             .filter { !$0.isEmpty }.joined(separator: "   ·   ")
     }
-    var playLabel: String { multiple == true ? "Choose version" : (localStart > 0 ? "Resume" : "Play") }
+    var playLabel: String { multiple == true && edition == nil ? "Choose version" : (localStart > 0 ? "Resume" : "Play") }
 }
 
 extension JellyfinView {
@@ -251,7 +251,7 @@ extension JellyfinView {
             VStack(alignment: .leading, spacing: compact ? 9 : 12) {
                 HStack(spacing: 6) {
                     if item.favorite == true { Image(systemName: "heart.fill") }
-                    Text(detail ? item.kind.uppercased() : (item.localStart > 0 ? "PICK UP WHERE YOU LEFT OFF" : "RECENTLY ADDED"))
+                    Text(detail ? item.kind.uppercased() : (library.continuing.contains(item) ? "PICK UP WHERE YOU LEFT OFF" : "RECENTLY ADDED"))
                         .tracking(1.6)
                 }.font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
                 Text(item.title).font(.system(size: compact ? 25 : min(44, width * 0.04), weight: .bold))

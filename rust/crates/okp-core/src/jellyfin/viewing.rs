@@ -362,6 +362,9 @@ impl store::Profile {
             item["progress"] = (local.position / local.duration).clamp(0.0, 1.0).into();
             item["previewFrom"] = local.preview.into();
             item["device"] = "Mac".into();
+            if item["multiple"] == true && !local.finished {
+                item["edition"] = local.revision.as_str().into();
+            }
         } else if item["multiple"] == true {
             // UserData cannot identify the edition to which this point belongs.
             item["position"] = 0.0.into();

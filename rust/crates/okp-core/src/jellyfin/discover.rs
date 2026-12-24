@@ -611,14 +611,21 @@ impl Catalogue {
     /// History has already reconciled this profile's marks with DatePlayed.
     /// Keep Resume as a fallback for servers that omit dates. Resolve each
     /// ID before filtering so a completion supersedes a stale resume point.
+    ///
+    /// The server keeps one mark for all editions of a title. Such a title is
+    /// listed too, but only a place kept here carries its `edition`. History
+    /// has blanked the server's mark for it, so Resume speaks for the server.
     pub(super) fn home(&self, viewing: &Viewing) -> Value {
         let hides = viewing.home_dismissals().unwrap_or_default();
         let hidden = |row: &Value| dismissed(&hides, row);
         let mut candidates: Vec<_> = self
             .rows(Shelf::History)
             .iter()
+            .filter(|row| {
+                row["nextEpisode"] != true
+                    && (row["multiple"] != true || kept_here(row) || row["played"] == true)
+            })
             .chain(self.rows(Shelf::Resume))
-            .filter(|row| row["nextEpisode"] != true)
             .collect();
         candidates.sort_by_key(|row| Reverse(row["lastPlayed"].as_u64()));
         let mut latest = HashMap::new();
@@ -649,7 +656,6 @@ impl Catalogue {
             let work = identity.get("movieKey").unwrap_or(id);
             if (works.len() < super::PAGE_SIZE || works.contains(work))
                 && !hidden(row)
-                && row["multiple"] != true
                 && Filter::Started.matches(row)
             {
                 works.insert(work);
@@ -683,7 +689,7 @@ impl Catalogue {
                 let badge = latest
                     .get(&row["id"])
                     .copied()
-                    .filter(|item| item["kind"] == row["kind"] && item["multiple"] != true);
+                    .filter(|item| item["kind"] == row["kind"]);
                 let mut title = with_badge(row, badge).into_owned();
                 if hidden(&title) {
                     return None;
@@ -994,22 +1000,36 @@ fn strip_routes(title: &mut Value) {
     }
 }
 
+/// Whether this History row shows a place kept on this computer.
+fn kept_here(row: &Value) -> bool {
+    row["device"].is_string()
+}
+
 /// Keep the original catalogue metadata and authorization. A fresher history
 /// observation changes only the displayed badge and eligibility for filters.
+/// A title with several editions takes only a mark that was made here.
 fn with_badge<'a>(row: &'a Value, history: Option<&Value>) -> Cow<'a, Value> {
     let Some(history) = history else {
         return Cow::Borrowed(row);
     };
     let runtime = |item: &Value| item["duration"].as_f64().unwrap_or_default();
-    if row["multiple"] == true
-        || history["lastPlayed"].as_u64() < row["lastPlayed"].as_u64()
-        || (runtime(history) - runtime(row)).abs() > 2.0
-    {
+    let editions = row["multiple"] == true || history["multiple"] == true;
+    let comparable = if editions {
+        row["multiple"] == history["multiple"] && kept_here(history)
+    } else {
+        (runtime(history) - runtime(row)).abs() <= 2.0
+    };
+    if !comparable || history["lastPlayed"].as_u64() < row["lastPlayed"].as_u64() {
         return Cow::Borrowed(row);
     }
     let mut projected = row.clone();
     for key in ["played", "position", "progress", "lastPlayed"] {
         projected[key] = history[key].clone();
+    }
+    if let Some(edition) = history.get("edition") {
+        // The place is measured in the edition it belongs to.
+        projected["edition"] = edition.clone();
+        projected["duration"] = history["duration"].clone();
     }
     Cow::Owned(projected)
 }
