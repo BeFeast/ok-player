@@ -315,12 +315,13 @@ function Wait-Focus([string]$Name, [double]$Seconds = 5) {
   catch { $focus = Get-Focus; throw "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on '$Name'." }
 }
 
-$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23 }
+$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23 }
+$Extended = 0x5D, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23
 function Send-Key([string]$Chord) {
   $keys = @($Chord -split '\+' | ForEach-Object { $Codes.ContainsKey($_) ? $Codes[$_] : [int][char]$_.ToUpperInvariant() })
-  foreach ($key in $keys) { [Desk]::Key($key, $false, $key -in 0x5D, 0x28, 0x26, 0x24, 0x23) }
+  foreach ($key in $keys) { [Desk]::Key($key, $false, $key -in $Extended) }
   [array]::Reverse($keys)
-  foreach ($key in $keys) { [Desk]::Key($key, $true, $key -in 0x5D, 0x28, 0x26, 0x24, 0x23) }
+  foreach ($key in $keys) { [Desk]::Key($key, $true, $key -in $Extended) }
   Start-Sleep -Milliseconds 200
 }
 
@@ -679,7 +680,7 @@ Scenario 'show-in-history' {
   }
   Write-Nameless 'History' $MainWindow
   Step 'a file that is gone can be found or removed' {
-    Press (Find 'Missing 1' 'Button')
+    Press (Find 'Show missing 1' 'Button')
     Find 'Find Moved Away' 'Button' | Out-Null
     Save-Picture 'missing as a grid'
     Press (Find 'Show as list' 'Button')
@@ -687,12 +688,164 @@ Scenario 'show-in-history' {
     Save-Picture 'missing as a list'
   }
   Step 'History in a narrow window' {
-    Press (Find 'All' 'Button')
+    Press (Find 'Show all' 'Button')
     Set-Size $MainWindow 760 700
     Save-Picture 'History 760x700 as a list'
     Press (Find 'Show as grid' 'Button')
     Start-Sleep -Milliseconds 500
     Save-Picture 'History 760x700 as a grid'
+  }
+}
+
+# The filter that is on, as a screen reader hears it.
+function Get-Filter {
+  (Find-All 'Show *' 'Button' $MainWindow | Where-Object { $_.Current.ItemStatus -eq 'Selected' -and $_.Current.Name -notmatch '^Show as' } |
+    ForEach-Object { $_.Current.Name }) -join ', '
+}
+
+function Set-Search([string]$Text) {
+  $box = Wait-For 'the search box of History' { Find-All '' 'Edit' $MainWindow | Select-Object -First 1 }
+  $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
+  Start-Sleep -Milliseconds 500
+}
+
+$Filters = 'Show all', 'Show videos', 'Show YouTube', 'Show audio', 'Show finished', 'Show missing 1'
+
+Scenario 'history-filters' {
+  New-Profile
+  Start-Player
+  Press (Find 'History' 'Button')
+  Step 'the filters are there, and all is listed' {
+    foreach ($name in $Filters) { Find $name 'Button' | Out-Null }
+    Assert ((Get-Filter) -eq 'Show all') "The filter that is on: '$(Get-Filter)'."
+    Save-Picture 'filters'
+  }
+  Step 'Left and Right go from filter to filter, and Space chooses' {
+    (Find 'Show all' 'Button').SetFocus()
+    foreach ($name in $Filters | Select-Object -Skip 1) { Send-Key 'Right'; Wait-Focus $name 2 }
+    Send-Key 'Right'; Wait-Focus 'Show missing 1' 2
+    Send-Key 'Left'; Wait-Focus 'Show finished' 2
+    Save-Picture 'the focus on a filter'
+    Assert ((Get-Filter) -eq 'Show all') 'An arrow alone has chosen a filter.'
+    Send-Key 'Space'
+    Wait-For 'Finished to be on' { (Get-Filter) -eq 'Show finished' } 3 | Out-Null
+    Find "More, $($Films[3])" 'Button' | Out-Null
+    Assert (-not (Test-Shown "More, $($Films[0])" 'Button')) 'A film that is not finished is listed.'
+    Save-Picture 'Finished'
+  }
+  Step 'YouTube lists the online video alone' {
+    Press (Find 'Show YouTube' 'Button')
+    Wait-For 'one entry' { @(Find-All 'More, *' 'Button' $MainWindow).Count -eq 1 } 5 | Out-Null
+    Find 'More, A walk by the sea' 'Button' | Out-Null
+    Save-Picture 'YouTube'
+  }
+  Step 'a filter without entries says so and leads back' {
+    Press (Find 'Show audio' 'Button')
+    Find 'No audio' 'Text' | Out-Null
+    Save-Picture 'No audio'
+    Press (Find-All 'Show all' 'Button' | Select-Object -Last 1)
+    Wait-For 'All to be on' { (Get-Filter) -eq 'Show all' } 3 | Out-Null
+    Wait-Focus 'Show all'
+  }
+  Step 'the search looks at the whole path' {
+    Set-Search 'UI check\Films'
+    Find '* results' 'Text' | Out-Null
+    Save-Picture 'search by the path'
+    Assert (-not (Test-Shown 'More, A walk by the sea' 'Button')) 'The online video is not in that folder.'
+  }
+  Step 'a search without results can be cleared, under a filter as well' {
+    Press (Find 'Show finished' 'Button')
+    Set-Search 'nothing like this'
+    Find 'No matches' 'Text' | Out-Null
+    Save-Picture 'No matches under a filter'
+    Find 'Show all' 'Button' | Out-Null
+    Press (Find-All 'Clear search' 'Button' | Select-Object -Last 1)
+    Find "More, $($Films[3])" 'Button' | Out-Null
+    Assert ((Get-Filter) -eq 'Show finished') 'The filter went with the search.'
+  }
+  Step 'the filters in a narrow window' {
+    Press (Find 'Show all' 'Button')
+    Set-Size $MainWindow 760 700
+    Save-Picture 'filters 760x700'
+    Set-Size $MainWindow 500 700
+    Save-Picture 'filters 500x700'
+    foreach ($name in $Filters) { Assert (-not (Find $name 'Button').Current.IsOffscreen) "'$name' cannot be seen." }
+  }
+  Stop-Player
+  New-Profile
+  $access = 'HKCU:\Software\Microsoft\Accessibility'
+  if (-not (Test-Path $access)) { New-Item $access | Out-Null }
+  Set-ItemProperty $access TextScaleFactor 200 -Type DWord
+  try {
+    Start-Player
+    Step 'Home and the filters with text twice as large' {
+      Save-Picture 'Home with large text'
+      Press (Find 'History' 'Button')
+      Find 'Show missing 1' 'Button' | Out-Null
+      Save-Picture 'filters with large text'
+      Set-Size $MainWindow 760 700
+      Save-Picture 'filters with large text 760x700'
+      foreach ($name in $Filters) { Assert (-not (Find $name 'Button').Current.IsOffscreen) "'$name' cannot be seen." }
+    }
+  } finally { Remove-ItemProperty $access TextScaleFactor }
+}
+
+Scenario 'history-trash' {
+  New-Profile
+  Start-Player
+  $name = $Films[1]
+  $film = Get-FilmPath $name
+  $beside = [IO.Path]::ChangeExtension($film, '.srt')
+  Set-Content $beside 'subtitles'
+  Press (Find 'History' 'Button')
+  $ask = {
+    $more = Find "More, $name" 'Button'
+    $more.SetFocus()
+    Press $more
+    Press (Find 'Move to Trash…' 'MenuItem')
+    Find "Move “$name.mkv” to Trash?" '' | Out-Null
+  }
+  Step 'an online video has no Move to Trash' {
+    Press (Find 'More, A walk by the sea' 'Button')
+    Find 'Remove from history' 'MenuItem' | Out-Null
+    Assert (-not (Test-Shown 'Move to Trash…' 'MenuItem')) 'It is offered.'
+    Close-Menu
+  }
+  Step 'Move to Trash asks first, and Enter means Cancel' {
+    & $ask
+    Wait-Focus 'Cancel'
+    Save-Picture 'Move to Trash'
+    Save-Tree 'Move to Trash'
+    Send-Key 'Enter'
+    Wait-Gone 'Cancel' 'Button'
+    Assert (Test-Path $film) 'The film is gone.'
+    Find "More, $name" 'Button' | Out-Null
+  }
+  Step 'the question in a narrow window' {
+    Set-Size $MainWindow 760 700
+    & $ask
+    Save-Picture 'Move to Trash 760x700'
+    Send-Key 'Esc'
+    Wait-Gone 'Cancel' 'Button'
+    Assert (Test-Path $film) 'The film is gone.'
+  }
+  Step 'Move to Trash moves the film and drops its entry' {
+    & $ask
+    Press (Find 'Move to Trash' 'Button')
+    Find 'Moved to Trash and removed from history' 'Text' | Out-Null
+    Save-Picture 'after Move to Trash'
+    Wait-Gone "More, $name" 'Button'
+    Assert (-not (Test-Path $film)) 'The film is still in its folder.'
+    Assert (Test-Path $beside) 'The subtitles beside it are gone.'
+    Wait-For 'the entry to leave history.json' { -not (Read-History).ContainsKey($film) } 5 | Out-Null
+  }
+  Step 'the film can be restored from the Recycle Bin' {
+    $folder = Split-Path $film
+    $item = (New-Object -ComObject Shell.Application).NameSpace(10).Items() | Where-Object {
+      $_.ExtendedProperty('System.Recycle.DeletedFrom') -eq $folder -and $_.Name -like "$name*" } | Select-Object -First 1
+    Assert $item 'The Recycle Bin does not list it.'
+    $item.InvokeVerb('undelete')
+    Wait-For 'the film to come back' { Test-Path $film } 10 | Out-Null
   }
 }
 

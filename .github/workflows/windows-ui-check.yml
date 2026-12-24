@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - 'win-ui/**'
+      - '!win-ui/trash**'
 
 permissions:
   contents: read
@@ -93,6 +94,7 @@ jobs:
           - { name: home, scenarios: "'first-run', 'home-menu'" }
           - { name: remove, scenarios: "'home-remove', 'save-video'" }
           - { name: history, scenarios: "'show-in-history', 'second-start', 'lyrics'" }
+          - { name: filters, scenarios: "'history-filters', 'history-trash'" }
           - { name: light, scenarios: "'windows-light'" }
           - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
     steps:
