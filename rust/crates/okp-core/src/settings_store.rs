@@ -581,11 +581,25 @@ impl SettingsStore {
         HistoryRetention::from_days(self.data.privacy.history_retention_days)
     }
 
+    /// Off while the viewer's choice is not known: nothing is stored for a default.
     pub fn replay_cache_enabled(&self) -> bool {
-        self.data.online_video.replay_cache_enabled
+        self.data.online_video.replay_cache_enabled && self.knows("replay_cache_enabled")
     }
 
+    /// Whether this setting of online video is the viewer's, or the default of a good file.
+    fn knows(&self, name: &str) -> bool {
+        self.problem.is_none()
+            || self
+                .chosen
+                .iter()
+                .any(|path| *path == ["online_video", name])
+    }
+
+    /// The largest limit while the viewer's own is not known: nothing is deleted for a default.
     pub fn replay_cache_max_bytes(&self) -> u64 {
+        if !self.knows("replay_cache_max_bytes") {
+            return crate::replay_cache::MAX_REPLAY_CACHE_CAPACITY_BYTES;
+        }
         self.data
             .online_video
             .replay_cache_max_bytes
@@ -919,6 +933,12 @@ impl SettingsStore {
     pub fn set_replay_cache_enabled(&mut self, enabled: bool) {
         if self.replay_cache_enabled() != enabled {
             self.data.online_video.replay_cache_enabled = enabled;
+            // It may be the default already, and is a choice now.
+            self.chosen.insert(
+                ["online_video", "replay_cache_enabled"]
+                    .map(str::to_owned)
+                    .into(),
+            );
             self.dirty = true;
         }
     }
@@ -1092,8 +1112,18 @@ impl SettingsStore {
         Ok(text(self) == shown)
     }
 
-    /// Take the result of one of the `edit_*_at` functions.
+    /// Take the result of one of the `edit_*_at` functions. Changes that could not be written
+    /// until now join it; they are never of the setting that was just edited.
     pub fn adopt(&mut self, updated: Self) {
+        let ours = serde_json::to_value(&self.data).unwrap_or_default();
+        note_changes(&self.seen, &ours, &mut Vec::new(), &mut self.chosen);
+        if !self.chosen.is_empty() {
+            self.seen = ours;
+            if let Err(error) = self.refresh() {
+                eprintln!("Failed to save the earlier changes of settings: {error}");
+            }
+            return;
+        }
         let late = match self.problem {
             Some(_) => Some(updated.data.clone()),
             None => self.late.take(),
@@ -1126,15 +1156,17 @@ impl SettingsStore {
     }
 
     /// The path for one of the `edit_*_at` functions. They refuse a damaged file, so one that was
-    /// damaged when this store was opened is copied and written anew first.
+    /// damaged when this store was opened is copied and written anew first. So is one that went
+    /// away since, for they would begin with the defaults.
     pub fn path_for_edit(&mut self) -> PathBuf {
         match (self.problem, read_document(&self.path)) {
-            (Some(_), Ok(Found::Missing)) => self.problem = None,
-            (Some(FileProblem::Damaged), Ok(Found::Damaged)) => {
+            // A first start, unless there are settings that the file had until now.
+            (_, Ok(Found::Missing)) if self.data == Settings::default() => self.problem = None,
+            (_, Ok(Found::Missing)) | (Some(FileProblem::Damaged), Ok(Found::Damaged)) => {
                 match Self::write_document(&self.path, &self.data) {
                     Ok(()) => self.problem = None,
                     // The edit that follows is refused, and the viewer is told so.
-                    Err(error) => eprintln!("Failed to replace the damaged settings: {error}"),
+                    Err(error) => eprintln!("Failed to write the settings anew: {error}"),
                 }
             }
             _ => {}
@@ -1221,6 +1253,9 @@ impl SettingsStore {
             if raw.get("version").is_some() {
                 // Keep all other sections and members of the canonical document.
                 raw["version"] = data.version.into();
+                if !raw["appearance"].is_object() {
+                    raw["appearance"] = serde_json::json!({});
+                }
                 raw["appearance"]["theme"] = theme.as_setting().into();
                 Self::write_document(&path, &raw)?;
             } else {

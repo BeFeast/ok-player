@@ -382,3 +382,85 @@ fn an_edit_that_is_saved_is_not_written_again_over_a_later_one() {
         assert_eq!(saved.brightness(), 20.0);
     }
 }
+
+#[test]
+fn a_theme_can_be_chosen_although_the_section_has_another_type() {
+    for odd in [json!("Dark"), json!(3), json!([1])] {
+        let mut document = viewers_own();
+        document["appearance"] = odd;
+        let profile = Profile::with(&document.to_string());
+        SettingsStore::edit_appearance_at(profile.path.clone(), AppearanceTheme::Dark).unwrap();
+        document["appearance"] = json!({ "theme": "Dark" });
+        assert_eq!(profile.document(), document);
+    }
+}
+
+#[test]
+fn an_edit_of_one_section_takes_the_waiting_changes_along() {
+    let profile = Profile::unreadable();
+    let mut store = profile.open();
+    store.set_volume(50.0);
+    assert!(store.save().is_err());
+    store.set_shuffle_enabled(true); // not tried to be saved yet
+    profile.becomes_readable(&viewers_own());
+
+    let edit = AudioSettingsEdit::Normalization(true);
+    let edited = SettingsStore::edit_audio_at(store.path_for_edit(), edit).unwrap();
+    store.adopt(edited);
+    for saved in [&store, &profile.open()] {
+        assert!(saved.audio_normalization_enabled());
+        assert_eq!(saved.volume(), 50.0);
+        assert!(saved.shuffle_enabled());
+        assert_eq!(saved.raw_keybindings_config(), SHORTCUTS);
+    }
+    assert!(store.ensure_karaoke_service_seen().is_err());
+}
+
+#[test]
+fn an_edit_after_the_file_went_away_keeps_the_settings() {
+    let profile = Profile::with(&viewers_own().to_string());
+    let mut store = profile.open();
+    fs::remove_file(&profile.path).unwrap();
+    let path = store.path_for_edit();
+    let edited = SettingsStore::edit_appearance_at(path, AppearanceTheme::Dark).unwrap();
+    store.adopt(edited.0);
+    for saved in [&store, &profile.open()] {
+        assert_eq!(saved.appearance_theme(), AppearanceTheme::Dark);
+        assert_eq!(saved.raw_keybindings_config(), SHORTCUTS);
+        assert_eq!(saved.volume(), 30.0);
+    }
+
+    let fresh = Profile::empty();
+    fresh.open().path_for_edit();
+    assert!(!fresh.path.exists(), "a first start writes nothing");
+}
+
+#[test]
+fn no_video_is_stored_or_removed_for_a_default_the_viewer_did_not_choose() {
+    use crate::replay_cache::MAX_REPLAY_CACHE_CAPACITY_BYTES;
+    assert!(Profile::empty().open().replay_cache_enabled());
+    assert!(!Profile::with("{ half").open().replay_cache_enabled());
+    let profile = Profile::unreadable();
+    let mut store = profile.open();
+    assert!(!store.replay_cache_enabled());
+    assert_eq!(
+        store.replay_cache_max_bytes(),
+        MAX_REPLAY_CACHE_CAPACITY_BYTES
+    );
+
+    let mut document = viewers_own();
+    document["online_video"] = json!({ "replay_cache_enabled": false });
+    profile.becomes_readable(&document);
+    store.refresh().unwrap();
+    assert!(!store.replay_cache_enabled());
+
+    // Turned on by the viewer meanwhile, it is on.
+    let profile = Profile::unreadable();
+    let mut store = profile.open();
+    store.set_replay_cache_enabled(true);
+    assert!(store.save().is_err());
+    assert!(store.replay_cache_enabled());
+    profile.becomes_readable(&document);
+    store.save().unwrap();
+    assert!(profile.open().replay_cache_enabled());
+}
