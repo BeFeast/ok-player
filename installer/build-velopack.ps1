@@ -77,6 +77,7 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
 foreach ($name in @('okp_ffi.dll', 'ffmpeg.exe', 'yt-dlp.exe', 'deno.exe')) {
   if (-not (Test-Path (Join-Path $publishDir $name))) { throw "The publish output has no $name." }
 }
+& (Join-Path $PSScriptRoot '..\scripts\fetch-ffmpeg.ps1') -Verify (Join-Path $publishDir 'ffmpeg.exe')
 
 # GPLv3 §4 and LGPLv3 §4(b). Both texts get a .txt extension because a bare
 # extensionless file opens in nothing on Windows.
