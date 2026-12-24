@@ -48,8 +48,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-natives.ps1
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # The core takes most of the time and changes seldom.
+      - name: Take or keep the shared Rust core
+        id: core
         if: steps.app.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: native/okp-ffi
+          key: ui-check-core-${{ hashFiles('rust/**', 'scripts/build-windows-ffi.ps1') }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        if: steps.app.outputs.cache-hit != 'true' && steps.core.outputs.cache-hit != 'true'
         with:
           toolchain: 1.98.1
           target: x86_64-pc-windows-msvc
@@ -57,7 +66,7 @@ jobs:
           rustflags: ''
 
       - name: Build the shared Rust core (okp_ffi.dll)
-        if: steps.app.outputs.cache-hit != 'true'
+        if: steps.app.outputs.cache-hit != 'true' && steps.core.outputs.cache-hit != 'true'
         shell: pwsh
         run: ./scripts/build-windows-ffi.ps1
 
