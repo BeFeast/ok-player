@@ -188,9 +188,11 @@ was removed in #698.
 machine in a clean container and asks the surface what it says about it; it installs a real
 provisioning `.deb` and asks again **before** any `apt update`, requiring a refresh offer and
 not setup, then runs `apt update` and requires the machine to settle into the readable state;
-it takes the commands out of the app for both channels, requires the README to publish exactly
-them, and follows them end to end until `apt-cache policy` shows the archive and the package
-installs from it. Its negative control is the reading this replaced — the same machine judged
+it takes the commands out of the app for both channels, requires
+[apt-repository.md](apt-repository.md#setup-commands) to carry exactly them, and follows the
+`stable` ones end to end until `apt-cache policy` shows the archive and the package installs from
+it. The README does not carry them: new Linux installs use the signed AppImage, and the archive is
+frozen. Its negative control is the reading this replaced — the same machine judged
 from the policy alone — which must reproduce the false denial.
 
 ## Who writes the feeds
