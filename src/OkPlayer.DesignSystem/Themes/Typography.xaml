@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Type ramp. Segoe UI Variable (native Win11). CharacterSpacing is in 1/1000 em.
-     Tabular-figure timecodes: WinUI TextBlock has no OpenType-feature API, so the timecode style
-     uses the standard family for now (tabular fidelity is a later refinement). -->
+     Digits of equal width for a running time come from the attached property
+     Typography.NumeralAlignment="Tabular". A style setter cannot set it, so every TextBlock that shows
+     a running time sets it itself. -->
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
@@ -94,7 +95,7 @@
         <Setter Property="Foreground" Value="{ThemeResource OkTextTertiaryBrush}" />
     </Style>
 
-    <!-- Timecode 12 / Medium (tabular fidelity TODO(#638)) -->
+    <!-- Timecode 12 / Medium. For a running time also set Typography.NumeralAlignment="Tabular". -->
     <Style x:Key="OkTimecodeTextStyle" TargetType="TextBlock">
         <Setter Property="FontFamily" Value="{StaticResource OkTextFontFamily}" />
         <Setter Property="FontSize" Value="12" />
