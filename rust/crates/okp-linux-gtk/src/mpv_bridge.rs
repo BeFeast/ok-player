@@ -2108,16 +2108,7 @@ pub(crate) fn connect_state_poll(
         }
         enforce_hwdec_policy(&state, playback);
         run_presentation_exercise(&state, playback);
-        let playback = presented_playback(&state.borrow(), playback);
-        {
-            let mut state = state.borrow_mut();
-            let engine = state
-                .mpv
-                .as_ref()
-                .map(|mpv| mpv.observed_playback_diagnostics())
-                .unwrap_or_default();
-            follow_network_wait(&mut state, playback, &engine, Instant::now());
-        }
+        let playback = poll_presented_playback(&state, playback);
         let has_media = has_loaded_media(&state);
         // The window belongs to the idle surface again the moment the media that resized it
         // is gone, so give back the geometry that media borrowed (#716). This runs on the
@@ -2711,6 +2702,22 @@ pub(crate) fn bring_player_forward(
     if shown_open_serial.replace(serial) != serial {
         surface.close_browse();
     }
+}
+
+/// The playback state this poll shows. Notes on the way whether it waits for the network.
+fn poll_presented_playback(
+    state: &Rc<RefCell<PlayerState>>,
+    playback: Option<PlaybackState>,
+) -> Option<PlaybackState> {
+    let mut state = state.borrow_mut();
+    let playback = presented_playback(&state, playback);
+    let engine = state
+        .mpv
+        .as_ref()
+        .map(Mpv::observed_playback_diagnostics)
+        .unwrap_or_default();
+    follow_network_wait(&mut state, playback, &engine, Instant::now());
+    playback
 }
 
 /// Follow whether playback waits for the network, once a poll, for the cue over the canvas.
@@ -3773,6 +3780,108 @@ mod embed_parent_commit_tests {
 mod network_wait_tests {
     use super::*;
     use crate::tests::{on_gtk_thread, settle_main_loop};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    /// A film of 50 pictures a second. Its server sends three seconds, and the rest when told to.
+    fn interrupted_film() -> (String, mpsc::Sender<()>) {
+        const HEADER: &[u8] = b"YUV4MPEG2 W16 H16 F50:1 Ip A1:1 C420jpeg\n";
+        let picture = [b"FRAME\n".as_slice(), &[128; 16 * 16 * 3 / 2]].concat();
+        let film = [HEADER, &picture.repeat(3000)].concat();
+        let sent_at_once = HEADER.len() + picture.len() * 150;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
+        let address = listener.local_addr().expect("its address");
+        let (go_on, told) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("the engine connects");
+            let request = BufReader::new(&socket);
+            let head = request.lines().map_while(Result::ok);
+            assert_ne!(head.take_while(|line| !line.is_empty()).count(), 0);
+            let length = film.len();
+            // The engine may close the connection as soon as the test is over.
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: video/x-raw-yuv\r\n\
+                 Content-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(&film[..sent_at_once]);
+            if told.recv().is_ok() {
+                let _ = socket.write_all(&film[sent_at_once..]);
+            }
+        });
+        (format!("http://{address}/film.y4m"), go_on)
+    }
+
+    #[test]
+    fn a_film_whose_server_falls_silent_waits_until_the_rest_arrives() {
+        let (url, go_on) = interrupted_film();
+        let silent = [("vo", "null"), ("ao", "null")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let mut mpv = Mpv::new_with_options("no", &silent).expect("libmpv is required");
+        mpv.start_event_pump_without_audio_devices();
+        mpv.load_url(&url).expect("the engine takes the address");
+        let state = Rc::new(RefCell::new(PlayerState {
+            mpv: Some(mpv),
+            current_url: Some(url),
+            media_load_state: network_media::MediaLoadState::Loading,
+            ..PlayerState::default()
+        }));
+        // Polls the engine until it plays, or stands paused, with a line like `expected`.
+        let until = |what: &str, expected: &dyn Fn(PlaybackState, Option<&str>) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let (playback, loaded) = {
+                    let state = state.borrow();
+                    let mpv = state.mpv.as_ref().expect("the engine");
+                    let events = mpv.take_lifecycle_events();
+                    let loaded = events
+                        .iter()
+                        .any(|event| matches!(event, okp_mpv::MpvEvent::FileLoaded { .. }));
+                    (mpv.observed_playback_state(), loaded)
+                };
+                if loaded {
+                    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+                }
+                let shown = poll_presented_playback(&state, Some(playback)).expect("a playback");
+                let line = state.borrow().buffering_line.clone();
+                if expected(shown, line.as_deref()) {
+                    return shown.time_pos.unwrap_or_default();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "never happened: {what}; {shown:?} {line:?}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let set_paused = |paused| {
+            let state = state.borrow();
+            let mpv = state.mpv.as_ref().expect("the engine");
+            mpv.set_paused(paused).expect("the engine takes a pause");
+        };
+        let waits = |line: Option<&str>| line.is_some_and(|line| line.starts_with("Buffering"));
+
+        until("the film plays without a word", &|playback, line| {
+            playback.time_pos.is_some_and(|time| time > 0.5) && line.is_none()
+        });
+        let stopped_at = until("the wait is named", &|_, line| waits(line));
+        assert!(stopped_at > 1.0, "it named a wait at {stopped_at}");
+        set_paused(true);
+        until("a pause ends the notice", &|playback, line| {
+            playback.paused && line.is_none()
+        });
+        set_paused(false);
+        until("playing on names the wait again", &|playback, line| {
+            !playback.paused && waits(line)
+        });
+        go_on.send(()).expect("the server waits");
+        until("the film goes on without a word", &|playback, line| {
+            playback
+                .time_pos
+                .is_some_and(|time| time > stopped_at + 0.5)
+                && line.is_none()
+        });
+    }
 
     fn streaming() -> PlayerState {
         PlayerState {
