@@ -625,6 +625,7 @@ fn subtitle_settings_persist_across_relaunch_and_keep_per_file_memory_distinct()
 
     // Returning to file A restores its choices after applying the global defaults.
     let before_return = handle.forwarded().len();
+    let secondary_before_return = lock(&handle.secondary_subtitles).len();
     load_file(
         &session,
         &handle,
@@ -649,12 +650,9 @@ fn subtitle_settings_persist_across_relaunch_and_keep_per_file_memory_distinct()
         Some(Command::SetSubtitleScale { scale: 0.8 })
     ));
     assert_eq!(sub_settings(&session).scale, 1.4);
-    assert!(
-        lock(&handle.secondary_subtitles)
-            .iter()
-            .rev()
-            .take(2)
-            .any(|id| *id == Some(2)),
+    assert_eq!(
+        lock(&handle.secondary_subtitles)[secondary_before_return..].last(),
+        Some(&Some(2)),
         "returning to file A must restore its secondary subtitle track"
     );
 
@@ -755,7 +753,8 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
             .any(|cmd| matches!(cmd, Command::Seek { seconds, mode: SeekMode::Absolute, .. } if (*seconds - 5.5).abs() < 1e-6))
     );
 
-    // StepCue Next from 1.5s (with +0.5s delay => cue_pos 1.0s) jumps to cue 2 at 5.0 + 0.5 = 5.5s.
+    // StepCue Next jumps to cue 2, which the delay shows at 5.0 + 0.5 = 5.5s.
+    let before_step = handle.forwarded().len();
     assert!(matches!(
         session.dispatch(&Command::Subtitles {
             action: SubtitleAction::StepCue {
@@ -766,6 +765,14 @@ fn cue_navigation_text_search_and_reserved_providers_enforce_capabilities() {
             result: SubtitleActionResult::Done { .. }
         }
     ));
+    assert_eq!(
+        handle.forwarded()[before_step..],
+        [Command::Seek {
+            seconds: 5.5,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+        }]
+    );
 
     // 2. Unsupported external ASS: search unavailable with honest reason, preset_applies = false.
     handle.publish(

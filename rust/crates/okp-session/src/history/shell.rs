@@ -545,6 +545,10 @@ mod tests {
         record(&mut history, &movie, 120.0);
         assert!(history.commit_trashed(&movie, false).unwrap());
         assert!(!history.commit_trashed(&movie, false).unwrap());
+        // It plays, but nothing of it has been saved yet.
+        assert!(!history.commit_trashed(&movie, true).unwrap());
+        record(&mut history, &movie, 140.0);
+        assert_eq!(history.store().entry_count(), 0);
 
         let mut failing = ShellHistory::open_path(
             super::super::store::unwritable_path(),
@@ -659,6 +663,11 @@ mod tests {
 
         // A launch that names its own start gets no remembered position.
         assert_eq!(history.prepare(&movie, Some(30.0)), None);
+        // Neither does any launch while the Resume playback setting is off.
+        history.set_resume_enabled(false);
+        assert_eq!(history.prepare(&movie, None), None);
+        history.set_resume_enabled(true);
+        assert_eq!(history.prepare(&movie, None), Some(120.0));
     }
 
     #[test]

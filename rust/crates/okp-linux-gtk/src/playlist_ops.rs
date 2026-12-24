@@ -3057,6 +3057,12 @@ mod queue_tests {
             );
         }
 
+        // Without the Resume playback setting only the position stays behind.
+        state.borrow_mut().settings.set_resume_enabled(false);
+        remember_loaded_media_source(&state, path.clone());
+        assert_eq!(state.borrow().pending_resume, None);
+        state.borrow_mut().settings.set_resume_enabled(true);
+
         crate::playback::set_private_session(&mut state.borrow_mut(), true);
         remember_loaded_media_source(&state, path.clone());
         engine_loaded(&state);

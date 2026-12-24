@@ -317,6 +317,32 @@ while [ $# -gt 0 ]; do [ "$1" = --paths ] && stage="$2"; shift; done"#;
     }
 
     #[test]
+    fn a_save_started_in_a_private_session_leaves_only_the_file() {
+        for private in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let videos = tempfile::tempdir().unwrap();
+            let tool = tool(
+                root.path(),
+                &format!(
+                    "{PROBE}\nprintf film > \"$stage/media.mkv\"\nprintf 'OKP-OUTPUT\\t\"%s\"\\n' \"$stage/media.mkv\""
+                ),
+            );
+            let save = Save::open(root.path());
+            let request = json!({"op": "prepare", "url": URL, "title": "Film",
+                "live": false, "private": private, "yt_dlp": true});
+            save.ask(request);
+            let target = videos.path().join("film.mkv");
+            save.confirm(&target, &tool);
+
+            // The session is public again when the video arrives.
+            assert_eq!(save.wait("saved")["recorded_mapping"], !private);
+
+            assert_eq!(fs::read(&target).unwrap(), b"film");
+            assert_eq!(root.path().join("saved-videos.json").exists(), !private);
+        }
+    }
+
+    #[test]
     fn a_canceled_or_closed_save_leaves_nothing() {
         for end in ["cancel", "close"] {
             let root = tempfile::tempdir().unwrap();
