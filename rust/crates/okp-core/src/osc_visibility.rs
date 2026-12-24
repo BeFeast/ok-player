@@ -119,4 +119,38 @@ mod tests {
     fn compact_mode_suppresses_the_standard_osc_even_with_media() {
         assert_eq!(project(true, true, true), OscVisibility::HIDDEN);
     }
+
+    #[test]
+    fn repeated_motion_at_one_place_is_not_activity() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(900.0, 994.0, false), "the first position");
+        for _ in 0..100 {
+            assert!(!pointer.moved(900.0, 994.0, false));
+        }
+        assert!(pointer.moved(901.0, 994.0, false), "one pixel of travel");
+    }
+
+    #[test]
+    fn slow_travel_adds_up_to_activity() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(10.0, 10.0, false));
+        assert!(!pointer.moved(10.5, 10.0, false));
+        assert!(pointer.moved(11.0, 10.0, false));
+    }
+
+    #[test]
+    fn a_held_button_is_activity_without_travel() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(10.0, 10.0, true));
+        assert!(pointer.moved(10.0, 10.0, true));
+        assert!(!pointer.moved(10.0, 10.0, false));
+    }
+
+    #[test]
+    fn coming_back_to_the_same_place_is_activity() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(10.0, 10.0, false));
+        pointer.left();
+        assert!(pointer.moved(10.0, 10.0, false));
+    }
 }
