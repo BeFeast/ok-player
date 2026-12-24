@@ -1903,6 +1903,7 @@ Scenario 'library' {
     $focus = Get-Focus
     Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')'"
     Assert ($focus -and $focus.Current.Name -like 'Gone folder, *') "The focus is on '$($focus ? $focus.Current.Name : 'nothing')'."
+    & $title 'Gone folder'
   }
   Step 'the cross takes a folder off the list' {
     Press (Find 'Remove Gone folder from the library' 'Button' $window)
@@ -1911,6 +1912,9 @@ Scenario 'library' {
     Start-Sleep -Milliseconds 500
     $focus = Get-Focus
     Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')' after the cross"
+    Assert ($focus -and $focus.Current.Name -like 'X:\, *') "The focus is on '$($focus ? $focus.Current.Name : 'nothing')'."
+    & $title 'X:\'
+    Save-Picture 'after the cross' $window
   }
   Step 'a private session shows the folders and lets none be changed' {
     Switch-Private
@@ -1939,6 +1943,94 @@ Scenario 'library' {
   }
   Stop-Player
   subst X: /D
+}
+
+# One after the other, to the last one.
+Scenario 'library-remove-all' {
+  New-Library
+  New-Profile -Folders $Mine, $Nothing, $Gone, $Many
+  Start-Player
+  $window = Open-Library
+  $open = { param($Name) $item = Find $Name 'ListItem' $window; $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); $item.SetFocus(); Start-Sleep -Milliseconds 500 }
+  $title = { param($Name) Wait-For "the folder '$Name'" { (Find-Id 'PageTitle' $window).Current.Name -eq $Name } 5 | Out-Null }
+  Step 'the last of the list goes by Del: the one before it is open and has the focus' {
+    & $open 'Two thousand, *'
+    Send-Key 'Del'
+    Wait-Gone 'Two thousand, *' 'ListItem'
+    Wait-Focus 'Gone folder, *'
+    & $title 'Gone folder'
+  }
+  Step 'the last of the list goes by its cross: the same' {
+    Press (Find 'Remove Gone folder from the library' 'Button' $window)
+    Wait-Gone 'Gone folder, *' 'ListItem'
+    Wait-Focus 'Empty folder, *'
+    & $title 'Empty folder'
+    Save-Picture 'after the cross of the last one' $window
+  }
+  Step 'a folder that is not open goes by its cross: the open one stays open' {
+    Press (Find 'Remove My videos from the library' 'Button' $window)
+    Wait-Gone 'My videos, *' 'ListItem'
+    Wait-Focus 'Empty folder, *'
+    & $title 'Empty folder'
+  }
+  Step 'the only one goes: the focus is on Add folder in the middle' {
+    Send-Key 'Del'
+    Find 'No folders yet' 'Text' $window | Out-Null
+    Start-Sleep -Milliseconds 700
+    Save-Picture 'all removed' $window
+    $focus = Get-Focus
+    Assert ($focus -and $focus.Current.AutomationId -eq 'EmptyAddButton') "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' ($($focus ? $focus.Current.AutomationId : ''))."
+    Assert (@(Read-Folders).Count -eq 0) 'The file has folders.'
+  }
+}
+
+# The buttons above the lists, when Windows shows text twice as large.
+Scenario 'large-headers' {
+  New-Library
+  $access = 'HKCU:\Software\Microsoft\Accessibility'
+  if (-not (Test-Path $access)) { New-Item $access | Out-Null }
+  try {
+    foreach ($size in 200, 100) {
+      Set-ItemProperty $access TextScaleFactor $size -Type DWord
+      New-Profile -Playlists -Folders $Mine, $Nothing
+      Start-Player
+      $names = [ordered]@{ Playlists = 'Add YouTube playlist…', 'Save the current queue as a playlist'; Library = @('Add folder…'); Music = @('Music folders') }
+      foreach ($name in $names.Keys) {
+        Step "text $size %: the buttons above $name" {
+          $window = switch ($name) { 'Playlists' { Open-Playlists } 'Library' { Open-Library } 'Music' { [Desk]::SetForegroundWindow($MainWindow) | Out-Null; Press (Find 'Music' 'Button' $MainWindow); Wait-Window 'Music' } }
+          try {
+            foreach ($width in 980, 760) {
+              Set-Size $window $width 700
+              Save-Picture "$name, text $size, $width" $window
+              $frame = [Desk]::FrameOf($window)
+              foreach ($button in $names[$name]) {
+                $box = (Find $button 'Button' $window).Current.BoundingRectangle
+                Write-Line "  text $size %, ${width}, ${button}: $($box.Width) x $($box.Height)"
+                if ($size -eq 200) { Assert ($box.Height -ge 41) "'$button' is $($box.Height) high: its letters touch the border." }
+                else { Assert ([Math]::Abs($box.Height - 32) -le 1) "'$button' is $($box.Height) high and was 32." }
+                Assert ($box.Right -le $frame.Right -and $box.X -ge $frame.Left -and $box.Width -gt 60) "'$button' is cut off."
+              }
+            }
+          } finally { Close-Window $window }
+        }
+      }
+      Step "text $size %: the kinds of files in Settings" {
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Press (Find 'Settings' 'Button' $MainWindow)
+        $window = Wait-Window 'Settings*'
+        Select-Page 'Integration' $window
+        Set-Size $window 760 900
+        Save-Picture "the kinds of files, text $size" $window
+        $first, $beside, $below = '.mkv', '.mp4', '.mov' | ForEach-Object { (Find $_ 'CheckBox' $window).Current.BoundingRectangle }
+        Write-Line "  text $size %: $($first.Height) high, the next is $($beside.X - $first.X) beside it and $($below.Y - $first.Y) below"
+        Assert ($below.Y -ge $first.Bottom) 'The rows overlap.'
+        if ($size -eq 100) { Assert ($beside.X - $first.X -eq 116 -and $below.Y - $first.Y -in 34, 36) 'The grid is not as it was: 116 and 34.' }
+        else { Assert ($first.Height -ge 36) "A row is $($first.Height) high, less than its text." }
+        Close-Window $window
+      }
+      Stop-Player
+    }
+  } finally { Remove-ItemProperty $access TextScaleFactor }
 }
 
 Scenario 'library-many' {
@@ -2028,7 +2120,7 @@ function Open-YouTubeSettings {
 function Wait-SignInPage([IntPtr]$Window) {
   Wait-For 'the page of Google' {
     if (Test-Shown 'The sign-in window could not open' 'Text' $Window) { throw 'It says that it could not open.' }
-    $text = (Find 'This window belongs to OK Player*' 'Text' $Window).Current.BoundingRectangle
+    $text = (Find-Id 'About' $Window).Current.BoundingRectangle
     $frame = [Desk]::FrameOf($Window)
     $page = [System.Windows.Rect]::new($frame.Left + 10, $text.Bottom + 12, $frame.Right - $frame.Left - 20, $frame.Bottom - $text.Bottom - 22)
     -not (Test-Shown 'Opening the sign-in…' 'Text' $Window) -and (Get-Look $page).Coloured -gt 500
@@ -2072,6 +2164,16 @@ Scenario 'youtube-sign-in' {
     Assert ((Get-ProfileCount) -eq 1) "There are $(Get-ProfileCount) profiles."
     Assert (-not (Test-Path (Join-Path $LocalData 'youtube-account.bin'))) 'An account was saved.'
   }
+  Step 'Settings says only that nobody is signed in while the window is open' {
+    foreach ($look in 'as it is', 'in front again') {
+      if ($look -ne 'as it is') { [Desk]::SetForegroundWindow($settings) | Out-Null; Start-Sleep -Seconds 2 }
+      $state = (Find-Id 'YouTubeAccountStatus' $settings).Current.Name
+      Write-Line "  ${look}: '$state'"
+      Assert ($state -eq 'Not signed in.') "It says '$state'."
+      Assert (-not (Test-Shown 'Remove sign-in files' 'Button' $settings)) 'It offers to remove files.'
+    }
+    Save-Picture 'Settings while the window is open' $settings
+  }
   Step 'the button does not open a second one' {
     $again = & $open
     Assert ($again -eq $SignIn) 'It is another window.'
@@ -2088,6 +2190,8 @@ Scenario 'youtube-sign-in' {
     Start-Sleep -Seconds 3
     $state = (Find-Id 'YouTubeAccountStatus' $settings).Current.Name
     Assert ($state -eq 'Not signed in.') "Settings says '$state'."
+    Assert (-not (Test-Shown 'Remove sign-in files' 'Button' $settings)) 'It offers to remove files.'
+    Save-Picture 'Settings after the window' $settings
   }
   Step 'a private session closes the window' {
     $script:SignIn = & $open
@@ -2099,7 +2203,7 @@ Scenario 'youtube-sign-in' {
   }
   Step 'nobody can sign in during a private session' {
     $settings = Open-YouTubeSettings
-    Find 'Not signed in. A private session cannot sign in: turn Private session off first.' 'Text' $settings | Out-Null
+    Find 'Private session: a YouTube sign-in is not used. To sign in, turn Private session off first.' 'Text' $settings | Out-Null
     Assert (-not (Find-Id 'YouTubeSignInButton' $settings).Current.IsEnabled) 'The button can be pressed.'
     Show-Element (Find-Id 'YouTubeSignInButton' $settings)
     Save-Picture 'a private session' $settings
@@ -2135,9 +2239,29 @@ Scenario 'youtube-sign-in-look' {
       Press (Find-Id 'YouTubeSignInButton' $settings)
       $window = Wait-Window 'Sign in to YouTube'
       Wait-SignInPage $window
-      $text = (Find 'This window belongs to OK Player*' 'Text' $window).Current.BoundingRectangle
+      $about = Find-Id 'About' $window
+      $text = $about.Current.BoundingRectangle
       $all = [Desk]::FrameOf($window)
-      Write-Line "  $theme, text $size %: the page has $($all.Bottom - $text.Bottom - 10) of $($all.Bottom - $all.Top)"
+      $page = $all.Bottom - $text.Bottom - 10
+      Write-Line "  $theme, text $size %: the text is $($text.Height) high, the page has $page of $($all.Bottom - $all.Top)"
+      Assert ($text.Height -le 152.5) "The text is $($text.Height) high."
+      Assert ($page * 2 -gt $all.Bottom - $all.Top) 'The page has less than half of the window.'
+      $scroll = { $about.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern).Current }
+      $pattern = $null # a text that fits may have none
+      $moves = $about.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and (& $scroll).VerticallyScrollable
+      # Nothing but Tab goes to the page of Google.
+      $reached = $false
+      foreach ($press in 1..25) { Send-Key 'Tab'; $focus = Get-Focus; if ($focus -and $focus.Current.Name -eq 'About this sign-in') { $reached = $true; break } }
+      Write-Line "  $theme, text $size %: it scrolls: $moves, Tab reaches it: $reached"
+      Assert ($moves -eq ($size -eq 200)) "It scrolls: $moves."
+      Assert ($reached -eq ($size -eq 200)) "Tab reaches it: $reached."
+      if ($reached) {
+        foreach ($press in 1..6) { Send-Key 'Down' }
+        Start-Sleep -Milliseconds 500
+        Write-Line "  after Down it stands at $([int](& $scroll).VerticalScrollPercent) %"
+        Save-Picture "$theme $size, the text moved" $window
+        Assert ((& $scroll).VerticalScrollPercent -gt 0) 'Down does not move it.'
+      }
       Save-Picture "$theme $size, the sign-in" $window
       Assert-Caption 'Sign in to YouTube' $window
       Set-Size $window 760 700
