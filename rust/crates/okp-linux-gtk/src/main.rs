@@ -1680,7 +1680,7 @@ impl MediaStateOverlay {
                 .as_ref()
                 .is_some_and(network_media::LoadFailureSource::is_url)
             {
-                open_url_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
+                open_url_dialog(&open_parent, Rc::clone(&open_state));
             } else {
                 open_media_dialog(&open_parent, Rc::clone(&open_state), Rc::clone(&open_toast));
             }

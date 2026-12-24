@@ -1216,13 +1216,12 @@ fn open_file_button(
 fn open_url_button(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
 ) -> gtk::Button {
     let button = icon_text_button("okp-insert-link-symbolic", "Open URL…");
     button.add_css_class("okp-idle-secondary-button");
     let parent = parent.clone();
     button.connect_clicked(move |_| {
-        open_url_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast));
+        open_url_dialog(&parent, Rc::clone(&state));
     });
     button
 }

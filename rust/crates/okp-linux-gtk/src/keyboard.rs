@@ -402,11 +402,7 @@ pub(crate) fn connect_keyboard(
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::OpenUrl) => {
-                open_url_dialog(
-                    &shortcut_window,
-                    Rc::clone(&state),
-                    Rc::clone(&status_toast),
-                );
+                open_url_dialog(&shortcut_window, Rc::clone(&state));
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::CloseMedia) => {
