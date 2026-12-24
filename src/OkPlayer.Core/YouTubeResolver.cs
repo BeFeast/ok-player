@@ -7,11 +7,15 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core;
 
 /// <summary>What a finished tool printed.</summary>
 public sealed record ToolOutput(int ExitCode, string StandardOutput, string StandardError);
+
+/// <summary>A yt-dlp and the Deno it is given, if there is one.</summary>
+internal sealed record YouTubeToolset(string YtDlp, string? Deno);
 
 /// <summary>Turns a YouTube link into a playable <see cref="YouTubeVideo"/> with yt-dlp.</summary>
 public sealed class YouTubeResolver
@@ -26,19 +30,39 @@ public sealed class YouTubeResolver
     // them in one run and keeps the formats of those that answer.
     private const string FallbackClients = "tv,visionos,android_vr,web_embedded,ios_producer,tv_embedded,android_sdkless";
 
-    private readonly Func<string?> _findTool;
-    private readonly Func<string?> _findRuntime;
+    private readonly Func<IReadOnlyList<YouTubeToolset>> _findTools; // the best first
+    private readonly Action? _refused;
     private readonly ToolRunner _run;
     private readonly TimeSpan _timeout;
 
-    public YouTubeResolver() : this(() => Find("yt-dlp.exe"), () => Find("deno.exe"), BoundedProcess.RunAsync, DefaultTimeout) { }
+    /// <param name="updated">The copies the player keeps up to date. They come before the bundled ones.</param>
+    public YouTubeResolver(YouTubeTools updated) : this(
+        () => Toolsets(updated.Paths(), Find("yt-dlp.exe"), Find("deno.exe")), BoundedProcess.RunAsync, DefaultTimeout,
+        () => updated.Check(refused: true)) { }
 
     internal YouTubeResolver(Func<string?> findTool, Func<string?> findRuntime, ToolRunner run, TimeSpan timeout)
+        : this(() => Toolsets(null, findTool(), findRuntime()), run, timeout) { }
+
+    /// <param name="refused">Called when YouTube refuses a lookup, which may mean that yt-dlp is out of date.</param>
+    internal YouTubeResolver(
+        Func<IReadOnlyList<YouTubeToolset>> findTools, ToolRunner run, TimeSpan timeout, Action? refused = null)
     {
-        _findTool = findTool;
-        _findRuntime = findRuntime;
+        _findTools = findTools;
         _run = run;
         _timeout = timeout;
+        _refused = refused;
+    }
+
+    /// <summary>What to run, the best first: the updated copies, then what is installed. A Deno of one kind is used
+    /// with a yt-dlp of the other when its own is missing.</summary>
+    internal static IReadOnlyList<YouTubeToolset> Toolsets(YouTubeToolPaths? updated, string? tool, string? runtime)
+    {
+        var sets = new List<YouTubeToolset>();
+        if (updated?.YtDlp is { } own)
+            sets.Add(new YouTubeToolset(own, updated.Deno ?? runtime));
+        if (tool is not null)
+            sets.Add(new YouTubeToolset(tool, runtime ?? updated?.Deno));
+        return sets;
     }
 
     /// <exception cref="YouTubeResolveException">The video cannot be opened; the message is for the user.</exception>
@@ -46,14 +70,39 @@ public sealed class YouTubeResolver
     public async Task<YouTubeVideo> ResolveAsync(YouTubeLink link, CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
-        string tool = _findTool() ?? throw new YouTubeResolveException(YouTubeErrorKind.ToolMissing);
-        string? runtime = _findRuntime();
+        IReadOnlyList<YouTubeToolset> tools = _findTools();
+        for (int next = 0; next < tools.Count; next++)
+        {
+            try
+            {
+                return await ResolveWithAsync(tools[next], link, cancellation).ConfigureAwait(false);
+            }
+            catch (ToolDidNotRunException) when (next + 1 < tools.Count) { /* the next copy may */ }
+            catch (ToolDidNotRunException ex)
+            {
+                throw ex.Error;
+            }
+        }
+        throw new YouTubeResolveException(YouTubeErrorKind.ToolMissing);
+    }
+
+    /// <summary>The program itself failed and said nothing about the video.</summary>
+    private sealed class ToolDidNotRunException(YouTubeResolveException error) : Exception
+    {
+        public YouTubeResolveException Error { get; } = error;
+    }
+
+    private async Task<YouTubeVideo> ResolveWithAsync(
+        YouTubeToolset tools, YouTubeLink link, CancellationToken cancellation)
+    {
+        var (tool, runtime) = tools;
         try
         {
             return await ResolveOnceAsync(tool, Arguments(link, runtime), runtime is not null, link, cancellation).ConfigureAwait(false);
         }
         catch (YouTubeResolveException ex) when (ex.Kind == YouTubeErrorKind.BotCheck)
         {
+            _refused?.Invoke();
             return await ResolveOnceAsync(
                 tool, Arguments(link, runtime, "--extractor-args", "youtube:player_client=" + FallbackClients),
                 runtime is not null, link, cancellation)
@@ -79,11 +128,15 @@ public sealed class YouTubeResolver
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            throw new YouTubeResolveException(YouTubeErrorKind.ToolBlocked);
+            throw new ToolDidNotRunException(new YouTubeResolveException(YouTubeErrorKind.ToolBlocked));
         }
-        return output.ExitCode == 0
-            ? YouTubeMetadata.Parse(output.StandardOutput, link)
-            : throw YouTubeErrors.FromStderr(output.StandardError, hasRuntime);
+        if (output.ExitCode == 0)
+            return YouTubeMetadata.Parse(output.StandardOutput, link);
+        YouTubeResolveException error = YouTubeErrors.FromStderr(output.StandardError, hasRuntime);
+        // Every verdict of a yt-dlp that works is such a line. A copy with a missing file, or one that does not know
+        // an option, ends without it.
+        throw output.StandardError.Split('\n').Any(line => line.StartsWith("ERROR:", StringComparison.Ordinal))
+            ? error : new ToolDidNotRunException(error);
     }
 
     /// <summary>The yt-dlp arguments for one link. The user's own yt-dlp configuration is ignored: it can
@@ -104,9 +157,8 @@ public sealed class YouTubeResolver
         Environment.GetEnvironmentVariable("PATH"),
         File.Exists);
 
-    /// <summary>The player's own tools folder (%LOCALAPPDATA%\OkPlayer\tools), then the tool next to the app,
-    /// then PATH. Putting the tools folder first lets a newer user-installed binary override the bundled copy
-    /// without waiting for an app update. Relative PATH entries are skipped, so a program lying in the current
+    /// <summary>What the player does not update itself: a file the user put into %LOCALAPPDATA%\OkPlayer\tools,
+    /// then the tool next to the app, then PATH. Relative PATH entries are skipped, so a program lying in the current
     /// folder is never run.</summary>
     internal static string? FindTool(
         string name, string appFolder, string localAppData, string? path, Func<string, bool> exists)

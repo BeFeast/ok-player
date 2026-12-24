@@ -152,6 +152,8 @@ public sealed partial class PlayerView : UserControl
 
     public PlayerView()
     {
+        _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools);
+        System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, _jellyfinQueue!.TitleOf(path)));

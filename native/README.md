@@ -30,7 +30,8 @@ native/
   matching OK Player's license. Bundled by `OkPlayer.App` next to the exe; used by `FfmpegRunner` for media
   processing. Only `ffmpeg.exe` is taken (not ffprobe/ffplay) — media inspection goes through libmpv.
 - **yt-dlp** — `yt-dlp.exe` from <https://github.com/yt-dlp/yt-dlp/releases>. The version and its SHA-256 are
-  pinned in `scripts/fetch-yt-dlp.ps1`, which refuses any other file. Bundled by `OkPlayer.App` next to the exe.
+  pinned in `scripts/fetch-yt-dlp.ps1`, which refuses any other file. Bundled by `OkPlayer.App` next to the exe, as the
+  copy to fall back to: the player keeps newer releases of yt-dlp and Deno in `%LOCALAPPDATA%\OkPlayer\tools`.
 - **Deno** — `deno-x86_64-pc-windows-msvc.zip` from <https://github.com/denoland/deno/releases>. The version and
   the SHA-256 of the zip and of `deno.exe` are pinned in `scripts/fetch-deno.ps1`, which refuses any other file.
   Bundled by `OkPlayer.App` next to the exe.
