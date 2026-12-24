@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using OkPlayer.App.Services;
 using OkPlayer.Core.Ffi;
 using OkPlayer.Core.InFocus;
+using OkPlayer.Core.Jellyfin;
 using Windows.Storage.Streams;
 
 namespace OkPlayer.App.Views;
@@ -26,6 +27,7 @@ public sealed partial class InFocusPanel : UserControl
     public event Action? CloseRequested;
     public event Action<double>? SeekRequested;
     public event Action<ExternalLink>? LinkRequested;
+    public event Action<JellyfinVideo>? FilmRequested;
 
     public InFocusPanel() => InitializeComponent();
 
@@ -163,7 +165,7 @@ public sealed partial class InFocusPanel : UserControl
         {
             yield return Heading("Similar films in your library");
             foreach (var film in page.Similar)
-                yield return FilmRow(film.Title, film.Year);
+                yield return film.Video is { } video ? PlayRow(film, video) : FilmRow(film.Title, film.Year);
         }
     }
 
@@ -240,6 +242,16 @@ public sealed partial class InFocusPanel : UserControl
             [Text(link.Name, "PrimaryText", default), Text(link.Address.Host, "SecondaryText", default)],
             $"Open {link.Name} in the browser");
         row.Click += (_, _) => LinkRequested?.Invoke(link);
+        return row;
+    }
+
+    private Button PlayRow(SimilarFilm film, JellyfinVideo video)
+    {
+        var lines = new List<UIElement> { Text(film.Title, "PrimaryText", default) };
+        if (film.Year is { } year)
+            lines.Add(Text($"{year}", "SecondaryText", default));
+        var row = Row(new FontIcon { Glyph = "\uE768", FontSize = 14, Foreground = Accent }, lines, $"Play {film.Title}");
+        row.Click += (_, _) => FilmRequested?.Invoke(video);
         return row;
     }
 

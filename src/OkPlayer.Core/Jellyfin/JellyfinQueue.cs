@@ -1,6 +1,8 @@
+using OkPlayer.Core.InFocus;
+
 namespace OkPlayer.Core.Jellyfin;
 
-/// <summary>How opening a title of the queue again ended. Without a playback and a problem, something newer took
+/// <summary>How opening a title ended. Without a playback and a problem, something newer took
 /// over.</summary>
 /// <param name="Problem">Why it cannot be opened, for the viewer.</param>
 public sealed record JellyfinReopened(JellyfinPlayback? Playback, string? Problem);
@@ -11,7 +13,7 @@ public sealed record JellyfinReopened(JellyfinPlayback? Playback, string? Proble
 /// thread.
 /// </summary>
 /// <param name="canPlay">Whether the player can open an <c>okpjellyfin://</c> location.</param>
-public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> canPlay)
+public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> canPlay) : IFilmPageSource
 {
     private readonly Dictionary<string, JellyfinPlayback> _titles = new(StringComparer.OrdinalIgnoreCase); // as Playlist
     private int _request;
@@ -27,6 +29,32 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
         !JellyfinPlayback.IsStream(location) ? null
         : _titles.TryGetValue(location!, out var playback) ? playback.Title : "Jellyfin title";
 
+    /// <summary>The film page of a location the player opened. Nothing is asked about any other location.</summary>
+    public Task<FilmPage?> ReadAsync(string location, CancellationToken cancel) =>
+        _titles.TryGetValue(location, out var playback) && service() is { } jellyfin
+            ? jellyfin.FilmPageAsync(playback, cancel)
+            : Task.FromResult<FilmPage?>(null);
+
+    /// <summary>Ask the core for the location of a film the viewer chose outside the Jellyfin window.</summary>
+    /// <param name="choose">Lets the viewer choose one of several editions; null when they choose none.</param>
+    public Task<JellyfinReopened> OpenAsync(
+        JellyfinVideo film, Func<IReadOnlyList<JellyfinVersion>, Task<JellyfinVersion?>> choose)
+    {
+        int request = ++_request;
+        Opening = null;
+        return AnswerAsync(request, async jellyfin =>
+        {
+            var result = await jellyfin.PlayAsync(film);
+            if (request == _request && result.Versions.Count > 0)
+            {
+                if (await choose(result.Versions) is not { } version || request != _request)
+                    return new JellyfinReopened(null, null);
+                result = await jellyfin.PlayAsync(film, version.Id);
+            }
+            return new JellyfinReopened(result.Playback, result.Playback is null ? "Choose it in the Jellyfin window." : null);
+        });
+    }
+
     /// <summary>Ask the core for a new location of a title in the queue, which starts at its kept place. The entry
     /// keeps its position. When this fails, the queue stays as it is.</summary>
     /// <param name="queue">The queue as it is when the answer comes. The title may be gone from it by then.</param>
@@ -36,45 +64,54 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
             return new JellyfinReopened(null, null); // the first request will do
         int request = ++_request;
         Opening = location;
-        string? problem;
+        if (!_titles.TryGetValue(location, out var before) || before.Video is not { } video)
+        {
+            Opening = null;
+            return new JellyfinReopened(null, "Choose it in the Jellyfin window again.");
+        }
+        return await AnswerAsync(request, async jellyfin =>
+        {
+            var result = await jellyfin.PlayAsync(video, before.Version);
+            if (request != _request)
+                return new JellyfinReopened(null, null);
+            if (result.Playback is not { } playback)
+                return new JellyfinReopened(null, "It has several editions now. Choose one in the Jellyfin window.");
+            if (queue()?.Rename(location, playback.Stream) != true)
+                return new JellyfinReopened(null, null); // removed meanwhile
+            _titles.Remove(location);
+            Remember(playback);
+            return new JellyfinReopened(playback, null);
+        });
+    }
+
+    /// <summary>Run one request to its end, with a reason for the viewer when it fails. It says nothing once a newer
+    /// one took over.</summary>
+    private async Task<JellyfinReopened> AnswerAsync(int request, Func<JellyfinService, Task<JellyfinReopened>> ask)
+    {
+        JellyfinReopened answer;
         try
         {
-            if (!_titles.TryGetValue(location, out var before) || before.Video is not { } video)
-                problem = "Choose it in the Jellyfin window again.";
-            else if (service() is not { } jellyfin)
-                problem = JellyfinService.SignInFirst;
-            else if (!canPlay())
-                problem = JellyfinBrowser.PlaybackUnavailable;
-            else
-            {
-                var result = await jellyfin.PlayAsync(video, before.Version);
-                if (request != _request)
-                    return new JellyfinReopened(null, null);
-                if (result.Playback is { } playback)
-                {
-                    if (queue()?.Rename(location, playback.Stream) != true)
-                        return new JellyfinReopened(null, null); // removed meanwhile
-                    _titles.Remove(location);
-                    Remember(playback);
-                    return new JellyfinReopened(playback, null);
-                }
-                problem = "It has several editions now. Choose one in the Jellyfin window.";
-            }
+            answer = service() is not { } jellyfin ? Fails(JellyfinService.SignInFirst)
+                : !canPlay() ? Fails(JellyfinBrowser.PlaybackUnavailable)
+                : await ask(jellyfin);
         }
         catch (JellyfinException e)
         {
-            problem = e.Message;
+            answer = Fails(e.Message);
         }
         catch (OperationCanceledException)
         {
-            problem = service()?.User is null ? JellyfinService.SignInFirst : "The Jellyfin account has just changed. Try again.";
+            answer = Fails(service()?.User is null
+                ? JellyfinService.SignInFirst : "The Jellyfin account has just changed. Try again.");
         }
         finally
         {
             if (request == _request)
                 Opening = null;
         }
-        return new JellyfinReopened(null, request == _request ? problem : null);
+        return request == _request ? answer : new JellyfinReopened(null, null);
+
+        static JellyfinReopened Fails(string problem) => new(null, problem);
     }
 
     /// <summary>Something else was opened or closed: an answer still on its way does not count.</summary>

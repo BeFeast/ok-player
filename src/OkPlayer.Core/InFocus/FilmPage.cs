@@ -1,11 +1,13 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Jellyfin;
 
 namespace OkPlayer.Core.InFocus;
 
 /// <summary>A film of the same library that the server considers close.</summary>
-public sealed record SimilarFilm(string Title, long? Year);
+/// <param name="Video">What to play, or null when the server did not say enough for that.</param>
+public sealed record SimilarFilm(string Title, long? Year, JellyfinVideo? Video = null);
 
 /// <summary>What the server knows about the whole film, beyond its cast.</summary>
 /// <param name="Community">Out of 10.</param>
@@ -35,8 +37,8 @@ public sealed record FilmPage(
     }
 }
 
-/// <summary>Supplies the film page of the stream that is playing. The Jellyfin account implements it, because only
-/// it knows which title a stream belongs to.</summary>
+/// <summary>Supplies the film page of the stream that is playing. <see cref="JellyfinQueue"/> implements it, because
+/// only it knows which title a stream belongs to.</summary>
 public interface IFilmPageSource
 {
     /// <returns>Null when nothing is known about the film.</returns>
@@ -74,7 +76,7 @@ public static class FilmPageReader
             [.. Rows(page, "studios").Select(AsText).OfType<string>()],
             Links(page, "trailers", "Trailer"), Links(page, "links", null),
             [.. Rows(similar, "items").Select(row => Text(row, "title") is { } title
-                ? new SimilarFilm(title, Year(row)) : null).OfType<SimilarFilm>()]);
+                ? new SimilarFilm(title, Year(row), Video(row)) : null).OfType<SimilarFilm>()]);
     }
 
     private static string Request(string action, string item) =>
@@ -105,6 +107,12 @@ public static class FilmPageReader
     private static double? Number(JsonElement row, string key, double max) =>
         Get(row, key) is { ValueKind: JsonValueKind.Number } value && value.TryGetDouble(out double number)
         && number >= 0 && number <= max ? number : null;
+
+    private static JellyfinVideo? Video(JsonElement row)
+    {
+        try { return row.Deserialize(JellyfinContract.Default.JellyfinVideo) is { Id.Length: > 0 } video ? video : null; }
+        catch (JsonException) { return null; }
+    }
 
     private static long? Year(JsonElement row) =>
         Get(row, "year") is { ValueKind: JsonValueKind.Number } value && value.TryGetInt64(out long year) && year > 0

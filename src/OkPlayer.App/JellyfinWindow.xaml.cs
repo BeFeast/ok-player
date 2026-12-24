@@ -333,30 +333,12 @@ public sealed partial class JellyfinWindow : Window
         var result = await _browser.PlayAsync(video);
         if (result is { Versions.Count: > 0 } && !_closed)
         {
-            if (await PickVersionAsync(video.Title, result.Versions) is not { } version || _closed)
+            if (await JellyfinVersionDialog.PickAsync(video.Title, result.Versions, Root.XamlRoot, Root.ActualTheme) is not { } version || _closed)
                 return;
             result = await _browser.PlayAsync(video, version.Id);
         }
         if (result?.Playback is { } playback && !_closed)
             PlayRequested?.Invoke(playback);
-    }
-
-    private async Task<JellyfinVersion?> PickVersionAsync(string title, IReadOnlyList<JellyfinVersion> versions)
-    {
-        var list = new ListView { ItemsSource = versions, DisplayMemberPath = nameof(JellyfinVersion.Label), SelectedIndex = 0 };
-        var dialog = new ContentDialog
-        {
-            Title = title, Content = list, PrimaryButtonText = "Play", CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary, XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme,
-        };
-        try
-        {
-            return await dialog.ShowAsync() == ContentDialogResult.Primary ? list.SelectedItem as JellyfinVersion : null;
-        }
-        catch (COMException)
-        {
-            return null; // another dialog is open
-        }
     }
 
     private void GoBack()
