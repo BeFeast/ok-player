@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for sharded macOS 2x verification planning, execution, and aggregation."""
 from contextlib import redirect_stdout
+import functools
 import hashlib
 import http.client
 import http.server
@@ -1359,6 +1360,12 @@ class FakeRun:
             return "failure" if fault == "answer lost" else "success"
 
 
+@functools.lru_cache
+def parsed(path):
+    import yaml
+    return yaml.safe_load(path.read_text())
+
+
 class HostedMac:
     """Runs the steps that share the work, of the workflow and of its actions, as GitHub's runner would."""
 
@@ -1402,8 +1409,7 @@ class HostedMac:
 
     def take_units(self, part):
         """The steps of the workflow for one part of the unit tests; the part, or None."""
-        import yaml
-        job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["helpers" if self.worker else "build"]
+        job = parsed(WORKFLOW)["jobs"]["helpers" if self.worker else "build"]
         steps = [step for step in job["steps"] if f"unit_{part}" in f"{step.get('id')} {step.get('if')}"]
         self.owned = None
         self.play(steps, {"plan": {"outcome": "success", "outputs": {"shard_count": str(self.test.total)}},
@@ -1412,8 +1418,7 @@ class HostedMac:
 
     def action(self, name, inputs):
         """One use of a local action; its outputs."""
-        import yaml
-        definition = yaml.safe_load((ACTIONS / name / "action.yml").read_text())
+        definition = parsed(ACTIONS / name / "action.yml")
         self.test.assertLessEqual(set(inputs), set(definition["inputs"]))
         outer = self.inputs
         self.inputs = {**{key: item.get("default", "") for key, item in definition["inputs"].items()}, **inputs}
@@ -2058,6 +2063,8 @@ esac
         for name in ("cargo", "swift", "xcrun", "otool", "install_name_tool", "plutil", "ditto", "shasum"):
             (self.bin / name).write_text(self.TOOL)
             (self.bin / name).chmod(0o755)
+        (self.bin / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.05\n")
+        (self.bin / "sleep").chmod(0o755)
         for folder in ("prefix/lib", "swift-out", "receipt"):
             (self.root / folder).mkdir(parents=True)
         (self.root / "prefix/lib/libmpv.dylib").touch()
