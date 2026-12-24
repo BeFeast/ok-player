@@ -500,6 +500,10 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
         ActiveRun[] runs;
         lock (_gate)
         {
+            // A player without the sign-in has no runs with it, and the cookies files there are another player's.
+            // Closing does not take the sign-in either.
+            if (_owner is null)
+                return true;
             _attempt = null;
             runs = Withdraw();
         }
@@ -542,14 +546,15 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
                 if (!account)
                     account = Delete(FilePath) && !Path.Exists(FilePath);
                 _hidden = false; // gone, or it could not be deleted and the viewer is told they are still signed in
-                RemoveStaged();
             }
             else
             {
                 account = true; // the file there now is a newer sign-in, which replaced the old one
             }
+            // What a save left half-done holds an earlier sign-in, encrypted. None is under way under this lock.
+            bool staged = RemoveStaged();
             // A run that has not ended can still write its cookies file again.
-            files = ended && YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero)
+            files = ended && staged && YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero)
                 && !YouTubeCookieFile.AnyLeft(CookieFolder);
         }
         bool profilesGone = profiles is not null && RemoveProfiles(profiles);

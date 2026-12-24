@@ -593,6 +593,75 @@ public class YouTubeAccountTests
         Assert.True((await signOut).Complete);
     }
 
+    /// <summary>Keeps a file from being deleted, as a virus scan does for a moment: on Windows with the file held
+    /// open, elsewhere with its folder closed to writing.</summary>
+    private sealed class HeldFile : IDisposable
+    {
+        private readonly FileStream? _open;
+        private readonly string? _folder;
+
+        public HeldFile(string path)
+        {
+            if (OperatingSystem.IsWindows())
+                _open = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            else
+                File.SetUnixFileMode(_folder = Path.GetDirectoryName(path)!, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+
+        public void Dispose()
+        {
+            _open?.Dispose();
+            if (_folder is not null && !OperatingSystem.IsWindows())
+                File.SetUnixFileMode(_folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    private static bool RootIgnoresFolderRights => !OperatingSystem.IsWindows() && Environment.UserName == "root";
+
+    [Fact]
+    public async Task A_sign_out_that_could_not_delete_at_first_leaves_a_sign_in_made_meanwhile()
+    {
+        if (RootIgnoresFolderRights)
+            return;
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun run = account.Begin()!;
+        Task<YouTubeSignOutResult> signOut;
+        using (new HeldFile(Saved))
+        {
+            signOut = await SignOutThatWaitsFor(account, run);
+            Assert.True(File.Exists(Saved)); // it could not be deleted yet
+            Assert.Null(account.Begin());    // and still nobody is handed it
+            Assert.False(account.SignedIn);
+        }
+        Assert.True(account.Save(Other())); // the file is free again, and the viewer signs in anew
+        run.Dispose();
+
+        YouTubeSignOutResult result = await signOut;
+
+        Assert.True(result.AccountGone); // the old sign-in is: the new one replaced it
+        Assert.Equal("other-account", Held(account)![0].Value);
+    }
+
+    [Fact]
+    public void A_half_done_save_that_cannot_be_removed_is_not_reported_as_removed()
+    {
+        if (RootIgnoresFolderRights)
+            return;
+        YouTubeAccount account = Open();
+        string staged = Saved + ".0123456789abcdef.tmp";
+        File.WriteAllText(staged, "an earlier sign-in, encrypted");
+        YouTubeSignOutResult result;
+        using (new HeldFile(staged))
+            result = account.SignOut();
+
+        Assert.False(result.FilesGone);
+        Assert.False(result.Complete);
+        Assert.True(account.HasData); // so the button to remove it stays
+        Assert.True(account.SignOut().Complete);
+        Assert.False(File.Exists(staged));
+    }
+
     [Fact]
     public async Task A_sign_in_made_while_a_sign_out_waits_for_a_run_stays()
     {
@@ -680,6 +749,7 @@ public class YouTubeAccountTests
         Assert.Null(second.BeginSignIn());
         Assert.False(second.Save(Other()));
         Assert.False(second.SignOut().Complete);
+        Assert.True(second.Shutdown(Briefly)); // closing it clears nothing either
 
         Assert.True(File.Exists(file.Path)); // its start cleared nothing, and neither did asking
         Assert.True(Directory.Exists(profile));
@@ -1189,22 +1259,15 @@ public class YouTubeSignInResolveTests
     [Fact]
     public async Task A_run_that_was_called_off_does_not_start()
     {
-        string marker = Path.Combine(SignInSamples.NewFolder(), "started");
-        (string shell, string[] arguments) = OperatingSystem.IsWindows()
-            ? (Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe", new[] { "/c", "echo started>" + marker }) // the temp path has no spaces
-            : ("/bin/sh", new[] { "-c", "echo started > '" + marker + "'" });
-
-        // The program does run when nobody called it off.
-        await BoundedProcess.RunAsync(shell, arguments, Soon, CancellationToken.None);
-        Assert.True(File.Exists(marker));
-        File.Delete(marker);
+        // A program that is not there: starting it would say so, and a run that is called off never gets that far.
+        string missing = Path.Combine(SignInSamples.NewFolder(), "no-such-program");
+        await Assert.ThrowsAnyAsync<Win32Exception>(
+            () => BoundedProcess.RunAsync(missing, ["x"], Soon, CancellationToken.None));
 
         using var calledOff = new CancellationTokenSource();
         calledOff.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => BoundedProcess.RunAsync(shell, arguments, Soon, calledOff.Token));
-        await Task.Delay(500);
-        Assert.False(File.Exists(marker));
+            () => BoundedProcess.RunAsync(missing, ["x"], Soon, calledOff.Token));
     }
 
     [Fact]
