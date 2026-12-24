@@ -242,7 +242,10 @@ struct State {
     partial_replay: Option<PartialReplay>,
     /// The place the last seek on that copy asked for, with the position reported
     /// then. It holds until another position is reported.
-    partial_seek_target: Option<(f64, Option<f64>)>,
+    partial_seek_target: Option<PartialSeekTarget>,
+    /// The open that continues a partial copy, while it has not loaded: a seek that
+    /// settles a place meanwhile moves that open instead of being refused.
+    partial_continuation: Option<PartialContinuation>,
     /// The open that continues a partial copy, owed to the next refresh.
     pending_partial_exit: Option<PartialExit>,
     /// Suppresses one history video geometry overwrite right after rollback restoration.
@@ -402,6 +405,30 @@ struct ForwardLoadOptions {
 /// Why a clip cannot be cut while a copy that is still downloading plays.
 const PARTIAL_COPY_CLIP_REFUSAL: &str =
     "This video is still being saved. Try again when the copy is ready.";
+
+/// How long the place of a seek that was kept from the engine stands. A drag can end
+/// without a release; its place must not be where playback goes minutes later.
+const PARTIAL_SEEK_TARGET_HOLD: Duration = Duration::from_secs(30);
+
+/// The place the last seek on a partial copy asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PartialSeekTarget {
+    at: f64,
+    /// The position the engine reported when the seek was made.
+    reported_then: Option<f64>,
+    /// The seek was kept from the engine: no position it reports answers it, and
+    /// the place stands until the next seek or for [`PARTIAL_SEEK_TARGET_HOLD`].
+    held: bool,
+    asked: Instant,
+}
+
+/// The page a partial copy is being continued on, until that open has loaded.
+#[derive(Clone, Debug, PartialEq)]
+struct PartialContinuation {
+    url: String,
+    duration: f64,
+    bypass_replay_cache: bool,
+}
 
 /// The open that continues a partial copy somewhere else.
 #[derive(Clone, Debug, PartialEq)]
@@ -945,6 +972,7 @@ impl Session {
                 cached_playback_state: None,
                 partial_replay: None,
                 partial_seek_target: None,
+                partial_continuation: None,
                 pending_partial_exit: None,
                 suppress_history_geometry_once: false,
                 pending_rollback_seeks: Vec::new(),
@@ -1198,7 +1226,7 @@ impl Session {
                     let cancelled = {
                         let mut state = lock(&self.shared.state);
                         state.cancel_handoff_prep();
-                        let cancelled = state.replay_cache.cancel_active();
+                        let cancelled = state.replay_cache.cancel_by_viewer();
                         if cancelled {
                             state.queue.push(Event::Notice {
                                 text: "Canceling replay download…".to_owned(),
@@ -4125,7 +4153,12 @@ impl State {
         // A partial copy is a video without its sound and without its end: not a
         // file to cut a clip from. Its page is not a stream to cut from either.
         if self.playing_partial().is_some() {
-            source.refusal = Some(PARTIAL_COPY_CLIP_REFUSAL);
+            // Once the download has finished, the clip is cut from the finished copy
+            // of the same page.
+            match self.public_replay_for(url) {
+                Some(finished) => source.local_path = Some(finished),
+                None => source.refusal = Some(PARTIAL_COPY_CLIP_REFUSAL),
+            }
             return source;
         }
         if let Some(path) = &self.replay_engine_path {
@@ -5596,6 +5629,10 @@ impl State {
             if !self.replay_cache.is_downloading() {
                 self.queue.push_once(Event::ChapterFramesChanged {});
                 self.resync_preview_source();
+                // An open Export Clip panel learns that the finished copy is there.
+                if self.playing_partial().is_some() {
+                    self.queue.push_once(Event::ClipExportChanged {});
+                }
             }
         }
         self.poll_handoff_prep(isolated);
@@ -5648,7 +5685,12 @@ impl State {
             let snapshot = self.machine.machine().snapshot();
             (snapshot.time_pos, snapshot.source.clone())
         };
-        self.partial_seek_target = Some((target, reported));
+        self.partial_seek_target = Some(PartialSeekTarget {
+            at: target,
+            reported_then: reported,
+            held: matches!(step, PartialReplayStep::Reopen { .. }),
+            asked: Instant::now(),
+        });
         match step {
             PartialReplayStep::Reopen { at } if precision == SeekPrecision::Exact => {
                 let Some(PlaylistItem::Url(url)) = source else {
@@ -5707,9 +5749,14 @@ impl State {
             // the place that seek asked for is where the viewer is going.
             PartialReplayStep::Reopen { at } => Some(PartialExit {
                 url,
-                at: self.partial_seek_target.map_or(at, |(target, _)| {
-                    target.clamp(0.0, partial.boundary.duration_seconds())
-                }),
+                at: self
+                    .partial_seek_target
+                    .filter(|target| {
+                        !target.held || target.asked.elapsed() <= PARTIAL_SEEK_TARGET_HOLD
+                    })
+                    .map_or(at, |target| {
+                        target.at.clamp(0.0, partial.boundary.duration_seconds())
+                    }),
                 bypass_replay_cache: false,
                 from_seek: false,
             }),
@@ -5723,19 +5770,38 @@ impl State {
     /// much further, and only then the network. The download is neither stopped nor
     /// disarmed, and nothing is marked unusable: the copy was good as far as it went.
     fn leave_partial_replay(&mut self, engine: &dyn Engine, exit: PartialExit) {
-        if self.playing_partial().is_none() {
+        let Some(partial) = self.playing_partial() else {
             return;
-        }
-        let PartialExit {
-            url,
-            at,
-            bypass_replay_cache,
-            ..
-        } = exit;
+        };
+        let duration = partial.boundary.duration_seconds();
+        // The place a seek asked for is the viewer's place from now on, even if the
+        // page never loads. Where a copy merely ran out, the last position is.
+        let asked_place = exit.from_seek.then_some((exit.at, duration));
+        self.continue_page_at(
+            engine,
+            PartialContinuation {
+                url: exit.url,
+                duration,
+                bypass_replay_cache: exit.bypass_replay_cache,
+            },
+            exit.at,
+            asked_place,
+        );
+    }
+
+    /// Open the page of a partial copy at `at`. `None` when another page is the source.
+    fn continue_page_at(
+        &mut self,
+        engine: &dyn Engine,
+        continuation: PartialContinuation,
+        at: f64,
+        asked_place: Option<(f64, f64)>,
+    ) -> Option<DispatchResult> {
+        let url = continuation.url.clone();
         let snapshot = self.machine.machine().snapshot();
         if !matches!(snapshot.source.as_ref(), Some(PlaylistItem::Url(current)) if *current == url)
         {
-            return;
+            return None;
         }
         okp_core::open_trace::mark("partial replay continues from the network");
         let prev_recovery_used = self.stream_recovery_used;
@@ -5757,7 +5823,7 @@ impl State {
             None,
             ForwardLoadOptions {
                 paused: false,
-                bypass_replay_cache,
+                bypass_replay_cache: continuation.bypass_replay_cache,
                 disarm_replay_cache: false,
                 same_page: true,
                 continues_partial: true,
@@ -5772,7 +5838,10 @@ impl State {
             self.video_transform = preserved.video_transform;
             self.suppress_history_geometry_once = true;
             self.pending_rollback_restore = Some(preserved);
+            self.history.continues_same_page(asked_place);
+            self.partial_continuation = Some(continuation);
         }
+        Some(result)
     }
 
     fn poll_handoff_reverify(
@@ -7448,6 +7517,7 @@ impl State {
             self.video_transform = preserved.video_transform;
             self.suppress_history_geometry_once = true;
             self.pending_rollback_restore = Some(preserved);
+            self.history.continues_same_page(None);
         }
     }
 
@@ -7835,6 +7905,26 @@ impl State {
         load_options: ForwardLoadOptions,
         planned: Option<&PlannedOpen>,
     ) -> DispatchResult {
+        // The seek that settles a place while the page of a partial copy is still
+        // opening somewhere else: the open moves there instead of refusing the seek.
+        if let Command::Seek {
+            seconds,
+            mode: SeekMode::Absolute,
+            precision: SeekPrecision::Exact,
+        } = command
+            && self.machine.machine().status() == PlaybackStatus::Opening
+            && let Some(continuation) = self.partial_continuation.clone()
+        {
+            let at = if seconds.is_finite() {
+                seconds.clamp(0.0, continuation.duration.max(0.0))
+            } else {
+                0.0
+            };
+            let asked_place = Some((at, continuation.duration));
+            if let Some(result) = self.continue_page_at(engine, continuation, at, asked_place) {
+                return result;
+            }
+        }
         let paused = load_options.paused;
         // A page URL's start time (`?t=`, `#t=`) opens the video at that second;
         // the source is the URL without it, so History, posters and yt-dlp see one
@@ -8349,6 +8439,7 @@ impl State {
             self.replay_engine_path = None;
             self.partial_replay = None;
             self.partial_seek_target = None;
+            self.partial_continuation = None;
             self.pending_replay_fallback = None;
             self.pending_stream_retry = None;
             self.replay_cache.source_changed();
@@ -8581,11 +8672,19 @@ impl State {
                         let yt_dlp = self.url_resolver.discover();
                         let js_runtime = self.url_resolver.js_runtime_args();
                         self.replay_cache.set_tools(yt_dlp, js_runtime);
-                        self.replay_cache.offer_stream(
-                            location.clone(),
-                            self.source_generation,
-                            replay_format_selector,
-                        );
+                        if load_options.same_page {
+                            self.replay_cache.offer_continued_stream(
+                                location.clone(),
+                                self.source_generation,
+                                replay_format_selector,
+                            );
+                        } else {
+                            self.replay_cache.offer_stream(
+                                location.clone(),
+                                self.source_generation,
+                                replay_format_selector,
+                            );
+                        }
                     } else {
                         self.replay_cache.disarm_generation(self.source_generation);
                     }
@@ -9716,9 +9815,11 @@ impl State {
             && let Some(at) = playback.time_pos.filter(|at| at.is_finite() && *at >= 0.0)
         {
             self.last_vod_position = Some(at);
+            // A seek the engine was given is answered by its next position. One kept
+            // from it is not: its place stands until the next seek.
             if self
                 .partial_seek_target
-                .is_some_and(|(_, reported_then)| reported_then != Some(at))
+                .is_some_and(|target| !target.held && target.reported_then != Some(at))
             {
                 self.partial_seek_target = None;
             }
@@ -15958,7 +16059,9 @@ exit 1
             let url = "http://127.0.0.1:9/long.mp4";
             let (session, handle, growing, _, _) = partial_replay_session(&root, url);
             seek_to(&session, 17.0, SeekMode::Absolute, SeekPrecision::Keyframe);
-            // No other position was reported before the copy ran out.
+            // The thumb is held, and the copy plays on to its end meanwhile.
+            handle.publish(|obs| obs.playback.time_pos = Some(2.0), vec![]);
+            assert!(wait_for(|| session.snapshot().time_pos == Some(2.0)));
             handle.publish_for_loads(
                 |_| {},
                 vec![(
@@ -15974,6 +16077,179 @@ exit 1
             assert!(wait_for(|| network_open_at(&handle, url).is_some()));
             let continued = network_open_at(&handle, url).unwrap();
             assert!((continued - 17.0).abs() < 1e-6, "{continued}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_place_of_a_drag_that_was_dropped_long_ago_is_not_where_playback_goes() {
+            let root = TestDir::new();
+            let url = "http://127.0.0.1:9/long.mp4";
+            let (session, handle, growing, _, _) = partial_replay_session(&root, url);
+            seek_to(&session, 17.0, SeekMode::Absolute, SeekPrecision::Keyframe);
+            handle.publish(|obs| obs.playback.time_pos = Some(2.0), vec![]);
+            assert!(wait_for(|| session.snapshot().time_pos == Some(2.0)));
+            {
+                // The drag ended without a release, some time ago.
+                let mut state = lock(&session.shared.state);
+                let target = state.partial_seek_target.as_mut().expect("the held place");
+                target.asked = Instant::now()
+                    .checked_sub(PARTIAL_SEEK_TARGET_HOLD + Duration::from_secs(1))
+                    .expect("a clock that has run for half a minute");
+            }
+            handle.publish_for_loads(
+                |_| {},
+                vec![(
+                    MpvEvent::EndFile {
+                        reason: EndFileReason::Eof,
+                        diagnostic_messages: Vec::new(),
+                        path: Some(growing.to_string_lossy().into_owned()),
+                        last_duration: Some(20.0),
+                    },
+                    Some(1),
+                )],
+            );
+            assert!(wait_for(|| network_open_at(&handle, url).is_some()));
+            let continued = network_open_at(&handle, url).unwrap();
+            assert!((continued - 2.0).abs() < 1e-6, "{continued}");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_seek_that_settles_a_place_while_the_page_reopens_moves_the_open_there() {
+            let root = TestDir::new();
+            let url = "http://127.0.0.1:9/long.mp4";
+            let (session, handle, _growing, _, _) = partial_replay_session(&root, url);
+            seek_to(&session, 14.0, SeekMode::Absolute, SeekPrecision::Exact);
+            handle.publish(|_| {}, vec![]);
+            assert!(wait_for(|| network_opens(&handle, url) == 1));
+            // The release of a drag arrives while the page is still opening.
+            seek_to(&session, 18.0, SeekMode::Absolute, SeekPrecision::Exact);
+            assert!(wait_for(|| network_opens(&handle, url) == 2));
+            let starts: Vec<Option<f64>> = handle
+                .forwarded()
+                .iter()
+                .filter_map(|command| match command {
+                    Command::Open { resume_from, .. } => Some(*resume_from),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(starts, vec![Some(14.0), Some(18.0)]);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_download_the_viewer_cancelled_is_not_started_again_at_the_end_of_the_copy() {
+            let root = TestDir::new();
+            let url = "http://127.0.0.1:9/long.mp4";
+            let (session, handle, growing, _, _) = partial_replay_session(&root, url);
+            let _ = session.dispatch(&Command::ReplayCache {
+                action: ReplayCacheAction::CancelDownload {},
+            });
+            lock(&session.shared.state)
+                .replay_cache
+                .finish_test_cancel();
+            reach_the_boundary(&session, &handle, &growing);
+            assert!(wait_for(|| network_open_at(&handle, url).is_some()));
+            let state = lock(&session.shared.state);
+            assert_eq!(state.replay_cache.armed_url(), None);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_place_a_seek_asked_for_is_kept_when_the_player_closes_while_the_page_reopens() {
+            let root = TestDir::new();
+            let url = "http://127.0.0.1:9/long.mp4";
+            let (session, handle, _growing, _, _) = partial_replay_session(&root, url);
+            seek_to(&session, 14.0, SeekMode::Absolute, SeekPrecision::Exact);
+            handle.publish(|_| {}, vec![]);
+            assert!(wait_for(|| network_opens(&handle, url) == 1));
+            let _ = session.dispatch(&Command::Close {});
+            let state = lock(&session.shared.state);
+            let saved = state
+                .history
+                .saved_position(&PlaylistItem::Url(url.to_owned()));
+            assert_eq!(saved, Some(14.0));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_video_hidden_from_history_stays_hidden_when_its_partial_copy_continues() {
+            let root = TestDir::new();
+            let url = "http://127.0.0.1:9/long.mp4";
+            let (session, handle, growing, _, _) = partial_replay_session(&root, url);
+            let item = PlaylistItem::Url(url.to_owned());
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::SetHistoryHidden {
+                    source: MediaSource {
+                        kind: SourceKind::Url,
+                        location: url.to_owned(),
+                        path_bytes: None,
+                    },
+                    hidden: true,
+                },
+            });
+            assert_eq!(
+                lock(&session.shared.state)
+                    .history
+                    .hidden_from_history(&item),
+                Some(true)
+            );
+            reach_the_boundary(&session, &handle, &growing);
+            assert!(wait_for(|| network_open_at(&handle, url).is_some()));
+            handle.publish_for_loads(
+                |obs| obs.playback.time_pos = Some(10.5),
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(2),
+                )],
+            );
+            assert!(wait_for(|| {
+                let snapshot = session.snapshot();
+                snapshot.status == Status::Playing && snapshot.time_pos == Some(10.5)
+            }));
+            assert_eq!(
+                lock(&session.shared.state)
+                    .history
+                    .hidden_from_history(&item),
+                Some(true)
+            );
+            // The viewer opening it again is what brings it back.
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            handle.publish_for_loads(
+                |_| {},
+                vec![(
+                    MpvEvent::FileLoaded {
+                        video_dimensions: None,
+                    },
+                    Some(3),
+                )],
+            );
+            assert!(wait_for(|| {
+                lock(&session.shared.state)
+                    .history
+                    .hidden_from_history(&item)
+                    == Some(false)
+            }));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_clip_is_cut_from_the_finished_copy_once_the_download_is_done() {
+            let root = TestDir::new();
+            let url = "http://127.0.0.1:9/long.mp4";
+            let (session, _handle, _growing, _, _) = partial_replay_session(&root, url);
+            let finished = lock(&session.shared.state)
+                .replay_cache
+                .complete_test_download(b"the finished copy");
+            let snapshot = session.snapshot();
+            let source = lock(&session.shared.state).clip_export_source(&snapshot);
+            assert_eq!(source.local_path, Some(finished));
+            assert_eq!(source.refusal, None);
         }
 
         #[cfg(unix)]

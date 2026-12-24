@@ -1867,6 +1867,10 @@ fn read_download_output(
         if audio_first && let Some(plan) = line.strip_prefix(PLAN_PREFIX) {
             in_leading_audio =
                 serde_json::from_str::<Vec<String>>(plan).is_ok_and(|formats| formats.len() == 2);
+        } else if in_leading_audio && leading_file_was_on_disk(line) {
+            // A download taken up again: the audio is there, and the video counts
+            // on from what it has, so its count never starts again.
+            in_leading_audio = false;
         } else if let Some(mut progress) = parse_progress_line(job_id, line) {
             if in_leading_audio {
                 if progress.downloaded_bytes < last_downloaded_bytes {
@@ -2071,6 +2075,18 @@ fn parse_progress_line(job_id: DownloadJobId, line: &str) -> Option<MediaDownloa
         job_id,
         downloaded_bytes,
         total_bytes,
+    })
+}
+
+/// A file that was whole before this run is reported once, with its size and no count
+/// of bytes downloaded.
+fn leading_file_was_on_disk(line: &str) -> bool {
+    line.strip_prefix(PROGRESS_PREFIX).is_some_and(|rest| {
+        let mut fields = rest.split('\t');
+        fields
+            .next()
+            .is_some_and(|count| parse_optional_u64(count).is_none())
+            && fields.next().and_then(parse_optional_u64).is_some()
     })
 }
 
@@ -2336,6 +2352,18 @@ mod output_tests {
         }
         let shown = percentages(&said, true);
         assert_eq!(shown, vec![0, 1, 50, 100], "the video alone is counted");
+
+        // Taken up again after it was set aside: the audio is on disk and the video
+        // counts on from the two hundred megabytes it has.
+        let mut resumed = String::from("OKP-PLAN\t[\"251\", \"401\"]\n");
+        resumed.push_str("OKP-PROGRESS\tNA\t5000000\tNA\n");
+        for megabytes in [200, 350, 500] {
+            resumed.push_str(&format!(
+                "OKP-PROGRESS\t{}\t500000000\tNA\n",
+                megabytes * 1_000_000
+            ));
+        }
+        assert_eq!(percentages(&resumed, true), vec![40, 70, 100]);
 
         // A download that is one file has its percentage from the start.
         let single = said.replace("[\"251\", \"401\"]", "NA");

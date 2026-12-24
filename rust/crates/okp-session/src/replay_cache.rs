@@ -256,6 +256,9 @@ pub struct SessionReplayCache {
     /// Versioned candidates temporarily rejected for the current playback intent (e.g.
     /// missing a requested audio track) without deleting an otherwise valid cache file.
     temporarily_rejected_versions: Vec<(String, Option<String>, QuarantineVersion)>,
+    /// The page and selection whose download the viewer cancelled. It is not started
+    /// again until the viewer opens a page.
+    cancelled_by_viewer: Option<(String, Option<String>)>,
 }
 
 enum PinLookup {
@@ -318,6 +321,7 @@ impl SessionReplayCache {
             acquired: None,
             rejected: HashSet::new(),
             temporarily_rejected_versions: Vec::new(),
+            cancelled_by_viewer: None,
         };
         cache.status = cache.resting_status();
         cache
@@ -530,6 +534,38 @@ impl SessionReplayCache {
         source_generation: u64,
         format_selector: Option<String>,
     ) {
+        // The viewer opened a page: a cancel of theirs has done its work.
+        self.cancelled_by_viewer = None;
+        self.offer(url, source_generation, format_selector);
+    }
+
+    /// [`Self::offer_stream`] for an open the player made by itself to go on with the
+    /// page that was playing: a partial copy ran out, a stream failed. A download of
+    /// that page the viewer cancelled is not started again by it.
+    pub fn offer_continued_stream(
+        &mut self,
+        url: String,
+        source_generation: u64,
+        format_selector: Option<String>,
+    ) {
+        let cancelled = self
+            .cancelled_by_viewer
+            .as_ref()
+            .is_some_and(|(key, selector)| {
+                *key == replay_source_key(&url) && *selector == format_selector
+            });
+        if cancelled {
+            self.current_generation = source_generation;
+            self.candidate = None;
+            self.resumable = None;
+            self.ready_for_handoff = None;
+            self.reset_scheduler();
+            return;
+        }
+        self.offer(url, source_generation, format_selector);
+    }
+
+    fn offer(&mut self, url: String, source_generation: u64, format_selector: Option<String>) {
         self.current_generation = source_generation;
         self.candidate = None;
         self.ineligible_generation = None;
@@ -1084,6 +1120,29 @@ impl SessionReplayCache {
             }
         }
         None
+    }
+
+    /// [`Self::cancel_active`] on the viewer's word. Their cancel holds while the
+    /// player goes on with the same page by itself; see
+    /// [`Self::offer_continued_stream`].
+    pub fn cancel_by_viewer(&mut self) -> bool {
+        let stopped = self
+            .active
+            .as_ref()
+            .filter(|active| !active.disarmed)
+            .map(|active| (active.source_key.clone(), active.format_selector.clone()))
+            .or_else(|| {
+                self.resumable.as_ref().map(|resumable| {
+                    (
+                        resumable.source_key.clone(),
+                        resumable.format_selector.clone(),
+                    )
+                })
+            });
+        if stopped.is_some() {
+            self.cancelled_by_viewer = stopped;
+        }
+        self.cancel_active()
     }
 
     /// Cancel an active background download, returning true if one was running.
@@ -2233,6 +2292,37 @@ impl SessionReplayCache {
             video: copy.video,
             audio: copy.audio,
         })
+    }
+
+    /// The cancelled test download is gone, as after its worker reported.
+    #[cfg(test)]
+    pub(crate) fn finish_test_cancel(&mut self) {
+        if let Some(active) = self.active.take() {
+            assert!(active.cancelled_by_user);
+            self.abandon(active.staging);
+        }
+        self.status = self.resting_status();
+    }
+
+    /// The test download finished: its copy of these bytes is in the cache.
+    #[cfg(test)]
+    pub(crate) fn complete_test_download(&mut self, media: &[u8]) -> PathBuf {
+        let active = self.active.take().expect("a test download");
+        let file = active
+            .staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        std::fs::write(&file, media).expect("merged media");
+        let media = okp_core::media_download::DownloadedMedia::new(file, media.len() as u64)
+            .expect("downloaded media");
+        self.status = InternalStatus::Ready;
+        self.cache
+            .as_ref()
+            .expect("cache")
+            .complete_download(active.staging, media, 1)
+            .expect("commit")
+            .path
     }
 
     /// Whether the running download was told to make way for playback.
@@ -3541,6 +3631,42 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         cache.abandon(active.staging);
         assert!(!open(&cache, &unix_rules()));
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn a_download_the_viewer_cancelled_starts_again_only_when_the_viewer_opens_a_page() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/bin/false"));
+        let url = "https://example.com/long";
+        let other = "https://example.com/other";
+        let selector = Some("best".to_owned());
+        downloading(&mut cache, url, selector.as_deref());
+        cache.cancel_by_viewer();
+        cache.finish_test_cancel();
+
+        // The player goes on with the same page by itself: the cancel holds.
+        cache.offer_continued_stream(url.to_owned(), 2, selector.clone());
+        assert_eq!(cache.armed_url(), None);
+        // Another quality of the page, or another page, was not what they cancelled.
+        cache.offer_continued_stream(url.to_owned(), 3, None);
+        assert_eq!(cache.armed_url(), Some(url));
+        cache.offer_continued_stream(other.to_owned(), 4, selector.clone());
+        assert_eq!(cache.armed_url(), Some(other));
+        cache.offer_continued_stream(url.to_owned(), 5, selector.clone());
+        assert_eq!(cache.armed_url(), None, "the cancel still holds");
+
+        // The viewer opens the page: a new viewing.
+        cache.offer_stream(url.to_owned(), 6, selector.clone());
+        assert_eq!(cache.armed_url(), Some(url));
+        cache.offer_continued_stream(url.to_owned(), 7, selector);
+        assert_eq!(cache.armed_url(), Some(url));
+
+        // A download the player stopped by itself is no cancel of the viewer's.
+        downloading(&mut cache, other, None);
+        cache.cancel_active();
+        cache.finish_test_cancel();
+        cache.offer_continued_stream(other.to_owned(), 8, None);
+        assert_eq!(cache.armed_url(), Some(other));
     }
 
     #[test]
