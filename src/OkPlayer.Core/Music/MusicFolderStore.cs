@@ -12,7 +12,7 @@ namespace OkPlayer.Core.Music;
 public enum MusicFolderEdit
 {
     Done,
-    /// <summary>The folder is on the list already, or was not on it when it was to be removed.</summary>
+    /// <summary>The folder was on this list already, or was not on it when it was to be removed.</summary>
     Unchanged,
     /// <summary>Not a full folder path.</summary>
     NotAFolder,
@@ -23,7 +23,8 @@ public enum MusicFolderEdit
 }
 
 /// <summary>The music folders the user picked, kept in <c>%APPDATA%\OkPlayer\music-folders.json</c>. A folder that
-/// is away stays on the list: only the user takes one off.</summary>
+/// is away stays on the list: only the user takes one off. Another running copy of the app may change the file, so
+/// every change starts from what is in it now.</summary>
 public sealed class MusicFolderStore
 {
     private sealed class Stored
@@ -35,6 +36,10 @@ public sealed class MusicFolderStore
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+
+    // Defender and the search indexer lock a new file for a moment, as in SettingsService.
+    private const int Attempts = 8;
+    private const int Pause = 30; // milliseconds
 
     private readonly string? _path;
     private readonly Func<bool> _isPrivate;
@@ -80,18 +85,34 @@ public sealed class MusicFolderStore
             return MusicFolderEdit.Private;
         if (Normalize(folder) is not { } path)
             return MusicFolderEdit.NotAFolder;
-        if (!_loaded && !Load())
-            return MusicFolderEdit.NotSaved; // unknown folders may be in there
-        return _folders.Contains(path, Paths) ? MusicFolderEdit.Unchanged : Replace([.. _folders, path]);
+        return Edit(folders => folders.Contains(path, Paths) ? null : [.. folders, path]);
     }
 
     public MusicFolderEdit Remove(string folder)
     {
         if (ReadOnly)
             return MusicFolderEdit.Private;
-        if (Normalize(folder) is not { } path || !_folders.Contains(path, Paths))
+        if (Normalize(folder) is not { } path)
             return MusicFolderEdit.Unchanged;
-        return Replace(_folders.Where(known => !Paths.Equals(known, path)).ToList());
+        return Edit(folders => folders.Contains(path, Paths)
+            ? folders.Where(known => !Paths.Equals(known, path)).ToList() : null);
+    }
+
+    /// <summary>Change the list as it is in the file now, not as this copy of the app read it.</summary>
+    /// <param name="change">Gives the new list, or null when there is nothing to change.</param>
+    private MusicFolderEdit Edit(Func<List<string>, List<string>?> change)
+    {
+        List<string> known = _folders;
+        for (int attempt = 0; !Load(); attempt++)
+        {
+            if (attempt == Attempts)
+                return MusicFolderEdit.NotSaved; // unknown folders may be in there
+            Thread.Sleep(Pause);
+        }
+        if (change(_folders) is { } folders)
+            return Replace(folders);
+        // Nothing to write. When another copy has made this very change, it is news for the library here.
+        return _folders.SequenceEqual(known) ? MusicFolderEdit.Unchanged : MusicFolderEdit.Done;
     }
 
     /// <summary>One spelling for a folder: absolute, without <c>..</c> and without a separator at the end. Null when
@@ -114,7 +135,10 @@ public sealed class MusicFolderStore
         try
         {
             if (_path is not null && File.Exists(_path))
+            {
                 _folders = Parse(File.ReadAllText(_path));
+                _broken = false;
+            }
             return _loaded = true;
         }
         catch (JsonException)
@@ -146,7 +170,6 @@ public sealed class MusicFolderStore
 
     private static bool Save(string path, string json)
     {
-        // Defender and the search indexer lock a new file for a moment, as in SettingsService.
         for (int attempt = 0; ; attempt++)
         {
             try
@@ -158,9 +181,9 @@ public sealed class MusicFolderStore
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                if (attempt == 8)
+                if (attempt == Attempts)
                     return false;
-                Thread.Sleep(30);
+                Thread.Sleep(Pause);
             }
         }
     }
