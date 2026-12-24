@@ -151,6 +151,11 @@ public class PlaylistTests
         Assert.Equal("4", seen[0]);                      // the playing file stays first
         Assert.Equal(p.Items, seen.Order());             // a full permutation, no repeats
         Assert.NotEqual(["4", "1", "2", "3", "5", "6"], seen); // and not the order of the list
+
+        p.Repeat = RepeatMode.All;
+        string[] again = [.. p.Items.Select(_ => p.Next()!)];
+        Assert.Equal("4", again[0]);
+        Assert.Equal(p.Items, again.Order()); // each once more
     }
 
     [Fact]

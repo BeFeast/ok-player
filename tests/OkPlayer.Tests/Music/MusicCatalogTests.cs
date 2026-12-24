@@ -139,17 +139,24 @@ public sealed class MusicCatalogTests : MusicFiles
     public async Task Stopping_keeps_the_library()
     {
         Write("a/1.mp3");
-        using var go = new ManualResetEventSlim(true);
+        using var go = new ManualResetEventSlim();
         var music = Open(new MusicScanner { List = folder => { go.Wait(Patience); return new DirectoryInfo(folder).EnumerateFileSystemInfos(); } });
         music.Folders.Add(At("a"));
+        async Task StopAScanAsync()
+        {
+            go.Reset();
+            Task scan = music.ScanAsync();
+            music.Stop();
+            Assert.False(music.Scanning);
+            go.Set();
+            await scan.WaitAsync(Patience);
+        }
+
+        await StopAScanAsync();
+        Assert.Empty(music.Library.Songs);
         await music.ScanAsync().WaitAsync(Patience);
         Write("a/2.mp3");
-        go.Reset();
-        Task scan = music.ScanAsync();
-        music.Stop();
-        Assert.False(music.Scanning);
-        go.Set();
-        await scan.WaitAsync(Patience);
+        await StopAScanAsync();
         Assert.EndsWith("1.mp3", Assert.Single(music.Library.Songs).Path); // as it was, without what the stopped scan found
     }
 }

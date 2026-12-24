@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using OkPlayer.App.Services;
 using OkPlayer.Core;
@@ -46,14 +47,42 @@ public class SettingsServiceTests : IDisposable
             {
                 bool on => !on,
                 int number => number + 7,
-                double number => number + 0.5,
+                double number => number - 0.6, // below zero for the picture
                 _ => $"play-pause=P\nof={setting.Name}",
             });
+        var chosen = settings.ConvertAll(setting => (setting.Name, setting.GetValue(a.Current))); // as saving may change it
         Assert.True(a.Save());
 
         var reloaded = New().Current; // a fresh service reads the same file
-        Assert.All(settings, setting =>
-            Assert.Equal((setting.Name, setting.GetValue(a.Current)), (setting.Name, setting.GetValue(reloaded))));
+        Assert.Equal(chosen, settings.ConvertAll(setting => (setting.Name, setting.GetValue(reloaded))));
+    }
+
+    /// <summary>The names in the files the viewers have. A setting under another name would be lost to them.</summary>
+    [Fact]
+    public void EverySettingKeepsItsNameInTheFile()
+    {
+        const string stored = """
+        {
+          "version": 2,
+          "playback": { "volume": 42, "resume": false, "default_speed": 1.5, "skip_step_seconds": 9, "hide_controls_when_paused": false },
+          "audio": { "normalization": true, "device": "wasapi/{headphones}" },
+          "video": { "hwdec": "no", "brightness": 18, "contrast": -12, "saturation": 24, "gamma": -6 },
+          "subtitles": { "scale": 1.4, "position": 90, "style": "Boxed" },
+          "appearance": { "theme": "Light", "palette": "Auto", "light_palette": "Riviera", "dark_palette": "Scope",
+            "accent_source": "System", "history_layout": "Grid" },
+          "updates": { "auto_check": false, "channel": "public" },
+          "advanced": { "keybindings": "play-pause=P" },
+          "privacy": { "history_retention_days": 30 }
+        }
+        """;
+        File.WriteAllText(_path, stored);
+        var service = New();
+        var defaults = new AppSettings();
+        Assert.All(typeof(AppSettings).GetProperties().Where(p => p.Name != nameof(AppSettings.SchemaVersion)), setting =>
+            Assert.NotEqual((setting.Name, setting.GetValue(defaults)), (setting.Name, setting.GetValue(service.Current))));
+
+        Assert.True(service.Save());
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(stored), JsonNode.Parse(File.ReadAllText(_path))));
     }
 
     // Regression: %APPDATA% files take brief exclusive locks from Defender / the Search indexer. The save

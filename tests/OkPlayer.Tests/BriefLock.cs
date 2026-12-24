@@ -9,6 +9,8 @@ internal static class BriefLock
     /// file can be replaced while another program holds it.</param>
     public static Task Release(FileStream held, int afterMilliseconds, string? taken = null)
     {
+        if (OperatingSystem.IsWindows())
+            taken = null; // the held file itself is in the way there, and that is what has to be tried
         if (taken is not null)
             Directory.CreateDirectory(taken);
         return Task.Factory.StartNew(() =>
