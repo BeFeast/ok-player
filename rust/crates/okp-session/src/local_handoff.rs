@@ -339,19 +339,6 @@ pub(crate) fn extract_active_track_intents(
     }
 }
 
-/// Probe a verified local file in a throwaway headless libmpv instance, returning a
-/// plain error message for callers that only need pass/fail metadata.
-#[allow(dead_code)]
-pub(crate) fn probe_local_media_with_mpv(
-    path: &Path,
-    cancel: &AtomicBool,
-) -> Result<LocalProbedMedia, String> {
-    probe_local_media_with_mpv_detailed(path, cancel).map_err(|err| match err {
-        LocalPreProbeError::Cancelled => "cancelled".to_owned(),
-        LocalPreProbeError::Transient(msg) | LocalPreProbeError::InvalidMedia(msg) => msg,
-    })
-}
-
 /// Probe a verified local file in a throwaway headless libmpv instance with
 /// structured transient vs invalid-media classification.
 pub(crate) fn probe_local_media_with_mpv_detailed(

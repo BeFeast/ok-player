@@ -2571,21 +2571,6 @@ pub(crate) fn side_panel_segment_button(label: &str, selected: bool) -> gtk::But
     button
 }
 
-#[allow(dead_code)]
-pub(crate) fn preferred_side_panel_mode(state: &Rc<RefCell<PlayerState>>) -> SidePanelMode {
-    let state = state.borrow();
-    let source = state.mpv.as_ref().and_then(|mpv| {
-        let has_embedded = !mpv.observed_chapters().is_empty();
-        let duration = mpv.observed_playback_state().duration.unwrap_or(0.0);
-        chapter_math::active_chapter_source(has_embedded, duration)
-    });
-    if source.is_some() {
-        SidePanelMode::Chapters
-    } else {
-        SidePanelMode::UpNext
-    }
-}
-
 pub(crate) fn update_side_panel_tab_state(
     chapters_tab: &gtk::Button,
     up_next_tab: &gtk::Button,

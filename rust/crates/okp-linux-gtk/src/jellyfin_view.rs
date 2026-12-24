@@ -1297,15 +1297,6 @@ impl LibrarySurface {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn connected_summary(&self) -> Option<(String, String)> {
-        let user = self.model.borrow().user.clone()?;
-        let server = load_saved_session()
-            .map(|s| s.server)
-            .unwrap_or_else(|| self.server_entry.text().trim().to_owned());
-        Some((user, server))
-    }
-
     pub(crate) fn has_saved_session() -> bool {
         load_saved_session().is_some()
     }
