@@ -70,8 +70,6 @@ public static class Desk
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
-    /// <summary>For the dialogs of Windows, whose fields and buttons have nothing to offer to UI Automation here.</summary>
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SetText(IntPtr window, uint message, IntPtr w, string text);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect rect, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DevMode settings);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettings(ref DevMode settings, int flags);
@@ -3865,41 +3863,42 @@ Scenario 'youtube-up-next' {
 
 Scenario 'save-video-chapters' {
   if (-not $StandIn) { Skip 'the progress of Save Video' $NoStandIn; return }
-  $folder = Join-Path $env:PUBLIC 'Videos\UI check saved'
+  $folder = [Environment]::GetFolderPath('MyDocuments') # where the dialog of Windows begins
+  $target = Join-Path $folder 'A walk by the sea.mkv'
+  $files = { @(Get-ChildItem $folder -Force | ForEach-Object Name) }
+  $before = (& $files) -join '|'
+  $part = { param([string]$Id) $UIA::FromHandle($MainWindow).FindFirst($Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)) }
   $env:OKP_UI_CHECK_YOUTUBE = 'http://127.0.0.1:1'
   try {
     foreach ($look in $Looks) {
       $where = Get-LookName $look
       Set-TextSize $look.Size
       foreach ($cancel in $true, $false) {
-        if (Test-Path $folder) { Remove-Item $folder -Recurse -Force }
-        New-Item -ItemType Directory $folder | Out-Null
+        if (Test-Path $target) { Remove-Item $target }
         New-Profile -Theme $look.Theme
         Save-YtDlp 1 300
         Start-Player
         Set-Size $MainWindow $look.Width $look.Height
-        $target = Join-Path $folder 'A walk by the sea.mkv'
         Step "${where}: $($cancel ? 'Cancel while the chapters are written leaves no file' : 'the steps of a save fit and do not jump')" {
           Open-ByRightClick (Find 'A walk by the sea*' 'Button' $MainWindow)
           Press (Find 'Save Video…' 'MenuItem')
           $dialog = Wait-For 'the dialog of Windows' { [Desk]::WindowsOf($Player.Id) | Where-Object { [Desk]::ClassOf($_) -eq '#32770' } | Select-Object -First 1 } 20
           Start-Sleep -Seconds 1
-          [Desk]::SetText((Find-Id '1001' $dialog).Current.NativeWindowHandle, 0xC, 0, $target) | Out-Null
           [Desk]::PostMessage((Find-Id '1' $dialog).Current.NativeWindowHandle, 0xF5, 0, 0) | Out-Null
           $seen = [ordered]@{}; $shots = @{}
           $until = [DateTime]::UtcNow.AddSeconds(50)
           while ([DateTime]::UtcNow -lt $until) {
-            $stage = Find-All '' 'Text' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'StageText' } | Select-Object -First 1
-            if (-not $stage) { if ($seen.Count) { break }; Start-Sleep -Milliseconds 50; continue }
-            try { $text = $stage.Current.Name; $box = $stage.Current.BoundingRectangle; $meter = (Find-Id 'Meter' $MainWindow).Current.BoundingRectangle }
+            $stage = & $part 'StageText'
+            $bar = & $part 'Meter'
+            if (-not $stage -or -not $bar) { if ($seen.Count) { break }; Start-Sleep -Milliseconds 50; continue }
+            try { $text = $stage.Current.Name; $box = $stage.Current.BoundingRectangle; $meter = $bar.Current.BoundingRectangle }
             catch { if ($seen.Count) { break }; continue }
             $kind = $text -replace '\d+(\.\d+)?', '#'
             if (-not $seen.Contains($kind)) { $seen[$kind] = @() }
             $seen[$kind] += [pscustomobject]@{ Text = $text; Left = $box.Left; Height = $box.Height; Right = $box.Right; MeterLeft = $meter.Left; MeterTop = $meter.Top; MeterWidth = $meter.Width }
             if (-not $shots[$kind]) { $shots[$kind] = 1; Save-Picture "$where, $($kind -replace '[#%…]', '')" $MainWindow }
             if ($cancel -and $text -match '^Saving with chapters… \d') {
-              $parts = @(Get-ChildItem $folder -Recurse -File -Force)
-              Write-Line "  while it runs: $($parts.Count) files in the folder"
+              Write-Line "  while it runs: $((& $files | Where-Object { $_ -notin ($before -split '\|') }) -join ', ')"
               Press (Find 'Cancel saving the video' 'Button' $MainWindow)
               break
             }
@@ -3911,15 +3910,15 @@ Scenario 'save-video-chapters' {
           Assert (@($seen.Keys) -like 'Looking for chapters*') 'It never looked for chapters.'
           Assert (@($seen.Keys) -like 'Saving with chapters*#*') 'It never told how far the chapters are.'
           if ($cancel) {
-            Wait-For 'the files to go' { -not (Get-ChildItem $folder -Force) } 10 | Out-Null
+            Wait-For 'the files to go' { ((& $files) -join '|') -eq $before } 10 | Out-Null
             Wait-Gone 'Cancel saving the video' 'Button'
             Save-Picture "$where, after Cancel" $MainWindow
             return
           }
           Find 'Show in Explorer' 'Button' $MainWindow -Seconds 30 | Out-Null
           Save-Picture "$where, saved" $MainWindow
-          $left = @(Get-ChildItem $folder -Force | ForEach-Object Name)
-          Assert (($left -join '|') -eq 'A walk by the sea.mkv') "The folder has $($left -join ', ')."
+          $new = @(& $files | Where-Object { $_ -notin ($before -split '\|') })
+          Assert (($new -join '|') -eq 'A walk by the sea.mkv') "New in the folder: $($new -join ', ')."
           $says = & (Join-Path (Split-Path $App) 'ffmpeg.exe') -hide_banner -i $target 2>&1 | Out-String
           Assert ($says -match 'The second half') 'The file has no chapters.'
           $running = @($seen.Values | ForEach-Object { $_ } | Where-Object { $_.MeterWidth -gt 0 })
