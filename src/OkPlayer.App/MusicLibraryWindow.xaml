@@ -3,40 +3,43 @@
     x:Class="OkPlayer.App.MusicLibraryWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ctl="using:OkPlayer.App.Controls"
     xmlns:vm="using:OkPlayer.App.ViewModels">
 
     <Grid x:Name="Root" Background="{ThemeResource OkSettingsWindowBrush}" RowDefinitions="42,Auto,Auto,*">
         <Grid x:Name="DragRegion" Background="Transparent" />
 
-        <Grid Grid.Row="1" Margin="24,0,24,10" ColumnDefinitions="Auto,*,220,Auto" ColumnSpacing="14">
+        <Grid Grid.Row="1" Margin="24,0,24,10" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="14">
             <TextBlock Text="Music" Style="{StaticResource OkSettingsTitleTextStyle}" VerticalAlignment="Center" />
             <SelectorBar x:Name="ViewBar" Grid.Column="1" VerticalAlignment="Center" SelectionChanged="OnViewChanged">
                 <SelectorBarItem x:Name="AlbumsItem" Text="Albums" IsSelected="True" />
                 <SelectorBarItem x:Name="ArtistsItem" Text="Artists" />
                 <SelectorBarItem x:Name="FoldersItem" Text="Folders" />
             </SelectorBar>
-            <AutoSuggestBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search music" QueryIcon="Find"
-                            AutomationProperties.Name="Search music" VerticalAlignment="Center" TextChanged="OnSearchChanged" />
-            <Button Grid.Column="3" MinHeight="32" Padding="12,4" CornerRadius="7" Content="Music folders" FontSize="12.5">
-                <Button.Flyout>
-                    <Flyout x:Name="FoldersFlyout" Placement="BottomEdgeAlignedRight" Opening="OnFoldersOpening">
-                        <StackPanel Width="340" Spacing="8">
-                            <TextBlock x:Name="PrivateNote" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5"
-                                       Foreground="{ThemeResource OkTextSecondaryBrush}"
-                                       Text="Private session: the list of folders cannot be changed." />
-                            <TextBlock x:Name="NoFoldersNote" Text="No folders yet" FontSize="12.5"
-                                       Foreground="{ThemeResource OkTextSecondaryBrush}" />
-                            <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto">
-                                <StackPanel x:Name="FolderRows" Spacing="4" />
-                            </ScrollViewer>
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button x:Name="AddButton" Content="Add folder&#x2026;" Click="OnAddFolder" CornerRadius="7" FontSize="12.5" />
-                                <Button x:Name="RescanButton" Content="Scan again" Click="OnRescan" CornerRadius="7" FontSize="12.5" />
+            <ctl:WrapRow Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <AutoSuggestBox x:Name="SearchBox" Width="220" PlaceholderText="Search music" QueryIcon="Find"
+                                AutomationProperties.Name="Search music" TextChanged="OnSearchChanged" />
+                <Button MinHeight="32" Padding="12,4" CornerRadius="7" Content="Music folders" FontSize="12.5">
+                    <Button.Flyout>
+                        <Flyout x:Name="FoldersFlyout" Placement="BottomEdgeAlignedRight" Opening="OnFoldersOpening">
+                            <StackPanel Width="340" Spacing="8">
+                                <TextBlock x:Name="PrivateNote" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5"
+                                           Foreground="{ThemeResource OkTextSecondaryBrush}"
+                                           Text="Private session: the list of folders cannot be changed." />
+                                <TextBlock x:Name="NoFoldersNote" Text="No folders yet" FontSize="12.5"
+                                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel x:Name="FolderRows" Spacing="4" />
+                                </ScrollViewer>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="AddButton" Content="Add folder&#x2026;" Click="OnAddFolder" CornerRadius="7" FontSize="12.5" />
+                                    <Button x:Name="RescanButton" Content="Scan again" Click="OnRescan" CornerRadius="7" FontSize="12.5" />
+                                </StackPanel>
                             </StackPanel>
-                        </StackPanel>
-                    </Flyout>
-                </Button.Flyout>
-            </Button>
+                        </Flyout>
+                    </Button.Flyout>
+                </Button>
+            </ctl:WrapRow>
         </Grid>
 
         <StackPanel Grid.Row="2" Margin="24,0,24,0" Spacing="6">

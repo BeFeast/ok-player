@@ -2010,6 +2010,12 @@ Scenario 'large-headers' {
                 else { Assert ([Math]::Abs($box.Height - 32) -le 1) "'$button' is $($box.Height) high and was 32." }
                 Assert ($box.Right -le $frame.Right -and $box.X -ge $frame.Left -and $box.Width -gt 60) "'$button' is cut off."
               }
+              if ($name -eq 'Music') {
+                $tab = (Find 'Folders' 'ListItem' $window).Current.BoundingRectangle
+                $search = (Find 'Search music' '' $window).Current.BoundingRectangle
+                Write-Line "  text $size %, ${width}, the last tab: $($tab.X) to $($tab.Right), the search from $($search.X)"
+                Assert ($tab.Width -gt 30 -and $tab.Right -le $search.X) 'The tab Folders is covered.'
+              }
             }
           } finally { Close-Window $window }
         }
