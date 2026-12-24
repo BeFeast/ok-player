@@ -61,6 +61,7 @@ fn check_upload(seconds: u32, expect_retry: bool) {
         cache: &cache,
         cache_key: &key,
         allow_network: false,
+        ffmpeg: None,
     };
     let cancel = AtomicBool::new(false);
     let offline = || panic!("no upload or conversion expected");
@@ -156,7 +157,7 @@ fn wav_retry_is_bounded_and_drops_the_copy_even_on_rejection() {
     );
     let data = fs::read(&wav).unwrap();
     let posted = Mutex::new(Vec::new());
-    let response = upload::send(&wav, &AtomicBool::new(false), &|_| {}, |path| {
+    let response = upload::send(&wav, None, &AtomicBool::new(false), &|_| {}, |path| {
         assert!(path.exists());
         posted.lock().unwrap().push(path.to_owned());
         Ok(reply(413, "").unwrap())
@@ -179,6 +180,7 @@ fn do_not_repost_after_an_ambiguous_failure_or_denial() {
     for code in [401, 429, 500] {
         let response = upload::send(
             &file,
+            None,
             &AtomicBool::new(false),
             &|_| panic!("no retry"),
             |path| {
@@ -191,6 +193,7 @@ fn do_not_repost_after_an_ambiguous_failure_or_denial() {
     }
     let error = upload::send(
         &file,
+        None,
         &AtomicBool::new(false),
         &|_| panic!("no retry"),
         |_| Err(KaraokeFailure::TimedOut),
@@ -209,6 +212,7 @@ fn cancellation_during_preparation_never_posts_the_source() {
     let cancel = AtomicBool::new(false);
     let result = upload::send(
         &file,
+        None,
         &cancel,
         &|event| {
             assert_eq!(event, KaraokeProgress::PreparingAudio);
@@ -218,7 +222,7 @@ fn cancellation_during_preparation_never_posts_the_source() {
     );
     assert_eq!(result, Err(KaraokeFailure::Cancelled));
     assert!(matches!(
-        upload::send(&file, &AtomicBool::new(false), &|_| {}, |_| panic!(
+        upload::send(&file, None, &AtomicBool::new(false), &|_| {}, |_| panic!(
             "never post a broken source"
         )),
         Err(KaraokeFailure::Preparation(_))

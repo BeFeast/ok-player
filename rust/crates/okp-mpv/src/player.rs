@@ -263,20 +263,6 @@ impl AbLoopState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Track {
-    pub id: i64,
-    pub kind: TrackKind,
-    pub selected: bool,
-    pub external: bool,
-    pub external_filename: Option<String>,
-    pub default: bool,
-    pub title: Option<String>,
-    pub lang: Option<String>,
-    pub codec: Option<String>,
-    pub audio_channels: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDevice {
     pub name: String,
     pub label: String,
@@ -308,7 +294,7 @@ pub struct AudioMetadata {
 }
 
 pub use okp_core::media_info::{InfoRow, InfoSection, InfoTrack, MediaInfo};
-pub use okp_core::player::TrackKind;
+pub use okp_core::player::{EngineTrack as Track, TrackKind};
 
 /// Lifecycle events the engine fires, drained oldest-first via
 /// [`Mpv::take_lifecycle_events`](crate::Mpv::take_lifecycle_events). Load and

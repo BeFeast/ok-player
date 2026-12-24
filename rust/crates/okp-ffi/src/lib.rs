@@ -58,6 +58,10 @@ pub use signed_updates::*;
 
 mod feedback;
 pub use feedback::*;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+mod karaoke;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+pub use karaoke::*;
 mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;

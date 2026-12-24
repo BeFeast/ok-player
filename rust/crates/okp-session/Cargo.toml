@@ -8,8 +8,8 @@ rust-version.workspace = true
 
 [features]
 default = ["engine"]
-# The session itself, which plays through libmpv. Without it only Save Video and its
-# downloader are built, for a shell with an engine of its own (the Windows shell).
+# The session itself, which plays through libmpv. Without it only Save Video with its
+# downloader and karaoke are built, for a shell with an engine of its own (the Windows shell).
 engine = ["dep:image", "dep:okp-mpv", "dep:ureq", "dep:uuid"]
 loopback-fixtures = ["okp-core/loopback-fixtures"]
 

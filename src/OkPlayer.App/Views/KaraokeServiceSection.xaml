@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings, Integration: the viewer's own separation service, and the songs kept from it. -->
+<UserControl
+    x:Class="OkPlayer.App.Views.KaraokeServiceSection"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <StackPanel>
+        <TextBlock Text="KARAOKE SERVICE" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
+                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,0,0,10" />
+        <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
+                   Foreground="{ThemeResource OkTextSecondaryBrush}"
+                   Text="Your own service separates the voice from a song. A song is sent to it only when you press Karaoke in the lyrics panel. Leave the address blank to keep karaoke off. A service on a network it trusts needs no token." />
+        <StackPanel Spacing="8" Margin="0,12,0,0" MaxWidth="360" HorizontalAlignment="Left">
+            <TextBox x:Name="UrlBox" Header="Service address" PlaceholderText="https://karaoke.example.com"
+                     Width="360" FontSize="12.5" InputScope="Url" IsSpellCheckEnabled="False" />
+            <PasswordBox x:Name="TokenBox" Header="Service token" Width="360" FontSize="12.5" />
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,12,0,0">
+            <Button x:Name="SaveButton" Content="Save" Click="OnSave" CornerRadius="7" Padding="16,7" FontSize="12.5" FontWeight="SemiBold" />
+            <Button x:Name="TestButton" Content="Test Connection" Click="OnTest" CornerRadius="7" Padding="14,7" FontSize="12.5" />
+            <Button x:Name="RemoveTokenButton" Content="Remove Token" Click="OnRemoveToken" CornerRadius="7" Padding="14,7" FontSize="12.5" />
+        </StackPanel>
+        <TextBlock x:Name="ServiceText" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12"
+                   Foreground="{ThemeResource OkAccentTextBrush}" Margin="0,8,0,0" AutomationProperties.LiveSetting="Polite" />
+        <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
+                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,16,0,0"
+                   Text="Finished songs are kept on this computer, so the next time karaoke starts at once." />
+        <Button x:Name="ClearButton" Content="Clear Karaoke Cache" Click="OnClear" CornerRadius="7" Padding="14,7" FontSize="12.5" Margin="0,10,0,0" />
+        <TextBlock x:Name="CacheText" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12"
+                   Foreground="{ThemeResource OkAccentTextBrush}" Margin="0,8,0,0" AutomationProperties.LiveSetting="Polite" />
+    </StackPanel>
+</UserControl>

@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -22,10 +22,9 @@ use okp_core::karaoke::{
 use okp_core::lrclib::{LyricsOrigin, ResolvedLyrics, ResolvedLyricsStatus};
 use serde::{Deserialize, Serialize};
 
-use okp_mpv::Track;
-use okp_mpv::TrackKind;
+use okp_core::player::{EngineTrack as Track, TrackKind};
 
-use crate::protocol::{DispatchResult, MediaSource, RejectReason, SourceKind};
+use crate::answer::{DispatchResult, MediaSource, RejectReason, SourceKind};
 
 /// Session commands for karaoke.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -270,6 +269,33 @@ pub struct SessionKaraoke {
     /// Start karaoke once this file has loaded (`KaraokeAction::Open`); dropped by the
     /// next open or close.
     start_when_loaded: Option<MediaSource>,
+    /// The FFmpeg a shell brings along; `None` looks for one on `PATH`.
+    ffmpeg: Option<PathBuf>,
+    workers: Arc<Workers>,
+}
+
+/// How many jobs still run, the cancelled ones that tell the service so included.
+#[derive(Default)]
+struct Workers {
+    running: Mutex<usize>,
+    finished: Condvar,
+}
+
+/// Counts one job for as long as it lives, a panic included.
+struct Working(Arc<Workers>);
+
+impl Working {
+    fn begin(workers: &Arc<Workers>) -> Self {
+        *lock(&workers.running) += 1;
+        Self(Arc::clone(workers))
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        *lock(&self.0.running) -= 1;
+        self.0.finished.notify_all();
+    }
 }
 
 impl SessionKaraoke {
@@ -324,7 +350,80 @@ impl SessionKaraoke {
             check_cancel: Arc::new(AtomicBool::new(false)),
             check_inbox: Arc::new(Mutex::new((0, None))),
             start_when_loaded: None,
+            ffmpeg: None,
+            workers: Arc::default(),
         }
+    }
+
+    /// Prepare large uploads with this FFmpeg, not with one from `PATH`.
+    pub fn set_ffmpeg(&mut self, ffmpeg: Option<PathBuf>) {
+        self.ffmpeg = ffmpeg;
+    }
+
+    /// The player closes or is replaced by an update: cancel the job, and wait until the
+    /// service has been told and no unfinished file is left. False when that took longer
+    /// than `limit`; the end of the process then breaks the connection.
+    pub fn shutdown(&mut self, limit: Duration) -> bool {
+        self.dispatch(&KaraokeAction::Cancel {});
+        let running = lock(&self.workers.running);
+        let (running, _) = self
+            .workers
+            .finished
+            .wait_timeout_while(running, limit, |running| *running > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *running == 0
+    }
+
+    /// The directory of the stems this file plays or can switch to.
+    #[must_use]
+    pub fn stems_in_use(&self) -> Option<PathBuf> {
+        let Phase::Ready(ready) = &self.phase else {
+            return None;
+        };
+        ready.stems.instrumental.parent().map(Path::to_owned)
+    }
+
+    /// The song whose karaoke is being made now. Its entry may be in the cache already,
+    /// before [`Self::poll`] has heard of it.
+    #[must_use]
+    pub fn song_in_work(&self) -> Option<PathBuf> {
+        match &self.phase {
+            Phase::Running(_) => self.source.as_ref().and_then(MediaSource::local_path),
+            _ => None,
+        }
+    }
+
+    /// The lyrics file a ready job brought, for a shell that reads lyrics itself.
+    #[must_use]
+    pub fn lyrics_file(&self) -> Option<&Path> {
+        match &self.phase {
+            Phase::Ready(ready) => ready.lyrics.as_ref().and(ready.stems.lyrics.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// Whether the engine does not play yet what the viewer has chosen: [`Self::plan`] waits
+    /// for a track the engine has still to list.
+    #[must_use]
+    pub fn engine_pending(&self) -> bool {
+        self.target(None)
+            .is_some_and(|target| self.applied != Some(target))
+    }
+
+    /// What the engine should play. `None` until the stems are there.
+    fn target(&self, guide: Option<u8>) -> Option<Target> {
+        let Phase::Ready(ready) = &self.phase else {
+            return None;
+        };
+        let level = if ready.stems.vocals.is_some() && self.blend_failed.is_none() {
+            guide.unwrap_or(self.vocal_level).min(MAX_VOCAL_LEVEL)
+        } else {
+            0
+        };
+        Some(Target {
+            mode: self.mode,
+            level,
+        })
     }
 
     /// A new open or close was accepted: drop the job, the result and the engine state, even
@@ -667,6 +766,8 @@ impl SessionKaraoke {
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker);
         let runner = Arc::clone(&self.runner);
+        let ffmpeg = self.ffmpeg.clone();
+        let working = Working::begin(&self.workers);
         {
             let mut inbox = lock(&inbox);
             *inbox = Inbox {
@@ -677,11 +778,13 @@ impl SessionKaraoke {
         thread::Builder::new()
             .name("okp-session-karaoke".to_owned())
             .spawn(move || {
+                let _working = working;
                 let result = run_worker(
                     &media,
                     title.as_deref(),
                     &config,
                     &cache_dir,
+                    ffmpeg.as_deref(),
                     access,
                     |request| {
                         runner.run(request, &cancel, &|progress| {
@@ -787,19 +890,12 @@ impl SessionKaraoke {
         tracks: &[Track],
         guide: Option<u8>,
     ) -> Option<EngineStep> {
+        let target = self.target(guide)?;
+        let level = target.level;
         let Phase::Ready(ready) = &self.phase else {
             return None;
         };
         let stems = &ready.stems;
-        let level = if stems.vocals.is_some() && self.blend_failed.is_none() {
-            guide.unwrap_or(self.vocal_level).min(MAX_VOCAL_LEVEL)
-        } else {
-            0
-        };
-        let target = Target {
-            mode: self.mode,
-            level,
-        };
         if self.applied == Some(target) {
             return None;
         }
@@ -1031,36 +1127,41 @@ pub enum EngineStep {
     SetGraph(String),
 }
 
-/// Apply one planned karaoke engine step directly to an [`okp_mpv::Mpv`] instance.
-pub fn apply_mpv_step(mpv: &okp_mpv::Mpv, step: &EngineStep) -> Result<(), String> {
-    match step {
-        EngineStep::AddInstrumental(path) => mpv
-            .command_async_with_userdata(
-                &[
-                    "audio-add",
-                    &path.to_string_lossy(),
-                    "select",
-                    INSTRUMENTAL_TRACK_TITLE,
-                ],
-                0,
-            )
-            .map_err(|error| error.to_string()),
-        EngineStep::AddVocals(path) => mpv
-            .command_async_with_userdata(
-                &[
-                    "audio-add",
-                    &path.to_string_lossy(),
-                    "auto",
-                    VOCALS_TRACK_TITLE,
-                ],
-                0,
-            )
-            .map_err(|error| error.to_string()),
-        EngineStep::SelectAudio(id) => mpv.select_audio(*id).map_err(|error| error.to_string()),
-        EngineStep::SetGraph(graph) => mpv
-            .command_async_with_userdata(&["set", "file-local-options/lavfi-complex", graph], 0)
-            .map_err(|error| error.to_string()),
+impl EngineStep {
+    /// The mpv command that carries the step out.
+    #[must_use]
+    pub fn command(&self) -> Vec<String> {
+        let add = |path: &Path, flag: &str, title: &str| {
+            vec![
+                "audio-add".to_owned(),
+                path.to_string_lossy().into_owned(),
+                flag.to_owned(),
+                title.to_owned(),
+            ]
+        };
+        let set = |name: &str, value: String| vec!["set".to_owned(), name.to_owned(), value];
+        match self {
+            Self::AddInstrumental(path) => add(path, "select", INSTRUMENTAL_TRACK_TITLE),
+            Self::AddVocals(path) => add(path, "auto", VOCALS_TRACK_TITLE),
+            Self::SelectAudio(id) => set(
+                "aid",
+                id.map_or_else(|| "no".to_owned(), |id| id.to_string()),
+            ),
+            Self::SetGraph(graph) => set("file-local-options/lavfi-complex", graph.clone()),
+        }
     }
+}
+
+/// Apply one planned karaoke engine step directly to an [`okp_mpv::Mpv`] instance.
+#[cfg(feature = "engine")]
+pub fn apply_mpv_step(mpv: &okp_mpv::Mpv, step: &EngineStep) -> Result<(), String> {
+    if let EngineStep::SelectAudio(id) = step {
+        return mpv.select_audio(*id).map_err(|error| error.to_string());
+    }
+    let command = step.command();
+    let command: Vec<&str> = command.iter().map(String::as_str).collect();
+    mpv.command_async_with_userdata(&command, 0)
+        .map_err(|error| error.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1076,6 +1177,7 @@ fn run_worker(
     title: Option<&str>,
     config: &KaraokeServiceConfig,
     cache_dir: &Path,
+    ffmpeg: Option<&Path>,
     access: JobAccess,
     run_job: impl FnOnce(&KaraokeJobRequest<'_>) -> Result<KaraokeStems, KaraokeFailure>,
 ) -> Result<Ready, KaraokeFailure> {
@@ -1094,6 +1196,7 @@ fn run_worker(
             cache: &cache,
             cache_key: &key,
             allow_network: access == JobAccess::Service,
+            ffmpeg,
         };
         run_job(&request)?
     };
