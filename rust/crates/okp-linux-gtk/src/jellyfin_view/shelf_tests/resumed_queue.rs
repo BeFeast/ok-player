@@ -142,7 +142,8 @@ fn the_film_waits_for_the_sign_in_and_then_is_back_paused_where_it_was() {
             assert_eq!((list.len(), list.current_index()), (2, Some(0)));
         }
 
-        // A song parks it. Its address opens again.
+        // A song parks it. Its address opens again, also when the library lists the film no more.
+        let address = player.stream();
         player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
         player.poll();
         player.play_song("song.wav");
@@ -153,6 +154,7 @@ fn the_film_waits_for_the_sign_in_and_then_is_back_paused_where_it_was() {
         player.return_to_film();
         player.settle();
         player.until("the film is back again", || player.paused_at(left));
+        assert_eq!(player.stream(), address);
         server.never_heard_of_playback();
     });
 }
@@ -430,7 +432,14 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
         player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
         poll_queue_resume(&player.state);
 
+        // It has not been in front of a restored queue before.
+        player.library.sign_out();
+        player.settle();
+        player.sign_in(&server);
+        player.until("the second one is back", || player.paused_at(40.0));
+
         // A song over it, then the viewer signs out and goes back.
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
         player.play_song("song.wav");
         player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
         player.library.sign_out();
@@ -440,18 +449,10 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
         assert!(player.card().starts_with("Sign in to Jellyfin"));
         assert_eq!(player.state.borrow().playlist.list().len(), 2);
         player.sign_in(&server);
-        player.until("the second one is back", || player.paused_at(40.0));
+        player.until("it is back again", || player.paused_at(40.0));
         assert_eq!(
             player.library.playing_item(&player.stream()).as_deref(),
             Some(OTHER)
         );
-
-        // And without the song.
-        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-        poll_queue_resume(&player.state);
-        player.library.sign_out();
-        player.settle();
-        player.sign_in(&server);
-        player.until("it is back again", || player.paused_at(40.0));
     });
 }
