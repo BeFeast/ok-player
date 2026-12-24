@@ -10,13 +10,11 @@ use crate::youtube_access::YoutubeVideo;
 use crate::youtube_open;
 use serde::{Deserialize, Serialize, de};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 const STATE: &str = "queue-resume.json";
@@ -29,9 +27,6 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 // Same start-time range as url_start.
 const MAX_SECONDS: f64 = 10_000_000.0;
-/// How long a save waits for the folders of the other rows that are named with
-/// `..`. Well below the time a shell gives the whole save when it closes.
-const FOLDER_WAIT: Duration = Duration::from_millis(500);
 
 /// The working order, including duplicates and Play Next insertions.
 #[derive(Clone, Debug, PartialEq)]
@@ -957,39 +952,14 @@ impl ResumeQueue {
             };
             folders.insert(steps.clone(), found);
         }
-        let mut seen = HashSet::new();
         let others: Vec<PathBuf> = rows
             .iter()
             .flatten()
             .map(|(steps, _)| steps)
-            .filter(|steps| !folders.contains_key(*steps) && seen.insert(*steps))
+            .filter(|steps| !folders.contains_key(*steps))
             .cloned()
             .collect();
-        if !others.is_empty() {
-            let deadline = Instant::now() + wait;
-            let (send, receive) = mpsc::channel();
-            // Never joined: a dead network volume may keep it for good.
-            let _ = thread::Builder::new()
-                .name("queue-folders".into())
-                .spawn(move || {
-                    for steps in others {
-                        let found = folder(&steps);
-                        if send.send((steps, found)).is_err() {
-                            return;
-                        }
-                    }
-                });
-            while let Ok((steps, found)) =
-                receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
-                if let Some(found) = found {
-                    folders.insert(steps, found);
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-            }
-        }
+        folders.extend(parent_steps::folders(others, wait, folder));
         let mut queue = self.clone();
         for (entry, row) in queue.entries.iter_mut().zip(rows) {
             if let Some((steps, rest)) = row {
@@ -1131,7 +1101,7 @@ pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSav
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
     } else {
-        queue.without_parent_steps(FOLDER_WAIT, parent_steps::folder)
+        queue.without_parent_steps(parent_steps::WAIT, parent_steps::folder)
     };
     let bytes = serde_json::to_vec(&Document {
         version: queue.version(),
@@ -1662,7 +1632,7 @@ mod tests {
             position: 0.0,
             playback: None,
         };
-        let (release, held) = mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
         let named = queue.without_parent_steps(Duration::from_millis(20), move |steps| {
             if steps.starts_with("/dead") {
                 let _ = held.recv();
