@@ -65,7 +65,10 @@ pub(crate) struct Chosen {
 
 /// The restored item moves on, so Retry after a broken source does not go back to its start.
 fn follow_place(state: &mut PlayerState) {
-    if state.media_load_state != network_media::MediaLoadState::Playing {
+    // Until the seek to its place is asked for, the engine is at the start.
+    if state.media_load_state != network_media::MediaLoadState::Playing
+        || state.pending_resume.is_some()
+    {
         return;
     }
     let Some(row) = current_history_source(state) else {
@@ -203,6 +206,10 @@ pub(crate) fn page_waits(state: &PlayerState) -> bool {
 /// Play, Retry or its row: open the page in front at its place, with its queue. Returns false
 /// when none waits there.
 pub(crate) fn play_page(state: &Rc<RefCell<PlayerState>>, from: Option<f64>) -> bool {
+    open_page_in_front(state, from, true)
+}
+
+fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chosen: bool) -> bool {
     let (row, place) = {
         let state = state.borrow();
         let row = current_history_source(&state).filter(|_| page_in_front(&state));
@@ -212,12 +219,13 @@ pub(crate) fn play_page(state: &Rc<RefCell<PlayerState>>, from: Option<f64>) -> 
         let place = state.queue_resume.place_of(&row);
         (row, from.or(place).unwrap_or(0.0))
     };
-    open_page(state, row, place);
+    open_page(state, row, place, chosen);
     true
 }
 
-/// Open the page `row`, the current one of the queue, and play it from `place`.
-fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64) {
+/// Open the page `row`, the current one of the queue, and play it from `place`. `chosen`: the
+/// viewer asked for it. Otherwise its saved copy failed, and it goes on from the network.
+fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, chosen: bool) {
     {
         let mut state = state.borrow_mut();
         state.next_launch_directives = Some(LaunchDirectives {
@@ -232,16 +240,16 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64) {
     }
     // As from Continue Watching: a saved copy plays without the network.
     let copy = match &row {
-        PlaylistItem::Url(url) => {
+        PlaylistItem::Url(url) if chosen => {
             let page = okp_core::url_start::split_start_time(url);
             crate::playlist_ops::load_saved_copy(state, &page, true)
         }
-        PlaylistItem::Local(_) => false,
+        _ => false,
     };
     if copy {
         note_window_open(state);
     }
-    let loads = copy || load_playlist_item(state, row.clone(), true);
+    let loads = copy || load_playlist_item(state, row.clone(), chosen);
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
     state.lane_opening = false;
@@ -559,7 +567,17 @@ pub(crate) fn opens_later(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
 /// Retry for a restored title that did not load. An ordinary open would replace the queue and
 /// start it from the beginning.
 pub(crate) fn retry(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
-    if play_page(state, None) {
+    open_again(state, url, true)
+}
+
+/// The saved copy of `url` failed. A restored video goes on from the network with its queue.
+/// The viewer chose nothing, so a video removed from History stays removed.
+pub(crate) fn goes_on_without_copy(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
+    open_again(state, url, false)
+}
+
+fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool {
+    if open_page_in_front(state, None, chosen) {
         return true;
     }
     let row = PlaylistItem::Url(url.to_owned());
@@ -575,7 +593,7 @@ pub(crate) fn retry(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
     };
     // It has played and broke off. Its place reaches the engine only once the stream is found.
     if is_page(url) {
-        open_page(state, row, place);
+        open_page(state, row, place, chosen);
         return true;
     }
     load_restored(state, &row, place);

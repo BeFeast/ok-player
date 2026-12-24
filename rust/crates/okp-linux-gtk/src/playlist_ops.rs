@@ -2707,7 +2707,7 @@ pub(crate) fn fallback_cached_replay_to_url(
         state.replay_cache.reject(&url);
     }
     // A video of the last start keeps its queue and its place.
-    if crate::queue_resume::retry(state, &url) {
+    if crate::queue_resume::goes_on_without_copy(state, &url) {
         return true;
     }
     load_media_url_with_intent(

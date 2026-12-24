@@ -826,6 +826,7 @@ impl Run {
         self.until_loaded();
         try_pending_resume(&self.state, 120.0); // as the window does once it knows the length
         self.until("it goes on where it was", |run| run.position() >= 77.5);
+        self.poll();
     }
 }
 
@@ -873,4 +874,25 @@ fn a_copy_of_the_waiting_video_that_the_engine_refuses_costs_neither_queue_nor_p
         // Before it has played, the document of the last start is still needed.
         assert_eq!(folder.page_document().exists(), !played);
     }
+}
+
+#[test]
+fn a_refused_copy_does_not_put_a_removed_video_back_into_history() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let copy = run.save_a_copy(&folder);
+    toggle_play_pause(&run.state);
+    run.plays_the_copy(&copy);
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    let removed = run
+        .state
+        .borrow_mut()
+        .history
+        .remove_source_persisted(&page, true);
+    removed.unwrap();
+    assert!(fallback_cached_replay_to_url(&run.state, copy.to_str()));
+    assert_eq!(run.items().len(), 2, "its queue is kept");
+    assert!(run.state.borrow().history.is_source_suppressed(&page));
 }

@@ -654,8 +654,10 @@ fn a_video_that_waited_for_play_starts_from_its_saved_copy_like_any_open() {
     // A copy that is refused after its check would be looked up instead, and nothing loads.
     assert!(wait_for(|| handle.loads.load(Ordering::SeqCst) > before));
     assert!(lock(&handle.partial_loads).is_empty());
-    let at_its_place = |command: &Command| matches!(command, Command::Open { resume_from: Some(at), .. } if *at == 4.0);
-    assert!(handle.forwarded().iter().any(at_its_place));
+    // The engine counts the load a moment before it notes the command.
+    assert!(wait_for(|| handle.forwarded().iter().any(|command| {
+        matches!(command, Command::Open { resume_from: Some(at), .. } if *at == 4.0)
+    })));
     played_from_disk(&session);
 }
 
