@@ -4,6 +4,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:render="using:OkPlayer.Render"
+    xmlns:core="using:OkPlayer.Core"
     xmlns:ctl="using:OkPlayer.App.Controls"
     xmlns:vm="using:OkPlayer.App.ViewModels"
     xmlns:views="using:OkPlayer.App.Views"
@@ -1039,14 +1040,14 @@
                              FontSize="12.5" CornerRadius="7" Margin="0,0,0,8" Visibility="Collapsed"
                              TextChanged="OnUpNextSearchChanged" KeyDown="OnUpNextSearchKeyDown" />
                 </StackPanel>
-                <!-- the session queue, in playlist order -->
+                <!-- the session queue, in playlist order. Only the rows in view are built, and they change in place. -->
                 <ScrollViewer x:Name="UpNextList" Grid.Row="2" VerticalScrollBarVisibility="Auto">
-                    <ItemsControl ItemsSource="{x:Bind UpNext}">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate x:DataType="vm:PlaylistRow">
-                                <Grid Tag="{x:Bind Index}" Margin="0,0,0,1" AllowDrop="True" Opacity="{x:Bind RowOpacity}"
+                    <ItemsRepeater x:Name="UpNextRepeater" ItemsSource="{x:Bind UpNext}">
+                        <ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="core:UpNextRow">
+                                <Grid Tag="{x:Bind Index, Mode=OneWay}" Margin="0,0,0,1" AllowDrop="True" Opacity="{x:Bind Opacity, Mode=OneWay}"
                                       DragOver="OnUpNextRowDragOver" DragLeave="OnUpNextRowDragLeave" Drop="OnUpNextRowDrop">
-                                    <Border Background="{ThemeResource OkAccentTintBrush}" CornerRadius="6" Visibility="{x:Bind CurrentVisibility}" />
+                                    <Border Background="{ThemeResource OkAccentTintBrush}" CornerRadius="6" Visibility="{x:Bind IsCurrent, Mode=OneWay}" />
                                     <Border Tag="DropBefore" Height="2" Background="{ThemeResource OkAccentTextBrush}"
                                             VerticalAlignment="Top" Margin="4,-1" Visibility="Collapsed" />
                                     <Border Tag="DropAfter" Height="2" Background="{ThemeResource OkAccentTextBrush}"
@@ -1055,22 +1056,22 @@
                                         <!-- Canonical six-dot reorder handle; dragging is intentionally scoped to this glyph. -->
                                         <TextBlock Grid.Column="0" Text="&#x283F;" FontFamily="Segoe UI Symbol" FontSize="15"
                                                    Foreground="{ThemeResource OkTextSecondaryBrush}" VerticalAlignment="Center"
-                                                   Padding="3,5" CanDrag="True" Tag="{x:Bind Index}" DragStarting="OnUpNextDragStarting"
+                                                   Padding="3,5" CanDrag="True" Tag="{x:Bind Index, Mode=OneWay}" DragStarting="OnUpNextDragStarting"
                                                    ToolTipService.ToolTip="Drag to reorder" AutomationProperties.Name="Drag to reorder" />
                                         <Grid Grid.Column="1" Width="16" VerticalAlignment="Center">
                                                 <Ellipse Width="9" Height="9" Stroke="{ThemeResource OkTextSecondaryBrush}"
-                                                         StrokeThickness="1.3" Visibility="{x:Bind CircleVisibility}" />
-                                                <FontIcon Glyph="&#xE73E;" FontSize="13" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" Visibility="{x:Bind CheckVisibility}" />
-                                                <FontIcon Glyph="&#xE768;" FontSize="13" Foreground="{ThemeResource OkAccentTextBrush}" Visibility="{x:Bind PlayingVisibility}" />
+                                                         StrokeThickness="1.3" Visibility="{x:Bind HasCircle, Mode=OneWay}" />
+                                                <FontIcon Glyph="&#xE73E;" FontSize="13" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" Visibility="{x:Bind HasCheck, Mode=OneWay}" />
+                                                <FontIcon Glyph="&#xE768;" FontSize="13" Foreground="{ThemeResource OkAccentTextBrush}" Visibility="{x:Bind IsCurrent, Mode=OneWay}" />
                                         </Grid>
-                                        <Button Grid.Column="2" Click="OnUpNextRowClick" KeyDown="OnUpNextRowKeyDown" Tag="{x:Bind Index}"
+                                        <Button Grid.Column="2" Click="OnUpNextRowClick" KeyDown="OnUpNextRowKeyDown" Tag="{x:Bind Index, Mode=OneWay}"
                                                 Margin="0" Padding="2,2" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                                                Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="{x:Bind Path}"
+                                                Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="{x:Bind Hint, Mode=OneWay}"
                                                 AutomationProperties.HelpText="Delete removes; Alt+Up or Alt+Down reorders">
                                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-                                                <TextBlock Text="{x:Bind Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                                            Style="{StaticResource OkBodyTextStyle}" />
-                                                <Border Grid.Column="1" Visibility="{x:Bind NextVisibility}" Background="{ThemeResource OkAccentSelectionFillBrush}"
+                                                <Border Grid.Column="1" Visibility="{x:Bind HasNextBadge, Mode=OneWay}" Background="{ThemeResource OkAccentSelectionFillBrush}"
                                                         CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
                                                     <TextBlock Text="NEXT" FontSize="9" FontWeight="SemiBold" Foreground="{ThemeResource OkAccentSecondaryTextBrush}" />
                                                 </Border>
@@ -1080,11 +1081,11 @@
                                                 ToolTipService.ToolTip="Queue actions" AutomationProperties.Name="Queue actions">
                                             <Button.Flyout>
                                                 <MenuFlyout MenuFlyoutPresenterStyle="{StaticResource OkMenuFlyoutPresenterStyle}">
-                                                    <MenuFlyoutItem Text="Move up" Tag="{x:Bind Index}" IsEnabled="{x:Bind CanMoveUp}" Click="OnQueueMoveUpClick" />
-                                                    <MenuFlyoutItem Text="Play next" Tag="{x:Bind Index}" IsEnabled="{x:Bind CanPlayNext}" Click="OnQueuePlayNextClick" />
-                                                    <MenuFlyoutItem Text="Move down" Tag="{x:Bind Index}" IsEnabled="{x:Bind CanMoveDown}" Click="OnQueueMoveDownClick" />
+                                                    <MenuFlyoutItem Text="Move up" Tag="{x:Bind Index, Mode=OneWay}" IsEnabled="{x:Bind CanMoveUp, Mode=OneWay}" Click="OnQueueMoveUpClick" />
+                                                    <MenuFlyoutItem Text="Play next" Tag="{x:Bind Index, Mode=OneWay}" IsEnabled="{x:Bind CanPlayNext, Mode=OneWay}" Click="OnQueuePlayNextClick" />
+                                                    <MenuFlyoutItem Text="Move down" Tag="{x:Bind Index, Mode=OneWay}" IsEnabled="{x:Bind CanMoveDown, Mode=OneWay}" Click="OnQueueMoveDownClick" />
                                                     <MenuFlyoutSeparator />
-                                                    <MenuFlyoutItem Text="Remove from queue" Tag="{x:Bind Index}" IsEnabled="{x:Bind CanRemove}" Click="OnQueueRemoveClick" />
+                                                    <MenuFlyoutItem Text="Remove from queue" Tag="{x:Bind Index, Mode=OneWay}" IsEnabled="{x:Bind CanRemove, Mode=OneWay}" Click="OnQueueRemoveClick" />
                                                 </MenuFlyout>
                                             </Button.Flyout>
                                             <FontIcon Glyph="&#xE712;" FontSize="13" />
@@ -1092,8 +1093,8 @@
                                     </Grid>
                                 </Grid>
                             </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
                 </ScrollViewer>
                 <!-- empty: single URL / lone file -->
                 <StackPanel x:Name="UpNextEmpty" Grid.Row="2" VerticalAlignment="Center" HorizontalAlignment="Center"

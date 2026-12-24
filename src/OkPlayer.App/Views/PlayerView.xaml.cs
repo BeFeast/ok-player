@@ -154,6 +154,8 @@ public sealed partial class PlayerView : UserControl
     {
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(_folderDrop.Matches);
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _ => null,
+            path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         InitializeComponent();
 
         _idleTimer = DispatcherQueue.CreateTimer();
@@ -1508,7 +1510,7 @@ public sealed partial class PlayerView : UserControl
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
         _navigation.Closed();
         _playlist = null;        // drop the folder-as-playlist…
-        UpNext.Clear();          // …and its projected rows
+        UpNext.Show(null);       // …and its projected rows
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -2974,7 +2976,7 @@ public sealed partial class PlayerView : UserControl
     /// moves the cursor; opening a file elsewhere rebuilds the list from its folder. A lone stream keeps a
     /// one-item session queue so Add files / Play next can grow it without shell-only state.</summary>
     /// <summary>The folder playlist projected into bound rows for the Up-Next panel (newest cursor state).</summary>
-    public System.Collections.ObjectModel.ObservableCollection<ViewModels.PlaylistRow> UpNext { get; } = new();
+    public OkPlayer.Core.UpNextRows UpNext { get; }
 
     private void UpdatePlaylist(string pathOrUrl)
     {
@@ -3043,29 +3045,13 @@ public sealed partial class PlayerView : UserControl
     /// empty state. Called whenever the playlist or its cursor changes.</summary>
     private void RebuildUpNext()
     {
-        if (_upNextSearch.Show(_playlist))
+        bool other = UpNext.Show(_playlist);
+        if (UpNext.SearchCleared)
             UpNextSearch.Text = string.Empty;
-        UpNext.Clear();
+        if (other)
+            UpNextList.ChangeView(null, 0, null, disableAnimation: true);
         int cur = _playlist?.CurrentIndex ?? -1;
         int count = _playlist?.Count ?? 0;
-        string? nextPath = _playlist?.PeekNext; // the up-next item in play order (handles shuffle + wrap)
-        foreach (int i in _upNextSearch.Rows)
-        {
-            string p = _playlist!.Items[i];
-            UpNext.Add(new ViewModels.PlaylistRow
-            {
-                Index = i,
-                Path = p,
-                Title = System.IO.Path.GetFileNameWithoutExtension(p),
-                IsCurrent = i == cur,
-                IsNext = string.Equals(p, nextPath, StringComparison.OrdinalIgnoreCase),
-                IsWatched = _history.Get(p) is { Finished: true } or { Position: > 60 }, // watched to end, or seen a minute in
-                CanMoveUp = _upNextSearch.Beside(i, -1) is not null,
-                CanMoveDown = _upNextSearch.Beside(i, +1) is not null,
-                CanPlayNext = cur >= 0 && i != cur && i != cur + 1,
-                CanRemove = count > 1 && i != cur,
-            });
-        }
         bool hasFolder = count > 1;
         UpNextFolderHeader.Text = hasFolder ? $"FROM THIS FOLDER · {count}" : string.Empty;
         UpNextFolderHeader.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
@@ -3327,12 +3313,12 @@ public sealed partial class PlayerView : UserControl
         }
         else if (IsKeyDown(VirtualKey.Menu) && e.Key == VirtualKey.Up)
         {
-            MoveQueueItem(index, -1);
+            MoveQueueItem(index, -1, keepFocus: true);
             e.Handled = true;
         }
         else if (IsKeyDown(VirtualKey.Menu) && e.Key == VirtualKey.Down)
         {
-            MoveQueueItem(index, +1);
+            MoveQueueItem(index, +1, keepFocus: true);
             e.Handled = true;
         }
     }
@@ -3377,10 +3363,23 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>Move an item past the row shown above (-1) or below (+1) it, and past what the search hides there.</summary>
-    private void MoveQueueItem(int index, int step)
+    /// <param name="keepFocus">Let the keyboard focus go with the item, so the same keys move it on.</param>
+    private void MoveQueueItem(int index, int step, bool keepFocus = false)
     {
-        if (_upNextSearch.Beside(index, step) is int to && _playlist?.Reorder(index, to) == true)
-            RebuildUpNext();
+        if (_upNextSearch.Beside(index, step) is not int to || _playlist?.Reorder(index, to) != true)
+            return;
+        RebuildUpNext();
+        if (keepFocus)
+            FocusUpNextRow(UpNext.RowOf(to));
+    }
+
+    /// <summary>The rows stay in their places and show other items, so the focus does not move by itself.</summary>
+    private void FocusUpNextRow(int row)
+    {
+        if (row < 0 || UpNextRepeater.GetOrCreateElement(row) is not Grid element)
+            return;
+        element.UpdateLayout(); // it may have been built just now
+        element.Children.OfType<Grid>().FirstOrDefault()?.Children.OfType<Button>().FirstOrDefault()?.Focus(FocusState.Keyboard);
     }
 
     private void RemoveQueueItem(int index)

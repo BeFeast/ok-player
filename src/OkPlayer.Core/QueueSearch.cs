@@ -35,7 +35,7 @@ public sealed class QueueSearch(Func<string, string, bool> matches)
         }
         _rows = [];
         for (int i = 0; i < (list?.Count ?? 0); i++)
-            if (matches(Text, list!.Items[i]))
+            if (Text.Length == 0 || matches(Text, list!.Items[i]))
                 _rows.Add(i);
         return cleared;
     }
