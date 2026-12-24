@@ -99,7 +99,11 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let selection = self.list.row(at: tableView.selectedRow)
         let resetArtwork = self.list.nowPlaying?.source != list.nowPlaying?.source ||
             self.list.nowPlaying?.unavailableReason != list.nowPlaying?.unavailableReason
-        let currentMoved = resetArtwork || self.list.currentIndex != list.currentIndex
+        // Removing or moving other rows is no new item: it leaves the list where the
+        // viewer scrolled it.
+        let anotherItem = resetArtwork || (self.list.currentIndex != list.currentIndex
+            && self.list.rows.map(\.source) == list.rows.map(\.source))
+        let reveals = anotherItem || showsCurrentRow
         self.list = list
         queueRevision &+= 1
         if resetArtwork { showArtwork(nil, for: nil) }
@@ -111,7 +115,15 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         } else {
             tableView.deselectAll(nil)
         }
-        if currentMoved { revealCurrentRow() }
+        if reveals { revealCurrentRow() }
+    }
+
+    /// The playing item's whole row is in sight, or there is no list yet to scroll.
+    private var showsCurrentRow: Bool {
+        guard let row = list.currentIndex, row < tableView.numberOfRows else { return true }
+        let seen = scrollView.documentVisibleRect
+        let rect = tableView.rect(ofRow: row)
+        return rect.minY >= seen.minY - 1 && rect.maxY <= seen.maxY + 1
     }
 
     /// The list names what plays by its own row alone, so that row comes into sight

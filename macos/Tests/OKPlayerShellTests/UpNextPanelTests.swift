@@ -312,6 +312,37 @@ final class UpNextPanelTests: XCTestCase {
         XCTAssertTrue(try listShows(59))
     }
 
+    /// The viewer edits the queue far from the playing item: every edit leaves the
+    /// rows they work on in sight.
+    func testRemovingRowsLeavesTheListWhereTheViewerIs() throws {
+        var names = (0..<60).map { "\($0).mkv" }
+        panel.show(upNextView(upNextPlaylist(names, current: 40)))
+        XCTAssertTrue(try listShows(40))
+        panel.tableView.scrollRowToVisible(0)
+        for current in [39, 38] {
+            names.remove(at: 2)
+            panel.show(upNextView(upNextPlaylist(names, current: current)))
+            XCTAssertTrue(try listShows(0))
+            XCTAssertFalse(try listShows(current))
+        }
+
+        // The playing row stays in sight for a viewer who has not scrolled away.
+        panel.tableView.scrollRowToVisible(38)
+        panel.show(upNextView(upNextPlaylist((100..<120).map { "\($0).mkv" } + names, current: 58)))
+        XCTAssertTrue(try listShows(58))
+    }
+
+    /// The same file twice: the second copy is another item although its source is not.
+    func testTheListFollowsAFileThatIsQueuedAgain() throws {
+        let names = Array(repeating: "same.mkv", count: 60)
+        panel.show(upNextView(upNextPlaylist(names, current: 0)))
+        XCTAssertTrue(try listShows(0))
+        panel.tableView.scrollRowToVisible(20)
+        XCTAssertFalse(try listShows(0))
+        panel.show(upNextView(upNextPlaylist(names, current: 50)))
+        XCTAssertTrue(try listShows(50))
+    }
+
     func testAQueueChangeCancelsTheDragAndClearsItsInsertionLine() {
         var invalidations = 0
         panel.onDragInvalidated = { invalidations += 1 }
