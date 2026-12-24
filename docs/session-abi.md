@@ -846,6 +846,8 @@ one JSON request at a time to `okp_queue_resume_request(handle, request)`:
   at that second.
 - `{"op":"restoring","row":"...","position":77.5}` when a Jellyfin row loads or
   waits on screen again, so that a quit before it has loaded keeps the place.
+- `{"op":"setAside"}` before a song opens over a queue that waits, which the shell
+  parks. The queue stays on disk until `restoring` shows it again.
 - `{"op":"cancel"}` when anything else opens or closes, and
   `{"op":"discardUnread"}` when History is cleared or loses an entry, or
   `{"op":"discardKept"}` when the queue that waits holds that entry.

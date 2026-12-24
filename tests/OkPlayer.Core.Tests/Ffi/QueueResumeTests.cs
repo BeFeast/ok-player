@@ -282,6 +282,10 @@ public sealed class QueueResumeTests : IDisposable
         LeaveInJellyfin();
         var player = Start();
         var list = Taken(player)!.Playlist;
+        player.SetAside(); // under a song
+        player.Cancel();
+        Assert.True(File.Exists(Waiting));
+        player.Restoring(list.Current!, 77.5); // back again
         player.PrivateChanged(true, list);
         Assert.True(File.Exists(Waiting));
         player.PrivateChanged(false, list);

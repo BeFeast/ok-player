@@ -13,7 +13,10 @@ internal sealed class FakeQueueCore
     private List<string> _asked = [];
     private JsonNode? _saved;
     private double _savedAt;
-    private bool _private;
+    private bool _private, _kept, _aside;
+
+    /// <summary>The queue that waits is still on disk, as the last start left it.</summary>
+    public bool OnDisk { get; private set; }
 
     /// <summary>What the last quit left for the next start: the entries and the place.</summary>
     public (string[] Items, string Current, double Position)? Kept { get; private set; }
@@ -51,17 +54,27 @@ internal sealed class FakeQueueCore
                 string current = saved["items"]![saved["index"]!.GetValue<int>()]!.GetValue<string>();
                 bool waits = _rows.ContainsKey(current);
                 if (waits)
-                    _place = (current, _savedAt);
+                    (_place, _kept, OnDisk) = ((current, _savedAt), true, true);
                 (reply["queue"], reply["position"], reply["waits"]) = (saved, _savedAt, waits);
                 _saved = null;
                 break;
             case "cancel":
                 (_saved, _place) = (null, null);
+                if (!_private)
+                    DropKept();
+                break;
+            case "setAside":
+                (_place, _aside, _kept) = (null, _aside || _kept, false);
+                break;
+            case "discardKept":
+                EndAside();
+                DropKept();
                 break;
             case "setPrivate":
                 _private = request.GetProperty("private").GetBoolean();
                 break;
             case "restoring":
+                EndAside();
                 _place = (request.GetProperty("row").GetString()!, request.GetProperty("position").GetDouble());
                 break;
             case "rows":
@@ -77,6 +90,10 @@ internal sealed class FakeQueueCore
         reply["reading"] = _saved is not null;
         return reply.ToJsonString();
     }
+
+    private void EndAside() => (_kept, _aside) = (_kept || _aside, false);
+
+    private void DropKept() => (OnDisk, _kept) = (OnDisk && !_kept, false);
 
     private JsonArray Sources(JsonElement request)
     {

@@ -30,9 +30,10 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
     public JellyfinQueueReturnTests()
     {
-        _player = new Player(Resume);
+        _player = new Player();
         _titles = new JellyfinQueue(() => _app.Service, () => _canPlay);
         _return = new JellyfinQueueReturn(() => _app.Service, Resume, _titles, () => _canPlay, () => _app.Private, _player);
+        _player.Return = _return;
         (_film, _later) = (_core.Row(Mine, 1), _core.Row(Mine, 2));
         Server["visibility"] = request => request.GetProperty("private_session").GetBoolean()
             ? """{"libraries":[]}"""
@@ -333,7 +334,176 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(film, _player.Shown);
     });
 
+    [Fact]
+    public Task A_late_sign_in_does_not_replace_what_the_viewer_has_chosen_and_still_opens() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        _player.Choice++; // a saved playlist, or a song on a drive that sleeps
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.Empty(_player.Loads);
+        Assert.Empty(Server.Requests("prepareplaylist")); // a playlist of the same account may be on its way
+        Assert.Equal((_film, Left, JellyfinQueueReturn.Ready),
+            (_return.Front!.Row, _return.Front.Position, _return.Front.Reason));
+
+        _player.Choice++;
+        _return.Open(_film); // Retry
+        await SettledAsync();
+        Assert.Equal((Left, true), (_player.Loads.Single().Start, _player.Loads.Single().Paused));
+    });
+
+    [Fact]
+    public Task A_refused_title_is_not_asked_for_again_over_a_later_choice() => Ui.RunAsync(async () =>
+    {
+        using var release = new ManualResetEventSlim();
+        using var asked = new ManualResetEventSlim();
+        Server["prepareplaylist"] = _ =>
+        {
+            asked.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return FakeJellyfin.Error("Jellyfin refused this title.");
+        };
+        SaveSignIn();
+        Start();
+        Assert.True(await Task.Run(() => asked.Wait(TimeSpan.FromSeconds(30))));
+        _player.Choice++;
+        release.Set();
+        await SettledAsync();
+        Assert.Single(Server.Requests("prepareplaylist"));
+        Assert.Equal(JellyfinQueueReturn.Ready, _return.Front!.Reason);
+    });
+
+    [Fact]
+    public Task A_film_keeps_its_place_when_another_file_opens_over_it() => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string film = _player.Shown!;
+        _return.Plays(500, 7200);
+        _player.Opens(File, _player.Queue!);
+        _return.Plays(30, 90); // of the file
+        _player.Choice++;
+        _return.Open(film);
+        Assert.Equal((film, 500.0, false), _player.Loads[^1]);
+    });
+
+    [Fact]
+    public Task A_later_title_that_breaks_off_can_be_retried_and_is_kept() => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string film = _player.Shown!, next = _player.Queue!.Items[2];
+        Assert.True(_return.Knows(next));
+        _return.Open(next, keepPage: true); // the queue goes on
+        Assert.Equal((next, 0.0, false), _player.Loads[^1]);
+        _player.Active = false; // it did not even begin
+        Assert.Equal((next, 0.0), (_return.Front!.Row, _return.Front.Position));
+
+        _player.Active = true;
+        _return.Plays(300, 7200);
+        _player.Active = false;
+        Assert.Equal((next, 300.0, JellyfinQueueReturn.Ready),
+            (_return.Front!.Row, _return.Front.Position, _return.Front.Reason));
+        _player.Choice++;
+        _return.Open(film); // the one before is where it was left
+        Assert.Equal((film, Left), (_player.Loads[^1].Stream, _player.Loads[^1].Start));
+        _return.Open(next);
+        _player.Active = false;
+        var kept = Quit()!.Value;
+        Assert.Equal((next, 300.0), (kept.Current, kept.Position));
+    });
+
+    // ---- a sign-in that is on its way ----
+
+    /// <summary>The saved sign-in is being used until the test releases it.</summary>
+    private void StartSigningIn(ManualResetEventSlim release, string answer)
+    {
+        Server["restore"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return answer;
+        };
+        SaveSignIn();
+        Start();
+    }
+
+    [Fact]
+    public Task A_title_chosen_during_the_sign_in_plays_after_it() => Ui.RunAsync(async () =>
+    {
+        using var release = new ManualResetEventSlim();
+        StartSigningIn(release, """{"user":"Ada"}""");
+        _player.Choice++;
+        _return.Open(_later);
+        await Task.Delay(50); // long enough for a wrong answer
+        Assert.Equal(JellyfinQueueReturn.Connecting, _return.Front!.Reason);
+        release.Set();
+        await SettledAsync();
+        Assert.Equal((_player.Queue!.Items[2], 0.0, false), Assert.Single(_player.Loads));
+        Assert.Single(Server.Requests("restore"));
+    });
+
+    [Fact]
+    public Task Why_the_sign_in_failed_reaches_whoever_asked_meanwhile() => Ui.RunAsync(async () =>
+    {
+        using var release = new ManualResetEventSlim();
+        StartSigningIn(release, FakeJellyfin.Error("Could not reach Jellyfin."));
+        _player.Choice++;
+        _return.Open(_film);
+        release.Set();
+        await SettledAsync();
+        Assert.StartsWith("Could not reach Jellyfin.", _return.Front!.Reason);
+        Assert.Contains(_player.Said, said => said.StartsWith("Could not reach Jellyfin.", StringComparison.Ordinal));
+    });
+
     // ---- a song over the film ----
+
+    [Fact]
+    public Task A_film_under_a_song_outlives_a_quit_in_a_private_session() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        var parked = new ParkedLane(MediaLane.Video, _film, _player.Queue) { Position = Left };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        Assert.True(_core.OnDisk);
+        _app.Private = true;
+        _return.PrivateChanged(true);
+        Quit(parked, isPrivate: true);
+        Assert.True(_core.OnDisk);
+    });
+
+    [Theory]
+    [InlineData(false)] // a song that was not found, and then a video
+    [InlineData(true)]  // a video over the song
+    public Task A_film_that_something_replaced_does_not_stay_on_disk(bool parked) => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        var lane = new ParkedLane(MediaLane.Video, _film, _player.Queue) { Position = Left };
+        _return.Leave(parks: true);
+        if (parked)
+        {
+            _player.ParkedQueue = _player.Queue;
+            _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        }
+        _player.Opens(File, new Playlist([File], File, sort: false));
+        if (parked)
+            _return.Replaced(lane);
+        Assert.False(_core.OnDisk);
+    });
+
+    [Theory]
+    [InlineData(File, false)]
+    [InlineData("/films/other.mkv", true)]
+    public Task A_parked_queue_that_holds_what_left_History_goes(string removed, bool stays) => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        var parked = new ParkedLane(MediaLane.Video, _film, _player.Queue) { Position = Left };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        _return.HistoryRemoved([removed], parked);
+        Assert.Equal(stays, _core.OnDisk);
+    });
 
     [Fact]
     public Task A_film_that_still_waits_under_a_song_is_the_one_that_is_kept() => Ui.RunAsync(async () =>
@@ -343,7 +513,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         var front = _return.Front!;
         var parked = new ParkedLane(MediaLane.Video, front.Row, _player.Queue) { Position = front.Position };
         _player.ParkedQueue = _player.Queue;
-        _player.Opens(Song, new Playlist([Song], Song, sort: false));
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
         Assert.True(_return.Waits(parked.Source));
 
         // It comes back, and is parked again.
@@ -352,10 +522,25 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         await SettledAsync();
         Assert.Equal((_film, Left), (_return.Front!.Row, _return.Front.Position));
         _player.ParkedQueue = _player.Queue;
-        _player.Opens(Song, new Playlist([Song], Song, sort: false));
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
 
         var kept = Quit(parked)!.Value;
         Assert.Equal((_film, Left), (kept.Current, kept.Position));
+    });
+
+    [Fact]
+    public Task A_title_the_server_does_not_offer_is_kept_under_a_song_too() => Ui.RunAsync(async () =>
+    {
+        _gone.Add(Item(1));
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        string film = _player.Shown!;
+        var parked = new ParkedLane(MediaLane.Video, film, _player.Queue) { Position = Left };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        var kept = Quit(parked)!.Value;
+        Assert.Equal((film, Left), (kept.Current, kept.Position));
     });
 
     [Fact]
@@ -365,7 +550,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         await SettledAsync();
         var parked = new ParkedLane(MediaLane.Video, _film, _player.Queue) { Position = Left, Withheld = true };
         _player.ParkedQueue = _player.Queue;
-        _player.Opens(Song, new Playlist([Song], Song, sort: false));
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
         Assert.Equal(Song, Quit(parked)!.Value.Current);
     });
 
@@ -425,6 +610,36 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             Resume.HistoryCleared();
         _return.PrivateChanged(false);
         Assert.Equal(changed || cleared, Quit() is null);
+    });
+
+    [Fact]
+    public Task A_title_the_server_does_not_offer_is_kept_over_a_private_session() => Ui.RunAsync(async () =>
+    {
+        _gone.Add(Item(1));
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        foreach (bool isPrivate in new[] { true, false })
+        {
+            _app.Private = isPrivate;
+            _return.PrivateChanged(isPrivate);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+        }
+        Assert.False(Resume.Withheld);
+        Assert.Equal(JellyfinQueueReturn.Gone, _return.Front!.Reason);
+        Assert.Equal(Left, Quit()!.Value.Position);
+    });
+
+    [Fact]
+    public Task A_film_that_came_back_from_under_a_song_loads_again_after_a_new_policy() => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        _player.Choice += 2; // the song, and the way back
+        _return.InFront();
+        await _app.Service.RefreshAsync();
+        await SettledAsync();
+        Assert.Equal((2, true), (_player.Loads.Count, _player.Loads[^1].Paused));
     });
 
     [Fact]
@@ -516,7 +731,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     });
 
     /// <summary>The player as its view tells and serves it.</summary>
-    private sealed class Player(QueueResume resume) : IQueueReturnPlayer
+    private sealed class Player : IQueueReturnPlayer
     {
         public Playlist? Queue { get; set; }
         public Playlist? ParkedQueue { get; set; }
@@ -526,12 +741,16 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         public int Choice { get; set; }
         public List<(string Stream, double Start, bool Paused)> Loads { get; } = [];
         public List<string> Said { get; } = [];
+        public JellyfinQueueReturn? Return { get; set; }
 
         /// <summary>The viewer opens something.</summary>
-        public void Opens(string path, Playlist queue)
+        /// <param name="parks">It is a song, and the film is parked.</param>
+        public void Opens(string path, Playlist queue, bool parks = false)
         {
-            resume.Cancel();
+            Return!.Leave(parks);
             Choice++;
+            if (Active)
+                Return.Plays(0, 7200); // the playhead goes back while the file before is still the open one
             queue.SetCurrent(path);
             (Queue, Shown, Active, Place) = (queue, path, true, 0);
         }

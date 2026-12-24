@@ -1395,7 +1395,7 @@ public sealed partial class PlayerView : UserControl
     private void CloseFile()
     {
         bool waits = _queueReturn.Front is not null; // nothing is loaded, but its queue is there to be closed
-        _queueResume.Cancel();
+        _queueReturn.Leave(parks: false);
         Choose(); // also when nothing is open yet: a playlist may still be on its way
         if (!Vm.HasMedia && !waits)
         {
@@ -1661,7 +1661,7 @@ public sealed partial class PlayerView : UserControl
         _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
-        if (!_queueReturn.Waits(_lanes.Parked?.Source)) // nothing of that one was played
+        if (!_queueReturn.Unplayed(_lanes.Parked?.Source)) // nothing of that one was played
             _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
@@ -2638,7 +2638,8 @@ public sealed partial class PlayerView : UserControl
         (int? Subtitle, int? Audio) tracks = default)
     {
         if (_viewUnloaded) return;
-        _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
+        // Whatever is opened wins over a queue that is still coming back.
+        _queueReturn.Leave(parks: _returning is not null || (lane is { } chosen && chosen != _lanes.Active));
         var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {

@@ -87,6 +87,13 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// start.</summary>
     public void Cancel() => Ask(new CancelQueueResume());
 
+    /// <summary>The queue in front only waits for its Jellyfin account and is parked, before <see cref="Cancel"/>: it stays
+    /// on disk until <see cref="Restoring"/> shows it again.</summary>
+    public void SetAside() => Ask(new SetQueueAside());
+
+    /// <summary>The queue that waits for its Jellyfin account must not come back.</summary>
+    public void DiscardKept() => Ask(new DiscardKeptQueue());
+
     /// <summary>What to ask the Jellyfin account for. Empty when no entry of the queue waits for this one.</summary>
     /// <param name="profile">See <see cref="Jellyfin.JellyfinService.PlaylistProfile"/>.</param>
     /// <param name="earlier">The profiles the same sign-in had before: a new content policy changes them.</param>
@@ -169,7 +176,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         _withheld = true;
         _waited = null;
-        Ask(new DiscardKeptQueue());
+        DiscardKept();
     }
 
     /// <summary>The viewer removed files from History. A queue that holds one of them, or may hold it, is not
@@ -278,6 +285,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(CancelQueueResume), "cancel")]
 [JsonDerivedType(typeof(DiscardUnreadQueue), "discardUnread")]
 [JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
+[JsonDerivedType(typeof(SetQueueAside), "setAside")]
 [JsonDerivedType(typeof(SetQueuePrivate), "setPrivate")]
 [JsonDerivedType(typeof(RestoreQueueRow), "restoring")]
 [JsonDerivedType(typeof(AskQueueRows), "rows")]
@@ -297,6 +305,8 @@ internal sealed record CancelQueueResume : QueueResumeRequest;
 internal sealed record DiscardUnreadQueue : QueueResumeRequest;
 
 internal sealed record DiscardKeptQueue : QueueResumeRequest;
+
+internal sealed record SetQueueAside : QueueResumeRequest;
 
 internal sealed record SetQueuePrivate(bool Private) : QueueResumeRequest;
 

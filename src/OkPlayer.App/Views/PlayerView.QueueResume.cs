@@ -139,7 +139,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     /// <summary>The playhead moved. While the title is still to go to its place, that is where it is.</summary>
     private void ObserveReturnedTitle()
     {
-        if (!_awaitingPlay && _resume.Exact is null)
+        if (_resume.Exact is null)
             _queueReturn.Plays(Vm.Position, Vm.Duration);
     }
 
@@ -201,7 +201,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
 
     private void OnHistoryRemoved(IReadOnlyCollection<string> paths)
     {
-        _queueResume.HistoryRemoved(paths, _playlist);
+        _queueReturn.HistoryRemoved(paths, _lanes.Parked);
         _lanes.HistoryRemoved(paths);
     }
 

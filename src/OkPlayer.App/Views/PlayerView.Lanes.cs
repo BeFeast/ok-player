@@ -43,7 +43,7 @@ public sealed partial class PlayerView
     /// lane. Call it while the state of the outgoing media is still there.</summary>
     private void EnterLane(string path, MediaLane? chosen)
     {
-        ParkedLane? front = FrontLane();
+        ParkedLane? front = FrontLane(), parked = _lanes.Parked;
         if (_returning is { } back)
         {
             if (_lanes.Parked == back) // else it was in front, and what is parked stays so
@@ -54,6 +54,7 @@ public sealed partial class PlayerView
         else if (_lanes.Open(chosen, _playlist?.Contains(path) == true, front))
         {
             _playlist = null; // it waits with what was parked, and this open makes its own
+            _queueReturn.Replaced(parked);
         }
     }
 
@@ -131,6 +132,7 @@ public sealed partial class PlayerView
                 Vm.Play(); // it did not open, and the viewer has been told
             return;
         }
+        _queueReturn.InFront();
         _queueResume.QueueReturned(parked.Withheld);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
