@@ -1173,6 +1173,9 @@ pub fn import_state_json(
         }
         ImportMode::Merge => {
             let mut merged = state.clone();
+            // A clearing counts between copies of the player that share a profile. The viewer chose
+            // this file for what is in it, and it takes nothing away here.
+            incoming.watched_cleared_at_unix = merged.watched_cleared_at_unix;
             let summary = merged.merge_from(incoming);
             merged.normalize()?;
             if export_state_json(&merged).len() > MAX_STATE_BYTES {

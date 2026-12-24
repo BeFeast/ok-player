@@ -155,8 +155,13 @@ public sealed class Playlist
             selected.RemoveAll(new HashSet<string>(_items, _paths).Contains);
             if (selected.Count == 0)
                 return null;
-            if (_shuffle && hadCurrent) // behind the rest, and what has played does not come again
-                order = [.. _order, .. System.Linq.Enumerable.Range(_items.Count, selected.Count)];
+            if (_shuffle && hadCurrent)
+            {
+                // Behind the rest, so that what has played does not come again, and shuffled among themselves.
+                int[] added = [.. System.Linq.Enumerable.Range(_items.Count, selected.Count)];
+                _rng.Shuffle(added);
+                order = [.. _order, .. added];
+            }
             _items.AddRange(selected);
             Origin = Origin.With(selected, current);
         }

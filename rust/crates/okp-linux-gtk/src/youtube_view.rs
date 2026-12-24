@@ -119,6 +119,9 @@ pub(crate) struct YoutubeView {
     writer: Arc<model::CacheWriter>,
     generation: Cell<u64>,
     busy: Cell<bool>,
+    /// The list of channels is being read, page by page. Any other page comes in between and
+    /// ends that, so the list is begun again after it.
+    reads_channels: Cell<bool>,
     started: Cell<bool>,
     /// The window width the page was built for ahead of its first visit.
     prepared: Cell<i32>,
@@ -224,6 +227,7 @@ impl YoutubeView {
             started: Cell::new(false),
             prepared: Cell::new(-1),
             busy: Cell::default(),
+            reads_channels: Cell::default(),
             generation: Cell::default(),
             width: Cell::new(0),
             drawer: Cell::default(),
@@ -474,6 +478,7 @@ impl YoutubeView {
         }
         self.generation.set(self.generation.get() + 1);
         self.busy.set(false);
+        self.reads_channels.set(false);
         self.writer.invalidate();
         self.thumbnails.clear();
         self.data.borrow_mut().change_session(private);
@@ -548,6 +553,9 @@ impl YoutubeView {
         let epoch = self.generation.get() + 1;
         self.generation.set(epoch);
         self.busy.set(true);
+        if key.is_none() {
+            self.reads_channels.set(true);
+        }
         self.toolbar();
         let search = matches!(key, Some(FeedKey::Search(_)));
         let path = if private || search { None } else { self.path() };
@@ -575,6 +583,7 @@ impl YoutubeView {
                     }
                     v.save_cache();
                     let next = if key.is_none() {
+                        v.reads_channels.set(page.continuation.is_some());
                         page.continuation
                     } else {
                         None
@@ -582,9 +591,14 @@ impl YoutubeView {
                     v.render();
                     if channels || next.is_some() {
                         v.fetch_page(None, next, Some(account));
+                    } else if v.reads_channels.get() {
+                        v.fetch(None, None);
                     }
                 }
-                Ok((_, _, Err(error))) => {
+                Ok((_, key, Err(error))) => {
+                    if key.is_none() {
+                        v.reads_channels.set(false); // the next Refresh asks again
+                    }
                     if !search
                         && matches!(
                             error,

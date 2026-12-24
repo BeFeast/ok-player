@@ -630,9 +630,12 @@ impl Playlist {
 
                 let count = additions.len();
                 if self.shuffle && selected.is_some() && items.len() == self.items.len() {
-                    // What has played does not come again: the additions go behind the rest.
+                    // What has played does not come again: the additions go behind the rest,
+                    // shuffled among themselves.
+                    let mut added: Vec<usize> = (items.len()..items.len() + count).collect();
+                    shuffle_items(&mut added, &mut self.shuffle_seed);
                     let mut order = self.order.clone();
-                    order.extend(items.len()..items.len() + count);
+                    order.extend(added);
                     shuffled = Some(order);
                 }
                 items.extend(additions);
@@ -1506,6 +1509,22 @@ mod tests {
         );
         order.push(6);
         assert_eq!(playlist.shuffled_order(), Some(order.as_slice()));
+
+        // Several at once are shuffled among themselves.
+        let album = (0..30).map(|track| local(&format!("/media/{track}.flac")));
+        let count = playlist.queue_insert(
+            Some(playing.as_path()),
+            None,
+            album.collect(),
+            QueueInsertMode::Append,
+        );
+        assert_eq!(count, Some(30));
+        let shuffled = playlist.shuffled_order().unwrap();
+        assert_eq!(shuffled[..7], order);
+        let mut added = shuffled[7..].to_vec();
+        assert!(!added.is_sorted(), "{added:?}");
+        added.sort_unstable();
+        assert_eq!(added, (7..37).collect::<Vec<_>>());
     }
 
     #[test]

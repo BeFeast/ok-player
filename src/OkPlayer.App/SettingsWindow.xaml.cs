@@ -1265,7 +1265,7 @@ public sealed partial class SettingsWindow : Window
         var dialog = new ContentDialog
         {
             Title = "Clear watch history?",
-            Content = "This removes all resume positions, Continue Watching entries, bookmarks and your added chapters. This can't be undone.",
+            Content = "This removes all resume positions, Continue Watching entries, bookmarks, your added chapters, and what you watched or marked as viewed on the YouTube page. This can't be undone.",
             PrimaryButtonText = "Clear",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,

@@ -247,6 +247,20 @@ public class PlaylistTests
     }
 
     [Fact]
+    public void AppendOfSeveralWhileShuffled_ShufflesThemBehindTheRest()
+    {
+        var p = new Playlist(["a", "b", "c"], "a", new System.Random(3), sort: false) { Shuffle = true };
+        int[] order = [.. p.ShuffledOrder];
+
+        Assert.Equal(30, p.QueueInsert("a", Enumerable.Range(0, 30).Select(track => $"{track}.flac"), QueueInsertMode.Append));
+
+        Assert.Equal(order, p.ShuffledOrder.Take(3));
+        int[] added = [.. p.ShuffledOrder.Skip(3)];
+        Assert.Equal(Enumerable.Range(3, 30), added.Order());
+        Assert.NotEqual(added.Order(), added);
+    }
+
+    [Fact]
     public void QueuePlayNext_MovesExistingItemsAndPreservesSelectionOrder()
     {
         var p = new Playlist(new[]

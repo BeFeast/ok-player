@@ -278,7 +278,7 @@ final class HistoryIntegration: NSObject {
         alert.alertStyle = .warning
         alert.messageText = "Clear watch history?"
         alert.informativeText = """
-            This removes local history, resume positions, bookmarks and your added chapters. This can’t be undone.
+            This removes local history, resume positions, bookmarks, your added chapters, and what you watched or marked as viewed on the YouTube page. This can’t be undone.
 
             Jellyfin keeps its history and progress. Server views may reappear after a refresh. Jellyfin items you hid in OK Player stay hidden until you watch them again or the retention period ends.
             """

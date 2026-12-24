@@ -712,9 +712,9 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate, NSWindowDelegate {
             retentionPopUp.selectItem(at: index)
         }
         let countText = switch shownHistoryEntryCount {
-        case 0: "No saved items. Removes resume positions, Continue Watching entries, bookmarks and added chapters."
-        case 1: "1 saved item. Removes resume positions, Continue Watching entries, bookmarks and added chapters."
-        default: "\(shownHistoryEntryCount) saved items. Removes resume positions, Continue Watching entries, bookmarks and added chapters."
+        case 0: "No saved items. Removes resume positions, Continue Watching entries, bookmarks, added chapters and YouTube viewed marks."
+        case 1: "1 saved item. Removes resume positions, Continue Watching entries, bookmarks, added chapters and YouTube viewed marks."
+        default: "\(shownHistoryEntryCount) saved items. Removes resume positions, Continue Watching entries, bookmarks, added chapters and YouTube viewed marks."
         }
         historyCountNote.stringValue = countText
         privacyProblemLabel.stringValue = privacyProblem ?? ""
