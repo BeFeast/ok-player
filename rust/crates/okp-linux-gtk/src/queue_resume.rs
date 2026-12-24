@@ -233,7 +233,7 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64) {
     // As from Continue Watching: a saved copy plays without the network.
     let copy = match &row {
         PlaylistItem::Url(url) => {
-            let page = split_start_time(url);
+            let page = okp_core::url_start::split_start_time(url);
             crate::playlist_ops::load_saved_copy(state, &page, true)
         }
         PlaylistItem::Local(_) => false,

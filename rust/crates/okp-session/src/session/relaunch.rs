@@ -574,9 +574,9 @@ impl State {
         }
         // A live broadcast has a position that means nothing the next time.
         // A page that goes on from a copy has no length for a moment either.
-        let live = current.duration.is_none_or(|length| length <= 0.0)
-            && !self.continues_playback
-            && self.last_vod_position.is_none();
+        let from_copy = self.continues_playback || self.playing_partial().is_some();
+        let live = self.resolved_is_live
+            || (!from_copy && current.duration.is_none_or(|length| length <= 0.0));
         let queue = ResumeQueue::capture(list, position?)?;
         let position = if live && queue.current_is_youtube() {
             0.0

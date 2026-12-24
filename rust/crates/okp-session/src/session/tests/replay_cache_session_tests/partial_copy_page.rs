@@ -590,7 +590,9 @@ fn a_video_that_waited_for_play_starts_from_its_half_copy_like_any_open() {
     let _copy = half_a_copy(&session, PAGE);
     let result = session.dispatch(&Command::TogglePause {});
     assert!(matches!(result, DispatchResult::Accepted { .. }));
-    assert_eq!(lock(&handle.partial_loads).len(), 1, "played from disk");
+    let loads = lock(&handle.partial_loads).clone();
+    assert_eq!(loads.len(), 1, "played from disk");
+    assert_eq!(loads[0].2, Some(4.0), "at its place");
     played_from_disk(&session);
 }
 
@@ -614,23 +616,23 @@ fn a_video_that_waited_for_play_starts_from_its_saved_copy_like_any_open() {
             .download_target()
             .staging_directory
             .join("media.wav");
-        // One second of silence, 8000 samples of 16 bits.
+        // Twenty seconds of silence, 8000 samples of 16 bits in each.
         let mut wav = b"RIFF".to_vec();
-        wav.extend(16036u32.to_le_bytes());
+        wav.extend(320_036u32.to_le_bytes());
         wav.extend(b"WAVEfmt ");
         wav.extend(16u32.to_le_bytes());
         for word in [1u16, 1, 8000, 0, 16000, 0, 2, 16] {
             wav.extend(word.to_le_bytes());
         }
         wav.extend(b"data");
-        wav.extend(16000u32.to_le_bytes());
-        wav.resize(44 + 16000, 0);
+        wav.extend(320_000u32.to_le_bytes());
+        wav.resize(44 + 320_000, 0);
         fs::write(&media, &wav).unwrap();
         let fingerprint = compute_content_fingerprint(&media).unwrap();
         let metadata = CachedMediaMetadata {
             video_id: Some("fixture0001".to_owned()),
-            duration_ms: Some(1000),
-            verified_duration_ms: Some(1000),
+            duration_ms: Some(20_000),
+            verified_duration_ms: Some(20_000),
             has_video: Some(false),
             has_audio: Some(true),
             container_verified: true,
@@ -652,6 +654,8 @@ fn a_video_that_waited_for_play_starts_from_its_saved_copy_like_any_open() {
     // A copy that is refused after its check would be looked up instead, and nothing loads.
     assert!(wait_for(|| handle.loads.load(Ordering::SeqCst) > before));
     assert!(lock(&handle.partial_loads).is_empty());
+    let at_its_place = |command: &Command| matches!(command, Command::Open { resume_from: Some(at), .. } if *at == 4.0);
+    assert!(handle.forwarded().iter().any(at_its_place));
     played_from_disk(&session);
 }
 
@@ -663,7 +667,38 @@ fn a_quit_while_a_half_copied_video_opens_its_page_again_keeps_its_place() {
     let copy = play_copy(&session, &handle, PAGE);
     queue_a_file(&session, &root);
     run_out(&session, &handle, &copy);
+    assert_saved_at(quit_in_a_video(&session, &root), 10.0);
+}
+
+#[test]
+fn a_quit_while_the_engine_unloads_a_half_copied_video_keeps_its_place() {
+    let root = TestDir::new();
+    let (session, handle, _) = session_in(&root);
+    let _copy = play_copy(&session, &handle, PAGE);
+    queue_a_file(&session, &root);
+    handle.publish(|obs| obs.playback.time_pos = Some(10.0), vec![]);
+    assert!(wait_for(|| session.snapshot().time_pos == Some(10.0)));
+    unload(&session, &handle);
+    assert_saved_at(quit_in_a_video(&session, &root), 10.0);
+}
+
+#[test]
+fn a_video_that_turns_out_to_be_a_live_broadcast_keeps_no_place() {
+    let root = TestDir::new();
+    let (session, handle, _) = session_in(&root);
+    use_fake_extractor(&session, &root, PAGE_REPLY);
+    open(&session, PAGE);
+    assert!(wait_for(|| lock(&handle.resolved_opens).len() == 1));
+    load(&session, &handle, 10.0);
+    queue_a_file(&session, &root);
+    // Its details came later than its stream.
+    lock(&session.shared.state).resolved_is_live = true;
+    assert_saved_at(quit_in_a_video(&session, &root), 0.0);
+}
+
+/// [`quit`] while a YouTube video is in front.
+fn quit_in_a_video(session: &Session, root: &TestDir) -> Option<ResumeQueue> {
     session.dispatch(&Command::CloseForQuit {});
     let stored = queue_resume::waiting(root.path(), queue_resume::Slot::YouTube).unwrap();
-    assert_saved_at(stored.unwrap().read().unwrap(), 10.0);
+    stored.unwrap().read().unwrap()
 }

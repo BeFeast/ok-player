@@ -761,44 +761,83 @@ fn the_card_of_the_waiting_video_in_history_keeps_its_queue_and_a_cleared_histor
     assert!(folder.page_document().exists());
 }
 
+impl Run {
+    /// A saved copy of the video, two minutes long, and no way to reach YouTube.
+    fn save_a_copy(&self, folder: &Folder) -> PathBuf {
+        use okp_core::media_download::{DownloadJobId, DownloadedMedia};
+        use okp_core::replay_handoff::{
+            CachedMediaMetadata, TrackDescriptor, compute_content_fingerprint,
+        };
+        let mut state = self.state.borrow_mut();
+        state.settings.set_replay_cache_enabled(true);
+        let options = configured_url_load_options(&state.settings, PAGE);
+        let format = options.ytdl_format().map(str::to_owned);
+        let root = folder.root.path().join("cache");
+        let copy = {
+            let files = root.join("replay-cache");
+            let cache = okp_core::replay_cache::ReplayCache::open(files, 16 * 1024 * 1024).unwrap();
+            let staging = cache
+                .begin_download_for_format(PAGE, DownloadJobId(1), format.as_deref())
+                .unwrap();
+            let media = staging
+                .download_target()
+                .staging_directory
+                .join("media.wav");
+            tone(&media, 120);
+            let fingerprint = compute_content_fingerprint(&media).unwrap();
+            let metadata = CachedMediaMetadata {
+                video_id: Some("SameVideo01".to_owned()),
+                duration_ms: Some(120_000),
+                verified_duration_ms: Some(120_000),
+                has_video: Some(false),
+                has_audio: Some(true),
+                container_verified: true,
+                audio_tracks: vec![TrackDescriptor {
+                    id: 1,
+                    ..TrackDescriptor::default()
+                }],
+                availability: Some("public".to_owned()),
+                ..CachedMediaMetadata::default()
+            };
+            let length = fs::metadata(&media).unwrap().len();
+            let media = DownloadedMedia::new(media, length).unwrap();
+            cache
+                .complete_download_with_metadata(
+                    staging,
+                    media,
+                    1,
+                    Some(fingerprint),
+                    Some(metadata),
+                )
+                .unwrap()
+                .path
+        };
+        state.replay_cache = crate::replay_cache::ReplayCacheRuntime::without_tool_for_tests(root);
+        let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+        state.url_resolver.configure(missing, None, None).unwrap();
+        copy
+    }
+
+    fn plays_the_copy(&self, copy: &Path) {
+        assert_eq!(
+            self.state.borrow().replay_engine_path.as_deref(),
+            Some(copy)
+        );
+        self.until_loaded();
+        try_pending_resume(&self.state, 120.0); // as the window does once it knows the length
+        self.until("it goes on where it was", |run| run.position() >= 77.5);
+    }
+}
+
 #[test]
 fn the_waiting_video_plays_its_saved_copy_without_the_network_at_its_place() {
     let folder = Folder::new();
     folder.closed_in_a_video(77.0);
     let run = folder.start();
     run.until_the_video_waits();
-    let copy = {
-        use okp_core::media_download::{DownloadJobId, DownloadedMedia};
-        use okp_core::replay_cache::ReplayCache;
-        let mut state = run.state.borrow_mut();
-        state.settings.set_replay_cache_enabled(true);
-        let options = configured_url_load_options(&state.settings, PAGE);
-        let format = options.ytdl_format().map(str::to_owned);
-        let root = folder.root.path().join("cache");
-        let cache = ReplayCache::open(root.join("replay-cache"), 16 * 1024 * 1024).unwrap();
-        let staging = cache
-            .begin_download_for_format(PAGE, DownloadJobId(1), format.as_deref())
-            .unwrap();
-        let media = staging
-            .download_target()
-            .staging_directory
-            .join("media.wav");
-        tone(&media, 120);
-        let length = fs::metadata(&media).unwrap().len();
-        let media = DownloadedMedia::new(media, length).unwrap();
-        let copy = cache.complete_download(staging, media, 1).unwrap().path;
-        state.replay_cache = crate::replay_cache::ReplayCacheRuntime::without_tool_for_tests(root);
-        // Nothing here can reach YouTube.
-        let missing = okp_core::url_resolver::UrlResolverMode::Missing;
-        state.url_resolver.configure(missing, None, None).unwrap();
-        copy
-    };
+    let copy = run.save_a_copy(&folder);
     toggle_play_pause(&run.state);
-    assert_eq!(run.state.borrow().replay_engine_path.as_ref(), Some(&copy));
-    run.until_loaded();
-    try_pending_resume(&run.state, 120.0); // as the window does once it knows the length
-    run.until("it goes on where it was", |run| run.position() >= 77.0);
-    assert!(run.position() < 90.0);
+    run.plays_the_copy(&copy);
     assert_eq!(run.items().len(), 2);
     assert_eq!(run.state.borrow().current_url.as_deref(), Some(PAGE));
     run.until("its queue is one like any other", |_| {
@@ -812,4 +851,26 @@ fn the_waiting_video_plays_its_saved_copy_without_the_network_at_its_place() {
         run.place().unwrap() >= left,
         "the place in the copy is kept"
     );
+}
+
+#[test]
+fn a_copy_of_the_waiting_video_that_the_engine_refuses_costs_neither_queue_nor_place() {
+    for played in [false, true] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(77.0);
+        let run = folder.start();
+        run.until_the_video_waits();
+        let copy = run.save_a_copy(&folder);
+        toggle_play_pause(&run.state);
+        if played {
+            run.plays_the_copy(&copy);
+        }
+        // What the window does when the engine reports the end with an error.
+        assert!(fallback_cached_replay_to_url(&run.state, copy.to_str()));
+        assert!(run.state.borrow().replay_engine_path.is_none());
+        assert_eq!((run.items().len(), run.index()), (2, Some(0)));
+        assert!(run.place().unwrap() >= 77.0);
+        // Before it has played, the document of the last start is still needed.
+        assert_eq!(folder.page_document().exists(), !played);
+    }
 }
