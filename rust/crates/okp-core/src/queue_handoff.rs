@@ -347,7 +347,7 @@ impl ShellQueueResume {
             .ok()
     }
 
-    /// The viewer took the title that waited out of the queue, or chose another row.
+    /// The title that waited is not the current row any more: the viewer chose another one.
     fn waiting_row_left(&self, front: &FrontQueue<'_>) -> bool {
         self.place
             .as_ref()

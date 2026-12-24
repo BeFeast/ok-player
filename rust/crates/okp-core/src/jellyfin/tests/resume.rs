@@ -322,8 +322,8 @@ fn what_was_forgotten_removed_or_switched_off_does_not_come_back() {
         ("Resume playback off", |shell| {
             shell.quit(|front| front.resume_enabled = false);
         }),
-        ("the title taken out of the queue", |shell| {
-            assert!(shell.list.remove(1));
+        ("another row chosen", |shell| {
+            assert!(shell.list.set_current_index(0));
             shell.quit(|_| {});
         }),
         ("the queue closed", |shell| {
