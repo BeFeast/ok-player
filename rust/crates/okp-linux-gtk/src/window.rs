@@ -2977,20 +2977,11 @@ pub(crate) fn player_window_control(kind: WindowControlKind, tooltip: &str) -> g
 
 pub(crate) fn sync_player_maximize_icon(button: &gtk::Button, window: &gtk::ApplicationWindow) {
     if window.is_maximized() {
-        set_player_window_control_kind(button, WindowControlKind::Restore);
+        set_settings_window_control_kind(button, WindowControlKind::Restore);
         button.set_tooltip_text(Some("Restore"));
     } else {
-        set_player_window_control_kind(button, WindowControlKind::Maximize);
+        set_settings_window_control_kind(button, WindowControlKind::Maximize);
         button.set_tooltip_text(Some("Maximize"));
-    }
-}
-
-pub(crate) fn set_player_window_control_kind(button: &gtk::Button, kind: WindowControlKind) {
-    if let Some(icon) = button.child().and_downcast::<gtk::DrawingArea>() {
-        icon.set_draw_func(move |area, cr, width, height| {
-            draw_window_control_icon(area, cr, width, height, kind);
-        });
-        icon.queue_draw();
     }
 }
 

@@ -87,7 +87,7 @@ const MONTH_ABBR: [&str; 12] = [
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's `days_from_civil` algorithm) —
 /// the same whole-day difference `DateTime.Date` subtraction yields on the C# side.
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let year = i64::from(year) - i64::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;

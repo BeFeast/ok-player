@@ -548,12 +548,6 @@ pub(crate) fn lone_album(local_albums: usize, has_remote: bool, query: &str) -> 
     local_albums == 1 && !has_remote && query.trim().is_empty()
 }
 
-fn clear_box(host: &gtk::Box) {
-    while let Some(child) = host.first_child() {
-        host.remove(&child);
-    }
-}
-
 fn format_total_minutes(total_secs: f64) -> String {
     let mins = (total_secs / 60.0).round() as u64;
     if mins >= 60 {

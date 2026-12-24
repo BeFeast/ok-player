@@ -1,6 +1,4 @@
-//! Update-selection logic for the Linux self-update flow, extracted from the
-//! Linux GTK shell (EPIC #134, B8) and migrated to a static feed (issue #162,
-//! symmetric to the Windows static feed in #131). Both Linux lanes now discover
+//! Update-selection logic for the Linux self-update flow. Both Linux lanes discover
 //! updates from a manifest served on GitHub Pages instead of listing GitHub
 //! releases, so a burst of releases on the other track can no longer bury the
 //! newest Linux release out of a discovery window (the symmetric failure of
@@ -9,7 +7,7 @@
 //! manifest is newer than the running build; the Velopack AppImage lane reads
 //! its own `releases.linux.json` through Velopack's `HttpSource`. Windows
 //! updates go through Velopack's static feed, so this has no C# counterpart;
-//! the spec is the shell tests that moved into this module. Network fetch,
+//! the spec is the tests in this module. Network fetch,
 //! checksum verification, and installation stay in the shell. See the
 //! compatibility note in docs/core-compatibility.md.
 

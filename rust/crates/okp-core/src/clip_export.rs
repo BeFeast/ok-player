@@ -787,22 +787,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Build the FFmpeg argument vector for accurate clip/GIF encoding into `staged_output`.
-#[must_use]
-pub fn build_encode_args(
-    source: &Path,
-    selection: ClipExportSelection,
-    format: ClipExportFormat,
-    staged_output: &Path,
-) -> Vec<String> {
-    build_encode_args_with_audio(
-        source,
-        selection,
-        format,
-        ClipExportAudio::Original,
-        staged_output,
-    )
-}
-
+///
 /// GIF is always silent. A muted MP4 requires video, while the original
 /// mapping still accepts an audio-only source.
 #[must_use]
@@ -1196,10 +1181,6 @@ mod tests {
         let format = ClipExportFormat::VideoClip;
         let plan = |audio| build_encode_args_with_audio(source, selection, format, audio, output);
         let original = plan(ClipExportAudio::Original);
-        assert_eq!(
-            original,
-            build_encode_args(source, selection, format, output)
-        );
         assert!(
             original
                 .windows(4)
@@ -1229,7 +1210,13 @@ mod tests {
             end_seconds: 3.0,
         };
         let format = ClipExportFormat::AnimatedGif;
-        let args = build_encode_args(source, selection, format, output);
+        let args = build_encode_args_with_audio(
+            source,
+            selection,
+            format,
+            ClipExportAudio::Original,
+            output,
+        );
         assert_eq!(
             args,
             build_encode_args_with_audio(source, selection, format, ClipExportAudio::Muted, output)

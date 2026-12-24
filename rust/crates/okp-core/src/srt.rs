@@ -224,7 +224,7 @@ fn strip_markup(text: &str) -> String {
     out
 }
 
-fn normalize_spaces(text: &str) -> String {
+pub(crate) fn normalize_spaces(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

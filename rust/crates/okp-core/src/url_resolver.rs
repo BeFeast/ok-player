@@ -674,13 +674,8 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Build the `yt-dlp` command-line arguments for resolving `url` with `format`.
-#[must_use]
-pub fn yt_dlp_resolve_args(url: &str, format: &str) -> Vec<String> {
-    yt_dlp_resolve_args_with(url, format, &[])
-}
-
-/// [`yt_dlp_resolve_args`] with `extra` options (extractor arguments, a
-/// cookies file) placed before the `--` that ends the options.
+/// The `extra` options (extractor arguments, a cookies file) are placed before
+/// the `--` that ends the options.
 #[must_use]
 pub fn yt_dlp_resolve_args_with(url: &str, format: &str, extra: &[String]) -> Vec<String> {
     let mut args = yt_dlp_common_args(format, extra);
@@ -915,24 +910,12 @@ pub fn resolve_with_yt_dlp(
     timeout: Duration,
     control: &Arc<ResolveControl>,
 ) -> Result<ResolvedUrlStream, UrlResolveError> {
-    resolve_with_yt_dlp_args(executable, url, format, timeout, control, &[])
+    resolve_with_yt_dlp_args_and_env(executable, url, format, timeout, control, &[], &[])
 }
 
 /// [`resolve_with_yt_dlp`] with `extra` `yt-dlp` options
-/// ([`yt_dlp_resolve_args_with`]).
-pub fn resolve_with_yt_dlp_args(
-    executable: &Path,
-    url: &str,
-    format: &str,
-    timeout: Duration,
-    control: &Arc<ResolveControl>,
-    extra: &[String],
-) -> Result<ResolvedUrlStream, UrlResolveError> {
-    resolve_with_yt_dlp_args_and_env(executable, url, format, timeout, control, extra, &[])
-}
-
-/// [`resolve_with_yt_dlp_args`] with scoped environment overrides applied only
-/// to the spawned `yt-dlp` process (e.g. an isolated or allowed `DENO_DIR`).
+/// ([`yt_dlp_resolve_args_with`]) and environment overrides applied only to the
+/// spawned `yt-dlp` process (e.g. an isolated or allowed `DENO_DIR`).
 pub fn resolve_with_yt_dlp_args_and_env(
     executable: &Path,
     url: &str,
@@ -3703,10 +3686,6 @@ mod tests {
         assert_eq!(
             args.last().map(String::as_str),
             Some("https://youtu.be/abcdefghijk")
-        );
-        assert_eq!(
-            yt_dlp_resolve_args("u", "f"),
-            yt_dlp_resolve_args_with("u", "f", &[])
         );
     }
 
