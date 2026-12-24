@@ -81,6 +81,7 @@ impl Run {
         }
         refresh_history(&self.state);
         poll_playlist(&self.state);
+        crate::music_lane::sync_loaded(&self.state, has_loaded_media(&self.state));
     }
 
     fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
@@ -1387,4 +1388,143 @@ fn a_list_opened_in_private_whose_first_video_is_refused_leaves_no_document() {
     run.stop();
     assert!(!folder.page_document().exists());
     assert!(!folder.document().exists());
+}
+
+impl Run {
+    /// The saved copy plays from the 20 s that History has. Returns the place there.
+    fn watches_the_copy(&self, folder: &Folder) -> f64 {
+        self.history_has_it_at(20.0);
+        self.save_a_copy(folder);
+        assert!(load_history_url(&self.state, PAGE.to_owned()));
+        self.until_loaded();
+        try_pending_resume(&self.state, 120.0);
+        self.until("it goes on where it was", |run| run.position() >= 20.0);
+        self.in_history().expect("a place in History")
+    }
+
+    fn goes_to(&self, seconds: f64) {
+        seek_absolute(&self.state, seconds);
+        self.until("it is watched further", |run| {
+            run.position() >= seconds + 0.5
+        });
+        self.poll();
+    }
+
+    /// Nothing moves in the engine any more, and the player has seen it.
+    fn pauses(&self) {
+        set_playback_paused(&self.state, true);
+        self.until("it is paused", |run| run.playback().paused);
+        let settled = Instant::now() + Duration::from_millis(300);
+        self.until("it stands still", |_| Instant::now() > settled);
+    }
+
+    /// What the player shows after the stream has ended with an error for good.
+    fn breaks_off(&self) {
+        self.state.borrow_mut().media_load_state = network_media::MediaLoadState::Failed;
+    }
+}
+
+#[test]
+fn retry_goes_on_where_the_video_broke_off_after_a_private_session_earlier_in_it() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.watches_the_copy(&folder);
+    run.private(true);
+    run.poll();
+    run.private(false);
+    run.goes_to(77.0);
+    run.breaks_off();
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    assert!(run.place().unwrap() >= 77.0, "{:?}", run.place());
+}
+
+#[test]
+fn retry_does_not_go_on_at_a_place_that_was_only_reached_in_private() {
+    for under_a_song in [false, true] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.watches_the_copy(&folder);
+        run.private(true);
+        let public = run.in_history();
+        run.goes_to(77.0);
+        run.pauses();
+        run.private(false);
+        run.poll();
+        if under_a_song {
+            run.play_a_song(&folder);
+            // The copy is gone, and YouTube does not give the video.
+            run.state.borrow_mut().replay_cache.reject(PAGE);
+            run.answer_with(&folder, "exit 1");
+            let _ = crate::music_lane::swap_lanes(&run.state);
+            assert!(run.place().unwrap() >= 77.0, "it is still on screen there");
+            run.until_refused();
+        } else {
+            run.breaks_off();
+        }
+        run.answer_with(&folder, NEVER);
+        assert!(crate::queue_resume::retry(&run.state, PAGE));
+        assert_eq!(run.place(), public, "under a song: {under_a_song}");
+    }
+}
+
+#[test]
+fn a_cleared_history_leaves_a_paused_video_under_a_song_where_it_was() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.watches_the_copy(&folder);
+    run.goes_to(77.0);
+    run.pauses();
+    run.play_a_song(&folder);
+    clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    assert!(run.place().unwrap() >= 77.0, "{:?}", run.place());
+}
+
+#[test]
+fn a_refused_video_comes_back_after_a_private_session_and_a_public_retry() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.answer_with(&folder, "exit 1");
+    load_media_url(&run.state, PAGE.to_owned());
+    run.until_refused();
+    run.private(true);
+    run.private(false);
+    run.answer_with(&folder, NEVER);
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    run.stop();
+    let run = folder.start();
+    run.until_a_video_waits();
+    assert_eq!(run.items(), vec![PlaylistItem::Url(PAGE.to_owned())]);
+}
+
+#[test]
+fn a_video_removed_from_history_under_a_song_begins_at_its_start_when_it_had_not_loaded() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.history_has_it_at(1200.0);
+    run.answer_with(&folder, NEVER);
+    run.choose_the_video_in_a_queue(&folder);
+    run.play_a_song(&folder);
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    forget_source(&mut run.state.borrow_mut(), &page);
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    assert_eq!(current_history_source(&run.state.borrow()), Some(page));
+    assert_eq!(run.place(), Some(0.0));
+    assert!(run.state.borrow().pending_resume.is_none());
+}
+
+#[test]
+fn a_waiting_video_removed_from_history_while_it_is_looked_up_begins_at_its_start() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    run.answer_with(&folder, NEVER);
+    toggle_play_pause(&run.state);
+    assert!(run.state.borrow().pending_resume.is_some());
+    // History has it by another address.
+    let page = PlaylistItem::Url("https://youtu.be/SameVideo01".to_owned());
+    forget_source(&mut run.state.borrow_mut(), &page);
+    assert_eq!(run.place(), Some(0.0));
+    assert!(run.state.borrow().pending_resume.is_none());
 }

@@ -16,6 +16,18 @@
 //! account is there, it asks its client for [`ShellQueueResume::jellyfin_rows`] and
 //! gives the answer to [`ShellQueueResume::answered`], which says which rows open now
 //! and whether the title may load. Until then the queue stays on disk.
+//!
+//! **The place of a video**, for Retry, a return and the next start, is kept once. In front
+//! it is [`Place`]; a song that parks the video takes it along in
+//! [`crate::media_lanes::ParkedLane`], and the return brings it back.
+//! - An open sets it: what was named, else what History has, else the start.
+//! - From the moment the video has come there, only its playing moves it.
+//! - It is private when it was set or moved in a private session, until the video plays on
+//!   outside of one. A public Retry takes History's place instead of a private one.
+//! - History forgets the video or everything: a video that had not come to its place starts
+//!   at its beginning, one that had stays where it is on screen.
+//!
+//! Whether History may record the video is History's own mark and says nothing about the place.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +62,8 @@ pub struct FrontQueue<'a> {
 struct Place {
     row: PlaylistItem,
     position: f64,
+    /// It was set or reached in a private session.
+    private: bool,
 }
 
 /// The rows of a queue that one account may open again.
@@ -274,13 +288,41 @@ impl ShellQueueResume {
             self.kept |= std::mem::take(&mut self.aside);
             self.parked = None;
         }
-        self.place = Some(Place { row, position });
+        self.set_place(row, position);
     }
 
     /// The shell opens `row`, `position` seconds in. Until its source says where it is, and
     /// also when it never loads, Retry and the next start go on from there.
     pub fn opens(&mut self, row: PlaylistItem, position: f64) {
-        self.place = Some(Place { row, position });
+        self.set_place(row, position);
+    }
+
+    fn set_place(&mut self, row: PlaylistItem, position: f64) {
+        // Said again of the same place, it is no more and no less private than it was.
+        let same = self.place.as_ref();
+        let same = same.filter(|place| same_row(&place.row, &row) && place.position == position);
+        let private = same.map_or(self.private_session, |place| place.private);
+        self.place = Some(Place {
+            row,
+            position,
+            private,
+        });
+    }
+
+    /// Whether `row` came to its place in a private session and has not played on since.
+    #[must_use]
+    pub fn is_private_place(&self, row: &PlaylistItem) -> bool {
+        let place = self.place.as_ref();
+        place.is_some_and(|place| place.private && same_row(&place.row, row))
+    }
+
+    /// The shell opened `row` again at a place that was private: it still is.
+    pub fn stays_private(&mut self, row: &PlaylistItem) {
+        if let Some(place) = &mut self.place
+            && same_row(&place.row, row)
+        {
+            place.private = true;
+        }
     }
 
     /// The taken queue is on screen, and `row`, its current one, opens nothing until
@@ -289,6 +331,9 @@ impl ShellQueueResume {
     pub fn wait(&mut self, row: PlaylistItem, position: f64) {
         self.page = Some(&row).filter(|row| is_youtube(row)).cloned();
         self.restoring(row, position);
+        if let Some(place) = &mut self.place {
+            place.private = false; // the last start left it, and that was no private one
+        }
     }
 
     /// Whether `row` came back from the last start and has not played since: a YouTube page
@@ -332,8 +377,10 @@ impl ShellQueueResume {
     pub fn plays(&mut self, row: &PlaylistItem, position: f64) {
         if let Some(place) = &mut self.place
             && same_row(&place.row, row)
+            && place.position != position
         {
             place.position = position;
+            place.private = self.private_session;
         }
     }
 
@@ -786,6 +833,45 @@ mod tests {
         quit(&mut side, &playing);
         let (list, position) = start(dir.path()).1.unwrap();
         assert_eq!((position, list.len()), (300.0, 2));
+    }
+
+    #[test]
+    fn a_place_is_private_until_the_page_plays_on_outside_the_private_session() {
+        let row = url(PAGE);
+        let mut side = ShellQueueResume::default();
+        side.opens(row.clone(), 600.0);
+        side.set_private(true);
+        side.plays(&row, 600.0); // paused where it was
+        assert!(!side.is_private_place(&row));
+        side.plays(&row, 2400.0);
+        assert!(side.is_private_place(&row));
+        side.set_private(false);
+        side.plays(&row, 2400.0); // paused still
+        side.restoring(row.clone(), 2400.0);
+        assert!(side.is_private_place(&row));
+        assert!(!side.is_private_place(&url(NEXT)));
+        side.plays(&row, 2401.0);
+        assert!(!side.is_private_place(&row));
+
+        // Opened in private, it never loaded.
+        side.set_private(true);
+        side.cancel();
+        side.opens(row.clone(), 0.0);
+        side.set_private(false);
+        assert!(side.is_private_place(&row));
+        // The viewer opens it anew.
+        side.cancel();
+        side.opens(row.clone(), 0.0);
+        assert!(!side.is_private_place(&row));
+        side.stays_private(&url(NEXT));
+        assert!(!side.is_private_place(&row));
+        side.stays_private(&row);
+        assert!(side.is_private_place(&row));
+
+        // What waits came from the last start, also when it is shown in a private session.
+        side.set_private(true);
+        side.wait(url(NEXT), 77.0);
+        assert!(!side.is_private_place(&url(NEXT)));
     }
 
     #[test]

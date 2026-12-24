@@ -337,7 +337,7 @@ pub(crate) fn plays_waiting_page(
         if let Some(row) = current_history_source(&player)
             && let Some(from) = from
         {
-            player.queue_resume.plays(&row, from);
+            player.queue_resume.opens(row, from);
         }
         // What the launch asked for is for this video, not for the next one.
         let directives = player.next_launch_directives.take().unwrap_or_default();
@@ -682,32 +682,40 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
     let Some((row, mut place)) = found else {
         return false;
     };
-    if chosen && is_video(&row) {
-        place = public_place(&mut state.borrow_mut(), &row).unwrap_or(place);
+    let mut private = false;
+    if is_video(&row) {
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        private = state.queue_resume.is_private_place(&row);
+        if chosen && !state.private_session {
+            // It is the viewer's own open now. A longer queue may hold more of the private
+            // session.
+            if state.playlist.list().len() == 1 {
+                state.playlist.new_queue_opened(false);
+            }
+            if std::mem::take(&mut private) {
+                place = place_in_history(state, &row);
+            }
+        }
     }
     // It has played and broke off. Its place reaches the engine only once the stream is found.
     if is_page(url) {
-        open_page(state, row, place, chosen);
+        open_page(state, row.clone(), place, chosen);
+        if private {
+            state.borrow_mut().queue_resume.stays_private(&row);
+        }
         return true;
     }
     load_restored(state, &row, place);
     true
 }
 
-/// The place Retry opens `row` at when History was not told of what played: from before the
-/// private session it was watched in, or none after it left History. `None`: the one it reached.
-fn public_place(state: &mut PlayerState, row: &PlaylistItem) -> Option<f64> {
-    let source = history_source(row);
-    if state.private_session || !state.history.is_source_suppressed(&source) {
-        return None;
-    }
-    // It is the viewer's own open now. A longer queue may hold more of the private session.
-    if state.playlist.list().len() == 1 {
-        state.playlist.new_queue_opened(false);
-    }
+/// Where a public open of `row` starts: what History has, or the beginning.
+fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
     let resumes = state.settings.resume_enabled();
-    let place = state.history.restore_for_open(&source, false, resumes);
-    Some(place.resume_from.unwrap_or(0.0))
+    let history = &state.history;
+    let place = history.restore_for_open(&history_source(row), false, resumes);
+    place.resume_from.unwrap_or(0.0)
 }
 
 /// The source History knows a row by.
@@ -726,8 +734,8 @@ pub(crate) fn kept_out_video(state: &PlayerState, queue: &SessionPlaylist) -> Op
 }
 
 /// What was removed from History, or all of it, held the video under a song: it stays out until
-/// the viewer opens it anew. `looked_up`: its place in History, where it still was to go.
-fn forget_parked_video(state: &mut PlayerState, looked_up: Option<f64>) {
+/// the viewer opens it anew, and starts at its beginning unless it had come to its place.
+fn forget_parked_video(state: &mut PlayerState) {
     let Some(parked) = state.lanes.parked_mut() else {
         return;
     };
@@ -735,16 +743,9 @@ fn forget_parked_video(state: &mut PlayerState, looked_up: Option<f64>) {
         return;
     };
     state.history.suppress_source(&history_source(row));
-    if looked_up == Some(parked.position) {
+    if !parked.arrived {
         parked.position = 0.0;
     }
-}
-
-/// The place History has for the video under a song.
-pub(crate) fn parked_video_in_history(state: &PlayerState) -> Option<f64> {
-    let row = state.lanes.parked()?.queue.list().current()?;
-    let source = Some(history_source(row)).filter(is_video)?;
-    state.history.resume_position_for_source(&source)
 }
 
 /// The client gave `streams` for the rows it was `asked` for. The title that waited loads
@@ -880,18 +881,17 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     let parked = state.lanes.parked();
     let parked = parked.and_then(|parked| parked.queue.list().current());
     if parked.is_some_and(|row| is_video(row) && same_video(row, source)) {
-        forget_parked_video(state, None);
+        forget_parked_video(state);
         forget_waiting_parked(state);
     }
 }
 
 /// The history was cleared. A title that only waits starts at its beginning: its place was part
 /// of the history. One that is loaded stays where it is on screen.
-/// `looked_up` is what [`parked_video_in_history`] said before.
-pub(crate) fn forget_places(state: &mut PlayerState, looked_up: Option<f64>) {
+pub(crate) fn forget_places(state: &mut PlayerState) {
     forget_place_to_open_at(state);
     forget_waiting_front(state);
-    forget_parked_video(state, looked_up);
+    forget_parked_video(state);
     forget_waiting_parked(state);
 }
 
@@ -909,6 +909,7 @@ fn forget_waiting_front(state: &mut PlayerState) {
             show_waiting_page(state, row, 0.0); // the card names the place
         } else {
             state.queue_resume.restoring(row, 0.0);
+            state.pending_resume = None; // it may be on its way there already
         }
     }
 }
