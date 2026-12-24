@@ -104,16 +104,20 @@ jobs:
           - { name: remove, scenarios: "'home-remove', 'save-video'" }
           - { name: history, scenarios: "'show-in-history', 'second-start', 'lyrics'" }
           - { name: filters, scenarios: "'history-filters', 'history-trash'" }
-          - { name: engine, scenarios: "'no-engine', 'music-menu', 'stays-open'" }
+          - { name: engine, scenarios: "'no-engine', 'music-menu'" }
           - { name: playlists, scenarios: "'playlists-empty', 'playlists'" }
-          - { name: playlists-change, scenarios: "'playlists-change', 'playlists-link'" }
+          - { name: playlists-change, scenarios: "'playlists-change'" }
+          - { name: playlists-link, scenarios: "'playlists-link'" }
           - { name: playlists-look, scenarios: "'playlists-look'" }
           - { name: questions, scenarios: "'questions'" }
-          - { name: text, scenarios: "'selected-text', 'first-run-text'" }
+          - { name: selected-text, scenarios: "'selected-text'" }
+          - { name: first-run-text, scenarios: "'first-run-text'" }
+          - { name: stays-open, scenarios: "'stays-open'" }
           - { name: hover, scenarios: "'hover'" }
           - { name: accents, scenarios: "'accents'" }
           - { name: captions, scenarios: "'captions', 'jellyfin-form'" }
-          - { name: contrast, scenarios: "'settings-contrast', 'high-contrast'" }
+          - { name: contrast, scenarios: "'settings-contrast'" }
+          - { name: high-contrast, scenarios: "'high-contrast'" }
           - { name: light, scenarios: "'windows-light'" }
           - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
     steps:
