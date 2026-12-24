@@ -56,6 +56,12 @@ final class SettingsProtocolTests: XCTestCase {
         XCTAssertEqual(try GoldenFixtures.encodedObject(search), try GoldenFixtures.object(searchPath))
     }
 
+    func testANoticeAboutTheSettingsFileIsRead() throws {
+        let state = try JSONDecoder().decode(SettingsState.self, from: Data(
+            #"{"theme":"auto","sections":[],"about":{"id":"about","title":"About","available":true},"notice":"Damaged"}"#.utf8))
+        XCTAssertEqual(state.notice, "Damaged")
+    }
+
     func testEveryDestinationIsVisibleAtMinimumSizeWithoutScrollingTheSidebar() throws {
         _ = NSApplication.shared
         let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")

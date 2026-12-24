@@ -273,6 +273,39 @@ fn cancel_on_the_player_ends_the_pairing() {
 
 #[test]
 #[ignore = "requires GTK on Wayland or X11"]
+fn a_name_that_came_after_the_page_was_filled_is_not_erased_by_a_visit() {
+    on_gtk_thread(|| {
+        let player = fixture();
+        let section = settings_section(&player.state, &player.toast);
+        player.window.set_child(Some(&section));
+        player.window.present();
+        let mut entry = None;
+        walk(section.upcast_ref(), &mut |widget| {
+            if let Some(found) = widget.downcast_ref::<gtk::Entry>() {
+                entry = Some(found.clone());
+            }
+        });
+        let entry = entry.unwrap();
+        let name = || {
+            let state = player.state.borrow();
+            state.settings.remote_control_name().map(str::to_owned)
+        };
+        {
+            let settings = &mut player.state.borrow_mut().settings;
+            settings.set_remote_control_name("TV");
+            settings.save().unwrap();
+        }
+        entry.emit_activate();
+        assert_eq!(name().as_deref(), Some("TV"));
+        entry.set_text("Studio");
+        entry.emit_activate();
+        assert_eq!(name().as_deref(), Some("Studio"));
+        player.window.destroy();
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
 fn settings_turn_it_on_and_take_a_phone_away() {
     on_gtk_thread(|| {
         let player = fixture();

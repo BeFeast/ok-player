@@ -126,6 +126,7 @@ pub mod url_start;
 pub mod velopack_artifacts;
 pub mod video_click;
 pub mod video_geometry;
+pub mod viewer_file;
 pub mod visual_search;
 pub mod volume;
 pub mod watch_activity;
