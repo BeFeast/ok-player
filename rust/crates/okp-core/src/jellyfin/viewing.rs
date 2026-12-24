@@ -12,6 +12,7 @@ use std::{collections::HashSet, path::PathBuf};
 use uuid::Uuid;
 
 pub(super) use progress::{Original, Sample};
+pub(super) use store::clear_all;
 
 const PAGE: usize = 72;
 const LIMIT: usize = PAGE * 4;
@@ -37,8 +38,8 @@ pub(super) struct Viewing {
     pub(super) posters: Option<super::posters::Cache>,
     data_directory: Option<PathBuf>,
     active: Vec<progress::Playback>,
-    /// What was open when the viewer cleared the places: it is not followed again.
-    cleared: HashSet<String>,
+    /// How often the places had been cleared when the sample in hand arrived.
+    sampled: u64,
     /// What played while the server could not say anything about it, and since when. It was
     /// watched, so a pause or the stop is worth another question.
     unseen: std::collections::HashMap<String, std::time::Instant>,
@@ -81,6 +82,23 @@ pub(super) fn add_date(projected: &mut Value, row: &Value) {
 }
 
 impl Viewing {
+    pub(super) fn account(&self) -> Option<&str> {
+        self.identity.as_deref()
+    }
+
+    pub(super) fn sample_arrives(&mut self) {
+        self.sampled = self.profile.as_ref().map_or(0, store::Profile::clearings);
+    }
+
+    /// The viewer cleared the places on disk since this client read them.
+    pub(super) fn forget_cleared(&mut self) {
+        if self.profile.as_mut().is_some_and(store::Profile::renew) {
+            self.active.clear();
+            self.unseen.clear();
+            self.copies.clear();
+        }
+    }
+
     pub(super) fn playlist_profile(&self, visibility: &Visibility) -> Option<String> {
         self.profile.as_ref()?;
         visibility.playlist_scope(self.identity.as_deref().filter(|_| !self.private)?)
@@ -320,10 +338,10 @@ impl Viewing {
     }
 
     pub(super) fn clear(&mut self) -> Result<Value, Failure> {
-        let open = self.active.drain(..).map(progress::Playback::into_stream);
-        self.cleared.extend(open);
-        self.cleared
-            .extend(self.unseen.drain().map(|(stream, _)| stream));
+        let open = self.active.iter().map(progress::Playback::stream);
+        super::films::keep_out(open.chain(self.unseen.keys().map(String::as_str)));
+        self.active.clear();
+        self.unseen.clear();
         self.copies.clear();
         self.profile
             .as_mut()

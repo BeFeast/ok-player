@@ -351,6 +351,7 @@ impl Playlists {
     pub(in crate::jellyfin) fn prepare(
         &mut self,
         server: &Arc<Server>,
+        account: &str,
         profile: &str,
         sources: Vec<PlaylistSource>,
     ) -> Result<Value, Failure> {
@@ -411,6 +412,7 @@ impl Playlists {
                 scope: Arc::downgrade(&batch.scope),
             };
             registry().insert(location.clone(), ticket);
+            crate::jellyfin::films::given_out(&location, account, item);
             batch.streams.push(location);
         }
         if discs == sources.len() {

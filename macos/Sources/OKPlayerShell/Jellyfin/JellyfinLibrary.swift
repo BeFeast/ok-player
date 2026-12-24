@@ -603,6 +603,15 @@ final class JellyfinLibrary {
     /// What was open when the viewer cleared the places or switched the private session, or what the
     /// core refused: it is not followed again until it is opened anew.
     @ObservationIgnored private var clearedStream: String?
+    /// Tells the core what happens to a film whose place may have to stay out of the history. Not a request
+    /// of the client: it waits for no server.
+    @ObservationIgnored var filmEvent: ([String: Any]) -> Bool = { event in
+        guard let bytes = try? JSONSerialization.data(withJSONObject: event) else { return false }
+        return String(decoding: bytes, as: UTF8.self).withCString { okp_jellyfin_film_event($0) }
+    }
+    /// The film the player has open, also when nothing is kept of it.
+    @ObservationIgnored private var openFilm: String?
+    @ObservationIgnored private var openFilmSettles = false
     @ObservationIgnored private var lastSample: ViewingSample?
     @ObservationIgnored private var lastSent: TimeInterval = 0
     @ObservationIgnored private var checkpoints = 0
@@ -2129,6 +2138,14 @@ extension JellyfinLibrary {
     func clearViewingHistory() {
         musicSession.clearRecentAlbums()
         seenPhotos = []
+        // The places of every account go at once, before anything a server is still asked for. What is open
+        // goes on where it is, and is not kept until it is opened anew.
+        cancelPendingObservations()
+        let places: Any = viewingDirectory.map { $0.path as Any } ?? NSNull()
+        if !filmEvent(["event": "cleared", "directory": places, "streams": openFilm.map { [$0] } ?? [String](),
+                       "signed_in": user != nil]) {
+            problem = "Not every place in a film could be removed."
+        }
         guard !privateSession, viewingAvailable else { return }
         continueRemoval = nil
         homeEdit += 1
@@ -2185,6 +2202,7 @@ extension JellyfinLibrary {
     // The session owns the playback clock. Project only an actual Direct Play
     // reader from this login, never the selected card or an arbitrary URL.
     func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
+        noteOpenFilm(snapshot, privateSession: guest)
         // Closed, or opened anew: what was refused of it is over. Also while nothing is followed.
         if clearedStream != snapshot.source?.location || snapshot.status == .opening { clearedStream = nil }
         if guest != privateSession {
@@ -2266,6 +2284,27 @@ extension JellyfinLibrary {
         if needsUpdate {
             lastSent = now
             sendSample(sample, stopped: ended, finished: ended && finished)
+        }
+    }
+
+    /// A film that starts playing was opened by the viewer or came up in the queue. The session brings one back
+    /// paused: after a launch, a new sign-in or another content policy. A Retry keeps the source.
+    private func noteOpenFilm(_ snapshot: SessionSnapshot, privateSession guest: Bool) {
+        let open = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+        if open != openFilm {
+            openFilm = open
+            openFilmSettles = open != nil
+        }
+        guard let open else { return }
+        if openFilmSettles, snapshot.status == .playing || snapshot.status == .paused {
+            openFilmSettles = false
+            if snapshot.status == .playing { _ = filmEvent(["event": "begins", "stream": open]) }
+        }
+        if guest, let position = snapshot.timePos, position.isFinite, position >= 0 {
+            _ = filmEvent(["event": "private", "stream": open, "position": position,
+                           "playing": snapshot.status == .playing])
+        } else if !guest, privateSession {
+            _ = filmEvent(["event": "public", "stream": open])
         }
     }
 

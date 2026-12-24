@@ -866,7 +866,7 @@ fn neither_a_private_nor_a_cleared_place_comes_back_with_a_new_address() {
             if cleared {
                 player.poll_at(left);
                 assert_eq!(player.library.viewing.followed(), Some(first.clone()));
-                player.library.clear_viewing();
+                player.clear_history();
                 player.settle();
             } else {
                 player.set_private(true);
@@ -911,5 +911,123 @@ fn a_library_chosen_before_the_policy_was_answered_opens_after_it() {
         player.library.shown();
         player.settle();
         assert!(player.library.model.borrow().path.is_empty());
+    });
+}
+
+impl Player {
+    fn clear_history(&self) {
+        crate::playback::clear_history_state(&mut self.state.borrow_mut()).unwrap();
+        self.settle();
+    }
+
+    /// No film of the account has a place on this computer.
+    fn keeps_no_place(&self) {
+        for entry in fs::read_dir(&self.folder).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("jellyfin-viewing")
+            {
+                let book: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+                assert_eq!(book["marks"], json!([]));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_cleared_place_is_not_written_again_by_a_film_the_player_brings_back() {
+    on_gtk_thread(|| {
+        let server = server();
+        // Shown paused at the clearing.
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        player.clear_history();
+        player.poll_at(left);
+        player.poll_at(left + 1.0);
+        player.keeps_no_place();
+        // Its turn comes again in Up Next: it begins at its start, and is kept.
+        assert!(crate::playlist_ops::jump_playlist_index(&player.state, 1));
+        assert!(crate::playlist_ops::jump_playlist_index(&player.state, 0));
+        assert!(player.state.borrow().pending_resume.is_none());
+        player.poll_at(5.0);
+        assert_eq!(player.library.viewing.followed(), Some(player.stream()));
+        player.continues(&[(FILM, 5)]);
+
+        // Under a song, from the library.
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.open(FILM);
+        player.poll_at(100.0);
+        player.song_and_back(|| player.clear_history());
+        player.poll_at(101.0);
+        player.poll_at(102.0);
+        player.keeps_no_place();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_title_that_waits_begins_at_its_start_once_the_history_was_cleared() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.clear_history();
+        player.sign_in(&server);
+        player.until("the film is back at its start", || player.paused_at(0.0));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll_at(3.0);
+        assert!(player.library.viewing.followed().is_some());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_history_cleared_in_a_private_session_stays_cleared_after_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        for song in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            Player::watched(&server, folder.path());
+            let player = Player::plain_start(folder.path());
+            player.shows_the_film();
+            if song {
+                player.play_song("song.wav");
+                player.poll();
+            }
+            player.set_private(true);
+            player.clear_history();
+            player.set_private(false);
+            if song {
+                player.return_to_film();
+            }
+            let document = player.document();
+            player.close();
+            assert!(!document.exists(), "{song}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_place_that_was_only_sought_in_a_private_session_is_not_kept() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        let stream = player.stream();
+        player.set_private(true);
+        for at in [left, left + 30.0] {
+            let paused = Playhead::new(Some(at), Some(LENGTH), false);
+            player.library.follow_playback(Some(&stream), paused, true);
+        }
+        player.set_private(false);
+        player.poll_at(left + 30.0);
+        assert_eq!(player.library.viewing.followed(), None);
     });
 }

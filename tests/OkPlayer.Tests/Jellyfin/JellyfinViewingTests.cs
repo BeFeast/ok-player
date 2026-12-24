@@ -249,13 +249,11 @@ public sealed class JellyfinViewingTests : IDisposable
     [Fact]
     public async Task Clearing_the_history_clears_the_places_too()
     {
-        string file = Path.Combine(_directory, "jellyfin-viewing-v1-abc.json");
-        string other = Path.Combine(_directory, "history.json");
-        File.WriteAllText(file, "{}");
-        File.WriteAllText(other, "{}");
-        await Service.ClearViewingAsync(); // nobody is signed in: the core has no file open
-        Assert.False(File.Exists(file));
-        Assert.True(File.Exists(other));
+        await Service.ClearViewingAsync("okpjellyfin://parked/Jellyfin.mkv"); // nobody is signed in
+        var told = JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement;
+        Assert.Equal(("cleared", _directory, false), (told.GetProperty("event").GetString(),
+            told.GetProperty("directory").GetString(), told.GetProperty("signed_in").GetBoolean()));
+        Assert.Equal("okpjellyfin://parked/Jellyfin.mkv", told.GetProperty("streams")[0].GetString());
 
         await WatchAsync();
         await Service.ClearViewingAsync();
@@ -264,6 +262,53 @@ public sealed class JellyfinViewingTests : IDisposable
         await Service.RecentAsync();
         Assert.Single(Core.Requests("clearviewing"));
         Assert.Single(Observed);
+    }
+
+    [Fact]
+    public async Task The_places_are_gone_before_any_answer_of_a_server()
+    {
+        await WatchAsync();
+        using var release = new ManualResetEventSlim();
+        Core["recent"] = _ =>
+        {
+            release.Wait(Soon);
+            return """{"items":[]}""";
+        };
+        var slow = Service.RecentAsync();
+        Service.StopWatching(); // its last place waits behind that request
+        var clearing = Service.ClearViewingAsync();
+        Assert.Contains(Core.FilmEvents, told => told.Contains("cleared", StringComparison.Ordinal));
+        release.Set();
+        await slow;
+        await clearing;
+        Assert.Single(Observed); // and is not sent any more
+    }
+
+    [Fact]
+    public async Task The_core_hears_which_films_begin_and_where_they_are_in_a_private_session()
+    {
+        var film = new JellyfinPlayback("okpjellyfin://back/Jellyfin.mkv", "Back", 77.5) { FromPlaylist = true };
+        string[] Told()
+        {
+            string[] told = [.. Core.FilmEvents.Select(text => JsonDocument.Parse(text).RootElement.GetProperty("event").GetString()!)];
+            Core.FilmEvents.Clear();
+            return told;
+        }
+        await _app.SignInAsync();
+        Core.OnFilmEvent = told => told.GetProperty("event").GetString() != "private" || told.GetProperty("position").GetDouble() > 80;
+        Service.Watch(film, begins: false); // the player brought it back
+        Assert.Empty(Told());
+        _app.Private = true;
+        await Service.PrivateChangedAsync();
+        Service.Observe(77.5, Length, playing: false);
+        Service.Observe(500, Length, playing: false); // sought while it is paused
+        Service.Observe(501, Length, playing: false); // known by now
+        Assert.Equal(["private", "private"], Told());
+        _app.Private = false;
+        await Service.PrivateChangedAsync();
+        Assert.Equal(["public"], Told());
+        Service.Watch(film); // opened anew
+        Assert.Equal(["begins"], Told());
     }
 
     // ---- 2. telling the server ----

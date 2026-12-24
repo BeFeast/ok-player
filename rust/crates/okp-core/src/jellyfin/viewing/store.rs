@@ -3,10 +3,11 @@
 
 use super::{Failure, LIMIT, RemoteDismissals, digest};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -36,6 +37,64 @@ pub(super) struct Profile {
     file: PathBuf,
     writable: bool,
     days: u16,
+    /// How often the folder had been cleared when `book` was read.
+    clearings: u64,
+}
+
+const PREFIX: &str = "jellyfin-viewing-v1-";
+
+/// How often each folder was cleared. Held while a document is written or removed, so that no
+/// client writes back what the viewer cleared.
+fn folders() -> MutexGuard<'static, HashMap<PathBuf, u64>> {
+    static FOLDERS: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
+    FOLDERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Remove the places of every account in `directory`. With `consents` the answer whether a
+/// server may be told stays. Returns whether all of them went.
+pub(in crate::jellyfin) fn clear_all(directory: &Path, consents: bool) -> bool {
+    let mut folders = folders();
+    *folders.entry(directory.to_owned()).or_default() += 1;
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    let mut all = true;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(identity) = name
+            .strip_prefix(PREFIX)
+            .and_then(|name| name.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let agreed = Profile::read(&path, identity).filter(|book| consents && book.sync);
+        all &= match agreed {
+            Some(mut book) => {
+                book.marks.clear();
+                write(&path, &book).is_ok()
+            }
+            None => fs::remove_file(&path).is_ok(),
+        };
+    }
+    all
+}
+
+fn write(path: &Path, book: &Book) -> Result<(), Failure> {
+    let mut staging = tempfile::NamedTempFile::new_in(path.parent().ok_or(Failure::HistoryStore)?)
+        .map_err(|_| Failure::HistoryStore)?;
+    serde_json::to_writer(&mut staging, book).map_err(|_| Failure::HistoryStore)?;
+    staging
+        .flush()
+        .and_then(|_| staging.as_file().sync_all())
+        .map_err(|_| Failure::HistoryStore)?;
+    staging.persist(path).map_err(|_| Failure::HistoryStore)?;
+    Ok(())
 }
 
 pub(super) fn now() -> u64 {
@@ -53,7 +112,8 @@ impl Profile {
                 sync: false,
                 marks: Vec::new(),
             },
-            file: directory.join(format!("jellyfin-viewing-v1-{identity}.json")),
+            file: directory.join(format!("{PREFIX}{identity}.json")),
+            clearings: folders().get(&directory).copied().unwrap_or(0),
             previous_keys: None,
             writable: false,
             days,
@@ -185,6 +245,26 @@ impl Profile {
         current
     }
 
+    pub(super) fn clearings(&self) -> u64 {
+        let folder = self.file.parent().unwrap_or(Path::new(""));
+        folders().get(folder).copied().unwrap_or(0)
+    }
+
+    pub(super) fn cleared_since(&self, clearings: u64) -> bool {
+        self.clearings() != clearings
+    }
+
+    /// Drop what was read before the folder was cleared. Returns whether it was.
+    pub(super) fn renew(&mut self) -> bool {
+        let clearings = self.clearings();
+        let cleared = clearings != self.clearings;
+        if cleared {
+            self.clearings = clearings;
+            self.book.marks.clear();
+        }
+        cleared
+    }
+
     pub(super) fn sync_enabled(&self) -> bool {
         self.book.sync && self.writable()
     }
@@ -263,16 +343,11 @@ impl Profile {
         if !self.writable {
             return Err(Failure::HistoryStore);
         }
-        let path = &self.file;
-        let mut staging =
-            tempfile::NamedTempFile::new_in(path.parent().ok_or(Failure::HistoryStore)?)
-                .map_err(|_| Failure::HistoryStore)?;
-        serde_json::to_writer(&mut staging, &self.book).map_err(|_| Failure::HistoryStore)?;
-        staging
-            .flush()
-            .and_then(|_| staging.as_file().sync_all())
-            .map_err(|_| Failure::HistoryStore)?;
-        staging.persist(path).map_err(|_| Failure::HistoryStore)?;
-        Ok(())
+        let folder = self.file.parent().ok_or(Failure::HistoryStore)?;
+        let folders = folders();
+        if folders.get(folder).copied().unwrap_or(0) != self.clearings {
+            return Ok(()); // cleared this moment: the next request reads that
+        }
+        write(&self.file, &self.book)
     }
 }

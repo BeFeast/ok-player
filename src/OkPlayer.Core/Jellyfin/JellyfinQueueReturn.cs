@@ -109,6 +109,7 @@ public sealed class JellyfinQueueReturn(
     private bool _goesOn;    // the question is over, and the queue looks for the next entry
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
     private bool _signInWaits; // it is saved, and the server did not answer
+    private ParkedLane? _startsOver; // it waited when the history was cleared
     private JellyfinService? _account;
     private Wish? _wish;
     private string _reason = SignIn;
@@ -263,6 +264,34 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>The core sees a title that is set aside in front again by the row it came back as.</summary>
     private void EndAside(string row, double position) => resume.Restoring(_opened.GetValueOrDefault(row, row), position);
+
+    /// <summary>The viewer cleared History, and with it the places in films. Up Next forgets them, and a title that waits
+    /// starts at its beginning. What is loaded stays where it is on screen.</summary>
+    /// <returns>The films that are loaded or parked: the player goes on with them where they are.</returns>
+    public string[] HistoryCleared(ParkedLane? parked)
+    {
+        var front = Front;
+        string? loaded = front is null && player.Active ? player.Shown : null;
+        double? at = loaded is null ? null : PlaceOf(loaded);
+        _places.Clear();
+        if (front is not null)
+        {
+            _places[front.Row] = 0;
+            resume.Restoring(front.Row, 0);
+        }
+        else if (at is { } place)
+        {
+            _places[loaded!] = place;
+        }
+        bool waits = Unplayed(parked);
+        if (waits)
+            _startsOver = parked;
+        player.Refresh();
+        return [.. new[] { loaded, waits ? null : parked?.Source }.OfType<string>().Where(JellyfinPlayback.IsStream)];
+    }
+
+    /// <summary>Where a parked entry goes on.</summary>
+    public double? PlaceOf(ParkedLane parked) => ReferenceEquals(_startsOver, parked) ? 0 : parked.Position;
 
     /// <summary>The viewer removed files from History. A queue that holds one of them is not kept, also when it is
     /// parked.</summary>

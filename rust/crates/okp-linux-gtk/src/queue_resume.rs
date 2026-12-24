@@ -501,6 +501,33 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     });
 }
 
+/// The history was cleared. A title that only waits starts at its beginning: its place was part
+/// of the history. One that is loaded stays where it is on screen.
+pub(crate) fn forget_places(state: &mut PlayerState) {
+    if title_waits(state)
+        && let Some(row) = current_history_source(state)
+    {
+        state.queue_resume.restoring(row, 0.0);
+    }
+    if parked_title_waits(state)
+        && let Some(parked) = state.lanes.parked_mut()
+    {
+        parked.position = 0.0;
+    }
+}
+
+/// The addresses that are loaded, or set aside after they were. The player goes on with them
+/// where they are.
+pub(crate) fn open_films(state: &PlayerState) -> Vec<String> {
+    let front = state.current_url.clone().filter(|_| !title_waits(state));
+    let parked = state.lanes.parked().filter(|_| !parked_title_waits(state));
+    let parked = parked.and_then(|parked| match parked.queue.list().current()? {
+        PlaylistItem::Url(url) => Some(url.clone()),
+        PlaylistItem::Local(_) => None,
+    });
+    front.into_iter().chain(parked).collect()
+}
+
 /// Something was removed from History: keep the queues of both lanes that match away from the
 /// next start. What a queue that is still coming back holds is not known yet, so it is dropped.
 pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPlaylist) -> bool) {
@@ -508,11 +535,13 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
     if forgets(&state.playlist) {
         state.playlist.keep_from_next_start();
         state.queue_resume.discard_kept();
+        state.waiting_before_private = None;
     }
     let waits = parked_title_waits(state);
     if let Some(parked) = state.lanes.parked_mut()
         && forgets(&parked.queue)
     {
+        state.waiting_before_private = None;
         parked.queue.keep_from_next_start();
         if waits {
             state.queue_resume.discard_kept();

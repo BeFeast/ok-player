@@ -15,9 +15,10 @@ namespace OkPlayer.Core.Jellyfin;
 /// the core asks the server for no viewing data.</param>
 /// <param name="log">Takes one line about what happened, without addresses, names or titles.</param>
 /// <param name="history">Where to keep what was watched, or null to keep nothing.</param>
+/// <param name="filmEvent">Tells the core what happens to a film, for tests.</param>
 public sealed partial class JellyfinService(
     Func<IJellyfinTransport> connect, IJellyfinSessionStore store, Func<bool> isPrivate, Action<string> log,
-    JellyfinHistoryPlace? history = null) : IDisposable
+    JellyfinHistoryPlace? history = null, Func<string, bool>? filmEvent = null) : IDisposable
 {
     internal const string SignInFirst = "Sign in to Jellyfin first.";
     internal const string StillSaved = " Your sign-in is still saved.";
@@ -147,6 +148,9 @@ public sealed partial class JellyfinService(
     {
         if (isPrivate())
             ForgetViewing(); // at once, whatever the server is doing
+        else if (_open is { } open)
+            Tell(JellyfinRequests.FilmInPublic(open));
+        _staysOut = false;
         ViewingChanged?.Invoke();
         if (_ready && _session is { } session && session.Private != isPrivate())
             await ApplyPolicyAsync(session);
