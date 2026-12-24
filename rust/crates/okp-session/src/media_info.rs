@@ -683,7 +683,7 @@ mod tests {
                 section("Video", &[("Codec", "AV1")]),
             ],
             tracks: vec![
-                track(1, TrackKind::Video, true, false, true),
+                track(1, TrackKind::Audio, false, false, true),
                 track(2, TrackKind::Audio, true, true, false),
             ],
         };
