@@ -3366,6 +3366,50 @@ Scenario 'karaoke' {
   } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; foreach ($one in $service, $web) { $one.Dispose() } }
 }
 
+# A settings file that a newer OK Player has written. It is never changed, and the reason is the right one.
+Scenario 'newer-settings' {
+  $file = Join-Path $Profiles 'settings.json'
+  $notice = 'Your settings are from a newer OK Player. They are kept; defaults are used'
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      New-Profile
+      '{"version":99,"appearance":{"theme":"Dark","mood":"calm"},"advanced":{"keybindings":"open-file=F7"},"tomorrow":[1,2,3]}' | Set-Content $file
+      $before = Get-FileHash $file
+      Start-Player
+      Step "${where}: the player says so, once" {
+        Find $notice 'Text' $MainWindow -Seconds 5 | Out-Null
+        Save-Picture "$where, the message" $MainWindow
+        $box = Get-Box $notice 'Text' $MainWindow; $frame = [Desk]::FrameOf($MainWindow)
+        Assert ($box.X -ge $frame.Left + 16 -and $box.Right -le $frame.Right - 16) 'The message goes over the edge.'
+        Wait-Gone $notice 'Text' 10
+      }
+      Step "${where}: a setting that is changed leaves the file as it is" {
+        Press (Find 'Settings' 'Button' $MainWindow)
+        $script:Settings = Wait-Window 'Settings*'
+        Set-Size $Settings ($look.Width -eq 760 ? 760 : 1000) 760
+        Select-Page 'Playback' $Settings
+        $switch = Wait-For 'a switch' { Find-All '' 'Button' $Settings | Where-Object {
+            $_.Current.IsEnabled -and $_.GetSupportedPatterns() -contains [System.Windows.Automation.TogglePattern]::Pattern } | Select-Object -First 1 }
+        $switch.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Start-Sleep -Seconds 2
+        Save-Picture "$where, a changed setting" $Settings
+        Assert ((Get-FileHash $file).Hash -eq $before.Hash) 'The file has changed.'
+      }
+      Step "${where}: Shortcuts gives the right reason" {
+        Select-Page 'Shortcuts' $Settings
+        Save-Picture "$where, Shortcuts" $Settings
+        $said = @(Find-All '*settings*' 'Text' $Settings | ForEach-Object { $_.Current.Name })
+        Write-Line "  '$($said -join ' / ')'"
+        Assert (-not ($said -like '*file is in use*')) 'It says that the file is in use, and offers to try again.'
+      }
+      Stop-Player
+      Step "${where}: the file is the same after the player has closed" { Assert ((Get-FileHash $file).Hash -eq $before.Hash) 'The file has changed.' }
+    }
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
+}
+
 Scenario 'lyrics' {
   New-Profile
   Start-Player
