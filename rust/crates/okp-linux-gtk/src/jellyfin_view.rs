@@ -358,11 +358,7 @@ fn entry_progress(entry: &Value) -> Option<f64> {
 /// What the client said about the films to continue and to pick from.
 #[derive(Default)]
 struct Shelves {
-    /// The rows of the server's own Continue shelf.
-    resume: Vec<Value>,
-    /// The rows with a place kept on this computer or a date on the server.
-    history: Vec<Value>,
-    /// The films and episodes to continue, the latest first: `resume` and `history` in one.
+    /// The films and episodes to continue, the latest first.
     continuing: Vec<Value>,
     recent: Vec<Value>,
     /// The first films of the Movies library, for Home.
@@ -389,64 +385,17 @@ impl ShelfReply {
 }
 
 impl Shelves {
-    fn take_reply(&mut self, shelf: ShelfReply, reply: &Value) {
-        let items = || reply["items"].as_array().cloned().unwrap_or_default();
-        match shelf {
-            ShelfReply::Resume => self.resume = items(),
-            ShelfReply::History => self.history = items(),
-            ShelfReply::Recent => {}
-        }
+    fn take_reply(&mut self, reply: &Value) {
         // The core lays both shelves out again with every reply, from all it has read so far.
         let home = &reply["home"];
-        self.continuing = self.with_editions(&home["continuing"]);
-        self.recent = home["recent"].as_array().cloned().unwrap_or_default();
-        // Nor does the core mark those films under Recently Added with the place kept here: one
-        // that was watched to the end would show the server's older place.
-        let history = &self.history;
-        for row in self.recent.iter_mut().filter(|row| row["multiple"] == true) {
-            let kept = history
-                .iter()
-                .find(|kept| kept["id"] == row["id"] && kept["device"].is_string());
-            if let Some(kept) = kept {
-                for mark in ["position", "progress", "played", "lastPlayed"] {
-                    row[mark] = kept[mark].clone();
-                }
-            }
-        }
+        let rows = |shelf: &str| home[shelf].as_array().cloned().unwrap_or_default();
+        self.continuing = rows("continuing");
+        self.recent = rows("recent");
     }
 
-    /// The core leaves films with several editions out of `continuing`, since the server keeps
-    /// one place for all of them. This shell plays such a film from its first edition and has
-    /// always listed it, so those rows come back here: a place kept on this computer decides,
-    /// the server's row counts without one.
-    fn with_editions(&self, continuing: &Value) -> Vec<Value> {
-        let mut rows = continuing.as_array().cloned().unwrap_or_default();
-        let mut settled: HashSet<String> = rows
-            .iter()
-            .filter_map(|row| row["id"].as_str().map(str::to_owned))
-            .collect();
-        let kept_here = |row: &&Value| row["device"].is_string() || row["played"] == true;
-        for row in self
-            .history
-            .iter()
-            .filter(kept_here)
-            .chain(&self.resume)
-            .filter(|row| row["multiple"] == true)
-        {
-            let position = row["position"].as_f64().unwrap_or(0.0);
-            let duration = row["duration"].as_f64().unwrap_or(0.0);
-            let started =
-                row["played"] != true && position > 0.0 && (duration <= 0.0 || position < duration);
-            if row["id"]
-                .as_str()
-                .is_some_and(|id| settled.insert(id.to_owned()))
-                && started
-            {
-                rows.push(row.clone());
-            }
-        }
-        rows.sort_by_key(|row| std::cmp::Reverse(row["lastPlayed"].as_u64()));
-        rows
+    /// The edition in which this film has its place, when that was kept on this computer.
+    fn edition(&self, id: &str) -> Option<&str> {
+        self.continuing.iter().find(|row| row["id"] == id)?["edition"].as_str()
     }
 
     /// The overview page: what to continue, then what is new. A private session shows no
@@ -1631,7 +1580,7 @@ impl LibrarySurface {
                     me.show_toast(error);
                     return;
                 }
-                me.take_shelf(turn, ShelfReply::History, &reply);
+                me.take_shelf(turn, &reply);
             });
         } else if let Some(directory) = self.viewing_directory.borrow().clone() {
             // Signed out the core opens no file: delete every account's here.
@@ -2024,7 +1973,7 @@ impl LibrarySurface {
                     }
                     return;
                 }
-                me.take_shelf(turn, shelf, &reply);
+                me.take_shelf(turn, &reply);
             });
         }
     }
@@ -2041,16 +1990,16 @@ impl LibrarySurface {
         let turn = self.shelf_turn.get();
         self.send(ShelfReply::History.request(), move |me, reply| {
             if reply["error"].is_null() {
-                me.take_shelf(turn, ShelfReply::History, &reply);
+                me.take_shelf(turn, &reply);
             }
         });
     }
 
-    fn take_shelf(&self, turn: u64, shelf: ShelfReply, reply: &Value) {
+    fn take_shelf(&self, turn: u64, reply: &Value) {
         if self.shelf_turn.get() != turn {
             return;
         }
-        self.model.borrow_mut().shelves.take_reply(shelf, reply);
+        self.model.borrow_mut().shelves.take_reply(reply);
         self.shelves_changed();
     }
 
@@ -3103,6 +3052,11 @@ impl LibrarySurface {
         let mut request = json!({"action":"play","id":id});
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
+        } else if matches!(start, VideoStart::Resume(_))
+            && !self.state.borrow().private_session
+            && let Some(edition) = self.model.borrow().shelves.edition(&id)
+        {
+            request["edition"] = edition.into();
         }
         self.show_toast("Opening…");
         self.send(request, move |me, reply| {
@@ -3191,7 +3145,7 @@ impl LibrarySurface {
             let turn = me.shelf_turn.get();
             me.send(ShelfReply::History.request(), move |me, reply| {
                 if reply["error"].is_null() {
-                    me.take_shelf(turn, ShelfReply::History, &reply);
+                    me.take_shelf(turn, &reply);
                 }
                 if me.still_returns(&film.stream) {
                     me.reopen_film(film);

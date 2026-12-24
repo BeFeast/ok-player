@@ -75,11 +75,14 @@ internal static class JellyfinRequests
         ["action"] = "artworks", ["ids"] = new JsonArray([.. ids.Select(id => (JsonNode)id)]),
     }.ToJsonString();
 
-    public static string Play(string id, string? version)
+    /// <param name="edition">Where the place of the row was kept. The core uses it when no version is chosen.</param>
+    public static string Play(string id, string? version, string? edition = null)
     {
         var request = new JsonObject { ["action"] = "play", ["id"] = id };
         if (version is not null)
             request["version"] = version;
+        else if (edition is not null)
+            request["edition"] = edition;
         return request.ToJsonString();
     }
 }
@@ -87,10 +90,11 @@ internal static class JellyfinRequests
 /// <summary>A film, an episode or another video.</summary>
 /// <param name="Position">Where the viewer stopped, in seconds; 0 in a private session.</param>
 /// <param name="Progress">From 0 to 1.</param>
+/// <param name="Edition">Of a title with several editions, the one the place was kept in on this computer. Opaque.</param>
 public sealed record JellyfinVideo(
     string Id, string Title, string Kind, long? Year = null, string? Series = null, long? Season = null,
     long? Episode = null, string? Overview = null, double Duration = 0, double Position = 0, double Progress = 0,
-    bool Artwork = false, bool Played = false);
+    bool Artwork = false, bool Played = false, string? Edition = null);
 
 /// <summary>A row of a library: a folder, a video, or something this app cannot open yet, such as a song.</summary>
 public sealed record JellyfinEntry(
@@ -140,9 +144,10 @@ internal sealed record JellyfinCredentialReply(string Server, string Credential)
 
 /// <param name="ResumeAt">Where the viewer stopped in this very file, in seconds. The core sets it when it keeps a
 /// viewing history.</param>
+/// <param name="Version">The version it found for the edition that was asked for.</param>
 internal sealed record JellyfinPlayReply(
     string? Stream = null, bool CanResume = false, IReadOnlyList<JellyfinVersion>? Versions = null,
-    double? ResumeAt = null)
+    double? ResumeAt = null, string? Version = null)
 {
     public override string ToString() => nameof(JellyfinPlayReply);
 }

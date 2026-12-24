@@ -97,6 +97,35 @@ final class JellyfinViewingTests: XCTestCase {
         XCTAssertFalse(library.syncEnabled)
     }
 
+    func testAFilmWithSeveralEditionsGoesOnInTheOneItsPlaceWasKeptIn() throws {
+        let kept = #"{"id":"kept","title":"Two cuts","kind":"Movie","duration":7200,"position":900,"progress":0.125,"artwork":false,"multiple":true,"edition":"cut-2"}"#
+        let shared = #"{"id":"shared","title":"Seen elsewhere","kind":"Movie","duration":7200,"position":600,"progress":0.08,"artwork":false,"multiple":true}"#
+        let home = try JSONDecoder().decode(JellyfinReply.self, from: Data(
+            #"{"items":[],"home":{"continuing":[\#(kept),\#(shared)],"recent":[]}}"#.utf8))
+        var plays: [[String: Any]] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(home)
+            case "play":
+                plays.append(request)
+                reply(JellyfinReply(version: "v2", stream: "okpjellyfin://test/Jellyfin.mkv", resumeAt: 900))
+            default: reply(JellyfinReply())
+            }
+        }
+        library.refreshViewingHistory()
+        XCTAssertEqual(library.continuing.map(\.id), ["kept", "shared"])
+        XCTAssertEqual(library.continuing.map(\.localStart), [900, 0])
+        XCTAssertEqual(library.continuing.map(\.playLabel), ["Resume", "Choose version"])
+        var start: Double?
+        for row in library.continuing {
+            library.selection = row
+            library.play(row) { _, at in start = start ?? at }
+        }
+        XCTAssertEqual(start, 900)
+        XCTAssertEqual(plays.map { $0["edition"] as? String }, ["cut-2", nil])
+        XCTAssertTrue(plays.allSatisfy { $0["version"] == nil })
+    }
+
     func testRevisitingHomePicksUpDismissalsWithoutChangingTheViewingOrSync() {
         let title = movie()
         let data = profile.appendingPathComponent("data")

@@ -194,18 +194,20 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             "Name":"Viewer"},"ServerId":"00000000-0000-0000-0000-000000000801",
             "AccessToken":"private-token"});
     } else if route.ends_with("/PlaybackInfo") {
-        let editions = items
-            .iter()
-            .find(|item| route.contains(&id(item)))
+        let item = items.iter().find(|item| route.contains(&id(item)));
+        let editions = item
             .and_then(|item| item["MediaSourceCount"].as_u64())
             .unwrap_or(1);
-        let sources: Vec<_> = (1..=editions)
+        let mut sources: Vec<_> = (1..=editions)
             .map(|n| {
                 json!({"Id":format!("edit{n}"),"Protocol":"File","SupportsDirectPlay":true,
                     "Container":"wav","RunTimeTicks":(LENGTH * TICKS) as u64,
                     "Size":host.media.len()})
             })
             .collect();
+        if item.is_some_and(|item| item["LastEditionFirst"] == true) {
+            sources.reverse();
+        }
         return json!({"MediaSources":sources});
     } else if route.ends_with("/UserItems/Resume") {
         let started = |item: &Value| item["UserData"]["PlaybackPositionTicks"] != 0;
@@ -751,6 +753,28 @@ fn a_film_with_two_editions_keeps_its_place_on_the_shelves() {
         player.library.reached_end(&stream);
         player.settle();
         player.continues(&[(FILM, 50)]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_goes_on_in_its_edition_when_the_server_lists_another_one_first() {
+    on_gtk_thread(|| {
+        let mut two = film(FILM, "A Night at Sea");
+        two["MediaSourceCount"] = 2.into();
+        let server = Server::start(vec![two]);
+        let folder = tempfile::tempdir().unwrap();
+        Player::start(&server, folder.path()).leave_at(FILM, 50.0);
+        server.change(FILM, |item| item["LastEditionFirst"] = true.into());
+        let player = Player::start(&server, folder.path());
+        player.continues(&[(FILM, 50)]);
+        server.host.lines.lock().unwrap().clear();
+        player.open(FILM);
+        let lines = server.host.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("edit1") && !lines.contains("edit2"),
+            "{lines}"
+        );
     });
 }
 

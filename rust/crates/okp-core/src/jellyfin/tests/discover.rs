@@ -65,6 +65,44 @@ fn home_uses_the_newest_unfinished_point_before_limiting_or_deduplicating_shelve
 }
 
 #[test]
+fn recently_added_takes_a_place_kept_here_for_a_film_with_several_editions() {
+    let mut catalogue = Catalogue::default();
+    let viewing = crate::jellyfin::viewing::Viewing::default();
+    let title = |id: &str, when: usize| {
+        json!({"id":id,"kind":"Movie","title":id,"duration":100.0,"position":30.0,
+            "progress":0.3,"lastPlayed":when,"played":false})
+    };
+    let mut listed = title("choice", 1);
+    listed["multiple"] = json!(true);
+    let mut kept = title("choice", 2);
+    kept["multiple"] = json!(true);
+    kept["device"] = json!("Mac");
+    kept["edition"] = json!("longer cut");
+    kept["position"] = json!(60.0);
+    kept["duration"] = json!(120.0);
+    kept["progress"] = json!(0.5);
+    // So many newer films that this one does not fit into Continue Watching.
+    let mut history: Vec<_> = (0..crate::jellyfin::PAGE_SIZE)
+        .map(|n| title(&format!("newer {n}"), 10 + n))
+        .collect();
+    history.push(kept);
+    catalogue
+        .update(Shelf::Recent, json!({"items":[listed]}), &viewing)
+        .unwrap();
+    let home = catalogue
+        .update(Shelf::History, json!({"items":history}), &viewing)
+        .unwrap()["home"]
+        .clone();
+    let row = &home["recent"][0];
+    assert_eq!(row["id"], "choice");
+    assert_eq!(row["position"], 60.0);
+    assert_eq!(row["progress"], 0.5);
+    assert_eq!(row["duration"], 120.0);
+    assert_eq!(row["edition"], "longer cut");
+    assert!(row.get("device").is_none());
+}
+
+#[test]
 fn browsing_preserves_playback_across_shelves_and_refresh_replaces_only_one_shelf() {
     let page = |rows: Vec<Value>| {
         (
