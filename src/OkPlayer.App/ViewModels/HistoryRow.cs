@@ -49,6 +49,9 @@ public sealed partial class HistoryRow : ObservableObject
     /// <summary>A video on YouTube: a link, not a file in a folder.</summary>
     public bool IsOnline => Path.Contains("://", System.StringComparison.Ordinal);
 
+    /// <summary>What the filters and the search go by.</summary>
+    public HistoryEntry Entry => new(Path, Title, Folder, IsFinished, IsMissing);
+
     public bool IsMissing => Availability == FileAvailability.Missing;
     public bool IsAvailable => Availability is null or FileAvailability.Present;
     public string UnavailableLabel => IsMissing ? "Missing" : "Offline";

@@ -73,7 +73,7 @@ public static class NetworkPath
     }
 
     /// <summary>The path in the extended-length form, which has no limit of 260 characters. Expects a full path.</summary>
-    internal static string Extended(string path) =>
+    public static string Extended(string path) =>
         path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal) ? path
         : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..]
         : @"\\?\" + path;
