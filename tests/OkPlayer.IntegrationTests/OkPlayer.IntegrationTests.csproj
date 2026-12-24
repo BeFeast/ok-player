@@ -24,6 +24,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\src\OkPlayer.App\Services\RecycleBin.cs" Link="RecycleBin.cs" />
     <ProjectReference Include="..\..\src\OkPlayer.Mpv\OkPlayer.Mpv.csproj" />
     <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
   </ItemGroup>

@@ -104,6 +104,22 @@ public sealed class MediaLanes
             parked.Withheld |= QueueResume.MayHold(parked.Queue, paths);
     }
 
+    /// <summary>A file is gone. What waits goes with it when it would come back to that file, and only loses the entry
+    /// otherwise.</summary>
+    /// <returns>Whether nothing waits any more.</returns>
+    public bool RemoveMedia(string path)
+    {
+        if (Parked is not { } parked)
+            return false;
+        if (HomeLead.IsSameMedia(path, parked.Source))
+        {
+            Parked = null;
+            return true;
+        }
+        parked.Queue?.RemoveMedia(path);
+        return false;
+    }
+
     /// <summary>What the way back is called, as on Linux.</summary>
     public static string ReturnLabel(MediaLane lane) =>
         lane == MediaLane.Music ? "Return to Now Playing" : "Return to video";

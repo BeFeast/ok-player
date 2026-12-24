@@ -17,11 +17,26 @@ public sealed class RecycleBinTests : IDisposable
 
     private RecycleBin Bin => new(_failures.Add);
 
+    private RecycleBin.Sink Sink(Func<bool> mayGo) => new(mayGo, _failures.Add);
+
+    [Theory]
+    [InlineData(0xA000000Cu, true)]  // a symbolic link
+    [InlineData(0xA0000003u, true)]  // a mounted folder
+    [InlineData(0xA000001Du, true)]  // a link made by Linux on Windows
+    [InlineData(0x9000001Au, false)] // kept by OneDrive
+    [InlineData(0x9000601Au, false)]
+    [InlineData(0x80000013u, false)] // deduplicated
+    public void ATagThatStandsForAnotherName_IsALink(uint tag, bool link) =>
+        Assert.Equal(link, RecycleBin.LeadsElsewhere(tag));
+
     [Fact]
     public void AFileThatWindowsWouldDeleteForGood_IsStoppedBeforeItIsDeleted()
     {
-        Assert.Equal(Abort, new RecycleBin.Sink().PreDeleteItem(~Recycles, 0));
-        Assert.Equal(0, new RecycleBin.Sink().PreDeleteItem(Recycles, 0));
+        Assert.Equal(Abort, Sink(() => true).PreDeleteItem(~Recycles, 0));
+        Assert.Equal(0, Sink(() => true).PreDeleteItem(Recycles, 0));
+        Assert.Equal(Abort, Sink(() => false).PreDeleteItem(Recycles, 0)); // too big: the flag is set all the same
+        Assert.Equal(Abort, Sink(() => throw new IOException()).PreDeleteItem(Recycles, 0));
+        Assert.Single(_failures);
     }
 
     [Theory]
@@ -31,7 +46,7 @@ public sealed class RecycleBinTests : IDisposable
     [InlineData(0u, 0, 1, false)]
     public void OnlyAPlaceInTheBin_CountsAsMoved(uint flags, int result, int place, bool moved)
     {
-        var sink = new RecycleBin.Sink();
+        var sink = Sink(() => true);
         sink.PreDeleteItem(flags, 0);
         sink.PostDeleteItem(flags, 0, result, place);
         Assert.Equal(moved, sink.InBin);
@@ -62,6 +77,48 @@ public sealed class RecycleBinTests : IDisposable
         }
         Assert.True(File.Exists(_disk["film.mkv"]));
         Assert.False(Bin.Look(_disk["film.mkv"]).InUse);
+    }
+
+    [WindowsFact]
+    public void AnotherFileInItsPlace_Stays()
+    {
+        _disk.Touch("film.mkv", "new.mkv");
+        FileIdentity? asked = Bin.Look(_disk["film.mkv"]).File;
+        Assert.NotNull(asked);
+        Assert.Equal(asked, Bin.Look(_disk["film.mkv"]).File);
+        File.Move(_disk["film.mkv"], _disk["old.mkv"]);
+        File.Move(_disk["new.mkv"], _disk["film.mkv"]);
+
+        Assert.Equal(RecycleResult.NotMoved, Bin.Recycle(_disk["film.mkv"], asked));
+        Assert.True(File.Exists(_disk["film.mkv"]));
+    }
+
+    [WindowsFact]
+    public void AFolderInItsPlace_Stays_AndAFileThatIsGoneIsNotCalledUnmoved()
+    {
+        _disk.Touch("film.mkv");
+        FileIdentity? asked = Bin.Look(_disk["film.mkv"]).File;
+        File.Delete(_disk["film.mkv"]);
+        Assert.Equal(RecycleResult.Gone, Bin.Recycle(_disk["film.mkv"], asked));
+
+        _disk.Touch("film.mkv/inside.txt");
+        Assert.Equal(RecycleResult.Gone, Bin.Recycle(_disk["film.mkv"], asked));
+        Assert.Equal(RecycleResult.Gone, Bin.Recycle(_disk["film.mkv"]));
+        Assert.True(File.Exists(_disk["film.mkv/inside.txt"]));
+    }
+
+    [WindowsFact]
+    public void AFileWithADotAtTheEnd_IsNotTakenForTheOneWithout()
+    {
+        _disk.Touch("film.mkv");
+        string dotted = @"\\?\" + Path.GetFullPath(_disk["film.mkv"]) + ".";
+        File.WriteAllText(dotted, string.Empty);
+        try
+        {
+            Assert.Equal(RecycleResult.NotMoved, Bin.Recycle(dotted));
+            Assert.True(File.Exists(_disk["film.mkv"]) && File.Exists(dotted));
+        }
+        finally { File.Delete(dotted); }
     }
 
     [WindowsFact]
