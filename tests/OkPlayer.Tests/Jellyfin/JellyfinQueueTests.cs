@@ -273,6 +273,17 @@ public sealed class JellyfinQueueTests : IDisposable
     }
 
     [Fact]
+    public async Task A_failure_nobody_foresaw_does_not_leave_a_title_on_its_way_for_good()
+    {
+        string film = await PlayedAsync();
+        Core["play"] = _ => throw new InvalidOperationException("not foreseen");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ReopenAsync(film));
+
+        Core["play"] = _ => Stream(resumeAt: 0);
+        Assert.NotNull((await ReopenAsync(film)).Playback);
+    }
+
+    [Fact]
     public async Task A_title_removed_from_the_queue_meanwhile_does_not_play()
     {
         string film = await PlayedAsync();

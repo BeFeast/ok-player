@@ -99,22 +99,28 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
             Opening = null;
             return new JellyfinReopened(null, "Choose it in the Jellyfin window again.");
         }
-        var answer = await AnswerAsync(() => request == _request, async jellyfin =>
+        try
         {
-            var result = await jellyfin.PlayAsync(video, before.Version);
-            if (request != _request)
-                return new JellyfinReopened(null, null);
-            if (result.Playback is not { } playback)
-                return new JellyfinReopened(null, "It has several editions now. Choose one in the Jellyfin window.");
-            if (queue()?.Rename(location, playback.Stream) != true)
-                return new JellyfinReopened(null, null); // removed meanwhile
-            _titles.Remove(location);
-            Remember(playback);
-            return new JellyfinReopened(playback, null);
-        });
-        if (request == _request)
-            Opening = null;
-        return answer;
+            return await AnswerAsync(() => request == _request, async jellyfin =>
+            {
+                var result = await jellyfin.PlayAsync(video, before.Version);
+                if (request != _request)
+                    return new JellyfinReopened(null, null);
+                if (result.Playback is not { } playback)
+                    return new JellyfinReopened(null, "It has several editions now. Choose one in the Jellyfin window.");
+                if (queue()?.Rename(location, playback.Stream) != true)
+                    return new JellyfinReopened(null, null); // removed meanwhile
+                _titles.Remove(location);
+                Remember(playback);
+                return new JellyfinReopened(playback, null);
+            });
+        }
+        finally
+        {
+            // Whatever went wrong: a title that stays "on its way" could never be opened again.
+            if (request == _request)
+                Opening = null;
+        }
     }
 
     /// <summary>Run one request to its end, with a reason for the viewer when it fails. It says nothing once a newer
