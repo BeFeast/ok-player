@@ -110,6 +110,16 @@ impl Shell {
         }
     }
 
+    fn quit_playing(&mut self, source: &PlaylistItem, position: f64) {
+        let front = FrontQueue {
+            source: Some(source),
+            position: Some(position),
+            ..front(&self.list)
+        };
+        let writer = self.side.quit(&front, SERVER_WAIT);
+        writer.expect("a writer").join().unwrap();
+    }
+
     /// The client of `profile` gives every row it is asked for `end`.
     fn answer(&mut self, profile: &str, end: &str) -> Option<f64> {
         let asked = self
@@ -439,22 +449,15 @@ fn an_address_that_died_with_its_policy_costs_neither_the_queue_nor_the_place() 
     let mut shell = Shell::shown();
     assert_eq!(shell.answer(MINE, "Jellyfin.mkv"), Some(77.5));
     let dead = shell.list.current().unwrap().clone();
-    let (list, place) = (shell.list.clone(), Some(88.0));
-    let film = dead.clone();
-    shell.quit(|front| {
-        front.source = Some(&film);
-        front.position = place;
-    });
+    let list = shell.list.clone();
+    shell.quit_playing(&dead, 88.0);
     let (_, back, position) = show(shell.dir.path()).unwrap();
     assert_eq!((position, back.len()), (88.0, 4));
 
     // A file is in front, and its queue holds such rows.
     let file = list.items()[0].clone();
     assert!(shell.list.set_current_index(0));
-    shell.quit(|front| {
-        front.source = Some(&file);
-        front.position = place;
-    });
+    shell.quit_playing(&file, 88.0);
     assert!(may_have_pending_queue(shell.dir.path()));
 
     // The same sign-in under its new policy asks for them, another one does not.
