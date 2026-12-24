@@ -18,6 +18,9 @@ public enum OkpCoreFailure
 
     /// <summary>A call returned something the ABI does not allow.</summary>
     InvalidResponse,
+
+    /// <summary>The library works, but was built without the <c>live-mpv</c> feature this call needs.</summary>
+    LiveMpvMissing,
 }
 
 /// <summary>The shared core is unavailable or broke its contract. Bad arguments are reported as

@@ -1531,6 +1531,32 @@ impl ReplayCache {
         })
     }
 
+    /// Clear when no film plays from the cache.
+    ///
+    /// Whatever still pins an entry then is background work that winds down, such as the
+    /// check of a copy whose film was just closed. [`Self::clear_unpinned`] would skip that
+    /// entry, and nobody would clear it later. It leaves the cache now, and its files go when
+    /// the last pin does.
+    pub fn clear_all(&self) -> io::Result<ReplayCacheClear> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = std::mem::take(&mut inner.index.entries);
+        if let Err(error) = persist(&inner) {
+            inner.index.entries = entries;
+            return Err(error);
+        }
+        for file in entries.values().flat_map(Entry::all_files) {
+            if inner.pins.contains_key(file) {
+                inner.retired_quarantined_files.insert(file.to_owned());
+            } else {
+                let _ = fs::remove_file(inner.root.join("files").join(file));
+            }
+        }
+        Ok(ReplayCacheClear {
+            removed: entries.len(),
+            retained_pinned: 0,
+        })
+    }
+
     /// Configured byte budget for completed cached replays.
     #[must_use]
     pub fn capacity_bytes(&self) -> u64 {
@@ -2302,6 +2328,29 @@ mod tests {
         assert!(!b.exists());
         drop(pin);
         assert_eq!(cache.clear_unpinned().unwrap().removed, 1);
+        assert!(!a.exists());
+    }
+    #[test]
+    fn clearing_everything_takes_a_pinned_entry_now_and_its_file_with_the_last_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 8).unwrap();
+        let a = complete(&cache, "https://example.com/a", 1, None);
+        let b = complete(&cache, "https://example.com/b", 2, None);
+        let pins = [3, 4].map(|now| {
+            cache
+                .acquire("https://example.com/a", now)
+                .unwrap()
+                .unwrap()
+        });
+        let result = cache.clear_all().unwrap();
+        assert_eq!((result.removed, result.retained_pinned), (2, 0));
+        assert_eq!(cache.stats().unwrap().entry_count, 0);
+        assert!(cache.acquire("https://example.com/a", 5).unwrap().is_none());
+        assert!(!b.exists());
+        let [first, last] = pins;
+        drop(first);
+        assert!(a.exists(), "a reader still holds the file");
+        drop(last);
         assert!(!a.exists());
     }
     #[test]

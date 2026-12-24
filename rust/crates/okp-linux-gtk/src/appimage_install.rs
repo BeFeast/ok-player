@@ -793,8 +793,7 @@ mod tests {
         bytes[18..20].copy_from_slice(&[0x3e, 0]);
         bytes.extend_from_slice(payload);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(path, bytes);
     }
 
     fn context(home: &Path, appimage: &Path, build: u64) -> InstallContext {
@@ -1113,15 +1112,12 @@ mod tests {
     fn the_launcher_runs_the_managed_link_under_the_shared_lock() {
         let root = tempfile::tempdir().unwrap();
         let launcher = root.path().join(MANAGED_LAUNCHER);
-        fs::write(&launcher, LAUNCHER_SCRIPT).unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&launcher, LAUNCHER_SCRIPT);
         let image = root.path().join(MANAGED_IMAGE);
-        fs::write(
+        okp_test_fixtures::write_executable(
             &image,
             "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$OKP_MANAGED_APPIMAGE\" \"$OKP_SKIP_UPDATE_CHECK\" \"$*\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let output = Command::new(&launcher)
             .args(["/media/a b.mkv", "--x"])
             .env_remove("OKP_MANAGED_APPIMAGE")

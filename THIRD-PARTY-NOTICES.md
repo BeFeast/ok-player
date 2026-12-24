@@ -400,6 +400,46 @@ libraries. The optional `org.freedesktop.Platform.codecs-extra` extension can
 replace those runtime libraries with the expanded codec build; the extension is
 distributed and licensed independently by Freedesktop/Flathub.
 
+## yt-dlp
+
+- **Project:** yt-dlp — <https://github.com/yt-dlp/yt-dlp>
+- **Component bundled:** the official `yt-dlp.exe` release binary, in the Windows packages only. OK
+  Player runs it as a separate program to play YouTube links. The version is pinned in
+  `scripts/fetch-yt-dlp.ps1`.
+- **License:** yt-dlp itself is released under the Unlicense. The executable also contains a Python
+  runtime and GPLv3+ licensed code, so the combined work is GPL-3.0-or-later. The licences of its
+  components: <https://github.com/yt-dlp/yt-dlp/blob/master/THIRD_PARTY_LICENSES.txt>
+
+## Deno
+
+- **Project:** Deno — <https://github.com/denoland/deno>
+- **Component bundled:** `deno.exe` from the official Windows release zip, in the Windows packages only.
+  yt-dlp runs it as a separate program, because many YouTube videos need a JavaScript runtime. The version
+  is pinned in `scripts/fetch-deno.ps1`.
+- **License:** MIT. The executable also contains the V8 JavaScript engine (BSD-3-Clause,
+  <https://github.com/v8/v8/blob/main/LICENSE>) and other libraries under their own licenses; the
+  Deno repository's `Cargo.lock` names them.
+
+> Copyright 2018-2026 the Deno authors
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
 ## libass
 
 - **Project:** libass — <https://github.com/libass/libass>
@@ -537,4 +577,5 @@ OK Player's source is at <https://github.com/BeFeast/ok-player>. The correspondi
 bundled GPL components (mpv, FFmpeg) is available from the upstream projects linked above; mpv's
 Windows builds and their build scripts are published at <https://github.com/zhongfly/mpv-winbuild>
 and <https://sourceforge.net/projects/mpv-player-windows/>, and the standalone `ffmpeg.exe` build
-and its build scripts at <https://github.com/BtbN/FFmpeg-Builds>.
+and its build scripts at <https://github.com/BtbN/FFmpeg-Builds>. The source and build scripts of
+`yt-dlp.exe` are at <https://github.com/yt-dlp/yt-dlp>.

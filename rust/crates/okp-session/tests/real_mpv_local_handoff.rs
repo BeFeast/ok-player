@@ -2,11 +2,11 @@
 //! shell script.
 #![cfg(unix)]
 
+use okp_test_fixtures::write_executable;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -539,11 +539,6 @@ fn configure_yt_dlp(session: &Session, script_path: &Path) {
     );
 }
 
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write executable script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
-}
-
 fn open_url_cmd(url: &str) -> Command {
     Command::Open {
         source: MediaSource {
@@ -727,7 +722,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t30.0\t1080\tavc1.640028\tmp4a.40.2\t24.0\tpublic\
         log = download_log.display(),
         vod = fx.vod_1080p.display(),
     );
-    write_executable(&yt_dlp_path, &script);
+    write_executable(&yt_dlp_path, script);
 
     let yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
     let yt_short_url = "https://youtu.be/dQw4w9WgXcQ";
@@ -987,7 +982,7 @@ printf 'OKP-META\ttrun1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             stream_url = stream_url,
             trunc = fx.truncated_no_moov.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
         let session =
             Session::new(&session_config(root.path(), root.path().join("cache"))).expect("session");
         configure_yt_dlp(&session, &yt_dlp);
@@ -1030,7 +1025,7 @@ exit 1
             marker = marker.display(),
             stream_url = stream_url,
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
         let session =
             Session::new(&session_config(root.path(), root.path().join("cache"))).expect("session");
         configure_yt_dlp(&session, &yt_dlp);
@@ -1082,7 +1077,7 @@ printf 'OKP-META\tdown1111111\t30.0\t360\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_l
             stream_url = stream_url,
             vod360 = fx.vod_360p.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
         let session =
             Session::new(&session_config(root.path(), root.path().join("cache"))).expect("session");
         configure_yt_dlp(&session, &yt_dlp);
@@ -1137,7 +1132,7 @@ printf 'OKP-META\ttamp1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             stream_url = stream_url,
             vod = fx.vod_1080p.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
 
         {
             let session =
@@ -1261,7 +1256,7 @@ printf 'OKP-META\tyiel1111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             log = log.display(),
             part_ready = part_ready.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
 
         let session =
             Session::new(&session_config(root.path(), cache_dir.clone())).expect("create session");
@@ -1342,7 +1337,7 @@ exit 1
             stream_url = stream_url,
             log = log.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
 
         let session = Session::new(&session_config(root.path(), root.path().join("cache")))
             .expect("create session");
@@ -1421,7 +1416,7 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
             slow_ready = slow_ready.display(),
             vod = fx.vod_1080p.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
 
         let session =
             Session::new(&session_config(root.path(), cache_dir.clone())).expect("session");
@@ -1564,7 +1559,7 @@ exit 1
             stream_url = stream_url,
             log = log.display(),
         );
-        write_executable(&managed_yt_dlp, &script);
+        write_executable(&managed_yt_dlp, script);
 
         let session =
             Session::new(&session_config(root.path(), cache_dir.clone())).expect("account session");
@@ -1715,7 +1710,7 @@ printf 'OKP-META\tmid128kib11\t20.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         stream_url = stream_url,
         vod = big_mp4.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     // 1. Seed a clean cached entry and confirm real playback caches & hands off.
     {
@@ -1891,7 +1886,7 @@ printf 'OKP-META\trbk11111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         good_url = server.url("/1080p.mp4"),
         trunc_vod = truncated_after_head.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     let session = Session::new(&session_config(root.path(), cache_dir)).expect("session");
     configure_yt_dlp(&session, &yt_dlp);
@@ -1971,7 +1966,7 @@ exit 1
         refuse_url = server.url("/always403.mp4"),
         good_url = server.url("/1080p.mp4"),
     );
-    write_executable(&yt_dlp_b, &script_b);
+    write_executable(&yt_dlp_b, script_b);
     let session_b = Session::new(&session_config(root_b.path(), cache_b)).expect("session b");
     configure_yt_dlp(&session_b, &yt_dlp_b);
     assert!(matches!(
@@ -2040,7 +2035,7 @@ printf 'OKP-META\tkeepalive11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         stream_url = server.url("/1080p.mp4"),
         bad_vod = bad_isobmff.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     let session = Session::new(&session_config(root.path(), cache_dir)).expect("session");
     configure_yt_dlp(&session, &yt_dlp);
@@ -2145,7 +2140,7 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         stream_url = server.url("/1080p.mp4"),
         vod = fx.vod_1080p.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     let session = Session::new(&session_config(root.path(), cache_dir)).expect("session");
     configure_yt_dlp(&session, &yt_dlp);
@@ -2381,7 +2376,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
         vod_eng = lang_eng_mp4.display(),
         vod_30_file = fx.vod_1080p.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     // 1. Duration mismatch (30s active vs 10s probed local MP4) rejects handoff fail-closed.
     {
@@ -2846,7 +2841,7 @@ printf 'OKP-META\tv3p1keep111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         gate = gate.display(),
         bad_vod = bad_target_mp4.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     let session = Session::new_with_loopback_okpyt(&session_config_with_pcm(
         root.path(),
@@ -3045,7 +3040,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             v_only = video_only_path.display(),
             a_only = audio_only_path.display(),
         );
-        write_executable(&yt_dlp_a, &script_a);
+        write_executable(&yt_dlp_a, script_a);
 
         let session_a = Session::new_with_loopback_okpyt(&session_config_with_pcm(
             root_a.path(),
@@ -3267,7 +3262,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
             v_only = video_only_path.display(),
             a_bad = audio_880.display(),
         );
-        write_executable(&yt_dlp_b, &script_b);
+        write_executable(&yt_dlp_b, script_b);
 
         let session_b = Session::new_with_loopback_okpyt(&session_config_with_pcm(
             root_b.path(),
@@ -3391,7 +3386,7 @@ printf 'OKP-META\tv3p12bdgt11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         gate = gate.display(),
         trunc_vod = trunc_mp4.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     let session = Session::new_with_loopback_okpyt(&session_config_with_pcm(
         root.path(),
@@ -3813,7 +3808,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$out"
         vod_10s = dur_10s_mp4.display(),
         vod_eng = lang_eng_only_mp4.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     // Part A: Duration-mismatched 10s file vs declared 30s must NOT publish or play on reopen/fresh session.
     {
@@ -3982,7 +3977,7 @@ printf 'OKP-META\tv3pinloop11\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
         dl_log = dl_log.display(),
         trunc_vod = trunc_mp4.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     let session = Session::new(&session_config(root.path(), cache_dir.clone())).expect("session");
     configure_yt_dlp(&session, &yt_dlp);
@@ -4108,7 +4103,7 @@ printf 'OKP-META\t%s\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_live\tnon
         stream_url = server.url("/1080p.mp4"),
         vod_file = fx.vod_1080p.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     // 1. Per-video PoToken isolation.
     {
@@ -4311,7 +4306,7 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","m4a"]\t["avc1","none"]\t["none","mp4a
         v_only = video_only_path.display(),
         a_only = audio_only_path.display(),
     );
-    write_executable(&yt_dlp, &script);
+    write_executable(&yt_dlp, script);
 
     let yt_url = "https://www.youtube.com/watch?v=v3splitav11";
     {
@@ -4545,7 +4540,7 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             gate = gate.display(),
             vod = fx.vod_1080p.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
 
         let session =
             Session::new_with_loopback_okpyt(&session_config(root.path(), cache_dir.clone()))
@@ -4755,7 +4750,7 @@ printf 'OKP-META\tv3sym111111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             block_dl = block_dl.display(),
             vod = fx.vod_1080p.display(),
         );
-        write_executable(&yt_dlp, &script);
+        write_executable(&yt_dlp, script);
 
         let url = "https://www.youtube.com/watch?v=v3sym111111";
         {

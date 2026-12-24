@@ -1,6 +1,5 @@
 //! The player's identity and its paired phones, kept in the shell's config
 //! directory. Tokens are stored only as SHA-256 digests.
-use super::pairing::same_secret;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
@@ -177,13 +176,7 @@ impl RemoteProfile {
         Ok(())
     }
 
-    /// The id of the phone this token belongs to.
-    pub(super) fn authorize(&self, token: &str) -> Option<String> {
-        let digest = digest(token);
-        self.find(|stored| same_secret(stored.token_sha256.as_bytes(), digest.as_bytes()))
-    }
-
-    /// The same phone, if `signed` accepts its key: the token's SHA-256.
+    /// The phone `id`, if `signed` accepts its key: the token's SHA-256.
     pub(super) fn verify(&self, id: &str, signed: impl Fn(&[u8]) -> bool) -> Option<String> {
         self.find(|stored| {
             stored.phone.id == id && unhex(&stored.token_sha256).is_some_and(|key| signed(&key))
@@ -273,6 +266,12 @@ fn save(path: &Path, document: &Document) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Whether `token` is the one kept for the phone `id`.
+    fn takes(profile: &RemoteProfile, id: &str, token: &str) -> bool {
+        let key = unhex(&digest(token)).unwrap();
+        profile.verify(id, |kept| kept == &key[..]).as_deref() == Some(id)
+    }
+
     #[test]
     fn phones_survive_a_restart_as_digests_only() {
         let root = tempfile::tempdir().unwrap();
@@ -282,8 +281,9 @@ mod tests {
         let id = profile.player_id();
         profile.add("one", "Phone", "secret-token").unwrap();
         profile.add("two", "Tablet", "other-token").unwrap();
-        assert_eq!(profile.authorize("secret-token").as_deref(), Some("one"));
-        assert_eq!(profile.authorize("wrong"), None);
+        assert!(takes(&profile, "one", "secret-token"));
+        assert!(!takes(&profile, "one", "wrong"));
+        assert!(!takes(&profile, "two", "secret-token"));
         let text = fs::read_to_string(directory.join(FILE)).unwrap();
         assert!(!text.contains("secret-token"));
         #[cfg(unix)]
@@ -300,10 +300,11 @@ mod tests {
         assert_eq!(profile.player_id(), id);
         assert_eq!(profile.phones().len(), 2);
         profile.add("one", "Phone", "new-token").unwrap();
-        assert_eq!(profile.authorize("secret-token"), None);
+        assert!(!takes(&profile, "one", "secret-token"));
+        assert!(takes(&profile, "one", "new-token"));
         assert!(profile.remove("one").unwrap());
         assert!(!profile.remove("one").unwrap());
-        assert_eq!(profile.authorize("new-token"), None);
+        assert!(!takes(&profile, "one", "new-token"));
         assert_eq!(profile.phones()[0].name, "Tablet");
     }
 

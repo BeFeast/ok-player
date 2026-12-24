@@ -24,6 +24,12 @@ struct LibraryBrowser: View {
             if chrome.librarySource == .playlists {
                 SavedPlaylistsView(model: chrome.saved, playingInCorner: chrome.playing && library.musicTrack == nil)
             }
+            if let youTube = chrome.youTube, chrome.librarySource == .youtube || youTube.page != nil {
+                let active = chrome.librarySource == .youtube
+                YouTubePageView(model: youTube)
+                    .opacity(active ? 1 : 0).disabled(!active).accessibilityHidden(!active)
+                    .allowsHitTesting(active)
+            }
             if chrome.local || catalog.loaded {
                 LocalCatalogView(catalog: catalog, library: library, play: play, enqueue: enqueue,
                                  inspect: { item in
@@ -49,6 +55,7 @@ extension PlayerApp {
         localCatalog?.readHistory = { [weak self] paths in
             self?.client?.query(.history(query: .libraryMarks(paths: paths)))
         }
+        connectYouTubePage(config)
         jellyfinLibrary.configureHistory(directory: directory,
                                          dataDirectory: URL(fileURLWithPath: config.dataDir, isDirectory: true),
                                          cacheDirectory: cache)
@@ -76,6 +83,7 @@ extension PlayerApp {
         jellyfinLibrary.observePlayback(store.snapshot, privateSession: guest, batch: batch)
         prepareScenes()
         localCatalog?.setPrivate(guest)
+        browser.chrome.youTube?.setPrivate(guest)
         MainActor.assumeIsolated { self.browser.playlists.syncScope() }
         guard browser.chrome.isPrivate != guest else { return }
         // A saved-file toast may contain a thumbnail, filename and reveal link.

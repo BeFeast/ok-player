@@ -97,11 +97,12 @@ public static class Log
 
     /// <summary>Route an mpv log message (from <c>MpvContext.LogMessageReceived</c>) into the file.</summary>
     public static void Mpv(string level, string prefix, string text)
-        => Write("MPV", $"[{level}] {prefix}: {text.TrimEnd()}");
+        => Write("MPV", $"[{level}] {prefix}: {OkPlayer.Core.YouTubeErrors.RedactStreamAddresses(text.TrimEnd())}");
 
     private static void Write(string level, string msg)
     {
-        string line = $"{Now()} [{level,-5}] (t{Environment.CurrentManagedThreadId,2}) {msg}";
+        // A Jellyfin location grants access, and libmpv or an exception may quote it.
+        string line = $"{Now()} [{level,-5}] (t{Environment.CurrentManagedThreadId,2}) {OkPlayer.Core.Jellyfin.JellyfinPlayback.Redact(msg)}";
         lock (Gate)
         {
             try { _writer?.WriteLine(line); } catch { }

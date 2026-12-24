@@ -148,12 +148,9 @@ fn private_data_in_yt_dlp_stderr_never_reaches_the_card_or_the_log() {
 #[cfg(unix)]
 #[test]
 fn a_failing_yt_dlp_run_reports_a_clean_classified_reason() {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
     let root = tempfile::tempdir().expect("tempdir");
     let fake = root.path().join("fake-yt-dlp");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &fake,
         r#"#!/bin/sh
 case "$*" in
@@ -163,9 +160,7 @@ case "$*" in
 esac
 exit 1
 "#,
-    )
-    .expect("write fake");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     let control = Arc::new(ResolveControl::new());
 
     let unavailable = resolve_with_yt_dlp(

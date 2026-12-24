@@ -131,10 +131,11 @@ jobs:
 
       # The whole rule for "Linux smokes" on a pull request: scripts and packaging, the
       # signed updater, and the player's window, OSC, idle canvas and settings layout.
-      # Other changes get their smokes on main.
+      # Other changes get their smokes on main. A title or body edit changes nothing they
+      # cover, so it starts none; main looks past that skip at the head's real result.
       - name: Does the change touch what the smokes cover?
         id: smoke-scope
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.event.action != 'edited'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -224,6 +225,10 @@ jobs:
       - name: macOS update-capable bundle check tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: python3 -B scripts/tests/macos-update-bundle.Tests.py
+
+      - name: macOS build swap tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: python3 -B scripts/tests/swap-macos-build.Tests.py
 
       - name: macOS verification shard planner and aggregator tests
         if: steps.source-evidence.outputs.reused != 'true'
@@ -325,16 +330,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      # The same rule as in the job above, for this job's own check.
+      # The merge rule of the job above, for this job's own check.
       - name: Reuse source evidence for the same tree
         id: source-evidence
-        if: github.event.action == 'edited' || github.event_name == 'push'
+        if: github.event_name == 'push'
         env:
           FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORGEJO_API_URL: ${{ github.api_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: >-
-          ./scripts/ci-head-already-passed.py ${{ github.event_name == 'push' && '--merged' || '' }} "$HEAD_SHA"
+          ./scripts/ci-head-already-passed.py --merged "$HEAD_SHA"
           "Rust / Linux smokes (pull_request)" >>"$GITHUB_OUTPUT"
           && cat "$GITHUB_OUTPUT"
 

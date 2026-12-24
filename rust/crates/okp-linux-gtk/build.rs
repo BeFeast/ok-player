@@ -7,10 +7,13 @@ fn main() {
     println!("cargo:rustc-link-lib=X11");
     compile_chrome_icons();
     if cfg!(target_os = "linux") {
+        // The headers may live outside the compiler's default search path.
+        let mut include_paths = Vec::new();
         for library in ["wayland-client", "wayland-egl", "egl"] {
-            pkg_config::Config::new()
+            let found = pkg_config::Config::new()
                 .probe(library)
                 .unwrap_or_else(|_| panic!("{library} development files are required"));
+            include_paths.extend(found.include_paths);
         }
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR"));
         let protocols = PathBuf::from(
@@ -31,6 +34,7 @@ fn main() {
             .file(&viewporter_code)
             .file(&presentation_code)
             .include(&out_dir)
+            .includes(&include_paths)
             .warnings(true)
             .compile("okp_native_wayland_video");
         // Cargo places pkg-config libraries before this package's static archive.

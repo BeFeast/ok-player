@@ -206,7 +206,7 @@
          Same compact template as the speed chip, but accent-filled with a dim-on-hover/press instead of a tint. -->
     <Style x:Key="OkUpdateAccentButtonStyle" TargetType="Button">
         <Setter Property="Background" Value="{ThemeResource OkAccentBrush}" />
-        <Setter Property="Foreground" Value="#FFFFFFFF" />
+        <Setter Property="Foreground" Value="{ThemeResource OkOnAccentBrush}" />
         <Setter Property="CornerRadius" Value="9" />
         <Setter Property="Padding" Value="14,6" />
         <Setter Property="MinWidth" Value="0" />

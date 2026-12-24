@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -11,6 +12,9 @@ struct LoopbackPhone {
         subscript(key: String) -> String? { json[key] as? String }
     }
 
+    /// The id it pairs with.
+    static let client = UUID().uuidString.lowercased()
+
     let port: UInt16
     var token = ""
 
@@ -20,7 +24,11 @@ struct LoopbackPhone {
     /// `nil` when nobody listens, or the player hangs up without a word.
     private func ask(_ method: String, _ path: String, _ body: [String: Any]?) async -> Reply? {
         let content = body.flatMap { try? JSONSerialization.data(withJSONObject: $0) } ?? Data()
-        var head = "\(method) \(path) HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: Bearer \(token)\r\n"
+        var head = "\(method) \(path) HTTP/1.1\r\nHost: okplayer.local\r\n"
+        if !token.isEmpty {
+            guard let info = await LoopbackPhone(port: port).get("/v1/info") else { return nil }
+            head += "Authorization: \(signature(info, method, path, content))\r\n"
+        }
         if body != nil { head += "Content-Type: application/json\r\n" }
         head += "Content-Length: \(content.count)\r\n\r\n"
         let request = Data(head.utf8) + content
@@ -28,6 +36,21 @@ struct LoopbackPhone {
         return await withCheckedContinuation { reply in
             DispatchQueue.global().async { reply.resume(returning: Self.exchange(request, port: port)) }
         }
+    }
+
+    /// The player takes a signature and never the token itself.
+    private func signature(_ info: Reply, _ method: String, _ path: String, _ content: Data) -> String {
+        let session = info.json["session"] as? [String: Any]
+        let id = session?["id"] as? String ?? ""
+        let now = session?["now"] as? Int ?? 0
+        let nonce = UUID().uuidString
+        let digest = SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined()
+        let text = ["okplayer-1", info["id"] ?? "", id, "\(now)", nonce, method, path, digest].joined(separator: "\n")
+        let key = SymmetricKey(data: SHA256.hash(data: Data(token.utf8)))
+        let mac = Data(HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: key)).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "OKPlayer \(Self.client).\(id).\(now).\(nonce).\(mac)"
     }
 
     private static func exchange(_ request: Data, port: UInt16) -> Reply? {

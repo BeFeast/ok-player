@@ -1,5 +1,5 @@
+use okp_test_fixtures::write_executable;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -704,15 +704,6 @@ fn process_is_alive(pid: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("fake executable should be written");
-    let mut permissions = fs::metadata(path)
-        .expect("fake executable metadata should be readable")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).expect("fake executable should be executable");
 }
 
 const SENTINEL_COMMAND: &str = r#"#!/usr/bin/env bash

@@ -255,14 +255,15 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   access (a classic `repo` token has it); without them, the bridge infers the
   allocation failure from the job. The GitHub run's aggregate job names the same cause
   in its summary and log before it downloads any artifact, and skips the build receipt
-  download when the build never got a runner. A newer push to the pull request cancels both the
-  superseded Forgejo job and its GitHub run.
+  download when the build never got a runner. A newer push to the pull request cancels the
+  superseded Forgejo job. The runner kills a cancelled job, so the bridge keeps a small process
+  beside it, on the polling runner, that outlives the kill and cancels the GitHub run.
 - The downloaded artifact is published again as `macos-player-<commit SHA>` on the
   Forgejo run.
 
-The same job runs on every push to `main`, with the path set compared against the
-previous tip and the bridge branch `mac-ci/main`, so main commits that change the Mac
-build get their own artifact. Main runs queue rather than cancel each other. Started by
+The same job runs on every push to `main`, through the bridge branch `mac-ci/main`. It
+compares the path set with the last commit of `main` that passed a Mac build, not with the
+previous tip, so changes whose own build failed, was cancelled or never ran are still built. Main runs queue rather than cancel each other. Started by
 hand (`workflow_dispatch`), it builds the tip of the chosen branch without the path
 check, through `mac-ci/<branch>`.
 
@@ -904,6 +905,11 @@ finished ZIP; the Beta publisher refuses any ZIP that check would not pass as
 self-signed. A build signed with the existing persistent
 certificate keeps bundle identity `uk.oklabs.ok-player` and the designated
 requirement covered by existing macOS access grants.
+
+`scripts/swap-macos-build.py` puts a finished local build in place of the
+installed one. It waits until the player is closed, or until nobody uses the Mac
+and nothing is open or playing, never forces a quit, and puts the old version
+back when the new one does not start. `--check` prints what it would decide now.
 
 To publish Beta, dispatch **macOS PR check** on Forgejo main with
 `beta_source` set to the exact first-parent main SHA. The bridge publishes the

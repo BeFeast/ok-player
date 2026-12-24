@@ -127,8 +127,25 @@ fn create(directory: &std::path::Path) -> *mut OkpRemote {
     remote
 }
 
-/// `None` when the player closes the connection without a word.
+/// Signs as a phone does once it has a token. `None` when the player closes the
+/// connection without a word.
 fn ask(port: u16, path: &str, token: &str, body: Option<&Value>) -> Option<(u16, Value)> {
+    if token.is_empty() {
+        return send(port, path, "", body);
+    }
+    let (_, info) = send(port, "/v1/info", "", None)?;
+    let value = okp_core::remote::phone_authorization(
+        &info,
+        "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01",
+        token,
+        if body.is_some() { "POST" } else { "GET" },
+        path,
+        body.map(Value::to_string).unwrap_or_default().as_bytes(),
+    );
+    send(port, path, &format!("Authorization: {value}\r\n"), body)
+}
+
+fn send(port: u16, path: &str, auth: &str, body: Option<&Value>) -> Option<(u16, Value)> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let (method, kind) = match body {
@@ -137,7 +154,7 @@ fn ask(port: u16, path: &str, token: &str, body: Option<&Value>) -> Option<(u16,
     };
     let body = body.map(Value::to_string).unwrap_or_default();
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: okplayer.local\r\nAuthorization: Bearer {token}\r\n{kind}Content-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}{kind}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(request.as_bytes());

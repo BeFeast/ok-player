@@ -31,8 +31,10 @@ def head_passed(statuses, context):
         if not isinstance(status, dict) or status.get("context") != context:
             continue
         state = status.get("status") or status.get("state")
-        if state == "pending":
-            continue  # this run's own status, or another run still going
+        if state in ("pending", "skipped"):
+            # This run's own status, another run still going, or a run that tested nothing:
+            # a title or body edit skips the smokes on a head that already has their result.
+            continue
         return state == "success"
     return False
 

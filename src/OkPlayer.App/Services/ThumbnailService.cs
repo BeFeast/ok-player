@@ -66,6 +66,8 @@ public sealed class ThumbnailService : IDisposable
             SeedBucketIndex(_fileKey); // rebuild the in-memory cached-second index from disk for this file
             TeardownEngine();
             PruneCache(); // bound the cache; do NOT wipe it — entries are now keyed per file and reused across loads
+            if (OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(path))
+                return false; // it opens only once, and that is for the player
 
             var mpv = new MpvContext();
             mpv.SetOption("vo", "null");                 // decode only, no window
@@ -95,6 +97,29 @@ public sealed class ThumbnailService : IDisposable
         }
         catch
         {
+            return false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Forget the current file and release its engine, for media without seek previews: the previous
+    /// file's frames must not appear on the new timeline. Always returns false ("not ready").</summary>
+    public async Task<bool> CloseAsync()
+    {
+        _fileKey = "0"; // at once, so no cached frame of the previous file is served while the gate is busy
+        try { await _gate.WaitAsync(_shutdown.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return false; }
+        catch (ObjectDisposedException) { return false; }
+        try
+        {
+            _fileKey = "0"; // an open that was in flight has just set its own
+            _generation++;
+            lock (_bucketsLock)
+                _cachedBuckets = new();
+            await Task.Run(TeardownEngine).ConfigureAwait(false);
             return false;
         }
         finally

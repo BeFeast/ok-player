@@ -103,7 +103,6 @@ impl TranscriptionAudioTools {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn fake_yt_dlp(root: &Path, download: &str) -> PathBuf {
@@ -129,8 +128,7 @@ done
 "#,
             log = log.display()
         );
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&path, body);
         path
     }
 
@@ -225,8 +223,7 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/audio.m4a"
 "#,
             log = log.display()
         );
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&path, body);
         path
     }
 

@@ -94,7 +94,7 @@ final class RemoteControlTests: XCTestCase {
     }
 
     private func pair() async throws -> LoopbackPhone {
-        let asked = await (try phone()).post("/v1/pair", ["client_id": UUID().uuidString.lowercased(), "client_name": "Phone"])
+        let asked = await (try phone()).post("/v1/pair", ["client_id": LoopbackPhone.client, "client_name": "Phone"])
         XCTAssertEqual(asked?.status, 202)
         try await wait("the code shows") { codes.last?.closed == false }
         let shown = try XCTUnwrap(codes.last)

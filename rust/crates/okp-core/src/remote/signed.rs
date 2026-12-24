@@ -104,6 +104,29 @@ impl Session {
     }
 }
 
+/// The `Authorization` header a phone sends, given the player's `info` reply.
+/// Phones sign in their own code; this is for the tests of the shells.
+#[doc(hidden)]
+pub fn phone_authorization(
+    info: &serde_json::Value,
+    phone: &str,
+    token: &str,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> String {
+    let session = info["session"]["id"].as_str().unwrap_or_default();
+    let at = &info["session"]["now"];
+    let nonce = URL_SAFE_NO_PAD.encode(super::pairing::random_bytes::<16>());
+    let text = format!(
+        "okplayer-1\n{}\n{session}\n{at}\n{nonce}\n{method}\n{target}\n{}",
+        info["id"].as_str().unwrap_or_default(),
+        crate::sha256sums::sha256_hex(body),
+    );
+    let mac = URL_SAFE_NO_PAD.encode(hmac(&Sha256::digest(token.as_bytes()), text.as_bytes()));
+    format!("{SCHEME} {phone}.{session}.{at}.{nonce}.{mac}")
+}
+
 /// HMAC-SHA-256, RFC 2104.
 pub(super) fn hmac(key: &[u8], text: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;

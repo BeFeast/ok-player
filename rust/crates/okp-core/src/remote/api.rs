@@ -26,7 +26,7 @@ pub(super) fn phone(shared: &Shared, request: &Request) -> Result<Option<String>
         return Ok(None);
     };
     let Some(signature) = Signature::parse(header) else {
-        return Ok(bearer(header).and_then(|token| shared.profile.authorize(token)));
+        return Ok(None);
     };
     let player = shared.profile.player_id();
     let phone = shared.profile.verify(signature.phone, |key| {
@@ -155,12 +155,6 @@ pub(super) fn handle(
 fn is_json(kind: Option<&str>) -> bool {
     kind.and_then(|kind| kind.split(';').next())
         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
-}
-
-fn bearer(header: &str) -> Option<&str> {
-    let (scheme, token) = header.split_once(' ')?;
-    let token = token.trim();
-    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 fn only(request: &Request, method: &str) -> Result<(), ApiError> {

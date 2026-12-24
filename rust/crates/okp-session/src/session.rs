@@ -1182,7 +1182,16 @@ impl Session {
                         if state.replay_engine_path.is_none() {
                             state.cancel_handoff_prep();
                         }
-                        match state.replay_cache.clear() {
+                        let cached_file_in_use = state.replay_engine_path.is_some()
+                            || state.pending_open_replay_verify.is_some()
+                            || state.pending_local_handoff.is_some()
+                            || state.pending_commit_handoff.is_some();
+                        let cleared = if cached_file_in_use {
+                            state.replay_cache.clear()
+                        } else {
+                            state.replay_cache.clear_all()
+                        };
+                        match cleared {
                             Ok(notice) => {
                                 state.public_chapter_replay = None;
                                 state.queue.push(Event::Notice { text: notice });
@@ -11524,7 +11533,6 @@ mod tests {
         use crate::protocol::{OpenUrlPlan, UrlResolverMode};
         use crate::status::StatusSurface;
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
         use std::sync::atomic::AtomicU64;
 
@@ -11557,17 +11565,13 @@ mod tests {
         fn write_fake_yt_dlp(dir: &Path, script: &str) -> String {
             let path = dir.join("fake-yt-dlp");
             let invocations = dir.join(FAKE_INVOCATIONS);
-            fs::write(
+            okp_test_fixtures::write_executable(
                 &path,
                 format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{script}\n",
                     invocations.display()
                 ),
-            )
-            .expect("write fake yt-dlp");
-            let mut perms = fs::metadata(&path).expect("metadata").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&path, perms).expect("chmod");
+            );
             path.to_string_lossy().into_owned()
         }
 
@@ -14096,8 +14100,6 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
         /// says so) and a download writes a valid 1.0s WAV (16044 bytes). Every download is logged.
         #[cfg(unix)]
         fn fake_yt_dlp(dir: &Path) -> (PathBuf, PathBuf) {
-            use std::os::unix::fs::PermissionsExt;
-
             let sample_rate: u32 = 8000;
             let channels: u16 = 1;
             let bits_per_sample: u16 = 16;
@@ -14154,8 +14156,7 @@ printf 'OKP-META\t%s\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_live\tnon
                 log = log.display(),
                 wav = wav_path.display(),
             );
-            fs::write(&executable, script).unwrap();
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(&executable, script);
             (executable, log)
         }
 
@@ -14208,7 +14209,6 @@ printf 'OKP-META\t%s\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_live\tnon
         #[test]
         fn playback_and_next_continue_when_the_replay_probe_fails_for_consecutive_items() {
             use crate::protocol::PlaylistAction;
-            use std::os::unix::fs::PermissionsExt;
 
             let root = TestDir::new();
             let cache_dir = root.path().join("cache");
@@ -14238,8 +14238,7 @@ exit 2
 "#,
                 log = log.display()
             );
-            fs::write(&executable, script).unwrap();
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+            okp_test_fixtures::write_executable(&executable, script);
             let runs = || -> Vec<String> {
                 fs::read_to_string(&log)
                     .unwrap_or_default()
@@ -14349,6 +14348,45 @@ exit 2
             );
             assert!(runs.iter().any(|run| run == &format!("resolve {first}")));
             assert!(runs.iter().any(|run| run == &format!("resolve {second}")));
+        }
+
+        /// The check that prepares a fresh copy for playback runs on a thread of its own and
+        /// holds the file a little longer than the film stays open (#1538).
+        #[cfg(unix)]
+        #[test]
+        fn clear_right_after_close_does_not_keep_a_copy_whose_check_winds_down() {
+            let root = TestDir::new();
+            let (yt_dlp, _) = fake_yt_dlp(root.path());
+            let (engine, handle) = make_fake_engine();
+            let session = Session::start_with_cache(
+                engine,
+                SessionHistory::with_store(crate::history::HistoryStore::in_memory()),
+                Some(SettingsStore::open_at(root.path().join("settings.json"))),
+                Some(root.path().join("cache")),
+            );
+            use_yt_dlp(&session, Some(&yt_dlp));
+            let url = "http://127.0.0.1:9/clip-a.mp4";
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
+            play_loaded(&handle, 1);
+            assert!(wait_for(|| replay_query(&session).entry_count == 1));
+            let check = lock(&session.shared.state)
+                .replay_cache
+                .pin_candidate_for_handoff(url, None)
+                .expect("the copy is there to check");
+            let clear = Command::ReplayCache {
+                action: ReplayCacheAction::Clear {},
+            };
+
+            let _ = session.dispatch(&Command::Close {});
+            assert_eq!(session.dispatch(&clear), DispatchResult::Applied {});
+
+            assert_eq!(replay_query(&session).entry_count, 0, "Clear kept the copy");
+            let copy = check.path.clone();
+            drop(check);
+            assert!(!copy.exists(), "the file outlived the last reader");
         }
 
         #[cfg(unix)]
@@ -14683,13 +14721,11 @@ exit 2
         #[cfg(unix)]
         #[test]
         fn an_active_youtube_replay_yields_once_when_playback_runs_short() {
-            use std::os::unix::fs::PermissionsExt;
-
             for buffering in [false, true] {
                 let root = TestDir::new();
                 let tool = root.path().join("mock-download");
                 let started = root.path().join("mock-download.started");
-                fs::write(
+                okp_test_fixtures::write_executable(
                     &tool,
                     r#"#!/bin/sh
 case " $* " in
@@ -14703,9 +14739,7 @@ case " $* " in
     *) exit 1 ;;
 esac
 "#,
-                )
-                .unwrap();
-                fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+                );
                 let (engine, handle) = make_fake_engine();
                 let session = Session::start_with_cache(
                     engine,
@@ -14776,8 +14810,6 @@ esac
         fn yt_dlp_replay_cache_downloads_vod_and_rejects_live_and_playlist() {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-
                 let root = TestDir::new();
                 let cache_dir = root.path().join("cache");
                 let fake_yt_dlp = root.path().join("fake-yt-dlp");
@@ -14816,8 +14848,7 @@ if [[ -n "$paths" ]]; then
 fi
 exit 1
 "#;
-                fs::write(&fake_yt_dlp, script).unwrap();
-                fs::set_permissions(&fake_yt_dlp, fs::Permissions::from_mode(0o755)).unwrap();
+                okp_test_fixtures::write_executable(&fake_yt_dlp, script);
 
                 let (engine, handle) = make_fake_engine();
                 let session = Session::start_with_cache(

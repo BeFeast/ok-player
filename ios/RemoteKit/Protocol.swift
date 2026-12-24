@@ -66,7 +66,8 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
     public var platform: String
     public var version: String
     public var paired: Bool
-    public var capabilities: Set<String>
+    /// Nil when the player does not report them.
+    public var capabilities: Set<String>?
     public var addresses: [PlayerAddress]
     /// Missing in a player from before signed requests.
     public var session: Session?
@@ -77,7 +78,7 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
     }
 
     public init(id: String, name: String, platform: String = "", version: String = "", paired: Bool = false,
-                capabilities: Set<String> = [], addresses: [PlayerAddress] = [], session: Session? = nil,
+                capabilities: Set<String>? = nil, addresses: [PlayerAddress] = [], session: Session? = nil,
                 protocolVersion: Int = supportedProtocol) {
         self.protocolVersion = protocolVersion
         self.id = id
@@ -98,7 +99,7 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
         platform = try box.decodeIfPresent(String.self, forKey: .platform) ?? ""
         version = try box.decodeIfPresent(String.self, forKey: .version) ?? ""
         paired = try box.decodeIfPresent(Bool.self, forKey: .paired) ?? false
-        capabilities = Set(try box.decodeIfPresent([String].self, forKey: .capabilities) ?? [])
+        capabilities = try box.decodeIfPresent([String].self, forKey: .capabilities).map(Set.init)
         addresses = try box.decodeIfPresent([PlayerAddress].self, forKey: .addresses) ?? []
         session = try box.decodeIfPresent(Session.self, forKey: .session)
     }

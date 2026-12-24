@@ -2164,17 +2164,16 @@ fn retain_only_paths(directory: &Path, keep: &[&Path]) -> io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     use okp_core::media_download::{DownloadPurpose, DownloadTarget};
     use tempfile::TempDir;
 
     fn executable(root: &Path, body: &str) -> PathBuf {
         let path = root.join("fake-yt-dlp");
-        fs::write(&path, format!("#!/usr/bin/env bash\nset -eu\n{body}\n"))
-            .expect("fake yt-dlp should be written");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-            .expect("fake yt-dlp should be executable");
+        okp_test_fixtures::write_executable(
+            &path,
+            format!("#!/usr/bin/env bash\nset -eu\n{body}\n"),
+        );
         path
     }
 

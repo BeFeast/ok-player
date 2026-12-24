@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use okp_test_fixtures::write_executable;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -499,7 +500,7 @@ fn portable_builder_falls_back_to_usable_podman() {
     fs::create_dir_all(&bin).expect("fake runtime directory");
     write_executable(
         &bin.join("git"),
-        &format!(
+        format!(
             "#!/bin/sh\nset -eu\n[ \"${{3:-}}\" = rev-parse ]\n[ \"${{4:-}}\" = --verify ]\n[ \"${{5:-}}\" = 'HEAD^{{commit}}' ]\nprintf '%s\\n' '{TEST_SOURCE_SHA}'\n"
         ),
     );
@@ -858,15 +859,6 @@ fn build_test_appimage(root: &Path) -> PathBuf {
 
 fn portability_test_path(root: &Path) -> String {
     format!("{}:/usr/bin:/bin", root.join("bin").display())
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("fake executable");
-    let mut permissions = fs::metadata(path)
-        .expect("fake executable metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).expect("fake executable permissions");
 }
 
 fn sha256_hex(path: &Path) -> String {

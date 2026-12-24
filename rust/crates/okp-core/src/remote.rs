@@ -22,6 +22,8 @@ mod tests;
 pub use net::{AddressKind, address_kind};
 pub use profile::{PairedPhone, ProfileError, RemoteProfile};
 pub use server::{RemoteOptions, RemoteServer};
+#[doc(hidden)]
+pub use signed::phone_authorization;
 
 use crate::jellyfin::Jellyfin;
 use crate::youtube_access::WebCookie;

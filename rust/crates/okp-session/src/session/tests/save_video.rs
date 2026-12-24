@@ -16,9 +16,8 @@ use okp_core::replay_cache::ReplayCache;
 use okp_core::save_export::SavedVideoIndex;
 use okp_core::settings_store::SettingsStore;
 use okp_test_fixtures::unique_temp_dir;
+use okp_test_fixtures::write_executable;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -74,16 +73,6 @@ where
             return false;
         }
         thread::sleep(Duration::from_millis(15));
-    }
-}
-
-fn write_executable(path: &Path, body: &str) {
-    fs::write(path, body).expect("write fake yt-dlp");
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
     }
 }
 
@@ -160,7 +149,7 @@ print("OKP-OUTPUT\t" + json.dumps(out), flush=True)
         payload = payload_path.to_string_lossy(),
         gate = gate_file.to_string_lossy(),
     );
-    write_executable(&script, &body);
+    write_executable(&script, body);
     script
 }
 
@@ -867,7 +856,7 @@ fn mid_job_private_toggle_suppresses_saved_mapping_while_keeping_file() {
     let script = root.join("fake-yt-dlp-gated");
     write_executable(
         &script,
-        &format!(
+        format!(
             r#"#!/usr/bin/env python3
 import json, os, shutil, sys, time
 args = sys.argv[1:]
