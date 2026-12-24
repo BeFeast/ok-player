@@ -562,8 +562,9 @@ fn a_direct_play_film_is_asked_for_no_poster_frame() {
             MpvEvent::PlaybackRestart { path: None },
         ],
     );
-    assert!(wait_for(|| session.snapshot().status == Status::Playing
-        && session.snapshot().video.is_some()));
+    assert!(wait_for(
+        || session.snapshot().status == Status::Playing && session.snapshot().video.is_some()
+    ));
     // The cache check and the first capture each take a pass of the session.
     for second in 1..8 {
         publish_and_settle(&engine, |obs| {
@@ -572,6 +573,9 @@ fn a_direct_play_film_is_asked_for_no_poster_frame() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(lock(&engine.screenshots).is_empty());
-    let posters = root.path().join("cache").join(okp_core::url_poster::URL_POSTER_DIR);
+    let posters = root
+        .path()
+        .join("cache")
+        .join(okp_core::url_poster::URL_POSTER_DIR);
     assert!(!posters.exists());
 }

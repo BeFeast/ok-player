@@ -268,7 +268,7 @@ fn ensure_thumb_workers_started() {
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                             }
                         };
-                        let decoded = decode_slot_rgba(&job.key.0, job.key.1, job.key.2, job.key.3);
+                        let decoded = decode_slot_rgba(&job.key.0, job.key.2, job.key.3, job.key.4);
                         {
                             let mut out = pool
                                 .results

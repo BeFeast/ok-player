@@ -2346,9 +2346,7 @@ pub(crate) fn url_posters(
 
 /// Whether History keeps `url`, and so may its poster.
 fn history_records(state: &PlayerState, url: &str) -> bool {
-    state
-        .history
-        .records(&PlaylistItem::Url(url.to_owned()))
+    state.history.records(&PlaylistItem::Url(url.to_owned()))
 }
 
 /// Pass on what plays and send the capture the session asks for. True when a poster changed.

@@ -2242,7 +2242,9 @@ pub(crate) fn connect_state_poll(
                 },
             );
             docked_poster.clone_from(&poster);
-            let shown = poster.clone().map(|path| (path, playback_poster_cache.modified));
+            let shown = poster
+                .clone()
+                .map(|path| (path, playback_poster_cache.modified));
             if *controls.media_thumb_path.borrow() != shown {
                 *controls.media_thumb_path.borrow_mut() = shown;
                 if let Some(path) = poster.as_deref().map(Path::new).filter(|p| p.is_file()) {
