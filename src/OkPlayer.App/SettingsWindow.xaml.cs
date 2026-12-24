@@ -396,11 +396,7 @@ public sealed partial class SettingsWindow : Window
         return t;
     }
 
-    private void ApplyTheme()
-    {
-        if (Content is FrameworkElement root)
-            root.RequestedTheme = AccentManager.RequestedTheme;
-    }
+    private void ApplyTheme() => AccentManager.ApplyTo(this);
 
     // The segment pills and shortcut editor rows bake theme-dependent colors when they are built.
     // ActualThemeChanged fires whenever the effective theme flips — by setting change or
