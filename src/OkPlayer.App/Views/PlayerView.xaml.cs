@@ -1608,18 +1608,23 @@ public sealed partial class PlayerView : UserControl
     private bool _openedBeforeHistory; // what is open was opened while History could not be read, so its place was not known
 
     /// <summary>History was in use at the start and is read now, or the viewer found the moved file that is open: go to
-    /// the place it has for that, unless the viewer is well into it already. Otherwise the next save would write the
-    /// present place over it.</summary>
+    /// the place it has for that, or have History keep it. Otherwise the next save would write the present place over
+    /// it.</summary>
     private void ResumeFromLateHistory()
     {
         bool found = _history.TakeFoundPlace();
         if ((!_openedBeforeHistory && !found) || _history.Unread)
             return;
         _openedBeforeHistory = false;
-        if (_currentPath is not { } path || _history.Get(path) is not { } record
-            || !OkPlayer.Core.ResumePlace.GoesToLate(record.Position, Vm.HasMedia ? Vm.Position : 0, found))
+        if (_currentPath is not { } path || _history.Get(path) is not { } record)
             return;
-        if (App.Settings.Current.ResumePlayback)
+        double position = Vm.HasMedia ? Vm.Position : 0;
+        bool resume = App.Settings.Current.ResumePlayback;
+        if (OkPlayer.Core.ResumePlace.StaysInHistory(record.Position, position, found, resume))
+            _history.KeepPlace();
+        if (!OkPlayer.Core.ResumePlace.GoesToLate(record.Position, position, found))
+            return;
+        if (resume)
             _resume.Remembered = record.Position;
         (_resumeSubId, _resumeAudioId) = (record.SubtitleId, record.AudioId);
         ApplyRememberedTracks();

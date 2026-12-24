@@ -28,6 +28,14 @@ public class ResumePlaceTests
     public void A_place_that_comes_late_is_gone_to(double place, double position, bool found, bool goes) =>
         Assert.Equal(goes, ResumePlace.GoesToLate(place, position, found));
 
+    [Theory]
+    [InlineData(300, 250, true, false, true)]  // the moved film was found, but films do not go on where they were left
+    [InlineData(300, 250, true, true, false)]  // the player goes there
+    [InlineData(300, 301, true, false, false)] // the viewer is further already
+    public void A_place_that_comes_late_and_is_not_gone_to_stays_in_History(
+        double place, double position, bool found, bool resume, bool stays) =>
+        Assert.Equal(stays, ResumePlace.StaysInHistory(place, position, found, resume));
+
     [Fact]
     public void A_length_that_comes_after_the_file_is_waited_for()
     {

@@ -19,6 +19,12 @@ public sealed class ResumePlace
     public static bool GoesToLate(double place, double position, bool found) =>
         found ? place > position : position <= 30;
 
+    /// <summary>Whether History has to keep such a place until the viewer has come that far, because the player does not
+    /// go there: the next save would write the present place over it.</summary>
+    /// <param name="resume">Whether films go on where they were left (Settings, Playback).</param>
+    public static bool StaysInHistory(double place, double position, bool found, bool resume) =>
+        found && !resume && place > position;
+
     /// <summary>The media goes away, and its place with it.</summary>
     public void Clear() => Exact = Remembered = null;
 
