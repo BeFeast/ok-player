@@ -1760,7 +1760,18 @@ pub(crate) fn seek_current_media_to(state: &Rc<RefCell<PlayerState>>, seconds: f
     }
 }
 
+/// Seek to where the open source starts, once it has loaded and its length is known. Until
+/// then the engine can still show the length of the file before and would seek in that one.
 pub(crate) fn try_pending_resume(state: &Rc<RefCell<PlayerState>>, duration: f64) {
+    let load_state = state.borrow().media_load_state;
+    match load_state {
+        network_media::MediaLoadState::Loading => return,
+        network_media::MediaLoadState::Failed => {
+            state.borrow_mut().pending_resume = None;
+            return;
+        }
+        _ => {}
+    }
     if !duration.is_finite() || duration <= 0.0 {
         return;
     }
@@ -2697,6 +2708,16 @@ pub(crate) fn load_subtitle_import(
         return false;
     }
 
+    // The engine would still add it to the file before.
+    let waits = {
+        let state = state.borrow();
+        state.mpv.is_some() && state.media_load_state == network_media::MediaLoadState::Loading
+    };
+    if waits {
+        state.borrow_mut().pending_subtitles.push(path);
+        return true;
+    }
+
     let result = {
         let state = state.borrow();
         state.mpv.as_ref().map(|mpv| mpv.add_subtitle_file(&path))
@@ -2721,6 +2742,14 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
         let mut state = state.borrow_mut();
         if !has_loaded_media_state(&state) || state.pending_subtitles.is_empty() {
             return;
+        }
+        match state.media_load_state {
+            network_media::MediaLoadState::Loading => return,
+            network_media::MediaLoadState::Failed => {
+                state.pending_subtitles.clear();
+                return;
+            }
+            _ => {}
         }
 
         std::mem::take(&mut state.pending_subtitles)
