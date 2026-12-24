@@ -27,20 +27,30 @@ use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 const RELEASE_POLL: Duration = Duration::from_millis(20);
 
-pub(crate) struct ToolJob {
+/// The job of one tool run. Dropping it ends what is left of the run.
+pub struct ToolJob {
     job: OwnedHandle,
     /// Where the tool unpacks itself. A stopped tool leaves its files behind.
     unpacked: Option<TempDir>,
 }
 
 impl ToolJob {
-    /// A job for the process `command` will start, without a console window.
-    pub(crate) fn prepare(command: &mut Command) -> io::Result<Self> {
+    /// A job for the process `command` will start, without a console window. A tool that
+    /// works in the `background` gives way to the player; one the viewer waits for does not.
+    ///
+    /// # Errors
+    /// Windows gave no job or no temporary folder.
+    pub fn prepare(command: &mut Command, background: bool) -> io::Result<Self> {
+        let priority = if background {
+            BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            0
+        };
         let unpacked = tempfile::Builder::new()
             .prefix("ok-player-tool-")
             .tempdir()?;
         command
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+            .creation_flags(CREATE_NO_WINDOW | priority)
             .env("TEMP", unpacked.path())
             .env("TMP", unpacked.path());
         // SAFETY: both pointers may be null; the handle is checked before it is owned.
@@ -73,7 +83,10 @@ impl ToolJob {
     }
 
     /// Take in the started process. What it starts from now on belongs to the job too.
-    pub(crate) fn adopt(&self, child: &Child) -> io::Result<()> {
+    ///
+    /// # Errors
+    /// Windows did not put the process into the job.
+    pub fn adopt(&self, child: &Child) -> io::Result<()> {
         // SAFETY: both handles are open.
         if unsafe { AssignProcessToJobObject(self.job.as_raw_handle(), child.as_raw_handle()) } == 0
         {
@@ -83,7 +96,7 @@ impl ToolJob {
     }
 
     /// End every process of the job. They are gone a moment later.
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         // SAFETY: the job is open.
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
     }
@@ -138,7 +151,7 @@ mod tests {
         command.raw_arg(
             r#"/d /c "echo unpacked> "%TEMP%\file" & cmd.exe /d /c ping -n 60 127.0.0.1 > nul""#,
         );
-        let job = ToolJob::prepare(&mut command).expect("job");
+        let job = ToolJob::prepare(&mut command, true).expect("job");
         let folder = job.unpacked.as_ref().expect("folder").path().to_path_buf();
         let mut child = command.spawn().expect("tool");
         job.adopt(&child).expect("adopted");

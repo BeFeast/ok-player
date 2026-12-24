@@ -24,9 +24,6 @@ tempfile.workspace = true
 ureq = { workspace = true, optional = true }
 uuid = { version = "1.23.4", features = ["v4"], optional = true }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
-
 [dev-dependencies]
 okp-core = { path = "../okp-core", features = ["loopback-fixtures"] }
 okp-session = { path = ".", features = ["loopback-fixtures"] }

@@ -130,6 +130,8 @@ pub mod volume;
 pub mod watch_activity;
 pub mod web_page;
 pub mod window_fit;
+#[cfg(windows)]
+pub mod windows_job;
 pub mod youtube_access;
 pub mod youtube_browse;
 pub mod youtube_direct;
