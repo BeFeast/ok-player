@@ -1,0 +1,93 @@
+name: Windows UI check
+
+# Opens the real app on the desktop of the hosted runner, walks its windows and menus through UI Automation, and keeps
+# a picture of each. Started by hand or by a push to win-ui/**. It gates nothing and publishes nothing.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'win-ui/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ui-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-check:
+    name: Windows and menus on a real desktop
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The built app is kept by its sources: a change of the script or of this file alone does not build it again.
+      - name: Look for this app, built before
+        id: app
+        uses: actions/cache/restore@v4
+        with:
+          path: artifacts/ui-check-app
+          key: ui-check-app-${{ hashFiles('src/**', 'rust/**', 'native/**', 'OkPlayer.sln', 'Directory.*.props', 'scripts/fetch-*.ps1', 'scripts/build-windows-ffi.ps1') }}
+
+      - uses: actions/setup-dotnet@v4
+        if: steps.app.outputs.cache-hit != 'true'
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Fetch libmpv, ffmpeg, yt-dlp and Deno
+        if: steps.app.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/fetch-natives.ps1
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        if: steps.app.outputs.cache-hit != 'true'
+        with:
+          toolchain: 1.98.1
+          target: x86_64-pc-windows-msvc
+          cache-workspaces: rust
+          rustflags: ''
+
+      - name: Build the shared Rust core (okp_ffi.dll)
+        if: steps.app.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/build-windows-ffi.ps1
+
+      - name: Build the app
+        if: steps.app.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          dotnet build src/OkPlayer.App/OkPlayer.App.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "The build failed ($LASTEXITCODE)." }
+          $exe = @(Get-ChildItem src/OkPlayer.App/bin -Recurse -Filter OkPlayer.exe)
+          if ($exe.Count -ne 1) { throw "Expected one OkPlayer.exe, found $($exe.Count)." }
+          foreach ($name in 'okp_ffi.dll', 'libmpv-2.dll', 'ffmpeg.exe') {
+            if (-not (Test-Path (Join-Path $exe[0].DirectoryName $name))) { throw "$name is not next to the app." }
+          }
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item $exe[0].DirectoryName artifacts/ui-check-app -Recurse
+
+      - name: Keep the built app
+        if: steps.app.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: artifacts/ui-check-app
+          key: ${{ steps.app.outputs.cache-primary-key }}
+
+      - name: Walk the windows
+        shell: pwsh
+        timeout-minutes: 22
+        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check
+
+      - name: Upload the pictures and the journal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ui-check
+          path: artifacts/ui-check
+          if-no-files-found: warn
+          retention-days: 14
