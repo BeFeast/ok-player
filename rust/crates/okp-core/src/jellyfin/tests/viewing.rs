@@ -1092,6 +1092,8 @@ fn a_film_that_was_open_when_the_places_were_cleared_is_not_followed_again() {
     let later = request(&mut client, observe(&stream, 700.0, false));
     assert!(later["error"].is_string());
     assert!(later["saved"].is_null());
+    // The core refuses it by itself. It did not ask a server that is gone by now.
+    assert!(later["watching"].is_null());
     calls.join().unwrap();
 }
 
