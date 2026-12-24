@@ -51,6 +51,7 @@ const PROGRESS_PREFIX: &str = "OKP-PROGRESS\t";
 const OUTPUT_PREFIX: &str = "OKP-OUTPUT\t";
 const META_PREFIX: &str = "OKP-META\t";
 const TRACKS_PREFIX: &str = "OKP-TRACKS\t";
+const PLAN_PREFIX: &str = "OKP-PLAN\t";
 pub(crate) const TOOL_UNAVAILABLE: &str =
     "yt-dlp could not be started; install it and ensure it is executable.";
 /// Starts every failure message of the metadata probe that ran and exited.
@@ -1587,6 +1588,15 @@ fn download_with_yt_dlp(
         .arg(format!(
             "after_move:{META_PREFIX}%(id)s\t%(duration)s\t%(height)s\t%(vcodec)s\t%(acodec)s\t%(fps)s\t%(availability)s\t%(is_live)s\t%(live_status)s\t%(drm)s"
         ));
+    let selector = request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT);
+    let audio_first = is_replay && download_format(request) != selector;
+    if audio_first {
+        // What is about to be downloaded, so the progress of a small audio that
+        // comes first is not shown as the progress of the whole.
+        command.arg("--print").arg(format!(
+            "before_dl:{PLAN_PREFIX}%(requested_formats.:.format_id)j"
+        ));
+    }
     if is_replay {
         command.arg("--keep-video").arg("--print").arg(format!(
             "after_move:{TRACKS_PREFIX}%(requested_formats.:.format_id)j\t%(requested_formats.:.ext)j\t%(requested_formats.:.vcodec)j\t%(requested_formats.:.acodec)j"
@@ -1624,6 +1634,7 @@ fn download_with_yt_dlp(
             &reader_output,
             &reader_meta,
             &reader_tracks,
+            audio_first,
         )
     });
     let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_DIAGNOSTIC_BYTES));
@@ -1832,6 +1843,7 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_download_output(
     stdout: impl Read,
     job_id: DownloadJobId,
@@ -1840,14 +1852,31 @@ fn read_download_output(
     output_path: &Mutex<Option<PathBuf>>,
     print_meta: &Mutex<Option<DownloadPrintMeta>>,
     track_spec: &Mutex<Option<DownloadTrackSpec>>,
+    audio_first: bool,
 ) -> io::Result<()> {
     let mut last_downloaded_bytes = 0;
+    // `yt-dlp` reports each file by itself. The audio of a pair that comes first is a
+    // hundredth of the download: shown as a percentage it would run to 100 and fall
+    // back to 1 when the video starts. Until then the progress has no total.
+    let mut in_leading_audio = false;
     for line in BufReader::new(stdout).split(b'\n') {
         // An odd byte in a line for information must not fail a finished download.
         let line = line?;
         let line = String::from_utf8_lossy(&line);
         let line = line.trim_end_matches('\r');
-        if let Some(mut progress) = parse_progress_line(job_id, line) {
+        if audio_first && let Some(plan) = line.strip_prefix(PLAN_PREFIX) {
+            in_leading_audio =
+                serde_json::from_str::<Vec<String>>(plan).is_ok_and(|formats| formats.len() == 2);
+        } else if let Some(mut progress) = parse_progress_line(job_id, line) {
+            if in_leading_audio {
+                if progress.downloaded_bytes < last_downloaded_bytes {
+                    // The count starts again: the video has begun.
+                    in_leading_audio = false;
+                    last_downloaded_bytes = 0;
+                } else {
+                    progress.total_bytes = None;
+                }
+            }
             last_downloaded_bytes = last_downloaded_bytes.max(progress.downloaded_bytes);
             progress.downloaded_bytes = last_downloaded_bytes;
             push_event(events, notify, MediaDownloadEvent::Progress(progress));
@@ -2254,6 +2283,7 @@ mod output_tests {
             &output,
             &meta,
             &Mutex::new(None),
+            false,
         )
         .expect("the download is finished");
         assert_eq!(
@@ -2261,6 +2291,57 @@ mod output_tests {
             Some(Path::new("/stage/media.mkv"))
         );
         assert_eq!(meta.into_inner().unwrap().unwrap().video_height, Some(1080));
+    }
+
+    /// The percentages shown while `yt-dlp` says this.
+    fn percentages(said: &str, audio_first: bool) -> Vec<u8> {
+        let notify: Notify = Arc::new(|| {});
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        read_download_output(
+            said.as_bytes(),
+            DownloadJobId(7),
+            &events,
+            &notify,
+            &Mutex::new(None),
+            &Mutex::new(None),
+            &Mutex::new(None),
+            audio_first,
+        )
+        .expect("the output is read");
+        let events = events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                MediaDownloadEvent::Progress(progress) => progress.percent(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_percentage_of_a_replay_whose_audio_comes_first_never_falls_back() {
+        // A five megabyte audio, then a five hundred megabyte video.
+        let mut said = String::from("OKP-PLAN\t[\"251\", \"401\"]\n");
+        for megabytes in [0, 2, 5] {
+            said.push_str(&format!(
+                "OKP-PROGRESS\t{}\t5000000\tNA\n",
+                megabytes * 1_000_000
+            ));
+        }
+        for megabytes in [0, 5, 250, 500] {
+            said.push_str(&format!(
+                "OKP-PROGRESS\t{}\t500000000\tNA\n",
+                megabytes * 1_000_000
+            ));
+        }
+        let shown = percentages(&said, true);
+        assert_eq!(shown, vec![0, 1, 50, 100], "the video alone is counted");
+
+        // A download that is one file has its percentage from the start.
+        let single = said.replace("[\"251\", \"401\"]", "NA");
+        assert_eq!(percentages(&single, true)[..3], [0, 40, 100]);
+        // A saved video comes video first and is counted as before.
+        assert_eq!(percentages(&said, false)[..3], [0, 40, 100]);
     }
 }
 

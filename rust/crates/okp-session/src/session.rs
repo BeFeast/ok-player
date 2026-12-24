@@ -3196,6 +3196,18 @@ impl State {
         // them (a loaded file's tracks are already there).
         let events = engine.take_events();
         let mut observation = engine.observe();
+        // The engine names an untitled external track after its file. For the audio
+        // of a partial copy that is the cache's own file name: the menu shows the
+        // language or the track number instead.
+        if let Some(partial) = self.playing_partial()
+            && let Some(audio) = partial.audio.to_str()
+        {
+            for track in &mut observation.tracks {
+                if track.external_filename.as_deref() == Some(audio) {
+                    track.title = None;
+                }
+            }
+        }
         if self.audio.observe(
             std::mem::take(&mut observation.audio_output),
             observation.audio_delay,
@@ -16114,6 +16126,44 @@ exit 1
             assert_eq!(source.local_path, None);
             assert!(source.stream.is_none(), "the page is not a stream to cut");
             assert_eq!(source.refusal, Some(PARTIAL_COPY_CLIP_REFUSAL));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn the_audio_of_a_partial_copy_is_not_named_after_the_cache_file() {
+            let root = TestDir::new();
+            let url = "http://127.0.0.1:9/long.mp4";
+            let (session, handle, growing, _, _) = partial_replay_session(&root, url);
+            let audio = growing.with_file_name("media.f251.webm");
+            let track = |id, title: &str, file: Option<&Path>| okp_mpv::Track {
+                id,
+                kind: okp_mpv::TrackKind::Audio,
+                selected: id == 1,
+                external: file.is_some(),
+                external_filename: file.map(|file| file.to_string_lossy().into_owned()),
+                default: false,
+                title: Some(title.to_owned()),
+                lang: None,
+                codec: Some("opus".to_owned()),
+                audio_channels: Some(2),
+            };
+            handle.publish(
+                |obs| {
+                    obs.tracks = vec![
+                        track(1, "media.f251.webm", Some(&audio)),
+                        track(2, "Commentary", None),
+                    ];
+                },
+                vec![],
+            );
+            assert!(wait_for(|| session.snapshot().tracks.len() == 2));
+            let titles: Vec<Option<String>> = session
+                .snapshot()
+                .tracks
+                .into_iter()
+                .map(|track| track.title)
+                .collect();
+            assert_eq!(titles, vec![None, Some("Commentary".to_owned())]);
         }
 
         #[cfg(unix)]
