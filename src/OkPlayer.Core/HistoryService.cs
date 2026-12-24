@@ -163,31 +163,37 @@ public sealed class HistoryService
     private bool CatchUp(int retries, out bool unsaved)
     {
         unsaved = false;
-        bool late;
+        bool late, more = false;
         lock (_disk)
         {
             if (_file is null || (_caughtUp && !_file.Unread))
                 return true;
             late = _caughtUp;
             _caughtUp = true;
-            Dictionary<string, FileRecord>? stored = null;
-            if (!_file.Read(text => stored = FromStored(
-                    JsonSerializer.Deserialize<Dictionary<string, FileRecord>>(text, JsonOpts) ?? throw new JsonException()),
-                    retries))
+            // The entries are put together while the file is being read: whatever goes wrong there counts as a damaged
+            // file, which is copied before anything is written.
+            if (!_file.Read(text =>
+                {
+                    var stored = FromStored(
+                        JsonSerializer.Deserialize<Dictionary<string, FileRecord>>(text, JsonOpts) ?? throw new JsonException());
+                    lock (_lock)
+                    {
+                        var both = new Dictionary<string, FileRecord>(_records, KeyComparer.Instance);
+                        foreach (var (path, record) in stored)
+                            both[path] = both.TryGetValue(path, out var recorded) ? Joining(recorded, record) : record;
+                        more = _records.Count > 0;
+                        if (late)
+                            foreach (string path in Stale(both, _keepDays))
+                                more |= both.Remove(path);
+                        _records = both;
+                    }
+                }, retries))
             {
                 _busyNotice |= !late;
                 return false;
             }
             _damagedNotice |= _file.Damaged;
-            lock (_lock)
-            {
-                unsaved = _records.Count > 0;
-                foreach (var (path, record) in stored ?? [])
-                    _records[path] = _records.TryGetValue(path, out var recorded) ? AfterReading(recorded, record) : record;
-                if (late)
-                    foreach (string path in Stale(_keepDays))
-                        unsaved |= _records.Remove(path);
-            }
+            unsaved = more || (_file.Damaged && _records.Count > 0);
         }
         if (late)
             Changed?.Invoke();
@@ -210,6 +216,9 @@ public sealed class HistoryService
         if (unsaved)
             Save();
     }
+
+    /// <summary>Test seam: how two records of one file are put together after a late reading.</summary>
+    internal Func<FileRecord, FileRecord, FileRecord> Joining { get; set; } = AfterReading;
 
     /// <summary>One record out of what was written down while the file could not be read, and what was in it. A film
     /// that had been finished and was started again meanwhile is no longer finished; otherwise the furthest place
@@ -272,7 +281,9 @@ public sealed class HistoryService
             return _removedWhilePlaying.Contains(Key(path));
     }
 
-    private bool Records(string path) => !Private && IsTrackable(path) && !IsRemoved(path);
+    /// <summary>Whether what is watched of this may be written down: here, and in the YouTube lists. Not in a private
+    /// session, and not after it was removed while it played.</summary>
+    public bool Records(string path) => !Private && IsTrackable(path) && !IsRemoved(path);
 
     public FileRecord? Get(string path)
     {
@@ -325,6 +336,7 @@ public sealed class HistoryService
                 continue;
             record.Bookmarks ??= new();
             record.UserChapters ??= new();
+            record.UserChapters.RemoveAll(chapter => chapter is null);
             records.TryAdd(Key(key), record);
         }
         return records;
@@ -603,10 +615,13 @@ public sealed class HistoryService
             return HistoryEditResult.NotSaved;
         List<KeyValuePair<string, FileRecord>> removed;
         List<string> names;
+        List<string>? playing = null; // every name of what plays, when that is among them
         lock (_lock)
         {
             removed = _records.Where(kv => goes(kv.Key, kv.Value)).ToList();
             names = removed.SelectMany(kv => Names(kv.Key)).ToList();
+            if (byViewer && _playing is not null)
+                playing = removed.Select(kv => Names(kv.Key)).FirstOrDefault(of => of.Contains(_playing, KeyComparer.Instance));
             foreach (var (path, _) in removed)
                 _records.Remove(path);
         }
@@ -624,8 +639,8 @@ public sealed class HistoryService
         {
             foreach (var (path, _) in removed)
                 _alsoKnownAs.Remove(path);
-            if (byViewer && _playing is not null && names.Contains(_playing, KeyComparer.Instance))
-                _removedWhilePlaying.UnionWith(names);
+            if (playing is not null)
+                _removedWhilePlaying.UnionWith(playing);
         }
         DeleteUnusedPosters();
         if (byViewer)
@@ -766,20 +781,20 @@ public sealed class HistoryService
             return 0;
         HashSet<string> stale;
         lock (_lock)
-            stale = Stale(days);
+            stale = Stale(_records, days);
         if (stale.Count == 0)
             return 0;
         RemoveWhere((path, _) => stale.Contains(path), byViewer: false, out int removed);
         return removed;
     }
 
-    private HashSet<string> Stale(int days)
+    private static HashSet<string> Stale(Dictionary<string, FileRecord> records, int days)
     {
         var stale = new HashSet<string>(KeyComparer.Instance);
         if (days <= 0)
             return stale;
         DateTime cutoff = DateTime.UtcNow.AddDays(-days);
-        foreach (var (path, record) in _records)
+        foreach (var (path, record) in records)
             if (DateTime.TryParse(record.LastOpenedUtc, null, System.Globalization.DateTimeStyles.RoundtripKind, out var t)
                 && t < cutoff)
                 stale.Add(path);

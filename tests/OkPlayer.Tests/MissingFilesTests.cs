@@ -182,7 +182,7 @@ public sealed class HistoryMissingTests : IDisposable
     /// open, elsewhere because its temporary file is a folder.</summary>
     private IDisposable BlockSaving()
     {
-        Directory.CreateDirectory(JsonPath + ".tmp");
+        Directory.CreateDirectory(ViewerFile.Staged(JsonPath));
         return new FileStream(JsonPath, FileMode.Open, FileAccess.Read, FileShare.Read);
     }
 

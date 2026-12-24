@@ -24,8 +24,8 @@ public sealed class HistorySafetyTests : IDisposable
     private FileStream Lock() => new(JsonPath, FileMode.Open, FileAccess.Read, FileShare.None);
 
     /// <summary>Nothing can be written: the temporary file is a folder.</summary>
-    private void BlockSaving() => Directory.CreateDirectory(JsonPath + ".tmp");
-    private void AllowSaving() => Directory.Delete(JsonPath + ".tmp");
+    private void BlockSaving() => Directory.CreateDirectory(ViewerFile.Staged(JsonPath));
+    private void AllowSaving() => Directory.Delete(ViewerFile.Staged(JsonPath));
 
     private string[] Copies() => Directory.GetFiles(_dir, "history.json.unreadable-*").Order().ToArray();
 
@@ -156,6 +156,51 @@ public sealed class HistorySafetyTests : IDisposable
         Assert.Equal(Film, New().All().Single().Path);
     }
 
+    [Fact]
+    public void AnEmptyChapterInTheFile_DoesNotStopTheRestFromComingBack()
+    {
+        File.WriteAllText(JsonPath, """
+            {"C:\\media\\film.mkv": {"Position": 3000, "Duration": 6000, "UserChapters": [null, {"Time": 40, "Title": "Mark"}]},
+             "C:\\media\\other.mkv": {"Position": 100, "Duration": 6000}}
+            """);
+        HistoryService h;
+        using (Lock())
+        {
+            h = New();
+            h.Record(Film, 20, 6000);
+            h.AddUserChapter(Film, 60, "Later");
+        }
+        h.Record(Video, 700, 3600);
+
+        var later = New();
+        Assert.Equal(new[] { Film, Other, Video }.Order(), later.All().Select(x => x.Path).Order());
+        Assert.Equal(3000, later.Get(Film)!.Position);
+        Assert.Equal(new[] { "Mark", "Later" }, later.GetUserChapters(Film).Select(c => c.Title));
+    }
+
+    [Fact]
+    public void WhatCannotBePutTogether_IsCopiedBeforeAnythingIsWritten()
+    {
+        Seed();
+        string before = File.ReadAllText(JsonPath);
+        HistoryService h;
+        using (Lock())
+        {
+            h = New();
+            h.Record(Film, 20, 6000);
+            h.Record(Other, 30, 6000);
+        }
+        int joined = 0;
+        h.Joining = (recorded, stored) => ++joined == 2 ? throw new InvalidOperationException() : stored;
+
+        h.Record(Video, 700, 3600);
+
+        Assert.Equal(before, File.ReadAllText(Assert.Single(Copies())));
+        Assert.Contains("damaged", h.TakeNotice());
+        // All of what was recorded here, and nothing half put together.
+        Assert.Equal((20, 30, 700), (New().Get(Film)!.Position, New().Get(Other)!.Position, New().Get(Video)!.Position));
+    }
+
     // ---- a damaged file ----
 
     [Theory]
@@ -191,6 +236,16 @@ public sealed class HistorySafetyTests : IDisposable
         ViewerFile.KeepCopy(JsonPath, 5);
         Assert.Equal(new[] { "first", "second", "third" }, Copies().Select(File.ReadAllText));
         Assert.EndsWith(".unreadable-5-2", Copies()[2]);
+    }
+
+    [Fact]
+    public void ADamagedFileThatCannotBeCopied_IsNotTakenForAMissingOne()
+    {
+        Directory.CreateDirectory(JsonPath); // there, but File.Exists says no, as it does when it may not look
+        Exception? refused = Record.Exception(() => ViewerFile.KeepCopy(JsonPath, 5));
+        Assert.True(refused is IOException or UnauthorizedAccessException, $"{refused}");
+        ViewerFile.KeepCopy(Path.Combine(_dir, "none.json"), 5); // nothing there, nothing to keep
+        Assert.Empty(Copies());
     }
 
     [Fact]
@@ -295,6 +350,41 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task RemovingMissingFiles_HoldsOnlyForTheOneThatPlays()
+    {
+        Seed();
+        var h = new HistoryService(JsonPath, new MissingFiles(_ => FileAvailability.Missing));
+        h.Opened(Film, byViewer: true);
+        Assert.Equal(HistoryEditResult.Done, await h.RemoveMissingAsync([Film, Other]));
+
+        h.Record(Film, 100, 6000);
+        h.Opened(Other, byViewer: false); // its drive is back, and the queue comes to it
+        h.Record(Other, 10, 6000);
+        Assert.Equal(Other, New().All().Single().Path);
+    }
+
+    [Fact]
+    public void TheYouTubeLists_AreToldOnlyOfWhatHistoryKeeps()
+    {
+        const string opened = "https://youtu.be/abcdefghijk";
+        var h = New();
+        h.Opened(opened, byViewer: true);
+        h.Record(opened, 700, 3600);
+        Assert.True(h.Records(Video));
+        h.Remove(Video);
+        Assert.False(h.Records(Video));
+        h.Opened(opened, byViewer: false);
+        Assert.False(h.Records(Video));
+        h.Opened(opened, byViewer: true);
+        Assert.True(h.Records(Video));
+        h.Clear();
+        Assert.False(h.Records(Video));
+        h.Opened(opened, byViewer: true);
+        h.Private = true;
+        Assert.False(h.Records(Video));
+    }
+
+    [Fact]
     public void APictureThatComesLate_DoesNotBringARemovedEntryBack()
     {
         Seed();
@@ -394,6 +484,14 @@ public sealed class HistorySafetyTests : IDisposable
     [InlineData(90, "keeping last 90 days")]
     [InlineData(365, "keeping last 365 days")]
     public void TheRetentionShown_IsTheOneSet(int days, string label) => Assert.Equal(label, HistoryFormat.RetentionLabel(days));
+
+    [Theory]
+    [InlineData(false, 0, 0, "Not saved: the settings file can't be written right now. Nothing was removed")]
+    [InlineData(true, 0, 0, "History kept forever")]
+    [InlineData(true, 30, 0, "Retention updated")]
+    [InlineData(true, 30, 1, "Removed 1 older item")]
+    public void SettingsSay_WhatBecameOfTheChoice(bool saved, int days, int pruned, string label) =>
+        Assert.Equal(label, HistoryFormat.RetentionChangeLabel(saved, days, pruned));
 
     [Fact]
     public void ThePages_SayWhatIsWrittenDown()
