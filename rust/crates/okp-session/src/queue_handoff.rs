@@ -262,6 +262,26 @@ mod tests {
     }
 
     #[test]
+    fn a_playlist_file_that_leads_through_the_folder_above_comes_back() {
+        let profile = Profile::new();
+        let lists = profile.dir.path().join("lists");
+        fs::create_dir(&lists).unwrap();
+        let file = lists.join("album.m3u");
+        fs::write(&file, "#EXTM3U\n../a.mkv\n../b.mkv\n../gone/d.mkv\n").unwrap();
+        let items = crate::playlist::read_m3u(&file).unwrap();
+        let playlist = Playlist::from_items(items.clone(), Some(&items[1]), false).into();
+        profile.quit(&playlist, |_| {});
+
+        let queue = read(&mut profile.started(false, false, true)).expect("the saved queue");
+        assert_eq!(queue.index, 1);
+        assert_eq!(
+            queue.entries,
+            ["a.mkv", "b.mkv", "gone/d.mkv"]
+                .map(|name| queue_resume::Entry::Local(profile.dir.path().join(name)))
+        );
+    }
+
+    #[test]
     fn a_private_a_switched_off_and_a_closed_player_leave_nothing() {
         let profile = Profile::new();
         let queue = profile.queue();

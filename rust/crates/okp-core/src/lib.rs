@@ -63,6 +63,7 @@ pub mod open_trace;
 pub mod osc_overflow;
 pub mod osc_visibility;
 pub mod package_version;
+pub mod parent_steps;
 pub mod playback_failure;
 pub mod player;
 pub mod player_commands;

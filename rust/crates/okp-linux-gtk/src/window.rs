@@ -69,42 +69,15 @@ pub(crate) fn file_uri_path(text: &str) -> Option<PathBuf> {
     gtk::gio::File::for_uri(text).path()
 }
 
+/// A file named with `..` would have other History entries than the same file opened elsewhere.
 pub(crate) fn launch_path_arg(arg: std::ffi::OsString, cwd: Option<&Path>) -> PathBuf {
     let path = PathBuf::from(arg);
     if path.is_relative()
         && let Some(cwd) = cwd
     {
-        return without_parent_steps(cwd.join(path));
+        return okp_core::parent_steps::without_parent_steps(cwd.join(path));
     }
-    without_parent_steps(path)
-}
-
-/// The same file named without `..`. A queue whose files are named with it is not kept for the
-/// next start, and its History entries are not those of the same files opened elsewhere.
-fn without_parent_steps(path: PathBuf) -> PathBuf {
-    use std::path::Component;
-    let parts: Vec<_> = path.components().collect();
-    let Some(last) = parts.iter().rposition(|part| *part == Component::ParentDir) else {
-        return path;
-    };
-    let (steps, rest) = parts.split_at(last + 1);
-    let Ok(real) = steps.iter().collect::<PathBuf>().canonicalize() else {
-        return path;
-    };
-    let mut plain = PathBuf::new();
-    for part in steps {
-        if *part == Component::ParentDir {
-            plain.pop();
-        } else {
-            plain.push(part);
-        }
-    }
-    // After a symbolic link `..` leads elsewhere than the text says.
-    if !plain.canonicalize().is_ok_and(|plain| plain == real) {
-        plain = real;
-    }
-    plain.extend(rest);
-    plain
+    okp_core::parent_steps::without_parent_steps(path)
 }
 
 pub(crate) fn add_launch_path_arg(launch: &mut LaunchArgs, path: PathBuf) {
