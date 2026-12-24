@@ -38,6 +38,38 @@ pub const fn project(has_media: bool, surface_suppressed: bool, revealed: bool) 
     }
 }
 
+/// Tells a hand on the pointer from a pointer that merely rests over the window.
+///
+/// A toolkit repeats the motion event with unchanged coordinates whenever the
+/// layout under a resting pointer changes, which during playback is about every
+/// clock tick. Counting those as activity restarts the hide delay forever.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PointerActivity {
+    last: Option<(f64, f64)>,
+}
+
+impl PointerActivity {
+    /// Distance from the last counted position that counts as a movement.
+    const MIN_TRAVEL: f64 = 1.0;
+
+    /// Whether a motion event at this position is activity. A held button always
+    /// is: the controls must not disappear in the middle of a drag.
+    pub fn moved(&mut self, x: f64, y: f64, button_held: bool) -> bool {
+        let travelled = self
+            .last
+            .is_none_or(|(last_x, last_y)| (x - last_x).hypot(y - last_y) >= Self::MIN_TRAVEL);
+        if travelled {
+            self.last = Some((x, y));
+        }
+        travelled || button_held
+    }
+
+    /// The pointer left the window; its next position is activity wherever it is.
+    pub fn left(&mut self) {
+        self.last = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +118,39 @@ mod tests {
     #[test]
     fn compact_mode_suppresses_the_standard_osc_even_with_media() {
         assert_eq!(project(true, true, true), OscVisibility::HIDDEN);
+    }
+
+    #[test]
+    fn repeated_motion_at_one_place_is_not_activity() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(900.0, 994.0, false), "the first position");
+        for _ in 0..100 {
+            assert!(!pointer.moved(900.0, 994.0, false));
+        }
+        assert!(pointer.moved(901.0, 994.0, false), "one pixel of travel");
+    }
+
+    #[test]
+    fn slow_travel_adds_up_to_activity() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(10.0, 10.0, false));
+        assert!(!pointer.moved(10.5, 10.0, false));
+        assert!(pointer.moved(11.0, 10.0, false));
+    }
+
+    #[test]
+    fn a_held_button_is_activity_without_travel() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(10.0, 10.0, true));
+        assert!(pointer.moved(10.0, 10.0, true));
+        assert!(!pointer.moved(10.0, 10.0, false));
+    }
+
+    #[test]
+    fn coming_back_to_the_same_place_is_activity() {
+        let mut pointer = PointerActivity::default();
+        assert!(pointer.moved(10.0, 10.0, false));
+        pointer.left();
+        assert!(pointer.moved(10.0, 10.0, false));
     }
 }

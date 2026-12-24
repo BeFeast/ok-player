@@ -6,6 +6,7 @@ use okp_test_fixtures::unique_temp_dir;
 
 mod first_minutes;
 mod karaoke;
+mod resting_pointer;
 mod seek_hover_storyboard;
 mod stream_refusal;
 mod youtube_media_info;
