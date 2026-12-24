@@ -173,7 +173,8 @@ the pairing. Both sides have this in the crate `okp-pairing`, with a C interface
 
 KE2 already tells the phone whether the code was right, so the player takes an
 attempt away before it sends KE2, and there are five. A malformed KE1 costs one as
-well. After the fifth KE2 the player waits only for its KE3.
+well: 400 `bad_request` with `attempts_left`. After the fifth KE2 the player waits
+only for its KE3. A sixth login ends the pairing: 410 `pairing_expired`.
 
 **3. Finish.** The phone checks KE2.
 
@@ -192,7 +193,9 @@ well. After the fifth KE2 the player waits only for its KE3.
   that fails it cancels instead. Then `POST /v2/pair/finish`
   `{"pairing_id":"…","ke3":"<b64 of 64 bytes>"}` → 200 `{"player":{…info…}}`.
 
-KE3 answers the last KE2 and works once. The player stores the phone only now, and
+KE3 answers the last KE2 and works once. A wrong one (403 `wrong_code`), a malformed
+one (400 `bad_request`) and a further login each spend that KE2, so the phone then
+logs in again if `attempts_left` in the error allows it. The player stores the phone only now, and
 the phone's earlier key or token stops working. The new record replaces the older
 one on the phone after this 200, or after a signed `info` with `"paired":true`. So
 a lost reply costs nothing: after a restart a phone with a pending record first

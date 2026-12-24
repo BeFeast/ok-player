@@ -2,7 +2,7 @@
 //! request that came over TLS, those of version 1 to any other.
 use super::catalogue::{Known, Node, no_picture};
 use super::http::{ApiError, Reply, Request};
-use super::pairing::{ConfirmError, StartError, random_bytes};
+use super::pairing::{Offer, Pairing, StartError, StepError};
 use super::player::{current_picture, wait_for};
 use super::server::Shared;
 use super::signed::Signature;
@@ -11,11 +11,14 @@ use super::{
     net, pairing,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use okp_pairing::{Exchange, PairingCode, PlayerPairing};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Cursor, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Far longer than any item, and small enough for exact seconds.
@@ -34,7 +37,7 @@ pub(super) fn phone(shared: &Shared, request: &Request) -> Result<Option<String>
         return Ok(None);
     };
     let player = shared.profile.player_id();
-    let certificate = &shared.profile.identity().fingerprint;
+    let certificate = shared.profile.identity().fingerprint;
     let phone = shared
         .profile
         .verify(signature.phone, request.secure, |key| {
@@ -77,9 +80,13 @@ pub(super) fn handle(
     match request.path.as_str() {
         "/v1/info" => {
             only(request, "GET")?;
-            return Ok(Reply::Json(200, info(shared, phone.is_some(), request.secure)));
+            return Ok(Reply::Json(
+                200,
+                info(shared, phone.is_some(), request.secure),
+            ));
         }
-        "/v1/pair" | "/v1/pair/confirm" | "/v1/pair/cancel" if request.secure => {
+        // Its code would cross the network, so no player shows one any more.
+        "/v1/pair" | "/v1/pair/confirm" | "/v1/pair/cancel" => {
             only(request, "POST")?;
             return Err(ApiError::new(
                 403,
@@ -87,21 +94,23 @@ pub(super) fn handle(
                 "Update OK Player Remote on this phone, then pair again.",
             ));
         }
-        "/v1/pair" => {
+        path if path.starts_with("/v2/") && !request.secure => return Err(unknown()),
+        "/v2/pair" => {
             only(request, "POST")?;
-            return pair(shared, body(request)?);
+            return pair(shared, request);
         }
-        "/v1/pair/confirm" => {
+        "/v2/pair/login" => {
             only(request, "POST")?;
-            return confirm(shared, &body(request)?);
+            return login(shared, &body(request)?);
         }
-        "/v1/pair/cancel" => {
+        "/v2/pair/finish" => {
+            only(request, "POST")?;
+            return finish(shared, &body(request)?);
+        }
+        "/v2/pair/cancel" => {
             only(request, "POST")?;
             let body: CancelBody = body(request)?;
-            let now = shared.now();
-            if shared.pairing().cancel(&body.pairing_id, now) {
-                shared.host.hide_pairing(&body.pairing_id);
-            }
+            cancel(shared, &body.pairing_id);
             // Also for one that is already gone: the phone wanted it gone.
             return Ok(Reply::Json(200, json!({})));
         }
@@ -204,7 +213,7 @@ fn info(shared: &Shared, paired: bool, secure: bool) -> Value {
     if secure {
         info["protocol"] = SECURE_PROTOCOL_VERSION.into();
         info["auth"] = json!(["opaque"]);
-        info["fingerprint"] = shared.profile.identity().fingerprint.as_str().into();
+        info["fingerprint"] = shared.profile.identity().fingerprint.to_string().into();
     } else {
         info["protocol"] = PROTOCOL_VERSION.into();
         info["auth"] = json!(["code"]);
@@ -231,49 +240,96 @@ struct PairBody {
     client_id: Uuid,
     #[serde(default)]
     client_name: String,
-    #[serde(default)]
-    method: Option<String>,
 }
 
-fn pair(shared: &Shared, body: PairBody) -> Result<Reply, ApiError> {
-    if body.method.is_some_and(|method| method != "code") {
-        return Err(ApiError::bad_request());
-    }
-    let name = display_name(&body.client_name);
-    let now = shared.now();
-    let (prompt, replaced) = {
-        let mut pairing = shared.pairing();
-        let (active, replaced) = pairing
-            .start(&body.client_id.to_string(), &name, now)
-            .map_err(|error| match error {
-                StartError::Busy => ApiError::new(
-                    409,
-                    "pairing_busy",
-                    "Another phone is pairing with this player. Try again in a minute.",
-                ),
-                StartError::Locked { retry_after } => ApiError {
-                    retry_after: Some(retry_after),
-                    ..ApiError::new(
-                        429,
-                        "pairing_locked",
-                        "Too many attempts to pair. Try again later.",
-                    )
-                },
-            })?;
-        let prompt = PairingPrompt {
-            pairing_id: active.id.clone(),
-            client_name: active.client_name.clone(),
-            code: active.code.clone(),
-            expires_in: pairing::LIFETIME.as_secs(),
-        };
-        (prompt, replaced)
+fn pair(shared: &Shared, request: &Request) -> Result<Reply, ApiError> {
+    let body: PairBody = body(request)?;
+    let client_id = body.client_id.to_string();
+    // Nothing is made for a phone that has to wait anyway.
+    shared
+        .pairing()
+        .free(&client_id, shared.now())
+        .map_err(not_now)?;
+    // Everything that needs randomness comes before the pairing begins. Without
+    // any this panics, and the player goes on as if nobody had asked.
+    let id = Uuid::new_v4().to_string();
+    let code = PairingCode::generate();
+    let player_id = shared.profile.player_id();
+    let expires_in = pairing::LIFETIME.as_secs();
+    let reply = json!({
+        "pairing_id": id,
+        "expires_in": expires_in,
+        "player": {"id":player_id,"name":shared.host.player().name},
+    });
+    // Both sides hash these bytes, so exactly they are sent.
+    let reply = reply.to_string().into_bytes();
+    let exchange = Exchange {
+        client_id: &client_id,
+        player_id: &player_id,
+        certificate: shared.profile.identity().fingerprint,
+        request: &request.body,
+        response: &reply,
     };
-    if let Some(old) = replaced {
-        shared.host.hide_pairing(&old);
+    let player =
+        PlayerPairing::start(&code, &id, &exchange).map_err(|_| ApiError::bad_request())?;
+    let client_name = display_name(&body.client_name);
+    let offer = Offer {
+        id: id.clone(),
+        client_id,
+        client_name: client_name.clone(),
+        player,
+    };
+    let replaced = shared
+        .pairing()
+        .start(offer, shared.now())
+        .map_err(not_now)?;
+    let prompt = PairingPrompt {
+        pairing_id: id.clone(),
+        client_name,
+        code: code.as_str().to_owned(),
+        expires_in,
+    };
+    or_cancel(shared, &id, || {
+        if let Some(old) = replaced {
+            shared.host.hide_pairing(&old);
+        }
+        shared.host.show_pairing(prompt);
+    });
+    Ok(Reply::Written(202, reply))
+}
+
+fn not_now(error: StartError) -> ApiError {
+    match error {
+        StartError::Busy => ApiError::new(
+            409,
+            "pairing_busy",
+            "Another phone is pairing with this player. Try again in a minute.",
+        ),
+        StartError::Locked { retry_after } => ApiError {
+            retry_after: Some(retry_after),
+            ..ApiError::new(
+                429,
+                "pairing_locked",
+                "Too many attempts to pair. Try again later.",
+            )
+        },
     }
-    let reply = json!({"pairing_id":prompt.pairing_id,"expires_in":prompt.expires_in});
-    shared.host.show_pairing(prompt);
-    Ok(Reply::Json(202, reply))
+}
+
+/// A panic in the middle ends only this connection. Its pairing must not stay
+/// behind and keep every other phone waiting.
+fn or_cancel<T>(shared: &Shared, id: &str, work: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        cancel(shared, id);
+        resume_unwind(panic)
+    })
+}
+
+fn cancel(shared: &Shared, id: &str) {
+    let now = shared.now();
+    if shared.pairing().cancel(id, now) {
+        shared.host.hide_pairing(id);
+    }
 }
 
 /// The name appears on the player's screen next to the code.
@@ -300,40 +356,36 @@ struct CancelBody {
     pairing_id: String,
 }
 
+/// A message that is missing counts like one that is broken.
 #[derive(Deserialize)]
-struct ConfirmBody {
+struct LoginBody {
     pairing_id: String,
-    code: String,
+    #[serde(default)]
+    ke1: String,
 }
 
-fn confirm(shared: &Shared, body: &ConfirmBody) -> Result<Reply, ApiError> {
-    let now = shared.now();
-    let confirmed = shared.pairing().confirm(&body.pairing_id, &body.code, now);
-    let phone = match confirmed {
-        Ok(phone) => phone,
-        Err(ConfirmError::Expired) => {
-            shared.host.hide_pairing(&body.pairing_id);
-            return Err(ApiError::new(
-                410,
-                "pairing_expired",
-                "This code is no longer valid. Start pairing again.",
-            ));
-        }
-        Err(ConfirmError::WrongCode { attempts_left }) => {
-            if attempts_left == 0 {
-                shared.host.hide_pairing(&body.pairing_id);
-            }
-            return Err(ApiError {
-                attempts_left: Some(attempts_left),
-                ..ApiError::new(403, "wrong_code", "That is not the code on the player.")
-            });
-        }
-    };
-    shared.host.hide_pairing(&phone.id);
-    let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>());
+#[derive(Deserialize)]
+struct FinishBody {
+    pairing_id: String,
+    #[serde(default)]
+    ke3: String,
+}
+
+fn login(shared: &Shared, body: &LoginBody) -> Result<Reply, ApiError> {
+    let (ke2, attempts_left) = step(shared, &body.pairing_id, &body.ke1, Pairing::login)?;
+    let ke2 = URL_SAFE_NO_PAD.encode(ke2);
+    Ok(Reply::Json(
+        200,
+        json!({"ke2":ke2,"attempts_left":attempts_left}),
+    ))
+}
+
+fn finish(shared: &Shared, body: &FinishBody) -> Result<Reply, ApiError> {
+    let phone = step(shared, &body.pairing_id, &body.ke3, Pairing::finish)?;
+    shared.host.hide_pairing(&body.pairing_id);
     shared
         .profile
-        .add(&phone.client_id, &phone.client_name, &token)
+        .add_secure(&phone.client_id, &phone.client_name, &phone.key)
         .map_err(|_| {
             ApiError::new(
                 503,
@@ -341,10 +393,43 @@ fn confirm(shared: &Shared, body: &ConfirmBody) -> Result<Reply, ApiError> {
                 "The player could not save this phone. Check its disk and pair again.",
             )
         })?;
-    Ok(Reply::Json(
-        200,
-        json!({"token":token,"player":info(shared, true, false)}),
-    ))
+    Ok(Reply::Json(200, json!({"player":info(shared, true, true)})))
+}
+
+type Step<T> = fn(&mut Pairing, &str, &[u8], Duration) -> Result<T, StepError>;
+
+/// One message of the phone in a pairing that has begun.
+fn step<T>(shared: &Shared, id: &str, message: &str, step: Step<T>) -> Result<T, ApiError> {
+    // What is not base64 is no message either, and costs the same.
+    let message = URL_SAFE_NO_PAD.decode(message).unwrap_or_default();
+    let done = or_cancel(shared, id, || {
+        let now = shared.now();
+        step(&mut shared.pairing(), id, &message, now)
+    });
+    done.map_err(|error| {
+        let (attempts_left, refusal) = match error {
+            StepError::Expired => {
+                shared.host.hide_pairing(id);
+                return ApiError::new(
+                    410,
+                    "pairing_expired",
+                    "This code is no longer valid. Start pairing again.",
+                );
+            }
+            StepError::Malformed { attempts_left } => (attempts_left, ApiError::bad_request()),
+            StepError::WrongCode { attempts_left } => (
+                attempts_left,
+                ApiError::new(403, "wrong_code", "That is not the code on the player."),
+            ),
+        };
+        if attempts_left == 0 {
+            shared.host.hide_pairing(id);
+        }
+        ApiError {
+            attempts_left: Some(attempts_left),
+            ..refusal
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -491,4 +576,26 @@ fn picture(path: &Path) -> Option<Vec<u8>> {
         .encode_image(&image)
         .ok()?;
     Some(jpeg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::tests::{CLIENT, OTHER, Player};
+
+    #[test]
+    fn a_panic_in_a_pairing_leaves_the_player_and_the_place_free() {
+        let player = Player::start();
+        let shared = &player.server.shared;
+        assert_eq!(player.ask(CLIENT).status, 202);
+        let id = player.prompt().pairing_id;
+        // What a crate does that finds no randomness, with everything locked.
+        let broken: Step<()> = |_, _, _, _| panic!("no randomness");
+        let ended = catch_unwind(AssertUnwindSafe(|| step(shared, &id, "", broken)));
+        assert!(ended.is_err());
+        assert_eq!(player.hidden(), [id]);
+        // The next phone neither waits nor meets a broken lock.
+        assert_eq!(player.ask(OTHER).status, 202);
+        assert_eq!(player.confirm(&player.prompt().code).status, 200);
+    }
 }

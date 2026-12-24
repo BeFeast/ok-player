@@ -1,4 +1,4 @@
-//! The six digits over the player window while a phone pairs.
+//! The six letters over the player window while a phone pairs.
 use super::*;
 
 /// Closes its window when dropped: on success, expiry, stop or replacement.

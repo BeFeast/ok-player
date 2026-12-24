@@ -20,6 +20,7 @@ getrandom = "0.4.3"
 hmac = "0.13.0"
 image.workspace = true
 libc.workspace = true
+okp-pairing = { path = "../okp-pairing" }
 lofty = { version = "0.26.0", default-features = false }
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 roxmltree.workspace = true

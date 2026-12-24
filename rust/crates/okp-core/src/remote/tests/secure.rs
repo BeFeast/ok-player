@@ -4,6 +4,7 @@ use super::*;
 use crate::sha256sums::sha256_hex;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
+use okp_pairing::{Exchange, Fingerprint, PairingCode, PhoneFinish, PhoneLogin, SigningKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -202,6 +203,11 @@ impl Player {
         }
     }
 
+    fn know(&self, client: &str) {
+        let key = SigningKey::from_bytes(&KEY);
+        self.profile.add_secure(client, "Phone", &key).unwrap();
+    }
+
     /// A phone of version 2 controls this player.
     fn takes_the_phone(&self, nonce: &str) -> bool {
         let answer = self.send(true, &self.signed(nonce, "GET", "/v1/state"));
@@ -258,7 +264,7 @@ fn one_port_speaks_both_versions_and_info_says_which() {
 #[test]
 fn tls_keeps_every_check_in_front_of_the_routes() {
     let player = Player::start();
-    player.profile.add_secure(CLIENT, "Phone", &KEY).unwrap();
+    player.know(CLIENT);
     let auth = player.signed("nonce-nonce-0001", "GET", "/v1/state");
     let auth = auth.header();
     for (text, status, code) in [
@@ -302,14 +308,18 @@ fn each_channel_has_only_the_routes_of_its_version() {
             assert_eq!((answer.status, answer.code()), (404, "not_found".into()));
         }
     }
-    for route in ["/v1/pair", "/v1/pair/confirm"] {
-        let answer = player.raw(true, &request("POST", route, "", &ask));
-        assert_eq!(
-            (answer.status, answer.code()),
-            (403, "update_needed".into()),
-            "{route}"
-        );
+    for route in ["/v1/pair", "/v1/pair/confirm", "/v1/pair/cancel"] {
+        for secure in [true, false] {
+            let answer = player.raw(secure, &request("POST", route, "", &ask));
+            assert_eq!(
+                (answer.status, answer.code()),
+                (403, "update_needed".into()),
+                "{route} {secure}"
+            );
+        }
     }
+    let answer = player.raw(true, &request("POST", "/v2/other", "", &ask));
+    assert_eq!((answer.status, answer.code()), (404, "not_found".into()));
     assert!(player.shell.prompts.lock().unwrap().is_empty());
 }
 
@@ -341,17 +351,20 @@ fn only_tls_1_3_opens_and_no_session_is_ever_resumed() {
 fn a_version_2_signature_controls_the_player_once_and_only_over_tls() {
     let player = Player::start();
     player.at(500);
-    player.profile.add_secure(CLIENT, "Phone", &KEY).unwrap();
+    player.know(CLIENT);
     let refusal = |answer: &Answer| (answer.status, answer.code());
-    let (stale, unpaired) = (
-        (401, "stale".to_owned()),
-        (401, "unpaired".to_owned()),
-    );
+    let (stale, unpaired) = ((401, "stale".to_owned()), (401, "unpaired".to_owned()));
 
     let info = player.signed("nonce-nonce-0001", "GET", "/v1/info");
     let info = player.send(true, &info).json();
     assert_eq!(info["paired"], true);
-    assert!(info["addresses"].is_array());
+    let port = player.server.port();
+    assert_eq!(
+        info["addresses"],
+        json!([{"host":"192.168.7.9","port":port,"kind":"lan"},
+               {"host":"100.64.0.10","port":port,"kind":"overlay"}])
+    );
+    assert!(player.raw(true, INFO).json().get("addresses").is_none());
 
     let body = r#"{"id":"a","action":"volume","value":5}"#;
     let command = Signed {
@@ -401,7 +414,7 @@ fn a_stranger_and_a_paired_phone_are_refused_in_the_same_words() {
     let token = "a-token-of-version-1";
     let digest = <sha2::Sha256 as sha2::Digest>::digest(token);
     player.profile.add(CLIENT, "Old phone", token).unwrap();
-    player.profile.add_secure(OTHER, "Phone", &KEY).unwrap();
+    player.know(OTHER);
     let nobody = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c03";
     for (method, target, body) in [
         ("GET", "/v1/state", ""),
@@ -461,7 +474,7 @@ fn a_stranger_and_a_paired_phone_are_refused_in_the_same_words() {
 #[test]
 fn a_long_reply_arrives_whole_and_says_where_it_ends() {
     let player = Player::start();
-    player.profile.add_secure(CLIENT, "Phone", &KEY).unwrap();
+    player.know(CLIENT);
     let directory = tempfile::tempdir().unwrap();
     let cover = directory.path().join("cover.png");
     // Noise, which no format makes small.
@@ -556,7 +569,11 @@ fn a_private_session_does_not_even_shake_hands() {
 #[test]
 fn bytes_that_only_look_like_tls_harm_nobody() {
     let player = Player::start();
-    for start in [&b"\x16"[..], b"\x16\x03\x01\xff\xff", b"\x16GET / HTTP/1.1\r\n\r\n"] {
+    for start in [
+        &b"\x16"[..],
+        b"\x16\x03\x01\xff\xff",
+        b"\x16GET / HTTP/1.1\r\n\r\n",
+    ] {
         let mut stream = connect(player.server.port());
         stream.write_all(start).unwrap();
         let _ = stream.shutdown(Shutdown::Write);
@@ -565,6 +582,430 @@ fn bytes_that_only_look_like_tls_harm_nobody() {
         assert!(parse(&heard).is_none(), "no HTTP comes back");
     }
     assert_eq!(player.raw(true, INFO).status, 200);
+}
+
+// ---- Pairing ---------------------------------------------------------------
+
+/// What the phone keeps of the first step.
+#[derive(Clone)]
+pub(super) struct Asked {
+    client: String,
+    request: String,
+    reply: Vec<u8>,
+    certificate: String,
+}
+
+impl Asked {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.reply).unwrap()
+    }
+
+    fn id(&self) -> String {
+        self.json()["pairing_id"].as_str().unwrap().to_owned()
+    }
+
+    fn login(&self, code: &str) -> (PhoneLogin, String) {
+        let player = self.json()["player"]["id"].as_str().unwrap().to_owned();
+        let certificate = before::unhex(&self.certificate).unwrap();
+        let exchange = Exchange {
+            client_id: &self.client,
+            player_id: &player,
+            certificate: Fingerprint::from_bytes(&certificate.try_into().unwrap()),
+            request: self.request.as_bytes(),
+            response: &self.reply,
+        };
+        let code = PairingCode::parse(code).unwrap();
+        let (login, ke1) = PhoneLogin::start(&code, &exchange).unwrap();
+        (login, URL_SAFE_NO_PAD.encode(ke1))
+    }
+}
+
+fn finish(login: PhoneLogin, answer: &Answer) -> Option<PhoneFinish> {
+    let ke2 = answer.json()["ke2"].as_str().unwrap().to_owned();
+    login.finish(&URL_SAFE_NO_PAD.decode(ke2).unwrap()).ok()
+}
+
+impl Player {
+    fn tell(&self, route: &str, body: &Value) -> Answer {
+        self.raw(true, &request("POST", route, "", &body.to_string()))
+    }
+
+    pub(in crate::remote) fn ask(&self, client: &str) -> Answer {
+        let body = json!({"client_id":client,"client_name":" My\u{202e}\n phone "}).to_string();
+        let text = request("POST", "/v2/pair", "", &body);
+        let (answer, certificate) = exchange_tls(self.server.port(), &text).unwrap();
+        if answer.status == 202 {
+            *self.asked.lock().unwrap() = Some(Asked {
+                client: client.to_owned(),
+                request: body,
+                reply: answer.body.clone(),
+                certificate,
+            });
+        }
+        answer
+    }
+
+    fn asked(&self) -> Asked {
+        self.asked.lock().unwrap().clone().unwrap()
+    }
+
+    fn login(&self, asked: &Asked, ke1: &str) -> Answer {
+        self.tell(
+            "/v2/pair/login",
+            &json!({"pairing_id":asked.id(),"ke1":ke1}),
+        )
+    }
+
+    fn finish(&self, asked: &Asked, ke3: &[u8]) -> Answer {
+        let ke3 = URL_SAFE_NO_PAD.encode(ke3);
+        self.tell(
+            "/v2/pair/finish",
+            &json!({"pairing_id":asked.id(),"ke3":ke3}),
+        )
+    }
+
+    /// The user types this code. The answer to the login when it goes no further.
+    pub(in crate::remote) fn confirm(&self, code: &str) -> Answer {
+        let asked = self.asked();
+        let (login, ke1) = asked.login(code);
+        let answer = self.login(&asked, &ke1);
+        if answer.status != 200 {
+            return answer;
+        }
+        match finish(login, &answer) {
+            Some(phone) => self.finish(&asked, &phone.ke3),
+            None => answer,
+        }
+    }
+
+    fn wrong_code(&self) -> String {
+        let code = self.prompt().code;
+        let first = if code.starts_with('B') { 'C' } else { 'B' };
+        format!("{first}{}", &code[1..])
+    }
+}
+
+#[test]
+fn six_letters_pair_a_phone_and_its_older_token_stops_working() {
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    let other = player.pair(OTHER);
+    assert_eq!(player.get("/v1/state", &token).status, 200);
+
+    let answer = player.ask(CLIENT);
+    let asked = player.asked();
+    assert_eq!(
+        (answer.status, &answer.json()["expires_in"]),
+        (202, &json!(60))
+    );
+    assert_eq!(
+        answer.json()["player"],
+        json!({"id":player.profile.player_id(),"name":"Desk"})
+    );
+    let prompt = player.prompt();
+    assert_eq!(prompt.pairing_id, asked.id());
+    assert_eq!(prompt.client_name, "My phone");
+    assert_eq!(prompt.code.len(), 6);
+    let letters = "BCDFGHJKLMNPQRSTVWXZ";
+    assert!(prompt.code.chars().all(|letter| letters.contains(letter)));
+    let text = String::from_utf8(answer.body).unwrap();
+    assert!(!text.contains(&prompt.code));
+    assert!(!format!("{prompt:?}").contains(&prompt.code));
+    // Until the last step nothing has changed for the phone.
+    assert_eq!(player.get("/v1/state", &token).status, 200);
+
+    let (login, ke1) = asked.login(&prompt.code.to_lowercase());
+    let answer = player.login(&asked, &ke1);
+    assert_eq!(
+        (answer.status, &answer.json()["attempts_left"]),
+        (200, &json!(4))
+    );
+    let phone = finish(login, &answer).expect("the player knows the code");
+    assert_eq!(player.get("/v1/state", &token).status, 200);
+    let answer = player.finish(&asked, &phone.ke3);
+    assert_eq!(answer.status, 200);
+    let info = answer.json()["player"].clone();
+    assert_eq!(
+        (&info["paired"], &info["protocol"], &info["fingerprint"]),
+        (&json!(true), &json!(2), &json!(asked.certificate))
+    );
+    assert!(info["addresses"].is_array());
+    assert_eq!(player.hidden(), [prompt.pairing_id]);
+
+    // The key was never sent, and it is the one that counts now.
+    let hex: String = phone
+        .key
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sent = String::from_utf8(answer.body).unwrap();
+    assert!(!sent.contains(&hex) && !sent.contains(&URL_SAFE_NO_PAD.encode(phone.key.as_bytes())));
+    let state = Signed {
+        key: phone.key.as_bytes(),
+        ..player.signed("nonce-nonce-0001", "GET", "/v1/state")
+    };
+    assert_eq!(player.send(true, &state).status, 200);
+    assert_eq!(player.get("/v1/state", &token).code(), "unpaired");
+    assert_eq!(player.get("/v1/state", &other).status, 200);
+    let list = std::fs::read_to_string(player._directory.path().join("phones.json")).unwrap();
+    assert!(list.contains(&format!("\"okplayer-2:{hex}\"")));
+    assert_eq!(player.profile.phones().len(), 2);
+    // The last message works once, and a removed phone is out at once.
+    assert_eq!(player.finish(&asked, &phone.ke3).code(), "pairing_expired");
+    assert!(player.profile.remove(CLIENT).unwrap());
+    let late = Signed {
+        nonce: "nonce-nonce-0002",
+        ..state
+    };
+    assert_eq!(player.send(true, &late).code(), "unpaired");
+}
+
+#[test]
+fn five_guesses_are_all_even_when_the_phone_never_answers() {
+    let player = Player::start();
+    player.ask(CLIENT);
+    let asked = player.asked();
+    let code = player.prompt().code;
+    for left in (0..5).rev() {
+        // It could tell from each reply whether its code was right.
+        let (_, ke1) = asked.login(&player.wrong_code());
+        let answer = player.login(&asked, &ke1);
+        assert_eq!(
+            (answer.status, &answer.json()["attempts_left"]),
+            (200, &json!(left))
+        );
+    }
+    assert!(
+        player.hidden().is_empty(),
+        "the fifth can still be finished"
+    );
+    let answer = player.confirm(&code);
+    assert_eq!(
+        (answer.status, answer.code()),
+        (410, "pairing_expired".into())
+    );
+    assert_eq!(player.hidden(), [asked.id()]);
+    assert!(player.profile.phones().is_empty());
+}
+
+#[test]
+fn a_wrong_code_can_be_corrected_up_to_the_fifth() {
+    let player = Player::start();
+    player.ask(CLIENT);
+    for left in (1..5).rev() {
+        let answer = player.confirm(&player.wrong_code());
+        assert_eq!(answer.json()["attempts_left"], left);
+    }
+    assert_eq!(player.confirm(&player.prompt().code).status, 200);
+    assert_eq!(player.profile.phones().len(), 1);
+}
+
+#[test]
+fn the_last_message_fits_only_the_last_reply_of_its_own_pairing() {
+    let player = Player::start();
+    let refusal = |answer: &Answer| (answer.status, answer.code());
+    let wrong = (403, "wrong_code".to_owned());
+    player.ask(CLIENT);
+    let first = player.asked();
+    let code = player.prompt().code;
+    let step = |asked: &Asked, code: &str| {
+        let (login, ke1) = asked.login(code);
+        finish(login, &player.login(asked, &ke1)).unwrap().ke3
+    };
+    // Before any login, and for a reply that another one has followed.
+    assert_eq!(refusal(&player.finish(&first, &[1; 64])), wrong);
+    let old = step(&first, &code);
+    let new = step(&first, &code);
+    assert_eq!(refusal(&player.finish(&first, &old)), wrong);
+    // That one was spent on it.
+    assert_eq!(refusal(&player.finish(&first, &new)), wrong);
+    // A login that is refused takes the wait for the last message with it.
+    let new = step(&first, &code);
+    assert_eq!(player.login(&first, "AAAA").status, 400);
+    assert_eq!(refusal(&player.finish(&first, &new)), wrong);
+
+    // From one pairing to the next, of the same phone and at another player.
+    let new = step(&first, &code);
+    player.ask(CLIENT);
+    let second = player.asked();
+    step(&second, &player.prompt().code);
+    assert_eq!(refusal(&player.finish(&second, &new)), wrong);
+    assert_eq!(
+        refusal(&player.finish(&first, &new)),
+        (410, "pairing_expired".into())
+    );
+    assert!(player.profile.phones().is_empty());
+}
+
+#[test]
+fn a_broken_message_costs_what_a_good_one_does() {
+    let player = Player::start();
+    player.ask(CLIENT);
+    let asked = player.asked();
+    let id = asked.id();
+    let (_, ke1) = asked.login(&player.prompt().code);
+    let long = format!("{ke1}AAAA");
+    let bodies = [
+        json!({"pairing_id":id,"ke1":ke1[..100]}),
+        json!({"pairing_id":id,"ke1":long}),
+        json!({"pairing_id":id,"ke1":"not base64!"}),
+        json!({"pairing_id":id}),
+        json!({"pairing_id":id,"ke1":""}),
+    ];
+    // One for no pairing of this player costs nothing.
+    let other = json!({"pairing_id":"another","ke1":ke1});
+    assert_eq!(
+        player.tell("/v2/pair/login", &other).code(),
+        "pairing_expired"
+    );
+    for (left, body) in (0..5).rev().zip(bodies) {
+        let answer = player.tell("/v2/pair/login", &body);
+        assert_eq!((answer.status, answer.code()), (400, "bad_request".into()));
+        assert_eq!(answer.json()["error"]["attempts_left"], left);
+    }
+    // Nothing is left to finish, so the code goes away.
+    assert!(player.hidden().contains(&id));
+    assert_eq!(
+        player.confirm(&player.prompt().code).code(),
+        "pairing_expired"
+    );
+
+    // A broken last message spends the reply it belongs to.
+    player.ask(CLIENT);
+    let asked = player.asked();
+    let (login, ke1) = asked.login(&player.prompt().code);
+    let phone = finish(login, &player.login(&asked, &ke1)).unwrap();
+    assert_eq!(
+        player.finish(&asked, &phone.ke3[..63]).code(),
+        "bad_request"
+    );
+    assert_eq!(player.finish(&asked, &phone.ke3).code(), "wrong_code");
+    assert_eq!(player.confirm(&player.prompt().code).status, 200);
+}
+
+#[test]
+fn a_device_in_between_cannot_let_a_phone_finish() {
+    let player = Player::start();
+    player.ask(CLIENT);
+    let honest = player.asked();
+    let code = player.prompt().code;
+    let changed = |change: fn(&mut Asked)| {
+        let mut asked = honest.clone();
+        change(&mut asked);
+        asked
+    };
+    let reworded = |asked: &mut Asked, from: &str, to: &str| {
+        let text = String::from_utf8(asked.reply.clone()).unwrap();
+        assert!(text.contains(from));
+        asked.reply = text.replace(from, to).into_bytes();
+    };
+    let mut name = honest.clone();
+    reworded(&mut name, "Desk", "Disk");
+    let mut space = honest.clone();
+    reworded(&mut space, "\"expires_in\":60", "\"expires_in\": 60");
+    for asked in [
+        // It shows its own certificate and passes everything on.
+        changed(|asked| asked.certificate = sha256_hex(b"another")),
+        changed(|asked| asked.request = asked.request.replace("phone", "Phone")),
+        name,
+        space,
+    ] {
+        let (login, ke1) = asked.login(&code);
+        // The player is asked about the pairing it knows.
+        let answer = player.login(&honest, &ke1);
+        assert_eq!(answer.status, 200);
+        assert!(finish(login, &answer).is_none());
+    }
+    // The honest one still fits, so the code was right all along.
+    assert_eq!(player.confirm(&code).status, 200);
+}
+
+#[test]
+fn pairing_expires_runs_out_and_locks() {
+    let player = Player::start();
+    // Expired.
+    player.ask(CLIENT);
+    let busy = player.ask(OTHER);
+    assert_eq!((busy.status, busy.code()), (409, "pairing_busy".into()));
+    player.at(60);
+    assert_eq!(
+        player.confirm(&player.prompt().code).code(),
+        "pairing_expired"
+    );
+    // Used up.
+    assert_eq!(player.ask(OTHER).status, 202);
+    for _ in 0..5 {
+        player.confirm(&player.wrong_code());
+    }
+    assert_eq!(
+        player.confirm(&player.prompt().code).code(),
+        "pairing_expired"
+    );
+    // Cancelled on the player: the third that nobody finished.
+    assert_eq!(player.ask(CLIENT).status, 202);
+    player.server.cancel_pairing(&player.asked().id());
+    let locked = player.ask(CLIENT);
+    assert_eq!(
+        (locked.status, locked.code()),
+        (429, "pairing_locked".into())
+    );
+    assert_eq!(locked.json()["error"]["retry_after"], 60);
+    assert_eq!(player.shell.prompts.lock().unwrap().len(), 3);
+    player.at(120);
+    player.ask(CLIENT);
+    assert_eq!(player.confirm(&player.prompt().code).status, 200);
+}
+
+#[test]
+fn a_phone_can_take_back_its_request() {
+    let player = Player::start();
+    let first = player.ask(CLIENT).json();
+    let cancel = json!({"pairing_id":first["pairing_id"]});
+    let cancelled = player.tell("/v2/pair/cancel", &cancel);
+    assert_eq!((cancelled.status, cancelled.json()), (200, json!({})));
+    assert_eq!(player.hidden().len(), 1);
+    assert_eq!(
+        player.confirm(&player.prompt().code).code(),
+        "pairing_expired"
+    );
+    // Another phone does not wait, and repeating the request changes nothing.
+    assert_eq!(player.ask(OTHER).status, 202);
+    assert_eq!(player.tell("/v2/pair/cancel", &cancel).status, 200);
+    let other = json!({"pairing_id":player.asked().id()});
+    player.tell("/v2/pair/cancel", &other);
+    // Two cancelled ones count: the third locks.
+    player.ask(CLIENT);
+    player.at(60);
+    assert_eq!(player.ask(CLIENT).code(), "pairing_locked");
+}
+
+#[test]
+fn asking_to_pair_tells_nobody_which_phones_are_known() {
+    let player = Player::start();
+    player.know(CLIENT);
+    let mut answers = Vec::new();
+    for client in [CLIENT, OTHER] {
+        let mut reply = player.ask(client).json();
+        let id = json!({"pairing_id":reply["pairing_id"].take()});
+        player.tell("/v2/pair/cancel", &id);
+        answers.push(reply);
+    }
+    assert_eq!(answers[0], answers[1]);
+    // The request alone takes nothing away from the phone that is paired.
+    assert!(player.takes_the_phone("nonce-nonce-0001"));
+}
+
+#[test]
+fn a_shell_that_panics_costs_one_connection_and_no_place() {
+    let player = Player::start();
+    player.shell.broken.store(true, Ordering::Release);
+    let body = json!({"client_id":CLIENT}).to_string();
+    let text = request("POST", "/v2/pair", "", &body);
+    assert!(exchange_tls(player.server.port(), &text).is_err());
+    player.shell.broken.store(false, Ordering::Release);
+    assert_eq!(player.ask(OTHER).status, 202);
+    assert_eq!(player.confirm(&player.prompt().code).status, 200);
 }
 
 // ---- Files -----------------------------------------------------------------
@@ -613,7 +1054,7 @@ fn a_certificate_that_cannot_be_used_is_kept_aside_and_replaced() {
     let (mine, foreign) = (read(root.path()), read(other.path()));
     RemoteProfile::open(root.path())
         .unwrap()
-        .add_secure(CLIENT, "Phone", &KEY)
+        .add_secure(CLIENT, "Phone", &SigningKey::from_bytes(&KEY))
         .unwrap();
     for broken in [
         String::new(),
@@ -740,7 +1181,8 @@ fn going_back_to_today_s_player_and_forward_again_costs_no_pairing() {
     let old = fingerprint(root.path());
     let profile = RemoteProfile::open(root.path()).unwrap();
     profile.add(OTHER, "Old phone", "token").unwrap();
-    profile.add_secure(CLIENT, "Phone", &KEY).unwrap();
+    let key = SigningKey::from_bytes(&KEY);
+    profile.add_secure(CLIENT, "Phone", &key).unwrap();
     drop(profile);
 
     // Today's player reads the list, sees the old phone and writes it back.

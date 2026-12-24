@@ -1,8 +1,8 @@
 //! The player's identity and its paired phones, kept in the shell's config
 //! directory. Tokens are stored only as SHA-256 digests. The key of the player's
 //! certificate lies beside the list in its own file, see [`Identity`].
-use super::pairing::random_bytes;
 use super::tls::Identity;
+use okp_pairing::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
@@ -44,7 +44,7 @@ struct StoredPhone {
 
 impl StoredPhone {
     /// `None` for a phone of the other version, and for a damaged entry.
-    fn key(&self, secure: bool) -> Option<Vec<u8>> {
+    fn key(&self, secure: bool) -> Option<[u8; 32]> {
         match self.token_sha256.strip_prefix(SECURE_KEY) {
             Some(key) if secure => unhex(key),
             None if !secure => unhex(&self.token_sha256),
@@ -68,7 +68,7 @@ pub struct RemoteProfile {
     document: Mutex<Document>,
     identity: Identity,
     /// The key of a phone that is not in the list, which nobody knows.
-    nobody: [u8; 32],
+    nobody: SigningKey,
     _lock: ProfileLock,
 }
 
@@ -152,7 +152,7 @@ impl RemoteProfile {
             path,
             document: Mutex::new(document),
             identity,
-            nobody: random_bytes(),
+            nobody: SigningKey::random(),
             _lock: lock,
         })
     }
@@ -187,14 +187,18 @@ impl RemoteProfile {
         Ok(true)
     }
 
+    /// What a version 1 pairing left behind. No player makes such a phone any more.
+    #[cfg(test)]
     pub(super) fn add(&self, id: &str, name: &str, token: &str) -> io::Result<()> {
         self.store(id, name, digest(token))
     }
 
-    /// After a version 2 pairing, which ends with a key instead of a token.
-    #[cfg_attr(not(test), expect(dead_code, reason = "version 2 pairing calls it"))]
-    pub(super) fn add_secure(&self, id: &str, name: &str, key: &[u8; 32]) -> io::Result<()> {
-        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    pub(super) fn add_secure(&self, id: &str, name: &str, key: &SigningKey) -> io::Result<()> {
+        let hex: String = key
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         self.store(id, name, format!("{SECURE_KEY}{hex}"))
     }
 
@@ -223,7 +227,7 @@ impl RemoteProfile {
             },
             token_sha256,
         });
-        // A token that would not survive a restart is not handed out.
+        // A pairing that would not survive a restart does not count.
         save(&self.path, &next)?;
         *document = next;
         Ok(())
@@ -236,7 +240,7 @@ impl RemoteProfile {
         &self,
         id: &str,
         secure: bool,
-        signed: impl FnOnce(&[u8]) -> bool,
+        signed: impl FnOnce(&[u8; 32]) -> bool,
     ) -> Option<String> {
         let now = unix_now();
         let mut document = self.lock();
@@ -247,7 +251,11 @@ impl RemoteProfile {
                 found = stored.key(secure).map(|key| (index, key));
             }
         }
-        let accepted = signed(found.as_ref().map_or(&self.nobody, |(_, key)| key));
+        let accepted = signed(
+            found
+                .as_ref()
+                .map_or(self.nobody.as_bytes(), |(_, key)| key),
+        );
         let (index, _) = found.filter(|_| accepted)?;
         let phone = &mut document.phones[index].phone;
         let id = phone.id.clone();
@@ -264,19 +272,17 @@ impl RemoteProfile {
     }
 }
 
+#[cfg(test)]
 fn digest(token: &str) -> String {
     crate::sha256sums::sha256_hex(token.as_bytes())
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+fn unhex(text: &str) -> Option<[u8; 32]> {
     let digits: Option<Vec<_>> = text.chars().map(|digit| digit.to_digit(16)).collect();
     let digits = digits.filter(|digits| digits.len() == 64)?;
-    Some(
-        digits
-            .chunks(2)
-            .map(|pair| (pair[0] * 16 + pair[1]) as u8)
-            .collect(),
-    )
+    Some(std::array::from_fn(|at| {
+        (digits[at * 2] * 16 + digits[at * 2 + 1]) as u8
+    }))
 }
 
 fn unix_now() -> u64 {
@@ -325,7 +331,7 @@ mod tests {
     /// Whether `token` is the one kept for the phone `id`.
     fn takes(profile: &RemoteProfile, id: &str, token: &str) -> bool {
         let key = unhex(&digest(token)).unwrap();
-        profile.verify(id, false, |kept| kept == &key[..]).as_deref() == Some(id)
+        profile.verify(id, false, |kept| *kept == key).as_deref() == Some(id)
     }
 
     #[test]
@@ -369,7 +375,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let profile = RemoteProfile::open(root.path()).unwrap();
         profile.add("one", "Phone", "token").unwrap();
-        profile.add_secure("two", "Phone", &[7; 32]).unwrap();
+        profile
+            .add_secure("two", "Phone", &SigningKey::from_bytes(&[7; 32]))
+            .unwrap();
         profile.lock().phones.push(StoredPhone {
             phone: PairedPhone {
                 id: "damaged".to_owned(),
@@ -382,13 +390,13 @@ mod tests {
         let asked = |id: &str, secure: bool| {
             let mut keys = Vec::new();
             let phone = profile.verify(id, secure, |key| {
-                keys.push(key.to_vec());
+                keys.push(*key);
                 true
             });
             (phone.is_some(), keys)
         };
         let known = asked("two", true);
-        assert_eq!(known, (true, vec![vec![7; 32]]));
+        assert_eq!(known, (true, vec![[7; 32]]));
         for (id, secure) in [
             ("nobody", true),
             ("nobody", false),
@@ -402,8 +410,7 @@ mod tests {
             let [key] = &keys[..] else {
                 panic!("one signature is checked for {id}");
             };
-            // As long as a real one, and nobody can guess it.
-            assert_eq!(key.len(), 32);
+            // Nobody can guess it.
             assert!(key.iter().any(|byte| *byte != key[0]), "{id}");
         }
     }
