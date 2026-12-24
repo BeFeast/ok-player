@@ -39,6 +39,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::media_download::{MediaDownloadJob, Notify};
 
+mod chapters;
+
+use chapters::{ChapterSave, PageSource, SILENCE_LIMIT, Unsaved};
+
 const EXPLICIT_SAVE_MAX_BYTES: u64 = u64::MAX;
 const COPY_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
@@ -233,6 +237,8 @@ enum CopyOutcome {
 
 enum CopyEvent {
     Progress(SaveExportProgress),
+    /// Something else than the plain copy goes on, and so many bytes are written.
+    Stage(SaveProgressStage, u64),
     Terminal(CopyOutcome),
 }
 
@@ -291,6 +297,7 @@ pub struct SessionSaveVideo {
     closing: bool,
     js_runtime: Vec<String>,
     ffmpeg: Option<PathBuf>,
+    pages: PageSource,
 }
 
 impl SessionSaveVideo {
@@ -329,6 +336,7 @@ impl SessionSaveVideo {
             closing: false,
             js_runtime: Vec::new(),
             ffmpeg: None,
+            pages: PageSource::NETWORK,
         }
     }
 
@@ -339,7 +347,8 @@ impl SessionSaveVideo {
     }
 
     /// The player's own tools, which `yt-dlp` does not find by itself: the options that name
-    /// its JavaScript runtime, and its ffmpeg. They apply to the next download.
+    /// its JavaScript runtime, and its ffmpeg. They apply to the next save. Without an ffmpeg
+    /// named here the chapters are written by the one of the system.
     pub fn set_download_tools(&mut self, js_runtime: Vec<String>, ffmpeg: Option<PathBuf>) {
         self.js_runtime = js_runtime;
         self.ffmpeg = ffmpeg;
@@ -884,6 +893,22 @@ impl SessionSaveVideo {
                                 }
                             }
                         }
+                        CopyEvent::Stage(stage, bytes) => {
+                            active.copied_bytes = bytes;
+                            // The finished file is not exactly as long as the source.
+                            active.total_bytes = None;
+                            if !active.cancel_requested {
+                                let label = stage.label();
+                                let fraction = stage.fraction();
+                                if active.stage_label != label {
+                                    active.stage_label = label;
+                                    active.percent =
+                                        fraction.map(|fraction| (fraction * 100.0).round() as u8);
+                                    active.progress_fraction = fraction;
+                                    progress_dirty = true;
+                                }
+                            }
+                        }
                         CopyEvent::Terminal(result) => terminal = Some(result),
                     }
                 }
@@ -1278,6 +1303,9 @@ impl SessionSaveVideo {
         let notify = Arc::clone(&self.notify);
         let target = request.target.clone();
         let job_id = prepared.job_id;
+        let title = prepared.snapshot.title.clone();
+        let ffmpeg = self.ffmpeg.clone();
+        let pages = self.pages;
 
         let worker = match thread::Builder::new()
             .name(format!("okp-save-video-copy-{job_id}"))
@@ -1336,6 +1364,34 @@ impl SessionSaveVideo {
                             return;
                         }
                     }
+                }
+                let with_chapters = ChapterSave {
+                    request: &request,
+                    title: &title,
+                    ffmpeg,
+                    pages,
+                    cancellation: &worker_cancellation,
+                    journal: copy_journal.as_ref(),
+                    silence_limit: SILENCE_LIMIT,
+                }
+                .run(|stage, bytes| {
+                    let _ = sender.send(CopyEvent::Stage(stage, bytes));
+                    notify();
+                });
+                let finished = match with_chapters {
+                    Ok(saved) => Some(CopyOutcome::Saved(saved)),
+                    Err(Unsaved::Cancelled) => {
+                        Some(CopyOutcome::ExportError(SaveExportError::Cancelled))
+                    }
+                    Err(Unsaved::DestinationExists) => {
+                        Some(CopyOutcome::ExportError(SaveExportError::DestinationExists))
+                    }
+                    Err(Unsaved::CopyInstead) => None,
+                };
+                if let Some(outcome) = finished {
+                    let _ = sender.send(CopyEvent::Terminal(outcome));
+                    notify();
+                    return;
                 }
                 let progress_sender = sender.clone();
                 let progress_notify = Arc::clone(&notify);

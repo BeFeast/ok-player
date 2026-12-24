@@ -163,9 +163,19 @@ pub fn save_video_title(
 /// Portable progress stage and honest label/fraction formatting shared across shells.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SaveProgressStage {
-    Downloading { percent: Option<u8> },
+    Downloading {
+        percent: Option<u8>,
+    },
     Finalizing,
-    Copying { fraction: f64 },
+    Copying {
+        fraction: f64,
+    },
+    /// The page of the video is asked for its chapters.
+    ReadingPage,
+    /// The video is written together with its chapters. `None` until that has begun.
+    AddingChapters {
+        fraction: Option<f64>,
+    },
     Canceling,
 }
 
@@ -184,6 +194,14 @@ impl SaveProgressStage {
                     fraction.clamp(0.0, 1.0) * 100.0
                 )
             }
+            Self::ReadingPage => "Looking for chapters…".to_owned(),
+            Self::AddingChapters {
+                fraction: Some(fraction),
+            } => format!(
+                "Saving with chapters… {:.0}%",
+                fraction.clamp(0.0, 1.0) * 100.0
+            ),
+            Self::AddingChapters { fraction: None } => "Saving with chapters…".to_owned(),
             Self::Canceling => "Canceling save…".to_owned(),
         }
     }
@@ -194,8 +212,15 @@ impl SaveProgressStage {
             Self::Downloading {
                 percent: Some(percent),
             } => Some((f64::from(percent) / 100.0).clamp(0.0, 1.0)),
-            Self::Copying { fraction } => Some(fraction.clamp(0.0, 1.0)),
-            Self::Downloading { percent: None } | Self::Finalizing | Self::Canceling => None,
+            Self::Copying { fraction }
+            | Self::AddingChapters {
+                fraction: Some(fraction),
+            } => Some(fraction.clamp(0.0, 1.0)),
+            Self::Downloading { percent: None }
+            | Self::Finalizing
+            | Self::ReadingPage
+            | Self::AddingChapters { fraction: None }
+            | Self::Canceling => None,
         }
     }
 }
@@ -506,6 +531,109 @@ impl Drop for CopyStagingUnregisterGuard<'_> {
     }
 }
 
+/// The unfinished copy beside its destination: an empty file of ours that somebody fills and
+/// [`StagedExport::publish`] turns into the saved video. Dropping it removes the file.
+pub struct StagedExport<'a> {
+    request: SaveExportRequest,
+    target: PathBuf,
+    // Dropped before the guard, so that the file is gone before the journal forgets it.
+    staging: tempfile::TempPath,
+    _guard: Option<CopyStagingUnregisterGuard<'a>>,
+}
+
+impl<'a> StagedExport<'a> {
+    /// Create the file. An existing destination is refused.
+    pub fn create(
+        request: SaveExportRequest,
+        staging_journal: Option<&'a SaveStagingJournal>,
+    ) -> Result<Self, SaveExportError> {
+        Self::create_open(request, staging_journal).map(|(staged, _)| staged)
+    }
+
+    fn create_open(
+        request: SaveExportRequest,
+        staging_journal: Option<&'a SaveStagingJournal>,
+    ) -> Result<(Self, File), SaveExportError> {
+        validate_request(&request)?;
+        reject_existing_destination(&request.target)?;
+        let target = working_path(&request.target).map_err(SaveExportError::DestinationInspect)?;
+        let (file, staging) = tempfile::Builder::new()
+            .prefix(&staging_prefix(&request.target))
+            .suffix(".partial")
+            .tempfile_in(destination_parent(&target))
+            .map_err(SaveExportError::StagingCreate)?
+            .into_parts();
+        let guard = staging_journal.map(|journal| {
+            let staging_path = staging.to_path_buf();
+            let _ = journal.register_copy_partial(&staging_path, &request.target);
+            CopyStagingUnregisterGuard {
+                journal,
+                staging_path,
+            }
+        });
+        let staged = Self {
+            request,
+            target,
+            staging,
+            _guard: guard,
+        };
+        Ok((staged, file))
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.staging
+    }
+
+    /// Write the finished file through to the disk and give it its name, unless something took
+    /// that name meanwhile.
+    pub fn publish(
+        self,
+        cancellation: &SaveExportCancellation,
+    ) -> Result<SavedVideo, SaveExportError> {
+        // Windows flushes only a file that is open for writing.
+        let file = File::options()
+            .write(true)
+            .open(&self.staging)
+            .map_err(SaveExportError::DestinationSync)?;
+        self.publish_open(file, cancellation)
+    }
+
+    fn publish_open(
+        self,
+        file: File,
+        cancellation: &SaveExportCancellation,
+    ) -> Result<SavedVideo, SaveExportError> {
+        if cancellation.is_cancelled() {
+            return Err(SaveExportError::Cancelled);
+        }
+        file.sync_all().map_err(SaveExportError::DestinationSync)?;
+        let bytes = file
+            .metadata()
+            .map_err(SaveExportError::DestinationInspect)?
+            .len();
+        drop(file);
+        if cancellation.is_cancelled() {
+            return Err(SaveExportError::Cancelled);
+        }
+        if let Err(tempfile::PathPersistError { error, path }) =
+            self.staging.persist_noclobber(&self.target)
+        {
+            drop(path);
+            return if error.kind() == io::ErrorKind::AlreadyExists {
+                Err(SaveExportError::DestinationExists)
+            } else {
+                Err(SaveExportError::Publish(error))
+            };
+        }
+        Ok(SavedVideo {
+            original_url: self.request.original_url,
+            path: self.request.target,
+            bytes,
+        })
+    }
+}
+
 fn export_from_reader(
     request: SaveExportRequest,
     source: &mut impl Read,
@@ -514,26 +642,7 @@ fn export_from_reader(
     staging_journal: Option<&SaveStagingJournal>,
     report_progress: &mut impl FnMut(SaveExportProgress),
 ) -> Result<SavedVideo, SaveExportError> {
-    reject_existing_destination(&request.target)?;
-    let target = working_path(&request.target).map_err(SaveExportError::DestinationInspect)?;
-    let parent = destination_parent(&target);
-    let prefix = staging_prefix(&request.target);
-    // Declared before `staging` so `staging` is dropped (unlinking the partial)
-    // before this guard unregisters the path from the staging journal.
-    let mut _staging_guard: Option<CopyStagingUnregisterGuard<'_>> = None;
-    let mut staging = tempfile::Builder::new()
-        .prefix(&prefix)
-        .suffix(".partial")
-        .tempfile_in(parent)
-        .map_err(SaveExportError::StagingCreate)?;
-    if let Some(journal) = staging_journal {
-        let staging_path = staging.path().to_path_buf();
-        let _ = journal.register_copy_partial(&staging_path, &request.target);
-        _staging_guard = Some(CopyStagingUnregisterGuard {
-            journal,
-            staging_path,
-        });
-    }
+    let (staged, mut file) = StagedExport::create_open(request, staging_journal)?;
 
     let mut copied_bytes = 0_u64;
     report_progress(SaveExportProgress {
@@ -552,9 +661,7 @@ fn export_from_reader(
         if read == 0 {
             break;
         }
-        staging
-            .as_file_mut()
-            .write_all(&chunk[..read])
+        file.write_all(&chunk[..read])
             .map_err(SaveExportError::DestinationWrite)?;
         copied_bytes = copied_bytes.saturating_add(read as u64);
         report_progress(SaveExportProgress {
@@ -566,36 +673,8 @@ fn export_from_reader(
     if cancellation.is_cancelled() {
         return Err(SaveExportError::Cancelled);
     }
-    staging
-        .as_file_mut()
-        .flush()
-        .map_err(SaveExportError::DestinationFlush)?;
-    staging
-        .as_file()
-        .sync_all()
-        .map_err(SaveExportError::DestinationSync)?;
-    if cancellation.is_cancelled() {
-        return Err(SaveExportError::Cancelled);
-    }
-
-    match staging.persist_noclobber(&target) {
-        Ok(file) => drop(file),
-        Err(error) => {
-            let tempfile::PersistError { error, file } = error;
-            drop(file);
-            return if error.kind() == io::ErrorKind::AlreadyExists {
-                Err(SaveExportError::DestinationExists)
-            } else {
-                Err(SaveExportError::Publish(error))
-            };
-        }
-    }
-
-    Ok(SavedVideo {
-        original_url: request.original_url,
-        path: request.target,
-        bytes: copied_bytes,
-    })
+    file.flush().map_err(SaveExportError::DestinationFlush)?;
+    staged.publish_open(file, cancellation)
 }
 
 fn validate_request(request: &SaveExportRequest) -> Result<(), SaveExportError> {
