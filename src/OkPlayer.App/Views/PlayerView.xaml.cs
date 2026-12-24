@@ -2873,7 +2873,7 @@ public sealed partial class PlayerView : UserControl
         RebuildUpNext();
     }
 
-    public static Visibility NowPlayingCard(bool hasMedia, string title) =>
+    private Visibility NowPlayingCard(bool hasMedia, string title) =>
         VisIf(OkPlayer.Core.QueueHeader.HasNowPlaying(hasMedia, title));
 
     /// <summary>Project the folder playlist into the Up-Next rows and refresh the panel's folder header /
