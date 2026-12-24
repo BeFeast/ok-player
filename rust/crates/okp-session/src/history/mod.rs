@@ -8,7 +8,7 @@
 //! history rules of its own:
 //!
 //! - An open that names no start position starts where the core resume rule
-//!   allows (past the first 5%, before the last 30 s or 5%, unfinished), and a
+//!   allows (past the opening part, before the last 30 s or 5%, unfinished), and a
 //!   `resumed` event follows once the media has loaded.
 //! - Progress is saved every [`PROGRESS_SAVE_INTERVAL`] while playing, and on
 //!   pause, close, opening the next media, the session closing and the engine
@@ -220,6 +220,18 @@ impl SessionHistory {
     pub(crate) fn defer_restored_open(&mut self) {
         if let Some(current) = &mut self.current {
             current.awaiting_play = true;
+        }
+    }
+
+    /// The viewer pressed Play on a restored queue: it counts as opened now.
+    pub(crate) fn play_restored(&mut self, now: Instant) {
+        if let Some(current) = &mut self.current
+            && current.awaiting_play
+        {
+            current.awaiting_play = false;
+            current.last_saved = now;
+            self.store
+                .confirmed_open(&current.source, self.private_session);
         }
     }
 
@@ -467,14 +479,8 @@ impl SessionHistory {
             Command::SetPaused { .. } | Command::TogglePause {} => {
                 if machine.status() == PlaybackStatus::Paused {
                     self.save_progress(queue, now);
-                } else if forwarded
-                    && machine.status() == PlaybackStatus::Playing
-                    && let Some(current) = &mut self.current
-                    && current.awaiting_play
-                {
-                    current.awaiting_play = false;
-                    current.last_saved = now;
-                    self.store.confirmed_open(&current.source, self.private_session);
+                } else if forwarded && machine.status() == PlaybackStatus::Playing {
+                    self.play_restored(now);
                 }
                 return;
             }

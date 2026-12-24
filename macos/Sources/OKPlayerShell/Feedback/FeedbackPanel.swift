@@ -194,7 +194,7 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
         status.textColor = .secondaryLabelColor
         discard.hasDestructiveAction = true
         discard.isHidden = token == nil
-        sendButton.title = token == nil ? "Send" : "Retry"
+        sendButton.title = form.sendLabel
         cancel.keyEquivalent = "\u{1b}"
         sendButton.bezelStyle = .rounded
         sendButton.keyEquivalent = "\r"
@@ -332,12 +332,11 @@ final class FeedbackPanel: NSObject, NSWindowDelegate {
             sendButton.title = "Open Issue"
             sendButton.keyEquivalent = ""
         case .failure(let error):
-            if let saved = (error as? FeedbackClient.Failure)?.retryToken {
-                token = saved
-            }
+            let failure = error as? FeedbackClient.Failure
+            token = failure?.retryToken ?? token
+            sendButton.title = failure?.sendLabel ?? sendButton.title
             setControls(enabled: true)
             discard.isHidden = token == nil
-            sendButton.title = token == nil ? "Send" : "Retry"
             status.stringValue = error.localizedDescription
         }
     }

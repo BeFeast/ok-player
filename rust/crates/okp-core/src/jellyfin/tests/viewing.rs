@@ -855,3 +855,152 @@ fn home_saves_an_early_pause_before_the_periodic_checkpoint() {
     assert_eq!(latest["home"]["continuing"][0]["position"], 4.0);
     assert!(calls.join().unwrap()[5].line.contains("ids="));
 }
+
+/// Two editions, of which the server knows one place for both.
+fn two_editions(user_data: Value) -> Vec<u8> {
+    let mut film = movie();
+    film["MediaSourceCount"] = 2.into();
+    film["UserData"] = user_data;
+    json!({"Items":[film]}).to_string().into_bytes()
+}
+
+fn never_reported(calls: thread::JoinHandle<Vec<Request>>) -> Vec<Request> {
+    let calls = calls.join().unwrap();
+    assert!(calls.iter().all(|call| !call.line.contains("Playing/")));
+    calls
+}
+
+#[test]
+fn a_film_with_several_editions_goes_on_in_the_one_that_was_played_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = two_editions(json!({}));
+    let editions = original(&["cut-a", "cut-b"]);
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows.clone(), ""),
+        (200, editions.clone(), ""),
+        (206, vec![0], PROBE),
+        (200, rows, ""),
+        (200, editions.clone(), ""),
+        (206, vec![0], PROBE),
+        (200, editions, ""),
+        (200, original(&["cut-a", "cut-c"]), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let play = request(
+        &mut client,
+        json!({"action":"play","id":ID,"version":"cut-b"}),
+    );
+    assert!(play.get("version").is_none());
+    request(&mut client, observe(&play["stream"], 400.0, false));
+    request(&mut client, observe(&play["stream"], 410.0, true));
+
+    let home = request(&mut client, json!({"action":"history"}))["home"].clone();
+    let row = &home["continuing"][0];
+    assert_eq!(row["id"], ID);
+    assert_eq!(row["position"], 410.0);
+    assert_eq!(row["duration"], 7200.0);
+    assert!(row["edition"].is_string());
+    assert!(row.get("device").is_none() && row.get("remoteID").is_none());
+    assert_eq!(home["recent"], json!([]));
+
+    let go_on = json!({"action":"play","id":ID,"edition":row["edition"]});
+    let again = request(&mut client, go_on.clone());
+    assert_eq!(again["version"], "cut-b");
+    assert_eq!(again["resumeAt"], 410.0);
+    // Whoever does not name the edition still chooses one.
+    let ask = request(&mut client, json!({"action":"play","id":ID}));
+    assert_eq!(ask["versions"].as_array().unwrap().len(), 2);
+    // The file was replaced. No other edition stands in for it.
+    let gone = request(&mut client, go_on);
+    assert!(gone.get("stream").is_none());
+    assert_eq!(gone["versions"][1]["id"], "cut-c");
+    let calls = never_reported(calls);
+    assert!(calls[6].line.contains("mediaSourceId=cut-b"));
+}
+
+#[test]
+fn a_place_only_the_server_knows_is_listed_without_an_edition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut undated = progress(600);
+    undated["LastPlayedDate"] = Value::Null;
+    let mut later = progress(3000);
+    later["LastPlayedDate"] = json!("2099-01-01T00:00:00Z");
+    let later = two_editions(later);
+    let editions = original(&["cut-a", "cut-b"]);
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, two_editions(undated), ""),
+        (200, editions.clone(), ""),
+        (206, vec![0], PROBE),
+        (200, later.clone(), ""),
+        (200, later, ""),
+        (200, editions.clone(), ""),
+        (206, vec![0], PROBE),
+        (200, editions, ""),
+        (206, vec![0], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    let resume = json!({"action":"resume","browse":true});
+    let shared = |reply: &Value, position: f64| {
+        let rows = reply["home"]["continuing"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["position"], position);
+        assert_eq!(rows[0]["multiple"], true);
+        assert!(rows[0].get("edition").is_none());
+    };
+    shared(&request(&mut client, resume.clone()), 600.0);
+    let version = |id: &str| json!({"action":"play","id":ID,"version":id});
+    let play = request(&mut client, version("cut-b"));
+    assert_eq!(play["resumeAt"], 0.0);
+    assert_eq!(play["canResume"], false);
+    request(&mut client, observe(&play["stream"], 400.0, false));
+    request(&mut client, observe(&play["stream"], 410.0, true));
+
+    // Watched elsewhere since: the newer mark may belong to either edition.
+    request(&mut client, resume);
+    shared(&request(&mut client, json!({"action":"history"})), 3000.0);
+    assert_eq!(request(&mut client, version("cut-a"))["resumeAt"], 0.0);
+    assert_eq!(request(&mut client, version("cut-b"))["resumeAt"], 410.0);
+    never_reported(calls);
+}
+
+#[test]
+fn a_film_with_several_editions_seen_to_the_end_here_has_no_place_on_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = two_editions(progress(600));
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows.clone(), ""),
+        (200, rows.clone(), ""),
+        (200, original(&["cut-a", "cut-b"]), ""),
+        (206, vec![0], PROBE),
+        (200, rows, ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"resume","browse":true}));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let play = request(
+        &mut client,
+        json!({"action":"play","id":ID,"version":"cut-a"}),
+    );
+    request(&mut client, observe(&play["stream"], 7100.0, false));
+    let mut end = observe(&play["stream"], 7200.0, true);
+    end["finished"] = true.into();
+    request(&mut client, end);
+    let home = request(&mut client, json!({"action":"history"}))["home"].clone();
+    assert_eq!(home["continuing"], json!([]));
+    assert_eq!(home["recent"][0]["id"], ID);
+    assert_eq!(home["recent"][0]["played"], true);
+    assert_eq!(home["recent"][0]["position"], 0.0);
+    assert_eq!(home["recent"][0]["progress"], 0.0);
+    assert!(home["recent"][0].get("edition").is_none());
+    never_reported(calls);
+}

@@ -123,6 +123,25 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     [Fact]
+    public async Task A_film_with_several_editions_goes_on_in_the_one_its_place_was_kept_in()
+    {
+        await _app.SignInAsync();
+        Core["history"] = _ => """
+            {"items":[],"home":{"continuing":[{"id":"a1","title":"Half seen","kind":"Movie","duration":7200,
+            "position":905.5,"progress":0.1,"artwork":false,"multiple":true,"edition":"cut-2"}],"recent":[]}}
+            """;
+        Core["play"] = _ => $$"""{"stream":"{{FakeJellyfin.Stream}}","canResume":false,"version":"v2","resumeAt":905.5}""";
+
+        var playback = (await Service.PlayAsync((await Service.HomeAsync())!.Continuing.Single())).Playback!;
+        Assert.Equal("cut-2", Core.Requests("play").Single().GetProperty("edition").GetString());
+        Assert.Equal(905.5, playback.Start);
+        Assert.Equal("v2", playback.Version);
+
+        await Service.PlayAsync(playback.Video!, playback.Version); // the stream opens once
+        Assert.False(Core.Requests("play")[^1].TryGetProperty("edition", out _));
+    }
+
+    [Fact]
     public async Task Home_offers_the_kept_place_and_follows_a_stopped_film()
     {
         using var browser = new JellyfinBrowser(Service, () => true);

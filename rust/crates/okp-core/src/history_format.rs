@@ -144,12 +144,13 @@ pub fn when_label(last_opened_local: LocalDateTime, now_local: LocalDateTime) ->
     }
 }
 
-/// Resume state for a row. Finished files show a chip; files under 5% watched show a
-/// "barely started" hint ("3m in · 4%"); an unknown, zero, negative or non-finite duration
-/// shows "Duration unknown" under the same `Barely` kind (see [`HistoryStateKind`]);
+/// Resume state for the row under the history key `key`. Finished files show a chip; files
+/// still in the opening part ([`crate::recents_shelf::opening_end`]), which open from the
+/// start, show a "barely started" hint ("3m in · 4%"); an unknown, zero, negative or
+/// non-finite duration shows "Duration unknown" under the same `Barely` kind (see [`HistoryStateKind`]);
 /// everything else shows time remaining ("23m left").
 /// Minutes are clamped to ≥ 1 so a just-started or nearly-done file never reads "0m".
-pub fn derive_state(position: f64, duration: f64, finished: bool) -> HistoryRowState {
+pub fn derive_state(key: &str, position: f64, duration: f64, finished: bool) -> HistoryRowState {
     if finished {
         return HistoryRowState {
             kind: HistoryStateKind::Finished,
@@ -166,7 +167,7 @@ pub fn derive_state(position: f64, duration: f64, finished: bool) -> HistoryRowS
     }
     // Unknown and non-positive durations returned above.
     let percent = position / duration;
-    if percent < 0.05 {
+    if position <= crate::recents_shelf::opening_end(key, duration) {
         // round_ties_even mirrors C# Math.Round (banker's rounding at .5 midpoints).
         let minutes_in = ((position / 60.0).round_ties_even() as i64).max(1);
         let percent_label = (percent * 100.0).round_ties_even() as i64;
@@ -249,6 +250,8 @@ fn is_bare_drive(segment: &str) -> bool {
 mod tests {
     use super::*;
 
+    const FILM: &str = "/media/film.mkv";
+
     fn now() -> LocalDateTime {
         LocalDateTime::new(2026, 6, 26, 12, 0)
     }
@@ -257,7 +260,7 @@ mod tests {
 
     #[test]
     fn derive_state_finished_is_a_chip_with_no_label() {
-        let s = derive_state(0.0, 600.0, true);
+        let s = derive_state(FILM, 0.0, 600.0, true);
         assert_eq!(s.kind, HistoryStateKind::Finished);
         assert_eq!(s.label, "");
     }
@@ -265,7 +268,7 @@ mod tests {
     #[test]
     fn derive_state_past_five_percent_shows_time_left_ceiling_minutes() {
         // 6840/7920 watched -> 18 minutes remain (1080s, ceil to 18m).
-        let s = derive_state(6840.0, 7920.0, false);
+        let s = derive_state(FILM, 6840.0, 7920.0, false);
         assert_eq!(s.kind, HistoryStateKind::Progress);
         assert_eq!(s.label, "18m left");
     }
@@ -273,22 +276,24 @@ mod tests {
     #[test]
     fn derive_state_under_five_percent_shows_barely_started_hint() {
         // 120/3240 = 3.7% -> "2m in · 4%" (matches the design's interview record).
-        let s = derive_state(120.0, 3240.0, false);
+        let s = derive_state(FILM, 120.0, 3240.0, false);
         assert_eq!(s.kind, HistoryStateKind::Barely);
         assert_eq!(s.label, "2m in · 4%");
     }
 
     #[test]
-    fn derive_state_exactly_five_percent_is_progress_not_barely() {
-        // pct == 0.05 is not < 0.05, so it falls through to the time-left branch.
-        let s = derive_state(50.0, 1000.0, false);
+    fn derive_state_exactly_five_percent_is_barely_as_the_file_opens_from_the_start() {
+        let s = derive_state(FILM, 50.0, 1000.0, false);
+        assert_eq!(s.kind, HistoryStateKind::Barely);
+        assert_eq!(s.label, "1m in · 5%");
+        let s = derive_state(FILM, 50.5, 1000.0, false);
         assert_eq!(s.kind, HistoryStateKind::Progress);
-        assert_eq!(s.label, "16m left"); // ceil(950/60) = 16
+        assert_eq!(s.label, "16m left"); // ceil(949.5/60) = 16
     }
 
     #[test]
     fn derive_state_nearly_done_clamps_time_left_to_one_minute() {
-        let s = derive_state(595.0, 600.0, false);
+        let s = derive_state(FILM, 595.0, 600.0, false);
         assert_eq!(s.label, "1m left");
     }
 
@@ -296,14 +301,14 @@ mod tests {
     fn derive_state_any_unusable_duration_reads_duration_unknown_without_progress() {
         for duration in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             for position in [0.0, 42.0, 7200.0] {
-                let s = derive_state(position, duration, false);
+                let s = derive_state(FILM, position, duration, false);
                 assert_eq!(s.kind, HistoryStateKind::Barely, "{position}/{duration}");
                 assert_eq!(s.percent, 0.0, "{position}/{duration}");
                 assert_eq!(s.label, "Duration unknown", "{position}/{duration}");
             }
             // Finished still wins: a stream watched to its end reads Finished.
             assert_eq!(
-                derive_state(0.0, duration, true).kind,
+                derive_state(FILM, 0.0, duration, true).kind,
                 HistoryStateKind::Finished
             );
         }
@@ -311,7 +316,7 @@ mod tests {
 
     #[test]
     fn derive_state_zero_duration_does_not_invent_progress_or_runtime() {
-        let s = derive_state(0.0, 0.0, false);
+        let s = derive_state(FILM, 0.0, 0.0, false);
         assert_eq!(s.kind, HistoryStateKind::Barely);
         assert_eq!(s.percent, 0.0);
         assert_eq!(s.label, "Duration unknown");

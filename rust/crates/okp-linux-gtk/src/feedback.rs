@@ -125,7 +125,7 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
     buttons.set_halign(gtk::Align::End);
     let discard = gtk::Button::with_label("Discard Saved Report");
     let close = gtk::Button::with_label("Close");
-    let send = gtk::Button::with_label("Send");
+    let send = gtk::Button::with_label(form.send_label);
     send.add_css_class("suggested-action");
     buttons.append(&discard);
     buttons.append(&close);
@@ -144,7 +144,6 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
         kind.set_selected(u32::from(matches!(draft.report.kind, Kind::Feature)));
         include_diagnostics.set_active(draft.report.diagnostics.is_some());
         status.set_text(&draft.message);
-        send.set_label("Retry");
         if let Ok(Some(png)) = draft.report.screenshot_bytes()
             && let Ok(image) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(png))
         {
@@ -370,7 +369,9 @@ pub(crate) fn open(parent: &gtk::ApplicationWindow, state: &Rc<RefCell<PlayerSta
                         if let Some(id) = failure.token {
                             token.set(Some(id));
                             discard.set_visible(true);
-                            send.set_label("Retry");
+                        }
+                        if let Some(label) = failure.send_label {
+                            send.set_label(label);
                         }
                         controls.set_sensitive(true);
                         send.set_sensitive(true);

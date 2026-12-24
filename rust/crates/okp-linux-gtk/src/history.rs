@@ -92,6 +92,22 @@ impl HistoryStore {
         self.0.dispatched(source, loaded, intent);
     }
 
+    /// Bring back the queue of the last start; see [`ShellHistory::restored`].
+    pub fn restored(
+        &mut self,
+        playlist: &mut okp_session::playlist::SessionPlaylist,
+        queue: okp_core::queue_resume::ResumeQueue,
+        jellyfin_rows: Vec<String>,
+    ) {
+        self.0.restored(playlist, queue, jellyfin_rows);
+    }
+
+    /// Whether a restored item still waits for Play; see
+    /// [`ShellHistory::awaiting_play`].
+    pub fn awaiting_play(&self) -> bool {
+        self.0.awaiting_play()
+    }
+
     /// Get the remembered choices for a repeat from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<PlaybackPreferences> {
         self.0.repeat_choices(source)

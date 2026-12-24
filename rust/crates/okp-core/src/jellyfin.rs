@@ -34,6 +34,8 @@ mod subtitles;
 pub(crate) mod tests;
 mod transport;
 mod trickplay;
+mod tv_format;
+mod tv_proxy;
 mod viewing;
 mod visibility;
 
@@ -125,6 +127,21 @@ enum Action {
         parent: Uuid,
         ids: Vec<Uuid>,
     },
+    /// `tv`: what this TV plays. An Apple TV names only `hdr`, whether its screen shows
+    /// HDR. `safe`: copying this video has failed.
+    TvPlay {
+        id: String,
+        #[serde(default)]
+        start: f64,
+        #[serde(default)]
+        hdr: bool,
+        #[serde(default)]
+        safe: bool,
+        tv: Option<tv_format::Tv>,
+    },
+    /// How long the server took for each part of the open TV stream.
+    TvTimes,
+    TvStop,
     PlayMusic {
         root: Uuid,
         parent: Uuid,
@@ -219,6 +236,8 @@ enum Action {
         selection: Option<direct::options::Selection>,
         id: String,
         version: Option<String>,
+        /// The `edition` of the listed row, to go on where its place was kept.
+        edition: Option<String>,
     },
     Logout,
 }
@@ -297,6 +316,7 @@ enum Scope {
 pub struct Jellyfin {
     session: Session,
     handoff: Option<direct::Handoff>,
+    tv_stream: Option<tv_proxy::Proxy>,
     music: direct::Music,
     catalogue: Catalogue,
     scope: Scope,
@@ -508,6 +528,7 @@ impl Jellyfin {
                         self.page_focus = None;
                         self.scout = None;
                         self.handoff = None;
+                        self.tv_stream = None;
                         self.music = direct::Music::default();
                         if !matches!(self.scope, Scope::AwaitingPolicy) {
                             self.scope = Scope::Closed;
@@ -539,6 +560,7 @@ impl Jellyfin {
                         )?;
                         if reply["accessDenied"] == true {
                             self.saved = direct::saved::Playlists::default();
+                            self.tv_stream = None;
                             self.music = direct::Music::default();
                             reply["queued"] = self.queue.revoke_folders(&self.catalogue);
                         }
@@ -547,6 +569,28 @@ impl Jellyfin {
                     Action::QueueMusic { root, parent, ids } => {
                         let tracks = self.catalogue.music_tracks(root, parent)?;
                         return self.music.queue(server, parent, tracks, ids);
+                    }
+                    Action::TvPlay {
+                        id,
+                        start,
+                        hdr,
+                        safe,
+                        tv,
+                    } => {
+                        self.catalogue.title(&id)?;
+                        let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
+                        self.tv_stream = None;
+                        let (stream, copied) = server.tv_stream(item, start, hdr, tv, safe)?;
+                        let reply = json!({"stream":stream.url(),"copied":copied});
+                        self.tv_stream = Some(stream);
+                        return Ok(reply);
+                    }
+                    Action::TvTimes => {
+                        return Ok(json!({"times":self.tv_stream.as_ref().map(|s| s.times())}));
+                    }
+                    Action::TvStop => {
+                        self.tv_stream = None;
+                        return Ok(json!({}));
                     }
                     Action::PlayMusic { root, parent, id } => {
                         let key = id.simple().to_string();
@@ -670,7 +714,7 @@ impl Jellyfin {
                             server,
                             &id,
                             &entry.row,
-                            Some(&entry.version),
+                            direct::Wanted::Version(&entry.version),
                             Some(&entry.selection),
                             &mut self.handoff,
                             &mut self.viewing,
@@ -852,15 +896,21 @@ impl Jellyfin {
                     Action::Play {
                         id,
                         version,
+                        edition,
                         selection,
                         allow_copy,
                     } => {
                         let row = self.catalogue.row(&id)?;
+                        let wanted = match (&version, &edition) {
+                            (Some(version), _) => direct::Wanted::Version(version),
+                            (None, Some(edition)) => direct::Wanted::Kept(edition),
+                            (None, None) => direct::Wanted::Any,
+                        };
                         let result = direct::prepare(
                             server,
                             &id,
                             row,
-                            version.as_deref(),
+                            wanted,
                             selection.as_ref(),
                             &mut self.handoff,
                             &mut self.viewing,
@@ -932,6 +982,7 @@ impl Jellyfin {
         self.page_focus = None;
         self.scout = None;
         self.handoff = None;
+        self.tv_stream = None;
         self.music = direct::Music::default();
         self.catalogue = Catalogue::default();
         self.libraries = libraries::Libraries::default();

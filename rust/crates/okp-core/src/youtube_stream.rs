@@ -5593,23 +5593,30 @@ mod tests {
                 _ => unreachable!(),
             };
 
-            // Refuse the speculative tail request alone; it always starts here.
-            // A seek below can cut off a read somewhere inside the tail, and the
-            // readahead that continues from there must be served: a refusal of
-            // that one is final, as `non_tail_http_refusal_...` checks.
+            // Refuse the speculative tail request alone: the first one that starts here.
+            // A seek below can cut off a read anywhere in the tail, at its first byte
+            // too, and the readahead that continues from there must be served: a
+            // refusal of that one is final, as `non_tail_http_refusal_...` checks.
+            let refuse_once = || {
+                let refused = AtomicBool::new(false);
+                move |start| {
+                    (start == tail_start && !refused.swap(true, Ordering::AcqRel))
+                        .then_some(err_reply)
+                }
+            };
             let (v_url, _, _, v_ranges, v_stop) = spawn_range_server_with_hook(
                 Arc::clone(&payload),
                 true,
                 Arc::new(AtomicUsize::new(0)),
                 None,
-                move |start| (start == tail_start).then_some(err_reply),
+                refuse_once(),
             );
             let (a_url, _, _, a_ranges, a_stop) = spawn_range_server_with_hook(
                 Arc::clone(&payload),
                 true,
                 Arc::new(AtomicUsize::new(0)),
                 None,
-                move |start| (start == tail_start).then_some(err_reply),
+                refuse_once(),
             );
 
             let mut v_spec = test_spec(v_url, false, false);
@@ -5642,13 +5649,27 @@ mod tests {
 
             // Continuous head playback + forward seek + backward seek must succeed.
             let mut buf = [0u8; 4096];
-            for (stream, label) in [(&mut v_stream, "video"), (&mut a_stream, "audio")] {
+            for (stream, ranges, label) in [
+                (&mut v_stream, &v_ranges, "video"),
+                (&mut a_stream, &a_ranges, "audio"),
+            ] {
                 assert_eq!(
                     read_exact_or_eof_stream(stream, &mut buf).unwrap(),
                     buf.len(),
                     "{label} head read failed for status {status_code}"
                 );
                 assert_eq!(buf, payload[..buf.len()]);
+                // The tail is asked for only before the first seek.
+                assert_eq!(
+                    ranges
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(s, _)| *s == tail_start)
+                        .count(),
+                    1,
+                    "{label} tail prewarm must not retry after status {status_code}"
+                );
 
                 let mid = 1_536 * 1024u64;
                 assert!(stream.seek_to(mid));
@@ -5676,26 +5697,6 @@ mod tests {
             assert_eq!(
                 a_stream.core.terminal_http_status.load(Ordering::Acquire),
                 0
-            );
-            assert_eq!(
-                v_ranges
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(s, _)| *s == tail_start)
-                    .count(),
-                1,
-                "video tail prewarm must not retry after status {status_code}"
-            );
-            assert_eq!(
-                a_ranges
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(s, _)| *s == tail_start)
-                    .count(),
-                1,
-                "audio tail prewarm must not retry after status {status_code}"
             );
 
             drop(v_stream);

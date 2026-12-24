@@ -19,6 +19,7 @@ pub(crate) fn parse_launch_args_from_cwd(
         .collect::<Vec<_>>();
     let parsed = launch_args::parse(&utf8_args);
     let mut launch = LaunchArgs {
+        explicit: !args.is_empty(),
         directives: LaunchDirectives {
             resume_seconds: parsed.resume_seconds,
             subtitle: parsed.sub,
@@ -68,14 +69,15 @@ pub(crate) fn file_uri_path(text: &str) -> Option<PathBuf> {
     gtk::gio::File::for_uri(text).path()
 }
 
+/// A file named with `..` would have other History entries than the same file opened elsewhere.
 pub(crate) fn launch_path_arg(arg: std::ffi::OsString, cwd: Option<&Path>) -> PathBuf {
     let path = PathBuf::from(arg);
     if path.is_relative()
         && let Some(cwd) = cwd
     {
-        return cwd.join(path);
+        return okp_core::parent_steps::without_parent_steps(cwd.join(path));
     }
-    path
+    okp_core::parent_steps::without_parent_steps(path)
 }
 
 pub(crate) fn add_launch_path_arg(launch: &mut LaunchArgs, path: PathBuf) {
@@ -189,6 +191,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
         set_private_session(&mut state.borrow_mut(), true);
     }
+    let explicit_launch = match &launch {
+        CommandLineLaunch::Args(launch_args) => launch_args.explicit,
+        CommandLineLaunch::Link(_) => true,
+    };
+    crate::queue_resume::begin_queue_resume(&state, explicit_launch);
     apply_playback_settings_defaults(&state);
     let auto_check_updates = state.borrow().settings.auto_check_updates()
         && env::var_os("OKP_SKIP_UPDATE_CHECK").is_none();
@@ -1400,6 +1407,95 @@ fn monitor_geometry(monitor: &gdk::Monitor) -> window_fit::WindowRect {
     }
 }
 
+fn desktop_geometry(display: &gdk::Display) -> window_fit::WindowRect {
+    let monitors = display.monitors();
+    let desktop = (0..monitors.n_items())
+        .filter_map(|index| monitors.item(index).and_downcast::<gdk::Monitor>())
+        .map(|monitor| monitor.geometry())
+        .reduce(|desktop, monitor| desktop.union(&monitor))
+        .unwrap_or_else(|| gdk::Rectangle::new(0, 0, 0, 0));
+    window_fit::WindowRect {
+        x: desktop.x(),
+        y: desktop.y(),
+        width: desktop.width(),
+        height: desktop.height(),
+    }
+}
+
+/// `gdk_surface_destroy` also drops the reference its caller holds. The Rust handle drops that one
+/// itself, so GDK is given a reference of its own.
+fn destroy_popup_surface(surface: &gdk::Surface) {
+    std::mem::forget(surface.clone());
+    surface.destroy();
+}
+
+/// How long a fit waits for the compositor's answer about the room before it goes ahead without.
+const FIT_ROOM_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Ask how far a rectangle of `size` at the window's top-left corner has to move to be on the
+/// monitor, and hand the answer to `done`.
+///
+/// A Wayland client is never told where its window is, but the compositor keeps popups on the
+/// monitor and answers with their position relative to the window. The popup asked about here
+/// never gets any content, so it is never shown, and it is removed once it has been answered.
+/// GDK publishes the position in the popup's next layout, so the answer comes a frame later.
+/// Returns `false`, without calling `done`, where nothing can be asked (X11, or a refused popup).
+fn ask_shift_onto_monitor(
+    window: &gtk::ApplicationWindow,
+    size: window_fit::WindowSize,
+    done: impl FnOnce(Option<window_fit::WindowPoint>) + 'static,
+) -> bool {
+    let Some(parent) = window.surface() else {
+        return false;
+    };
+    if !is_wayland_display(parent.display().type_().name()) {
+        return false;
+    }
+    // The surface also holds the shadow around the window.
+    let (inset_x, inset_y) = window.surface_transform();
+    let (left, top) = (inset_x.round() as i32, inset_y.round() as i32);
+    let layout = gdk::PopupLayout::new(
+        &gdk::Rectangle::new(left, top, 1, 1),
+        gdk::Gravity::NorthWest,
+        gdk::Gravity::NorthWest,
+    );
+    layout.set_anchor_hints(gdk::AnchorHints::SLIDE_X | gdk::AnchorHints::SLIDE_Y);
+    let surface = gdk::Surface::new_popup(&parent, false);
+    let answer = Rc::new(Cell::new(None));
+    let laid_out = Rc::clone(&answer);
+    surface.connect_layout(move |surface, _, _| {
+        if let Some(popup) = surface.downcast_ref::<gdk::Popup>() {
+            laid_out.set(Some(window_fit::WindowPoint {
+                x: popup.position_x() - left,
+                y: popup.position_y() - top,
+            }));
+        }
+    });
+    let presented = surface
+        .downcast_ref::<gdk::Popup>()
+        .is_some_and(|popup| popup.present(size.width, size.height, &layout));
+    if !presented {
+        destroy_popup_surface(&surface);
+        return false;
+    }
+    let asked_at = Instant::now();
+    let mut done = Some(done);
+    glib::timeout_add_local(Duration::from_millis(5), move || {
+        let gone = surface.is_destroyed();
+        if answer.get().is_none() && !gone && asked_at.elapsed() < FIT_ROOM_TIMEOUT {
+            return glib::ControlFlow::Continue;
+        }
+        if !gone {
+            destroy_popup_surface(&surface);
+        }
+        if let Some(done) = done.take() {
+            done(answer.get());
+        }
+        glib::ControlFlow::Break
+    });
+    true
+}
+
 pub(crate) fn player_window_fit_area_available(
     window: &gtk::ApplicationWindow,
     reported_bounds: &RefCell<Option<PlayerWindowBounds>>,
@@ -1435,6 +1531,33 @@ pub(crate) fn fit_player_window_to_video(
     video: window_fit::WindowSize,
     request: PlayerWindowFitRequest,
 ) {
+    fit_player_window(
+        window,
+        state,
+        reported_bounds,
+        video,
+        request,
+        FitRoom::Unknown,
+    );
+}
+
+/// What is known about the room between the window's corner and the monitor's far edges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FitRoom {
+    /// Nobody has asked the compositor yet.
+    Unknown,
+    /// The compositor's answer; `None` when it gave none.
+    Asked(Option<window_fit::WindowPoint>),
+}
+
+fn fit_player_window(
+    window: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+    reported_bounds: &Rc<RefCell<Option<PlayerWindowBounds>>>,
+    video: window_fit::WindowSize,
+    request: PlayerWindowFitRequest,
+    room: FitRoom,
+) {
     let debug = env::var_os("OKP_DEBUG_WINDOW_FIT").is_some();
     // Existing pixel-redline smokes intentionally hold the canonical 1120x680
     // viewport. The dedicated main-window fit smoke leaves this unset and
@@ -1462,7 +1585,7 @@ pub(crate) fn fit_player_window_to_video(
         return;
     };
     let monitor_scale = current_player_scale(window);
-    let Some(placement) = window_fit::fit_physical_video_to_work_area(
+    let Some(mut placement) = window_fit::fit_physical_video_to_work_area(
         video.width,
         video.height,
         monitor_scale,
@@ -1470,6 +1593,59 @@ pub(crate) fn fit_player_window_to_video(
     ) else {
         return;
     };
+    // X11 moves the window with the fit. Wayland leaves its corner where it is, so the size is
+    // settled here, before the one resize the viewer sees.
+    let open_axes = window_fit::fit_axes_open_to_another_monitor(
+        monitor_geometry(&monitor),
+        desktop_geometry(&monitor.display()),
+    );
+    if room == FitRoom::Unknown && (open_axes.0 || open_axes.1) {
+        let source_generation = state.borrow().source_generation;
+        let fit_window = window.downgrade();
+        let fit_state = Rc::clone(state);
+        let fit_bounds = Rc::clone(reported_bounds);
+        let asked = ask_shift_onto_monitor(window, placement.size, move |shift| {
+            let Some(window) = fit_window.upgrade() else {
+                return;
+            };
+            // The viewer may have closed the media, opened something else or entered compact
+            // mode meanwhile.
+            if fit_state.borrow().source_generation != source_generation
+                || !has_loaded_media(&fit_state)
+                || window_compact_mode_active(&window)
+            {
+                return;
+            }
+            let room = FitRoom::Asked(shift);
+            fit_player_window(&window, &fit_state, &fit_bounds, video, request, room);
+        });
+        if asked {
+            return;
+        }
+    }
+    if let FitRoom::Asked(Some(shift)) = room {
+        let size = window_fit::fit_from_fixed_corner(
+            placement.size,
+            current_client_size(window),
+            shift,
+            open_axes,
+        );
+        if debug {
+            eprintln!(
+                "window fit room: wanted={}x{} shift={},{} size={}x{}",
+                placement.size.width,
+                placement.size.height,
+                shift.x,
+                shift.y,
+                size.width,
+                size.height,
+            );
+        }
+        placement = window_fit::WindowPlacement {
+            size,
+            position: window_fit::centered_position(size, work_area),
+        };
+    }
 
     if debug {
         eprintln!(
@@ -1781,6 +1957,9 @@ pub(crate) fn deliver_launch_request(
     if let LaunchRequest::Link(link) = &mut request {
         link.arrive(&state.borrow());
     }
+    // Another program asked for something, so the queue of the last start stays away even if
+    // this request opens nothing in the end.
+    state.borrow_mut().queue_resume.cancel();
     let released = {
         let mut delivery = delivery.borrow_mut();
         // Closing the window detaches the engine before the process quits. A launch forwarded
@@ -1822,6 +2001,9 @@ fn apply_launch_request(
     match request {
         LaunchRequest::Args(launch_args) => {
             while_applying_launch(state, || apply_launch_args(state, &launch_args));
+            if !launch_args.explicit {
+                state.borrow_mut().queue_resume.player_ready();
+            }
             LaunchApply::Applied
         }
         LaunchRequest::Open(PlaylistItem::Local(path)) => {

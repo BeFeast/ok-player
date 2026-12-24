@@ -30,6 +30,7 @@ public sealed partial class JellyfinService(
         public bool SignedIn;  // the server knows this session
         public bool Private;   // the policy the core applies now
         public bool Saved;     // the sign-in on disk is this one
+        public readonly HashSet<string> Streams = []; // the locations this account was given
     }
 
     private volatile Session? _session;
@@ -172,9 +173,10 @@ public sealed partial class JellyfinService(
     public async Task<JellyfinPlayResult> PlayAsync(JellyfinVideo video, string? version = null)
     {
         JellyfinPlayReply reply;
+        string? edition = video.Edition;
         try
         {
-            reply = await AskAsync(JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+            reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
         }
         catch (JellyfinException e) when (e.Message == JellyfinRequests.Refused)
         {
@@ -182,17 +184,18 @@ public sealed partial class JellyfinService(
             var found = (await SearchAsync(video.Title)).FirstOrDefault(listed => listed.Id == video.Id)
                 ?? throw new JellyfinException(JellyfinFailureKind.Failed, "This title is not in your Jellyfin libraries any more.");
             video = found;
-            reply = await AskAsync(JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+            reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
         }
         if (reply.Versions is { Count: > 0 } versions)
             return new JellyfinPlayResult(null, versions);
         if (!JellyfinPlayback.IsStream(reply.Stream))
             throw Unreadable();
+        Current().Streams.Add(reply.Stream!);
         // The position of the title fits only a title with a single edition. The core knows the file itself.
         return new JellyfinPlayResult(
             new JellyfinPlayback(reply.Stream!, video.Title, reply.ResumeAt ?? (reply.CanResume ? video.Position : 0))
             {
-                Video = video, Version = version,
+                Video = video, Version = version ?? reply.Version,
             }, []);
     }
 
@@ -348,7 +351,8 @@ public sealed partial class JellyfinService(
     }
 
     /// <summary>The reply may hold an error. An expired sign-in does not get that far.</summary>
-    private async Task<JellyfinReply> ExchangeAsync(Session session, string request)
+    /// <param name="wanted">Asked on the worker when the request gets its turn. False cancels it unsent.</param>
+    private async Task<JellyfinReply> ExchangeAsync(Session session, string request, Func<bool>? wanted = null)
     {
         JellyfinReply reply;
         try
@@ -356,6 +360,8 @@ public sealed partial class JellyfinService(
             reply = await InTurn(session, () =>
             {
                 RequireCurrent(session);
+                if (wanted?.Invoke() == false)
+                    throw new OperationCanceledException();
                 return session.Transport.Request(request);
             });
         }

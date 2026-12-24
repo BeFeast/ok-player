@@ -1,0 +1,9 @@
+.gradle/
+.build-rust/
+.kotlin/
+build/
+local.properties
+app/src/main/jniLibs/
+*.apk
+*.p12
+*.jks

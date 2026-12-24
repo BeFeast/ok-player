@@ -167,6 +167,24 @@ jobs:
             echo "No covered path; the smokes run on main."
           fi
 
+      # The only step that gets the key. When the queue does not answer, `ready` is not
+      # true and everything below runs in this container as before.
+      - name: Build queue client
+        id: queue
+        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE == 'true'
+        env:
+          OKP_QUEUE_KEY: ${{ secrets.OKP_QUEUE_KEY }}
+          OKP_QUEUE_KNOWN_HOSTS: ${{ secrets.OKP_QUEUE_KNOWN_HOSTS }}
+          OKP_QUEUE_HOST: ${{ secrets.OKP_QUEUE_HOST }}
+          OKP_QUEUE_USER: ${{ secrets.OKP_QUEUE_USER }}
+        run: ./scripts/ci-rust-queue-client.sh
+
+      # The queue's machines work while this job does its short checks below, which take
+      # minutes on a busy runner.
+      - name: Send Clippy and the tests to the build queue
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready == 'true'
+        run: ./scripts/ci-rust-queue-background.sh start "$RUNNER_TEMP/rust-queue"
+
       # Formatting needs only the toolchain, so it is judged before anything slow is
       # installed or restored.
       - name: Install Rust toolchain
@@ -203,18 +221,6 @@ jobs:
         run: |
           node --test browser-extension/tests/bridge.test.mjs
           python3 -m unittest discover -s browser-extension/tests -p 'test_*.py' -v
-
-      # The only step that gets the key. When the queue does not answer, `ready` is not
-      # true and everything below runs in this container as before.
-      - name: Build queue client
-        id: queue
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE == 'true'
-        env:
-          OKP_QUEUE_KEY: ${{ secrets.OKP_QUEUE_KEY }}
-          OKP_QUEUE_KNOWN_HOSTS: ${{ secrets.OKP_QUEUE_KNOWN_HOSTS }}
-          OKP_QUEUE_HOST: ${{ secrets.OKP_QUEUE_HOST }}
-          OKP_QUEUE_USER: ${{ secrets.OKP_QUEUE_USER }}
-        run: ./scripts/ci-rust-queue-client.sh
 
       # The queue's machines install what the player is built with. The other checks of this
       # job need only these.
@@ -329,7 +335,7 @@ jobs:
       # mean that nothing is known about the code.
       - name: Clippy and tests in the build queue
         if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready == 'true'
-        run: python3 -B scripts/ci-rust-queue.py
+        run: ./scripts/ci-rust-queue-background.sh wait "$RUNNER_TEMP/rust-queue"
 
       # An edit run looks for this step by name in the other runs of the head: it succeeds
       # only after every check of the source did, whatever the title and body say later.
@@ -647,6 +653,10 @@ jobs:
       - name: A file watched to the end reopens at the beginning
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-resume-after-eof.sh
+
+      - name: Up Next comes back paused after the player is closed
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-queue-resume.sh
 
       # Linux plays Up Next through the session playlist (#895): three files of one folder,
       # opened from the command line, must play in natural order through the real engine and

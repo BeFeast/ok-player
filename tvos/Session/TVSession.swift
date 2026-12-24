@@ -1,0 +1,482 @@
+import Foundation
+import Observation
+
+struct TVItem: Decodable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    let kind: String
+    let folder: Bool
+    let collection: String?
+    var video: TVVideo?
+}
+
+struct TVReply: Decodable {
+    var error: String?
+    var expired: Bool?
+    var accessDenied: Bool?
+    var code: String?
+    var user: String?
+    var verifiedLAN: Bool?
+    var libraries: [TVItem]?
+    var entries: [TVItem]?
+    var nextOffset: Int?
+    var server: String?
+    var credential: String?
+    var stream: String?
+    var items: [TVRow]?
+    var copied: Bool?
+    var times: TVServerTimes?
+}
+
+/// Only presentation lives here. The production Jellyfin client owns network
+/// access, policy, pairing, navigation grants and response validation.
+@MainActor @Observable
+final class TVSession {
+    typealias Send = ([String: Any]) async -> TVReply
+
+    let send: Send
+    private let recordPlayback: ((TVConnectivity, TVPlayback) -> Void)?
+    private let store: TVStore
+    private let waitForPoll: () async throws -> Void
+    private var source = TVGrantSource.none
+    private var epoch = 0
+    private var privateLibraries: [String] = []
+    private(set) var started = false
+    private(set) var user: String?
+    private(set) var verifiedLAN = false
+    private(set) var code: String?
+    private(set) var status: String?
+    private(set) var error: String?
+    private(set) var warning: String?
+    private(set) var saved = false
+    private(set) var libraries: [TVItem] = []
+    private(set) var path: [TVItem] = []
+    private(set) var entries: [TVItem] = []
+    private(set) var nextOffset: Int?
+    private(set) var presentation: TVPresentation? {
+        didSet {
+            guard presentation?.id != oldValue?.id else { return }
+            opens &+= 1
+            transport = nil
+            onPlaybackChange?()
+        }
+    }
+    /// Counts every video that opens or closes.
+    private(set) var opens: UInt64 = 0
+    /// The player on screen, once it has a stream.
+    @ObservationIgnored private(set) var transport: TVTransport?
+    /// Whether this Apple TV and its screen show HDR.
+    @ObservationIgnored var showsHDR: () -> Bool = { false }
+    /// How the current video opened. Every report of its playback carries it.
+    @ObservationIgnored private(set) var opening = TVOpening()
+    /// Where the current video opens, now and after a failure: the resume point until there
+    /// is a picture, then the last position.
+    @ObservationIgnored private(set) var place = 0.0
+    /// The app is off the screen, or the Apple TV sleeps.
+    private(set) var asleep = false
+    /// The video opens paused, because it was on when the app left the screen.
+    @ObservationIgnored private(set) var holds = false
+    /// How long opening a video again after sleep is tried, and the pause between attempts.
+    @ObservationIgnored var retryLimit = Duration.seconds(15)
+    @ObservationIgnored var retryPause = Duration.seconds(1)
+    @ObservationIgnored var onPlaybackChange: (() -> Void)?
+    // The library's SwiftUI observers can be suspended under a full-screen player.
+    private(set) var playback = TVPlayback() {
+        didSet {
+            guard playback != oldValue else { return }
+            recordPlayback?(connectivity, playback)
+            onPlaybackChange?()
+        }
+    }
+    @ObservationIgnored private var streamOwner: UUID?
+    @ObservationIgnored private var stopping: Task<Void, Never>?
+    var address: String
+    var allowHTTP = false
+
+    init(store: TVStore, address: String = "",
+         waitForPoll: @escaping () async throws -> Void = { try await Task.sleep(for: .seconds(5)) },
+         recordPlayback: ((TVConnectivity, TVPlayback) -> Void)? = nil,
+         send: @escaping Send) {
+        self.store = store
+        self.recordPlayback = recordPlayback
+        self.address = address
+        self.waitForPoll = waitForPoll
+        self.send = send
+    }
+
+    func start() async {
+        guard !started else { return }
+        started = true
+        do {
+            guard let grant = try store.load() else { return }
+            saved = true
+            source = store.source
+            address = grant.server
+            privateLibraries = grant.privateLibraries
+            let current = begin("Checking server and account…")
+            var request: [String: Any] = [
+                "action": "restore", "server": grant.server, "credential": grant.credential,
+            ]
+            if let route = grant.route { request["route"] = route }
+            let reply = await send(request)
+            guard accept(reply, current) else { return }
+            await signedIn(reply, remember: false)
+        } catch {
+            self.error = "Could not read the secure sign-in. Retry or use Quick Connect."
+        }
+    }
+
+    func retry() async {
+        let current = begin("Reconnecting…")
+        _ = await send(["action": "disconnect"])
+        guard current == epoch else { return }
+        clearAccount()
+        status = nil
+        started = false
+        await start()
+    }
+
+    func pair() async {
+        source = .quickConnect
+        let current = begin("Requesting a code…")
+        var reply = await send(["action": "connect", "server": address, "allow_lan_http": allowHTTP])
+        for _ in 0..<36 {
+            guard accept(reply, current) else { return }
+            if reply.user != nil {
+                code = nil
+                await signedIn(reply, remember: true)
+                return
+            }
+            guard let digits = reply.code else { break }
+            code = digits
+            status = "Waiting for approval…"
+            do { try await waitForPoll() } catch { break }
+            guard current == epoch else { return }
+            reply = await send(["action": "poll"])
+        }
+        guard current == epoch else { return }
+        if reply.user != nil {
+            code = nil
+            await signedIn(reply, remember: true)
+            return
+        }
+        await signOut()
+        error = "Quick Connect timed out. Request another code."
+    }
+
+    func signOut() async {
+        let current = begin("Signing out…")
+        clearAccount()
+        do {
+            try store.save(nil)
+            saved = false
+        } catch {
+            warning = "Could not remove the saved account from Keychain."
+        }
+        _ = await send(["action": "logout"])
+        guard current == epoch else { return }
+        status = nil
+    }
+
+    private func clearAccount() {
+        if let presentation { closeVideo(presentation) }
+        playback = TVPlayback()
+        source = .none
+        user = nil
+        verifiedLAN = false
+        code = nil
+        warning = nil
+        libraries = []
+        path = []
+        entries = []
+        nextOffset = nil
+    }
+
+    private func signedIn(_ reply: TVReply, remember: Bool) async {
+        guard let name = reply.user else {
+            status = nil
+            error = "Jellyfin did not provide a user."
+            return
+        }
+        user = name
+        verifiedLAN = reply.verifiedLAN == true
+        await refresh(remember: remember)
+    }
+
+    func refresh(remember: Bool = false) async {
+        let current = begin("Loading libraries…")
+        let selected = path.first?.id
+        libraries = []
+        path = []
+        entries = []
+        nextOffset = nil
+        let result = await send([
+            "action": "visibility", "private_libraries": privateLibraries,
+            "show_adult": false, "libraries": true,
+        ])
+        guard accept(result, current) else { return }
+        guard let roots = result.libraries else {
+            error = "Jellyfin did not return a library list."
+            return
+        }
+        if remember && !address.lowercased().hasPrefix("http://") {
+            status = "Saving this account…"
+            let grant = await send(["action": "credential"])
+            guard current == epoch else { return }
+            do {
+                guard let origin = grant.server, let data = grant.credential else { throw TVFailure.storage }
+                try store.save(TVGrant(server: origin, credential: data, privateLibraries: privateLibraries))
+                saved = true
+            } catch {
+                warning = "Could not save this connection. Sign in again next time."
+            }
+            status = nil
+        }
+        libraries = roots
+        if let root = roots.first(where: { $0.id == selected }) ?? roots.first {
+            await open([root])
+        }
+    }
+
+    func open(_ destination: [TVItem], offset: Int = 0) async {
+        guard let root = destination.first, let parent = destination.last,
+              libraries.contains(root), parent.folder else { return }
+        let current = begin("Loading \(parent.title)…")
+        let music = root.collection?.lowercased() == "music"
+        path = destination
+        if offset == 0 { entries = [] }
+        nextOffset = nil
+        let reply = await send([
+            "action": "children", "root": root.id, "parent": parent.id,
+            "offset": offset, "music": music,
+        ])
+        guard accept(reply, current) else { return }
+        guard let page = reply.entries else {
+            error = "Jellyfin did not return the folder contents."
+            return
+        }
+        var seen = Set(entries.map(\.id))
+        entries.append(contentsOf: page.filter { seen.insert($0.id).inserted })
+        nextOffset = reply.nextOffset
+    }
+
+    private func begin(_ message: String) -> Int {
+        epoch &+= 1
+        error = nil
+        status = message
+        return epoch
+    }
+
+    private func accept(_ reply: TVReply, _ current: Int) -> Bool {
+        guard epoch == current else { return false }
+        status = nil
+        guard let message = reply.error else { return true }
+        code = nil
+        if reply.expired == true {
+            clearAccount()
+            do {
+                try store.save(nil)
+                saved = false
+            } catch {
+                warning = "Could not remove the expired connection."
+            }
+        } else if reply.accessDenied == true {
+            libraries = []
+            path = []
+            entries = []
+            nextOffset = nil
+        }
+        error = message
+        return false
+    }
+}
+
+/// The only fields that can be written to the local connectivity receipt.
+/// Never include account, server, library, content or exception text here.
+struct TVConnectivity: Codable, Equatable {
+    let source: TVGrantSource
+    let authenticated: Bool
+    let saved: Bool
+    let verifiedLAN: Bool
+    let libraries: Int
+    let entries: Int
+    let folderLoaded: Bool
+    let busy: Bool
+    let failed: Bool
+}
+
+extension TVSession {
+    var connectivity: TVConnectivity {
+        TVConnectivity(source: source, authenticated: user != nil, saved: saved,
+                       verifiedLAN: verifiedLAN, libraries: libraries.count, entries: entries.count,
+                       folderLoaded: !path.isEmpty && status == nil && error == nil,
+                       busy: status != nil, failed: error != nil)
+    }
+}
+
+extension TVSession {
+    func play(_ item: TVItem) {
+        guard user != nil, status == nil, presentation == nil, !item.folder,
+              item.video != nil, entries.contains(item) else { return }
+        present(item)
+    }
+
+    /// Replaces the video on screen, if there is one.
+    func present(_ item: TVItem, from start: Double = 0, asked: ContinuousClock.Instant = .now) {
+        if let presentation { closeVideo(presentation) }
+        opening = TVOpening()
+        place = start
+        holds = asleep
+        playback = TVPlayback(phase: .loading)
+        presentation = TVPresentation(item: item, start: start, asked: asked)
+    }
+
+    enum OpeningStage { case url, ready, picture }
+
+    /// Keeps the first time of each stage.
+    func reached(_ stage: OpeningStage, _ request: TVPresentation) {
+        guard presentation?.id == request.id else { return }
+        let passed = request.asked.duration(to: .now).components
+        let time = Int(passed.seconds) * 1000 + Int(passed.attoseconds / 1_000_000_000_000_000)
+        switch stage {
+        case .url: opening.url = opening.url ?? time
+        case .ready: opening.ready = opening.ready ?? time
+        case .picture:
+            guard opening.picture == nil else { return }
+            opening.picture = time
+            Task { [send] in
+                let times = await send(["action": "tvtimes"]).times
+                guard presentation?.id == request.id else { return }
+                opening.server = times
+                playback.opening = opening
+            }
+        }
+        playback.opening = opening
+    }
+
+    /// Called while the video plays. A player that has failed no longer knows its position,
+    /// and before the first picture it knows none.
+    func rememberPlace(_ request: TVPresentation) {
+        guard presentation?.id == request.id, opening.picture != nil,
+              let position = transport?.position, position > 0 else { return }
+        place = position
+    }
+
+    /// tvOS may suspend the app and close its loopback server at any time from here on. The
+    /// stream is given back, and on return the screen opens the video at its place, paused.
+    func setAsleep(_ value: Bool) {
+        guard value != asleep else { return }
+        asleep = value
+        guard value, let presentation else { return }
+        rememberPlace(presentation)
+        holds = true
+        opening = TVOpening()
+        transport?.setPaused(true)
+        releaseStream(presentation)
+    }
+
+    /// The viewer wants it to play.
+    func release() { holds = false }
+
+    /// The Siri Remote's button while a video opens paused. Once there is a picture, the
+    /// player answers it.
+    func playPressed() {
+        guard holds, !asleep, opening.picture == nil else { return }
+        release()
+        transport?.setPaused(false)
+    }
+
+    enum FailureAnswer { case ignore, encode, tell }
+
+    /// A copied stream that shows nothing is asked for once more, encoded. What the old
+    /// player still reports after the app has left the screen means nothing.
+    func answer(_ stage: TVPlayback.FailureStage, _ request: TVPresentation, safe: Bool) -> FailureAnswer {
+        guard presentation?.id == request.id, !asleep else { return .ignore }
+        return opening.copied && opening.picture == nil && !safe && stage != .audioSession ? .encode : .tell
+    }
+
+    /// Moves the player. The place is kept even if the video fails before it gets there.
+    func seek(_ transport: TVTransport, to seconds: Double) {
+        place = seconds
+        transport.seek(to: seconds)
+    }
+
+    /// `nil` when the player of `request` is gone.
+    func attach(_ transport: TVTransport?, for request: TVPresentation) {
+        guard presentation?.id == request.id else { return }
+        self.transport = transport
+        transport?.setPaused(holds)
+        onPlaybackChange?()
+    }
+
+    /// `safe` asks for the encoded stream after a copied one has failed.
+    func stream(_ request: TVPresentation, safe: Bool = false) async -> URL? {
+        await stopping?.value
+        guard presentation?.id == request.id, !Task.isCancelled, !asleep, streamOwner == nil,
+              let video = request.item.video else { return nil }
+        streamOwner = request.id
+        opening = TVOpening(retried: safe)
+        playback = TVPlayback(phase: .loading, opening: opening)
+        let play: [String: Any] = [
+            "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
+        ]
+        // Right after sleep the network may not be back yet. The core's reply does not tell
+        // that from a refusal that stays, so only the time ends the attempts.
+        let patient = holds
+        let deadline = ContinuousClock.now + retryLimit
+        var reply = await send(play)
+        while patient, reply.error != nil, reply.expired != true, reply.accessDenied != true,
+              .now + retryPause < deadline {
+            do { try await Task.sleep(for: retryPause) } catch { return nil }
+            guard presentation?.id == request.id, streamOwner == request.id, !asleep else { return nil }
+            reply = await send(play)
+        }
+        guard presentation?.id == request.id, !asleep, !Task.isCancelled else { return nil }
+        if reply.expired == true || reply.accessDenied == true {
+            reportFailure(request, at: .openStream)
+            closeVideo(request, phase: .failed)
+            _ = accept(reply, epoch)
+            return nil
+        }
+        guard reply.error == nil, let url = TVStream.manifest(reply.stream) else {
+            reportFailure(request, at: .openStream)
+            return nil
+        }
+        opening.copied = reply.copied == true
+        reached(.url, request)
+        return url
+    }
+
+    func report(_ request: TVPresentation, phase: TVPlayback.Phase, seconds: Double, hasVideo: Bool) {
+        guard presentation?.id == request.id else { return }
+        playback = TVPlayback(phase: phase, playedSeconds: seconds, hasVideo: hasVideo, opening: opening)
+    }
+
+    func reportFailure(_ request: TVPresentation, at stage: TVPlayback.FailureStage,
+                       error: Error? = nil, streamCode: Int? = nil) {
+        guard presentation?.id == request.id else { return }
+        let cause = error as NSError?
+        let underlying = cause?.userInfo[NSUnderlyingErrorKey] as? NSError
+        playback = TVPlayback(phase: .failed, playedSeconds: playback.playedSeconds,
+                              hasVideo: playback.hasVideo, failureStage: stage,
+                              errorCode: cause?.code, underlyingCode: underlying?.code,
+                              streamCode: streamCode, opening: opening)
+    }
+
+    func releaseStream(_ request: TVPresentation) {
+        guard presentation?.id == request.id, streamOwner == request.id else { return }
+        streamOwner = nil
+        let previous = stopping
+        stopping = Task { [send] in
+            await previous?.value
+            _ = await send(["action": "tvstop"])
+        }
+    }
+
+    func closeVideo(_ request: TVPresentation, phase: TVPlayback.Phase = .stopped) {
+        guard presentation?.id == request.id else { return }
+        releaseStream(request)
+        if playback.phase != .failed { playback.phase = phase }
+        presentation = nil
+    }
+}

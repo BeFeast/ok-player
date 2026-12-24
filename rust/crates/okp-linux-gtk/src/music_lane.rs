@@ -128,7 +128,9 @@ pub(crate) fn start_lane(
     let previous = {
         let mut state = state.borrow_mut();
         let list = okp_core::playlist::Playlist::from_items(items, Some(&current), false);
-        std::mem::replace(&mut state.playlist, SessionPlaylist::from(list))
+        let mut queue = SessionPlaylist::from(list);
+        queue.new_queue_opened(state.private_session);
+        std::mem::replace(&mut state.playlist, queue)
     };
     let loaded = open_current(state, start);
     let mut state_mut = state.borrow_mut();
@@ -219,7 +221,11 @@ pub(crate) fn return_parked_film(
                 PlaylistItem::Local(_) => None,
             })
             .collect();
+        let kept_out = parked.queue.is_kept_from_next_start();
         parked.queue = SessionPlaylist::from(list);
+        if kept_out {
+            parked.queue.keep_from_next_start();
+        }
         for (url, title) in titles {
             parked.queue.set_url_title(url, title);
         }

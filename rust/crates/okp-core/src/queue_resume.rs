@@ -1,6 +1,8 @@
 //! One normal quit, one subsequent launch. The caller owns private mode,
 //! resume preferences, explicit launch arguments and starting paused.
 use crate::jellyfin;
+use crate::media_lanes::MediaLane;
+use crate::parent_steps;
 use crate::playlist::{Playlist, PlaylistItem, RepeatMode};
 use crate::playlist_library::PlaylistSource;
 use crate::url_resolver::{self, UrlRoute};
@@ -8,10 +10,13 @@ use crate::youtube_access::YoutubeVideo;
 use crate::youtube_open;
 use serde::{Deserialize, Serialize, de};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 const STATE: &str = "queue-resume.json";
@@ -24,6 +29,9 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 // Same start-time range as url_start.
 const MAX_SECONDS: f64 = 10_000_000.0;
+/// How long a save waits for the folders of the other rows that are named with
+/// `..`. Well below the time a shell gives the whole save when it closes.
+const FOLDER_WAIT: Duration = Duration::from_millis(500);
 
 /// The working order, including duplicates and Play Next insertions.
 #[derive(Clone, Debug, PartialEq)]
@@ -617,6 +625,14 @@ pub struct Playback {
     /// Empty for natural order, otherwise a permutation of occurrence indices.
     #[serde(deserialize_with = "read_entries")]
     order: Vec<usize>,
+    /// The lane the queue played in. Only Music is written, so a shell without
+    /// lanes keeps writing the document it always wrote.
+    #[serde(default, skip_serializing_if = "is_video_lane")]
+    lane: MediaLane,
+}
+
+fn is_video_lane(lane: &MediaLane) -> bool {
+    *lane == MediaLane::Video
 }
 
 impl Playback {
@@ -828,8 +844,25 @@ impl ResumeQueue {
                 repeat: list.repeat(),
                 auto_advance: list.auto_advance(),
                 order: list.shuffled_order().unwrap_or_default().to_vec(),
+                lane: MediaLane::Video,
             }),
         })
+    }
+
+    /// Remember that the captured queue played in `lane`.
+    #[must_use]
+    pub fn in_lane(mut self, lane: MediaLane) -> Self {
+        if let Some(playback) = &mut self.playback {
+            playback.lane = lane;
+        }
+        self
+    }
+
+    /// The lane the queue played in.
+    pub fn lane(&self) -> MediaLane {
+        self.playback
+            .as_ref()
+            .map_or(MediaLane::Video, |playback| playback.lane)
     }
 
     /// Restore the visible rows and the actual traversal independently.
@@ -894,6 +927,79 @@ impl ResumeQueue {
             list.restore_shuffle(playback.order);
         }
         true
+    }
+
+    /// The queue with its local files named without `..`, which a stored queue
+    /// may not contain: an M3U names files that way on Unix. `folder` is asked
+    /// once per folder, not per row. The current row must be resolved for sure,
+    /// or it stays as it is and the save is refused. Another row whose folder is
+    /// gone or does not answer within `wait` is named as its text reads, so that
+    /// it never costs the rest of the queue.
+    fn without_parent_steps(
+        &self,
+        wait: Duration,
+        folder: impl Fn(&Path) -> Option<PathBuf> + Send + 'static,
+    ) -> Cow<'_, Self> {
+        let split = |entry: &Entry| {
+            entry
+                .local_path()
+                .filter(|path| path.is_absolute())
+                .and_then(parent_steps::split)
+        };
+        let rows: Vec<_> = self.entries.iter().map(split).collect();
+        if rows.iter().all(Option::is_none) {
+            return Cow::Borrowed(self);
+        }
+        let mut folders = HashMap::new();
+        if let Some(Some((steps, _))) = rows.get(self.index) {
+            let Some(found) = folder(steps) else {
+                return Cow::Borrowed(self);
+            };
+            folders.insert(steps.clone(), found);
+        }
+        let mut seen = HashSet::new();
+        let others: Vec<PathBuf> = rows
+            .iter()
+            .flatten()
+            .map(|(steps, _)| steps)
+            .filter(|steps| !folders.contains_key(*steps) && seen.insert(*steps))
+            .cloned()
+            .collect();
+        if !others.is_empty() {
+            let deadline = Instant::now() + wait;
+            let (send, receive) = mpsc::channel();
+            // Never joined: a dead network volume may keep it for good.
+            let _ = thread::Builder::new()
+                .name("queue-folders".into())
+                .spawn(move || {
+                    for steps in others {
+                        let found = folder(&steps);
+                        if send.send((steps, found)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            while let Ok((steps, found)) =
+                receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                if let Some(found) = found {
+                    folders.insert(steps, found);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+        let mut queue = self.clone();
+        for (entry, row) in queue.entries.iter_mut().zip(rows) {
+            if let Some((steps, rest)) = row {
+                let found = folders
+                    .entry(steps)
+                    .or_insert_with_key(|steps| parent_steps::as_written(steps));
+                *entry = Entry::Local(found.join(rest));
+            }
+        }
+        Cow::Owned(queue)
     }
 
     // Check the entire list before probing just the current occurrence (when
@@ -1021,6 +1127,12 @@ pub fn keep(config_dir: &Path, queue: &ResumeQueue) -> io::Result<()> {
 
 pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSave> {
     let path = state_path(config_dir)?;
+    // Windows paths lose `..` before they reach a queue.
+    let queue = if cfg!(windows) {
+        Cow::Borrowed(queue)
+    } else {
+        queue.without_parent_steps(FOLDER_WAIT, parent_steps::folder)
+    };
     let bytes = serde_json::to_vec(&Document {
         version: queue.version(),
         paths: Cow::Borrowed(&queue.entries),
@@ -1215,6 +1327,24 @@ mod tests {
             fs::write(dir.path().join(STATE), doc.to_string()).unwrap();
             assert_eq!(take(dir.path()).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn the_music_lane_survives_and_a_film_queue_keeps_the_original_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.flac");
+        fs::write(&path, b"media").unwrap();
+        let song = PlaylistItem::Local(path);
+        let list = Playlist::from_items(vec![song.clone()], Some(&song), false);
+        let queue = ResumeQueue::capture(&list, 5.0).unwrap();
+
+        save(dir.path(), &queue).unwrap();
+        assert_eq!(read_document(dir.path())["playback"].get("lane"), None);
+        assert_eq!(take(dir.path()).unwrap().unwrap().lane(), MediaLane::Video);
+
+        save(dir.path(), &queue.in_lane(MediaLane::Music)).unwrap();
+        assert_eq!(read_document(dir.path())["playback"]["lane"], "music");
+        assert_eq!(take(dir.path()).unwrap().unwrap().lane(), MediaLane::Music);
     }
 
     fn mixed(root: &Path, page: &str) -> Playlist {
@@ -1434,6 +1564,134 @@ mod tests {
         assert_eq!(results, [queue]);
     }
 
+    #[cfg(unix)]
+    fn local_paths(queue: &ResumeQueue) -> Vec<&Path> {
+        queue
+            .entries
+            .iter()
+            .map(|entry| entry.local_path().unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rows_named_through_the_folder_above_come_back_as_the_files_they_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("lists")).unwrap();
+        fs::create_dir_all(root.join("disk/films")).unwrap();
+        std::os::unix::fs::symlink(root.join("disk/films"), root.join("link")).unwrap();
+        // The text of `link/../film.mkv` names this other file.
+        fs::write(root.join("film.mkv"), b"another film").unwrap();
+        fs::write(root.join("disk/film.mkv"), b"media").unwrap();
+        let mut queue = fixture(&root);
+        queue.entries = [
+            "lists/../Album/01.flac",
+            "link/../film.mkv",
+            "gone/../Album/02.flac",
+            "plain.mkv",
+            "lists/../Album/01.flac",
+        ]
+        .map(|name| Entry::Local(root.join(name)))
+        .to_vec();
+        queue.index = 1;
+
+        save(&root, &queue).unwrap();
+        let restored = take(&root).unwrap().expect("the saved queue");
+        assert_eq!(
+            local_paths(&restored),
+            [
+                "Album/01.flac",
+                "disk/film.mkv",
+                "Album/02.flac",
+                "plain.mkv",
+                "Album/01.flac"
+            ]
+            .map(|name| root.join(name))
+        );
+        assert_eq!((restored.index, restored.position), (1, 12.25));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_current_row_in_an_unreachable_folder_is_never_guessed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        // The file the text names exists, but this path does not open it.
+        queue.entries[0] = Entry::Local(dir.path().join("gone/../track.flac"));
+        assert!(save(dir.path(), &queue).is_err());
+        assert!(!dir.path().join(STATE).exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_long_queue_asks_once_per_folder() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let queue = ResumeQueue {
+            entries: (0..MAX_ENTRIES)
+                .map(|n| format!("/m/lists/{}/../Album/{n}.flac", n % 3).into())
+                .map(Entry::Local)
+                .collect(),
+            index: 7,
+            position: 0.0,
+            playback: None,
+        };
+        let named = queue.without_parent_steps(Duration::from_secs(60), move |steps| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Some(parent_steps::as_written(steps))
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(named.entries.len(), MAX_ENTRIES);
+        assert_eq!(
+            named.entries[9_999].local_path(),
+            Some(Path::new("/m/lists/Album/9999.flac"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_that_never_answers_does_not_hold_or_lose_the_queue() {
+        let queue = ResumeQueue {
+            entries: ["/m/a/../1.flac", "/dead/a/../2.flac", "/m/3.flac"]
+                .map(|path| Entry::Local(path.into()))
+                .to_vec(),
+            index: 0,
+            position: 0.0,
+            playback: None,
+        };
+        let (release, held) = mpsc::channel::<()>();
+        let named = queue.without_parent_steps(Duration::from_millis(20), move |steps| {
+            if steps.starts_with("/dead") {
+                let _ = held.recv();
+                return None;
+            }
+            Some(parent_steps::as_written(steps))
+        });
+        assert_eq!(
+            local_paths(&named),
+            ["/m/1.flac", "/dead/2.flac", "/m/3.flac"].map(Path::new)
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn a_stored_row_with_a_parent_step_rejects_the_whole_document() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path();
+        let mut queue = fixture(config);
+        save(config, &queue).unwrap();
+        let mut doc = read_document(config);
+        queue
+            .entries
+            .push(Entry::Local(config.join("..").join("outside.mp4")));
+        doc["paths"] = json!(queue.entries);
+        fs::write(config.join(STATE), doc.to_string()).unwrap();
+        assert_eq!(take(config).unwrap(), None);
+    }
+
     #[test]
     fn one_unsafe_row_rejects_the_whole_queue_on_save_and_take() {
         let root = tempfile::tempdir().unwrap();
@@ -1452,7 +1710,6 @@ mod tests {
             PathBuf::from("edl://song.mp3"),
             PathBuf::from("/dev/fd/song.mp3"),
             config.join("https://cdn.example/song.mp3"),
-            config.join("..").join("outside.mp4"),
             config.join("TOKEN=private.mp3"),
             config.join("bad\0name.wav"),
             config.join("line\nbreak.mp4"),
@@ -1815,6 +2072,7 @@ mod tests {
                 repeat: RepeatMode::Off,
                 auto_advance: true,
                 order: Vec::new(),
+                lane: MediaLane::Video,
             }),
         };
         let rows = saved.unavailable_jellyfin_rows();

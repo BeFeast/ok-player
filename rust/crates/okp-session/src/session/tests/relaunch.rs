@@ -226,6 +226,28 @@ fn relaunch_private_guard_outlives_next_and_releases_only_for_a_new_public_queue
 }
 
 #[test]
+fn relaunch_keeps_a_playlist_file_that_leads_through_the_folder_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    let lists = dir.path().join("lists");
+    fs::create_dir(&lists).unwrap();
+    let file = lists.join("album.m3u");
+    fs::write(&file, "#EXTM3U\n../track-0.wav\n../track-1.wav\n").unwrap();
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Open {
+            sources: vec![MediaSource::local(&file)],
+            subtitles: Vec::new(),
+        },
+    });
+    assert!(wait_for(|| playlist(&session).items.len() == 2));
+    report_loaded(&session, &engine);
+    session.dispatch(&Command::CloseForQuit {});
+    let saved = queue_resume::take(dir.path()).unwrap();
+    assert_eq!(saved.expect("the saved queue").entries, queue.entries[..2]);
+}
+
+#[test]
 fn relaunch_a_late_guest_add_cannot_cross_into_a_public_queue() {
     let dir = tempfile::tempdir().unwrap();
     let queue = fixture(dir.path());

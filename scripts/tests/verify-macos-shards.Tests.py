@@ -1315,12 +1315,14 @@ class FeedbackReceiverTests(unittest.TestCase):
         cls.local = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.local)
 
-    def send(self, **meta):
+    def send(self, report_id=b"0d1c5b0e-8f52-4c1b-9d0a-6a4f1f2f7c33", **meta):
         meta = {"version": "0.11.0", "source": SHA, "os": "macOS", "os_version": "26", "arch": "aarch64",
                 "channel": "beta", **meta}
         fields = {"text": "OK Player verifier \u2014 light".encode(), "kind": b"bug",
                   "meta": json.dumps(meta).encode(), "install_id": b"5f0c7a52-3d0e-4c55-9a55-0f3f6d6f2a11",
                   "screenshot": b"\x89PNG\r\n\x1a\n", "log": b'{"playback":"paused"}'}
+        if report_id is not None:
+            fields["report_id"] = report_id
         body = b"".join(b'--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (name.encode(), value)
                         for name, value in fields.items()) + b"--b--\r\n"
         with tempfile.TemporaryDirectory() as folder:
@@ -1340,6 +1342,11 @@ class FeedbackReceiverTests(unittest.TestCase):
         self.assertEqual(self.send(build="2037.1001671", test_build="main 2037 (01234567) + #7"), (201, 1))
         self.assertEqual(self.send(build="2037.1001671"), (400, 0))
         self.assertEqual(self.send(build="2037.1001671", test_build=" "), (400, 0))
+
+    def test_a_report_names_itself_by_a_random_key(self):
+        self.assertEqual(self.send(build="2037.1671", report_id=None), (400, 0))
+        for key in (b"", b"not a key", b"6ba7b810-9dad-11d1-80b4-00c04fd430c8"):
+            self.assertEqual(self.send(build="2037.1671", report_id=key), (400, 0), key)
 
     def test_an_unknown_field_is_refused(self):
         self.assertEqual(self.send(build="2037.1671", file_name="holiday.mkv"), (400, 0))

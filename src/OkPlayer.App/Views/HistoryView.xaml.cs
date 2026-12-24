@@ -106,7 +106,7 @@ public sealed partial class HistoryView : UserControl
         foreach (var (path, rec) in _history.All())
         {
             DateTime opened = ParseLocal(rec.LastOpenedUtc, now);
-            var state = HistoryFormat.DeriveState(rec.Position, rec.Duration, rec.Finished);
+            var state = HistoryFormat.DeriveState(path, rec.Position, rec.Duration, rec.Finished);
             var row = new HistoryRow
             {
                 Path = path,

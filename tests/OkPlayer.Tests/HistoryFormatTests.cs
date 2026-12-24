@@ -7,12 +7,14 @@ public class HistoryFormatTests
 {
     private static readonly DateTime Now = new(2026, 6, 26, 12, 0, 0, DateTimeKind.Local);
 
+    private const string Film = @"C:\media\film.mkv";
+
     // ---- DeriveState ----
 
     [Fact]
     public void DeriveState_Finished_IsAChipWithNoLabel()
     {
-        var s = HistoryFormat.DeriveState(position: 0, duration: 600, finished: true);
+        var s = HistoryFormat.DeriveState(Film, position: 0, duration: 600, finished: true);
         Assert.Equal(HistoryStateKind.Finished, s.Kind);
         Assert.Equal("", s.Label);
     }
@@ -21,7 +23,7 @@ public class HistoryFormatTests
     public void DeriveState_PastFivePercent_ShowsTimeLeft_CeilingMinutes()
     {
         // 6840/7920 watched -> 18 minutes remain (1080s, ceil to 18m).
-        var s = HistoryFormat.DeriveState(position: 6840, duration: 7920, finished: false);
+        var s = HistoryFormat.DeriveState(Film, position: 6840, duration: 7920, finished: false);
         Assert.Equal(HistoryStateKind.Progress, s.Kind);
         Assert.Equal("18m left", s.Label);
     }
@@ -30,31 +32,33 @@ public class HistoryFormatTests
     public void DeriveState_UnderFivePercent_ShowsBarelyStartedHint()
     {
         // 120/3240 = 3.7% -> "2m in · 4%" (matches the design's interview record).
-        var s = HistoryFormat.DeriveState(position: 120, duration: 3240, finished: false);
+        var s = HistoryFormat.DeriveState(Film, position: 120, duration: 3240, finished: false);
         Assert.Equal(HistoryStateKind.Barely, s.Kind);
         Assert.Equal("2m in · 4%", s.Label);
     }
 
     [Fact]
-    public void DeriveState_ExactlyFivePercent_IsProgress_NotBarely()
+    public void DeriveState_ExactlyFivePercent_IsBarely_AsTheFileOpensFromTheStart()
     {
-        // pct == 0.05 is not < 0.05, so it falls through to the time-left branch.
-        var s = HistoryFormat.DeriveState(position: 50, duration: 1000, finished: false);
+        var s = HistoryFormat.DeriveState(Film, position: 50, duration: 1000, finished: false);
+        Assert.Equal(HistoryStateKind.Barely, s.Kind);
+        Assert.Equal("1m in · 5%", s.Label);
+        s = HistoryFormat.DeriveState(Film, position: 50.5, duration: 1000, finished: false);
         Assert.Equal(HistoryStateKind.Progress, s.Kind);
-        Assert.Equal("16m left", s.Label); // ceil(950/60) = 16
+        Assert.Equal("16m left", s.Label); // ceil(949.5/60) = 16
     }
 
     [Fact]
     public void DeriveState_NearlyDone_ClampsTimeLeftToOneMinute()
     {
-        var s = HistoryFormat.DeriveState(position: 595, duration: 600, finished: false);
+        var s = HistoryFormat.DeriveState(Film, position: 595, duration: 600, finished: false);
         Assert.Equal("1m left", s.Label);
     }
 
     [Fact]
     public void DeriveState_ZeroDuration_IsBarely_WithClampedMinute()
     {
-        var s = HistoryFormat.DeriveState(position: 0, duration: 0, finished: false);
+        var s = HistoryFormat.DeriveState(Film, position: 0, duration: 0, finished: false);
         Assert.Equal(HistoryStateKind.Barely, s.Kind);
         Assert.Equal("1m in · 0%", s.Label);
     }

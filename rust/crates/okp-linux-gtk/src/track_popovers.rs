@@ -2521,15 +2521,12 @@ pub(crate) fn drain_mpv_events(
                     status_toast.show("Cached replay was unavailable — streaming instead");
                 } else if !failed && !handle_interrupted_eof(state, path.as_deref(), last_duration)
                 {
-                    if state.borrow().playlist.list().repeat() != RepeatMode::One {
-                        finish_current_progress(
-                            state,
-                            playlist_entry_id,
-                            path.as_deref(),
-                            last_duration,
-                        );
-                    }
-                    let advanced = advance_playlist_on_eof(state);
+                    let advanced = current_item_ended(
+                        state,
+                        playlist_entry_id,
+                        path.as_deref(),
+                        last_duration,
+                    );
                     if env::var_os("OKP_DEBUG_IDLE_RETURN_SMOKE").is_some()
                         && !advanced
                         && !has_loaded_media(state)

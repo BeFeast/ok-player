@@ -13,6 +13,9 @@ time, and a client ignores the ones it does not know.
 - The server is off until the user turns on **Remote control** in Settings. It
   stops, and its advertisement is withdrawn, during a Private Session. To the
   phone that looks the same as a closed player, on purpose.
+- An Android TV answers while its app is closed. A `play` from a paired phone and
+  a request to pair bring the app to the front if the user allowed that there.
+  Otherwise `play` ends with a sentence in `message`, and the pairing is over.
 - It accepts connections only from loopback, private IPv4 ranges
   (10/8, 172.16/12, 192.168/16), link-local 169.254/16 and the shared range
   100.64/10 that overlay networks use. Any other peer is dropped without a
@@ -138,6 +141,11 @@ calling phone.
 Without a signature, or with one of a phone the player does not know, the reply is
 still 200 with `"paired":false`. `addresses` is present only for a paired phone. `id` is random, made once per
 player profile.
+
+`capabilities` lists what this player acts on. An Apple TV has neither `volume`,
+which `mute` belongs to, nor `fullscreen`, and no YouTube folder. A command the
+player does not list still gives 200 with the unchanged state, so an app that does
+not read the list shows a control without effect and no error.
 
 ## `GET /v1/state`
 

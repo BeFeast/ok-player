@@ -259,7 +259,10 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   superseded Forgejo job. The runner kills a cancelled job, so the bridge keeps a small process
   beside it, on the polling runner, that outlives the kill and cancels the GitHub run.
 - The downloaded artifact is published again as `macos-player-<commit SHA>` on the
-  Forgejo run.
+  Forgejo run. For a run that passed it is the build: the app, its checksum and signing
+  notes, the window snapshots and the logs of the build. The evidence of every
+  verification scenario stays on the GitHub run for 30 days. For a run that failed the
+  whole evidence is published here.
 
 The same job runs on every push to `main`, through the bridge branch `mac-ci/main`. It
 compares the path set with the last commit of `main` that passed a Mac build, not with the
@@ -760,6 +763,10 @@ A paired phone browses and controls the player through the small server that
 okp-core embeds ([docs/remote-protocol.md](../docs/remote-protocol.md)). It is off
 until **Settings → Integration → Remote Control** turns it on, and it stops during a
 Private Session. `Remote/` holds the Mac side:
+
+The Apple TV app compiles `RemoteProtocol`, `RemoteLink`, `RemoteControl`,
+`RemoteAdvertiser`, `RemoteNetwork` and `RemoteArtworkFile` from this folder too, so
+AppKit and the session's types stay out of those files.
 
 - `RemoteLink` wraps the `okp_remote_*` C ABI
   (`rust/crates/okp-ffi/src/remote.rs`). Server threads read what the shell published

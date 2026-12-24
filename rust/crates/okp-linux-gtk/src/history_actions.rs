@@ -84,6 +84,9 @@ pub(crate) fn remove_history_source(
             state.pending_resume = None;
             state.pending_preferences = None;
         }
+        if outcome.is_ok() {
+            crate::queue_resume::forget_source(&mut state, source);
+        }
         outcome
     };
 
@@ -174,6 +177,12 @@ fn apply_confirmed_trash(
         let current = current_history_source(&state);
         move_history_source_to_trash(&mut state.history, source, current.as_ref(), true, trash)
     };
+    if matches!(
+        result,
+        TrashHistoryResult::Moved { .. } | TrashHistoryResult::MovedButHistorySaveFailed { .. }
+    ) {
+        crate::queue_resume::forget_source(&mut state.borrow_mut(), source);
+    }
 
     match result {
         TrashHistoryResult::Moved {

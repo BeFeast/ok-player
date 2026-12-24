@@ -211,6 +211,8 @@ if [[ "${1:-}" == "--inner" ]]; then
     echo "expected at least one GTK end/cancel edge, observed $playback_completions" >&2
     exit 1
   }
+  # This start is about Home, not about the queue the last one left.
+  rm -f "$XDG_CONFIG_HOME/ok-player/queue-resume.json"
   timeout 40s "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
   app_pid=$!
   idle_window_id="$(wait_for_window)" || {

@@ -19,6 +19,8 @@ struct JellyfinTitle: Decodable, Identifiable, Equatable {
     var favorite: Bool? = nil
     var backdrop: Bool? = nil
     var multiple: Bool? = nil
+    /// The edition the place belongs to, when it was kept on this computer. Opaque.
+    var edition: String? = nil
     var lastPlayed: Double? = nil
     var remoteID, seriesID, device: String?
     var nextEpisode: Bool? = nil
@@ -36,7 +38,7 @@ struct JellyfinTitle: Decodable, Identifiable, Equatable {
     }
 
     var localStart: Double {
-        multiple != true && position > 0 && (duration <= 0 || position < duration) ? position : 0
+        (multiple != true || edition != nil) && position > 0 && (duration <= 0 || position < duration) ? position : 0
     }
 }
 
@@ -90,6 +92,7 @@ struct JellyfinReply: Decodable {
     var details: MovieDetails?
     var multiple: Bool?
     var versions: [JellyfinVersion]?
+    var version: String?
     var stream: String?
     var canResume: Bool?
     var page: JellyfinPage?
@@ -360,7 +363,10 @@ final class JellyfinLibrary {
             details = page
             movieVersions = reply.versions ?? []
             multipleSources = reply.multiple == true
-            selectedVersion = multipleSources ? nil : movieVersions.first?.id
+            // A place kept here names its edition. Nothing else picks one of several.
+            selectedVersion = multipleSources
+                ? movieVersions.first(where: { item.edition != nil && $0.revision == item.edition })?.id
+                : movieVersions.first?.id
             versions = []
         }
     }
@@ -1293,6 +1299,7 @@ final class JellyfinLibrary {
         }
         let picked = version ?? chosen
         if let picked { request["version"] = picked.id }
+        else if !privateSession, let edition = item.edition { request["edition"] = edition }
         if let revision = picked?.revision {
             var settings: [String: Any] = ["revision": revision]
             if let audioIndex { settings["audio"] = audioIndex }
@@ -1327,7 +1334,7 @@ final class JellyfinLibrary {
                 return
             }
             let start = library.startPosition(reply, item: item, fromStart: fromStart, preview: preview, explicitVersion: version != nil)
-            library.arm(source, item: item, version: picked?.id)
+            library.arm(source, item: item, version: picked?.id ?? reply.version)
             ready(source, chapter ?? start)
         }
     }

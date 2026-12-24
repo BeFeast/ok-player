@@ -1921,9 +1921,11 @@ def feedback_fixture(folder, appearance):
                 )
                 parts = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
                          for part in mime.iter_parts()}
-                assert set(parts) == {"text", "kind", "meta", "install_id", "screenshot", "log"}
+                assert set(parts) == {"text", "kind", "meta", "install_id", "report_id", "screenshot", "log"}
                 assert parts["text"].decode() == f"OK Player verifier — {appearance}"
                 assert parts["kind"] == b"bug" and UUID(parts["install_id"].decode()).version == 4
+                # The service knows a repeated report by it, and takes only random ones.
+                assert UUID(parts["report_id"].decode()).version == 4
                 meta = json.loads(parts["meta"])
                 fields = {"version", "build", "source", "os", "os_version", "arch", "channel"}
                 # Every build but one of main is a test build and says what it is made of.

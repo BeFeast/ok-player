@@ -233,29 +233,53 @@ class BridgeOutcomeTests(unittest.TestCase):
         run_bridge(Superseded([("in_progress", None), ("completed", "cancelled")]), remote=remote)
         self.assertEqual(remote.refs[REF], "b" * 40)
 
-    def test_collect_ignores_intermediate_build_and_shard_artifacts(self):
-        class MultiArtifactGitHub(FakeGitHub):
-            def __init__(self):
-                super().__init__([("completed", "success")], artifact_zip())
-                self.downloaded = []
+    class ManyArtifacts(FakeGitHub):
+        """What a sharded run publishes. The build is there before the last attempt starts."""
 
-            def artifacts(self, run_id):
-                return [
-                    {"name": f"macos-build-{SHA}-1", "archive_download_url": "build-zip", "expired": False},
-                    {"name": f"macos-verify-shard-1-{SHA}-1", "archive_download_url": "shard-1-zip", "expired": False},
-                    {"name": f"macos-player-{SHA}-1", "archive_download_url": "final-zip", "expired": False},
-                ]
+        def __init__(self, conclusion="success", without=()):
+            super().__init__([("completed", conclusion)], artifact_zip())
+            self.without, self.downloaded = without, []
 
-            def download(self, url):
-                self.downloaded.append(url)
-                return super().download(url)
+        def _current(self):
+            return {**super()._current(), "run_started_at": "2026-12-24T08:00:00Z"}
 
-        github = MultiArtifactGitHub()
+        def artifacts(self, run_id):
+            return [{"name": f"{name}-{SHA}-1", "archive_download_url": url, "expired": url in self.without,
+                     "created_at": f"2026-12-24T{hour}:00:00Z"}
+                    for name, url, hour in (("macos-player", "evidence", "09"),
+                                            ("macos-build", "build", "07"),
+                                            ("macos-build", "failed-build", "06"),
+                                            ("macos-verify-shard-1", "shard", "08"))]
+
+        def download(self, url):
+            self.downloaded.append(url)
+            return super().download(url)
+
+    def collected(self, *args, **options):
+        github = self.ManyArtifacts(*args, **options)
         with tempfile.TemporaryDirectory() as scratch:
             passed, report, _, _ = run_bridge(github, download_dir=scratch)
-            self.assertTrue(passed, report)
-            self.assertEqual(github.downloaded, ["final-zip"])
-            self.assertTrue(Path(scratch, "ok-player-macos-arm64.zip").exists())
+            self.assertTrue(Path(scratch, "ok-player-macos-arm64.zip").exists(), report)
+        return passed, github.downloaded
+
+    def test_a_run_that_passed_costs_only_the_download_of_its_newest_build(self):
+        self.assertEqual(self.collected(), (True, ["build"]))
+
+    def test_a_run_that_failed_brings_the_whole_evidence(self):
+        self.assertEqual(self.collected("failure"), (False, ["evidence"]))
+
+    def test_a_run_that_passed_without_a_build_artifact_brings_the_evidence(self):
+        self.assertEqual(self.collected(without=("build", "failed-build")), (True, ["evidence"]))
+
+    def test_a_damaged_build_is_not_green_because_the_evidence_is_there(self):
+        class Damaged(self.ManyArtifacts):
+            def download(self, url):
+                super().download(url)
+                return artifact_zip(listed="0" * 64) if url == "build" else self.artifact
+
+        github = Damaged()
+        self.assertFalse(run_bridge(github)[0])
+        self.assertEqual(github.downloaded, ["build"])
 
     def test_failed_verify_shard_makes_multi_job_run_red_and_prints_shard_log(self):
         class ShardedFailureGitHub(FakeGitHub):

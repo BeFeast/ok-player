@@ -226,11 +226,23 @@ class Where(unittest.TestCase):
     def test_each_way_checks_the_source_once(self):
         container, queue = self.names(), self.names(**QUEUE)
         self.assertEqual(queue - container, {
-            "Build queue client", "Install what the repository checks need",
+            "Build queue client", "Send Clippy and the tests to the build queue",
+            "Install what the repository checks need",
             "Clippy and tests in the build queue"})
         self.assertEqual(container - queue, {
             "Install Linux dependencies", "Clippy", "Test",
             "Restore Cargo dependencies and build outputs"})
+
+    def test_the_queue_works_while_the_job_does_its_short_checks(self):
+        names = [item.get("name") for item in STEPS]
+        order = ["Build queue client", "Send Clippy and the tests to the build queue",
+                 "Install Rust toolchain", "Format", "Lane split policy tests",
+                 "Clippy and tests in the build queue", evidence.SOURCE_PASSED]
+        places = [names.index(name) for name in order]
+        self.assertEqual(places, sorted(places))
+        sent, awaited = (step(name)["run"].split() for name in (order[1], order[5]))
+        self.assertEqual((sent[1], awaited[1]), ("start", "wait"))
+        self.assertEqual((sent[0], sent[2]), (awaited[0], awaited[2]))
 
     def test_queue_that_does_not_answer_leaves_the_work_to_the_container(self):
         for ready in ("", "false"):

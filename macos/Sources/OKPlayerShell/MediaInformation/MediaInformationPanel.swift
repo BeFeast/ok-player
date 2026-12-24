@@ -38,6 +38,8 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     var openInBrowser: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// Seek the playing video to a time code of its description.
     var seek: (Double) -> Void = { _ in }
+    /// The reader was on About when its video went away, and has chosen no other tab since.
+    private var returnsToAbout = false
     private let sourceLabel = NSTextField(labelWithString: "")
     /// The footer path, as the Linux window shows it.
     let pathLabel = NSTextField(labelWithString: "")
@@ -72,6 +74,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     /// video's public page, so another item keeps the tab the reader last chose.
     func present(selecting tab: MediaInformationTab? = nil) {
         refresh()
+        if tab != nil { returnsToAbout = false }
         if let tab, tab.rawValue < tabs.segmentCount, model.tab != tab {
             model.tab = tab
             tabs.selectedSegment = tab.rawValue
@@ -107,7 +110,14 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         let descriptionTab = MediaInformationTab.videoDescription
         let count = descriptionTab.rawValue + (hasPage ? 1 : 0)
         if tabs.segmentCount != count {
-            if !hasPage && model.tab == descriptionTab { model.tab = .streams }
+            // Between two videos there is no page for a moment.
+            if !hasPage && model.tab == descriptionTab {
+                model.tab = .streams
+                returnsToAbout = true
+            } else if hasPage && returnsToAbout {
+                model.tab = descriptionTab
+                returnsToAbout = false
+            }
             tabs.segmentCount = count
             if hasPage { tabs.setLabel(descriptionTab.title, forSegment: descriptionTab.rawValue) }
             tabs.selectedSegment = model.tab.rawValue
@@ -139,6 +149,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
 
     @objc private func changeTab() {
         guard let tab = MediaInformationTab(rawValue: tabs.selectedSegment) else { return }
+        returnsToAbout = false
         model.tab = tab
         updateContent()
     }

@@ -168,6 +168,11 @@ round must satisfy, against the logical layout read back from DisplayConfig:
 - the compositor-APPLIED frame rect (polled until stable across consecutive
   reads) is contained in a single monitor's workarea.
 
+On Wayland the window keeps its top-left corner, so on a desktop that continues past the
+monitor's right or bottom edge the player asks the compositor how far a window of the wanted
+size would have to move, and shrinks the fit by what is missing (#781). The answer and the
+settled size are in the `window fit room:` record, logged before the request.
+
 Guardrails: `--rounds` below 3 is rejected (the acceptance contract requires
 at least three launches per clip), and the recursive `--root` cleanup only
 runs inside a directory the harness owns — system/shared roots are refused,

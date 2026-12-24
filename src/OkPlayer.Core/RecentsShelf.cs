@@ -8,6 +8,14 @@ namespace OkPlayer.Core;
 /// Kept here, engine- and UI-agnostic, so the rules are unit-tested rather than buried in the view.</summary>
 public static class RecentsShelf
 {
+    /// <summary>End of the opening part that does not count as started: the first 5%, but at most a minute of
+    /// sound and six minutes of anything else, so a long recording keeps its place (#1591). The same rule as
+    /// <c>okp_core::recents_shelf::opening_end</c>. This shell also runs without the shared library, so it has
+    /// its own copy, and resume_opening.json holds both to the same cases.</summary>
+    /// <param name="path">The history key: a file path or a URL.</param>
+    public static double OpeningEnd(string path, double duration)
+        => Math.Min(duration * 0.05, MediaFormats.IsAudio(path) ? 60 : 360);
+
     /// <summary>How many cards to show: as many whole cards as fit <paramref name="rowWidth"/>, capped by how
     /// many are actually <paramref name="available"/>.
     ///

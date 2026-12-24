@@ -1,8 +1,36 @@
+import CoreGraphics
 import Foundation
 
 // The documents of the okp_remote_* C ABI (rust/crates/okp-ffi/src/remote.rs), which
 // are the types of okp-core's `remote` module. They can hold a pairing code or a media
-// address: never log them.
+// address: never log them. The Mac and the Apple TV app compile this file, RemoteLink,
+// RemoteControl, RemoteAdvertiser, RemoteNetwork and RemoteArtworkFile from here.
+
+enum RemoteJSON {
+    static func encode<Value: Encodable>(_ value: Value) -> String? {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func decode<Value: Decodable>(_ type: Value.Type, from text: String) -> Value? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try? decoder.decode(type, from: Data(text.utf8))
+    }
+}
+
+/// One plain sentence for the user.
+struct RemoteProblem: Error {
+    var description: String
+}
+
+/// What a player can do beyond its library and transport.
+struct RemoteFeatures: Encodable, Equatable {
+    var youtube = true
+    var volume = true
+    var fullscreen = true
+}
 
 /// What a phone asked the player to do.
 enum PhoneCommand: Equatable {
@@ -131,6 +159,8 @@ struct RemoteHostState: Encodable, Equatable {
     var status = Status.idle
     var title: String?
     var media: String?
+    /// The Jellyfin item that plays, where `media` alone does not lead to it.
+    var item: String?
     /// A picture file for the current item.
     var artwork: String?
     /// Changes whenever another source is opened or the source is closed.
@@ -148,4 +178,40 @@ struct RemoteHostState: Encodable, Equatable {
     var message: String?
     /// The last `PhonePlay` that failed before anything was opened.
     var failedPlay: FailedPlay?
+}
+
+/// The picture the player already shows for what plays. `id` tells one from the next
+/// without comparing pixels.
+struct RemoteArtworkImage {
+    var id: ObjectIdentifier
+    var image: () -> CGImage?
+}
+
+/// The code on the player's screen while a phone pairs.
+protocol RemotePairingPresenting: AnyObject {
+    func close()
+}
+
+/// What remote control needs from the player. Each app implements it over the
+/// paths a click takes; tests stand in for it.
+protocol RemotePlayer: AnyObject {
+    /// Counts opens, so that opening the same address again is still a new source.
+    var remoteOpenCount: UInt64 { get }
+    /// The song of an album, which plays beside the session.
+    var remoteTrack: ObjectIdentifier? { get }
+    var remoteArtwork: RemoteArtworkImage? { get }
+    /// Without `source`, `artwork` and `failedPlay`, which the controller keeps.
+    func remoteState() -> RemoteHostState
+    /// Returns whether the player took it.
+    @discardableResult
+    func run(_ command: PhoneCommand) -> Bool
+    /// Open what the phone chose as if it had been clicked. `wanted` turns false when
+    /// another choice or a stop replaced it; `failed` gets one sentence.
+    func play(_ request: PhonePlay, wanted: @escaping () -> Bool, failed: @escaping (String) -> Void)
+    /// Let the server browse with the library's own client.
+    func shareLibrary(with server: OpaquePointer)
+    /// The player's own YouTube sign-in may be used.
+    var remoteAccountConnected: Bool { get }
+    /// The sign-in's cookies as a `WebCookie` list document; `nil` without a sign-in.
+    func remoteCookies(_ completion: @escaping (String?) -> Void)
 }

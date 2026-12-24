@@ -1,5 +1,15 @@
 import AppKit
 
+extension RemoteControl {
+    /// The session reported a batch and the player shows it already.
+    func sessionChanged(_ batch: EventBatch) {
+        playerChanged(replaced: batch.events.contains { event in
+            guard case .snapshotChanged(let changes) = event else { return false }
+            return changes.contains { if case .source = $0 { return true } else { return false } }
+        })
+    }
+}
+
 extension RemoteHostState {
     /// The session's part of the state. An album that plays beside it replaces the
     /// media, and a failure card is an error with its own sentence.
@@ -217,7 +227,9 @@ extension PlayerApp: RemotePlayer {
     /// Signing in for recovery alone does not extend to feeds: Settings asks separately.
     var remoteAccountConnected: Bool { !isTrial && youTubeAccess.web.playbackAuthorized }
 
-    func remoteCookies(_ completion: @escaping ([WebCookie]?) -> Void) {
-        youTubeAccess.web.exportCookies { cookies in completion(YouTubeCookies.isSignedIn(cookies) ? cookies : nil) }
+    func remoteCookies(_ completion: @escaping (String?) -> Void) {
+        youTubeAccess.web.exportCookies { cookies in
+            completion(YouTubeCookies.isSignedIn(cookies) ? RemoteJSON.encode(cookies) : nil)
+        }
     }
 }

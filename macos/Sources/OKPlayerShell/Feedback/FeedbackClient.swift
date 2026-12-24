@@ -40,6 +40,8 @@ struct FeedbackForm: Decodable {
     var privacy: String
     var reporterName: String
     var draft: Draft?
+    /// What the send button does next.
+    var sendLabel = "Send"
 }
 
 struct FeedbackIssue: Decodable {
@@ -54,6 +56,7 @@ struct FeedbackClient: Sendable {
     struct Failure: LocalizedError {
         var message: String
         var retryToken: String? = nil
+        var sendLabel: String? = nil
         var errorDescription: String? { message }
     }
 
@@ -61,6 +64,7 @@ struct FeedbackClient: Sendable {
         let value: Value?
         let error: String?
         let retryToken: String?
+        let sendLabel: String?
     }
 
     private struct Submission: Encodable {
@@ -92,7 +96,8 @@ struct FeedbackClient: Sendable {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let response = try decoder.decode(Response<Value>.self, from: data)
         guard let value = response.value else {
-            throw Failure(message: response.error ?? "Could not read feedback.", retryToken: response.retryToken)
+            throw Failure(message: response.error ?? "Could not read feedback.", retryToken: response.retryToken,
+                          sendLabel: response.sendLabel)
         }
         return value
     }

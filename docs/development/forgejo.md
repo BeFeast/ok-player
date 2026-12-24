@@ -17,7 +17,8 @@ machine that is deleted afterwards; the queue enforces that, not the workflow, b
 request can change its workflow file. Forks get no secrets and pushes to `main` write the
 Cargo cache, so both stay in the container. So does a pull request when the queue does not
 answer: the step warns and the job goes on. Deleting `OKP_QUEUE_KEY` is the rollback.
-The queue's machine installs what `scripts/ci-rust-requirements.sh workspace` lists. A task
+The tasks are sent before the job's own short checks and
+awaited after them. The queue's machine installs what `scripts/ci-rust-requirements.sh workspace` lists. A task
 that finds itself on another machine installs nothing, stops and names what is missing. This
 log is public, so the queue's own lines are cut down to numbers. A push to `main` reuses the green check of the pull request it merged when
 both have the same git tree. A title or body edit never builds a head that another run has

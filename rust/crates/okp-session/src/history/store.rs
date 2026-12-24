@@ -326,7 +326,7 @@ impl HistoryStore {
     /// Where an open of `source` starts and which remembered choices it gets,
     /// by the rules both shells follow: a private session restores nothing, and
     /// resuming also needs the resume setting on. The position follows the core
-    /// resume rule (past the first 5%, before the end, unfinished).
+    /// resume rule (past the opening part, before the end, unfinished).
     pub fn restore_for_open(
         &self,
         source: &PlaylistItem,

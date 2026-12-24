@@ -16,8 +16,10 @@ const MAX_STATE: u64 = 12 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub const PRIVACY: &str = "Your description, app and OS details, and any screenshot will be public in the OK Player issue tracker. Name, installation ID and diagnostics are private.";
-const UNCERTAIN: &str =
-    "Delivery could not be confirmed. Check the OK Player issue tracker before retrying.";
+const UNCERTAIN: &str = "Could not confirm that your report arrived. It is saved on this device. Retry will not create a second issue.";
+const CONFLICT: &str = "An earlier version of this report has already arrived. Send your changes as a new report, or discard them.";
+const KEY_LOST: &str = "OK Player can no longer tell whether this report arrived. Check the OK Player issue tracker before sending it as a new report.";
+const CLEANUP_FAILED: &str = "Your report arrived, but the saved copy could not be removed. Retry will not create a second issue.";
 const LOCAL_ERROR: &str = "Could not save or read feedback on this device.";
 const BUSY: &str = "Feedback is being sent from another window.";
 const STALE: &str = "The saved feedback has changed. Reopen Feedback before trying again.";
@@ -128,6 +130,38 @@ struct State {
     install_id: Option<Uuid>,
     reporter_name: String,
     draft: Option<Draft>,
+    /// Names the draft to the service, which answers a repeat with the same issue. Made before
+    /// the first attempt. A draft without one goes out as a new report. Never shown to a shell.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_report_id"
+    )]
+    report_id: Option<Uuid>,
+}
+
+impl State {
+    /// What the send button does next, in the words of all three shells.
+    fn send_label(&self) -> &'static str {
+        match (&self.draft, self.report_id) {
+            (None, _) => "Send",
+            (Some(_), Some(_)) => "Retry",
+            (Some(_), None) => "Send as New Report",
+        }
+    }
+}
+
+/// A damaged key must not take the viewer's words with it: it reads as the nil UUID.
+fn read_report_id<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Option<Uuid>, D::Error> {
+    let saved = Option::<serde_json::Value>::deserialize(data)?;
+    Ok(saved.map(|value| {
+        value
+            .as_str()
+            .and_then(|text| text.parse::<Uuid>().ok())
+            // The service takes only random keys.
+            .filter(|id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122)
+            .unwrap_or(Uuid::nil())
+    }))
 }
 
 #[derive(Serialize)]
@@ -135,6 +169,7 @@ pub struct Form {
     pub privacy: &'static str,
     pub reporter_name: String,
     pub draft: Option<Draft>,
+    pub send_label: &'static str,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -148,6 +183,8 @@ pub struct SendFailure {
     pub message: &'static str,
     /// Present only when this attempt saved a pending report.
     pub token: Option<Uuid>,
+    /// The new title of the send button, present together with the token.
+    pub send_label: Option<&'static str>,
 }
 
 impl From<&'static str> for SendFailure {
@@ -155,6 +192,7 @@ impl From<&'static str> for SendFailure {
         Self {
             message,
             token: None,
+            send_label: None,
         }
     }
 }
@@ -184,6 +222,7 @@ impl Outbox {
         let state = self.read()?;
         Ok(Form {
             privacy: PRIVACY,
+            send_label: state.send_label(),
             reporter_name: state.reporter_name,
             draft: state.draft,
         })
@@ -196,6 +235,7 @@ impl Outbox {
             return Err(STALE);
         }
         state.draft = None;
+        state.report_id = None;
         self.save(&state)
     }
 
@@ -226,12 +266,18 @@ impl Outbox {
         }
         let install_id = *state.install_id.get_or_insert_with(Uuid::new_v4);
         state.reporter_name = name.to_owned();
+        if state.draft.is_none() {
+            state.report_id = None;
+        }
+        // Kept for an edited report too: only the service knows whether the earlier text arrived.
+        let report_id = *state.report_id.get_or_insert_with(Uuid::new_v4);
         let (boundary, body) = multipart(
             &report,
             &meta,
             screenshot.as_deref(),
             log.as_deref(),
             install_id,
+            report_id,
         );
         let token = Uuid::new_v4();
         state.draft = Some(Draft {
@@ -242,19 +288,30 @@ impl Outbox {
         self.save(&state)?;
         match self.post(&boundary, &body) {
             Ok(receipt) => {
+                let send_label = state.send_label();
                 state.draft = None;
-                self.save(&state).map_err(|_| "The issue was created. Local cleanup failed. Check the issue tracker before retrying.")?;
+                state.report_id = None;
+                self.save(&state).map_err(|_| SendFailure {
+                    message: CLEANUP_FAILED,
+                    token: Some(token),
+                    send_label: Some(send_label),
+                })?;
                 Ok(receipt)
             }
             Err(message) => {
                 if let Some(draft) = &mut state.draft {
                     draft.message = message.into();
                 }
+                if message == CONFLICT {
+                    // The key belongs to the text that arrived. This one needs its own.
+                    state.report_id = None;
+                }
                 // The durable pre-send snapshot already has the same retry token.
                 let _ = self.save(&state);
                 Err(SendFailure {
                     message,
                     token: Some(token),
+                    send_label: Some(state.send_label()),
                 })
             }
         }
@@ -270,7 +327,14 @@ impl Outbox {
                 if bytes.len() as u64 > MAX_STATE {
                     return Err(LOCAL_ERROR);
                 }
-                serde_json::from_slice(&bytes).map_err(|_| LOCAL_ERROR)
+                let mut state: State = serde_json::from_slice(&bytes).map_err(|_| LOCAL_ERROR)?;
+                if state.report_id == Some(Uuid::nil()) {
+                    state.report_id = None;
+                    if let Some(draft) = &mut state.draft {
+                        draft.message = KEY_LOST.into();
+                    }
+                }
+                Ok(state)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
             Err(_) => Err(LOCAL_ERROR),
@@ -340,6 +404,7 @@ impl Outbox {
             404 => {
                 Err("OK Player feedback is not available on the server yet. Your report was saved.")
             }
+            409 => Err(CONFLICT),
             429 => {
                 Err("The feedback service is rate limited. Your report was saved. Try again later.")
             }
@@ -365,6 +430,7 @@ fn multipart(
     png: Option<&[u8]>,
     log: Option<&[u8]>,
     install_id: Uuid,
+    report_id: Uuid,
 ) -> (String, Vec<u8>) {
     let boundary = format!("okp-{}", Uuid::new_v4());
     let mut bytes = Vec::new();
@@ -392,6 +458,7 @@ fn multipart(
     );
     part("meta", None, meta);
     part("install_id", None, install_id.to_string().as_bytes());
+    part("report_id", None, report_id.to_string().as_bytes());
     if !report.reporter_name.trim().is_empty() {
         part(
             "reporter_name",
@@ -459,8 +526,22 @@ mod tests {
 
     type Request = (String, Vec<u8>);
 
+    const CREATED: (&str, &str) = (
+        "201 Created",
+        r#"{"issue_number":17,"issue_url":"https://git.oklabs.uk/BeFeast/ok-player/issues/17"}"#,
+    );
+    /// The report arrives and the connection closes without an answer.
+    const LOST: (&str, &str) = ("", "");
+
     fn fixture(
         responses: Vec<(&'static str, &'static str)>,
+    ) -> (u16, mpsc::Receiver<Request>, thread::JoinHandle<()>) {
+        fixture_with(responses, || {})
+    }
+
+    fn fixture_with(
+        responses: Vec<(&'static str, &'static str)>,
+        before_answer: impl Fn() + Send + 'static,
     ) -> (u16, mpsc::Receiver<Request>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -491,7 +572,11 @@ mod tests {
                     .unwrap();
                 let mut bytes = vec![0; length];
                 input.read_exact(&mut bytes).unwrap();
+                before_answer();
                 sender.send((headers, bytes)).unwrap();
+                if (status, payload) == LOST {
+                    continue;
+                }
                 write!(
                     socket,
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -586,6 +671,182 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// The request without its random multipart boundary.
+    fn content((headers, body): &Request) -> Vec<u8> {
+        let boundary = headers.split_once("boundary=").unwrap().1;
+        let boundary = boundary.lines().next().unwrap();
+        String::from_utf8_lossy(body).replace(boundary, "").into()
+    }
+
+    fn report_id((headers, body): &Request) -> String {
+        String::from_utf8(field(headers, body, "report_id")).unwrap()
+    }
+
+    fn saved(outbox: &Outbox) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(&outbox.path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_lost_answer_is_retried_after_a_restart_as_the_same_report() {
+        let (port, requests, worker) = fixture(vec![LOST, CREATED, CREATED]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        assert_eq!(outbox.form().unwrap().send_label, "Send");
+        let failure = outbox.submit(None, report()).err().unwrap();
+        assert_eq!(failure.message, UNCERTAIN);
+        assert_eq!(failure.send_label, Some("Retry"));
+        let first = requests.recv().unwrap();
+        let key = report_id(&first);
+        assert_eq!(key.parse::<Uuid>().unwrap().get_version_num(), 4);
+        assert_eq!(saved(&outbox)["report_id"], key.as_str());
+
+        // Only its own private field carries the key.
+        assert_eq!(
+            String::from_utf8_lossy(&first.1)
+                .matches(key.as_str())
+                .count(),
+            1
+        );
+        let reopened = Outbox::loopback(dir.path(), port);
+        let form = reopened.form().unwrap();
+        assert!(!serde_json::to_string(&form).unwrap().contains(&key));
+        assert!(!format!("{failure:?}").contains(&key));
+        assert_eq!(form.send_label, "Retry");
+
+        let draft = form.draft.unwrap();
+        reopened.submit(Some(draft.token), draft.report).unwrap();
+        let second = requests.recv().unwrap();
+        assert!(
+            content(&first) == content(&second),
+            "the service compares every field"
+        );
+        assert!(saved(&reopened).get("report_id").is_none());
+
+        reopened.submit(None, report()).unwrap();
+        assert_ne!(report_id(&requests.recv().unwrap()), key);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_changed_report_becomes_a_second_issue_only_when_the_viewer_says_so() {
+        let conflict = (
+            "409 Conflict",
+            r#"{"error":"report id already used with different content"}"#,
+        );
+        let (port, requests, worker) = fixture(vec![LOST, conflict, LOST, CREATED]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        let lost = outbox.submit(None, report()).err().unwrap();
+        let first = report_id(&requests.recv().unwrap());
+
+        let mut changed = report();
+        changed.text.push_str(", with more detail");
+        let refused = outbox.submit(lost.token, changed.clone()).err().unwrap();
+        assert_eq!(report_id(&requests.recv().unwrap()), first);
+        assert_eq!(refused.message, CONFLICT);
+        assert_eq!(refused.send_label, Some("Send as New Report"));
+        let form = Outbox::loopback(dir.path(), port).form().unwrap();
+        assert_eq!(form.send_label, "Send as New Report");
+        let draft = form.draft.unwrap();
+        assert_eq!(draft.message, CONFLICT);
+        assert_eq!(draft.report.text, changed.text);
+
+        // The new report is protected in its turn.
+        let lost = outbox.submit(refused.token, changed.clone()).err().unwrap();
+        assert_eq!(lost.send_label, Some("Retry"));
+        let request = requests.recv().unwrap();
+        let second = report_id(&request);
+        assert_ne!(second, first);
+        assert_eq!(
+            field(&request.0, &request.1, "text"),
+            changed.text.as_bytes()
+        );
+        outbox.submit(lost.token, changed).unwrap();
+        assert_eq!(report_id(&requests.recv().unwrap()), second);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_damaged_key_keeps_the_report_and_asks_before_sending_it_as_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, requests, worker) = fixture(vec![LOST, CREATED]);
+        let outbox = Outbox::loopback(dir.path(), port);
+        outbox.submit(None, report()).err().unwrap();
+        let first = report_id(&requests.recv().unwrap());
+        let mut state = saved(&outbox);
+        for damaged in [
+            serde_json::json!("not a key"),
+            serde_json::json!(7),
+            serde_json::json!("00000000-0000-0000-0000-000000000000"),
+            serde_json::json!("6ba7b810-9dad-11d1-80b4-00c04fd430c8"),
+        ] {
+            state["report_id"] = damaged;
+            fs::write(&outbox.path, state.to_string()).unwrap();
+            let form = outbox.form().unwrap();
+            assert_eq!(form.send_label, "Send as New Report");
+            let draft = form.draft.unwrap();
+            assert_eq!(draft.message, KEY_LOST);
+            assert_eq!(draft.report.text, report().text);
+        }
+        let draft = outbox.form().unwrap().draft.unwrap();
+        outbox.submit(Some(draft.token), draft.report).unwrap();
+        let fresh = report_id(&requests.recv().unwrap());
+        assert_eq!(fresh.parse::<Uuid>().unwrap().get_version_num(), 4);
+        assert_ne!(fresh, first);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_draft_from_an_older_version_gets_a_key_with_its_next_attempt() {
+        let (port, requests, worker) = fixture(vec![LOST, LOST, CREATED]);
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Outbox::loopback(dir.path(), port);
+        outbox.submit(None, report()).err().unwrap();
+        requests.recv().unwrap();
+        let mut state = saved(&outbox);
+        state.as_object_mut().unwrap().remove("report_id");
+        state["draft"]["message"] = "Check the tracker first.".into();
+        fs::write(&outbox.path, state.to_string()).unwrap();
+
+        let form = outbox.form().unwrap();
+        assert_eq!(form.send_label, "Send as New Report");
+        let draft = form.draft.unwrap();
+        assert_eq!(draft.message, "Check the tracker first.");
+        let lost = outbox.submit(Some(draft.token), report()).err().unwrap();
+        let key = report_id(&requests.recv().unwrap());
+        outbox.submit(lost.token, report()).unwrap();
+        assert_eq!(report_id(&requests.recv().unwrap()), key);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_saved_copy_that_outlives_its_delivery_is_retried_as_the_same_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, copy) = (
+            dir.path().join("feedback-test.json"),
+            dir.path().join("copy"),
+        );
+        let (port, requests, worker) = fixture_with(vec![CREATED, CREATED], {
+            let (file, copy) = (file.clone(), copy.clone());
+            move || {
+                // A directory in the way makes the save after the answer fail.
+                fs::rename(&file, &copy).unwrap();
+                fs::create_dir(&file).unwrap();
+            }
+        });
+        let outbox = Outbox::loopback(dir.path(), port);
+        let failure = outbox.submit(None, report()).err().unwrap();
+        assert_eq!(failure.message, CLEANUP_FAILED);
+        assert_eq!(failure.send_label, Some("Retry"));
+        let key = report_id(&requests.recv().unwrap());
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&copy, &file).unwrap();
+        let again = outbox.submit(failure.token, report()).err().unwrap();
+        assert_eq!(again.message, CLEANUP_FAILED, "it was sent again");
+        assert_eq!(report_id(&requests.recv().unwrap()), key);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn keeps_offline_report_until_discard_and_rejects_oversized_input() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -604,7 +865,9 @@ mod tests {
         );
         let draft = outbox.form().unwrap().draft.unwrap();
         assert_eq!(draft.message, UNCERTAIN);
+        assert!(saved(&outbox)["report_id"].is_string());
         outbox.discard(draft.token).unwrap();
         assert!(outbox.form().unwrap().draft.is_none());
+        assert!(saved(&outbox).get("report_id").is_none());
     }
 }
