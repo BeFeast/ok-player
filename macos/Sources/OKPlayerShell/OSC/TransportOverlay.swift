@@ -298,6 +298,7 @@ final class TransportOverlay: NSView, NSMenuDelegate {
         scrubber.progress = placeholder ? 0 : view.progress
         scrubber.buffered = placeholder ? 0 : view.buffered
         scrubber.ticks = placeholder ? [] : view.chapterTicks
+        scrubber.showAccessibilityPosition(placeholder ? nil : view)
         volumeSlider.volume = view.volume
         volumeSlider.toolTip = view.volume.readout
         volumeSlider.setAccessibilityValue(view.volume.readout)
