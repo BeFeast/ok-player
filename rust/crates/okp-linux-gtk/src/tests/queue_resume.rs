@@ -294,6 +294,19 @@ fn a_file_another_program_sends_during_the_start_wins() {
 }
 
 #[test]
+fn a_request_that_opens_nothing_still_keeps_the_old_queue_away() {
+    let folder = Folder::new();
+    folder.playing().stop();
+    let run = folder.start();
+    deliver_launch_request(
+        &run.delivery,
+        &run.state,
+        LaunchRequest::Open(PlaylistItem::Local(folder.root.path().join("notes.txt"))),
+    );
+    run.stays_empty();
+}
+
+#[test]
 fn closed_private_and_forgotten_media_do_not_come_back() {
     type Leave = fn(&Run, &Folder);
     let ways: [(&str, Leave); 5] = [
