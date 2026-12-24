@@ -192,7 +192,21 @@ public class YouTubeAccountTests
     private readonly string _folder = SignInSamples.NewFolder();
     private long _now = SignInSamples.Now;
 
-    private YouTubeAccount Open() => new(_folder, new Flip(), () => _now);
+    private bool _private;
+
+    private YouTubeAccount Open() => new(_folder, new Flip(), () => _now, () => _private);
+
+    /// <summary>What a run would be handed now.</summary>
+    private static IReadOnlyList<YouTubeCookie>? Held(YouTubeAccount account)
+    {
+        using YouTubeSignInRun? run = account.Begin();
+        return run?.Cookies;
+    }
+
+    private static readonly TimeSpan Briefly = TimeSpan.FromMilliseconds(200);
+
+    private static IReadOnlyList<YouTubeCookie> Other() =>
+        [SignInSamples.Cookie("SAPISID", "other-account"), SignInSamples.Cookie("LOGIN_INFO", "other-login")];
 
     private string Saved => Path.Combine(_folder, YouTubeAccount.FileName);
 
@@ -211,7 +225,7 @@ public class YouTubeAccountTests
         Assert.DoesNotContain("SAPISID", onDisk);
         Assert.DoesNotContain("secret", onDisk);
         Assert.Equal([Saved], Directory.GetFiles(_folder)); // no staging file stays
-        Assert.Equal(["SAPISID", "LOGIN_INFO", "SID"], Open().Cookies()!.Select(c => c.Name));
+        Assert.Equal(["SAPISID", "LOGIN_INFO", "SID"], Held(Open())!.Select(c => c.Name));
         Assert.True(Open().SignedIn);
     }
 
@@ -230,12 +244,12 @@ public class YouTubeAccountTests
         Assert.True(account.Save(SignInSamples.SignedIn()));
 
         _now = SignInSamples.Later + 1;
-        Assert.Null(account.Cookies());
+        Assert.Null(Held(account));
         _now = SignInSamples.Now;
-        Assert.NotNull(account.Cookies());
+        Assert.NotNull(Held(account));
 
         File.WriteAllBytes(Saved, [1, 2, 3]); // not made by this user's protector
-        Assert.Null(account.Cookies());
+        Assert.Null(Held(account));
         Assert.False(account.SignedIn);
     }
 
@@ -245,37 +259,238 @@ public class YouTubeAccountTests
         YouTubeAccount account = Open();
         Assert.True(account.Save(SignInSamples.SignedIn()));
 
-        account.Rotated([SignInSamples.Cookie("SAPISID", "rotated"), SignInSamples.Cookie("NEW")]);
+        using (YouTubeSignInRun run = account.Begin()!)
+            run.Rotated([SignInSamples.Cookie("SAPISID", "rotated"), SignInSamples.Cookie("NEW")]);
 
-        IReadOnlyList<YouTubeCookie> cookies = Open().Cookies()!;
+        IReadOnlyList<YouTubeCookie> cookies = Held(Open())!;
         Assert.Equal(["SAPISID", "LOGIN_INFO", "SID", "NEW"], cookies.Select(c => c.Name));
         Assert.Equal("rotated", cookies[0].Value);
     }
 
     [Fact]
-    public void Signing_out_removes_the_cookies_the_profile_and_what_a_lookup_left()
+    public void Signing_out_removes_the_cookies_the_profiles_and_what_a_lookup_left()
     {
         YouTubeAccount account = Open();
         Assert.True(account.Save(SignInSamples.SignedIn()));
-        Directory.CreateDirectory(Path.Combine(account.ProfileFolder, "EBWebView", "Default"));
-        File.WriteAllText(Path.Combine(account.ProfileFolder, "EBWebView", "Default", "Cookies"), "profile");
+        string profile = account.BeginSignIn()!.ProfileFolder;
+        Directory.CreateDirectory(Path.Combine(profile, "EBWebView", "Default"));
+        File.WriteAllText(Path.Combine(profile, "EBWebView", "Default", "Cookies"), "profile");
         Directory.CreateDirectory(account.CookieFolder);
         string left = Path.Combine(account.CookieFolder, YouTubeCookieFile.Prefix + "left.txt");
         File.WriteAllText(left, "left");
         int changed = 0;
         account.Changed += () => changed++;
+        Assert.True(account.HasData);
 
-        Assert.True(account.SignOut());
+        YouTubeSignOutResult result = account.SignOut();
 
+        Assert.Equal(new YouTubeSignOutResult(AccountGone: true, FilesGone: true, ProfilesGone: true), result);
+        Assert.True(result.Complete);
         Assert.Equal(1, changed);
         Assert.False(File.Exists(Saved));
-        Assert.False(Directory.Exists(account.ProfileFolder));
+        Assert.False(Directory.Exists(account.ProfilesFolder));
         Assert.False(File.Exists(left));
         Assert.False(account.SignedIn);
-        // A lookup that was still running when the viewer signed out must not sign them in again.
-        account.Rotated([SignInSamples.Cookie("SAPISID", "rotated")]);
+        Assert.False(account.HasData);
+        Assert.True(account.SignOut().Complete); // nothing left is fine
+    }
+
+    [Fact]
+    public void A_sign_out_that_leaves_something_says_what_and_stays_possible()
+    {
+        YouTubeAccount account = Open();
+        Assert.False(account.HasData);
+        // A profile that a sign-in window left: there is no live sign-in, and still something to remove.
+        Directory.CreateDirectory(Path.Combine(account.ProfilesFolder, "left"));
+        Assert.False(account.SignedIn);
+        Assert.True(account.HasData);
+        Assert.True(account.SignOut().Complete);
+        Assert.False(account.HasData);
+
+        // The saved sign-in cannot be deleted: the viewer is not told that they are signed out.
+        Directory.CreateDirectory(Path.Combine(Saved, "held"));
+        YouTubeSignOutResult result = account.SignOut();
+        Assert.False(result.AccountGone);
+        Assert.False(result.Complete);
+        Assert.True(account.HasData);
+    }
+
+    [Fact]
+    public void Leftover_cookies_files_that_cannot_be_removed_are_reported()
+    {
+        if (OperatingSystem.IsWindows() || Environment.UserName == "root")
+            return; // the stand-in for a file in use is a folder that may not be written
+        YouTubeAccount account = Open();
+        Directory.CreateDirectory(account.CookieFolder);
+        File.WriteAllText(Path.Combine(account.CookieFolder, YouTubeCookieFile.Prefix + "held.txt"), "held");
+        File.SetUnixFileMode(account.CookieFolder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.False(YouTubeCookieFile.RemoveLeftovers(account.CookieFolder, TimeSpan.Zero));
+            YouTubeSignOutResult result = account.SignOut();
+            Assert.False(result.FilesGone);
+            Assert.False(result.Complete);
+            Assert.True(account.HasData);
+        }
+        finally
+        {
+            File.SetUnixFileMode(
+                account.CookieFolder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        Assert.True(account.SignOut().Complete);
+    }
+
+    [Fact]
+    public async Task Signing_out_withdraws_the_sign_in_stops_the_run_and_waits_for_it_before_deleting()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun run = account.Begin()!;
+        Assert.True(run.Allowed);
+        bool storeThereWhenRunEnded = false;
+        using CancellationTokenRegistration stopped = run.Stopped.Register(() => { });
+
+        Task<YouTubeSignOutResult> signOut = Task.Run(() => account.SignOut());
+        for (int waited = 0; !run.Stopped.IsCancellationRequested && waited < 200; waited++)
+            await Task.Delay(25);
+
+        Assert.True(run.Stopped.IsCancellationRequested); // the run is told to stop
+        Assert.False(run.Allowed);                        // and may not use the sign-in any more
+        await Task.Delay(150);
+        Assert.False(signOut.IsCompleted);                // nothing is deleted while it still runs
+        storeThereWhenRunEnded = File.Exists(Saved);
+        run.Rotated([SignInSamples.Cookie("SAPISID", "rotated")]); // what it brings back is dropped
+        run.Dispose();
+
+        Assert.True((await signOut).Complete);
+        Assert.True(storeThereWhenRunEnded);
         Assert.False(File.Exists(Saved));
-        Assert.True(account.SignOut()); // nothing left is fine
+        Assert.Null(Held(account));
+    }
+
+    [Fact]
+    public void What_a_run_brings_back_never_reaches_another_sign_in()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        using YouTubeSignInRun first = account.Begin()!;
+
+        Assert.True(account.Save(Other())); // the viewer signs in again, perhaps to another account
+
+        Assert.True(first.Stopped.IsCancellationRequested);
+        Assert.False(first.Allowed);
+        first.Rotated([SignInSamples.Cookie("SAPISID", "of-the-first"), SignInSamples.Cookie("SID", domain: ".google.com")]);
+        IReadOnlyList<YouTubeCookie> held = Held(account)!;
+        Assert.Equal(["SAPISID", "LOGIN_INFO"], held.Select(c => c.Name));
+        Assert.Equal("other-account", held[0].Value);
+
+        // The same after a sign-out and a new sign-in.
+        using YouTubeSignInRun second = account.Begin()!;
+        Assert.True(account.SignOut(Briefly).AccountGone);
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        second.Rotated([SignInSamples.Cookie("SAPISID", "of-the-second")]);
+        Assert.Equal("SAPISID-secret", Held(account)![0].Value);
+
+        // A run of the sign-in that is saved now does bring its cookies back.
+        using (YouTubeSignInRun current = account.Begin()!)
+            current.Rotated([SignInSamples.Cookie("SAPISID", "rotated")]);
+        Assert.Equal("rotated", Held(account)![0].Value);
+    }
+
+    [Fact]
+    public void A_private_session_gets_no_sign_in_and_stops_the_runs_that_hold_one()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        using YouTubeSignInRun run = account.Begin()!;
+
+        _private = true;
+        account.PrivateBegan();
+
+        Assert.True(run.Stopped.IsCancellationRequested);
+        Assert.False(run.Allowed);
+        run.Rotated([SignInSamples.Cookie("SAPISID", "rotated")]);
+        Assert.Null(account.Begin());
+        Assert.Null(account.BeginSignIn());
+        Assert.False(account.Save(Other()));
+        Assert.True(account.SignedIn); // it is kept for later, only not used
+
+        _private = false;
+        Assert.Equal("SAPISID-secret", Held(account)![0].Value); // nothing was written meanwhile
+    }
+
+    [Fact]
+    public void A_sign_in_attempt_that_was_cancelled_saves_nothing()
+    {
+        YouTubeAccount account = Open();
+
+        YouTubeSignInAttempt closed = account.BeginSignIn()!;
+        Assert.True(closed.Live);
+        closed.Cancel(); // the window closed while the save was on its way
+        Assert.False(closed.Live);
+        Assert.False(closed.Save(SignInSamples.SignedIn()));
+
+        YouTubeSignInAttempt overtaken = account.BeginSignIn()!;
+        YouTubeSignInAttempt newer = account.BeginSignIn()!;
+        Assert.False(overtaken.Save(SignInSamples.SignedIn()));
+
+        YouTubeSignInAttempt signedOut = newer;
+        account.SignOut(Briefly);
+        Assert.False(signedOut.Save(SignInSamples.SignedIn()));
+
+        YouTubeSignInAttempt inPrivate = account.BeginSignIn()!;
+        _private = true; // without anyone telling the account
+        Assert.False(inPrivate.Live);
+        Assert.False(inPrivate.Save(SignInSamples.SignedIn()));
+        _private = false;
+        YouTubeSignInAttempt afterPrivate = account.BeginSignIn()!;
+        account.PrivateBegan();
+        Assert.False(afterPrivate.Save(SignInSamples.SignedIn()));
+
+        Assert.False(File.Exists(Saved));
+        YouTubeSignInAttempt kept = account.BeginSignIn()!;
+        Assert.True(kept.Save(SignInSamples.SignedIn()));
+        Assert.False(kept.Save(Other())); // one attempt, one sign-in
+        Assert.Equal("SAPISID-secret", Held(account)![0].Value);
+    }
+
+    [Fact]
+    public void Every_sign_in_window_has_a_profile_folder_of_its_own()
+    {
+        YouTubeAccount account = Open();
+        YouTubeSignInAttempt first = account.BeginSignIn()!, second = account.BeginSignIn()!;
+
+        Assert.NotEqual(first.ProfileFolder, second.ProfileFolder);
+        Assert.Equal(account.ProfilesFolder, Path.GetDirectoryName(first.ProfileFolder));
+        Assert.True(first.Owns(first.ProfileFolder));
+        Assert.True(first.Owns(Path.Combine(first.ProfileFolder, "EBWebView")));
+        Assert.True(first.Owns(first.ProfileFolder + Path.DirectorySeparatorChar));
+        Assert.False(first.Owns(second.ProfileFolder));
+        Assert.False(first.Owns(first.ProfileFolder + "0")); // a folder that only begins alike
+        Assert.False(first.Owns(account.ProfilesFolder));
+        Assert.False(first.Owns(Path.Combine(Path.GetTempPath(), "elsewhere")));
+        Assert.False(first.Owns("EBWebView"));
+        Assert.False(first.Owns(null));
+
+        Directory.CreateDirectory(Path.Combine(first.ProfileFolder, "EBWebView"));
+        Directory.CreateDirectory(second.ProfileFolder);
+        Assert.True(first.RemoveProfile(attempts: 1));
+        Assert.False(Directory.Exists(first.ProfileFolder));
+        Assert.True(Directory.Exists(second.ProfileFolder));
+    }
+
+    [Fact]
+    public void Closing_the_player_stops_the_runs_with_the_sign_in()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun run = account.Begin()!;
+        using CancellationTokenRegistration ends = run.Stopped.Register(run.Dispose); // as a killed yt-dlp does
+
+        Assert.True(account.Shutdown(Briefly));
+
+        Assert.True(run.Stopped.IsCancellationRequested);
+        Assert.True(account.SignedIn); // closing is not signing out
     }
 
     [Fact]
@@ -285,7 +500,7 @@ public class YouTubeAccountTests
         Directory.CreateDirectory(cookies);
         string left = Path.Combine(cookies, YouTubeCookieFile.Prefix + "left.txt");
         File.WriteAllText(left, "left");
-        string profile = Path.Combine(_folder, "youtube-signin-profile");
+        string profile = Path.Combine(_folder, "youtube-signin-profiles", "left");
         Directory.CreateDirectory(Path.Combine(profile, "EBWebView"));
         File.WriteAllText(Path.Combine(profile, "EBWebView", "Cookies"), "profile");
 
@@ -293,8 +508,8 @@ public class YouTubeAccountTests
 
         Assert.Equal(cookies, account.CookieFolder);
         Assert.False(File.Exists(left)); // it ended in the middle of a lookup
-        Assert.Equal(profile, account.ProfileFolder);
-        Assert.False(Directory.Exists(profile)); // it ended before the sign-in window's browser let go
+        Assert.Equal(Path.GetDirectoryName(profile), account.ProfilesFolder);
+        Assert.False(Directory.Exists(account.ProfilesFolder)); // it ended before the sign-in window's browser let go
     }
 }
 
@@ -310,7 +525,8 @@ public class YouTubeSignInPolicyTests
     [InlineData("https://support.google.com/accounts", YouTubeSignInRoute.Browser)]
     [InlineData("https://policies.google.com/privacy", YouTubeSignInRoute.Browser)]
     [InlineData("https://example.com/", YouTubeSignInRoute.Browser)]
-    [InlineData("http://accounts.google.com/", YouTubeSignInRoute.Browser)] // not secure: not the sign-in
+    [InlineData("http://accounts.google.com/", YouTubeSignInRoute.Refused)] // not secure: neither the sign-in nor handed on
+    [InlineData("http://example.com/", YouTubeSignInRoute.Refused)]
     [InlineData("https://accounts.google.com.example.org/", YouTubeSignInRoute.Browser)]
     [InlineData("https://accounts.google.com:8443/", YouTubeSignInRoute.Browser)]
     [InlineData("https://accounts.google.com@example.org/", YouTubeSignInRoute.Refused)]
@@ -368,16 +584,19 @@ public class YouTubeSignInResolveTests
     private sealed class FakeSignIn(IReadOnlyList<YouTubeCookie>? cookies) : IYouTubeSignIn
     {
         public int Asked;
+        public int Ended;
+        public bool Allowed = true;
+        public CancellationTokenSource Stop { get; } = new();
         public List<IReadOnlyList<YouTubeCookie>> Kept { get; } = new();
         public string CookieFolder { get; } = Path.Combine(SignInSamples.NewFolder(), "cookies");
 
-        public IReadOnlyList<YouTubeCookie>? Cookies()
+        public YouTubeSignInRun? Begin()
         {
             Asked++;
-            return cookies;
+            return cookies is null
+                ? null
+                : new YouTubeSignInRun(cookies, Stop.Token, () => Allowed, Kept.Add, () => Ended++);
         }
-
-        public void Rotated(IReadOnlyList<YouTubeCookie> changed) => Kept.Add(changed);
 
         public string[] FilesLeft() => Directory.Exists(CookieFolder) ? Directory.GetFiles(CookieFolder) : [];
     }
@@ -389,7 +608,7 @@ public class YouTubeSignInResolveTests
     }
 
     private static YouTubeResolver Resolver(YouTubeResolver.ToolRunner run, IYouTubeSignIn? signIn, bool own = true)
-        => new(() => [new YouTubeToolset("yt-dlp.exe", "deno.exe", own)], run, Soon, null, signIn);
+        => new(() => [new YouTubeToolset("yt-dlp.exe", "deno.exe", own, "deno.exe")], run, Soon, null, signIn);
 
     private static string? CookiesPath(IReadOnlyList<string> arguments)
     {
@@ -566,6 +785,12 @@ public class YouTubeSignInResolveTests
         Assert.Empty(signIn.FilesLeft());
     }
 
+    private static OperationCanceledException Cancelled(CancellationTokenSource viewer)
+    {
+        viewer.Cancel();
+        return new OperationCanceledException(viewer.Token);
+    }
+
     public static TheoryData<string> Endings => new() { "crash", "timeout", "cancel", "blocked", "too much", "other verdict" };
 
     [Theory]
@@ -574,6 +799,7 @@ public class YouTubeSignInResolveTests
     {
         var signIn = new FakeSignIn(SignInSamples.SignedIn());
         string? seen = null;
+        using var viewer = new CancellationTokenSource();
 
         Exception error = await Assert.ThrowsAnyAsync<Exception>(() => Resolver((_, arguments, _, _) =>
         {
@@ -585,14 +811,15 @@ public class YouTubeSignInResolveTests
             {
                 "crash" => Task.FromResult(new ToolOutput(-1073741819, "", "Traceback SAPISID-secret")), // no verdict
                 "timeout" => throw new TimeoutException(),
-                "cancel" => throw new OperationCanceledException(),
+                "cancel" => throw Cancelled(viewer),
                 "blocked" => throw new Win32Exception(5, path + " SAPISID-secret"),
                 "too much" => throw new InvalidDataException(),
                 _ => Refuse("ERROR: [youtube] x: Video unavailable"),
             };
-        }, signIn).ResolveAsync(Link(), privateSession: false));
+        }, signIn).ResolveAsync(Link(), privateSession: false, viewer.Token));
 
         Assert.NotNull(seen);
+        Assert.Equal(1, signIn.Ended); // the run is given back after its file is gone
         Assert.False(File.Exists(seen));
         Assert.Empty(signIn.FilesLeft());
         Assert.DoesNotContain("secret", error.ToString());
@@ -673,6 +900,212 @@ public class YouTubeSignInResolveTests
 
     private static YouTubeResolver RealResolver(string tool, IYouTubeSignIn signIn, TimeSpan timeout) =>
         new(() => [new YouTubeToolset(tool, null, Own: true)], BoundedProcess.RunAsync, timeout, null, signIn);
+
+    // ---- what the review of the first version asked for ----
+
+    [Fact]
+    public async Task No_run_loads_plugins_and_the_run_with_the_sign_in_takes_only_the_players_own_deno()
+    {
+        var runs = new List<IReadOnlyList<string>>();
+        YouTubeResolver.ToolRunner run = (_, arguments, _, _) =>
+        {
+            runs.Add(arguments);
+            return CookiesPath(arguments) is null ? Refuse(BotCheck) : Play();
+        };
+        static string? Deno(IReadOnlyList<string> arguments)
+        {
+            int at = arguments.ToList().IndexOf("--js-runtimes");
+            return at < 0 ? null : arguments[at + 1];
+        }
+
+        // A Deno from PATH serves the runs without the sign-in and never the one with it.
+        var signIn = new FakeSignIn(SignInSamples.SignedIn());
+        await new YouTubeResolver(() => [new YouTubeToolset("yt-dlp.exe", "path-deno.exe", Own: true)], run, Soon, null, signIn)
+            .ResolveAsync(Link(), privateSession: false);
+        Assert.Equal(3, runs.Count);
+        Assert.All(runs, arguments => Assert.Contains("--no-plugin-dirs", arguments));
+        Assert.All(runs, arguments => Assert.True(
+            arguments.ToList().IndexOf("--no-plugin-dirs") < arguments.ToList().IndexOf("--"))); // an option, not an operand
+        Assert.Equal("deno:path-deno.exe", Deno(runs[0]));
+        Assert.Null(Deno(runs[2]));
+
+        runs.Clear();
+        await new YouTubeResolver(
+            () => [new YouTubeToolset("yt-dlp.exe", "path-deno.exe", Own: true, OwnDeno: "own-deno.exe")], run, Soon, null,
+            new FakeSignIn(SignInSamples.SignedIn())).ResolveAsync(Link(), privateSession: false);
+        Assert.Equal("deno:own-deno.exe", Deno(runs[2]));
+    }
+
+    [Fact]
+    public void Only_a_deno_installed_with_the_player_or_updated_by_it_is_its_own()
+    {
+        string app = Path.Combine(Path.GetTempPath(), "okp-app");
+        string inApp = Path.Combine(app, "deno.exe"), onPath = Path.Combine(Path.GetTempPath(), "okp-bin", "deno.exe");
+        string tool = Path.Combine(app, "yt-dlp.exe");
+        var updated = new OkPlayer.Core.Ffi.YouTubeToolPaths("updated-yt-dlp.exe", "updated-deno.exe", Updating: false);
+        var onlyTool = new OkPlayer.Core.Ffi.YouTubeToolPaths("updated-yt-dlp.exe", null, Updating: false);
+
+        Assert.Equal(inApp, YouTubeResolver.Toolsets(null, tool, inApp, app)[0].OwnDeno);
+        Assert.Null(YouTubeResolver.Toolsets(null, tool, onPath, app)[0].OwnDeno);
+        Assert.Equal(onPath, YouTubeResolver.Toolsets(null, tool, onPath, app)[0].Deno); // still used without the sign-in
+        Assert.All(YouTubeResolver.Toolsets(updated, tool, onPath, app), set => Assert.Equal("updated-deno.exe", set.OwnDeno));
+        Assert.Null(YouTubeResolver.Toolsets(onlyTool, null, onPath, app)[0].OwnDeno);
+    }
+
+    [Fact]
+    public async Task A_real_process_is_told_to_load_no_plugins()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+        string seen = Path.Combine(SignInSamples.NewFolder(), "seen");
+        string tool = Script($$"""
+            echo "$YTDLP_NO_PLUGINS $*" > "{{seen}}"
+            echo '{{Playable}}'
+            """);
+
+        await RealResolver(tool, new FakeSignIn(null), Soon).ResolveAsync(Link(), privateSession: false);
+
+        string line = File.ReadAllText(seen);
+        Assert.StartsWith("1 ", line);
+        Assert.Contains("--no-plugin-dirs", line);
+    }
+
+    [Fact]
+    public async Task A_private_session_that_begins_during_the_lookup_counts_at_once()
+    {
+        // It begins while the lookup without the sign-in still runs: the sign-in is not even looked for.
+        var signIn = new FakeSignIn(SignInSamples.SignedIn());
+        bool isPrivate = false;
+        var early = await Assert.ThrowsAsync<YouTubeResolveException>(() => Resolver((_, _, _, _) =>
+        {
+            isPrivate = true;
+            return Refuse(AgeGate);
+        }, signIn).ResolveAsync(Link(), () => isPrivate));
+        Assert.Equal(YouTubeSignInOffer.PrivateSession, early.Offer);
+        Assert.Equal(0, signIn.Asked);
+
+        // It begins while yt-dlp runs with the sign-in: the answer is not used, and nothing is written back.
+        var running = new FakeSignIn(SignInSamples.SignedIn());
+        isPrivate = false;
+        string? seen = null;
+        var late = await Assert.ThrowsAsync<YouTubeResolveException>(() => Resolver((_, arguments, _, _) =>
+        {
+            if (CookiesPath(arguments) is not { } path)
+                return Refuse(AgeGate);
+            seen = path;
+            File.WriteAllText(path, YouTubeCookies.NetscapeText([SignInSamples.Cookie("SAPISID", "rotated")]));
+            isPrivate = true;
+            return Play();
+        }, running).ResolveAsync(Link(), () => isPrivate));
+        Assert.Equal(YouTubeErrorKind.SignInRequired, late.Kind);
+        Assert.Equal(YouTubeSignInOffer.PrivateSession, late.Offer);
+        Assert.Empty(running.Kept);
+        Assert.False(File.Exists(seen));
+
+        // The sign-in is withdrawn between the hand-out and the start: yt-dlp does not start with it.
+        var withdrawn = new FakeSignIn(SignInSamples.SignedIn()) { Allowed = false };
+        int runs = 0;
+        var refused = await Assert.ThrowsAsync<YouTubeResolveException>(() => Resolver((_, arguments, _, _) =>
+        {
+            runs++;
+            Assert.Null(CookiesPath(arguments));
+            return Refuse(AgeGate);
+        }, withdrawn).ResolveAsync(Link(), privateSession: false));
+        Assert.Equal(1, runs);
+        Assert.Equal(YouTubeSignInOffer.Unavailable, refused.Offer);
+        Assert.Empty(withdrawn.FilesLeft());
+    }
+
+    [Fact]
+    public async Task Withdrawing_the_sign_in_stops_the_run_that_holds_it_and_no_other()
+    {
+        var signIn = new FakeSignIn(SignInSamples.SignedIn());
+        var started = new TaskCompletionSource();
+        Task<YouTubeVideo> open = Resolver(async (_, arguments, _, token) =>
+        {
+            if (CookiesPath(arguments) is null)
+                return new ToolOutput(1, "", AgeGate);
+            started.SetResult();
+            await Task.Delay(Timeout.Infinite, token); // as yt-dlp does until it is killed
+            throw new InvalidOperationException();
+        }, signIn).ResolveAsync(Link(), privateSession: false);
+        await started.Task.WaitAsync(Soon);
+
+        signIn.Stop.Cancel(); // a sign-out, or a private session
+
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => open.WaitAsync(Soon));
+        Assert.Equal(YouTubeErrorKind.SignInRequired, error.Kind);
+        Assert.Equal(YouTubeSignInOffer.Unavailable, error.Offer);
+        Assert.Empty(signIn.FilesLeft());
+        Assert.Equal(1, signIn.Ended);
+
+        // The run without the sign-in is not given that stop.
+        var guest = new FakeSignIn(SignInSamples.SignedIn());
+        bool guestCouldBeStopped = true;
+        await Resolver((_, _, _, token) =>
+        {
+            guest.Stop.Cancel();
+            guestCouldBeStopped = token.IsCancellationRequested;
+            return Play();
+        }, guest).ResolveAsync(Link(), privateSession: false);
+        Assert.False(guestCouldBeStopped);
+    }
+
+    [Theory]
+    [InlineData("https://www.youtube.com/watch?v=fixture0001", true)]
+    [InlineData("https://youtu.be/fixture0001", true)]
+    [InlineData("HTTPS://M.YouTube.com/watch?v=fixture0001", true)]
+    [InlineData("https://music.youtube.com/watch?v=fixture0001", true)]
+    [InlineData("https://youtube.com/shorts/fixture0001", true)]
+    [InlineData("http://youtu.be/fixture0001", false)]
+    [InlineData("https://www.youtube-nocookie.com/embed/fixture0001", false)]
+    [InlineData("https://other.youtube.com/watch?v=fixture0001", false)]
+    [InlineData("https://www.youtube.com:443/watch?v=fixture0001", false)]
+    [InlineData("https://www.youtube.com./watch?v=fixture0001", false)]
+    public void Only_an_ordinary_secure_link_on_a_playback_host_may_use_the_sign_in(string address, bool expected)
+    {
+        Assert.Equal(YouTubeLinkKind.Video, YouTubeLink.Classify(address, out YouTubeLink? link));
+        Assert.Equal("https://www.youtube.com/watch?v=fixture0001", link!.WatchUrl); // the same video is played
+        Assert.Equal(expected, link.AccountVideo);
+    }
+
+    [Fact]
+    public async Task A_video_that_came_in_by_another_address_stays_without_the_sign_in()
+    {
+        var signIn = new FakeSignIn(SignInSamples.SignedIn());
+        var runs = new List<IReadOnlyList<string>>();
+        YouTubeResolver resolver = Resolver((_, arguments, _, _) =>
+        {
+            runs.Add(arguments);
+            return CookiesPath(arguments) is null ? Refuse(BotCheck) : Play();
+        }, signIn);
+        static YouTubeLink Of(string address)
+        {
+            YouTubeLink.Classify(address, out YouTubeLink? link);
+            return link!;
+        }
+
+        var embed = await Assert.ThrowsAsync<YouTubeResolveException>(() =>
+            resolver.ResolveAsync(Of("https://www.youtube-nocookie.com/embed/fixture0001"), privateSession: false));
+        Assert.Equal(YouTubeSignInOffer.Unavailable, embed.Offer);
+        Assert.DoesNotContain("Sign in to YouTube in OK Player", embed.Message);
+
+        // The queue, a playlist file and a repeated open name it by its ordinary address afterwards.
+        var again = await Assert.ThrowsAsync<YouTubeResolveException>(() =>
+            resolver.ResolveAsync(Of("https://www.youtube.com/watch?v=fixture0001"), privateSession: false));
+        Assert.Equal(YouTubeSignInOffer.Unavailable, again.Offer);
+        Assert.Equal(0, signIn.Asked);
+        Assert.All(runs, arguments => Assert.Null(CookiesPath(arguments)));
+
+        // A playlist file tells the resolver what it read before it keeps only the ordinary address.
+        string kept = resolver.AccountVideos.Seen(Of("http://youtu.be/fixture0002")).WatchUrl;
+        await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Of(kept), privateSession: false));
+        Assert.Equal(0, signIn.Asked);
+
+        // Another video is not affected.
+        await resolver.ResolveAsync(Of("https://www.youtube.com/watch?v=fixture0003"), privateSession: false);
+        Assert.Equal(1, signIn.Asked);
+    }
 
     [Fact]
     public async Task A_real_process_reads_the_cookies_file_and_it_is_gone_afterwards()

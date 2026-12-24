@@ -102,12 +102,14 @@ public sealed class YouTubeCookieFile : IDisposable
 
     /// <summary>Delete what a run left when the player itself ended in the middle of it.</summary>
     /// <param name="olderThan">Zero when no run can be in progress, as at the start of the player.</param>
-    public static void RemoveLeftovers(string directory, TimeSpan olderThan)
+    /// <returns>False when a file that was due is still there.</returns>
+    public static bool RemoveLeftovers(string directory, TimeSpan olderThan)
     {
+        bool gone = true;
         try
         {
             if (!Directory.Exists(directory))
-                return;
+                return true;
             foreach (string path in Directory.GetFiles(directory, Prefix + "*" + Suffix))
             {
                 try
@@ -115,9 +117,23 @@ public sealed class YouTubeCookieFile : IDisposable
                     if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) >= olderThan)
                         File.Delete(path);
                 }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the next run tries again */ }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    gone = false; // the next run tries again
+                }
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the next run tries again */ }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            gone = false;
+        }
+        return gone;
+    }
+
+    /// <summary>Whether a cookies file of any run is on disk.</summary>
+    public static bool AnyLeft(string directory)
+    {
+        try { return Directory.Exists(directory) && Directory.GetFiles(directory, Prefix + "*" + Suffix).Length > 0; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
     }
 }

@@ -9,7 +9,8 @@ public enum YouTubeSignInRoute
     /// <summary>It belongs to the sign-in and loads in the window.</summary>
     Window,
 
-    /// <summary>An ordinary web page that is not part of the sign-in: the viewer's own browser opens it.</summary>
+    /// <summary>An ordinary <c>https</c> page that is not part of the sign-in: the viewer's own browser opens
+    /// it.</summary>
     Browser,
 
     /// <summary>Nothing opens it.</summary>
@@ -93,6 +94,5 @@ public static class YouTubeSignInPolicy
     private static bool IsWebPage(string? address) =>
         address is not null && !address.Contains('\\') && !address.Any(char.IsControl)
         && Uri.TryCreate(address, UriKind.Absolute, out Uri? uri)
-        && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
-        && uri.UserInfo.Length == 0 && uri.Host.Length > 0;
+        && uri.Scheme == Uri.UriSchemeHttps && uri.UserInfo.Length == 0 && uri.Host.Length > 0;
 }

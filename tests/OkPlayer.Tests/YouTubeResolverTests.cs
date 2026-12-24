@@ -137,16 +137,20 @@ public class YouTubeResolverTests
     [Fact]
     public void The_updated_copies_come_before_the_installed_ones()
     {
-        IReadOnlyList<YouTubeToolset> Sets(string? ownTool, string? ownDeno, string? tool, string? deno) =>
-            YouTubeResolver.Toolsets(new YouTubeToolPaths(ownTool, ownDeno, Updating: false), tool, deno);
+        static IReadOnlyList<(string, string?)> Pairs(IReadOnlyList<YouTubeToolset> sets) => sets.Select(set => (set.YtDlp, set.Deno)).ToList();
+        IReadOnlyList<(string, string?)> Sets(string? ownTool, string? ownDeno, string? tool, string? deno) =>
+            Pairs(YouTubeResolver.Toolsets(new YouTubeToolPaths(ownTool, ownDeno, Updating: false), tool, deno));
+        (string, string?) updated = (Updated.YtDlp, Updated.Deno), bundled = (Bundled.YtDlp, Bundled.Deno);
 
-        Assert.Equal([Updated, Bundled], Sets(Updated.YtDlp, Updated.Deno, Bundled.YtDlp, Bundled.Deno));
-        Assert.Equal([Updated], Sets(Updated.YtDlp, Updated.Deno, null, null));
+        Assert.Equal([updated, bundled], Sets(Updated.YtDlp, Updated.Deno, Bundled.YtDlp, Bundled.Deno));
+        Assert.Equal([updated], Sets(Updated.YtDlp, Updated.Deno, null, null));
         // Only one of the two was updated yet.
-        Assert.Equal([new(Updated.YtDlp, Bundled.Deno, Own: true), Bundled], Sets(Updated.YtDlp, null, Bundled.YtDlp, Bundled.Deno));
-        Assert.Equal([new(Bundled.YtDlp, Updated.Deno)], Sets(null, Updated.Deno, Bundled.YtDlp, null));
-        Assert.Equal([Bundled], YouTubeResolver.Toolsets(null, Bundled.YtDlp, Bundled.Deno));
+        Assert.Equal([(Updated.YtDlp, Bundled.Deno), bundled], Sets(Updated.YtDlp, null, Bundled.YtDlp, Bundled.Deno));
+        Assert.Equal([(Bundled.YtDlp, Updated.Deno)], Sets(null, Updated.Deno, Bundled.YtDlp, null));
+        Assert.Equal([bundled], Pairs(YouTubeResolver.Toolsets(null, Bundled.YtDlp, Bundled.Deno)));
         Assert.Empty(YouTubeResolver.Toolsets(null, null, Bundled.Deno));
+        Assert.Equal([true, false], YouTubeResolver.Toolsets(
+            new YouTubeToolPaths(Updated.YtDlp, null, Updating: false), Bundled.YtDlp, null).Select(set => set.Own));
     }
 
     [Fact]

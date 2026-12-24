@@ -29,14 +29,15 @@ public sealed partial class SettingsWindow
 
     private async void ShowYouTubeAccount()
     {
-        bool signedIn;
+        bool signedIn, hasData;
         try
         {
-            signedIn = await Task.Run(() => YouTubeSignIn.Account.SignedIn); // reads and decrypts a file
+            // Reads and decrypts a file.
+            (signedIn, hasData) = await Task.Run(() => (YouTubeSignIn.Account.SignedIn, YouTubeSignIn.Account.HasData));
         }
         catch (Exception)
         {
-            signedIn = false;
+            (signedIn, hasData) = (false, true);
         }
         if (_closed)
             return;
@@ -45,12 +46,15 @@ public sealed partial class SettingsWindow
         {
             (true, false) => "Signed in.",
             (true, true) => "Signed in. This private session does not use the sign-in.",
+            (false, false) when hasData => "Not signed in. Files of an earlier sign-in are still on this computer.",
             (false, false) => "Not signed in.",
             (false, true) => "Not signed in. A private session cannot sign in: turn Private session off first.",
         };
         YouTubeSignInButton.Content = signedIn ? "Sign in again\u2026" : "Sign in to YouTube\u2026";
         YouTubeSignInButton.IsEnabled = !isPrivate && !_youTubeBusy;
-        YouTubeSignOutButton.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
+        // For as long as anything of a sign-in is on disk, live or not, there is something to remove.
+        YouTubeSignOutButton.Content = signedIn ? "Sign out" : "Remove sign-in files";
+        YouTubeSignOutButton.Visibility = signedIn || hasData ? Visibility.Visible : Visibility.Collapsed;
         YouTubeSignOutButton.IsEnabled = !_youTubeBusy;
     }
 
@@ -72,22 +76,25 @@ public sealed partial class SettingsWindow
         _youTubeBusy = true;
         YouTubeAccountNote.Text = "";
         ShowYouTubeAccount();
-        bool gone;
+        OkPlayer.Core.YouTubeSignOutResult? result = null;
         try
         {
-            gone = await YouTubeSignIn.SignOutAsync();
+            result = await YouTubeSignIn.SignOutAsync();
         }
         catch (Exception ex)
         {
             Log.Warn("youtube sign-out: " + ex.GetType().Name);
-            gone = false;
         }
         _youTubeBusy = false;
         if (_closed)
             return;
-        YouTubeAccountNote.Text = gone
-            ? "Signed out. The cookies and the sign-in profile were removed from this computer."
-            : "Signed out, but a file of the sign-in is still in use. Choose Sign out again in a moment.";
+        YouTubeAccountNote.Text = result switch
+        {
+            { Complete: true } => "Signed out. The cookies and the sign-in profile were removed from this computer.",
+            { AccountGone: true } =>
+                "Signed out. A file of the sign-in is still in use and was not removed; choose Remove sign-in files in a moment.",
+            _ => "Could not remove the saved sign-in, so you are still signed in. Choose Sign out again.",
+        };
         ShowYouTubeAccount();
     }
 }

@@ -10,13 +10,29 @@ namespace OkPlayer.App.Views;
 // again once the viewer is signed in.
 public sealed partial class PlayerView
 {
-    private async Task OfferYouTubeSignInAsync(YouTubeResolveException refusal)
+    // The last YouTube address as the viewer gave it, with the place to start at, and the address it plays under.
+    private (string Plays, string Given)? _youTubeGiven;
+
+    private void RememberYouTubeAddress(YouTubeLink? link, string given) =>
+        _youTubeGiven = link is null ? null : (link.WatchUrl, given);
+
+    /// <summary>The private session was switched. When it begins, an open sign-in window keeps nothing and a yt-dlp
+    /// that runs with the sign-in is stopped at once.</summary>
+    private void YouTubeSignInPrivateChanged()
+    {
+        if (_history.Private)
+            YouTubeSignIn.PrivateBegan();
+    }
+
+    private async Task OfferYouTubeSignInAsync(YouTubeResolveException refusal, YouTubeLink link)
     {
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
         _navigation.Closed();
         _loading = false;
         ApplyMediaPresence();
-        string? refused = _currentPath; // the address as the viewer opened it, with the place to start at
+        string refused = link.WatchUrl;
+        // Open it again as it was given, so that the second in the link counts once more.
+        string again = _youTubeGiven is { } given && given.Plays == refused ? given.Given : refused;
         var dialog = new ContentDialog
         {
             Title = refusal.Title,
@@ -33,7 +49,7 @@ public sealed partial class PlayerView
             ShowToast(refusal.Title); // another dialog is already open
             return;
         }
-        if (answer != ContentDialogResult.Primary || _viewUnloaded || refused is null)
+        if (answer != ContentDialogResult.Primary || _viewUnloaded)
             return;
         if (_history.Private)
         {
@@ -44,7 +60,7 @@ public sealed partial class PlayerView
         {
             // Only when the viewer has opened nothing else meanwhile.
             if (!_viewUnloaded && !_history.Private && _currentPath == refused)
-                OpenMedia(refused);
+                OpenMedia(again);
         });
     }
 }

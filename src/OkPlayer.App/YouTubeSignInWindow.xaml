@@ -12,7 +12,7 @@
 
         <TextBlock Grid.Row="1" Margin="24,0,24,10" TextWrapping="Wrap" FontSize="12.5"
                    Foreground="{ThemeResource OkTextSecondaryBrush}"
-                   Text="This window belongs to OK Player and shows only the sign-in pages of Google and YouTube. Your browsers are not read. Sign out any time in Settings &#x2192; Integration &#x2192; YouTube." />
+                   Text="This window belongs to OK Player and shows only the sign-in pages of Google and YouTube; your browsers are not read. OK Player keeps the YouTube and Google cookies of this sign-in, encrypted for your Windows account. It uses them only when YouTube refuses a video without a sign-in, and hands them to its own copy of yt-dlp for that one lookup. Private sessions stay signed out. YouTube may restrict accounts used with third-party tools. Remove the sign-in any time in Settings &#x2192; Integration &#x2192; YouTube." />
 
         <InfoBar x:Name="Notice" Grid.Row="2" Margin="24,0,24,8" IsOpen="False" IsClosable="True" Severity="Informational" />
 
