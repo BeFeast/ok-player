@@ -147,7 +147,6 @@ final class YouTubePageTests: XCTestCase {
     func testTheSortMenuShowsItsWholeTitle() throws {
         _ = NSApplication.shared
         let model = model(FakePage())
-        model.shown()
         var controls: [String: HistoryControl] = [:]
         let host = NSHostingView(rootView: YouTubePageView(model: model)
             .coordinateSpace(name: "history-surface")
@@ -158,14 +157,21 @@ final class YouTubePageTests: XCTestCase {
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.contentView = host
-        for width: CGFloat in [1280, 800, 440] {
-            window.setContentSize(NSSize(width: width, height: 700))
+        func settle() {
             let deadline = Date().addingTimeInterval(0.15)
             repeat {
                 host.layoutSubtreeIfNeeded()
                 host.displayIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             } while Date() < deadline
+        }
+        // As in the player: the page is on screen before the core answers.
+        settle()
+        XCTAssertNil(model.page)
+        model.shown()
+        for width: CGFloat in [1280, 800, 440] {
+            window.setContentSize(NSSize(width: width, height: 700))
+            settle()
             let frame = try XCTUnwrap(controls["youtube.sort"]?.frame)
             XCTAssertGreaterThan(frame.width, 80, "\(width)")
             XCTAssertLessThanOrEqual(frame.maxX, width, "\(width)")
