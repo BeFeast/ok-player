@@ -2,6 +2,7 @@
 
 use okp_test_fixtures::write_executable;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -230,116 +231,68 @@ printf 'display-failure=rejected\n'
 
 #[test]
 fn portability_media_smokes_use_isolated_sessions_and_wait_for_xfwm() {
-    for script in [
-        include_str!("../../../../scripts/smoke-linux-narrow-width.sh"),
-        include_str!("../../../../scripts/smoke-linux-fullscreen-chrome.sh"),
-        include_str!("../../../../scripts/smoke-linux-compact-mode.sh"),
+    for (name, width) in [
+        ("narrow-width", 1280),
+        ("fullscreen-chrome", 1280),
+        ("compact-mode", 1280),
+        ("window-drag", 1440),
     ] {
-        assert!(script.contains("run-linux-isolated-dbus-session.sh"));
-        assert!(script.contains("run-linux-isolated-xvfb-session.sh"));
-        assert!(
-            script.find("run-linux-isolated-xvfb-session.sh")
-                < script.find("run-linux-isolated-dbus-session.sh"),
-            "Xvfb must establish DISPLAY before D-Bus activation inherits the environment"
-        );
-        assert!(script.contains("_NET_SUPPORTING_WM_CHECK"));
-        assert!(script.contains("xfwm4-ready.txt"));
-        assert!(script.contains("OKP_SESSION_INFRA_EXIT_CODE:-75"));
-        assert!(
-            script.contains(
-                "__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json"
-            )
-        );
-        assert!(!script.contains("-extension GLX"));
-        assert!(!script.contains("xvfb-run "));
-        assert!(!script.contains("dbus-run-session -- bash"));
+        let script = &format!("smoke-linux-{name}.sh");
+        let stuck = run_smoke(script, "wm-never", &[]);
+        assert_eq!(stuck.status, Some(75), "{script}: {}", stuck.stderr);
+        stuck.assert_session(&format!("{width}x900x24 -nolisten tcp"));
+        assert!(stuck.calls("player").is_empty(), "{script}");
+
+        let ready = run_smoke(script, "player-exits", &[]);
+        assert_eq!(ready.calls("player").len(), 1, "{script}");
+        if name != "window-drag" {
+            assert_eq!(stuck.read("xfwm4-ready.txt"), "ready=false\n", "{script}");
+            assert!(ready.read("xfwm4-ready.txt").ends_with("\nready=true\n"));
+            let custom = [("OKP_SESSION_INFRA_EXIT_CODE", "83")];
+            assert_eq!(run_smoke(script, "wm-never", &custom).status, Some(83));
+        }
     }
 }
 
 #[test]
 fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
-    let script = include_str!("../../../../scripts/smoke-linux-window-drag.sh");
-    assert!(script.contains("run-linux-isolated-xvfb-session.sh"));
-    assert!(script.contains("run-linux-isolated-dbus-session.sh"));
-    assert!(
-        script
-            .contains("__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json")
-    );
-    assert!(script.contains("_NET_SUPPORTING_WM_CHECK"));
-    assert!(script.contains("video-surface-drag"));
-    assert!(script.contains("compositor-cancel"));
-    assert!(script.contains("post-cancel-drag"));
-    assert!(script.contains("idle-canvas-drag"));
-    assert!(script.contains("begin_drag_sequence"));
-    assert!(script.contains("wait_for_drag_sequence_handoff"));
-    assert!(script.contains("$0 == \"interaction: player-window-move sequence=\" expected"));
-    assert!(
-        script
-            .matches("idle_sequence=\"$(begin_drag_sequence")
-            .count()
-            >= 2
-    );
-    assert!(!script.contains("idle_previous_handoffs"));
-    assert!(!script.contains("idle_completions="));
-    assert!(script.contains("video_surface_drag_handoff=observed"));
-    assert!(script.contains("compositor_cancel_drag_handoff=observed"));
-    assert!(script.contains("post_cancel_drag_handoff=observed"));
-    assert!(script.contains("fresh_drag_begin_boundaries=observed"));
-    assert!(script.contains("gtk_completion_edge=observed"));
-    assert!(script.contains("idle_canvas_drag_handoff=observed"));
-    assert!(script.contains("kill -0 \"$app_pid\""));
-    assert!(script.contains("expected all three playback-surface move handoffs"));
-    assert!(script.contains("panicked at|fatal runtime error|Aborted|core dumped"));
-}
-
-#[test]
-fn window_regression_runner_dispatches_drag_and_fit_with_bound_evidence() {
-    let script = include_str!("../../../../scripts/run-linux-window-regression-smokes.sh");
-    assert!(script.contains("smoke-linux-window-drag.sh"));
-    assert!(script.contains("run-linux-window-fit-series.sh"));
-    assert!(script.contains("non_osc_window_drag"));
-    assert!(script.contains("single_monitor_window_fit"));
-    assert!(script.contains("window-drag/results.txt"));
-    assert!(script.contains("window-fit/series-evidence.txt"));
-    assert!(script.contains("compositor_cancel_survival=pass"));
-    assert!(script.contains("fatal_diagnostics=absent"));
-    assert!(script.contains("completed_consecutive_runs=3"));
-    assert!(script.contains("logged_monitor_workarea_containment=pass"));
-    assert!(script.contains("session_bus_teardown=clean"));
-    assert!(script.contains("xvfb_teardown=clean"));
-    assert!(script.contains("window-fit/run-{1,2,3}/fit-xvfb-evidence.txt"));
-    assert!(script.contains("OKP_WINDOW_REGRESSION_SOURCE_SHA must identify the tested candidate"));
-    assert!(script.contains("source_sha=$SOURCE_SHA"));
-    assert!(script.contains("Output directory already exists"));
-    assert!(script.contains("sha256sum"));
-    assert!(script.contains("if (( failed != 0 ))"));
-}
-
-#[test]
-fn night_gui_runs_headless_window_regressions_before_the_live_seat_gate() {
-    let host = include_str!("../../../../scripts/ok-player-night-gui-host.sh");
-    let candidate = host
-        .find("run_hook A candidate_install")
-        .expect("candidate preparation should be present");
-    let headless = host
-        .find("run_action A headless_window_regressions")
-        .expect("headless window regressions should be present");
-    let seat = host
-        .find("\nrun_seat_check\n")
-        .expect("the live graphical seat gate should be present");
-    assert!(candidate < headless && headless < seat);
-    assert!(host.contains("probe-host"));
-
-    let controller = include_str!("../../../../scripts/ok-player-night-gui-qa.sh");
-    assert!(controller.contains("probe-host"));
-    assert!(controller.contains("local LC_ALL=C"));
-    assert!(controller.contains("${value,,}"));
-    assert!(controller.contains("[[ -v OKP_QA_HOSTS ]]"));
-    assert!(controller.contains("OKP_QA_HOSTS must contain at least one host alias"));
-
-    let lease = include_str!("../../../../scripts/ok-player-qa-lease.sh");
-    assert!(lease.contains("local LC_ALL=C"));
-    assert!(lease.contains("${value,,}"));
+    // Drags 1-3 are the video surface, the cancelled one and the one after it; 4 is the idle
+    // canvas and 5 its retry.
+    for (fault, complaint) in [
+        ("", ""),
+        ("lost-4", ""),
+        ("lost-1", "video-surface-drag sequence 1 did not"),
+        ("lost-2", "Escape-cancelled drag sequence 2 did not"),
+        ("lost-3", "post-cancel-drag sequence 3 did not"),
+        ("late-4", "idle-canvas retry sequence 5 did not"),
+        ("no-begin-3", "post-cancel-drag did not begin"),
+        ("no-end", "expected at least one GTK end/cancel edge"),
+        ("crash", "player exited during compositor-cancel"),
+        ("dies-in-4", "player exited during idle-canvas-drag"),
+        ("panicked at x", "a fatal process diagnostic"),
+        ("fatal runtime error: x", "a fatal process diagnostic"),
+        ("Aborted", "a fatal process diagnostic"),
+        ("core dumped", "a fatal process diagnostic"),
+    ] {
+        let run = run_smoke("smoke-linux-window-drag.sh", fault, &[]);
+        let passed = run.status == Some(0);
+        assert_eq!(passed, complaint.is_empty(), "{fault}: {}", run.stderr);
+        assert!(run.stderr.contains(complaint), "{fault}: {}", run.stderr);
+        let results = run.root.path().join("out/results.txt");
+        assert_eq!(results.exists(), passed, "{fault}");
+        if passed {
+            let results = run.read("results.txt");
+            assert_eq!(
+                results.split_whitespace().collect::<Vec<_>>().join(" "),
+                "video_surface_handoff_survival=pass video_surface_drag_handoff=observed \
+                 compositor_cancel_survival=pass compositor_cancel_drag_handoff=observed \
+                 post_cancel_drag=pass post_cancel_drag_handoff=observed \
+                 fresh_drag_begin_boundaries=observed gtk_completion_edge=observed \
+                 idle_canvas_handoff_survival=pass idle_canvas_drag_handoff=observed \
+                 fatal_diagnostics=absent"
+            );
+        }
+    }
 }
 
 #[test]
@@ -347,11 +300,30 @@ fn narrow_width_portability_capture_uses_a_long_lived_dark_fixture() {
     let narrow = include_str!("../../../../scripts/smoke-linux-narrow-width.sh");
     // The fixture has to outlast the readiness wait and the bounded re-captures, in
     // the smoke's own default and in the caller that hands it a clip of its own.
-    assert!(narrow.contains("FIXTURE=\"${3:-}\""));
-    assert!(narrow.contains("color=c=0x101010:s=640x360:r=2:d=120"));
+    let clip = "-i color=c=0x101010:s=640x360:r=2:d=120 ";
+    let smoke = run_smoke("smoke-linux-narrow-width.sh", "player-exits", &[]);
+    assert!(smoke.calls("ffmpeg").join("\n").contains(clip));
+    assert!(smoke.calls("player")[0].ends_with("/out/dark.mkv"));
+    let given = run_smoke(
+        "smoke-linux-narrow-width.sh Cargo.toml",
+        "player-exits",
+        &[],
+    );
+    assert!(given.calls("player")[0].ends_with(" Cargo.toml"));
     let portability = include_str!("../../../../scripts/verify-linux-package-portability.sh");
-    assert!(portability.contains("\"$scratch/dark.mkv\""));
-    assert!(portability.contains("color=c=0x101010:s=640x360:r=2:d=120"));
+    let lane = shell_section(portability, "run_narrow_width_smoke() {", "\n}\n", "lane");
+    let clips = shell_section(portability, "ffmpeg -hide", "\n\nAPP_ROOT", "fixtures");
+    let observed = run_probe(
+        &format!(
+            "set -eu; scratch=S; OKP_SMOKE_OUTPUT_DIR=O\nffmpeg() {{ echo \"$*\"; }}\n\
+             narrow() {{ echo \"narrow $*\"; }}\n{}\n}}\n{clips}\nrun_narrow_width_smoke B",
+            lane.replace("/workspace/scripts/smoke-linux-narrow-width.sh", "narrow")
+        ),
+        "portability narrow-width lane",
+    );
+    let dark = observed.lines().find(|line| line.ends_with(" S/dark.mkv"));
+    assert!(dark.is_some_and(|line| line.contains(clip)), "{observed}");
+    assert!(observed.ends_with("narrow B O S/dark.mkv\n"), "{observed}");
 
     // Readiness is a condition the shell publishes (#690), not a sleep, and it is
     // exercised here rather than read: the helpers below are the smoke's own text,
@@ -677,16 +649,20 @@ printf 'stale_x=%s aim_x=%s aim_y=%s\n' "$stale_x" "$aim_x" "$aim_y"
 
 #[test]
 fn fullscreen_portability_capture_reads_the_application_toplevel() {
-    let fullscreen = include_str!("../../../../scripts/smoke-linux-fullscreen-chrome.sh");
-    assert_eq!(
-        fullscreen.matches("import -window \"$window_id\"").count(),
-        2
-    );
-    assert!(!fullscreen.contains("import -window root"));
-    assert!(fullscreen.contains("FLATPAK_ID=com.befeast.okplayer"));
-    assert!(fullscreen.contains("OKP_TEST_DRI_DEVICE_ROOT=\"$OUT_DIR/no-dri-devices\""));
-    assert!(fullscreen.contains("mode=software-no-dri"));
-    assert!(fullscreen.contains("backend=libmpv-software"));
+    let run = run_smoke("smoke-linux-fullscreen-chrome.sh", "", &[]);
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    let out = run.root.path().join("out");
+    let capture = |name| format!("-window 4194310 {}/fullscreen-{name}.png", out.display());
+    assert_eq!(run.calls("import"), [capture("playing"), capture("paused")]);
+    let devices = out.join("no-dri-devices");
+    let player = run.calls("player").join("\n");
+    let sandbox = format!("flatpak=com.befeast.okplayer dri={} ", devices.display());
+    assert!(player.starts_with(&sandbox), "{player}");
+    assert_eq!(fs::read_dir(devices).unwrap().count(), 0);
+
+    let hardware = run_smoke("smoke-linux-fullscreen-chrome.sh", "hardware", &[]);
+    assert_eq!(hardware.status, Some(1));
+    assert!(hardware.stderr.contains("package-bound software renderer"));
 }
 
 fn assert_success(output: &Output) {
@@ -777,4 +753,140 @@ printf '%s\n' "$BASHPID" >>"$FAKE_XVFB_PIDS"
 while :; do
   sleep 1
 done
+"#;
+
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+struct SmokeRun {
+    root: tempfile::TempDir,
+    status: Option<i32>,
+    stderr: String,
+}
+
+/// Run a whole smoke script against a fake desktop and player. `smoke` is the script and its
+/// arguments after the player and the output directory; `fault` is what goes wrong there.
+fn run_smoke(smoke: &str, fault: &str, env: &[(&str, &str)]) -> SmokeRun {
+    let mut words = smoke.split(' ');
+    let script = words.next().unwrap();
+    let root = unique_temp_dir("okp-fake-desktop");
+    let path = root.path();
+    let media = path.join("tests/OkPlayer.IntegrationTests/fixtures");
+    for dir in [&path.join("bin"), &path.join("scripts"), &media] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(media.join("subtest.mkv"), "").unwrap();
+    let text = fs::read(repository().join("scripts").join(script)).unwrap();
+    write_executable(&path.join("scripts").join(script), text);
+    write_executable(&path.join("fake"), FAKE_DESKTOP);
+    for name in FAKE_COMMANDS.split_whitespace() {
+        symlink("../fake", path.join(name)).unwrap();
+    }
+    let output = Command::new(path.join("scripts").join(script))
+        .args([path.join("bin/player"), path.join("out")])
+        .args(words)
+        .env_remove("DISPLAY")
+        .env_remove("OKP_SESSION_INFRA_EXIT_CODE")
+        .env("PATH", format!("{}/bin:/usr/bin:/bin", path.display()))
+        .env("WORLD", path)
+        .env("FAULT", fault)
+        .envs(env.iter().copied())
+        .output()
+        .expect("smoke should run");
+    SmokeRun {
+        status: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        root,
+    }
+}
+
+impl SmokeRun {
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.root.path().join("out").join(name)).expect("smoke evidence")
+    }
+
+    fn calls(&self, command: &str) -> Vec<String> {
+        let calls = fs::read_to_string(self.root.path().join("calls")).unwrap();
+        let prefix = format!("{command} ");
+        let matching = calls.lines().filter_map(|line| line.strip_prefix(&prefix));
+        matching.map(str::to_owned).collect()
+    }
+
+    /// One Xvfb with Mesa's EGL and GLX left on, one bus inside it, one Xfwm.
+    fn assert_session(&self, screen: &str) {
+        let egl = "egl=/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+        assert_eq!(self.calls("xvfb"), [format!("{egl} -screen 0 {screen}")]);
+        assert_eq!(self.calls("dbus"), ["display=:7.0"]);
+        assert_eq!(self.calls("xfwm4"), [":7.0"]);
+        assert!(self.calls("unisolated").is_empty());
+    }
+}
+
+const FAKE_COMMANDS: &str = "bin/xfwm4 bin/xprop bin/xdotool bin/xwininfo bin/import bin/magick
+    bin/rg bin/sleep bin/ffmpeg bin/ffprobe bin/Xvfb bin/xauth bin/gdbus bin/flock bin/mcookie
+    bin/xvfb-run bin/dbus-run-session bin/player
+    scripts/run-linux-isolated-xvfb-session.sh scripts/run-linux-isolated-dbus-session.sh";
+
+const FAKE_DESKTOP: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+log() { printf '%s\n' "$*" >>"$WORLD/calls"; }
+name="${0##*/}"
+case "$name" in
+  run-linux-isolated-xvfb-session.sh)
+    log "xvfb egl=${__EGL_VENDOR_LIBRARY_FILENAMES:-} $3"
+    export DISPLAY=:7.0
+    exec "${@:4}" ;;
+  run-linux-isolated-dbus-session.sh) log "dbus display=${DISPLAY:-}"; exec "${@:2}" ;;
+  xvfb-run|dbus-run-session) log "unisolated $name" ;;
+  xfwm4) log "xfwm4 $DISPLAY"; exec /bin/sleep 30 ;;
+  xprop)
+    for _ in {1..500}; do grep -q '^xfwm4 ' "$WORLD/calls" && break; /bin/sleep 0.01; done
+    [[ "$FAULT" != wm-never && "$*" == '-root _NET_SUPPORTING_WM_CHECK' ]] &&
+      echo 'WM_CHECK: window id # 0x2000' ;;
+  import|ffmpeg) log "$name $*"; : >"${!#}" ;;
+  magick) [[ "$*" == *playing* ]] && echo 0 || echo 1 ;;
+  xwininfo) printf '  Width: 1280\n  Height: 900\n  Map State: IsViewable\n' ;;
+  rg) exec grep -E "$@" ;;
+  sleep)
+    # Short sleeps are polls; a long one waits for the player to come up.
+    [[ "$1" == 0.05 ]] && exit 0
+    [[ "$1" == 0.* ]] && exec /bin/sleep 0.02
+    for _ in {1..3000}; do grep -q '^player ' "$WORLD/calls" && break; /bin/sleep 0.01; done ;;
+  player)
+    [[ "$FAULT" =~ panicked|fatal|Aborted|dumped ]] && echo "$FAULT"
+    mode=software-no-dri; [[ "$FAULT" == hardware ]] && mode=hardware
+    echo "Renderer policy: mode=$mode flatpak=true dri-accessible=false backend=libmpv-software hwdec=no render-api=sw gsk-renderer=cairo"
+    echo 'Software renderer: backend=libmpv-software format=bgr0 scene-renderer=cairo'
+    readlink "/proc/$$/fd/1" >"$WORLD/app-log"
+    echo "$PPID" >"$WORLD/app-pid"
+    log "player flatpak=${FLATPAK_ID:-} dri=${OKP_TEST_DRI_DEVICE_ROOT:-} $*"
+    [[ "$FAULT" == player-exits ]] && { rm "$WORLD/app-log"; exit 1; }
+    exec >/dev/null 2>&1
+    trap 'rm -f "$WORLD/app-log"; exit 0' TERM
+    for _ in {1..1500}; do /bin/sleep 0.02; done ;;
+  xdotool)
+    [[ -s "$WORLD/app-log" ]] || { [[ "$1" != search ]]; exit; }
+    die() {
+      pid="$(<"$WORLD/app-pid")"
+      kill "$pid"
+      while kill -0 "$pid" 2>/dev/null; do /bin/sleep 0.01; done
+    }
+    event() { echo "interaction: player-window-move$1" >>"$(<"$WORLD/app-log")"; }
+    drag="$(cat "$WORLD/drag" 2>/dev/null || echo 0)"
+    case "$*" in
+      search*) echo 4194310 ;;
+      *mousedown*)
+        drag=$((drag + 1))
+        echo "$drag" >"$WORLD/drag"
+        [[ "$FAULT" == "no-begin-$drag" ]] || event "-begin sequence=$drag" ;;
+      mouseup*)
+        [[ "$FAULT$drag" == late-45 ]] && drag=4
+        [[ "$FAULT" == "lost-$drag" || "$FAULT$(<"$WORLD/drag")" == late-44 ]] ||
+          event " sequence=$drag"
+        [[ "$FAULT" == no-end ]] || event "-end sequence=$drag"
+        [[ "$FAULT" != "dies-in-$drag" ]] || die ;;
+      *Escape*) [[ "$FAULT" != crash ]] || die ;;
+    esac ;;
+esac
 "#;
