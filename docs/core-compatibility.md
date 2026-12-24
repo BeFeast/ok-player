@@ -312,8 +312,9 @@ the file's own chapters and on the seek timeline.
 ## Lyrics sidecar discovery → `okp_core::lyrics` (Linux shell extraction)
 
 The Windows synced-lyrics feature resolves a sheet in four steps — sidecar `.lrc` → metadata-keyed
-cache → LRCLIB exact → LRCLIB fuzzy — inside `OkPlayer.App/Services/LyricsService.cs` (App layer,
-untested). The Linux slice (issue #189) ports **only the sidecar seam** to the core, where it is
+cache → LRCLIB exact → LRCLIB fuzzy — in `OkPlayer.Core/Lyrics` (until #1521 in
+`OkPlayer.App/Services/LyricsService.cs`). The first two run when the panel opens; LRCLIB is asked only when the
+viewer presses the button, as in `okp-session` `lyrics.rs`, whose states and words it repeats. The Linux slice (issue #189) ports **only the sidecar seam** to the core, where it is
 directly unit-tested, and renders it in the GTK shell; cache and network are deferred.
 
 - **Sidecar path rule.** `sidecar_path` mirrors the C# `TryReadSidecar`: same directory, same file
