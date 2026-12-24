@@ -1,0 +1,65 @@
+using System;
+using Microsoft.UI.Xaml;
+using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Library;
+
+namespace OkPlayer.App.Views;
+
+/// <summary>The viewer's own folders with videos: their window, and playing what is picked there.</summary>
+public sealed partial class PlayerView
+{
+    // Outlives its window, so opening it again does not start from nothing.
+    private FolderLibrary? _library;
+    private LibraryWindow? _libraryWindow;
+
+    private void OnLibraryClick(object sender, RoutedEventArgs e)
+    {
+        if (_viewUnloaded)
+            return;
+        if (_libraryWindow is null)
+        {
+            _library ??= new FolderLibrary(
+                () => new LocalCatalog(AppFolder(Environment.SpecialFolder.ApplicationData)), _history.Private); // next to history.json
+            var library = _library;
+            var window = new LibraryWindow(library);
+            window.PlayRequested += PlayFromLibrary;
+            window.Closed += (_, _) =>
+            {
+                library.Stop();
+                _libraryWindow = null;
+            };
+            _libraryWindow = window;
+        }
+        _libraryWindow.Activate();
+    }
+
+    /// <summary>Open a video as from Explorer: the folder it is in becomes the queue. What plays now goes on until the
+    /// file was found.</summary>
+    private async void PlayFromLibrary(LibraryRow video)
+    {
+        if (_library is not { } library)
+            return;
+        _queueResume.Cancel();
+        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches; // the latest choice wins
+        VideoToOpen found = await library.FindAsync(video);
+        if (_viewUnloaded || chosen != _chosenOpens)
+            return; // something else was chosen meanwhile
+        if (found.Path is not { } path)
+        {
+            _libraryWindow?.Notify(found.Problem ?? "This video cannot be opened.");
+            return;
+        }
+        _history.AlsoKnownAs([(path, video.ShownPath)]); // what was saved for the path through a link still counts
+        OpenMedia(path);
+        if (_currentPath != path)
+            return; // it did not open, and the viewer has been told
+        _queueResume.OpenedSince(switches);
+        Vm.Play();
+    }
+
+    private void CloseLibrary()
+    {
+        _libraryWindow?.Close();
+        _library?.Dispose();
+    }
+}

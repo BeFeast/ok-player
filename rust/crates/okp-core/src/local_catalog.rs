@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub(crate) mod identity;
 mod links;
 mod metadata;
+#[cfg(any(windows, test))]
+mod windows_path;
 
 const MAX_FOLDERS: usize = 64;
 const MAX_CONFIG: u64 = 256 * 1024;
@@ -215,7 +217,31 @@ struct Folder {
     inode: u64,
 }
 
+/// Whether `path` is `folder` or inside it, by the text alone.
+fn holds(folder: &Path, path: &Path) -> bool {
+    #[cfg(windows)]
+    return windows_path::holds(&folder.to_string_lossy(), &path.to_string_lossy());
+    #[cfg(not(windows))]
+    path.starts_with(folder)
+}
+
 impl Folder {
+    /// A folder for a shell that reads it itself. Windows keeps the path as it
+    /// was chosen, with its drive letter, and asks no disk about it.
+    fn choose(path: &Path) -> Result<Self, &'static str> {
+        #[cfg(windows)]
+        return path
+            .to_str()
+            .and_then(windows_path::folder)
+            .map(|path| Self {
+                path: path.into(),
+                online: false,
+            })
+            .ok_or(NO_ACCESS);
+        #[cfg(not(windows))]
+        Self::create(path, false)
+    }
+
     fn create(path: &Path, online: bool) -> Result<Self, &'static str> {
         if !path.is_absolute() || !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
             return Err(NO_ACCESS);
@@ -386,11 +412,37 @@ impl Grants {
             || config
                 .folders
                 .iter()
-                .any(|f| !f.path.is_absolute() || f.path.parent().is_none())
+                // On Windows a whole drive or share may be chosen.
+                .any(|f| !f.path.is_absolute() || (!cfg!(windows) && f.path.parent().is_none()))
         {
             return Err(READ_FAILURE);
         }
         Ok(config)
+    }
+
+    fn insert(&mut self, folder: Folder) -> Result<(), &'static str> {
+        if self.folders.len() >= MAX_FOLDERS {
+            return Err("Too many folders.");
+        }
+        if self
+            .folders
+            .iter()
+            .any(|old| holds(&folder.path, &old.path) || holds(&old.path, &folder.path))
+        {
+            return Err("Choose a folder that does not overlap a folder already in the library.");
+        }
+        self.folders.push(folder);
+        Ok(())
+    }
+
+    /// The choice alone. Nothing is said about what is on the disk.
+    fn listed(&self) -> Value {
+        let folders: Vec<_> = self
+            .folders
+            .iter()
+            .map(|folder| json!({"path":folder.path, "online":folder.online}))
+            .collect();
+        json!({"folders":folders})
     }
 
     fn checked_folder(&self, path: &Path, probe: &Probe) -> Result<&Folder, &'static str> {
@@ -691,6 +743,15 @@ enum Request {
     Browse {
         path: PathBuf,
     },
+    /// The chosen folders, for a shell that reads them itself. This and the two
+    /// below answer with the list alone and scan nothing.
+    Folders,
+    Choose {
+        path: PathBuf,
+    },
+    Forget {
+        path: PathBuf,
+    },
     /// Return when a pending folder has answered, however long that takes.
     Settle {
         path: PathBuf,
@@ -748,9 +809,11 @@ impl LocalCatalog {
         }
         let epoch = self.epoch.load(Ordering::Acquire);
         let permitted = || epoch & 1 == 0 && epoch == self.epoch.load(Ordering::Acquire);
+        let list_only = matches!(command, Request::Choose { .. } | Request::Forget { .. });
         let mut grants = Grants::load(&self.file)?;
         match command {
             Request::Scan => return Ok(self.snapshot(&grants.folders)),
+            Request::Folders => return Ok(grants.listed()),
             Request::Check { path } => {
                 grants.checked_folder(&path, &self.probe)?;
                 return Ok(json!({"available":true}));
@@ -758,20 +821,12 @@ impl LocalCatalog {
             Request::Browse { .. } | Request::Settle { .. } => return Err(NO_ACCESS),
             _ if !permitted() => return Err(PRIVATE),
             Request::Add { path, online } => {
-                let folder = Folder::create(&path, online)?;
-                if grants.folders.len() >= MAX_FOLDERS {
-                    return Err("Too many folders.");
-                }
-                if grants.folders.iter().any(|old| {
-                    old.path.starts_with(&folder.path) || folder.path.starts_with(&old.path)
-                }) {
-                    return Err(
-                        "Choose a folder that does not overlap a folder already in the library.",
-                    );
-                }
-                grants.folders.push(folder);
+                grants.insert(Folder::create(&path, online)?)?;
             }
-            Request::Remove { path } => {
+            Request::Choose { path } => {
+                grants.insert(Folder::choose(&path)?)?;
+            }
+            Request::Remove { path } | Request::Forget { path } => {
                 grants.folders.retain(|f| f.path != path);
             }
             Request::Permission { path, online } => {
@@ -797,6 +852,9 @@ impl LocalCatalog {
         grants
             .save(&self.file, permitted)
             .map_err(|_| "Could not save the folder settings.")?;
+        if list_only {
+            return Ok(grants.listed());
+        }
         Ok(self.snapshot(&grants.folders))
     }
 }
