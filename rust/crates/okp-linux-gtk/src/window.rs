@@ -4449,3 +4449,107 @@ pub(crate) fn app_icon_path() -> Option<PathBuf> {
     );
     candidates.into_iter().find(|path| path.is_file())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{on_gtk_thread, settle_main_loop, test_application};
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_fit_asked_for_too_early_waits_for_the_window_to_be_on_a_monitor() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .build();
+            let bounds = Rc::new(RefCell::new(None));
+            let dimensions = VideoDimensions {
+                width: 640,
+                height: 360,
+            };
+            remember_loaded_url(&state, "https://example.com/film.mp4".to_owned());
+            assert!(observe_initial_window_fit(&state, Some(dimensions)));
+            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_none());
+            window.present();
+            settle_main_loop(20);
+            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_some());
+            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_none());
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_window_takes_the_shape_of_the_video_with_or_without_reported_bounds() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            // A fresh window for every fit, so no result comes from the one before it.
+            let fitted = |video: window_fit::WindowSize, bounds: Option<PlayerWindowBounds>| {
+                let window = gtk::ApplicationWindow::builder()
+                    .application(&test_application())
+                    .default_width(700)
+                    .default_height(500)
+                    .build();
+                let bounds = Rc::new(RefCell::new(bounds));
+                assert!(
+                    !player_window_fit_area_available(&window, &bounds),
+                    "a window that is on no monitor yet has to wait"
+                );
+                window.present();
+                settle_main_loop(20);
+                assert!(player_window_fit_area_available(&window, &bounds));
+                fit_player_window_to_video(
+                    &window,
+                    &state,
+                    &bounds,
+                    video,
+                    PlayerWindowFitRequest::Initial,
+                );
+                let size = window.default_size();
+                window.destroy();
+                settle_main_loop(5);
+                size
+            };
+            let small = window_fit::WindowSize {
+                width: 640,
+                height: 360,
+            };
+            assert_eq!(
+                fitted(small, None),
+                (640, 360),
+                "a desktop that has not reported its bounds yet still gets the fit"
+            );
+
+            let huge = window_fit::WindowSize {
+                width: 7680,
+                height: 4320,
+            };
+            let monitor = gdk::Display::default()
+                .and_then(|display| display.monitors().item(0).and_downcast::<gdk::Monitor>())
+                .expect("a monitor")
+                .geometry();
+            let (width, height) = fitted(huge, None);
+            assert!(
+                width <= monitor.width() && height <= monitor.height(),
+                "{width}x{height} does not fit the monitor"
+            );
+            let room = window_fit::WindowSize {
+                width: monitor.width() * 3 / 4,
+                height: monitor.height() * 3 / 4,
+            };
+            let (bounded, _) = fitted(
+                huge,
+                Some(PlayerWindowBounds {
+                    monitor: None,
+                    size: room,
+                }),
+            );
+            assert!(
+                bounded < width && bounded <= room.width,
+                "{bounded} ignores the room of {} the desktop reported",
+                room.width
+            );
+        });
+    }
+}

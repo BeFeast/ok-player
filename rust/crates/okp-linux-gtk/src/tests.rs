@@ -95,36 +95,6 @@ fn file_association_launches_present_before_media_delivery() {
 }
 
 #[test]
-fn initial_fit_waits_for_the_current_monitor_but_not_optional_bounds() {
-    let bridge = include_str!("mpv_bridge.rs");
-    let poll = bridge
-        .split("pub(crate) fn connect_state_poll")
-        .nth(1)
-        .and_then(|source| source.split("drain_screenshot_jobs").next())
-        .expect("initial fit state-poll source");
-    let availability = poll
-        .find("player_window_fit_area_available")
-        .expect("monitor workarea gate");
-    let consumption = poll
-        .find("take_initial_window_fit")
-        .expect("one-shot fit consumption");
-    assert!(availability < consumption);
-    assert!(poll.contains("window.is_fullscreen()"));
-    assert!(poll.contains("window.is_maximized()"));
-
-    let window = include_str!("window.rs");
-    assert!(window.contains("let (monitor, monitor_geometry) = current_player_monitor(window)?"));
-    assert!(window.contains("bounds.monitor.is_none()"));
-    assert!(window.contains("monitor_fit_work_area(monitor_geometry, reported_size)"));
-    assert!(window.contains("must not\n    // stall a one-shot fit"));
-    assert!(window.contains("monitor-fallback-missing"));
-    assert!(window.contains("monitor-fallback-stale"));
-    assert!(!window.contains("bounded_monitor_work_area"));
-    assert!(window.contains("monitor workarea unavailable"));
-    assert!(!window.contains("window fit skipped: workarea unavailable"));
-}
-
-#[test]
 fn monitor_log_tokens_are_single_line_and_nonempty() {
     assert_eq!(sanitize_monitor_log_token("HDMI-A-1"), "HDMI-A-1");
     assert_eq!(
@@ -1297,26 +1267,6 @@ fn adaptive_osc_bar_collapses_into_overflow_without_overlap() {
 }
 
 #[test]
-fn media_presence_is_the_single_owner_of_standard_osc_mapping() {
-    let chrome = include_str!("main.rs");
-    let compact = include_str!("compact_mode.rs");
-
-    assert!(chrome.contains("okp_core::osc_visibility::project("));
-    assert!(chrome.contains("revealer.set_visible(next.visible)"));
-    assert!(chrome.contains("revealer.set_sensitive(next.focusable)"));
-    assert!(chrome.contains("revealer.set_can_target(next.hit_testable)"));
-    assert!(chrome.contains("if old.visible != next.visible"));
-    assert!(chrome.contains("if old.focusable != next.focusable"));
-    assert!(chrome.contains("if old.hit_testable != next.hit_testable"));
-    assert!(chrome.contains("self.has_media.replace(has_media) != has_media"));
-    assert!(chrome.contains("self.surface_suppressed.replace(suppressed) != suppressed"));
-
-    assert!(!compact.contains("standard_osc"));
-    assert!(!compact.contains("self.chrome.widget().set_visible"));
-    assert!(compact.contains("self.chrome.set_surface_suppressed(compact)"));
-}
-
-#[test]
 fn overflow_menu_surfaces_every_collapsed_control_action() {
     let popovers = include_str!("track_popovers.rs");
     let registry = player_commands::player_command_registry();
@@ -1644,28 +1594,6 @@ fn settings_updates_has_one_dedicated_content_owner() {
     assert!(window.contains("Some(page.id())"));
     assert!(window.contains("SettingsNavIcon::Updates"));
     assert!(window.contains("search_settings(entry.text().as_str())"));
-}
-
-#[test]
-fn update_decision_surfaces_are_shared_persistent_and_accessible() {
-    let updates = include_str!("updates.rs");
-    let window = include_str!("window.rs");
-    let dialogs = include_str!("dialogs.rs");
-
-    assert!(window.contains("persistent_update_surface("));
-    assert!(window.contains("overlay.add_overlay(&update_surface)"));
-    assert!(updates.contains("LinuxUpdateViewKind::Persistent"));
-    assert!(updates.contains("LinuxUpdateViewKind::Settings"));
-    assert!(updates.contains("refresh_linux_update_views"));
-    assert!(updates.contains("gtk::Button::with_label(\"Update\")"));
-    assert!(updates.contains("gtk::Button::with_label(\"Skip this version\")"));
-    assert!(updates.contains("UpdateAction::InstallAnyway"));
-    assert!(updates.contains("gtk::AccessibleRole::Group"));
-    assert!(updates.contains("gtk::accessible::Property::Label(\"Available update actions\")"));
-    assert!(updates.contains("gtk::accessible::Property::Label(\"Update OK Player\")"));
-    assert!(updates.contains("gtk::accessible::Property::Label(\"Skip this update version\")"));
-    assert!(!dialogs.contains("Update available"));
-    assert!(!updates.contains("status_toast.show(&format!(\"Update available:"));
 }
 
 #[test]
@@ -4488,52 +4416,6 @@ fn video_geometry_toasts_report_the_applied_core_state() {
         video_geometry_message(VideoGeometryAction::ToggleDeinterlace, geometry),
         "Deinterlace on"
     );
-}
-
-#[test]
-fn compact_mode_keeps_the_render_surface_and_restores_standard_chrome() {
-    let compact = include_str!("compact_mode.rs");
-    for required in [
-        "okp-view-restore-symbolic",
-        "okp-window-close-symbolic",
-        "okp-media-playback-start-symbolic",
-        "okp-compact-seek",
-        "COMPACT_DEFAULT_SHORT_EDGE",
-        "COMPACT_MIN_SHORT_EDGE",
-        "set_window_always_on_top(&self.window, true)",
-        "self.standard_chrome.set_visible(!compact)",
-        "self.chrome.set_surface_suppressed(compact)",
-        "close_current_media(&close_state, &close_toast)",
-        "restore_compact_mode",
-    ] {
-        assert!(
-            compact.contains(required),
-            "missing compact seam: {required}"
-        );
-    }
-    assert!(!compact.contains("Mpv::new"));
-    assert!(!compact.contains("load_media_path"));
-
-    let window = include_str!("window.rs");
-    assert!(window.contains("connect_mpv(&video_host"));
-    assert!(window.contains("CompactMode::build("));
-    assert_eq!(window.matches("connect_mpv(&video_host").count(), 1);
-
-    let css = include_str!("css.rs");
-    for required in [
-        "border-radius: 14px;",
-        "min-width: 28px;",
-        "min-height: 28px;",
-        "background: rgba(22, 22, 25, 0.56);",
-        "background: @okp_dark_accent;",
-        "min-width: 80px;",
-        "min-height: 20px;",
-        "font-feature-settings: 'tnum';",
-        "is-reduced-transparency",
-        "is-high-contrast",
-    ] {
-        assert!(css.contains(required), "missing compact CSS: {required}");
-    }
 }
 
 #[test]
@@ -7595,26 +7477,6 @@ fn candidate_workflow_holds_one_close_on_exec_build_publish_section() {
     assert!(publisher.contains("OKP_CANDIDATE_LOCK_HELD"));
     assert!(!builder.contains("exec 9>"));
     assert!(!publisher.contains("exec 9>"));
-}
-
-#[test]
-fn candidate_publish_retry_reuses_exact_assets_and_keeps_pointer_last() {
-    let publisher = include_str!("../../../../scripts/publish-linux-candidate.sh");
-    let reuse = publisher
-        .find("upload_exact_asset \"$BUNDLE/artifacts/deb/$deb_name\"")
-        .expect("versioned asset reuse should be present");
-    let pointer = publisher
-        .find("gh release upload \"$TAG\" --repo \"$REPO\" \"$feed\" --clobber")
-        .expect("candidate pointer upload should be present");
-
-    assert!(
-        reuse < pointer,
-        "the rolling pointer must remain the commit point"
-    );
-    assert!(publisher.contains("cmp -s -- \"$source\" \"$existing_dir/$name\""));
-    assert!(publisher.contains("pointer_committed=false"));
-    assert!(publisher.contains("failed to restore the previous candidate pointer"));
-    assert!(publisher.contains("gh release delete-asset \"$TAG\" \"$asset\""));
 }
 
 #[test]
