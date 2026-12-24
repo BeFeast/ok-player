@@ -1,0 +1,107 @@
+okp-remote-check: a pretend OK Player to check a phone app with, and a pretend phone to
+check a player with. Neither is part of a package. Files they keep hold keys openly.
+
+THE PLAYER. Made-up library, no picture.
+
+okp-remote-check player [OPTIONS]
+
+  --port N           default 0, a free port; the first line of output names it
+  --bind ADDRESS     default 127.0.0.1
+  --name NAME        default Desk
+  --platform NAME    default linux
+  --id UUID          default a new one, or the kept one
+  --keep FILE        keep the certificate, the id and the paired phones in FILE
+  --code CODE        always this code: BCDFGH for version 2, 123456 for version 1
+  --set JSON         any settings from the list below, like '{"tls":"silent"}'
+  --exit-with-stdin  stop when standard input ends
+
+It prints one JSON object to a line:
+
+  {"event":"listening","host":…,"port":…,"id":…,"name":…,"fingerprint":"<F>"}
+  {"event":"screen","code":"KTWZBX","pairing_id":…,"client_id":…,"client_name":…}
+  {"event":"screen","code":null}                   the code left the screen
+  {"event":"paired","client_id":…,"version":2}
+  {"event":"request","connection":3,"tls":true,"method":"GET","target":"/v1/state",
+   "signature":"version 2","status":200}           before the reply is sent
+     signature: none, version 1, version 2, stale, bearer, malformed, refused
+     also "relayed":true, and "lost":true when the phone gets no reply
+  {"event":"connection","number":3,"tls":true,"handshake":true,"bytes":312,
+   "fingerprint":"<F>","server_name":"okplayer.local","resumed":false}
+     when the connection is over; bytes counts what arrived inside TLS, or in the
+     clear, and is 0 for a phone that turned away from the certificate
+  {"event":"done","command":"set","settings":{…},"fingerprint":"<F it shows now>",
+   "connections":7}
+     every request before it is already reported; a connection up to that number may
+     still be on its way out, so look for "number" above it
+  {"event":"error","message":…}                    a command it did not understand
+
+It reads one JSON object from a line of standard input and answers with done or error:
+
+  {"set":{…}}        change these settings; new connections meet them
+  {"reset":true}     every setting back to that of an honest player
+  {"add_token":{"client_id":…,"token":…}}          a phone that paired by version 1
+  {"forget_phones":true}
+  {"close_prompt":true}                            the user closes the code
+
+Settings, with the value of an honest player:
+
+  "version":2                     1: a player from before TLS, pairs with six digits
+  "tls":"ok"                      busy (503 in plain text), silent, garbage, closed
+  "plain":"ok"                    the same for connections without TLS
+  "another_certificate":false     true: another certificate under the same id
+  "change_certificate_after":null "/v2/pair": the other one after this path was answered
+  "tickets":false                 true: offers to resume a session
+  "secure":null                   false: no hint in the plain info; [2]: a forged one
+  "id":null, "name":null          of another player
+  "fingerprint":null              a lie in info
+  "code":null                     as --code
+  "knows_code":true               false: expects another code than the screen shows
+  "attempts":5                    how many logins one pairing really allows
+  "attempts_left":null            a number it tells instead of the true one
+  "pairing_seconds":60
+  "pair_reply":{}                 {"name":…,"pairing_id":…,"player_id":…} to send in the
+                                  reply to /v2/pair in place of the true ones
+  "lose_reply_to":null            "/v2/pair/finish": does it, then closes without a reply
+  "refuse":{}                     {"/v2/pair":{"status":409,"code":…,"message":…}}
+  "relay":null                    "127.0.0.1:PORT": passes every request on to that player
+  "opening":0.6                   seconds until a chosen video plays
+  "youtube":"signed_in"           signed_out, none
+
+THE PHONE. It keeps the rules of version 2 unless it is told to break one.
+
+okp-remote-check phone [--port N] [--host ADDRESS] [--keep FILE]
+
+It reads one JSON object from a line and answers with one line. "ok":true means that the
+step worked, or for a request that a reply came; then "status" and "body" are the player's
+("bytes" when it is not JSON). Otherwise "error" is one of unreachable, certificate (with
+the "fingerprint" it saw; nothing was sent), handshake, no_reply, bad_reply, wrong_player,
+wrong_code (KE2 does not fit, no KE3 was sent; "last" when the phone gives up), refused
+(with "status" and "body"), out_of_order, not_saved, bad_command.
+
+  {"do":"pair","name":"Phone"}         step 1; "fingerprint" is the certificate it saw
+  {"do":"code","code":"ktw zbx"}       login and finish
+  {"do":"login","code":…}              KE1 and the check of KE2; "ke3" is not sent yet
+  {"do":"finish"}                      keeps the key, then sends KE3
+  {"do":"finish","ke3":…,"pairing_id":…}   sends this KE3 and changes nothing here;
+                                       without one of them, that of the last pairing
+  {"do":"cancel"}
+  {"do":"settle"}                      after a lost reply: "paired":true if it holds
+  {"do":"request","target":"/v1/state"}
+  {"do":"request","target":"/v1/command","body":{…}}   a POST. To break a rule, add
+       "channel":"tls" or "plain"
+       "signature":"none", "version1", "version2" or "bearer"
+       "fingerprint":"<64 digits>"     signs with a foreign certificate
+       "client_id":…                   signs as another phone
+       "wrong_key":true
+       "ahead":3600                    seconds to add to the player's time
+       "repeat":true                   sends the last Authorization again
+     A "token" in a reply of version 1 is kept, and shown as null.
+  {"do":"status"}                      client_id, version (2, 1 or null), pending,
+                                       fingerprint
+  {"do":"at","port":N,"host":…}        the player is at another address
+  {"do":"use_token","token":…,"client_id":…}   a phone of version 1
+  {"do":"forget"}
+  {"do":"cheat","trust_any":true}      takes any certificate, also a changed one
+  {"do":"cheat","insist":true}         goes on after five codes
+  {"do":"hold","count":3,"channel":"tls","handshake":false}   silent connections
+  {"do":"release"}                     closes them; "open" were still open

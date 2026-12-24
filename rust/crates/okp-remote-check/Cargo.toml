@@ -1,0 +1,24 @@
+[package]
+name = "okp-remote-check"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# For checks only. No package of the player contains it.
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+hmac = "0.13.0"
+okp-pairing = { path = "../okp-pairing" }
+# The same crates and features as the player, so that a phone meets the same TLS.
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid = { version = "1.23.4", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true

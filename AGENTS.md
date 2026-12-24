@@ -11,6 +11,7 @@ rust/crates/okp-core       shared core: parsing, state machines, playlist, persi
 rust/crates/okp-ffi        C ABI the Windows shell uses
 rust/crates/okp-linux-gtk  Linux shell (GTK4, gtk-rs/Relm4)
 rust/crates/okp-mpv, okp-session, okp-test-fixtures
+rust/crates/okp-remote-check   test phone and test player for the phone remote, in no package
 src/OkPlayer.*             Windows shell (C#, WinUI 3, Mica), OkPlayer.sln
 macos/                     macOS shell (Swift package)
 tvos/, android/            Apple TV and Android TV apps over okp-ffi
