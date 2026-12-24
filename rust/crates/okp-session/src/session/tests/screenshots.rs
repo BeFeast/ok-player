@@ -348,6 +348,13 @@ fn clipboard_capture_cleans_temp_file_on_consume_and_private_session_writes_no_h
         !temp_path.exists(),
         "ConsumeClipboard must delete the staged clipboard PNG"
     );
+
+    // A private session hides the history, so look at it once it is public again.
+    let _ = session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: false },
+    });
+    let _ = session.dispatch(&Command::Close {});
+    assert_eq!(lock(&session.shared.state).history.store().entry_count(), 0);
 }
 
 #[test]
@@ -480,58 +487,70 @@ fn settings_rejects_relative_directory_and_resets_to_default() {
 
 #[test]
 fn seek_or_source_change_during_capture_cancels_stale_screenshot_without_publishing() {
-    let root = unique_temp_dir("okp-session-screenshot-stale");
-    let captures = root.path().join("captures");
-    let (session, engine) = session_with_profile(root.path());
-    load_video(&session, &engine, "/media/first.mkv", 4.0);
-    let _ = session.dispatch(&Command::Screenshot {
-        action: ScreenshotAction::SetSettings {
-            format: Some(ScreenshotFormat::Png),
-            directory: Some(captures.to_string_lossy().into_owned()),
-            reset_directory: false,
-        },
-    });
+    for change in ["seek", "source"] {
+        let root = unique_temp_dir("okp-session-screenshot-stale");
+        let captures = root.path().join("captures");
+        let (session, engine) = session_with_profile(root.path());
+        load_video(&session, &engine, "/media/first.mkv", 4.0);
+        let _ = session.dispatch(&Command::Screenshot {
+            action: ScreenshotAction::SetSettings {
+                format: Some(ScreenshotFormat::Png),
+                directory: Some(captures.to_string_lossy().into_owned()),
+                reset_directory: false,
+            },
+        });
 
-    // Start a capture, then seek before libmpv replies.
-    let seek_req = match session.dispatch(&Command::Screenshot {
-        action: ScreenshotAction::SaveClean {},
-    }) {
-        DispatchResult::Screenshot {
-            result: ScreenshotActionResult::Started { request_id },
-        } => request_id,
-        other => panic!("expected started capture: {other:?}"),
-    };
-    assert!(wait_for(|| lock(&engine.screenshots).len() == 1));
+        // Start a capture, then seek or open another video before libmpv replies.
+        let capture = match session.dispatch(&Command::Screenshot {
+            action: ScreenshotAction::SaveClean {},
+        }) {
+            DispatchResult::Screenshot {
+                result: ScreenshotActionResult::Started { request_id },
+            } => request_id,
+            other => panic!("expected started capture: {other:?}"),
+        };
+        assert!(wait_for(|| lock(&engine.screenshots).len() == 1));
 
-    let _ = session.dispatch(&Command::Seek {
-        seconds: 12.0,
-        mode: SeekMode::Absolute,
-        precision: SeekPrecision::Exact,
-    });
-    engine.publish(
-        |obs| {
-            obs.playback.time_pos = Some(12.0);
-        },
-        vec![MpvEvent::ScreenshotRawReply {
-            request_id: seek_req,
-            frame: sample_raw_frame(0x11, 0x22, 0x33),
-        }],
-    );
+        let position = if change == "seek" {
+            let _ = session.dispatch(&Command::Seek {
+                seconds: 12.0,
+                mode: SeekMode::Absolute,
+                precision: SeekPrecision::Exact,
+            });
+            12.0
+        } else {
+            // The other video is at the same time, so only its source tells it apart.
+            load_video(&session, &engine, "/media/second.mkv", 4.0);
+            4.0
+        };
+        engine.publish(
+            |obs| {
+                obs.playback.time_pos = Some(position);
+            },
+            vec![MpvEvent::ScreenshotRawReply {
+                request_id: capture,
+                frame: sample_raw_frame(0x11, 0x22, 0x33),
+            }],
+        );
 
-    let mut events = Vec::new();
-    assert!(wait_for(|| {
-        drain_screenshot_events(&session, &mut events);
-        events.iter().any(|e| {
-            matches!(e, ScreenshotEvent::Canceled { request_id, .. } if *request_id == seek_req)
-        })
-    }));
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, ScreenshotEvent::Saved { .. })),
-        "stale capture must never publish"
-    );
-    assert!(fs::read_dir(&captures).unwrap().next().is_none());
+        let mut events = Vec::new();
+        assert!(
+            wait_for(|| {
+                drain_screenshot_events(&session, &mut events);
+                events.iter().any(|e| {
+                    matches!(e, ScreenshotEvent::Canceled { request_id, .. } if *request_id == capture)
+                })
+            }),
+            "{change}: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ScreenshotEvent::Saved { .. })),
+            "{change}: stale capture must never publish"
+        );
+        assert!(fs::read_dir(&captures).unwrap().next().is_none());
+    }
 }
 
 #[test]
