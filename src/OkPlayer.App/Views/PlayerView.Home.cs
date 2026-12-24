@@ -40,6 +40,7 @@ public sealed partial class PlayerView
         HistorySurface.Visibility = VisIf(page == PlayerPage.History);
         VideoBackdrop.Visibility = VisIf(page == PlayerPage.Video);
         LoadingOverlay.Visibility = VisIf(page == PlayerPage.Loading);
+        Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(TitleChrome, page == PlayerPage.Loading ? 1 : 0); // or the overlay dims its buttons and takes their clicks
 
         BottomChrome.Visibility = VisIf(page == PlayerPage.Video); // unseen elsewhere, but Tab would still go through it
         if (page != PlayerPage.Home)

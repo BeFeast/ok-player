@@ -41,6 +41,8 @@ public sealed partial class PlayerView
 
     private void PlayFromYouTubeWindow(YouTubeCard card)
     {
+        if (card.Title.Length > 0)
+            _playlistTitles[card.Url] = card.Title; // while it loads, nothing else has a name for it
         OpenFromHome(card.Url); // the video that is on already goes on where it is
         if (HomeLead.IsSameMedia(card.Url, _currentPath))
             Vm.Play(); // a pause carries over from what played before

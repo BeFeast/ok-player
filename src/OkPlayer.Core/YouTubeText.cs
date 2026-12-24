@@ -21,6 +21,11 @@ public static class YouTubeText
         card.Published, card.Views, card.Percent is { } percent ? $"{percent}% watched" : null,
         card.Viewed ? "Viewed" : null, card.Later ? "In Watch Later" : null, card.Starred ? "Favorite" : null);
 
+    /// <summary>Whether the controls beside the title of the page leave it too little to be read.</summary>
+    /// <param name="textScale">Of Windows, from 1 to 2.25.</param>
+    public static bool TitleNeedsARow(double width, double controls, double textScale) =>
+        width - controls - 8 < 140 * Math.Clamp(textScale, 1, 2.25);
+
     private static string Join(string separator, params string?[] parts) =>
         string.Join(separator, parts.Where(part => !string.IsNullOrEmpty(part)));
 }
