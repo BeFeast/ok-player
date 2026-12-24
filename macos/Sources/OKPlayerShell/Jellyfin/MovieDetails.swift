@@ -53,7 +53,6 @@ private struct MoviePortrait: View {
 struct MovieCredits: View {
     let page: MovieDetails
     let width: CGFloat
-    let offline: Bool
     let trailer: ((MovieDetails.Trailer) -> Void)?
     let start: (Double) -> Void
     @State private var actor: Int?
@@ -145,7 +144,7 @@ struct MovieCredits: View {
                 Text(trailers.count == 1 ? "Trailer" : "Trailers").font(.title3.bold())
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 136, maximum: 220), spacing: 10)], alignment: .leading, spacing: 10) {
                     ForEach(Array(trailers.enumerated()), id: \.element.video) { index, entry in
-                        Button { trailer(entry) } label: { TrailerCard(trailer: entry, offline: offline) }
+                        Button { trailer(entry) } label: { TrailerCard(trailer: entry) }
                             .buttonStyle(.plain).help(entry.name ?? "Play on YouTube")
                             .accessibilityLabel(entry.name ?? "Trailer \(index + 1)")
                     }
