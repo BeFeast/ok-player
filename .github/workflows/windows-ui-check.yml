@@ -100,8 +100,16 @@ jobs:
       fail-fast: false
       matrix:
         part:
+          - { name: home, scenarios: "'first-run', 'home-menu'" }
+          - { name: remove, scenarios: "'home-remove', 'save-video'" }
+          - { name: history, scenarios: "'show-in-history', 'second-start', 'lyrics'" }
+          - { name: filters, scenarios: "'history-filters', 'history-trash'" }
+          - { name: engine, scenarios: "'no-engine', 'music-menu', 'stays-open'" }
           - { name: accents, scenarios: "'accents'" }
+          - { name: captions, scenarios: "'captions', 'jellyfin-form'" }
           - { name: contrast, scenarios: "'settings-contrast', 'high-contrast'" }
+          - { name: light, scenarios: "'windows-light'" }
+          - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
     steps:
       - uses: actions/checkout@v4
 
