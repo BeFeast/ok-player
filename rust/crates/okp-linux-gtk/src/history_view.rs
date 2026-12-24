@@ -1025,12 +1025,12 @@ fn home_movie_poster_card(
 }
 
 fn home_continuation_card(
-    item: &HistoryItem,
-    available: bool,
+    row: &HistoryPageRow,
     surface: EmptySurface,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
-) -> gtk::Overlay {
+) -> HistoryCard {
+    let item = &row.item;
     let button = gtk::Button::new();
     button.add_css_class("okp-recent-card");
     button.add_css_class("okp-home-card");
@@ -1044,91 +1044,10 @@ fn home_continuation_card(
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.set_size_request(HOME_CARD_WIDTH, -1);
 
-    let thumb_wrap = gtk::Overlay::new();
-    thumb_wrap.add_css_class("okp-home-card-thumb");
-    thumb_wrap.set_vexpand(false);
-    thumb_wrap.set_valign(gtk::Align::Start);
-    thumb_wrap.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
-    thumb_wrap.set_overflow(gtk::Overflow::Hidden);
+    let thumb = cover_thumbnail(row);
+    content.append(&thumb);
 
-    let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    placeholder.add_css_class("okp-history-thumbnail-placeholder");
-    placeholder.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
-    let is_audio = okp_core::poster_frame::classify_source(&item.path)
-        == okp_core::poster_frame::PosterSource::Audio;
-    // Media that is gone says so, in the same glyph and word as its row in the list.
-    let icon = gtk::Image::from_icon_name(if !available {
-        "okp-dialog-warning-symbolic"
-    } else if is_audio {
-        "okp-audio-x-generic-symbolic"
-    } else {
-        "okp-video-x-generic-symbolic"
-    });
-    icon.add_css_class("okp-history-thumbnail-icon");
-    icon.set_pixel_size(24);
-    icon.set_halign(gtk::Align::Center);
-    icon.set_valign(gtk::Align::Center);
-    icon.set_vexpand(true);
-    placeholder.append(&icon);
-    thumb_wrap.set_child(Some(&placeholder));
-
-    if let Some(path) = item
-        .poster_path
-        .as_deref()
-        .map(Path::new)
-        .filter(|path| available && path.is_file())
-    {
-        let picture =
-            crate::home_view::slot_picture(&item.path, path, HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
-        picture.add_css_class("okp-history-thumbnail-picture");
-        picture.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
-        thumb_wrap.add_overlay(&picture);
-        thumb_wrap.set_measure_overlay(&picture, false);
-    }
-
-    let badge_text = if available {
-        clean_state_label(item)
-    } else {
-        "Missing".to_owned()
-    };
-    let show_progress = available
-        && item.state_kind == HistoryStateKind::Progress
-        && item.progress >= 0.01
-        && item.progress < 0.96;
-    if show_progress {
-        let vignette = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        vignette.add_css_class("okp-poster-bottom-vignette");
-        vignette.set_hexpand(true);
-        vignette.set_vexpand(true);
-        vignette.set_can_target(false);
-        thumb_wrap.add_overlay(&vignette);
-        thumb_wrap.set_measure_overlay(&vignette, false);
-    }
-    if !badge_text.is_empty() {
-        let badge = gtk::Label::new(Some(&badge_text));
-        badge.add_css_class("okp-recent-time-left");
-        badge.set_halign(gtk::Align::End);
-        badge.set_valign(gtk::Align::End);
-        badge.set_margin_end(8);
-        badge.set_margin_bottom(if show_progress { 12 } else { 8 });
-        thumb_wrap.add_overlay(&badge);
-    }
-
-    if show_progress {
-        let progress = gtk::ProgressBar::new();
-        progress.add_css_class("okp-recent-progress");
-        progress.set_size_request(HOME_CARD_WIDTH - 12, -1);
-        progress.set_fraction(item.progress);
-        progress.set_valign(gtk::Align::End);
-        progress.set_halign(gtk::Align::Fill);
-        progress.set_margin_start(6);
-        progress.set_margin_end(6);
-        progress.set_margin_bottom(5);
-        thumb_wrap.add_overlay(&progress);
-    }
-    content.append(&thumb_wrap);
-
-    let title = gtk::Label::new(Some(&item.title));
+    let title = gtk::Label::new(None);
     title.add_css_class("okp-recent-title");
     title.set_xalign(0.0);
     title.set_width_chars(1);
@@ -1136,7 +1055,7 @@ fn home_continuation_card(
     title.set_ellipsize(pango::EllipsizeMode::End);
     content.append(&title);
 
-    let meta = gtk::Label::new(Some(&humanize_location(&item.path, &item.location)));
+    let meta = gtk::Label::new(None);
     meta.add_css_class("okp-recent-location");
     meta.set_xalign(0.0);
     meta.set_width_chars(1);
@@ -1177,7 +1096,105 @@ fn home_continuation_card(
         remove_history_source(&surface, &state, &status_toast, &source);
     });
     wrap.add_overlay(&remove);
-    wrap
+
+    let thumb = RefCell::new(thumb);
+    let shown = RefCell::new(row.clone());
+    let show = move |row: &HistoryPageRow| {
+        if same_thumbnail(&shown.borrow(), row) {
+            update_thumbnail(&thumb.borrow(), row);
+        } else {
+            let new = cover_thumbnail(row);
+            content.remove(&thumb.replace(new.clone()));
+            content.prepend(&new);
+        }
+        title.set_text(&row.item.title);
+        meta.set_text(&humanize_location(&row.item.path, &row.item.location));
+        *shown.borrow_mut() = row.clone();
+    };
+    show(row);
+    HistoryCard {
+        widget: wrap,
+        show: Box::new(show),
+    }
+}
+
+/// The picture of a cover, with how far along the item is.
+fn cover_thumbnail(row: &HistoryPageRow) -> gtk::Overlay {
+    let item = &row.item;
+    let thumb_wrap = gtk::Overlay::new();
+    thumb_wrap.add_css_class("okp-home-card-thumb");
+    thumb_wrap.set_vexpand(false);
+    thumb_wrap.set_valign(gtk::Align::Start);
+    thumb_wrap.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
+    thumb_wrap.set_overflow(gtk::Overflow::Hidden);
+
+    let placeholder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    placeholder.add_css_class("okp-history-thumbnail-placeholder");
+    placeholder.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
+    let is_audio = okp_core::poster_frame::classify_source(&item.path)
+        == okp_core::poster_frame::PosterSource::Audio;
+    // Media that is gone says so, in the same glyph and word as its row in the list.
+    let icon = gtk::Image::from_icon_name(if !row.available {
+        "okp-dialog-warning-symbolic"
+    } else if is_audio {
+        "okp-audio-x-generic-symbolic"
+    } else {
+        "okp-video-x-generic-symbolic"
+    });
+    icon.add_css_class("okp-history-thumbnail-icon");
+    icon.set_pixel_size(24);
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_vexpand(true);
+    placeholder.append(&icon);
+    thumb_wrap.set_child(Some(&placeholder));
+
+    if let Some(path) = item
+        .poster_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| row.available && path.is_file())
+    {
+        let picture =
+            crate::home_view::slot_picture(&item.path, path, HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
+        picture.add_css_class("okp-history-thumbnail-picture");
+        picture.set_size_request(HOME_CARD_WIDTH, HOME_CARD_HEIGHT);
+        thumb_wrap.add_overlay(&picture);
+        thumb_wrap.set_measure_overlay(&picture, false);
+    }
+
+    let show_progress = shows_progress(row);
+    if show_progress {
+        let vignette = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        vignette.add_css_class("okp-poster-bottom-vignette");
+        vignette.set_hexpand(true);
+        vignette.set_vexpand(true);
+        vignette.set_can_target(false);
+        thumb_wrap.add_overlay(&vignette);
+        thumb_wrap.set_measure_overlay(&vignette, false);
+    }
+    let badge = gtk::Label::new(None);
+    badge.add_css_class("okp-recent-time-left");
+    badge.set_halign(gtk::Align::End);
+    badge.set_valign(gtk::Align::End);
+    badge.set_margin_end(8);
+    badge.set_margin_bottom(if show_progress { 12 } else { 8 });
+    show_cover_badge(&badge, row);
+    thumb_wrap.add_overlay(&badge);
+
+    if show_progress {
+        let progress = gtk::ProgressBar::new();
+        progress.add_css_class("okp-recent-progress");
+        progress.set_size_request(HOME_CARD_WIDTH - 12, -1);
+        progress.set_fraction(item.progress);
+        progress.set_valign(gtk::Align::End);
+        progress.set_halign(gtk::Align::Fill);
+        progress.set_margin_start(6);
+        progress.set_margin_end(6);
+        progress.set_margin_bottom(5);
+        thumb_wrap.add_overlay(&progress);
+    }
+    thumb_wrap
 }
 
 /// One Continue-watching card: a fixed-width tile, never a text-shaped one.
@@ -1638,12 +1655,20 @@ fn history_page(
     let all_items = Rc::new(RefCell::new(model.items));
     let drawn = Rc::new(RefCell::new(DrawnRows::default()));
     let page_surface = surface.clone();
-    let build_row: BuildHistoryRow = {
+    let build_card: BuildHistoryCard = {
         let surface = surface.clone();
         let state = Rc::clone(&state);
         let parent = parent.clone();
         let status_toast = Rc::clone(&status_toast);
-        Rc::new(move |row| {
+        Rc::new(move |row, covers| {
+            if covers {
+                return home_continuation_card(
+                    row,
+                    surface.clone(),
+                    Rc::clone(&state),
+                    Rc::clone(&status_toast),
+                );
+            }
             history_row(
                 row,
                 surface.clone(),
@@ -1655,9 +1680,9 @@ fn history_page(
     };
     {
         let drawn = Rc::clone(&drawn);
-        let build_row = Rc::clone(&build_row);
+        let build_card = Rc::clone(&build_card);
         *surface.history_fill.borrow_mut() = Some(Rc::new(move |count| {
-            drawn.borrow_mut().fill(count, &build_row)
+            drawn.borrow_mut().fill(count, &build_card)
         }));
     }
     let visible_limit = Rc::new(Cell::new(HISTORY_PAGE_SIZE));
@@ -1666,9 +1691,7 @@ fn history_page(
         let render_slot = Rc::clone(&render_rows);
         let rows_host = rows_host.clone();
         let all_items = Rc::clone(&all_items);
-        let state = Rc::clone(&state);
         let parent = parent.clone();
-        let status_toast = Rc::clone(&status_toast);
         let view_mode = Rc::clone(&view_mode);
         let filter_kind = Rc::clone(&filter_kind);
         let visible_limit = Rc::clone(&visible_limit);
@@ -1694,11 +1717,9 @@ fn history_page(
                 view_mode.get(),
                 visible_limit.get(),
                 load_more,
-                &build_row,
-                surface.clone(),
-                Rc::clone(&state),
+                &build_card,
+                surface.preparing.get(),
                 &parent,
-                Rc::clone(&status_toast),
             );
         }));
     }
@@ -1818,85 +1839,315 @@ enum HistoryFilterKind {
     Finished,
 }
 
-type BuildHistoryRow = Rc<dyn Fn(&HistoryPageRow) -> gtk::Overlay>;
+/// A row or a cover on the page, and how it shows a newer state of its item. Its buttons, its
+/// menu and its picture stay the same widgets.
+struct HistoryCard {
+    widget: gtk::Overlay,
+    show: Box<dyn Fn(&HistoryPageRow)>,
+}
 
-/// The List view as it was drawn, so that a newer history changes only its own rows.
+/// Builds a row of the list, or a cover when the flag is set.
+type BuildHistoryCard = Rc<dyn Fn(&HistoryPageRow, bool) -> HistoryCard>;
+
+/// What a drawn page was drawn for. Another view is drawn anew.
+#[derive(Clone, PartialEq)]
+struct HistoryView {
+    query: String,
+    filter: HistoryFilterKind,
+    narrow: bool,
+    covers: bool,
+}
+
+/// The items as they are drawn, so that a newer history changes only what differs.
 #[derive(Default)]
 struct DrawnRows {
-    /// Search, filter and narrow layout; nothing for the Covers view, which is always redrawn.
-    view: Option<(String, HistoryFilterKind, bool)>,
+    view: Option<HistoryView>,
+    /// The day the times are written for: "Today" is another one tomorrow.
+    day: Option<(i32, u32, u32)>,
     groups: Vec<DrawnGroup>,
     end: Option<(usize, gtk::Widget)>,
 }
 
-/// One date group. The first `built` of its rows have widgets.
+/// One date group, or all results of a filter or a search.
 struct DrawnGroup {
     bucket: Option<HistoryBucket>,
-    list: gtk::FlowBox,
-    rows: Vec<HistoryPageRow>,
-    built: usize,
+    heading: gtk::Label,
+    cards: HistoryCards,
+    rows: Vec<DrawnRow>,
+}
+
+struct DrawnRow {
+    row: HistoryPageRow,
+    /// Not there yet on a page that is prepared ahead.
+    card: Option<HistoryCard>,
+}
+
+/// The container of a group.
+enum HistoryCards {
+    List(gtk::FlowBox),
+    Covers { grid: gtk::Grid, columns: i32 },
 }
 
 impl DrawnRows {
     /// Give the next `count` rows their widgets; whether every row has them now.
-    fn fill(&mut self, mut count: usize, build: &BuildHistoryRow) -> bool {
+    fn fill(&mut self, mut count: usize, build: &BuildHistoryCard) -> bool {
         for group in &mut self.groups {
-            while let Some(row) = group.rows.get(group.built) {
+            let covers = matches!(group.cards, HistoryCards::Covers { .. });
+            for index in 0..group.rows.len() {
+                if group.rows[index].card.is_some() {
+                    continue;
+                }
                 if count == 0 {
                     return false;
                 }
-                group.insert_widget(group.built, &build(row));
-                group.built += 1;
+                let card = build(&group.rows[index].row, covers);
+                let before = index.checked_sub(1).and_then(|at| group.rows[at].widget());
+                group.cards.insert(&card.widget, index, before);
+                group.rows[index].card = Some(card);
                 count -= 1;
             }
         }
         true
     }
+
+    /// Show `groups` in `host`. An item that stays keeps its widgets, also when it moves; new
+    /// ones get theirs from [`DrawnRows::fill`]. `refresh` writes every item again.
+    fn update(
+        &mut self,
+        host: &gtk::Box,
+        groups: Vec<(Option<HistoryBucket>, Vec<HistoryPageRow>)>,
+        refresh: bool,
+        new_cards: impl Fn() -> HistoryCards,
+    ) {
+        // Take out what leaves its group. What goes to another group is put in there.
+        let mut moving = Vec::new();
+        for group in &mut self.groups {
+            let stay = groups
+                .iter()
+                .find(|(bucket, _)| *bucket == group.bucket)
+                .map_or(&[][..], |(_, rows)| rows);
+            for old in std::mem::take(&mut group.rows) {
+                if stay.iter().any(|row| row.item.path == old.row.item.path) {
+                    group.rows.push(old);
+                    continue;
+                }
+                if let Some(widget) = old.widget() {
+                    group.cards.remove(widget);
+                }
+                moving.push(old);
+            }
+        }
+        self.groups.retain(|group| {
+            let stays = groups.iter().any(|(bucket, _)| *bucket == group.bucket);
+            if !stays {
+                host.remove(&group.heading);
+                host.remove(group.cards.widget());
+            }
+            stays
+        });
+        for (at, (bucket, rows)) in groups.into_iter().enumerate() {
+            if self
+                .groups
+                .get(at)
+                .is_none_or(|group| group.bucket != bucket)
+            {
+                let heading = gtk::Label::new(None);
+                heading.set_xalign(0.0);
+                heading.add_css_class(if bucket.is_some() {
+                    "okp-history-bucket"
+                } else {
+                    "okp-history-result-caption"
+                });
+                let cards = new_cards();
+                let above = at
+                    .checked_sub(1)
+                    .map(|above| self.groups[above].cards.widget().clone());
+                host.insert_child_after(&heading, above.as_ref());
+                host.insert_child_after(cards.widget(), Some(&heading));
+                self.groups.insert(
+                    at,
+                    DrawnGroup {
+                        bucket,
+                        heading,
+                        cards,
+                        rows: Vec::new(),
+                    },
+                );
+            }
+            self.groups[at].update(rows, &mut moving, refresh);
+        }
+    }
+}
+
+impl DrawnRow {
+    fn widget(&self) -> Option<&gtk::Overlay> {
+        self.card.as_ref().map(|card| &card.widget)
+    }
+
+    fn show(&mut self, row: HistoryPageRow) {
+        if let Some(card) = &self.card {
+            (card.show)(&row);
+        }
+        self.row = row;
+    }
 }
 
 impl DrawnGroup {
-    fn insert_widget(&self, index: usize, widget: &gtk::Overlay) {
-        self.list.insert(widget, index as i32);
-        if let Some(slot) = widget.parent() {
-            slot.set_focusable(false);
-            if !slot.is_mapped() {
-                // A page that is prepared ahead has its styles and sizes ready as well.
-                slot.measure(gtk::Orientation::Horizontal, -1);
-            }
-        }
-    }
-    fn remove_widget(&self, index: usize) {
-        if let Some(slot) = self.list.child_at_index(index as i32) {
-            self.list.remove(&slot);
-        }
-    }
-    /// Turn the rows into `rows`. Rows that stay where they were are not touched.
-    fn update(&mut self, rows: Vec<HistoryPageRow>, build: &BuildHistoryRow) {
-        for index in (0..self.rows.len()).rev() {
-            let path = &self.rows[index].item.path;
-            if !rows.iter().any(|row| row.item.path == *path) {
-                self.remove_widget(index);
-                self.rows.remove(index);
-            }
-        }
-        for (index, row) in rows.into_iter().enumerate() {
-            if self.rows.get(index) == Some(&row) {
-                continue;
-            }
-            // It changed, moved here, or is new.
-            if let Some(old) = self
-                .rows
+    /// Turn the rows into `rows`, with the widgets of those in `moving` that come here.
+    fn update(&mut self, rows: Vec<HistoryPageRow>, moving: &mut Vec<DrawnRow>, refresh: bool) {
+        let take = |from: &mut Vec<DrawnRow>, row: &HistoryPageRow| {
+            let at = from
                 .iter()
-                .position(|old| old.item.path == row.item.path)
-            {
-                self.remove_widget(old);
-                self.rows.remove(old);
-            }
-            self.insert_widget(index, &build(&row));
-            self.rows.insert(index, row);
+                .position(|old| old.row.item.path == row.item.path)?;
+            Some(from.remove(at))
+        };
+        let mut before = std::mem::take(&mut self.rows);
+        for (index, row) in rows.into_iter().enumerate() {
+            let drawn = if let Some(mut old) = take(&mut before, &row) {
+                if refresh || old.row != row {
+                    old.show(row);
+                }
+                old
+            } else if let Some(mut old) = take(moving, &row) {
+                if let Some(widget) = old.widget() {
+                    let above = index.checked_sub(1).and_then(|at| self.rows[at].widget());
+                    self.cards.insert(widget, index, above);
+                }
+                old.show(row);
+                old
+            } else {
+                DrawnRow { row, card: None }
+            };
+            self.rows.push(drawn);
         }
-        self.built = self.rows.len();
+        let widgets: Vec<_> = self.rows.iter().map(DrawnRow::widget).collect();
+        self.cards.arrange(&widgets);
     }
+}
+
+impl HistoryCards {
+    fn widget(&self) -> &gtk::Widget {
+        match self {
+            Self::List(list) => list.upcast_ref(),
+            Self::Covers { grid, .. } => grid.upcast_ref(),
+        }
+    }
+
+    fn insert(&self, widget: &gtk::Overlay, index: usize, before: Option<&gtk::Overlay>) {
+        match self {
+            Self::List(list) => {
+                list.insert(widget, index as i32);
+                if let Some(slot) = widget.parent() {
+                    slot.set_focusable(false);
+                    if !slot.is_mapped() {
+                        // A page that is prepared ahead has its styles and sizes ready as well.
+                        slot.measure(gtk::Orientation::Horizontal, -1);
+                    }
+                }
+            }
+            Self::Covers { grid, columns } => {
+                let index = index as i32;
+                grid.attach(widget, index % columns, index / columns, 1, 1);
+                widget.insert_after(grid, before);
+            }
+        }
+    }
+
+    fn remove(&self, widget: &gtk::Overlay) {
+        match self {
+            Self::List(list) => {
+                if let Some(slot) = widget.parent().and_downcast::<gtk::FlowBoxChild>() {
+                    list.remove(&slot);
+                    // The slot can outlive this, and the item goes into another one.
+                    slot.set_child(None::<&gtk::Widget>);
+                }
+            }
+            Self::Covers { grid, .. } => grid.remove(widget),
+        }
+    }
+
+    /// Put the widgets in this order. None of them leaves the container for it, so the focus
+    /// and an open menu stay. An item without a widget keeps its place free.
+    fn arrange(&self, widgets: &[Option<&gtk::Overlay>]) {
+        match self {
+            Self::List(list) => {
+                let slots: Vec<_> = widgets
+                    .iter()
+                    .flatten()
+                    .filter_map(|widget| widget.parent().and_downcast::<gtk::FlowBoxChild>())
+                    .collect();
+                let in_order = slots
+                    .iter()
+                    .enumerate()
+                    .all(|(index, slot)| slot.index() == index as i32);
+                if in_order {
+                    return;
+                }
+                let place = move |slot: &gtk::FlowBoxChild| slots.iter().position(|s| s == slot);
+                // Sorts once. A list that stays sorted would not insert at a position.
+                list.set_sort_func(move |a, b| place(a).cmp(&place(b)).into());
+                list.unset_sort_func();
+            }
+            Self::Covers { grid, columns } => {
+                let layout = grid.layout_manager();
+                let mut before: Option<&gtk::Overlay> = None;
+                for (index, widget) in widgets.iter().enumerate() {
+                    let Some(widget) = widget else {
+                        continue;
+                    };
+                    if widget.prev_sibling().as_ref() != before.map(|before| before.upcast_ref()) {
+                        widget.insert_after(grid, before);
+                    }
+                    let place = layout
+                        .as_ref()
+                        .map(|layout| layout.layout_child(*widget))
+                        .and_downcast::<gtk::GridLayoutChild>();
+                    if let Some(place) = place {
+                        place.set_column(index as i32 % columns);
+                        place.set_row(index as i32 / columns);
+                    }
+                    before = Some(widget);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the thumbnail of `old` can show `new` with another time and progress.
+fn same_thumbnail(old: &HistoryPageRow, new: &HistoryPageRow) -> bool {
+    old.available == new.available
+        && old.item.poster_path == new.item.poster_path
+        && old.item.state_kind == new.item.state_kind
+        && shows_progress(old) == shows_progress(new)
+}
+
+fn shows_progress(row: &HistoryPageRow) -> bool {
+    row.available
+        && row.item.state_kind == HistoryStateKind::Progress
+        && (0.01..0.96).contains(&row.item.progress)
+}
+
+/// Bring the progress bar of a thumbnail, and the badge of a cover, up to `row`.
+fn update_thumbnail(thumb: &gtk::Overlay, row: &HistoryPageRow) {
+    let mut child = thumb.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if let Some(progress) = widget.downcast_ref::<gtk::ProgressBar>() {
+            progress.set_fraction(row.item.progress);
+        } else if let Some(badge) = widget.downcast_ref::<gtk::Label>() {
+            show_cover_badge(badge, row);
+        }
+    }
+}
+
+fn show_cover_badge(badge: &gtk::Label, row: &HistoryPageRow) {
+    let text = if row.available {
+        clean_state_label(&row.item)
+    } else {
+        "Missing".to_owned()
+    };
+    badge.set_visible(!text.is_empty());
+    badge.set_text(&text);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1909,11 +2160,9 @@ fn render_history_rows(
     covers_grid: bool,
     visible_limit: usize,
     on_load_more: Rc<dyn Fn()>,
-    build_row: &BuildHistoryRow,
-    surface: EmptySurface,
-    state: Rc<RefCell<PlayerState>>,
+    build_card: &BuildHistoryCard,
+    preparing: bool,
     parent: &gtk::ApplicationWindow,
-    status_toast: Rc<StatusToast>,
 ) {
     let query = query.trim().to_lowercase();
     let filtered = items
@@ -1959,13 +2208,18 @@ fn render_history_rows(
             .filter(|_| grouped)
             .map(|when| history_format::bucket_for(when, now))
     };
-    let narrow = history_is_narrow(if parent.width() > 0 {
+    let win_w = if parent.width() > 0 {
         parent.width()
     } else {
         parent.default_width()
-    });
-    let view = (query.clone(), filter_kind, narrow);
-    let groups: Vec<(Option<HistoryBucket>, Vec<&HistoryPageRow>)> = if grouped {
+    };
+    let view = HistoryView {
+        query,
+        filter: filter_kind,
+        narrow: history_is_narrow(win_w),
+        covers: covers_grid,
+    };
+    let groups: Vec<(Option<HistoryBucket>, Vec<HistoryPageRow>)> = if grouped {
         [
             HistoryBucket::Today,
             HistoryBucket::Yesterday,
@@ -1978,17 +2232,19 @@ fn render_history_rows(
                 .iter()
                 .copied()
                 .filter(|row| bucket_of(row) == Some(bucket))
+                .cloned()
                 .collect::<Vec<_>>();
             (Some(bucket), rows)
         })
         .filter(|(_, rows)| !rows.is_empty())
         .collect()
     } else {
-        vec![(None, visible.to_vec())]
+        vec![(None, visible.iter().copied().cloned().collect())]
     };
+    let more_label = format!("Show more ({remaining_count} remaining)");
     let end_of_list = || -> gtk::Widget {
         if remaining_count > 0 {
-            let more = gtk::Button::with_label(&format!("Show more ({remaining_count} remaining)"));
+            let more = gtk::Button::with_label(&more_label);
             more.add_css_class("okp-history-load-more");
             more.set_halign(gtk::Align::Center);
             more.set_margin_top(14);
@@ -2002,45 +2258,14 @@ fn render_history_rows(
             end.upcast()
         }
     };
-    let mut before = drawn.take();
-    if !covers_grid
-        && grouped
-        && before.view.as_ref() == Some(&view)
-        && before
-            .groups
-            .iter()
-            .map(|group| group.bucket)
-            .eq(groups.iter().map(|(bucket, _)| *bucket))
-    {
-        before.fill(usize::MAX, build_row);
-        for (old, (_, rows)) in before.groups.iter_mut().zip(groups) {
-            old.update(rows.into_iter().cloned().collect(), build_row);
-        }
-        if before.end.as_ref().map(|(left, _)| *left) != Some(remaining_count) {
-            if let Some((_, old)) = before.end.take() {
-                host.remove(&old);
-            }
-            let end = end_of_list();
-            host.append(&end);
-            before.end = Some((remaining_count, end));
-        }
-        drawn.replace(before);
-        return;
-    }
-    let mut next = DrawnRows {
-        view: (!covers_grid).then_some(view),
-        ..DrawnRows::default()
-    };
-    clear_box(host);
-    let mut append_group = |target: &gtk::Box, bucket, group: Vec<&HistoryPageRow>| {
+    let columns = compute_grid_columns(
+        (history_page_width(win_w.max(320)) - 72).max(HOME_CARD_WIDTH),
+        HOME_CARD_WIDTH,
+        16,
+        6,
+    );
+    let new_cards = || {
         if covers_grid {
-            let win_w = if parent.width() > 0 {
-                parent.width()
-            } else {
-                parent.default_width()
-            };
-            let avail_w = (history_page_width(win_w.max(320)) - 72).max(HOME_CARD_WIDTH);
-            let cols = compute_grid_columns(avail_w, HOME_CARD_WIDTH, 16, 6);
             let grid = gtk::Grid::new();
             grid.add_css_class("okp-recents-shelf");
             grid.add_css_class("okp-history-cover-grid");
@@ -2051,87 +2276,114 @@ fn render_history_rows(
             grid.set_column_homogeneous(false);
             grid.set_halign(gtk::Align::Start);
             grid.set_hexpand(false);
-            for (idx, row) in group.iter().enumerate() {
-                let card = home_continuation_card(
-                    &row.item,
-                    row.available,
-                    surface.clone(),
-                    Rc::clone(&state),
-                    Rc::clone(&status_toast),
-                );
-                grid.attach(&card, (idx as i32) % cols, (idx as i32) / cols, 1, 1);
-            }
-            target.append(&grid);
+            HistoryCards::Covers { grid, columns }
         } else {
-            // One column of rows, two on a wide page: the title and its state stay within
-            // one glance of each other instead of a screen apart.
-            let rows = gtk::FlowBox::new();
-            rows.add_css_class("okp-history-rows");
-            rows.set_selection_mode(gtk::SelectionMode::None);
-            rows.set_homogeneous(true);
-            rows.set_column_spacing(18);
-            rows.set_row_spacing(0);
-            rows.set_valign(gtk::Align::Start);
-            let win_w = if parent.width() > 0 {
-                parent.width()
-            } else {
-                parent.default_width()
-            };
-            fit_history_rows(&rows, history_page_width(win_w.max(320)));
-            rows.connect_map(|rows| {
-                let Some(page) = rows
-                    .ancestor(gtk::ScrolledWindow::static_type())
-                    .and_downcast::<gtk::ScrolledWindow>()
-                else {
-                    return;
-                };
-                let weak = rows.downgrade();
-                page.hadjustment()
-                    .connect_page_size_notify(move |adjustment| {
-                        let width = adjustment.page_size() as i32;
-                        if width > 0
-                            && let Some(rows) = weak.upgrade()
-                        {
-                            fit_history_rows(&rows, history_page_width(width));
-                        }
-                    });
-            });
-            target.append(&rows);
-            next.groups.push(DrawnGroup {
-                bucket,
-                list: rows,
-                rows: group.into_iter().cloned().collect(),
-                built: 0,
-            });
+            HistoryCards::List(history_list(win_w))
         }
     };
-    for (bucket, rows) in groups {
-        let heading = gtk::Label::new(None);
-        heading.set_xalign(0.0);
-        if let Some(bucket) = bucket {
-            heading.set_text(&okp_core::shell_layout::sentence_case(
-                history_format::bucket_header(bucket),
-            ));
-            heading.add_css_class("okp-history-bucket");
-        } else {
-            heading.set_text(&format!(
+    let mut page = drawn.take();
+    if page.view.as_ref() == Some(&view) {
+        page.fill(usize::MAX, build_card);
+        for group in &mut page.groups {
+            if let HistoryCards::Covers { columns: old, .. } = &mut group.cards {
+                *old = columns;
+            }
+        }
+    } else {
+        clear_box(host);
+        page = DrawnRows {
+            view: Some(view),
+            ..DrawnRows::default()
+        };
+    }
+    let focus = host
+        .root()
+        .and_then(|root| root.focus())
+        .filter(|focus| focus.is_ancestor(host));
+    let scroll = host
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+        .map(|page| page.vadjustment());
+    let place = scroll.as_ref().map(|scroll| scroll.value());
+
+    let day = Some((now.year, now.month, now.day));
+    let refresh = page.day != day;
+    page.day = day;
+    page.update(host, groups, refresh, new_cards);
+    for group in &page.groups {
+        group.heading.set_text(&match group.bucket {
+            Some(bucket) => {
+                okp_core::shell_layout::sentence_case(history_format::bucket_header(bucket))
+            }
+            None => format!(
                 "{} result{}",
                 filtered.len(),
                 if filtered.len() == 1 { "" } else { "s" }
-            ));
-            heading.add_css_class("okp-history-result-caption");
-        }
-        host.append(&heading);
-        append_group(host, bucket, rows);
+            ),
+        });
     }
     // How long history is kept is the search field's tooltip and a Settings page.
-    let end = end_of_list();
-    host.append(&end);
-    next.end = Some((remaining_count, end));
-    if !surface.preparing.get() {
-        next.fill(usize::MAX, build_row);
+    if let Some((left, end)) = &mut page.end
+        && *left > 0
+        && remaining_count > 0
+        && let Some(more) = end.downcast_ref::<gtk::Button>()
+    {
+        more.set_label(&more_label);
+        *left = remaining_count;
+    } else if page.end.as_ref().map(|(left, _)| *left) != Some(remaining_count) {
+        if let Some((_, old)) = page.end.take() {
+            host.remove(&old);
+        }
+        let end = end_of_list();
+        host.append(&end);
+        page.end = Some((remaining_count, end));
     }
-    drawn.replace(next);
+    if !preparing {
+        page.fill(usize::MAX, build_card);
+    }
+    drawn.replace(page);
+
+    // An item that goes to another date group leaves the window on its way. The window still
+    // names it as the focus then, but moves the focus on in the next frame unless it is set
+    // again. This does nothing for a focus that stayed.
+    if let Some(focus) = focus.filter(|focus| focus.is_ancestor(host)) {
+        focus.grab_focus();
+    }
+    if let (Some(scroll), Some(place)) = (scroll, place) {
+        scroll.set_value(place);
+    }
+}
+
+/// One column of rows, two on a wide page: the title and its state stay within one glance of
+/// each other instead of a screen apart.
+fn history_list(window_width: i32) -> gtk::FlowBox {
+    let rows = gtk::FlowBox::new();
+    rows.add_css_class("okp-history-rows");
+    rows.set_selection_mode(gtk::SelectionMode::None);
+    rows.set_homogeneous(true);
+    rows.set_column_spacing(18);
+    rows.set_row_spacing(0);
+    rows.set_valign(gtk::Align::Start);
+    fit_history_rows(&rows, history_page_width(window_width.max(320)));
+    rows.connect_map(|rows| {
+        let Some(page) = rows
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return;
+        };
+        let weak = rows.downgrade();
+        page.hadjustment()
+            .connect_page_size_notify(move |adjustment| {
+                let width = adjustment.page_size() as i32;
+                if width > 0
+                    && let Some(rows) = weak.upgrade()
+                {
+                    fit_history_rows(&rows, history_page_width(width));
+                }
+            });
+    });
+    rows
 }
 
 fn history_row(
@@ -2140,7 +2392,7 @@ fn history_row(
     state: Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
     status_toast: Rc<StatusToast>,
-) -> gtk::Overlay {
+) -> HistoryCard {
     let item = &row.item;
     let button = gtk::Button::new();
     button.add_css_class("okp-history-row");
@@ -2157,20 +2409,12 @@ fn history_row(
         parent.default_width()
     });
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-    let thumb = crate::home_view::media_thumb(
-        item,
-        row.available,
-        crate::home_view::MEDIA_THUMB_WIDTH,
-        crate::home_view::MEDIA_THUMB_HEIGHT,
-    );
-    if item.state_kind == HistoryStateKind::Finished {
-        thumb.add_css_class("is-finished");
-    }
+    let thumb = history_row_thumbnail(row);
     content.append(&thumb);
     let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
     text.set_hexpand(true);
     text.set_valign(gtk::Align::Center);
-    let title = gtk::Label::new(Some(&item.title));
+    let title = gtk::Label::new(None);
     title.add_css_class("okp-history-row-title");
     title.set_xalign(0.0);
     title.set_width_chars(14);
@@ -2180,18 +2424,9 @@ fn history_row(
     title.set_wrap_mode(pango::WrapMode::WordChar);
     title.set_lines(2);
     title.set_ellipsize(pango::EllipsizeMode::End);
-    title.set_tooltip_text(Some(&item.title));
     crate::home_view::break_without_hyphens(&title);
     text.append(&title);
-    let when = local_datetime(item.updated_at_unix)
-        .map(|value| history_format::when_label(value, fallback_local_datetime()))
-        .unwrap_or_else(|| "Opened previously".to_owned());
-    let location_text = history_location_line(
-        &humanize_location(&item.path, &item.location),
-        item.duration,
-        narrow.then_some(when.as_str()),
-    );
-    let location = gtk::Label::new(Some(&location_text));
+    let location = gtk::Label::new(None);
     location.add_css_class("okp-history-row-location");
     location.set_xalign(0.0);
     location.set_width_chars(1);
@@ -2205,51 +2440,17 @@ fn history_row(
     right.set_valign(gtk::Align::Center);
     right.set_size_request(if narrow { -1 } else { HISTORY_METADATA_WIDTH }, -1);
     right.set_margin_end(74);
-    if !narrow {
-        let when = gtk::Label::new(Some(&when));
-        when.add_css_class("okp-history-row-when");
-        when.set_hexpand(true);
-        when.set_xalign(1.0);
-        right.append(&when);
-    }
-    match item.state_kind {
-        // The media is gone: it cannot be resumed, only removed from History.
-        _ if !row.available => {
-            let state_label = gtk::Label::new(Some("Missing"));
-            state_label.add_css_class("okp-history-barely-label");
-            state_label.add_css_class("okp-history-missing-label");
-            state_label.set_hexpand(true);
-            state_label.set_xalign(1.0);
-            right.append(&state_label);
-        }
-        HistoryStateKind::Finished => {
-            let state_label = gtk::Label::new(Some("✓ Finished"));
-            state_label.add_css_class("okp-history-finished-chip");
-            state_label.set_halign(gtk::Align::End);
-            right.append(&state_label);
-        }
-        // A row prints how far along an item is only when that is known: "Duration
-        // unknown" and "0%" are bookkeeping, not something to read.
-        HistoryStateKind::Progress | HistoryStateKind::Barely => {
-            if let Some(note) = history_state_note(item) {
-                let state_label = gtk::Label::new(Some(&note));
-                state_label.add_css_class(if item.state_kind == HistoryStateKind::Progress {
-                    "okp-history-progress-label"
-                } else {
-                    "okp-history-barely-label"
-                });
-                state_label.set_hexpand(true);
-                state_label.set_xalign(1.0);
-                right.append(&state_label);
-            }
-        }
-    }
+    let when = gtk::Label::new(None);
+    when.add_css_class("okp-history-row-when");
+    when.set_hexpand(true);
+    when.set_xalign(1.0);
+    when.set_visible(!narrow);
+    right.append(&when);
+    let state_label = gtk::Label::new(None);
+    state_label.set_xalign(1.0);
+    right.append(&state_label);
     content.append(&right);
     button.set_child(Some(&content));
-    if !row.available {
-        button.add_css_class("is-missing");
-        button.set_sensitive(false);
-    }
 
     let source = item.source();
     let play_state = Rc::clone(&state);
@@ -2303,9 +2504,11 @@ fn history_row(
     actions.set_has_frame(false);
     actions.set_tooltip_text(Some("History actions"));
 
+    // What the row shows now: its menu outlives a new title.
+    let shown = Rc::new(RefCell::new(row.clone()));
     // The popover is made when it opens: a page has dozens of rows.
     {
-        let item = item.clone();
+        let item = Rc::clone(&shown);
         let parent = parent.clone();
         actions.set_create_popup_func(move |actions| {
             if actions.popover().is_none() {
@@ -2332,11 +2535,92 @@ fn history_row(
         });
     }
     overlay.add_controller(right_click);
-    overlay
+
+    let thumb = RefCell::new(thumb);
+    let show = move |row: &HistoryPageRow| {
+        let item = &row.item;
+        if same_thumbnail(&shown.borrow(), row) {
+            update_thumbnail(&thumb.borrow(), row);
+        } else {
+            let new = history_row_thumbnail(row);
+            content.remove(&thumb.replace(new.clone()));
+            content.prepend(&new);
+        }
+        title.set_text(&item.title);
+        title.set_tooltip_text(Some(&item.title));
+        let when_text = local_datetime(item.updated_at_unix)
+            .map(|value| history_format::when_label(value, fallback_local_datetime()))
+            .unwrap_or_else(|| "Opened previously".to_owned());
+        location.set_text(&history_location_line(
+            &humanize_location(&item.path, &item.location),
+            item.duration,
+            narrow.then_some(when_text.as_str()),
+        ));
+        when.set_text(&when_text);
+        show_history_row_state(&state_label, row);
+        if row.available {
+            button.remove_css_class("is-missing");
+        } else {
+            button.add_css_class("is-missing");
+        }
+        button.set_sensitive(row.available);
+        *shown.borrow_mut() = row.clone();
+    };
+    show(row);
+    HistoryCard {
+        widget: overlay,
+        show: Box::new(show),
+    }
+}
+
+fn history_row_thumbnail(row: &HistoryPageRow) -> gtk::Overlay {
+    let thumb = crate::home_view::media_thumb(
+        &row.item,
+        row.available,
+        crate::home_view::MEDIA_THUMB_WIDTH,
+        crate::home_view::MEDIA_THUMB_HEIGHT,
+    );
+    if row.item.state_kind == HistoryStateKind::Finished {
+        thumb.add_css_class("is-finished");
+    }
+    thumb
+}
+
+/// How far along the item of a row is, or that its media is gone.
+fn show_history_row_state(label: &gtk::Label, row: &HistoryPageRow) {
+    let (text, classes): (_, &[&str]) = match row.item.state_kind {
+        // The media is gone: it cannot be resumed, only removed from History.
+        _ if !row.available => (
+            Some("Missing".to_owned()),
+            &["okp-history-barely-label", "okp-history-missing-label"],
+        ),
+        HistoryStateKind::Finished => (
+            Some("✓ Finished".to_owned()),
+            &["okp-history-finished-chip"],
+        ),
+        // A row prints how far along an item is only when that is known: "Duration
+        // unknown" and "0%" are bookkeeping, not something to read.
+        HistoryStateKind::Progress => (
+            history_state_note(&row.item),
+            &["okp-history-progress-label"],
+        ),
+        HistoryStateKind::Barely => (history_state_note(&row.item), &["okp-history-barely-label"]),
+    };
+    label.set_visible(text.is_some());
+    label.set_text(text.as_deref().unwrap_or_default());
+    label.set_css_classes(classes);
+    // The chip is as wide as its text.
+    let chip = row.available && row.item.state_kind == HistoryStateKind::Finished;
+    label.set_hexpand(!chip);
+    label.set_halign(if chip {
+        gtk::Align::End
+    } else {
+        gtk::Align::Fill
+    });
 }
 
 fn history_row_popover(
-    item: &HistoryItem,
+    shown: &Rc<RefCell<HistoryPageRow>>,
     surface: &EmptySurface,
     state: &Rc<RefCell<PlayerState>>,
     parent: &gtk::ApplicationWindow,
@@ -2349,14 +2633,15 @@ fn history_row_popover(
     popover.set_has_arrow(false);
     popover.set_child(Some(&action_list));
 
-    let commands = okp_core::history::history_row_commands(&item.source());
+    let source = shown.borrow().item.source();
+    let commands = okp_core::history::history_row_commands(&source);
     if commands.contains(&okp_core::history::HistoryRowCommand::SaveVideo) {
         let save = history_action_button("okp-go-down-symbolic", "Save video…");
         let save_parent = parent.clone();
         let save_state = Rc::clone(state);
         let save_toast = Rc::clone(status_toast);
-        let save_source = item.source();
-        let save_title = item.title.clone();
+        let save_source = source.clone();
+        let save_shown = Rc::clone(shown);
         let save_popover = popover.clone();
         save.connect_clicked(move |_| {
             save_popover.popdown();
@@ -2366,7 +2651,7 @@ fn history_row_popover(
                     Rc::clone(&save_state),
                     Rc::clone(&save_toast),
                     url.clone(),
-                    Some(save_title.clone()),
+                    Some(save_shown.borrow().item.title.clone()),
                 );
             }
         });
@@ -2377,7 +2662,7 @@ fn history_row_popover(
         let remove_surface = surface.clone();
         let remove_state = Rc::clone(state);
         let remove_toast = Rc::clone(status_toast);
-        let remove_source = item.source();
+        let remove_source = source.clone();
         let remove_popover = popover.clone();
         remove.connect_clicked(move |_| {
             remove_popover.popdown();
@@ -2396,7 +2681,7 @@ fn history_row_popover(
         let trash_parent = parent.clone();
         let trash_state = Rc::clone(state);
         let trash_toast = Rc::clone(status_toast);
-        let trash_source = item.source();
+        let trash_source = source.clone();
         let trash_popover = popover.clone();
         trash.connect_clicked(move |_| {
             trash_popover.popdown();
