@@ -673,25 +673,36 @@ public class YouTubeAccountTests
         string profile = first.BeginSignIn()!.ProfileFolder;
         Directory.CreateDirectory(profile);
 
-        using (var second = new YouTubeAccount(_folder, _flip, () => _now, () => _private))
-        {
-            Assert.False(second.Available);
-            Assert.Equal(YouTubeAccountState.OtherPlayer, second.State());
-            Assert.Null(second.Begin());
-            Assert.Null(second.BeginSignIn());
-            Assert.False(second.Save(Other()));
-            Assert.False(second.SignOut().Complete);
-        }
+        using var second = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        Assert.False(second.Available);
+        Assert.Equal(YouTubeAccountState.OtherPlayer, second.State());
+        Assert.Null(second.Begin());
+        Assert.Null(second.BeginSignIn());
+        Assert.False(second.Save(Other()));
+        Assert.False(second.SignOut().Complete);
 
-        Assert.True(File.Exists(file.Path)); // its start cleared nothing
+        Assert.True(File.Exists(file.Path)); // its start cleared nothing, and neither did asking
         Assert.True(Directory.Exists(profile));
         Assert.True(File.Exists(Saved));
         Assert.Equal("SAPISID-secret", Held(first)![0].Value);
 
-        first.Dispose(); // the first player ends
-        using var next = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
-        Assert.True(next.Available);
-        Assert.Equal(YouTubeAccountState.SignedIn, next.State());
+        // The first player ends, as when the viewer closes it and opens it again at once: the second, which
+        // started while the first was still closing, has the sign-in from then on.
+        first.Dispose();
+        Assert.Equal(YouTubeAccountState.SignedIn, second.State());
+        Assert.True(second.Available);
+        Assert.Equal("SAPISID-secret", Held(second)![0].Value);
+        Assert.NotNull(second.BeginSignIn());
+        Assert.False(File.Exists(file.Path)); // and it cleared what its start could not
+        Assert.False(Directory.Exists(profile));
+
+        // A player that has ended does not take it back.
+        Assert.False(first.Available);
+        second.Dispose();
+        Assert.False(second.Available);
+        Assert.Null(second.Begin());
+        using var third = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        Assert.True(third.Available);
     }
 
     [Fact]

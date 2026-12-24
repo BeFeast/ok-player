@@ -148,7 +148,8 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     private readonly Func<long> _now;
     private readonly Func<bool> _isPrivate;
     private readonly List<ActiveRun> _runs = new();
-    private readonly FileStream? _owner; // held for as long as this player runs; null when another player has it
+    private FileStream? _owner; // held for as long as this player runs; null while another player has it
+    private bool _disposed;
     private YouTubeSignInAttempt? _attempt;
     private long _version;
     private bool _hidden; // a sign-out could not delete the saved sign-in yet: until it ends there is none
@@ -163,13 +164,33 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     {
         (_directory, _protector, _now, _isPrivate) = (directory, protector, now, isPrivate ?? (() => false));
         _owner = TakeOwnership();
-        if (_owner is null)
-            return; // the files belong to the player that runs already: nothing of them is cleared here
-        // Nothing runs yet and no sign-in window is open, so whatever is there was left by a player that ended in
-        // the middle of a lookup, of a save, or before the browser of its sign-in window had let go of the profile.
+        if (_owner is not null)
+            ClearLeftovers(); // otherwise the files belong to the player that runs already
+    }
+
+    // Nothing of this player runs and it has no sign-in window open, so whatever is there was left by a player
+    // that ended in the middle of a lookup, of a save, or before the browser of its sign-in window had let go of
+    // the profile.
+    private void ClearLeftovers()
+    {
         YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero);
         RemoveStaged();
         RemoveFolder(ProfilesFolder, attempts: 1);
+    }
+
+    /// <summary>Under the lock. A player that started while the one before it was still closing has no sign-in at
+    /// first; it asks again each time, and once the other has let go it does what its start could not.</summary>
+    private bool Owns()
+    {
+        if (_owner is not null)
+            return true;
+        if (_disposed)
+            return false;
+        if ((_owner = TakeOwnership()) is null)
+            return false;
+        if (_attempt is null && _runs.Count == 0)
+            ClearLeftovers();
+        return true;
     }
 
     /// <summary>One player at a time has the sign-in: the one that holds this file open. A second one, after a
@@ -189,10 +210,25 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
         }
     }
 
-    /// <summary>This player has the sign-in. False when another OK Player that runs already holds it.</summary>
-    public bool Available => _owner is not null;
+    /// <summary>This player has the sign-in. False while another OK Player that runs holds it.</summary>
+    public bool Available
+    {
+        get
+        {
+            lock (_gate)
+                return Owns();
+        }
+    }
 
-    public void Dispose() => _owner?.Dispose();
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            _owner?.Dispose();
+            _owner = null;
+        }
+    }
 
     private string[] Staged()
     {
@@ -268,7 +304,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     {
         lock (_gate)
         {
-            if (!Available || _isPrivate() || Load() is not { } cookies)
+            if (!Owns() || _isPrivate() || Load() is not { } cookies)
                 return null;
             long version = _version;
             var active = new ActiveRun();
@@ -337,7 +373,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
         lock (_gate)
         {
             _attempt = null;
-            if (!Available || _isPrivate())
+            if (!Owns() || _isPrivate())
                 return null;
             return _attempt = new YouTubeSignInAttempt(this, Path.Combine(ProfilesFolder, Guid.NewGuid().ToString("N")));
         }
