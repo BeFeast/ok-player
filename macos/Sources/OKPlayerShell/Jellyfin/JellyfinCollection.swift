@@ -207,7 +207,7 @@ extension JellyfinView {
                     .frame(maxWidth: 690, alignment: .leading).textSelection(.enabled)
             }
             if let page = library.details {
-                MovieCredits(page: page, width: width, offline: library.privateSession,
+                MovieCredits(page: page, width: width,
                              trailer: openSeparate == nil ? nil : { openTrailer($0) }) { chapter in
                     library.play(item, chapter: chapter, ready: play)
                 }.id(page.key)

@@ -236,19 +236,22 @@ private extension View {
     }
 }
 
-/// YouTube's own still of the trailer. A private session asks for nothing.
+/// A trailer on YouTube. That site hears of the viewer only when they open the
+/// trailer, so the card carries its name and not YouTube's still of it (#1172).
 struct TrailerCard: View {
     let trailer: MovieDetails.Trailer
-    let offline: Bool
 
     var body: some View {
         ZStack {
             PaletteRole.surfaceRaised.swiftUI
-            if !offline, let still = URL(string: "https://i.ytimg.com/vi/\(trailer.video)/mqdefault.jpg") {
-                AsyncImage(url: still) { $0.resizable().scaledToFill() } placeholder: { Color.clear }
-            }
             Image(systemName: "play.fill").foregroundStyle(.white).font(.system(size: 14))
                 .frame(width: 34, height: 34).background(.black.opacity(0.55), in: Circle())
+        }
+        .overlay(alignment: .bottom) {
+            if let name = trailer.name {
+                Text(name).font(.caption).foregroundStyle(PaletteRole.textMuted.swiftUI).lineLimit(1)
+                    .padding(.horizontal, 8).padding(.bottom, 5)
+            }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 9)).contentShape(Rectangle())

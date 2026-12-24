@@ -267,6 +267,82 @@ final class UpNextPanelTests: XCTestCase {
         XCTAssertFalse(panel.nowPlayingCard.isHidden)
     }
 
+    /// A list names the playing item by its own row; the card is for a file without a list.
+    func testThePlayingItemIsNamedOnce() throws {
+        XCTAssertTrue(panel.nowPlayingCard.isHidden)
+        let cell = try XCTUnwrap(panel.tableView.view(atColumn: 0, row: 1, makeIfNecessary: true) as? UpNextCellView)
+        XCTAssertEqual(cell.accessibilityLabel(), "Now playing, B")
+        let tabs = panel.upNextButton.convert(panel.upNextButton.bounds, to: panel)
+        let heading = panel.headingLabel.convert(panel.headingLabel.bounds, to: panel)
+        XCTAssertFalse(panel.headingLabel.isHidden)
+        XCTAssertLessThan(heading.maxY, tabs.minY)
+        XCTAssertLessThan(tabs.minY - heading.maxY, 20, "the hidden card leaves no gap")
+
+        panel.show(upNextView(upNextPlaylist(["only.mkv"], current: 0), title: "Only"))
+        window.layoutIfNeeded()
+        XCTAssertFalse(panel.nowPlayingCard.isHidden)
+        XCTAssertEqual(panel.nowPlayingTitle.stringValue, "Only")
+        XCTAssertEqual(panel.tableView.numberOfRows, 0)
+        XCTAssertTrue(panel.headingLabel.isHidden)
+        XCTAssertFalse(panel.addFilesButton.isHidden)
+    }
+
+    /// Whether the list shows the whole row.
+    private func listShows(_ row: Int) throws -> Bool {
+        let seen = try XCTUnwrap(panel.tableView.enclosingScrollView).documentVisibleRect
+        let rect = panel.tableView.rect(ofRow: row)
+        return rect.minY >= seen.minY - 1 && rect.maxY <= seen.maxY + 1
+    }
+
+    func testTheListOpensAtThePlayingItemAndFollowsIt() throws {
+        let names = (0..<60).map { "\($0).mkv" }
+        panel.select(.chapters)
+        panel.show(upNextView(upNextPlaylist(names, current: 40)))
+        panel.select(.upNext)
+        XCTAssertTrue(try listShows(40))
+        panel.show(upNextView(upNextPlaylist(names, current: 5)))
+        XCTAssertTrue(try listShows(5), "the next item started")
+
+        // Another change leaves the list where the viewer scrolled it.
+        panel.tableView.scrollRowToVisible(59)
+        XCTAssertFalse(try listShows(5))
+        var changed = panel.list
+        changed.repeat = .all
+        panel.show(changed)
+        XCTAssertTrue(try listShows(59))
+    }
+
+    /// The viewer edits the queue far from the playing item: every edit leaves the
+    /// rows they work on in sight.
+    func testRemovingRowsLeavesTheListWhereTheViewerIs() throws {
+        var names = (0..<60).map { "\($0).mkv" }
+        panel.show(upNextView(upNextPlaylist(names, current: 40)))
+        XCTAssertTrue(try listShows(40))
+        panel.tableView.scrollRowToVisible(0)
+        for current in [39, 38] {
+            names.remove(at: 2)
+            panel.show(upNextView(upNextPlaylist(names, current: current)))
+            XCTAssertTrue(try listShows(0))
+            XCTAssertFalse(try listShows(current))
+        }
+
+        // The playing row stays in sight for a viewer who has not scrolled away.
+        panel.tableView.scrollRowToVisible(38)
+        panel.show(upNextView(upNextPlaylist((100..<120).map { "\($0).mkv" } + names, current: 58)))
+        XCTAssertTrue(try listShows(58))
+    }
+
+    /// The same file twice: the second copy is another item although its source is not.
+    func testTheListFollowsAFileThatIsQueuedAgain() throws {
+        let names = Array(repeating: "same.mkv", count: 60)
+        panel.show(upNextView(upNextPlaylist(names, current: 0)))
+        XCTAssertTrue(try listShows(0))
+        panel.tableView.scrollRowToVisible(20)
+        XCTAssertFalse(try listShows(0))
+        panel.show(upNextView(upNextPlaylist(names, current: 50)))
+        XCTAssertTrue(try listShows(50))
+    }
+
     func testAQueueChangeCancelsTheDragAndClearsItsInsertionLine() {
         var invalidations = 0
         panel.onDragInvalidated = { invalidations += 1 }

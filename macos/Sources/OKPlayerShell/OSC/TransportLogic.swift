@@ -19,6 +19,12 @@ enum TrailingTime: Equatable {
     var toolTip: String { self == .remaining ? "Show total time" : "Show remaining time" }
 }
 
+extension TransportView {
+    /// Where the seek bar stands, for VoiceOver: the time and the length its labels
+    /// show. A stream without a known length has only the time.
+    var spokenPosition: String { total == "--:--" ? elapsed : elapsed + " of " + total }
+}
+
 /// Where along a horizontal track the pointer is.
 enum TrackGeometry {
     /// The fraction of a track `width` points wide, inset by `inset` on both ends,
