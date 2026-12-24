@@ -253,6 +253,7 @@ pub(crate) struct Viewing {
     epoch: Cell<u64>,
     private: Cell<bool>,
     notice: RefCell<Option<Notice>>,
+    on_stopped: RefCell<Option<Rc<dyn Fn()>>>,
     me: Weak<Viewing>,
 }
 
@@ -264,6 +265,7 @@ impl Viewing {
             epoch: Cell::new(0),
             private: Cell::new(false),
             notice: RefCell::default(),
+            on_stopped: RefCell::default(),
             me: me.clone(),
         })
     }
@@ -271,6 +273,11 @@ impl Viewing {
     /// How the viewer hears that a place could not be saved.
     pub(crate) fn set_notice(&self, notice: Notice) {
         *self.notice.borrow_mut() = Some(notice);
+    }
+
+    /// Runs once the last place in a film that stopped is saved.
+    pub(crate) fn set_on_stopped(&self, handler: Rc<dyn Fn()>) {
+        *self.on_stopped.borrow_mut() = Some(handler);
     }
 
     /// The stream this follows, if any.
@@ -360,8 +367,14 @@ impl Viewing {
         let request = observe(&tracking.stream, last, true, finished);
         let me = self.me.clone();
         self.send(tracking.client, &request, move |reply| {
-            if let (Some(me), Some(error)) = (me.upgrade(), reply["error"].as_str()) {
+            let Some(me) = me.upgrade() else { return };
+            if let Some(error) = reply["error"].as_str() {
                 me.say(error);
+                return;
+            }
+            let handler = me.on_stopped.borrow().clone();
+            if let Some(handler) = handler {
+                handler();
             }
         });
     }

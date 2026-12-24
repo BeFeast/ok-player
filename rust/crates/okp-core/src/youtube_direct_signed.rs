@@ -1535,6 +1535,7 @@ fn build_resolved_stream(
         audio_url: Some(audio_url),
         title: parsed.title,
         youtube,
+        web_page: None,
         duration: Some(parsed.duration),
         is_live: false,
         user_agent: Some(TV_DOWNGRADED_UA.to_owned()),

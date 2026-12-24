@@ -231,6 +231,7 @@ fn late_details_fill_in_what_the_guest_reply_lacked_without_erasing_it() {
         video.details,
         YoutubeVideoDetails {
             channel: Some("Guest Channel".to_owned()),
+            channel_url: None,
             published: Some("2026-12-20".to_owned()),
             view_count: Some(12),
             like_count: Some(3),
@@ -270,6 +271,66 @@ fn page_details_are_bounded_single_lines_and_real_dates() {
         .sanitized();
         assert_eq!(parsed.published.as_deref(), date, "{raw}");
     }
+}
+
+#[test]
+fn a_channel_link_leads_only_to_a_channel_page() {
+    let link = |raw: &str| {
+        YoutubeVideoDetails {
+            channel_url: Some(raw.to_owned()),
+            ..Default::default()
+        }
+        .sanitized()
+        .channel_url
+    };
+    const ID: &str = "UCaaaaaaaaaaaaaaaaaaaaaa";
+    for (raw, page) in [
+        (
+            ID,
+            "https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "http://youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa/",
+            "https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "https://www.youtube.com/@some.name",
+            "https://www.youtube.com/@some.name",
+        ),
+        (
+            "https://www.youtube.com/user/name",
+            "https://www.youtube.com/user/name",
+        ),
+    ] {
+        assert_eq!(link(raw).as_deref(), Some(page), "{raw}");
+    }
+    for raw in [
+        "UCshort",
+        "https://www.youtube.com.evil.test/@name",
+        "https://user@www.youtube.com/@name",
+        "https://www.youtube.com/redirect?q=https://evil.test",
+        "https://www.youtube.com/@name?q=1",
+        "https://www.youtube.com/channel/..",
+        "javascript:alert(1)",
+        "",
+    ] {
+        assert_eq!(link(raw), None, "{raw}");
+    }
+}
+
+#[test]
+fn a_long_description_never_ends_inside_a_link_or_a_time_code() {
+    let page = |text: &str| {
+        YoutubeVideo::from_page("https://youtu.be/fixture0001", None, Some(text))
+            .unwrap()
+            .description
+            .unwrap()
+    };
+    let long = format!("{} https://example.org/a-page 1:20", "x".repeat(4980));
+    assert_eq!(page(&long), "x".repeat(4980));
+    let fits = format!("{} 1:20", "x".repeat(4995));
+    assert_eq!(page(&fits), fits);
+    assert_eq!(page(&"я".repeat(6000)), "я".repeat(5000));
 }
 
 #[test]

@@ -100,9 +100,11 @@ def edited(sha, workflow, job_name, get):
         job, = [job for job in jobs if job["name"] == job_name]
         return get(f"actions/jobs/{int(job['id'])}")
 
-    query = urlencode({"head_sha": sha, "workflow_id": workflow, "event": "pull_request",
-                       "limit": 50})
-    runs = get(f"actions/runs?{query}")["workflow_runs"]
+    # Not `event=pull_request` in the query: Forgejo files the run of a later push to the
+    # branch under another event and leaves it out, though it reports it as pull_request.
+    query = urlencode({"head_sha": sha, "workflow_id": workflow, "limit": 50})
+    runs = [run for run in get(f"actions/runs?{query}")["workflow_runs"]
+            if run["event"] == "pull_request"]
     decision = edit_decision(runs, job_of)
     if decision == "building":
         raise SystemExit(

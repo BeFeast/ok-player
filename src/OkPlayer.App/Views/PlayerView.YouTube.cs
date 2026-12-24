@@ -78,6 +78,12 @@ public sealed partial class PlayerView
         _navigation.Closed();
         _loading = false;
         ApplyMediaPresence();
+        await ShowProblemAsync(title, message);
+    }
+
+    /// <summary>Say why something did not open, for as long as the user needs to read it.</summary>
+    private async Task ShowProblemAsync(string title, string message)
+    {
         var dialog = new ContentDialog
         {
             Title = title,

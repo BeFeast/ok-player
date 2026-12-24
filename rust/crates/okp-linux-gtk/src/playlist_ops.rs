@@ -757,6 +757,13 @@ fn load_media_path_source(
     }
 }
 
+/// See `chosen_open_serial`.
+fn count_chosen_open(state: &mut PlayerState, intent: okp_core::history::HistoryOpenIntent) {
+    if intent == okp_core::history::HistoryOpenIntent::Explicit {
+        state.chosen_open_serial = state.chosen_open_serial.wrapping_add(1);
+    }
+}
+
 /// A user's choice reopens a source History hid; an automatic advance does not.
 fn open_intent(chosen: bool) -> okp_core::history::HistoryOpenIntent {
     if chosen {
@@ -793,6 +800,7 @@ fn remember_opened_media_source(
     let nfo_path = path.clone();
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state, None);
+    count_chosen_open(&mut state, intent);
     state
         .history
         .dispatched(PlaylistItem::Local(path.clone()), true, intent);
@@ -1110,6 +1118,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                 state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
                 state.resolved_youtube = resolved.youtube;
+                state.resolved_web_page = resolved.web_page;
                 if let Some(storyboard) = resolved.storyboard {
                     state.storyboard = Some(storyboard);
                     state.storyboard_fetch_started = false;
@@ -1365,6 +1374,7 @@ fn remember_url_source(
 ) {
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state, resolves.then_some(url.as_str()));
+    count_chosen_open(&mut state, intent);
     state
         .history
         .dispatched(PlaylistItem::Url(url.clone()), true, intent);
@@ -1807,6 +1817,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
     state.resolved_youtube = None;
+    state.resolved_web_page = None;
     reset_storyboard_state(state);
     state.deferred_url_poster = false;
     state.replay_engine_path = None;

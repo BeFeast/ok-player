@@ -32,6 +32,7 @@ use crate::extractor_error::{self, ExtractorFailureClass};
 use crate::media_formats;
 use crate::network_media;
 use crate::playback_failure::{PlaybackFailureDiagnostic, PlaybackFailureKind};
+use crate::web_page::WebPage;
 use crate::youtube_access::{self, AccessStep, SignInOffer};
 use crate::youtube_open::{self, YOUTUBE_RESOLVER};
 
@@ -150,6 +151,8 @@ pub struct ResolvedUrlStream {
     pub title: Option<String>,
     /// Public metadata for the original YouTube video, kept in memory only.
     pub youtube: Option<youtube_access::YoutubeVideo>,
+    /// The same for a Facebook or Instagram video.
+    pub web_page: Option<WebPage>,
     pub duration: Option<f64>,
     pub is_live: bool,
     pub user_agent: Option<String>,
@@ -1135,7 +1138,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
             });
         }
     };
-    let (entry_storage, root_thumbnail, root_thumbnails) = root.into_entry();
+    let (entry_storage, post) = root.into_entry();
     let Some(entry) = entry_storage else {
         return Err(UrlResolveError::NotPlayableMedia {
             detail: "This link does not contain a playable video or audio stream.".to_owned(),
@@ -1176,7 +1179,10 @@ pub fn parse_yt_dlp_json_with_format_policy(
 
     // A playlist page's entry may carry no picture of its own; the page's then stands in.
     let thumbnail_url = extract_thumbnail(entry.thumbnail.as_deref(), entry.thumbnails.as_deref())
-        .or_else(|| extract_thumbnail(root_thumbnail.as_deref(), root_thumbnails.as_deref()));
+        .or_else(|| {
+            let post = post.as_ref()?;
+            extract_thumbnail(post.thumbnail.as_deref(), post.thumbnails.as_deref())
+        });
     let streams = extract_streams(&entry, allow_vod_h264_tie_break)?;
     let top_headers = entry.http_headers.as_ref();
     let user_agent = streams
@@ -1263,6 +1269,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
             entry.description.as_deref(),
         )
         .map(|video| video.with_details(entry.page_details())),
+        web_page: entry.web_page(original_url, post.as_ref()),
         duration,
         is_live,
         user_agent,
@@ -1671,6 +1678,14 @@ struct RawYtDlpRoot {
     #[serde(default, deserialize_with = "lenient::opt_string")]
     uploader: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel_url: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader_url: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
     upload_date: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
     release_date: Option<String>,
@@ -1715,27 +1730,23 @@ struct RawYtDlpRoot {
 }
 
 impl RawYtDlpRoot {
-    fn into_entry(
-        self,
-    ) -> (
-        Option<RawYtDlpEntry>,
-        Option<String>,
-        Option<Vec<Option<RawThumbnail>>>,
-    ) {
-        if self
+    /// The entry to play. For a playlist page, also what is said of the page.
+    fn into_entry(mut self) -> (Option<RawYtDlpEntry>, Option<RawYtDlpEntry>) {
+        let playlist = self
             ._type
             .as_deref()
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("playlist"))
-        {
-            let first = self.entries.into_iter().flatten().flatten().next();
-            return (first, self.thumbnail, self.thumbnails);
-        }
-        let entry = RawYtDlpEntry {
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("playlist"));
+        let entries = self.entries.take();
+        let own = RawYtDlpEntry {
             id: self.id,
             title: self.title,
             description: self.description,
             channel: self.channel,
             uploader: self.uploader,
+            channel_id: self.channel_id,
+            channel_url: self.channel_url,
+            uploader_id: self.uploader_id,
+            uploader_url: self.uploader_url,
             upload_date: self.upload_date,
             release_date: self.release_date,
             view_count: self.view_count,
@@ -1758,7 +1769,11 @@ impl RawYtDlpRoot {
             height: self.height,
             http_headers: self.http_headers,
         };
-        (Some(entry), None, None)
+        if playlist {
+            let first = entries.into_iter().flatten().flatten().next();
+            return (first, Some(own));
+        }
+        (Some(own), None)
     }
 }
 
@@ -1774,6 +1789,14 @@ struct RawYtDlpEntry {
     channel: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
     uploader: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    channel_url: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_string")]
+    uploader_url: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
     upload_date: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_string")]
@@ -1823,6 +1846,11 @@ impl RawYtDlpEntry {
     fn page_details(&self) -> youtube_access::YoutubeVideoDetails {
         youtube_access::YoutubeVideoDetails {
             channel: self.channel.clone().or_else(|| self.uploader.clone()),
+            channel_url: self
+                .channel_url
+                .clone()
+                .or_else(|| self.channel_id.clone())
+                .or_else(|| self.uploader_url.clone()),
             published: self
                 .upload_date
                 .clone()
@@ -1832,6 +1860,33 @@ impl RawYtDlpEntry {
             categories: self.categories.clone().unwrap_or_default(),
             tags: self.tags.clone().unwrap_or_default(),
         }
+    }
+
+    /// The same facts for a Facebook or Instagram video. `post` describes the
+    /// page itself when this entry is one item of it.
+    fn web_page(&self, original: &str, post: Option<&Self>) -> Option<WebPage> {
+        let page = WebPage::from_page(original)?;
+        let details = |entry: &Self| {
+            let user_name = entry.channel.as_deref();
+            youtube_access::YoutubeVideoDetails {
+                channel_url: page.author_url(
+                    entry
+                        .uploader_url
+                        .as_deref()
+                        .or(entry.channel_url.as_deref()),
+                    entry.uploader_id.as_deref(),
+                    user_name,
+                ),
+                ..entry.page_details()
+            }
+        };
+        let mut facts = details(self);
+        if let Some(post) = post {
+            facts.merge(details(post));
+        }
+        let text = |entry: &'_ Self| non_empty_str_slice(entry.description.as_deref());
+        let description = post.and_then(text).or_else(|| text(self));
+        Some(page.with_details(description.as_deref(), facts))
     }
 }
 
@@ -2885,6 +2940,7 @@ mod tests {
             "description": "Full text",
             "url": "https://media.example/video.mp4",
             "uploader": "Uploader Name",
+            "channel_url": "https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa",
             "upload_date": "20240229",
             "view_count": 1234567,
             "like_count": "not a number",
@@ -2895,6 +2951,10 @@ mod tests {
         let video = parse_yt_dlp_json(json, page).unwrap().youtube.unwrap();
         let details = &video.details;
         assert_eq!(details.channel.as_deref(), Some("Uploader Name"));
+        assert_eq!(
+            details.channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa")
+        );
         assert_eq!(details.published.as_deref(), Some("2024-02-29"));
         assert_eq!(details.view_count, Some(1_234_567));
         assert_eq!(details.like_count, None);
@@ -2917,6 +2977,68 @@ mod tests {
                 .youtube
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_facebook_or_instagram_video_brings_its_page_author_date_and_text() {
+        let reel = "https://m.facebook.com/reel/123/?mibextid=private";
+        let stream = parse_yt_dlp_json(
+            r#"{
+                "id": "123",
+                "title": "A reel",
+                "description": " Line one\n0:05 Drop ",
+                "url": "https://video.example/a.mp4?sig=secret",
+                "webpage_url": "https://www.facebook.com/login/?next=private",
+                "uploader": "Some Page",
+                "uploader_id": "100",
+                "upload_date": "20261220",
+                "view_count": 42
+            }"#,
+            reel,
+        )
+        .unwrap();
+        assert!(stream.youtube.is_none());
+        let page = stream.web_page.unwrap();
+        assert_eq!(page.site, "Facebook");
+        assert_eq!(page.page_url, "https://www.facebook.com/reel/123");
+        assert_eq!(page.description.as_deref(), Some("Line one\n0:05 Drop"));
+        assert_eq!(page.details.channel.as_deref(), Some("Some Page"));
+        assert_eq!(
+            page.details.channel_url.as_deref(),
+            Some("https://www.facebook.com/100")
+        );
+        assert_eq!(page.details.published.as_deref(), Some("2026-12-20"));
+        assert_eq!(page.details.view_count, Some(42));
+
+        // A post with several items: the post has the text, the item the stream.
+        let post = r#"{
+            "_type": "playlist",
+            "title": "Post by some.one",
+            "description": "The post",
+            "uploader": "Some One",
+            "channel": "some.one",
+            "upload_date": "20261219",
+            "entries": [{
+                "id": "a", "title": "Video 1", "like_count": 7,
+                "url": "https://video.example/b.mp4"
+            }]
+        }"#;
+        let page = parse_yt_dlp_json(post, "https://www.instagram.com/p/Cx1/?igsh=private")
+            .unwrap()
+            .web_page
+            .unwrap();
+        assert_eq!(page.page_url, "https://www.instagram.com/p/Cx1");
+        assert_eq!(page.description.as_deref(), Some("The post"));
+        assert_eq!(page.details.channel.as_deref(), Some("some.one"));
+        assert_eq!(
+            page.details.channel_url.as_deref(),
+            Some("https://www.instagram.com/some.one")
+        );
+        assert_eq!(page.details.published.as_deref(), Some("2026-12-19"));
+        assert_eq!(page.details.like_count, Some(7));
+
+        let other = parse_yt_dlp_json(post, "https://example.test/p/Cx1").unwrap();
+        assert!(other.web_page.is_none());
     }
 
     #[test]

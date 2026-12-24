@@ -10,9 +10,12 @@
 //!
 //! The sheet follows the Linux window, the reference presentation.
 
+use okp_core::description_text::{self, DescriptionPart};
 use okp_core::hdr::DynamicRangeState;
 use okp_core::media_info::{InfoRow, InfoSection, InfoTrack, MediaInfo};
 use okp_core::player::TrackKind;
+use okp_core::web_page::WebPage;
+use okp_core::youtube_access::{YoutubeVideo, YoutubeVideoDetails};
 use serde::{Deserialize, Serialize};
 
 /// Shown in the Streams tab when the engine reported no stream and no track.
@@ -108,7 +111,14 @@ pub struct MediaInfoSheet {
     pub path: Option<String>,
     /// Only present for a verified YouTube video page on the active load.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub youtube: Option<okp_core::youtube_access::YoutubeVideo>,
+    pub youtube: Option<YoutubeVideo>,
+    /// The same for a Facebook or Instagram video page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_page: Option<WebPage>,
+    /// The page's description cut into plain text, time codes and links, ready
+    /// to draw ([`Self::describe`]). Empty without a description.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub description_parts: Vec<DescriptionPart>,
     /// Stream sections of the Streams tab (every engine section but playback
     /// diagnostics, without the path row).
     pub streams: Vec<SheetSection>,
@@ -156,6 +166,8 @@ impl MediaInfoSheet {
             title,
             path: info.path.clone(),
             youtube: None,
+            web_page: None,
+            description_parts: Vec::new(),
             streams,
             track_groups,
             streams_empty,
@@ -165,17 +177,53 @@ impl MediaInfoSheet {
         }
     }
 
-    /// The verified public YouTube watch page for this sheet, if any.
-    #[must_use]
-    pub fn verified_youtube(&self) -> Option<&okp_core::youtube_access::YoutubeVideo> {
-        let video = self.youtube.as_ref()?;
-        if self.path.as_deref() != Some(video.page_url.as_str()) {
-            return None;
-        }
-        let canonical =
-            okp_core::youtube_access::YoutubeVideo::from_page(&video.page_url, None, None)?;
-        (canonical.page_url == video.page_url).then_some(video)
+    /// Cut the page's description into [`Self::description_parts`]. Call it
+    /// after the page changes. `length` is that of the video now loaded, `None`
+    /// when it is live or not known.
+    pub fn describe(&mut self, length: Option<f64>) {
+        let text = self
+            .youtube
+            .as_ref()
+            .and_then(|video| video.description.as_deref())
+            .or_else(|| self.web_page.as_ref()?.description.as_deref());
+        self.description_parts = text
+            .map(|text| description_text::parts(text, length))
+            .unwrap_or_default();
     }
+
+    /// The verified public page of this sheet's video, if any: the address in
+    /// `path`, in exactly the form the core gives it.
+    #[must_use]
+    pub fn public_page(&self) -> Option<PublicPage<'_>> {
+        let page = if let Some(video) = self.youtube.as_ref() {
+            (YoutubeVideo::from_page(&video.page_url, None, None)?.page_url == video.page_url)
+                .then_some(PublicPage {
+                    site: "YouTube",
+                    page_url: &video.page_url,
+                    description: video.description.as_deref(),
+                    details: &video.details,
+                })
+        } else {
+            let page = self.web_page.as_ref()?;
+            let known = WebPage::from_page(&page.page_url)?;
+            (known.page_url == page.page_url && known.site == page.site).then_some(PublicPage {
+                site: &page.site,
+                page_url: &page.page_url,
+                description: page.description.as_deref(),
+                details: &page.details,
+            })
+        }?;
+        (self.path.as_deref() == Some(page.page_url)).then_some(page)
+    }
+}
+
+/// What the About tab shows, whatever site the video is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicPage<'a> {
+    pub site: &'a str,
+    pub page_url: &'a str,
+    pub description: Option<&'a str>,
+    pub details: &'a YoutubeVideoDetails,
 }
 
 /// Whether a row carries a headline diagnostic: a `Dynamic Range` that is HDR.
@@ -466,6 +514,41 @@ mod tests {
             .iter()
             .map(|row| (row.label.as_str(), row.value.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn a_page_is_public_only_in_its_canonical_form_and_at_the_sheets_path() {
+        let page = "https://www.instagram.com/reel/Cx1";
+        let info = MediaInfo {
+            title: "Reel".into(),
+            path: Some(page.into()),
+            sections: vec![],
+            tracks: vec![],
+        };
+        let mut sheet = MediaInfoSheet::from_input(&MediaInfoInput {
+            info: &info,
+            display_title: None,
+            hdr_handling: None,
+            app_build: "test",
+            platform: "test",
+        });
+        assert_eq!(sheet.public_page(), None);
+        let known = WebPage::from_page(page)
+            .unwrap()
+            .with_details(Some("0:10 0:30"), YoutubeVideoDetails::default());
+        sheet.web_page = Some(known.clone());
+        sheet.describe(Some(20.0));
+        assert_eq!(sheet.public_page().unwrap().site, "Instagram");
+        assert_eq!(sheet.description_parts[0].seconds, Some(10));
+        assert_eq!(sheet.description_parts.len(), 2, "0:30 is past the end");
+        sheet.web_page.as_mut().unwrap().page_url = "https://evil.test/reel/Cx1".into();
+        assert_eq!(sheet.public_page(), None);
+        sheet.web_page = Some(known);
+        sheet.path = Some("https://www.instagram.com/reel/other".into());
+        assert_eq!(sheet.public_page(), None);
+        sheet.web_page = None;
+        sheet.describe(Some(20.0));
+        assert!(sheet.description_parts.is_empty());
     }
 
     #[test]

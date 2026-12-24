@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "result": {
+    "media_information_with_page": {
+      "source_generation": 1,
+      "status": "playing",
+      "information": {
+        "title": "A reel",
+        "path": "https://www.facebook.com/reel/123",
+        "web_page": {
+          "site": "Facebook",
+          "page_url": "https://www.facebook.com/reel/123",
+          "description": "Drop at 0:05",
+          "channel": "Some Page",
+          "channel_url": "https://www.facebook.com/100",
+          "published": "2026-12-20"
+        },
+        "description_parts": [
+          { "text": "Drop at " },
+          { "text": "0:05", "seconds": 5 }
+        ],
+        "streams": [
+          { "title": "File", "rows": [
+            { "label": "Container", "value": "MP4", "highlight": false }
+          ] }
+        ],
+        "track_groups": [],
+        "streams_empty": null,
+        "stats": [],
+        "stats_empty": "No playback diagnostics available",
+        "clipboard_text": "OK Player Media Information\nApp: OK Player test\nPlatform: macOS / libmpv\n\nA reel\nPath: https://www.facebook.com/reel/123\n\nFile\nContainer: MP4"
+      }
+    }
+  }
+}

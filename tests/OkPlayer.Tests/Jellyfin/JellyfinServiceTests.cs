@@ -330,7 +330,7 @@ public sealed class JellyfinServiceTests : IDisposable
         var video = new JellyfinVideo("a1", "Half seen", "Movie", Position: 600);
 
         var result = await Service.PlayAsync(video);
-        Assert.Equal(new JellyfinPlayback(FakeJellyfin.Stream, "Half seen", 600), result.Playback);
+        Assert.Equal(new JellyfinPlayback(FakeJellyfin.Stream, "Half seen", 600) { Video = video }, result.Playback);
         Assert.Empty(result.Versions);
 
         Core["play"] = request => request.TryGetProperty("version", out _)
@@ -341,7 +341,8 @@ public sealed class JellyfinServiceTests : IDisposable
         Assert.Equal([new("v1", "MKV · 2160p"), new("v2", "MP4 · 1080p")], result.Versions);
         result = await Service.PlayAsync(video, "v2");
         Assert.Equal("v2", Core.Requests("play")[^1].GetProperty("version").GetString());
-        Assert.Equal(0, result.Playback!.Start); // the position may belong to another edition
+        Assert.Equal("v2", result.Playback!.Version);
+        Assert.Equal(0, result.Playback.Start); // the position may belong to another edition
     }
 
     [Theory]
