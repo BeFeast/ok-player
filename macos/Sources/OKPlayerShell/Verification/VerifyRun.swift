@@ -401,8 +401,8 @@ final class VerifyRun {
     var trackChecks: [String: Any] = [:]
     var copiedAboutDiagnostics: String?
     var failures: [String] = []
-    /// What the scenario's own loopback phone was given.
-    var remoteToken = ""
+    /// The scenario's own phone, from its pairing to its removal.
+    var remotePhone: LoopbackPhone?
     /// `karaoke-vocal-blend`: whether this engine built the mix graph (false = honest fallback).
     var blendEngineMixes = true
     var welcomeReturnFrame: CGImage?

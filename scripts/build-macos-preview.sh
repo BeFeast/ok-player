@@ -62,6 +62,16 @@ cargo run --manifest-path "$root/rust/Cargo.toml" --locked -p okp-core --bin okp
   --target aarch64-apple-darwin -- "$work/document-types.plist"
 cargo build --manifest-path "$root/rust/Cargo.toml" --locked --release -p okp-ffi --features live-mpv --target aarch64-apple-darwin 2>&1 | tee "$output/build.log"
 cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/libokp_ffi.dylib" "$frameworks/"
+# The phone of the Remote Control checks pairs with these. The library has them through
+# okp-core, which depends on okp-pairing; without this the linker would only name symbols.
+exported="$(nm -gjU "$frameworks/libokp_ffi.dylib")"
+for name in okp_pairing_phone_start okp_pairing_phone_finish okp_pairing_phone_free; do
+  if ! grep -qx "_$name" <<< "$exported"; then
+    echo "build-macos-preview: libokp_ffi.dylib does not export $name of rust/crates/okp-pairing," \
+      "which macos/Sources/OKPlayerShell/Verification/LoopbackPhone.swift needs" >&2
+    exit 1
+  fi
+done
 cp "$OKP_MPV_PREFIX"/lib/*.dylib "$frameworks/"
 headers=("$CARGO_TARGET_DIR"/aarch64-apple-darwin/release/build/okp-ffi-*/out/okp_core.h)
 test "${#headers[@]}" -eq 1

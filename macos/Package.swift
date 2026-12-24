@@ -21,9 +21,12 @@ let package = Package(
         // The okp-ffi C ABI. The module map links libokp_ffi; the build script passes
         // the directory that holds it.
         .systemLibrary(name: "COKPCore", path: "Sources/COKPCore"),
+        // The C interface of the crate okp-pairing, by its own header. The same dylib exports
+        // it; only the phone of Verification/ uses it.
+        .systemLibrary(name: "COKPPairing", path: "Sources/COKPPairing"),
         .target(
             name: "OKPlayerShell",
-            dependencies: ["COKPCore"],
+            dependencies: ["COKPCore", "COKPPairing"],
             path: "Sources/OKPlayerShell",
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("OpenGL"), .linkedFramework("WebKit")]
         ),

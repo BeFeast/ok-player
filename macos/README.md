@@ -787,7 +787,11 @@ AppKit and the session's types stay out of those files.
 Tests, the smoke and the hosted scenarios listen on `127.0.0.1` with a free port and
 announce nothing. `RemotePlayerEndToEndTests` pairs a loopback phone with the real
 player over the synthetic Jellyfin (`scripts/tests/serve-fake-jellyfin.py`), and the
-`remote-control-settings` scenario does the same through the Settings card.
+`remote-control-settings` scenario does the same through the Settings card. That phone
+(`Verification/LoopbackPhone.swift`) speaks pairing version 2: it checks the player's
+certificate on every connection and pairs with the phone half of
+`rust/crates/okp-pairing`, which `libokp_ffi.dylib` exports. It writes its signatures
+itself, and on request it breaks a rule, so that the refusals are checked too.
 
 ## Verification boundary
 

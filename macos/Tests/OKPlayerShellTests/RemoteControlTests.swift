@@ -89,20 +89,52 @@ final class RemoteControlTests: XCTestCase {
         }
     }
 
-    private func phone(_ token: String = "") throws -> LoopbackPhone {
-        LoopbackPhone(port: try XCTUnwrap(remote.port), token: token)
-    }
+    private func phone() throws -> LoopbackPhone { LoopbackPhone(port: try XCTUnwrap(remote.port)) }
 
     private func pair() async throws -> LoopbackPhone {
-        let asked = await (try phone()).post("/v1/pair", ["client_id": LoopbackPhone.client, "client_name": "Phone"])
+        let phone = try phone()
+        let asked = await phone.startPairing(name: "Phone")
         XCTAssertEqual(asked?.status, 202)
         try await wait("the code shows") { codes.last?.closed == false }
         let shown = try XCTUnwrap(codes.last)
         XCTAssertEqual(shown.prompt.clientName, "Phone")
-        let reply = await (try phone()).post("/v1/pair/confirm", ["pairing_id": shown.prompt.pairingId, "code": shown.prompt.code])
+        XCTAssertTrue(shown.prompt.code.allSatisfy(\.isLetter), "a phone of version 1 cannot type it")
+        let reply = await phone.enter(shown.prompt.code)
         XCTAssertEqual(reply?.status, 200)
         try await wait("the code goes away") { shown.closed }
-        return try phone(XCTUnwrap(reply?["token"]))
+        return phone
+    }
+
+    func testAPhoneThatBreaksTheRulesGetsNothing() async throws {
+        player.state = RemoteHostState(status: .playing, title: "Film")
+        remote.setEnabled(true)
+        let phone = try await pair()
+        for fault in [LoopbackPhone.Fault.foreignCertificate, .bareKey, .inTheClear] {
+            let refused = await phone.get("/v1/state", breaking: fault)
+            XCTAssertEqual(refused?.status, 401, "\(fault)")
+            XCTAssertNil(refused?.json["item"], "\(fault)")
+        }
+        let right = await phone.get("/v1/state")
+        XCTAssertEqual(right?.status, 200, "the same phone, without the fault")
+        // The other way round: a player with another certificate gets no request.
+        phone.expectAnotherCertificate()
+        let left = await phone.get("/v1/state")
+        XCTAssertNil(left)
+    }
+
+    func testAWrongCodeAndANewPairingByVersionOneAreRefused() async throws {
+        remote.setEnabled(true)
+        let phone = try phone()
+        _ = await phone.startPairing(name: "Phone")
+        try await wait("the code shows") { codes.count == 1 }
+        let code = codes[0].prompt.code
+        let wrong = await phone.enter(code == "BBBBBB" ? "CCCCCC" : "BBBBBB")
+        XCTAssertNil(wrong, "the player cannot prove that it knows this code")
+        XCTAssertTrue(remote.phones.isEmpty)
+        let right = await phone.enter(code)
+        XCTAssertEqual(right?.status, 200)
+        let old = await phone.post("/v1/pair", ["client_id": phone.client, "client_name": "Phone", "method": "code"])
+        XCTAssertEqual(old?.status, 403)
     }
 
     func testAPhonePairsReadsTheStateAndItsCommandsReachThePlayer() async throws {
@@ -183,14 +215,14 @@ final class RemoteControlTests: XCTestCase {
         let silent = await phone.get("/v1/info")
         XCTAssertNil(silent)
         remote.setPrivateSession(false)
-        let back = await LoopbackPhone(port: try XCTUnwrap(remote.port), token: phone.token).get("/v1/state")
+        phone.port = try XCTUnwrap(remote.port)
+        let back = await phone.get("/v1/state")
         XCTAssertEqual(back?.status, 200, "the phone stays paired")
 
-        let port = try XCTUnwrap(remote.port)
         remote.shutDown()
         XCTAssertNil(remote.setEnabled(true))
         XCTAssertFalse(remote.running, "nothing starts it again while the app quits")
-        let gone = await LoopbackPhone(port: port).get("/v1/info")
+        let gone = await phone.get("/v1/info")
         XCTAssertNil(gone)
         remote = makeRemote()
         XCTAssertTrue(remote.running, "on again at the next launch")
@@ -216,14 +248,15 @@ final class RemoteControlTests: XCTestCase {
 
     func testCancelOnThePlayerEndsThePairingAndStoppingClosesTheCode() async throws {
         remote.setEnabled(true)
-        let asked = await (try phone()).post("/v1/pair", ["client_id": UUID().uuidString, "client_name": "Phone"])
+        let phone = try phone()
+        _ = await phone.startPairing(name: "Phone")
         try await wait("the code shows") { codes.count == 1 }
         codes[0].cancel()
         XCTAssertTrue(codes[0].closed)
-        let late = await (try phone()).post("/v1/pair/confirm", ["pairing_id": asked?["pairing_id"] ?? "", "code": "000000"])
+        let late = await phone.enter("BBBBBB")
         XCTAssertEqual(late?.status, 410)
 
-        _ = await (try phone()).post("/v1/pair", ["client_id": UUID().uuidString, "client_name": "Phone"])
+        _ = await (try self.phone()).startPairing(name: "Phone")
         try await wait("the next code shows") { codes.count == 2 }
         remote.setEnabled(false)
         XCTAssertTrue(codes[1].closed)
@@ -326,12 +359,12 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertTrue(text(.denied).contains("Local Network"))
     }
 
-    func testThePairingPanelShowsNameAndDigitsAndEndsOnCancelOrExpiry() {
-        let prompt = PairingPrompt(pairingId: "p", clientName: "<b>Phone</b>", code: "012345", expiresIn: 2)
+    func testThePairingPanelShowsNameAndCodeAndEndsOnCancelOrExpiry() {
+        let prompt = PairingPrompt(pairingId: "p", clientName: "<b>Phone</b>", code: "KTWZBX", expiresIn: 2)
         var cancelled = 0
         let panel = RemotePairingPanel(prompt) { cancelled += 1 }
         XCTAssertTrue(panel.introLabel.stringValue.contains("“<b>Phone</b>” wants to control OK Player"))
-        XCTAssertEqual(panel.codeLabel.stringValue, "012 345")
+        XCTAssertEqual(panel.codeLabel.stringValue, "KTW ZBX")
         XCTAssertTrue(panel.window.styleMask.contains(.nonactivatingPanel))
         panel.countDown()
         XCTAssertEqual(panel.expiryLabel.stringValue, "The code expires in 1 s.")

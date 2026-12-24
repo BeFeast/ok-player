@@ -28,25 +28,25 @@ extension VerifyRun {
             }
 
         case .remoteControlPair:
-            guard let phone = remotePhone else { return }
+            // Not running: the enabling step has reported it.
+            guard let port = app.remote.port else { return }
+            let phone = LoopbackPhone(port: port)
+            remotePhone = phone
             let pane = try remotePane()
-            let asked = await phone.post("/v1/pair", ["client_id": LoopbackPhone.client,
-                                                      "client_name": "Verifier Phone"])
+            let asked = await phone.startPairing(name: "Verifier Phone")
             try await wait("the pairing code shows over the player") { self.pairingPanel != nil }
-            guard let asked, asked.status == 202, let pairing = asked["pairing_id"], let panel = pairingPanel else {
+            guard asked?.status == 202, let panel = pairingPanel else {
                 throw VerifyError("The player did not start pairing")
             }
             if NSApp.keyWindow === panel.window || !panel.introLabel.stringValue.contains("“Verifier Phone”") {
                 recordRemoteControlFailure("remote_control:pairing_panel")
             }
-            let code = panel.codeLabel.stringValue.filter(\.isNumber)
-            let paired = await phone.post("/v1/pair/confirm", ["pairing_id": pairing, "code": code])
+            let paired = await phone.enter(panel.codeLabel.stringValue)
             try await wait("the code goes away and the phone is listed") {
                 self.pairingPanel == nil && pane.removeButtons.count == 1
             }
-            remoteToken = paired?["token"] ?? ""
-            let state = await LoopbackPhone(port: phone.port, token: remoteToken).get("/v1/state")
-            if state?.status != 200 || state?["status"] != "idle" {
+            let state = await phone.get("/v1/state")
+            if paired?.status != 200 || state?.status != 200 || state?["status"] != "idle" {
                 recordRemoteControlFailure("remote_control:paired_phone_reads_state")
             }
 
@@ -55,7 +55,7 @@ extension VerifyRun {
             let pane = try remotePane()
             pane.removeButtons.values.first?.performClick(nil)
             try await wait("the phone is gone from the list") { pane.removeButtons.isEmpty }
-            let refused = await LoopbackPhone(port: phone.port, token: remoteToken).get("/v1/state")
+            let refused = await phone.get("/v1/state")
             if refused?.status != 401 { recordRemoteControlFailure("remote_control:removed_phone_loses_access") }
             pane.enabledSwitch.performClick(nil)
             try await wait("the server stops") { !self.app.remote.running }
@@ -95,9 +95,6 @@ extension VerifyRun {
         }
         return pane
     }
-
-    /// `nil` once the server did not start, which the enabling step reports.
-    private var remotePhone: LoopbackPhone? { app.remote.port.map { LoopbackPhone(port: $0) } }
 
     private var pairingPanel: RemotePairingPanel? { app.remote.pairingPanel as? RemotePairingPanel }
 
