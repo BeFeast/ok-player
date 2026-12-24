@@ -1181,7 +1181,8 @@ mod before {
 #[test]
 fn a_phone_paired_by_today_s_player_goes_on_without_a_change() {
     let root = tempfile::tempdir().unwrap();
-    let token = "q1vB3J0mS4cVbq0k0m3m2w1Yw8c6m0Yt3m9l5y3x7dE";
+    // As long as a real one.
+    let token = &"practice-".repeat(5)[..43];
     let id = "0b7e2f64-7c1f-4f0e-9a53-8f4f7f3c2a10";
     let file = root.path().join("phones.json");
     let list = before::Document {

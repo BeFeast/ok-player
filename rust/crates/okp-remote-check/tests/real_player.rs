@@ -433,13 +433,13 @@ fn both_refuse_the_same_requests_before_they_look_at_a_route() {
 /// Check 20 of the design, with a phone from before the update.
 #[test]
 fn a_phone_with_a_token_needs_one_pairing_and_the_token_is_over() {
-    // As the player before the update has written it, with the SHA-256 of "secret".
+    // As the player before the update has written it.
     let client = "6a3c0a53-5d0f-4c53-a3a3-1f0d8a2f7a01";
     let phones = json!({
         "version": 1, "id": "5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11",
         "phones": [{
             "id": client, "name": "Phone", "created": 1, "last_seen": 1,
-            "token_sha256": "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b",
+            "token_sha256": okp_core::sha256sums::sha256_hex(b"secret"),
         }],
     });
     let directory = tempfile::tempdir().unwrap();

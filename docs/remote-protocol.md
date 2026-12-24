@@ -204,8 +204,9 @@ seconds after KE3 was sent, the pending record goes and the older one stays.
 
 `K` never crosses the network.
 
-**Cancel.** `POST /v2/pair/cancel` `{"pairing_id":"…"}` → 200 `{}`, always. The code
-leaves the player's screen and another phone can pair at once. A cancelled pairing
+**Cancel.** `POST /v2/pair/cancel` `{"pairing_id":"…"}` → 200 `{}`, also when that
+pairing is already over; without a `pairing_id` or with a broken body 400 `bad_request`,
+as everywhere. The code leaves the player's screen and another phone can pair at once. A cancelled pairing
 counts as one that nobody finished.
 
 **Limits.** A code lives for 60 seconds. One phone pairs at a time. Three pairings
