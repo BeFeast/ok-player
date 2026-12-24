@@ -1260,7 +1260,7 @@ function Test-Accents([string]$How) {
     Save-Picture "$How, Settings Video" $window
     & $see 'a slider' (Find-Id 'BrightnessSlider' $window).Current.BoundingRectangle 100
     Select-Page 'Integration' $window
-    & $see 'Select all' (Find 'Select all' 'Button' $window).Current.BoundingRectangle 20
+    & $see 'Select all' (Find 'Select all' 'Hyperlink' $window).Current.BoundingRectangle 20
     Select-Page 'Shortcuts' $window
     $search = Find-Id 'ShortcutSearch' $window
     $search.SetFocus()
