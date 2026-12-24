@@ -105,6 +105,7 @@ mod geometry_diagnostics;
 mod history;
 mod history_actions;
 mod history_view;
+mod home_rail;
 mod home_view;
 mod integration;
 mod jellyfin_view;
@@ -414,6 +415,9 @@ struct PlayerState {
     /// Counts the opens that replace what plays, wherever they came from. The engine poll
     /// brings the player forward over the browse pages when it changes.
     player_open_serial: u64,
+    /// Counts the media the viewer chose. Automatic advances do not count. A film that is
+    /// still coming back from its server gives way when this changes.
+    chosen_open_serial: u64,
     /// Set while the launch queue applies a request, so the opens it makes are not counted
     /// as the user's own (see `window_open_serial`).
     applying_launch: bool,
@@ -1334,6 +1338,8 @@ struct EmptySurface {
         )>,
     >,
     home_movies_host: Rc<RefCell<Option<gtk::Box>>>,
+    /// What stands in that host now, so that new content changes it in place.
+    home_rail: Rc<RefCell<Option<Rc<home_rail::HomeRail>>>>,
     /// Where an empty Home puts a Jellyfin film to continue, on its backdrop, with what the
     /// lead's button needs to play it.
     home_jellyfin_lead_host: Rc<RefCell<Option<JellyfinLeadHost>>>,

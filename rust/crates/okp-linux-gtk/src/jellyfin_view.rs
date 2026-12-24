@@ -54,13 +54,17 @@ fn card_cover_size(entry: &Value) -> (i32, i32, &'static str) {
 /// What happened after a Library item started playing, so the surface can get out of the way.
 pub(crate) type PlayedHandler = Rc<dyn Fn(MediaLane)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HomeMovieItem {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) year: Option<u64>,
+    /// "S1 E3" for an episode, which `title` names by its series.
+    pub(crate) episode: Option<String>,
     pub(crate) duration: Option<f64>,
+    /// Where the film stopped; none when there is nothing to continue.
     pub(crate) position: Option<f64>,
+    pub(crate) artwork: bool,
     /// The server holds a backdrop for it: a still composed for a wide crop.
     pub(crate) backdrop: bool,
 }
@@ -220,6 +224,11 @@ struct SavedSession {
 }
 
 fn saved_session_path() -> PathBuf {
+    if cfg!(test) {
+        // A test that signs out must not forget the sign-in of whoever runs it.
+        let name = format!("okp-test-{}-jellyfin-session.json", std::process::id());
+        return env::temp_dir().join(name);
+    }
     if let Some(config_home) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(config_home).join("ok-player/jellyfin-session.json");
     }
@@ -346,12 +355,200 @@ fn entry_progress(entry: &Value) -> Option<f64> {
     (0.01..0.96).contains(&frac).then_some(frac)
 }
 
+/// What the client said about the films to continue and to pick from.
+#[derive(Default)]
+struct Shelves {
+    /// The rows of the server's own Continue shelf.
+    resume: Vec<Value>,
+    /// The rows with a place kept on this computer or a date on the server.
+    history: Vec<Value>,
+    /// The films and episodes to continue, the latest first: `resume` and `history` in one.
+    continuing: Vec<Value>,
+    recent: Vec<Value>,
+    /// The first films of the Movies library, for Home.
+    movies: Vec<Value>,
+}
+
+/// Which request a shelf reply answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShelfReply {
+    Resume,
+    History,
+    Recent,
+}
+
+impl ShelfReply {
+    fn request(self) -> Value {
+        match self {
+            Self::Resume => overview_request("resume"),
+            // What the server knows and the places kept on this computer.
+            Self::History => json!({"action":"history"}),
+            Self::Recent => overview_request("recent"),
+        }
+    }
+}
+
+impl Shelves {
+    fn take_reply(&mut self, shelf: ShelfReply, reply: &Value) {
+        let items = || reply["items"].as_array().cloned().unwrap_or_default();
+        match shelf {
+            ShelfReply::Resume => self.resume = items(),
+            ShelfReply::History => self.history = items(),
+            ShelfReply::Recent => {}
+        }
+        // The core lays both shelves out again with every reply, from all it has read so far.
+        let home = &reply["home"];
+        self.continuing = self.with_editions(&home["continuing"]);
+        self.recent = home["recent"].as_array().cloned().unwrap_or_default();
+        // Nor does the core mark those films under Recently Added with the place kept here: one
+        // that was watched to the end would show the server's older place.
+        let history = &self.history;
+        for row in self.recent.iter_mut().filter(|row| row["multiple"] == true) {
+            let kept = history
+                .iter()
+                .find(|kept| kept["id"] == row["id"] && kept["device"].is_string());
+            if let Some(kept) = kept {
+                for mark in ["position", "progress", "played", "lastPlayed"] {
+                    row[mark] = kept[mark].clone();
+                }
+            }
+        }
+    }
+
+    /// The core leaves films with several editions out of `continuing`, since the server keeps
+    /// one place for all of them. This shell plays such a film from its first edition and has
+    /// always listed it, so those rows come back here: a place kept on this computer decides,
+    /// the server's row counts without one.
+    fn with_editions(&self, continuing: &Value) -> Vec<Value> {
+        let mut rows = continuing.as_array().cloned().unwrap_or_default();
+        let mut settled: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        let kept_here = |row: &&Value| row["device"].is_string() || row["played"] == true;
+        for row in self
+            .history
+            .iter()
+            .filter(kept_here)
+            .chain(&self.resume)
+            .filter(|row| row["multiple"] == true)
+        {
+            let position = row["position"].as_f64().unwrap_or(0.0);
+            let duration = row["duration"].as_f64().unwrap_or(0.0);
+            let started =
+                row["played"] != true && position > 0.0 && (duration <= 0.0 || position < duration);
+            if row["id"]
+                .as_str()
+                .is_some_and(|id| settled.insert(id.to_owned()))
+                && started
+            {
+                rows.push(row.clone());
+            }
+        }
+        rows.sort_by_key(|row| std::cmp::Reverse(row["lastPlayed"].as_u64()));
+        rows
+    }
+
+    /// The overview page: what to continue, then what is new. A private session shows no
+    /// trace of what was watched.
+    fn overview(&self, private: bool) -> Vec<Value> {
+        let mut seen = HashSet::new();
+        let continuing: &[Value] = if private { &[] } else { &self.continuing };
+        continuing
+            .iter()
+            .chain(&self.recent)
+            .filter(|item| {
+                item["id"]
+                    .as_str()
+                    .is_some_and(|id| seen.insert(id.to_owned()))
+            })
+            .map(|item| {
+                let mut item = item.clone();
+                if private && let Some(fields) = item.as_object_mut() {
+                    for mark in ["position", "progress", "played", "lastPlayed"] {
+                        fields.remove(mark);
+                    }
+                }
+                // Shelf rows are videos: present them like a folder entry with a video.
+                json!({
+                    "id": item["id"].clone(),
+                    "title": item["title"].clone(),
+                    "year": item["year"].clone(),
+                    "folder": false,
+                    "artwork": item["artwork"].clone(),
+                    "video": item,
+                })
+            })
+            .collect()
+    }
+
+    /// Home's rail: what to continue, then films to pick from. Only the first have a place.
+    fn home(&self, private: bool) -> Vec<HomeMovieItem> {
+        let continuing: &[Value] = if private { &[] } else { &self.continuing };
+        let mut rail: Vec<HomeMovieItem> = continuing
+            .iter()
+            .filter_map(|row| home_item(row, true))
+            .take(HOME_MOVIE_LIMIT)
+            .collect();
+        let mut others = 0;
+        let films = self
+            .movies
+            .iter()
+            .chain(self.recent.iter().filter(|row| row["kind"] == "Movie"));
+        for film in films.filter_map(|row| home_item(row, false)) {
+            if others == HOME_MOVIE_LIMIT {
+                break;
+            }
+            if rail.iter().all(|listed| listed.id != film.id) {
+                rail.push(film);
+                others += 1;
+            }
+        }
+        rail
+    }
+}
+
+/// A shelf row, or a folder entry with its `video`, as Home shows it.
+fn home_item(entry: &Value, continues: bool) -> Option<HomeMovieItem> {
+    let video = Some(&entry["video"])
+        .filter(|video| video.is_object())
+        .unwrap_or(entry);
+    let of = |key: &str| {
+        [&video[key], &entry[key]]
+            .into_iter()
+            .find(|v| !v.is_null())
+    };
+    let title = of("title").or_else(|| of("name")).and_then(Value::as_str);
+    let series = video["series"].as_str().filter(|name| !name.is_empty());
+    let episode = (video["kind"] == "Episode").then(|| {
+        match (video["season"].as_u64(), video["episode"].as_u64()) {
+            (Some(season), Some(episode)) => format!("S{season} E{episode}"),
+            _ => "Episode".to_owned(),
+        }
+    });
+    Some(HomeMovieItem {
+        id: of("id")?.as_str()?.to_owned(),
+        title: series
+            .filter(|_| episode.is_some())
+            .or(title)
+            .unwrap_or("Movie")
+            .to_owned(),
+        year: of("year").and_then(Value::as_u64),
+        episode,
+        duration: of("duration").and_then(Value::as_f64),
+        position: of("position").and_then(Value::as_f64).filter(|_| continues),
+        artwork: video["artwork"] == true || entry["artwork"] == true,
+        backdrop: video["backdrop"] == true || entry["backdrop"] == true,
+    })
+}
+
 #[derive(Default)]
 struct Model {
     user: Option<String>,
     roots: Vec<Value>,
     path: Vec<Folder>,
-    /// Overview shelves: Continue Watching, then Recently Added.
+    shelves: Shelves,
+    /// What the shelves come to: on the overview page Continue Watching, then Recently Added.
     overview: Vec<Value>,
     home_movies: Vec<HomeMovieItem>,
     music_albums: Vec<RemoteMusicAlbum>,
@@ -407,10 +604,20 @@ impl Drop for PhonePlay {
     }
 }
 
+#[derive(Clone)]
 struct PlayingVideo {
     stream: String,
     id: String,
+    /// The edition that plays, when it is known.
+    version: Option<String>,
     credit: Option<String>,
+}
+
+/// A film a song parked, on its way back.
+struct Returning {
+    stream: String,
+    /// `chosen_open_serial` when the viewer asked for it.
+    chosen: u64,
 }
 
 /// Who a film or episode belongs to: "Series · S1 E3", or a film's year.
@@ -458,6 +665,15 @@ pub(crate) struct LibrarySurface {
     model: RefCell<Model>,
     /// The film or episode this library opened last, for the desktop's media controls.
     playing: RefCell<Option<PlayingVideo>>,
+    returning: RefCell<Option<Returning>>,
+    /// The signed-in account as the core names it, opaque; none in a private session.
+    account: RefCell<Option<String>>,
+    /// The account whose sign-in expired while its film was parked.
+    parked_account: RefCell<Option<String>>,
+    /// Changes when shelf replies on their way are void.
+    shelf_turn: Cell<u64>,
+    /// Whether the shelves on screen are those of a private session.
+    shelves_private: Cell<bool>,
     /// Bumps on every sign-in, sign-out and navigation; stale replies are dropped.
     epoch: Cell<u64>,
     restored: Cell<bool>,
@@ -699,6 +915,11 @@ impl LibrarySurface {
             status,
             model: RefCell::new(Model::default()),
             playing: RefCell::new(None),
+            returning: RefCell::new(None),
+            account: RefCell::new(None),
+            parked_account: RefCell::new(None),
+            shelf_turn: Cell::new(0),
+            shelves_private: Cell::new(false),
             epoch: Cell::new(0),
             restored: Cell::new(false),
             silent_restoring: Cell::new(false),
@@ -719,6 +940,12 @@ impl LibrarySurface {
         surface.viewing.set_notice(Rc::new(move |message: &str| {
             if let Some(me) = me.upgrade() {
                 me.show_toast(message);
+            }
+        }));
+        let me = Rc::downgrade(&surface);
+        surface.viewing.set_on_stopped(Rc::new(move || {
+            if let Some(me) = me.upgrade() {
+                me.refresh_continuing();
             }
         }));
 
@@ -1337,8 +1564,13 @@ impl LibrarySurface {
                     return;
                 }
                 if reply["expired"] == true && me.model.borrow().user.is_some() {
-                    me.sign_out();
-                    me.set_notice(Some("Your Jellyfin sign-in has expired. Sign in again."));
+                    let returning = me.returning.borrow().is_some();
+                    me.leave_account(true);
+                    let message = "Your Jellyfin sign-in has expired. Sign in again.";
+                    me.set_notice(Some(message));
+                    if returning {
+                        me.show_toast(message);
+                    }
                     return;
                 }
                 done(&me, reply);
@@ -1369,6 +1601,12 @@ impl LibrarySurface {
         private: bool,
     ) {
         self.viewing.follow(open, playhead, private);
+        if self.shelves_private.replace(private) != private {
+            self.shelves_changed();
+            if !private {
+                self.refresh_continuing();
+            }
+        }
     }
 
     /// The engine played `stream` to its end.
@@ -1386,10 +1624,14 @@ impl LibrarySurface {
     pub(crate) fn clear_viewing(&self) {
         self.viewing.forget();
         if self.model.borrow().user.is_some() && self.viewing_writable.get() {
-            self.send(json!({"action":"clearviewing"}), |me, reply| {
+            // A shelf still on its way tells of places that are gone by then.
+            let turn = self.new_shelf_turn();
+            self.send(json!({"action":"clearviewing"}), move |me, reply| {
                 if let Some(error) = reply["error"].as_str() {
                     me.show_toast(error);
+                    return;
                 }
+                me.take_shelf(turn, ShelfReply::History, &reply);
             });
         } else if let Some(directory) = self.viewing_directory.borrow().clone() {
             // Signed out the core opens no file: delete every account's here.
@@ -1411,6 +1653,7 @@ impl LibrarySurface {
                 if let Some(error) = reply["error"].as_str() {
                     me.show_toast(error);
                 }
+                me.refresh_continuing();
             },
         );
     }
@@ -1558,6 +1801,7 @@ impl LibrarySurface {
         // A new policy drops every playback grant: save the place first, it is queued ahead.
         self.viewing.stop(false);
         self.viewing_writable.set(false);
+        self.new_shelf_turn();
         let request = visibility_request(
             self.show_adult.get(),
             private,
@@ -1585,21 +1829,28 @@ impl LibrarySurface {
                 return;
             }
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
+            me.accept_account(reply["preferenceProfile"].as_str());
             {
                 let mut model = me.model.borrow_mut();
                 model.user = Some(user.clone());
                 model.roots = roots;
                 model.path.clear();
+                // The old shelves may list what this policy hides.
+                model.shelves = Shelves::default();
                 model.overview.clear();
+                model.home_movies.clear();
             }
+            me.notify_home_movies();
             me.set_notice(None);
             me.toolbar.set_account(&user);
             me.content.set_visible_child_name("browse");
             me.render_collections();
             me.fetch_music_albums_for_shell();
             me.fetch_home_movies_fallback();
-            if let Some(pending) = me.pending_collection.borrow_mut().take() {
+            let pending = me.pending_collection.borrow_mut().take();
+            if let Some(pending) = pending {
                 me.open_collection(&pending);
+                me.load_shelves();
             } else {
                 me.show_overview();
             }
@@ -1629,12 +1880,25 @@ impl LibrarySurface {
     }
 
     fn sign_out(&self) {
+        self.leave_account(false);
+    }
+
+    /// After an expired sign-in a film parked by a song waits for the same account.
+    fn leave_account(&self, expired: bool) {
         self.epoch.set(self.epoch.get() + 1);
         // The place belongs to the account that opened the film: it is saved before the
         // sign-out, which is queued after it.
         self.viewing.stop(false);
         self.viewing_writable.set(false);
-        crate::music_lane::retire_jellyfin(&self.state);
+        self.returning.take();
+        self.new_shelf_turn();
+        let account = self.account.take();
+        if expired && account.is_some() {
+            crate::music_lane::retire_jellyfin_but_parked_film(&self.state);
+            *self.parked_account.borrow_mut() = account;
+        } else {
+            crate::music_lane::retire_jellyfin(&self.state);
+        }
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();
         self.queue.sign_out(self.client.take());
@@ -1729,166 +1993,133 @@ impl LibrarySurface {
 
     fn show_overview(&self) {
         self.epoch.set(self.epoch.get() + 1);
-        {
-            let mut model = self.model.borrow_mut();
-            model.path.clear();
-            model.overview.clear();
-        }
+        self.model.borrow_mut().path.clear();
         self.render_grid();
-        let epoch = self.epoch.get();
+        self.load_shelves();
+    }
+
+    fn new_shelf_turn(&self) -> u64 {
+        self.shelf_turn.set(self.shelf_turn.get() + 1);
+        self.shelf_turn.get()
+    }
+
+    /// Ask for everything on the overview page and Home's rail. What the server knows comes
+    /// first and the places kept on this computer after it, so a long history holds up nothing.
+    fn load_shelves(&self) {
+        let turn = self.new_shelf_turn();
         let private = self.state.borrow().private_session;
-        let resume = if private { "recent" } else { "resume" };
-        self.send(overview_request(resume), move |me, reply| {
-            if me.epoch.get() != epoch {
-                return;
-            }
-            me.append_overview(&reply);
-            if resume == "recent" {
-                return;
-            }
-            me.send(overview_request("recent"), move |me, reply| {
-                if me.epoch.get() == epoch {
-                    me.append_overview(&reply);
+        let shelves: &[ShelfReply] = match (private, self.viewing_writable.get()) {
+            (true, _) => &[ShelfReply::Recent],
+            (false, false) => &[ShelfReply::Resume, ShelfReply::Recent],
+            (false, true) => &[ShelfReply::Resume, ShelfReply::History, ShelfReply::Recent],
+        };
+        for &shelf in shelves {
+            self.send(shelf.request(), move |me, reply| {
+                if me.shelf_turn.get() != turn {
+                    return;
                 }
+                if let Some(error) = reply["error"].as_str() {
+                    if me.content.visible_child_name().as_deref() == Some("browse") {
+                        me.set_notice(Some(error));
+                    }
+                    return;
+                }
+                me.take_shelf(turn, shelf, &reply);
             });
+        }
+    }
+
+    /// A place was saved or forgotten: list what can be continued now. The shelves stay as
+    /// they are when that fails.
+    fn refresh_continuing(&self) {
+        if self.model.borrow().user.is_none()
+            || !self.viewing_writable.get()
+            || self.state.borrow().private_session
+        {
+            return;
+        }
+        let turn = self.shelf_turn.get();
+        self.send(ShelfReply::History.request(), move |me, reply| {
+            if reply["error"].is_null() {
+                me.take_shelf(turn, ShelfReply::History, &reply);
+            }
         });
     }
 
+    fn take_shelf(&self, turn: u64, shelf: ShelfReply, reply: &Value) {
+        if self.shelf_turn.get() != turn {
+            return;
+        }
+        self.model.borrow_mut().shelves.take_reply(shelf, reply);
+        self.shelves_changed();
+    }
+
+    /// Show the shelves as they are now. What did not change is not drawn again.
+    fn shelves_changed(&self) {
+        let private = self.state.borrow().private_session;
+        let (overview, home, artwork) = {
+            let mut model = self.model.borrow_mut();
+            let overview = model.shelves.overview(private);
+            let home = model.shelves.home(private);
+            let artwork: Vec<String> = home
+                .iter()
+                .filter(|movie| movie.artwork)
+                .map(|movie| movie.id.clone())
+                .collect();
+            let overview_changed = model.overview != overview;
+            let home_changed = model.home_movies != home;
+            model.overview = overview;
+            model.home_movies = home;
+            (
+                overview_changed && model.path.is_empty(),
+                home_changed,
+                artwork,
+            )
+        };
+        if overview {
+            self.render_grid();
+        }
+        if home {
+            self.fetch_artwork(artwork);
+            self.notify_home_movies();
+        }
+    }
+
+    /// Films to pick from on Home when the server has little that is new.
     fn fetch_home_movies_fallback(&self) {
-        let (need_more, movies_root_id) = {
+        let root_id = {
             let model = self.model.borrow();
-            let id = model
+            let titled = |r: &&Value| {
+                r["title"]
+                    .as_str()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Movies"))
+            };
+            let collected = |r: &&Value| {
+                r["collection"]
+                    .as_str()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("movies"))
+            };
+            model
                 .roots
                 .iter()
-                .find(|r| {
-                    r["title"]
-                        .as_str()
-                        .is_some_and(|t| t.eq_ignore_ascii_case("Movies"))
-                })
-                .or_else(|| {
-                    model.roots.iter().find(|r| {
-                        r["collection"]
-                            .as_str()
-                            .is_some_and(|c| c.eq_ignore_ascii_case("movies"))
-                    })
-                })
+                .find(titled)
+                .or_else(|| model.roots.iter().find(collected))
                 .and_then(|r| r["id"].as_str())
-                .map(str::to_owned);
-            (model.home_movies.len() < HOME_MOVIE_LIMIT, id)
+                .map(str::to_owned)
         };
-        let Some(root_id) = movies_root_id.filter(|_| need_more) else {
-            return;
-        };
+        let Some(root_id) = root_id else { return };
         self.send(
             json!({"action":"children","root":root_id,"parent":root_id,"offset":0}),
             move |me, reply| {
                 let entries = reply["entries"].as_array().cloned().unwrap_or_default();
-                let mut movie_art_ids = Vec::new();
-                {
-                    let mut model = me.model.borrow_mut();
-                    for entry in entries {
-                        if model.home_movies.len() >= HOME_MOVIE_LIMIT {
-                            break;
-                        }
-                        if entry["folder"] == true {
-                            continue;
-                        }
-                        let video = entry["video"]
-                            .as_object()
-                            .map(|_| &entry["video"])
-                            .unwrap_or(&entry);
-                        let Some(id) = video["id"].as_str().or_else(|| entry["id"].as_str()) else {
-                            continue;
-                        };
-                        if model.home_movies.iter().any(|m| m.id == id) {
-                            continue;
-                        }
-                        let title = video["title"]
-                            .as_str()
-                            .or_else(|| entry["title"].as_str())
-                            .or_else(|| entry["name"].as_str())
-                            .unwrap_or("Movie")
-                            .to_owned();
-                        let has_art = entry["artwork"] == true || video["artwork"] == true;
-                        let movie = HomeMovieItem {
-                            id: id.to_owned(),
-                            title,
-                            year: video["year"].as_u64().or_else(|| entry["year"].as_u64()),
-                            duration: video["duration"]
-                                .as_f64()
-                                .or_else(|| entry["duration"].as_f64()),
-                            position: video["position"]
-                                .as_f64()
-                                .or_else(|| entry["position"].as_f64()),
-                            backdrop: video["backdrop"] == true || entry["backdrop"] == true,
-                        };
-                        if has_art && !model.textures.contains_key(&movie.id) {
-                            movie_art_ids.push(movie.id.clone());
-                        }
-                        model.home_movies.push(movie);
-                    }
-                }
-                if !movie_art_ids.is_empty() {
-                    me.fetch_artwork(movie_art_ids);
-                }
-                me.notify_home_movies();
+                me.model.borrow_mut().shelves.movies = entries
+                    .into_iter()
+                    .filter(|entry| entry["folder"] != true)
+                    .take(2 * HOME_MOVIE_LIMIT)
+                    .collect();
+                me.shelves_changed();
             },
         );
-    }
-
-    fn append_overview(&self, reply: &Value) {
-        if let Some(error) = reply["error"].as_str()
-            && self.content.visible_child_name().as_deref() == Some("browse")
-        {
-            self.set_notice(Some(error));
-        }
-        let items = reply["items"].as_array().cloned().unwrap_or_default();
-        let mut movie_art_ids = Vec::new();
-        {
-            let mut model = self.model.borrow_mut();
-            for item in items {
-                let kind = item["kind"].as_str().unwrap_or("");
-                if kind == "Movie"
-                    && model.home_movies.len() < HOME_MOVIE_LIMIT
-                    && let Some(id) = item["id"].as_str()
-                    && !model.home_movies.iter().any(|m| m.id == id)
-                {
-                    let title = item["title"]
-                        .as_str()
-                        .or_else(|| item["name"].as_str())
-                        .unwrap_or("Movie")
-                        .to_owned();
-                    let movie = HomeMovieItem {
-                        id: id.to_owned(),
-                        title,
-                        year: item["year"].as_u64(),
-                        duration: item["duration"].as_f64(),
-                        position: item["position"].as_f64(),
-                        backdrop: item["backdrop"] == true,
-                    };
-                    if item["artwork"] == true {
-                        movie_art_ids.push(movie.id.clone());
-                    }
-                    model.home_movies.push(movie);
-                }
-                if !model.overview.iter().any(|seen| seen["id"] == item["id"]) {
-                    // Shelf rows are videos: present them like a folder entry with a video.
-                    model.overview.push(json!({
-                        "id": item["id"].clone(),
-                        "title": item["title"].clone(),
-                        "year": item["year"].clone(),
-                        "folder": false,
-                        "artwork": item["artwork"].clone(),
-                        "video": item,
-                    }));
-                }
-            }
-        }
-        self.render_grid();
-        if !movie_art_ids.is_empty() {
-            self.fetch_artwork(movie_art_ids);
-        }
-        self.notify_home_movies();
     }
 
     fn notify_home_movies(&self) {
@@ -2867,6 +3098,8 @@ impl LibrarySurface {
         start: VideoStart,
         phone: Option<PhonePlay>,
     ) {
+        // The later choice wins over a film that is still coming back.
+        self.returning.take();
         let mut request = json!({"action":"play","id":id});
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
@@ -2904,7 +3137,7 @@ impl LibrarySurface {
                     }
                     me.viewing
                         .watch(me.client(), stream, private, me.viewing_writable.get());
-                    me.note_playing(stream, &id);
+                    me.note_playing(stream, &id, version.clone());
                     if let Some(phone) = &phone {
                         phone.settled.set(true);
                     }
@@ -2914,7 +3147,138 @@ impl LibrarySurface {
         });
     }
 
-    fn note_playing(&self, stream: &str, id: &str) {
+    /// A song parked the film that `stream` opened. That address opened once: ask for another
+    /// one of the same edition, and go on where the film stopped once it is there. The song
+    /// plays until then, and the film stays parked when its server does not give it.
+    pub(crate) fn return_film(&self, stream: &str) {
+        if self
+            .returning
+            .borrow()
+            .as_ref()
+            .is_some_and(|film| film.stream == stream)
+        {
+            return; // on its way
+        }
+        let film = self
+            .playing
+            .borrow()
+            .as_ref()
+            .filter(|film| film.stream == stream)
+            .cloned();
+        let Some(film) = film else {
+            self.tell("Open this video again from the Jellyfin library.");
+            return;
+        };
+        if self.model.borrow().user.is_none() {
+            self.tell("Sign in to Jellyfin to go back to this video.");
+            return;
+        }
+        *self.returning.borrow_mut() = Some(Returning {
+            stream: film.stream.clone(),
+            chosen: self.state.borrow().chosen_open_serial,
+        });
+        self.show_toast("Opening…");
+        // The client plays only what it has listed since the sign-in. A film it no longer
+        // lists is in the history, where its place was kept when the song parked it.
+        self.send(json!({"action":"row","id":film.id}), move |me, reply| {
+            if !me.still_returns(&film.stream) {
+                return;
+            }
+            if reply["error"].is_null() || !me.viewing_writable.get() {
+                me.reopen_film(film);
+                return;
+            }
+            let turn = me.shelf_turn.get();
+            me.send(ShelfReply::History.request(), move |me, reply| {
+                if reply["error"].is_null() {
+                    me.take_shelf(turn, ShelfReply::History, &reply);
+                }
+                if me.still_returns(&film.stream) {
+                    me.reopen_film(film);
+                }
+            });
+        });
+    }
+
+    fn reopen_film(&self, film: PlayingVideo) {
+        let mut request = json!({"action":"play","id":film.id});
+        if let Some(version) = &film.version {
+            request["version"] = Value::String(version.clone());
+        }
+        self.send(request, move |me, reply| {
+            if !me.still_returns(&film.stream) {
+                return;
+            }
+            if film.version.is_none()
+                && let Some(first) = reply["versions"][0]["id"].as_str()
+            {
+                let version = Some(first.to_owned());
+                me.reopen_film(PlayingVideo { version, ..film });
+                return;
+            }
+            me.returning.take();
+            let Some(fresh) = reply["stream"].as_str() else {
+                me.tell(
+                    reply["error"]
+                        .as_str()
+                        .unwrap_or("Could not open the original file from Jellyfin."),
+                );
+                return;
+            };
+            let spent = film.stream.clone();
+            *me.playing.borrow_mut() = Some(PlayingVideo {
+                stream: fresh.to_owned(),
+                ..film
+            });
+            if !crate::music_lane::return_parked_film(&me.state, &spent, fresh) {
+                me.tell("OK Player could not start this Jellyfin stream.");
+                return;
+            }
+            let private = me.state.borrow().private_session;
+            me.viewing
+                .watch(me.client(), fresh, private, me.viewing_writable.get());
+            me.set_notice(None);
+            let handler = me.on_played.borrow().clone();
+            if let Some(handler) = handler {
+                handler(MediaLane::Video);
+            }
+        });
+    }
+
+    /// Whether the viewer still waits for the parked film. Whatever they chose since then wins.
+    fn still_returns(&self, stream: &str) -> bool {
+        let waits = {
+            let state = self.state.borrow();
+            self.returning.borrow().as_ref().is_some_and(|film| {
+                film.stream == stream && film.chosen == state.chosen_open_serial
+            }) && crate::music_lane::parked_library_film(&state).as_deref() == Some(stream)
+        };
+        if !waits {
+            // Only this film's own wait: another one may have begun.
+            let mut returning = self.returning.borrow_mut();
+            if returning.as_ref().is_some_and(|film| film.stream == stream) {
+                *returning = None;
+            }
+        }
+        waits
+    }
+
+    fn tell(&self, message: &str) {
+        self.set_notice(Some(message));
+        self.show_toast(message);
+    }
+
+    /// The core accepted `account`. A film parked under an expired sign-in belongs to its own
+    /// account only.
+    fn accept_account(&self, account: Option<&str>) {
+        *self.account.borrow_mut() = account.map(str::to_owned);
+        let parked = self.parked_account.take();
+        if parked.is_some() && parked.as_deref() != account {
+            crate::music_lane::retire_jellyfin(&self.state);
+        }
+    }
+
+    fn note_playing(&self, stream: &str, id: &str, version: Option<String>) {
         let (credit, artwork) = {
             let model = self.model.borrow();
             let listed = model
@@ -2951,6 +3315,8 @@ impl LibrarySurface {
         *self.playing.borrow_mut() = Some(PlayingVideo {
             stream: stream.to_owned(),
             id: id.to_owned(),
+            version: version
+                .or_else(|| okp_core::jellyfin::resume_pin(stream).map(|(_, _, edition)| edition)),
             credit,
         });
     }
@@ -3003,6 +3369,9 @@ impl LibrarySurface {
         index: usize,
         append: bool,
     ) {
+        if !append {
+            self.returning.take();
+        }
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
@@ -3873,6 +4242,9 @@ pub(crate) fn visibility_request(
     }
     request
 }
+
+#[cfg(test)]
+mod shelf_tests;
 
 #[cfg(test)]
 mod tests {

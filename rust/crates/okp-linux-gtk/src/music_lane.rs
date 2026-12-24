@@ -14,7 +14,21 @@ pub(crate) type Lanes = okp_core::media_lanes::MediaLanes<SessionPlaylist>;
 /// A session can own both the playing source and a parked album. Retire its
 /// handles before a new account can see their titles or try to play them.
 pub(crate) fn retire_jellyfin(state: &Rc<RefCell<PlayerState>>) {
-    let remote = |item: &PlaylistItem| matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url));
+    retire(state, false);
+}
+
+/// The server ended the sign-in while a song had parked a film. The film stays parked: it can
+/// come back once the same account has signed in again.
+pub(crate) fn retire_jellyfin_but_parked_film(state: &Rc<RefCell<PlayerState>>) {
+    retire(state, true);
+}
+
+fn is_library_stream(item: &PlaylistItem) -> bool {
+    matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
+}
+
+fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
+    let remote = is_library_stream;
     let playing = state
         .borrow()
         .current_url
@@ -29,6 +43,9 @@ pub(crate) fn retire_jellyfin(state: &Rc<RefCell<PlayerState>>) {
     }
     let mut state = state.borrow_mut();
     state.playlist.remove_unavailable_matching(remote);
+    if keep_parked_film && parked_library_film(&state).is_some() {
+        return;
+    }
     if let Some(parked) = state.lanes.parked_mut()
         && parked.queue.remove_unavailable_matching(remote)
         && parked.queue.list().current().is_none()
@@ -130,23 +147,120 @@ pub(crate) fn start_lane(
     loaded
 }
 
-/// Bring the parked lane back where it stopped and park the loaded one. Returns the lane now
-/// loaded.
-pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> Option<MediaLane> {
-    state.borrow().lanes.parked()?;
+/// What asking for the parked lane did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaneReturn {
+    /// Nothing is parked, or it did not open; what was loaded stays loaded.
+    Nothing,
+    /// A film of the library asks its server for a new address. The loaded lane goes on until
+    /// the film opens, and the film stays parked if it does not.
+    Opening,
+    Swapped,
+}
+
+/// Bring the parked lane back where it stopped and park the loaded one.
+pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
+    let film = parked_library_film(&state.borrow());
+    let library = state.borrow().library.upgrade();
+    if let (Some(stream), Some(library)) = (film, library) {
+        library.return_film(&stream);
+        return LaneReturn::Opening;
+    }
+    if swap_loaded(state) {
+        LaneReturn::Swapped
+    } else {
+        LaneReturn::Nothing
+    }
+}
+
+/// The address of the Jellyfin film or episode a song parked. The address opened once, so it
+/// cannot be loaded again.
+pub(crate) fn parked_library_film(state: &PlayerState) -> Option<String> {
+    let parked = state.lanes.parked()?;
+    match parked.queue.list().current()? {
+        item @ PlaylistItem::Url(url)
+            if parked.lane == MediaLane::Video && is_library_stream(item) =>
+        {
+            Some(url.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Bring the parked film back under its `fresh` address, where it stopped.
+pub(crate) fn return_parked_film(
+    state: &Rc<RefCell<PlayerState>>,
+    spent: &str,
+    fresh: &str,
+) -> bool {
+    {
+        let mut state = state.borrow_mut();
+        let Some(parked) = state.lanes.parked_mut() else {
+            return false;
+        };
+        let mut list = parked.queue.list().clone();
+        if !list.replace_item(
+            &PlaylistItem::Url(spent.to_owned()),
+            PlaylistItem::Url(fresh.to_owned()),
+        ) {
+            return false;
+        }
+        let titles: Vec<(String, String)> = parked
+            .queue
+            .list()
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                PlaylistItem::Url(url) => {
+                    let title = parked.queue.entry_title(item)?;
+                    let url = if url == spent { fresh } else { url };
+                    Some((url.to_owned(), title))
+                }
+                PlaylistItem::Local(_) => None,
+            })
+            .collect();
+        parked.queue = SessionPlaylist::from(list);
+        for (url, title) in titles {
+            parked.queue.set_url_title(url, title);
+        }
+    }
+    swap_loaded(state)
+}
+
+fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
+    if state.borrow().lanes.parked().is_none() {
+        return false;
+    }
     let outgoing = park_loaded(state);
-    let incoming = state.borrow_mut().lanes.swap(outgoing)?;
-    let lane = incoming.lane;
-    let position = incoming.position;
-    let paused = incoming.paused;
+    let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
+        return false;
+    };
+    let (lane, position, paused) = (incoming.lane, incoming.position, incoming.paused);
+    let title = incoming.title;
     state.borrow_mut().playlist = incoming.queue;
     if open_current(state, position) {
         set_paused(state, paused);
         log_lane(state, "swap");
-        Some(lane)
-    } else {
-        None
+        return true;
     }
+    // Nothing changed hands: what was loaded is loaded, and the other lane is parked again.
+    let mut state = state.borrow_mut();
+    let refused = ParkedLane {
+        lane,
+        queue: std::mem::take(&mut state.playlist),
+        position,
+        paused,
+        title,
+    };
+    if state.lanes.parked().is_some() {
+        if let Some(loaded) = state.lanes.swap(Some(refused)) {
+            state.playlist = loaded.queue;
+        }
+    } else {
+        state.lanes.started(lane.other(), Some(refused));
+        state.lanes.set_loaded(false);
+    }
+    false
 }
 
 /// Play/Pause on a Music bar: toggles the loaded album, or brings a parked album back.

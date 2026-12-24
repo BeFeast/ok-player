@@ -1,0 +1,863 @@
+//! A film a song parked comes back, and the films left in the middle are listed (#1585): the
+//! library page's own requests against a loopback server that plays Jellyfin. The library is
+//! built from real widgets, so these run on the virtual display of
+//! scripts/smoke-linux-toast-behaviour.sh.
+
+use super::*;
+use crate::tests::{on_gtk_thread, settle_main_loop};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Instant;
+
+const FILM: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
+const OTHER: &str = "51d0a6ed629f4ef78fbe19b4c451952c";
+const EPISODE: &str = "51d0a6ed629f4ef78fbe19b4c451952d";
+const LENGTH: f64 = 120.0;
+const TICKS: f64 = 10_000_000.0;
+const WAIT: Duration = Duration::from_secs(60);
+
+/// `seconds` of silence: the smallest original the engine plays and seeks in for real.
+fn wav(seconds: u32) -> Vec<u8> {
+    let rate = 8000_u32;
+    let data = rate * seconds;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&8_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    out.resize(out.len() + data as usize, 128);
+    out
+}
+
+fn film(id: &str, name: &str) -> Value {
+    json!({"Id":id,"Name":name,"Type":"Movie","ProductionYear":1999,
+        "RunTimeTicks":(LENGTH * TICKS) as u64,
+        "UserData":{"PlaybackPositionTicks":0,"Played":false}})
+}
+
+/// Another client reported `seconds` of it to the server.
+fn reported(mut item: Value, seconds: f64) -> Value {
+    item["UserData"]["PlaybackPositionTicks"] = ((seconds * TICKS) as u64).into();
+    item
+}
+
+/// What the server does and what it was asked.
+struct Host {
+    items: Mutex<Vec<Value>>,
+    lines: Mutex<Vec<String>>,
+    media: Vec<u8>,
+    /// The account that signs in.
+    account: AtomicU8,
+    /// Every answer is an error, or that the sign-in is no longer good.
+    away: AtomicBool,
+    expired: AtomicBool,
+    /// The answer to "how can this be played" waits.
+    slow: AtomicBool,
+    stop: AtomicBool,
+}
+
+struct Server {
+    url: String,
+    host: Arc<Host>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(items: Vec<Value>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let host = Arc::new(Host {
+            items: Mutex::new(items),
+            lines: Mutex::default(),
+            media: wav(LENGTH as u32),
+            account: AtomicU8::new(1),
+            away: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        let served = Arc::clone(&host);
+        let thread = std::thread::spawn(move || {
+            while !served.stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let host = Arc::clone(&served);
+                        // A reader may hang up in the middle of an answer.
+                        std::thread::spawn(move || drop(answer(&stream, &host)));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+        Self {
+            url,
+            host,
+            thread: Some(thread),
+        }
+    }
+
+    fn change(&self, id: &str, change: impl FnOnce(&mut Value)) {
+        let mut items = self.host.items.lock().unwrap();
+        change(items.iter_mut().find(|item| item["Id"] == id).unwrap());
+    }
+
+    fn never_heard_of_playback(&self) {
+        let lines = self.host.lines.lock().unwrap();
+        assert!(!lines.is_empty());
+        for line in lines.iter() {
+            assert!(
+                !line.contains("/Sessions/Playing") && !line.contains("/UserData"),
+                "the server heard of the playback: {line}"
+            );
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.host.slow.store(false, Ordering::SeqCst);
+        self.host.stop.store(true, Ordering::SeqCst);
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(WAIT))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let (mut length, mut range) = (0, None);
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header)?;
+        let Some((name, value)) = header.trim_end().split_once(':') else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        } else if name.eq_ignore_ascii_case("range") {
+            range = value
+                .trim()
+                .strip_prefix("bytes=")
+                .and_then(|range| range.split_once('-'))
+                .map(|(from, to)| (from.parse().unwrap(), to.parse().unwrap()));
+        }
+    }
+    reader.read_exact(&mut vec![0; length])?;
+    host.lines.lock().unwrap().push(line.trim_end().to_owned());
+    let address = line.split(' ').nth(1).unwrap_or("");
+    let (route, query) = address.split_once('?').unwrap_or((address, ""));
+    let (status, headers, body) = if host.away.load(Ordering::SeqCst) {
+        (503, String::new(), Vec::new())
+    } else if host.expired.load(Ordering::SeqCst) && !route.contains("/AuthenticateByName") {
+        (401, String::new(), Vec::new())
+    } else if route.contains("/Videos/") {
+        let (from, to): (usize, usize) = range.unwrap_or((0, host.media.len() - 1));
+        let to = to.min(host.media.len() - 1);
+        let headers = format!(
+            "Content-Range: bytes {from}-{to}/{}\r\nETag: \"one\"\r\n",
+            host.media.len()
+        );
+        (206, headers, host.media[from..=to].to_vec())
+    } else {
+        while route.ends_with("/PlaybackInfo") && host.slow.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let reply = reply(host, route, query).to_string();
+        (200, String::new(), reply.into_bytes())
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Content-Type: application/json\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
+}
+
+fn reply(host: &Host, route: &str, query: &str) -> Value {
+    let items = host.items.lock().unwrap().clone();
+    let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
+    let rows: Vec<Value> = if route.ends_with("/Users/AuthenticateByName") {
+        let user = host.account.load(Ordering::SeqCst);
+        return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),
+            "Name":"Viewer"},"ServerId":"00000000-0000-0000-0000-000000000801",
+            "AccessToken":"private-token"});
+    } else if route.ends_with("/PlaybackInfo") {
+        let editions = items
+            .iter()
+            .find(|item| route.contains(&id(item)))
+            .and_then(|item| item["MediaSourceCount"].as_u64())
+            .unwrap_or(1);
+        let sources: Vec<_> = (1..=editions)
+            .map(|n| {
+                json!({"Id":format!("edit{n}"),"Protocol":"File","SupportsDirectPlay":true,
+                    "Container":"wav","RunTimeTicks":(LENGTH * TICKS) as u64,
+                    "Size":host.media.len()})
+            })
+            .collect();
+        return json!({"MediaSources":sources});
+    } else if route.ends_with("/UserItems/Resume") {
+        let started = |item: &Value| item["UserData"]["PlaybackPositionTicks"] != 0;
+        items.into_iter().filter(started).collect()
+    } else if route.ends_with("/Items") && query.contains("ids=") {
+        items
+            .into_iter()
+            .filter(|item| query.contains(&id(item)))
+            .collect()
+    } else if route.ends_with("/Items") && query.contains("DateCreated") {
+        let listed = |item: &Value| item["Unlisted"] != true;
+        items.into_iter().filter(listed).collect()
+    } else {
+        Vec::new()
+    };
+    json!({"TotalRecordCount":rows.len(),"Items":rows})
+}
+
+/// One start of the player with its library page signed in, and the history in `folder`.
+struct Player {
+    state: Rc<RefCell<PlayerState>>,
+    library: Rc<LibrarySurface>,
+    folder: PathBuf,
+    toasts: Rc<RefCell<Vec<String>>>,
+    played: Rc<Cell<usize>>,
+}
+
+impl Player {
+    fn start(server: &Server, folder: &Path) -> Self {
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(folder.join("settings.json")),
+            history: history::HistoryStore::open_test(folder.join("history.json")),
+            ..PlayerState::default()
+        }));
+        let library = LibrarySurface::new(Rc::clone(&state));
+        Self::with(server, folder, state, library)
+    }
+
+    fn with(
+        server: &Server,
+        folder: &Path,
+        state: Rc<RefCell<PlayerState>>,
+        library: Rc<LibrarySurface>,
+    ) -> Self {
+        state.borrow_mut().library = Rc::downgrade(&library);
+        *library.viewing_directory.borrow_mut() = Some(folder.to_owned());
+        let toast = Rc::new(crate::StatusToast::new());
+        let toasts = Rc::new(RefCell::new(Vec::new()));
+        {
+            let toasts = Rc::clone(&toasts);
+            toast.label.connect_label_notify(move |label| {
+                toasts.borrow_mut().push(label.text().to_string());
+            });
+        }
+        library.set_status_toast(toast);
+        let played = Rc::new(Cell::new(0));
+        let player = Self {
+            state,
+            library,
+            folder: folder.to_owned(),
+            toasts,
+            played,
+        };
+        player.sign_in(server);
+        player
+    }
+
+    fn sign_in(&self, server: &Server) {
+        self.library.server_entry.set_text(&server.url);
+        self.library.user_entry.set_text("Viewer");
+        self.library.password_entry.set_text("a secret");
+        self.library.keep_signed_in.set_active(false);
+        self.library.sign_in();
+        self.settle();
+        let notice = self.library.notice.text();
+        assert!(self.library.is_signed_in(), "not signed in: {notice}");
+    }
+
+    /// Run the main loop until `done`.
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        let context = glib::MainContext::default();
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    /// Everything asked of the server is answered.
+    fn settle(&self) {
+        self.until("the requests are answered", || self.library.queue.is_idle());
+        settle_main_loop(1);
+    }
+
+    fn open(&self, id: &str) -> String {
+        self.library.play_home_movie(id.to_owned(), 0.0);
+        self.settle();
+        self.stream()
+    }
+
+    fn stream(&self) -> String {
+        let url = self.state.borrow().current_url.clone();
+        url.expect("a film of the library is open")
+    }
+
+    /// One engine poll with the playhead at `position`.
+    fn poll_at(&self, position: f64) {
+        let open = self.state.borrow().current_url.clone();
+        let private = self.state.borrow().private_session;
+        let playhead = Playhead::new(Some(position), Some(LENGTH), true);
+        self.library
+            .follow_playback(open.as_deref(), playhead, private);
+        self.settle();
+    }
+
+    /// Watch `id` up to `position`, then open something else.
+    fn leave_at(&self, id: &str, position: f64) {
+        self.open(id);
+        self.poll_at(position);
+        self.open_local("other.mkv");
+        self.poll();
+    }
+
+    /// One engine poll as the window runs it.
+    fn poll(&self) {
+        crate::playlist_ops::refresh_history(&self.state);
+        self.settle();
+    }
+
+    fn open_local(&self, name: &str) -> PathBuf {
+        let path = self.folder.join(name);
+        fs::write(&path, b"media").unwrap();
+        crate::playlist_ops::load_media_path(&self.state, path.clone());
+        path
+    }
+
+    fn play_song(&self, name: &str) -> PathBuf {
+        let path = self.folder.join(name);
+        fs::write(&path, wav(LENGTH as u32)).unwrap();
+        assert!(crate::music_lane::start_lane(
+            &self.state,
+            MediaLane::Music,
+            vec![PlaylistItem::Local(path.clone())],
+            0,
+            0.0
+        ));
+        path
+    }
+
+    /// What the return pill does.
+    fn return_to_film(&self) {
+        let _ = crate::music_lane::swap_lanes(&self.state);
+    }
+
+    fn lanes(&self) -> (MediaLane, Option<MediaLane>) {
+        let state = self.state.borrow();
+        (state.lanes.active(), state.lanes.parked_lane())
+    }
+
+    fn plays(&self, path: &Path) -> bool {
+        self.state.borrow().current_file.as_deref() == Some(path)
+    }
+
+    /// What Home and the overview page say can be continued, with the places in whole seconds.
+    fn on_home(&self) -> Vec<(String, u64)> {
+        let model = self.library.model.borrow();
+        let place = |at: Option<f64>| at.filter(|at| *at > 0.0);
+        model
+            .home_movies
+            .iter()
+            .filter_map(|movie| Some((movie.id.clone(), place(movie.position)? as u64)))
+            .collect()
+    }
+
+    fn on_overview(&self) -> Vec<(String, u64)> {
+        let model = self.library.model.borrow();
+        let place = |at: Option<f64>| at.filter(|at| *at > 0.0);
+        model
+            .overview
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row["id"].as_str()?.to_owned(),
+                    place(row["video"]["position"].as_f64())? as u64,
+                ))
+            })
+            .collect()
+    }
+
+    fn continues(&self, expected: &[(&str, u64)]) {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(id, at)| ((*id).to_owned(), *at))
+            .collect();
+        assert_eq!(self.on_overview(), expected, "the overview page");
+        assert_eq!(self.on_home(), expected, "Home");
+    }
+
+    /// How often a toast said `message`. A toast shortens a long one in the middle.
+    fn told(&self, message: &str) -> usize {
+        let start: String = message.chars().take(20).collect();
+        let toasts = self.toasts.borrow();
+        toasts
+            .iter()
+            .filter(|toast| toast.starts_with(&start))
+            .count()
+    }
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_film_comes_back_after_music_where_it_was_and_is_followed_again() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![reported(film(FILM, "A Night at Sea"), 60.0)]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+        mpv.start_event_pump();
+        player.state.borrow_mut().mpv = Some(mpv);
+        let playback = || {
+            let state = player.state.borrow();
+            state.mpv.as_ref().unwrap().observed_playback_state()
+        };
+        let position = || playback().time_pos.unwrap_or(-1.0);
+        let pause = |paused| {
+            let state = player.state.borrow();
+            state.mpv.as_ref().unwrap().set_paused(paused).unwrap();
+        };
+        let poll_as_loaded = || {
+            player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            player.poll();
+        };
+
+        let first = player.open(FILM);
+        player.until("the film plays at its place", || position() > 60.2);
+        pause(true);
+        player.until("the film is paused", || playback().paused);
+        let left = position();
+        assert!((60.0..70.0).contains(&left), "{left}");
+
+        // Paused, then a song, then back.
+        let song = player.play_song("song.wav");
+        poll_as_loaded();
+        player.until("the song plays", || {
+            (0.0..30.0).contains(&position()) && !playback().paused
+        });
+        player.return_to_film();
+        player.settle();
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+        let second = player.stream();
+        assert_ne!(first, second, "the address opened once");
+        player.until("the film is back at its place", || {
+            (position() - left).abs() < 1.0 && playback().paused
+        });
+        assert_eq!(player.library.viewing.tracked(), Some(second.clone()));
+        assert_eq!(
+            player.library.playing_item(&second).as_deref(),
+            Some(FILM),
+            "a phone still sees which film plays"
+        );
+
+        // Playing this time: it comes back playing, and its place moves on.
+        pause(false);
+        poll_as_loaded();
+        player.until("the film goes on", || position() > left + 0.5);
+        poll_as_loaded();
+        player.return_to_film(); // the song
+        poll_as_loaded();
+        assert!(player.plays(&song));
+        player.until("the song plays", || (0.0..30.0).contains(&position()));
+        player.return_to_film();
+        player.settle();
+        player.until("the film plays on", || {
+            position() > left + 0.4 && !playback().paused
+        });
+        poll_as_loaded();
+        player.open_local("other.mkv");
+        player.poll();
+        let kept = player.library.model.borrow().home_movies[0].position;
+        assert!(
+            kept.is_some_and(|at| at > left + 0.4),
+            "the place stood still at {kept:?}"
+        );
+        server.never_heard_of_playback();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_whose_server_is_away_stays_parked_for_another_try() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let handler = Rc::clone(&player.played);
+        player.library.set_on_played(Rc::new(move |lane| {
+            assert_eq!(lane, MediaLane::Video);
+            handler.set(handler.get() + 1);
+        }));
+        let first = player.open(FILM);
+        player.poll_at(50.0);
+        let song = player.play_song("song.wav");
+        player.poll();
+        player.played.set(0);
+
+        server.host.away.store(true, Ordering::SeqCst);
+        player.return_to_film();
+        player.settle();
+        let message = player.library.notice.text().to_string();
+        assert!(!message.is_empty(), "the viewer is told why");
+        assert_eq!(player.told(&message), 1, "once: {:?}", player.toasts);
+        assert!(player.plays(&song), "the song goes on");
+        assert_eq!(player.lanes(), (MediaLane::Music, Some(MediaLane::Video)));
+        assert_eq!(player.played.get(), 0, "the page on screen stays");
+
+        server.host.away.store(false, Ordering::SeqCst);
+        player.return_to_film();
+        player.settle();
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+        assert_ne!(player.stream(), first);
+        assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+        assert_eq!(player.played.get(), 1, "the film is on screen");
+        server.never_heard_of_playback();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_parked_under_an_expired_sign_in_comes_back_for_its_own_account_only() {
+    on_gtk_thread(|| {
+        for same_account in [true, false] {
+            let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::start(&server, folder.path());
+            player.open(FILM);
+            player.poll_at(50.0);
+            player.play_song("song.wav");
+            player.poll();
+
+            server.host.expired.store(true, Ordering::SeqCst);
+            player.return_to_film();
+            player.settle();
+            assert!(!player.library.is_signed_in());
+            let message = "Your Jellyfin sign-in has expired. Sign in again.";
+            assert_eq!(player.told(message), 1, "{:?}", player.toasts);
+            assert_eq!(player.lanes(), (MediaLane::Music, Some(MediaLane::Video)));
+            player.return_to_film();
+            player.settle();
+            assert_eq!(player.lanes(), (MediaLane::Music, Some(MediaLane::Video)));
+            assert!(player.library.notice.text().starts_with("Sign in"));
+
+            server.host.expired.store(false, Ordering::SeqCst);
+            let account = if same_account { 1 } else { 2 };
+            server.host.account.store(account, Ordering::SeqCst);
+            player.sign_in(&server);
+            if same_account {
+                player.return_to_film();
+                player.settle();
+                assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+                assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+            } else {
+                assert_eq!(player.lanes(), (MediaLane::Music, None));
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_the_client_no_longer_lists_comes_back_in_the_same_edition() {
+    on_gtk_thread(|| {
+        let mut two = film(FILM, "A Night at Sea");
+        two["MediaSourceCount"] = 2.into();
+        let server = Server::start(vec![two, film(OTHER, "Harbour")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        player.open(FILM);
+        player.poll_at(50.0);
+        player.play_song("song.wav");
+        player.poll();
+        // The new policy starts from an empty catalogue, and the film is not on its shelves.
+        server.change(FILM, |item| item["Unlisted"] = true.into());
+        player.library.set_show_adult(true);
+        player.settle();
+        server.host.lines.lock().unwrap().clear();
+        player.return_to_film();
+        player.settle();
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+        assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+        let lines = server.host.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("edit1") && !lines.contains("edit2"),
+            "{lines}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_the_viewer_opens_while_the_film_is_on_its_way_wins() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "A Night at Sea"), film(OTHER, "Harbour")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let wait_for_the_server = || {
+            server.host.lines.lock().unwrap().clear();
+            server.host.slow.store(true, Ordering::SeqCst);
+            player.return_to_film();
+            player.until("the server is asked for the film", || {
+                let lines = server.host.lines.lock().unwrap();
+                lines.iter().any(|line| line.contains("PlaybackInfo"))
+            });
+        };
+        let park = || {
+            let spent = player.open(FILM);
+            player.poll_at(50.0);
+            player.play_song("song.wav");
+            player.poll();
+            spent
+        };
+
+        // Another album: the film stays parked under the address it had.
+        let spent = park();
+        wait_for_the_server();
+        let album = player.play_song("another album.wav");
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.settle();
+        assert!(player.plays(&album));
+        assert_eq!(
+            crate::music_lane::parked_summary(&player.state.borrow()).map(|parked| parked.0),
+            Some(MediaLane::Video)
+        );
+
+        // A local film.
+        wait_for_the_server();
+        let local = player.open_local("local.mkv");
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.settle();
+        assert!(player.plays(&local));
+
+        // Another film of the library.
+        assert_ne!(park(), spent);
+        wait_for_the_server();
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.settle();
+        let playing = player.library.playing_item(&player.stream());
+        assert_eq!(playing.as_deref(), Some(OTHER));
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_left_in_the_middle_here_is_listed_with_its_place_also_after_a_restart() {
+    on_gtk_thread(|| {
+        let mut episode = film(EPISODE, "The Lighthouse");
+        episode["Type"] = "Episode".into();
+        episode["SeriesName"] = "Tides".into();
+        episode["SeriesId"] = "51d0a6ed629f4ef78fbe19b4c45195ff".into();
+        episode["ParentIndexNumber"] = 1.into();
+        episode["IndexNumber"] = 3.into();
+        let elsewhere = "51d0a6ed629f4ef78fbe19b4c451952e";
+        let server = Server::start(vec![
+            film(FILM, "A Night at Sea"),
+            reported(film(elsewhere, "Seen on the TV"), 30.0),
+            episode,
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        {
+            let player = Player::start(&server, folder.path());
+            // What another client reported was there before and stays.
+            player.continues(&[(elsewhere, 30)]);
+            player.leave_at(FILM, 50.0);
+            player.continues(&[(FILM, 50), (elsewhere, 30)]);
+        }
+        {
+            let player = Player::start(&server, folder.path());
+            player.continues(&[(FILM, 50), (elsewhere, 30)]);
+            // The store counts in seconds; the later one must be the latest.
+            std::thread::sleep(Duration::from_millis(1100));
+            player.leave_at(EPISODE, 70.0);
+            player.continues(&[(EPISODE, 70), (FILM, 50), (elsewhere, 30)]);
+            assert_eq!(player.library.model.borrow().home_movies[0].title, "Tides");
+
+            // Watched to the end: nothing is left to continue.
+            let stream = player.open(FILM);
+            player.poll_at(LENGTH);
+            player.library.reached_end(&stream);
+            player.settle();
+            player.continues(&[(EPISODE, 70), (elsewhere, 30)]);
+        }
+        Player::start(&server, folder.path()).continues(&[(EPISODE, 70), (elsewhere, 30)]);
+        server.never_heard_of_playback();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_with_two_editions_keeps_its_place_on_the_shelves() {
+    on_gtk_thread(|| {
+        let two_editions = |id: &str, name: &str| {
+            let mut film = film(id, name);
+            film["MediaSourceCount"] = 2.into();
+            film
+        };
+        let server = Server::start(vec![
+            two_editions(FILM, "A Night at Sea"),
+            reported(two_editions(OTHER, "Harbour"), 30.0),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        player.continues(&[(OTHER, 30)]);
+        player.leave_at(FILM, 50.0);
+        player.continues(&[(FILM, 50), (OTHER, 30)]);
+        let stream = player.open(OTHER);
+        player.poll_at(LENGTH);
+        player.library.reached_end(&stream);
+        player.settle();
+        player.continues(&[(FILM, 50)]);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_session_and_the_content_policy_keep_places_off_the_shelves() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![
+            film(FILM, "A Night at Sea"),
+            reported(film(OTHER, "Harbour"), 30.0),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        player.leave_at(FILM, 50.0);
+        player.continues(&[(FILM, 50), (OTHER, 30)]);
+
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), true);
+        player.poll();
+        player.continues(&[]);
+        player.leave_at(OTHER, 90.0);
+        player.library.show_overview();
+        player.settle();
+        player.continues(&[]);
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+        player.poll();
+        player.continues(&[(FILM, 50), (OTHER, 30)]);
+
+        // The server labels the film for adults, which this session does not show.
+        server.change(FILM, |item| item["Tags"] = json!(["Adult"]));
+        Player::start(&server, folder.path()).continues(&[(OTHER, 30)]);
+
+        // Clearing the history takes the places kept here and leaves the server's.
+        server.change(FILM, |item| item["Tags"] = json!([]));
+        let player = Player::start(&server, folder.path());
+        player.continues(&[(FILM, 50), (OTHER, 30)]);
+        player.library.clear_viewing();
+        player.settle();
+        player.continues(&[(OTHER, 30)]);
+        server.never_heard_of_playback();
+    });
+}
+
+/// #1531 for the films of the library: a place that is saved changes its card and nothing else.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_new_place_changes_home_in_place() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "A Night at Sea"), film(OTHER, "Harbour")]);
+        let folder = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(folder.path().join("settings.json")),
+            history: crate::tests::history_of(
+                folder.path(),
+                "one",
+                &[("Local", 900.0, 1), ("Another", 600.0, 2)],
+            ),
+            ..PlayerState::default()
+        }));
+        let window = gtk::ApplicationWindow::builder()
+            .default_width(1000)
+            .default_height(420)
+            .build();
+        let toast = Rc::new(crate::StatusToast::new());
+        let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+        window.set_child(Some(surface.widget()));
+        window.present();
+        let library = Rc::clone(&surface.library);
+        let player = Player::with(&server, folder.path(), Rc::clone(&state), library);
+        player.leave_at(FILM, 20.0);
+        surface.open_browse(IdlePage::Welcome, &window, Rc::clone(&state), toast);
+        settle_main_loop(40);
+
+        let cards = || {
+            crate::tests::descendants_with_class(
+                surface.widget().upcast_ref(),
+                "okp-home-movie-card",
+            )
+        };
+        let progress = |card: &gtk::Widget| {
+            crate::tests::find_descendant::<gtk::ProgressBar>(card).map(|bar| bar.fraction())
+        };
+        let before = cards();
+        assert_eq!(before.len(), 2);
+        assert!((progress(&before[0]).expect("a place") - 20.0 / LENGTH).abs() < 0.01);
+        settle_main_loop(40);
+        let scroll = scroll_of(&surface);
+        let place = scroll.upper() - scroll.page_size();
+        assert!(place > 0.0, "Home is higher than the window");
+
+        // While something else plays, the film's new place arrives.
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        player.settle();
+        surface.open_browse(
+            IdlePage::Welcome,
+            &window,
+            Rc::clone(&state),
+            Rc::new(crate::StatusToast::new()),
+        );
+        settle_main_loop(20);
+        let before = cards();
+        assert!(before[1].grab_focus());
+        scroll_to(&surface, place);
+        player.poll_at(80.0);
+        player.library.follow_playback(None, None, false);
+        player.settle();
+        settle_main_loop(20);
+        let after = cards();
+        assert_eq!(after, before, "the cards are the same widgets");
+        assert!((progress(&after[0]).expect("a place") - 80.0 / LENGTH).abs() < 0.01);
+        assert_eq!(
+            gtk::prelude::RootExt::focus(&window),
+            Some(after[1].clone()),
+            "the keyboard focus stays"
+        );
+        assert_eq!(scroll_of(&surface).value(), place, "Home does not scroll");
+        window.destroy();
+    });
+}
+
+fn scroll_of(surface: &EmptySurface) -> gtk::Adjustment {
+    surface
+        .welcome_host
+        .first_child()
+        .and_downcast::<gtk::ScrolledWindow>()
+        .expect("Home scrolls")
+        .vadjustment()
+}
+
+fn scroll_to(surface: &EmptySurface, place: f64) {
+    scroll_of(surface).set_value(place);
+    settle_main_loop(10);
+}
