@@ -35,8 +35,11 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
     private fun release() {
         opening?.cancel()
         opening = null
-        player?.release()
+        val old = player ?: return
+        // First, because Media3 reports a decoder that is slow to go from inside `release`, and
+        // the word of a player that is gone must not count.
         player = null
+        old.release()
     }
 
     @OptIn(UnstableApi::class)
@@ -64,7 +67,7 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
                 }
             }
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) session.closeVideo(request)
+                if (state == Player.STATE_ENDED && this@VideoPlayer.player === player) session.closeVideo(request)
             }
         })
         // This place wins over the one in the manifest, so the stream is opened there once.

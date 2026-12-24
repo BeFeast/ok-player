@@ -75,6 +75,8 @@ in memory only: if Android ends the app's process, it is lost. **Back** closes a
 
 ## Changes
 
+- **0.1.5** (6): a decoder that is slow to go no longer starts the film again behind the home
+  screen. After the TV wakes, the film waits up to 15 seconds for the network.
 - **0.1.4** (5): a film keeps its place while the TV sleeps or another app is in front.
 - **0.1.3** (4): **Try again** goes on where the film stopped, the TV may sleep while a film is
   paused, and a phone's choice no longer opens in the background after somebody left the app.

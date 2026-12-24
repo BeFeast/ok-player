@@ -340,6 +340,39 @@ class PhoneRemoteTest {
     }
 
     @Test
+    fun playRightAfterAChoiceDoesNotCancelIt() = runTest {
+        val core = FakeCore(this)
+        val remote = leftBehind(core)
+        stage.appears = false
+        remote.receive(play("a", "episode"))
+        remote.receive(command("play"))
+        advanceTimeBy(500)
+        stage.visible = true
+        remote.appeared()
+        advanceTimeBy(200)
+        assertEquals("episode", core.session.presentation!!.item.id)
+        assertFalse(core.session.presentation!!.paused)
+    }
+
+    @Test
+    fun aPhoneIsHeardWhileTheFilmOpensAgain() = runTest {
+        val core = FakeCore(this)
+        val remote = leftBehind(core)
+        val film = core.session.presentation!!
+        stage.visible = true
+        remote.appeared()
+        assertTrue(film.paused)
+        for ((action, paused) in listOf("play" to false, "pause" to true, "toggle" to false, "toggle" to true)) {
+            remote.receive(command(action))
+            assertEquals(action, paused, film.paused)
+            assertEquals(!paused, core.session.awake)
+        }
+        assertEquals(Phase.LOADING, core.session.phase)
+        core.session.fail(film, Failure.OPEN)
+        assertFalse(core.session.run(PhoneCommand.Play))
+    }
+
+    @Test
     fun aChoiceReplacesTheFilmLeftBehindWithoutOpeningItFirst() = runTest {
         val core = FakeCore(this)
         val remote = leftBehind(core)

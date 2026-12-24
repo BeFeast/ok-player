@@ -248,7 +248,8 @@ class PhoneRemote(
     /** Brings the app back with the film that was playing when it left the screen. */
     private fun playLeftBehind(command: PhoneCommand) {
         val film = session.presentation ?: return
-        if (session.phase != Phase.AWAY) return
+        // The film a phone chose a moment ago opens and plays, not this one.
+        if (session.phase != Phase.AWAY || choices > 0) return
         val coming = !film.paused
         if (coming && command == PhoneCommand.Play) return
         val mine = "return ${++returns}"
