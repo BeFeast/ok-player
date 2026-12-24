@@ -115,14 +115,6 @@ behaves identically on both sides.
 - **Invariant names.** C# formats with `CultureInfo.InvariantCulture`; the port hardcodes the
   invariant abbreviated weekday/month tables. Output is identical ("Tue 21:48", "12 Jun").
 
-## RecentsShelf → `okp_core::recents_shelf`
-
-- **Counts are `usize`.** C# `int` inputs admit a negative `available`/`unmeasuredDefault`
-  (clamped to 0) and, with absurd negative geometry, a negative fit that `Math.Min` would
-  return as-is; the unsigned port pins the documented [0, available] clamp. The
-  `unmeasuredDefault = 3` default parameter becomes the `DEFAULT_UNMEASURED` const (Rust has
-  no default arguments; the `AlignOptions` pattern).
-
 ## NfoMetadata → `okp_core::nfo_metadata`
 
 - **XML engine.** C# parses with `XDocument.Parse` (DTD processing prohibited); the port uses
@@ -219,12 +211,10 @@ behaves identically on both sides.
 ## AspectResize → `okp_core::aspect_resize`
 
 - **Edge codes.** C# takes the raw Win32 `WMSZ_*` int (any unknown code falls into the corner
-  branch); the port takes a `ResizeEdge` enum with the same discriminants, so a bogus code is
-  unrepresentable rather than silently treated as a corner. The proposed rect is one
-  `(left, top, right, bottom)` tuple in and out rather than four scalars. `Math.Round`'s
-  banker's rounding is preserved via `round_ties_even`.
+  branch); the core takes a `ResizeEdge` enum with the same discriminants, so a bogus code is
+  unrepresentable rather than silently treated as a corner.
 - **Linux client-size Shift-resize has no C# counterpart.** Windows drives aspect from `WM_SIZING`
-  on an outer rect with explicit non-client insets (`constrain`). Wayland has no client-visible
+  on an outer rect with explicit non-client insets. Wayland has no client-visible
   window position and GTK4 dropped `GDK_HINT_ASPECT`, so the interactive Shift-resize (issue #331)
   works from logical pointer deltas instead. `AspectResize` projects each app-owned drag update onto
   the locked aspect line (straight dragged axis leads; corners follow the dominant signed fractional
@@ -239,8 +229,8 @@ behaves identically on both sides.
 
 ## WindowFit → `okp_core::window_fit`
 
-- **Geometry parity.** `fit_to_work_area`, `fill_client_to_work_area`, and `fill_client` port the
-  complete C# `WindowFitTests` contract. Rust uses explicit `WindowSize`/`WindowRect` values and
+- **Geometry parity.** `fill_client` ports the correction part of the C# `WindowFitTests`
+  contract. Rust uses explicit `WindowSize`/`WindowRect` values and
   `Option` for invalid inputs; the C# module uses tuples and nullable tuples. The shared 94% work
   area budget, aspect preservation, no-upscale rule, correction thresholds, and tie-to-even
   rounding are unchanged.

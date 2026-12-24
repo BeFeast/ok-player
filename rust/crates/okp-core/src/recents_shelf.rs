@@ -1,10 +1,8 @@
-//! Pure selection and layout rules for the welcome "Continue watching" shelf.
+//! Pure selection rules for the welcome "Continue watching" shelf.
 //!
-//! The fit math is a port of `src/OkPlayer.Core/RecentsShelf.cs`; the C# suite in
-//! `tests/OkPlayer.Tests/RecentsShelfTests.cs` is the executable spec. Linux also uses this
-//! module for reusable history ranking, welcome-shelf selection, and search matching so the
-//! GTK shell only renders the resulting model. Private sessions gate writes, not reads: persisted
-//! recents remain available while recording is paused.
+//! Linux uses this module for reusable history ranking, welcome-shelf selection, and search
+//! matching so the GTK shell only renders the resulting model. Private sessions gate writes,
+//! not reads: persisted recents remain available while recording is paused.
 
 use crate::history::{FileEntry, History};
 use crate::history_format::{self, HistoryStateKind};
@@ -149,29 +147,6 @@ pub fn runtime_label(duration: f64) -> String {
     }
 }
 
-/// Relative last-opened context derived from Unix seconds.
-pub fn opened_context(updated_at_unix: i64, now_unix: i64) -> String {
-    if updated_at_unix <= 0 {
-        return "Opened previously".to_owned();
-    }
-
-    let age = now_unix.saturating_sub(updated_at_unix).max(0);
-    match age {
-        0..=59 => "Opened just now".to_owned(),
-        60..=3_599 => plural(age / 60, "minute", "Opened"),
-        3_600..=86_399 => plural(age / 3_600, "hour", "Opened"),
-        86_400..=172_799 => "Opened yesterday".to_owned(),
-        172_800..=604_799 => plural(age / 86_400, "day", "Opened"),
-        604_800..=2_678_399 => plural(age / 604_800, "week", "Opened"),
-        _ => plural(age / 2_592_000, "month", "Opened"),
-    }
-}
-
-fn plural(value: i64, unit: &str, prefix: &str) -> String {
-    let suffix = if value == 1 { "" } else { "s" };
-    format!("{prefix} {value} {unit}{suffix} ago")
-}
-
 fn sorted_items(history: &History) -> Vec<HistoryItem> {
     let mut items = history
         .files
@@ -273,47 +248,11 @@ fn path_title(path: &str) -> String {
     }
 }
 
-/// The C# default for `unmeasured_default` — what the shelf shows before its first measure.
-pub const DEFAULT_UNMEASURED: usize = 3;
-
-/// How many cards to show: as many whole cards as fit `row_width`, capped by how many are
-/// actually `available`.
-///
-/// n cards laid out with (n-1) gaps need n*card + (n-1)*spacing ≤ width, i.e.
-/// n ≤ (width + spacing) / (card + spacing); we take the floor. This is 0 when not even one
-/// card fits — important because the row no longer scrolls, so on a side-snapped or very
-/// narrow window we must show nothing (and route the items to the overflow control) rather
-/// than clip a full-width card. Before the row is measured (`row_width` ≤ 0) we fall back to
-/// `unmeasured_default` so the first paint is sensible; a size-changed then corrects it. The
-/// result is always clamped to [0, available].
-pub fn visible_count(
-    row_width: f64,
-    available: usize,
-    card_width: f64,
-    spacing: f64,
-    unmeasured_default: usize,
-) -> usize {
-    if available == 0 {
-        return 0;
-    }
-    let fit = if row_width <= 0.0 {
-        unmeasured_default
-    } else {
-        // 0 when one card doesn't fit -> no clipping
-        ((row_width + spacing) / (card_width + spacing)) as usize
-    };
-    fit.min(available)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::history::FileEntry;
     use std::collections::BTreeMap;
-
-    /// The shipped card geometry: 194px card, 14px gap.
-    const CARD: f64 = 194.0;
-    const GAP: f64 = 14.0;
 
     #[test]
     fn history_names_an_untitled_jellyfin_stream_without_exposing_its_url() {
@@ -363,47 +302,6 @@ mod tests {
             presentation_item("/home/user/Music/07.flac", &entry(1.0, 9.0, false, 1)).title,
             "07"
         );
-    }
-
-    #[test]
-    fn visible_count_fits_as_many_whole_cards_as_there_is_room_for() {
-        // n cards need n*194 + (n-1)*14 px. 772 is the welcome column's content width
-        // (860 MaxWidth - 88 padding): 3 cards = 610, 4 cards = 818 > 772, so exactly 3 fit.
-        let cases = [
-            (772.0, 3),
-            (610.0, 3), // exactly three cards wide -> three
-            (609.0, 2), // one px short of three -> two
-            (832.0, 4), // a wider column fits four
-            (208.0, 1), // one card + one gap
-            (194.0, 1), // exactly one card wide -> one
-            (193.0, 0), // one px short of a card -> none (the row no longer scrolls, so don't clip)
-            (120.0, 0), // far narrower than a card -> none; the overflow control holds them instead
-        ];
-        for (width, expected) in cases {
-            assert_eq!(
-                visible_count(width, 20, CARD, GAP, DEFAULT_UNMEASURED),
-                expected,
-                "width {width}"
-            );
-        }
-    }
-
-    #[test]
-    fn visible_count_is_capped_by_what_is_available() {
-        assert_eq!(visible_count(2000.0, 2, CARD, GAP, DEFAULT_UNMEASURED), 2);
-    }
-
-    #[test]
-    fn visible_count_is_zero_when_nothing_is_available() {
-        assert_eq!(visible_count(772.0, 0, CARD, GAP, DEFAULT_UNMEASURED), 0);
-    }
-
-    #[test]
-    fn visible_count_falls_back_to_the_default_before_the_row_is_measured() {
-        let cases = [(10, 3), (2, 2)]; // unmeasured -> the default, capped by availability
-        for (available, expected) in cases {
-            assert_eq!(visible_count(0.0, available, CARD, GAP, 3), expected);
-        }
     }
 
     fn history<const N: usize>(entries: [(&str, FileEntry); N]) -> History {
@@ -629,15 +527,5 @@ mod tests {
         let items = search_where(&history, "interview", |path| !path.starts_with("/missing/"));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, "/media/interview.mkv");
-    }
-
-    #[test]
-    fn opened_context_formats_recent_and_unknown_timestamps() {
-        let now = 2_000_000;
-        assert_eq!(opened_context(0, now), "Opened previously");
-        assert_eq!(opened_context(now - 45, now), "Opened just now");
-        assert_eq!(opened_context(now - 120, now), "Opened 2 minutes ago");
-        assert_eq!(opened_context(now - 86_400, now), "Opened yesterday");
-        assert_eq!(opened_context(now - 3 * 86_400, now), "Opened 3 days ago");
     }
 }
