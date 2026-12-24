@@ -400,6 +400,10 @@ fn a_signature_covers_every_part_of_the_request() {
             ..same
         },
         SignedRequest {
+            method: "post",
+            ..same
+        },
+        SignedRequest {
             target: "/v1/command?x=2",
             ..same
         },

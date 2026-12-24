@@ -13,7 +13,9 @@
 //!
 //! - **Player:** take an attempt away before [`PlayerPairing::respond`] is
 //!   called, not after a failure. The reply already tells the phone whether its
-//!   code was right. Drop the pairing when its attempts or its time run out.
+//!   code was right. Without an attempt left, refuse a further login but keep
+//!   the pairing for the `ke3` of the last reply: that code may be the right one.
+//!   Drop it when that `ke3` fails too, or when the time runs out.
 //! - **Phone:** store the key of [`PhoneFinish`] before `ke3` is sent, and give
 //!   up after five codes whatever the player says.
 //! - **Both:** pass the certificate seen on *this* connection, never a stored one.
