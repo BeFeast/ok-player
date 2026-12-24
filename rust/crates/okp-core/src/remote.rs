@@ -18,6 +18,7 @@ mod server;
 mod signed;
 #[cfg(test)]
 mod tests;
+mod tls;
 
 pub use net::{AddressKind, address_kind};
 pub use profile::{PairedPhone, ProfileError, RemoteProfile};
@@ -32,7 +33,11 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// What a phone gets without TLS, and what the advertisement says: a phone that
+/// knows only version 1 looks for it there.
 pub const PROTOCOL_VERSION: u32 = 1;
+/// What a phone gets over TLS on the same port.
+pub const SECURE_PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_PORT: u16 = 44650;
 /// The DNS-SD service type a shell advertises through its system's responder.
 pub const SERVICE_TYPE: &str = "_okplayer._tcp";

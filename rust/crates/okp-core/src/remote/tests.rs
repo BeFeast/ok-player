@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+pub(super) mod secure;
+
 const CLIENT: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01";
 const OTHER: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c02";
 
@@ -91,6 +93,7 @@ struct Player {
     _directory: tempfile::TempDir,
 }
 
+#[derive(Debug, PartialEq)]
 struct Answer {
     status: u16,
     head: String,
@@ -118,6 +121,10 @@ fn exchange_at(address: Ipv4Addr, port: u16, request: &[u8]) -> Option<Answer> {
     let _ = stream.write_all(request);
     let mut bytes = Vec::new();
     let _ = stream.read_to_end(&mut bytes);
+    parse(&bytes)
+}
+
+fn parse(bytes: &[u8]) -> Option<Answer> {
     let end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8(bytes[..end].to_vec()).unwrap();
     Some(Answer {
