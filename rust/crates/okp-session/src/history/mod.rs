@@ -208,6 +208,10 @@ impl SessionHistory {
         }
     }
 
+    pub(crate) fn store(&self) -> &HistoryStore {
+        &self.store
+    }
+
     /// Navigation within a guest queue can outlive the private-mode toggle.
     pub(crate) fn suppress_guest_item(&mut self, source: &PlaylistItem) {
         self.store.suppress_source(source);

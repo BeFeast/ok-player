@@ -620,6 +620,17 @@ impl HistoryStore {
             .collect()
     }
 
+    /// The address of every online entry.
+    pub(crate) fn urls(&self) -> impl Iterator<Item = String> + '_ {
+        self.data
+            .files
+            .keys()
+            .filter_map(|key| match PlaylistItem::from_history_key(key) {
+                PlaylistItem::Url(url) => Some(url),
+                PlaylistItem::Local(_) => None,
+            })
+    }
+
     /// Remove the entries of `keys` in one write and return how many went. Nothing is
     /// removed if the write fails.
     pub(crate) fn remove_keys_with(

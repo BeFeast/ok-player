@@ -26,8 +26,8 @@ const THUMB_HEIGHT: u32 = 81;
 /// A history poster is shown as wide as the Home lead, so it is kept at a size that
 /// survives that on a 2x panel: the band is about 1230 logical pixels wide there, and a
 /// 960 pixel frame was upscaled 2.6 times.
-const POSTER_WIDTH: u32 = 1600;
-const POSTER_HEIGHT: u32 = 900;
+pub(crate) const POSTER_WIDTH: u32 = 1600;
+pub(crate) const POSTER_HEIGHT: u32 = 900;
 /// File name suffix of a poster at [`POSTER_WIDTH`].
 const POSTER_SUFFIX: &str = ".p1600";
 /// Posters written before, newest first: one of them is shown until its replacement at
@@ -430,6 +430,16 @@ impl PosterShelf {
         self.controller.cancel_active();
     }
 
+    /// Let posters that were made in this session be made again.
+    fn forget(&self, gone: impl Fn(&str) -> bool) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .done
+            .retain(|name| !gone(name.split_once('.').map_or(name.as_str(), |(key, _)| key)));
+    }
+
     fn resume(&self) {
         let mut state = self
             .shared
@@ -731,6 +741,58 @@ pub(crate) fn suspend_poster_generation() {
     if let Some(shelf) = POSTER_SHELF.get() {
         shelf.suspend();
     }
+}
+
+/// Delete the posters and the "no usable frame" marks of a local file that left History, as
+/// macOS does. A file that is gone or changed has no key any more: its poster stays until
+/// History is cleared.
+pub(crate) fn forget_local_poster(cache_dir: &Path, media_path: &Path) {
+    let Ok(metadata) = fs::metadata(media_path) else {
+        return;
+    };
+    let (seconds, nanos) = modified_parts(&metadata);
+    let history_path = PlaylistItem::Local(media_path.to_owned()).history_key();
+    let video = poster_cache_key(&history_path, metadata.len(), seconds, nanos);
+    let audio = media_path
+        .to_str()
+        .and_then(okp_core::local_artwork::LocalPoster::discover)
+        .map(|poster| poster.key());
+    remove_local_posters(cache_dir, |key| {
+        key == video || Some(key) == audio.as_deref()
+    });
+}
+
+/// Delete the posters of all local files: History was cleared.
+pub(crate) fn clear_local_posters(cache_dir: &Path) {
+    remove_local_posters(cache_dir, |_| true);
+}
+
+fn remove_local_posters(cache_dir: &Path, gone: impl Fn(&str) -> bool) {
+    let directory = cache_dir.join(okp_core::url_poster::URL_POSTER_DIR);
+    if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return;
+    }
+    if let Some(shelf) = POSTER_SHELF.get() {
+        // Work under way must not write a poster after this; the next projection resumes.
+        shelf.suspend();
+        shelf.forget(&gone);
+    }
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(local_poster_key)
+            .is_some_and(&gone)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The file key a local poster is named by: 16 hex digits before the first dot.
+fn local_poster_key(name: &str) -> Option<&str> {
+    let (key, _) = name.split_once('.')?;
+    (key.len() == 16 && key.bytes().all(|c| c.is_ascii_hexdigit())).then_some(key)
 }
 
 /// Shared with the session, which stores page thumbnails of online sources there
