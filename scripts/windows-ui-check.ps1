@@ -1001,6 +1001,99 @@ foreach ($theme in 'Light', 'Dark') {
   }
 }
 
+Scenario 'music-menu' {
+  New-Profile
+  Start-Player
+  Press (Find 'Music' 'Button')
+  $music = Wait-Window 'Music'
+  $menu = 'Play Next', 'Add to Queue'
+  $album = { Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30 }
+  Step 'an album shows its songs' {
+    (& $album).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    foreach ($title in 'First Light', 'Slow Water', 'Evening Tide') { Find "Play $title" 'Button' $music | Out-Null }
+  }
+  foreach ($row in 'album', 'song') {
+    $find = $row -eq 'album' ? $album : { Find 'Slow Water*' 'ListItem' $music }
+    foreach ($way in 'right-click', 'Menu', 'Shift+F10') {
+      Step "$way on the $row" {
+        $element = & $find
+        if ($way -eq 'right-click') { Open-ByRightClick $element } else { $element.SetFocus(); Send-Key $way }
+        Assert-Menu $menu
+        Save-Picture "$row by $way" $music
+        Close-Menu
+      }
+    }
+    foreach ($item in $menu) {
+      Step "$item of the $row, while no music plays" {
+        (& $find).SetFocus()
+        Send-Key 'Menu'
+        Press (Find $item 'MenuItem')
+        Find 'No music is playing. Play something from here first, then add to its queue.' 'Text' $music | Out-Null
+        Save-Picture "$item of the $row" $music
+      }
+    }
+  }
+}
+
+# What the viewer sees on a machine where the engine cannot start.
+Scenario 'no-engine' {
+  New-Profile
+  Start-Player
+  $engine = Get-Engine
+  if ($engine -eq 'ready') { Skip 'a player without its engine' 'The engine has started here.'; return }
+  Write-Line "  $engine"
+  $why = "This machine's graphics driver*"
+  $close = { # not the button of the window, which is above it
+    Press (Find-All 'Close' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
+    Wait-Gone $why 'Text'
+  }
+  Step 'Home says why nothing plays' { Find $why 'Text' | Out-Null; Save-Picture 'the notice' }
+  Step 'the notice can be closed, and playing from Home brings it back' {
+    & $close
+    Press (Find "Resume, $($Films[0])" 'Button')
+    Find $why 'Text' -Seconds 5 | Out-Null
+    Save-Picture 'Resume on Home'
+    Find "Resume, $($Films[0])" 'Button' | Out-Null
+  }
+  Step 'playing from History says it too' {
+    & $close
+    Press (Find 'History' 'Button')
+    $more = Find "More, $($Films[2])" 'Button'
+    $more.SetFocus(); Press $more
+    Press (Find 'Play from start' 'MenuItem')
+    Find $why 'Text' -Seconds 5 | Out-Null
+    Save-Picture 'Play from History'
+  }
+  Step 'a song of the Music window says it where the viewer looks' {
+    Press (Find 'Music' 'Button' $MainWindow)
+    $music = Wait-Window 'Music'
+    $album = Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30
+    $album.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Press (Find 'Play First Light' 'Button' $music)
+    Start-Sleep -Seconds 1
+    Save-Picture 'Play in Music' -Screen
+    $said = Find-All '' 'Text' $music | Where-Object { $_.Current.Name -match 'play|engine' -and $_.Current.Name -notmatch '^Play' }
+    Close-Window $music
+    Assert $said 'The Music window says nothing.'
+  }
+  Step 'a film opened from Explorer says it too' {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    if (Test-Shown $why 'Text') { & $close }
+    Start-Process $App -ArgumentList "`"$(Get-FilmPath $Films[4])`"" -Wait
+    Start-Sleep -Seconds 2
+    Save-Picture 'a film from Explorer'
+    Find $why 'Text' -Seconds 3 | Out-Null
+  }
+  Stop-Player
+  Step 'the player started by a film says it as well' {
+    Start-Player @((Get-FilmPath $Films[4]))
+    Save-Picture 'started by a film'
+    Find $why 'Text' | Out-Null
+    Set-Size $MainWindow 760 700
+    Save-Picture 'started by a film 760x700'
+  }
+}
+
 Scenario 'lyrics' {
   New-Profile
   Start-Player

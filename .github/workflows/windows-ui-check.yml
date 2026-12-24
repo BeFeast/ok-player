@@ -110,6 +110,7 @@ jobs:
           - { name: remove, scenarios: "'home-remove', 'save-video'" }
           - { name: history, scenarios: "'show-in-history', 'second-start', 'lyrics'" }
           - { name: filters, scenarios: "'history-filters', 'history-trash'" }
+          - { name: engine, scenarios: "'no-engine', 'music-menu'" }
           - { name: light, scenarios: "'windows-light'" }
           - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
     steps:
