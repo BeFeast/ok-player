@@ -1393,7 +1393,14 @@ fn a_list_opened_in_private_whose_first_video_is_refused_leaves_no_document() {
 impl Run {
     /// The saved copy plays from the 20 s that History has. Returns the place there.
     fn watches_the_copy(&self, folder: &Folder) -> f64 {
-        self.history_has_it_at(20.0);
+        self.state.borrow_mut().history.record_source_with_title(
+            &PlaylistItem::Url(PAGE.to_owned()),
+            20.0,
+            120.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set("A video".into()),
+        );
         self.save_a_copy(folder);
         assert!(load_history_url(&self.state, PAGE.to_owned()));
         self.until_loaded();
@@ -1459,6 +1466,10 @@ fn retry_does_not_go_on_at_a_place_that_was_only_reached_in_private() {
             assert!(run.place().unwrap() >= 77.0, "it is still on screen there");
             run.until_refused();
         } else {
+            // Looked at further on, but not played on.
+            seek_absolute(&run.state, 90.0);
+            run.until("it is there", |run| run.position() >= 89.5);
+            run.poll();
             run.breaks_off();
         }
         run.answer_with(&folder, NEVER);
@@ -1527,4 +1538,55 @@ fn a_waiting_video_removed_from_history_while_it_is_looked_up_begins_at_its_star
     forget_source(&mut run.state.borrow_mut(), &page);
     assert_eq!(run.place(), Some(0.0));
     assert!(run.state.borrow().pending_resume.is_none());
+}
+
+#[test]
+fn a_public_place_stays_public_when_a_private_session_brings_the_video_back() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.watches_the_copy(&folder);
+    // History has nothing of it from here on.
+    clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    run.goes_to(77.0);
+    run.pauses();
+    run.private(true);
+    run.play_a_song(&folder);
+    run.state.borrow_mut().replay_cache.reject(PAGE);
+    run.answer_with(&folder, "exit 1");
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    run.until_refused();
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    run.until_refused();
+    run.private(false);
+    run.answer_with(&folder, NEVER);
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    assert!(run.place().unwrap() >= 77.0, "{:?}", run.place());
+}
+
+#[test]
+fn a_waiting_video_asked_for_at_another_second_in_private_plays_from_history_after_it() {
+    for under_a_song in [false, true] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(77.0);
+        let run = folder.start();
+        run.until_the_video_waits();
+        run.history_has_it_at(1200.0);
+        run.answer_with(&folder, "exit 1");
+        run.private(true);
+        run.state.borrow_mut().next_launch_directives = Some(LaunchDirectives {
+            resume_seconds: Some(30.0),
+            ..LaunchDirectives::default()
+        });
+        load_link_url(&run.state, PAGE.to_owned());
+        run.until_refused();
+        assert_eq!(run.place(), Some(30.0));
+        if under_a_song {
+            run.a_song_comes_and_goes(&folder);
+            assert_eq!(run.place(), Some(30.0));
+        }
+        run.private(false);
+        run.answer_with(&folder, NEVER);
+        assert!(crate::queue_resume::retry(&run.state, PAGE));
+        assert_eq!((run.items().len(), run.place()), (2, Some(1200.0)));
+    }
 }

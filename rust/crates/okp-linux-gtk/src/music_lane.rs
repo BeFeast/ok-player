@@ -134,7 +134,8 @@ pub(crate) fn start_lane(
         queue.new_queue_opened(state.private_session);
         std::mem::replace(&mut state.playlist, queue)
     };
-    let loaded = open_current(state, start, false);
+    let private = state.borrow().private_session;
+    let loaded = open_current(state, start, private);
     let mut state_mut = state.borrow_mut();
     if loaded {
         video_or_album_starts(&mut state_mut, lane, outgoing);
@@ -418,7 +419,8 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64, private: bool) -> 
             let _ = mpv.stop();
         }
         crate::playlist_ops::retire_loaded_media(state);
-        crate::queue_resume::wait_for_play(state, row, start);
+        crate::queue_resume::wait_for_play(state, row.clone(), start);
+        state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }
     let open = {
@@ -465,9 +467,7 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64, private: bool) -> 
         state.queue_resume.restoring(row, start.max(0.0));
     } else if let Some(row) = video.filter(|_| loaded) {
         state.queue_resume.opens(row.clone(), start.max(0.0));
-        if private {
-            state.queue_resume.stays_private(&row);
-        }
+        state.queue_resume.keep_mark(&row, private);
     }
     loaded
 }

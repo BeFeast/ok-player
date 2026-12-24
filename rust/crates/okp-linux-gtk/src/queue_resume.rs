@@ -83,6 +83,14 @@ fn follow_place(state: &mut PlayerState) {
         return;
     };
     if state.queue_resume.place_of(&row).is_some() {
+        // Paused after a private session, it does not play on.
+        let paused = |mpv: &Mpv| mpv.observed_playback_state().paused;
+        if !state.private_session
+            && state.queue_resume.is_private_place(&row)
+            && state.mpv.as_ref().is_some_and(paused)
+        {
+            return;
+        }
         state.queue_resume.plays(&row, position);
     } else if has_opened(state) {
         // A later title of the queue.
@@ -224,7 +232,12 @@ fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chose
         let Some(row) = row.and_then(|row| current_row(&state, &row)) else {
             return false;
         };
-        let place = state.queue_resume.place_of(&row);
+        let place = if chosen && !state.private_session && state.queue_resume.is_private_place(&row)
+        {
+            Some(place_in_history(&state, &row))
+        } else {
+            state.queue_resume.place_of(&row)
+        };
         (row, from.or(place).unwrap_or(0.0))
     };
     open_page(state, row, place, chosen);
@@ -682,11 +695,10 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
     let Some((row, mut place)) = found else {
         return false;
     };
-    let mut private = false;
+    let mut private = state.borrow().queue_resume.is_private_place(&row);
     if is_video(&row) {
         let mut state = state.borrow_mut();
         let state = &mut *state;
-        private = state.queue_resume.is_private_place(&row);
         if chosen && !state.private_session {
             // It is the viewer's own open now. A longer queue may hold more of the private
             // session.
@@ -701,9 +713,7 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
     // It has played and broke off. Its place reaches the engine only once the stream is found.
     if is_page(url) {
         open_page(state, row.clone(), place, chosen);
-        if private {
-            state.borrow_mut().queue_resume.stays_private(&row);
-        }
+        state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }
     load_restored(state, &row, place);

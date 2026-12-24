@@ -23,7 +23,8 @@
 //! - An open sets it: what was named, else what History has, else the start.
 //! - From the moment the video has come there, only its playing moves it.
 //! - It is private when it was set or moved in a private session, until the video plays on
-//!   outside of one. A public Retry takes History's place instead of a private one.
+//!   outside of one. Opened again at the same place, it keeps its mark, whichever it was.
+//!   A public Play or Retry takes History's place instead of a private one.
 //! - History forgets the video or everything: a video that had not come to its place starts
 //!   at its beginning, one that had stays where it is on screen.
 //!
@@ -316,12 +317,13 @@ impl ShellQueueResume {
         place.is_some_and(|place| place.private && same_row(&place.row, row))
     }
 
-    /// The shell opened `row` again at a place that was private: it still is.
-    pub fn stays_private(&mut self, row: &PlaylistItem) {
+    /// The shell opened `row` again at a place it had: that is as private as it was, whether
+    /// or not the session is private now.
+    pub fn keep_mark(&mut self, row: &PlaylistItem, private: bool) {
         if let Some(place) = &mut self.place
             && same_row(&place.row, row)
         {
-            place.private = true;
+            place.private = private;
         }
     }
 
@@ -331,9 +333,6 @@ impl ShellQueueResume {
     pub fn wait(&mut self, row: PlaylistItem, position: f64) {
         self.page = Some(&row).filter(|row| is_youtube(row)).cloned();
         self.restoring(row, position);
-        if let Some(place) = &mut self.place {
-            place.private = false; // the last start left it, and that was no private one
-        }
     }
 
     /// Whether `row` came back from the last start and has not played since: a YouTube page
@@ -863,14 +862,15 @@ mod tests {
         side.cancel();
         side.opens(row.clone(), 0.0);
         assert!(!side.is_private_place(&row));
-        side.stays_private(&url(NEXT));
+        side.keep_mark(&url(NEXT), true);
         assert!(!side.is_private_place(&row));
-        side.stays_private(&row);
+        side.keep_mark(&row, true);
         assert!(side.is_private_place(&row));
 
-        // What waits came from the last start, also when it is shown in a private session.
+        // A public place that is shown again in a private session.
         side.set_private(true);
         side.wait(url(NEXT), 77.0);
+        side.keep_mark(&url(NEXT), false);
         assert!(!side.is_private_place(&url(NEXT)));
     }
 
