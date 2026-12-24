@@ -10,6 +10,8 @@
   <ItemGroup>
     <PackageReference Include="coverlet.collector" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <!-- The window library itself: HiddenGlWindowTests is about its finalizer. -->
+    <PackageReference Include="OpenTK" />
     <!-- Contract pins for the static update feed (UpdateFeedTests): the client-side Velopack behaviors
          the #131 migration depends on, tested against the real library, not a copy of its logic. -->
     <PackageReference Include="Velopack" />
@@ -24,6 +26,7 @@
   <ItemGroup>
     <!-- Compile the actual panel against headless event and resource probes. No WinUI runtime or GPU. -->
     <Compile Include="..\..\src\OkPlayer.Render\MpvVideoPanel.cs" Link="Render\MpvVideoPanel.cs" />
+    <Compile Include="..\..\src\OkPlayer.Render\HiddenGlWindow.cs" Link="Render\HiddenGlWindow.cs" />
     <Compile Include="..\..\src\OkPlayer.App\Services\FfmpegRunner.cs" Link="FfmpegRunner.cs" />
     <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
   </ItemGroup>

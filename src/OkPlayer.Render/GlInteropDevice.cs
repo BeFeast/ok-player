@@ -120,7 +120,7 @@ internal sealed unsafe class GlInteropDevice : IDisposable
         settings.WindowBorder = WindowBorder.Hidden;
         settings.WindowState = WindowState.Minimized;
 
-        s_sharedWindow = new NativeWindow(settings); // hidden GLFW window + real WGL context; kept alive
+        s_sharedWindow = new HiddenGlWindow(settings); // hidden GLFW window + real WGL context; kept alive
 
         s_sharedBindings = new GLFWBindingsContext();
         Wgl.LoadBindings(s_sharedBindings); // load WGL extension entry points (incl. NV_DX_interop)
