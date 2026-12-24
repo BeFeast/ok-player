@@ -274,7 +274,7 @@ public sealed class JellyfinMusicTests : IDisposable
         }
         var (playback, problem) = await _titles.ReopenAsync(music.First.Stream, music.ToPlaylist);
         Assert.Null(playback);
-        Assert.StartsWith("Choose it in the Jellyfin window again.", problem);
+        Assert.Equal("Choose it in the Jellyfin window again. The Jellyfin account or the private session has changed.", problem);
     }
 
     [Fact]
@@ -287,6 +287,44 @@ public sealed class JellyfinMusicTests : IDisposable
         };
         Assert.Null(await PlayAsync());
         Assert.Null(_browser.Notice);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_answer_from_before_another_policy_starts_nothing(bool goPrivate)
+    {
+        await OpenAsync("Studio", "Dawn");
+        using var arrived = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Core["queuemusic"] = _ =>
+        {
+            arrived.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return $$"""{"streams":["{{SongStream("s1")}}","{{SongStream("s2")}}"]}""";
+        };
+        var play = _app.Service.QueueMusicAsync(Music, Dawn, [.. Entries.Where(entry => entry.IsSong)]);
+        Assert.True(arrived.Wait(TimeSpan.FromSeconds(10)));
+        _app.Private = goPrivate;
+        var policy = goPrivate ? _app.Service.PrivateChangedAsync() : _app.Service.RefreshAsync();
+        release.Set();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => play);
+        await policy;
+        Assert.False(_app.Service.OpensAgain(SongStream("s1")));
+    }
+
+    [Fact]
+    public async Task A_folder_the_server_withdraws_takes_the_songs_with_it()
+    {
+        Core["visibility"] = _ => $$"""
+            {"viewing":true,"writable":true,"libraries":[
+              {"id":"{{Music}}","title":"Studio","kind":"CollectionFolder","folder":true,"collection":"music"}]}
+            """;
+        var music = await PlayAsync();
+        _app.Service.Watch(new JellyfinPlayback(FakeJellyfin.Stream, "Night", 0)); // a film, so the policy has to wait
+        Core["children"] = _ => """{"accessDenied":true,"error":"This Jellyfin account cannot access that resource."}""";
+        await Assert.ThrowsAsync<JellyfinException>(() => _app.Service.ChildrenAsync(Music, Dawn, 0, music: true));
+        Assert.False(_app.Service.OpensAgain(music.First.Stream));
     }
 
     [Fact]

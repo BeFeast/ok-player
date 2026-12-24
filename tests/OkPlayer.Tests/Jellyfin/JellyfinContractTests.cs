@@ -126,6 +126,6 @@ public sealed class JellyfinContractTests
         Assert.Equal("Space", Detail(new("a", "Special", "Episode", 2020, "Space")));
         Assert.Equal("2 h", Detail(new("a", "Film", "Movie", Duration: 7200)));
         Assert.Equal("", JellyfinText.Detail(new("f", "Folder", "Folder", Folder: true)));
-        Assert.Equal("Cannot be played here yet", JellyfinText.Detail(new("s", "Song", "Audio")));
+        Assert.Equal("Cannot be played here yet", JellyfinText.Detail(new("p", "Photo", "Photo")));
     }
 }

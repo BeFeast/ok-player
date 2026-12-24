@@ -28,7 +28,8 @@ public sealed partial class JellyfinService
     public async Task<IReadOnlyList<JellyfinPlayback>> QueueMusicAsync(
         string root, string parent, IReadOnlyList<JellyfinEntry> songs)
     {
-        Session session = Current();
+        Current();
+        var granted = _viewing?.SongStreams; // of the policy the answer belongs to
         JellyfinStreamsReply reply;
         try
         {
@@ -39,11 +40,11 @@ public sealed partial class JellyfinService
         {
             throw new JellyfinException(JellyfinFailureKind.Failed, AlbumGone);
         }
-        if (session.Private != isPrivate())
-            throw new OperationCanceledException(); // switched meanwhile, which withdraws them
+        if (granted is null || granted != _viewing?.SongStreams || _viewing!.Private != isPrivate())
+            throw new OperationCanceledException(); // another policy is on its way, which withdraws them
         if (reply.Streams.Count != songs.Count || !reply.Streams.All(JellyfinPlayback.IsSong))
             throw Unreadable();
-        _viewing?.SongStreams.UnionWith(reply.Streams);
+        granted.UnionWith(reply.Streams);
         return [.. reply.Streams.Zip(songs, (stream, song) => new JellyfinPlayback(stream, song.Title, 0))];
     }
 

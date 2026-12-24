@@ -85,8 +85,14 @@ public sealed partial class JellyfinService(
             await RememberAsync(session, remember);
     }
 
-    /// <summary>Use the saved sign-in. False when there is none, or in a private session.</summary>
-    public async Task<bool> RestoreAsync()
+    private Task<bool>? _restoring;
+
+    /// <summary>Use the saved sign-in. False when there is none, or in a private session. Home and the Jellyfin window
+    /// may both ask, and get the same answer.</summary>
+    public Task<bool> RestoreAsync() =>
+        _restoring is { IsCompleted: false } running ? running : (_restoring = RestoreSavedAsync());
+
+    private async Task<bool> RestoreSavedAsync()
     {
         if (isPrivate() || _session is not null)
             return false;
@@ -262,7 +268,7 @@ public sealed partial class JellyfinService(
             while (session.Private != isPrivate()); // switched while the server was answering
             Libraries = reply.Libraries;
             _viewing = new Viewing(reply.Viewing, reply.Viewing && reply.Writable, reply.Sync, reply.RevokePending,
-                reply.PlaylistProfile, [], []);
+                reply.PlaylistProfile, [], [], session.Private);
             _ready = true;
         }
         catch (JellyfinException e) when (_session == session && _ready)

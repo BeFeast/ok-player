@@ -20,9 +20,10 @@ public sealed partial class JellyfinService
     /// <param name="PlaylistStreams">The locations of the saved playlist that plays. The core withdraws them with the
     /// policy they were given under.</param>
     /// <param name="SongStreams">The locations of songs, withdrawn in the same way.</param>
+    /// <param name="Private">The policy is that of a private session.</param>
     private sealed record Viewing(
         bool Available, bool Writable, bool Sync, bool RevokePending, string? PlaylistProfile, HashSet<string> PlaylistStreams,
-        HashSet<string> SongStreams);
+        HashSet<string> SongStreams, bool Private);
 
     private sealed record Sample(string Stream, double Position, double Duration, bool Playing);
 
