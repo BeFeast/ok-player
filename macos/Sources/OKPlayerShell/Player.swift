@@ -1195,6 +1195,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowBehaviour?.togglePin()
     }
 
+    /// Closing the player quits the app.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        verification != nil || !settings.stopsQuit({ [weak sender] in sender?.close() })
+    }
+
     func windowWillClose(_ notification: Notification) {
         // Terminating closes the window again; the first close does the work.
         guard !closing else { return }
@@ -1219,6 +1224,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Keep the verification process alive to record the real close path.
         if verification?.scenarioID == "about-geometry" || verification?.scenarioID == "unified-finder" {
+            return .terminateCancel
+        }
+        if verification == nil, settings.stopsQuit({ [weak sender] in sender?.terminate(nil) }) {
             return .terminateCancel
         }
         if waitingForViewing { return .terminateLater }

@@ -324,6 +324,16 @@ final class PlayerSettings {
         window = nil
     }
 
+    /// Quitting closes Settings, so an unsaved mpv.conf edit stops it until the viewer
+    /// has decided; then `quit` runs. False when there is nothing to decide.
+    func stopsQuit(_ quit: @escaping () -> Void) -> Bool {
+        guard let window, window.hasUnsavedEdit else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        window.leaveEditor(quit)
+        return true
+    }
+
     private func applyAppearance() {
         NSApp.appearance = theme.appearanceOverride ?? autoAppearance
     }

@@ -48,10 +48,175 @@ final class AdvancedSettingsTests: XCTestCase {
         XCTAssertEqual(pane.settings?.text, "deband=yes")
         XCTAssertEqual(pane.settings?.activeDeband, "yes")
 
-        settings.window?.navigate(to: .appearance)
-        settings.window?.navigate(to: .advanced)
-        let reopened = try XCTUnwrap(settings.window?.advancedPane)
+        let window = try XCTUnwrap(settings.window)
+        var answer: ((NSApplication.ModalResponse) -> Void)?
+        window.answerUnsaved = { _, done in answer = done }
+        window.navigate(to: .appearance)
+        XCTAssertEqual(window.selectedPage, .advanced)
+        try XCTUnwrap(answer)(.alertSecondButtonReturn)
+        XCTAssertEqual(window.selectedPage, .appearance)
+        window.navigate(to: .advanced)
+        let reopened = try XCTUnwrap(window.advancedPane)
         XCTAssertEqual(reopened.editor.string, "deband=yes")
         XCTAssertTrue(reopened.inlineProblem.isHidden)
+
+        // Quitting closes Settings too.
+        var quits = 0
+        XCTAssertFalse(settings.stopsQuit { quits += 1 }, "nothing to decide")
+        reopened.editor.string = "deband=no"
+        XCTAssertTrue(settings.stopsQuit { quits += 1 })
+        try XCTUnwrap(answer)(.alertThirdButtonReturn)
+        XCTAssertEqual(quits, 0, "Cancel keeps the app open")
+        XCTAssertTrue(settings.stopsQuit { quits += 1 })
+        try XCTUnwrap(answer)(.alertFirstButtonReturn)
+        XCTAssertEqual(quits, 1)
+        XCTAssertEqual(reopened.settings?.text, "deband=no")
+        XCTAssertFalse(settings.stopsQuit { quits += 1 })
+    }
+}
+
+/// An unsaved mpv.conf edit and what would lose it: another page, the search, the
+/// close button. The window writes to a stand-in that refuses the text `bad`.
+final class UnsavedMpvConfigTests: XCTestCase {
+    private enum FixtureError: Error { case wrongResult }
+
+    private var window: SettingsWindow!
+    private var applied: [String] = []
+    private var questions: [NSAlert] = []
+    private var answer: ((NSApplication.ModalResponse) -> Void)?
+
+    @MainActor
+    private func openEditor() throws -> AdvancedSettingsPane {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, "settings/reply-settings.json")
+        guard case .settings(let state) = reply.result else { throw FixtureError.wrongResult }
+        window = SettingsWindow(state: state)
+        window.showAdvancedSettings(saved("deband=yes"), problem: nil)
+        window.onApplyMpvConfig = { [unowned self] text in
+            self.applied.append(text)
+            let refused = text == "bad"
+            self.window.showAdvancedSettings(self.saved(refused ? "deband=yes" : text),
+                                             problem: refused ? "Line 1: not supported" : nil)
+        }
+        window.answerUnsaved = { [unowned self] alert, done in
+            self.questions.append(alert)
+            self.answer = done
+        }
+        window.navigate(to: .advanced)
+        return try XCTUnwrap(window.advancedPane)
+    }
+
+    override func tearDown() {
+        window?.close()
+        window = nil
+        super.tearDown()
+    }
+
+    private func saved(_ text: String) -> AdvancedSettingsView {
+        AdvancedSettingsView(text: text, editable: true, restartRequired: false, activeDeband: nil,
+                             startupProblem: nil, supportedOptions: [], log: [])
+    }
+
+    @MainActor
+    private func search(_ text: String) {
+        window.searchField.stringValue = text
+        window.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: window.searchField))
+    }
+
+    @MainActor
+    func testAnotherPageAsksAboutAnUnsavedEdit() throws {
+        _ = try openEditor()
+        let playback = try XCTUnwrap(window.railButtons.first { $0.page == .playback })
+        playback.performClick(nil)
+        XCTAssertEqual(window.selectedPage, .playback)
+        XCTAssertTrue(questions.isEmpty, "nothing was edited")
+
+        window.navigate(to: .advanced)
+        let pane = try XCTUnwrap(window.advancedPane)
+        pane.editor.string = "deband=no"
+        playback.performClick(nil)
+        let question = try XCTUnwrap(questions.first)
+        XCTAssertEqual(question.messageText, "Save changes to mpv.conf?")
+        XCTAssertEqual(question.buttons.map(\.title), ["Save", "Don't Save", "Cancel"])
+        XCTAssertEqual(window.selectedPage, .advanced)
+        XCTAssertEqual(window.railButtons.filter { $0.state == .on }.map(\.page), [.advanced])
+        playback.performClick(nil)
+        XCTAssertEqual(questions.count, 1, "asked once at a time")
+        try XCTUnwrap(answer)(.alertThirdButtonReturn)
+        XCTAssertTrue(window.advancedPane === pane)
+        XCTAssertEqual(pane.editor.string, "deband=no")
+        XCTAssertEqual(applied, [])
+
+        window.navigate(to: .advanced)
+        XCTAssertEqual(window.advancedPane?.editor.string, "deband=no", "its own page keeps the edit")
+        XCTAssertEqual(questions.count, 1)
+
+        playback.performClick(nil)
+        try XCTUnwrap(answer)(.alertFirstButtonReturn)
+        XCTAssertEqual(applied, ["deband=no"])
+        XCTAssertEqual(window.selectedPage, .playback)
+        XCTAssertNil(window.advancedPane)
+        window.navigate(to: .appearance)
+        XCTAssertEqual(questions.count, 2, "the saved edit is not asked about again")
+    }
+
+    @MainActor
+    func testARefusedEditStaysAndDontSaveDropsIt() throws {
+        let pane = try openEditor()
+        pane.editor.string = "bad"
+        window.navigate(to: .playback)
+        try XCTUnwrap(answer)(.alertFirstButtonReturn)
+        XCTAssertEqual(applied, ["bad"])
+        XCTAssertEqual(window.selectedPage, .advanced)
+        XCTAssertEqual(pane.editor.string, "bad")
+        XCTAssertFalse(pane.inlineProblem.isHidden)
+
+        window.navigate(to: .playback)
+        try XCTUnwrap(answer)(.alertSecondButtonReturn)
+        XCTAssertEqual(applied, ["bad"])
+        XCTAssertEqual(window.selectedPage, .playback)
+        window.navigate(to: .advanced)
+        XCTAssertEqual(window.advancedPane?.editor.string, "deband=yes")
+    }
+
+    @MainActor
+    func testTheSearchKeepsTheEdit() throws {
+        let pane = try openEditor()
+        pane.editor.string = "bad"
+        search("volume")
+        XCTAssertNil(pane.window)
+        XCTAssertTrue(questions.isEmpty)
+        search("")
+        XCTAssertTrue(window.advancedPane === pane)
+        XCTAssertTrue(pane.window === window)
+        XCTAssertEqual(pane.editor.string, "bad")
+
+        // A result on another page asks. A refused edit comes back from behind the results.
+        search("volume")
+        window.navigate(to: .audio)
+        XCTAssertEqual(questions.count, 1)
+        try XCTUnwrap(answer)(.alertFirstButtonReturn)
+        XCTAssertTrue(pane.window === window)
+        XCTAssertEqual(pane.editor.string, "bad")
+        XCTAssertTrue(window.searchField.stringValue.isEmpty)
+    }
+
+    @MainActor
+    func testTheCloseButtonAsksAboutAnUnsavedEdit() throws {
+        let pane = try openEditor()
+        window.alphaValue = 0
+        window.orderFront(nil)
+        XCTAssertEqual(window.delegate?.windowShouldClose?(window), true, "nothing was edited")
+        pane.editor.string = "deband=no"
+        XCTAssertEqual(window.delegate?.windowShouldClose?(window), false)
+        try XCTUnwrap(answer)(.alertThirdButtonReturn)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(pane.editor.string, "deband=no")
+
+        XCTAssertEqual(window.delegate?.windowShouldClose?(window), false)
+        try XCTUnwrap(answer)(.alertSecondButtonReturn)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(pane.editor.string, "deband=yes", "the next time it shows the saved text")
+        XCTAssertEqual(applied, [])
     }
 }
