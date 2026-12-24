@@ -1245,6 +1245,9 @@ media locally and consumes the grant at stop. A brief rewind retains
 arms future single-original playback for a stop report. On stop, recheck
 the original size, runtime, source revision and current UserData. Suppress
 the report for a change or ambiguity. There is no offline write queue.
+A checkpoint that could not be saved returns `error` with `watching: true`:
+keep sending samples, a later one saves the place. An `error` without
+`watching` ends the tracking of that stream.
 The stop endpoint and its preceding reads are separate requests. Jellyfin
 does not guarantee an atomic conditional update.
 

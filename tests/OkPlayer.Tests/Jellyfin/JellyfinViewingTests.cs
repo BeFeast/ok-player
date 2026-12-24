@@ -315,6 +315,34 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.Single(Observed);
     }
 
+    [Fact]
+    public async Task A_place_that_could_not_be_written_does_not_end_the_film()
+    {
+        await _app.SignInAsync();
+        Func<JsonElement, string> fails = _ => FakeJellyfin.Error("Could not save the place.", more: ""","watching":true""");
+        Core["observe"] = fails;
+        Service.Watch(Film);
+        Service.Observe(600, Length, playing: true);
+        await Until(() => Service.Notice is not null);
+
+        Service.DismissNotice();
+        Service.Observe(601, Length, playing: false);
+        await Service.RecentAsync();
+        Assert.Equal(2, Observed.Count);
+        Assert.Null(Service.Notice); // it was said already
+
+        Core["observe"] = _ => """{"saved":true}""";
+        Service.Observe(602, Length, playing: true);
+        await Service.RecentAsync();
+        Core["observe"] = fails;
+        Service.Observe(603, Length, playing: false);
+        await Until(() => Service.Notice is not null); // it had worked in between
+
+        Service.StopWatching();
+        await Until(() => Observed.Count == 5);
+        Assert.Equal([new(Film.Stream, 603, false, true, false)], Observed.Skip(4));
+    }
+
     // ---- 3. private session ----
 
     [Fact]

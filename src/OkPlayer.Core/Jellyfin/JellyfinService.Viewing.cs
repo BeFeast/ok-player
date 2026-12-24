@@ -1,3 +1,4 @@
+using System.Text.Json;
 using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core.Jellyfin;
@@ -25,6 +26,7 @@ public sealed partial class JellyfinService
     private Sample? _last;
     private bool _checking;         // a checkpoint is on its way
     private long _checkedAt;
+    private bool _unsaved;          // the last place of this film could not be saved, and that was said
     private int _viewingEpoch;      // what was observed in an earlier one is not sent any more
     private bool _changingConsent;
     private bool _policyDue;
@@ -107,7 +109,7 @@ public sealed partial class JellyfinService
     {
         StopWatching();
         if (_viewing is { Writable: true } && !isPrivate())
-            (_watching, _checking, _checkedAt) = (playback.Stream, false, long.MinValue / 2);
+            (_watching, _checking, _checkedAt, _unsaved) = (playback.Stream, false, long.MinValue / 2, false);
     }
 
     /// <summary>The playhead moved. Cheap enough to call for every frame.</summary>
@@ -234,8 +236,15 @@ public sealed partial class JellyfinService
         }
         else if (reply.Error is { } error)
         {
-            Notice = error;
-            if (_watching == sample.Stream)
+            bool watched = _watching == sample.Stream;
+            bool goesOn = !stopped && Observed(reply) is { Watching: true };
+            if (!goesOn || !watched || !_unsaved)
+                Notice = error; // once, not at every attempt
+            if (watched)
+                _unsaved = goesOn;
+            if (goesOn)
+                CatchUp(sample);
+            else if (watched)
                 (_watching, _last) = (null, null); // the core has let go of the stream too
         }
         else if (Observed(reply) is { Reported: false })
@@ -244,13 +253,21 @@ public sealed partial class JellyfinService
         }
         else if (!stopped)
         {
-            if (_last is { } last && last.Stream == sample.Stream && last.Playing != sample.Playing)
-                Checkpoint(last); // paused while the request was running: no later one would say so
+            if (_watching == sample.Stream && Observed(reply) is { Saved: true })
+                _unsaved = false;
+            CatchUp(sample);
             return;
         }
         ViewingChanged?.Invoke();
         if (stopped)
             await StoppedAsync(session);
+    }
+
+    /// <summary>Paused while the request was running: no later one would say so.</summary>
+    private void CatchUp(Sample sample)
+    {
+        if (_last is { } last && last.Stream == sample.Stream && last.Playing != sample.Playing)
+            Checkpoint(last);
     }
 
     private async Task StoppedAsync(Session session)
@@ -274,6 +291,8 @@ public sealed partial class JellyfinService
 
     private static JellyfinObserveReply? Observed(JellyfinReply reply)
     {
+        if (reply.Body.ValueKind != JsonValueKind.Object)
+            return null; // the request failed on the way, the core said nothing
         try
         {
             return Decode(reply, JellyfinContract.Default.JellyfinObserveReply);
