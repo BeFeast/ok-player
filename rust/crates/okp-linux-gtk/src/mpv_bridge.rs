@@ -5,7 +5,9 @@ use crate::video_redraw::{
 };
 #[cfg(target_os = "linux")]
 use gtk::glib::translate::ToGlibPtr;
+use okp_core::network_wait::{NetworkWaitFacts, buffering_label};
 use okp_core::playback_failure::PlaybackFailureDiagnostic;
+use okp_mpv::PlaybackDiagnostics;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2107,6 +2109,15 @@ pub(crate) fn connect_state_poll(
         enforce_hwdec_policy(&state, playback);
         run_presentation_exercise(&state, playback);
         let playback = presented_playback(&state.borrow(), playback);
+        {
+            let mut state = state.borrow_mut();
+            let engine = state
+                .mpv
+                .as_ref()
+                .map(|mpv| mpv.observed_playback_diagnostics())
+                .unwrap_or_default();
+            follow_network_wait(&mut state, playback, &engine, Instant::now());
+        }
         let has_media = has_loaded_media(&state);
         // The window belongs to the idle surface again the moment the media that resized it
         // is gone, so give back the geometry that media borrowed (#716). This runs on the
@@ -2702,6 +2713,31 @@ pub(crate) fn bring_player_forward(
     }
 }
 
+/// Follow whether playback waits for the network, once a poll, for the cue over the canvas.
+fn follow_network_wait(
+    state: &mut PlayerState,
+    playback: Option<PlaybackState>,
+    engine: &PlaybackDiagnostics,
+    now: Instant,
+) {
+    let facts = NetworkWaitFacts {
+        opening: state.media_load_state == network_media::MediaLoadState::Loading,
+        playing: state.media_load_state == network_media::MediaLoadState::Playing
+            && playback.is_some_and(|playback| !playback.paused),
+        // A video from the replay cache keeps its address but plays from disk.
+        remote: state.current_url.is_some() && state.replay_engine_path.is_none(),
+        refilling: engine.paused_for_cache,
+        stalled: engine.seeking || engine.core_idle,
+    };
+    let refilled = engine
+        .cache_buffering_state
+        .filter(|_| engine.paused_for_cache);
+    state.buffering_line = state
+        .network_wait
+        .observe(facts, now)
+        .then(|| buffering_label(refilled));
+}
+
 /// The layers over the canvas for the surface that owns the window right now.
 pub(crate) fn current_canvas_layers(
     state: &Rc<RefCell<PlayerState>>,
@@ -2716,10 +2752,11 @@ pub(crate) fn current_canvas_layers(
         song: current_audio_path(state).is_some(),
         load_state: state.borrow().media_load_state,
         paused: playback.is_some_and(|playback| playback.paused),
+        buffering: state.borrow().buffering_line.is_some(),
     })
 }
 
-/// Show the paused, loading, or recovery cue over the canvas. Raw engine detail stays
+/// Show the paused, loading, buffering, or recovery cue over the canvas. Raw engine detail stays
 /// behind the error card's explicit Copy details action.
 fn update_media_state_surface(
     state: &Rc<RefCell<PlayerState>>,
@@ -2733,7 +2770,8 @@ fn update_media_state_surface(
         let loading_text = (state.media_load_state == network_media::MediaLoadState::Loading
             && state.current_url.is_some())
         .then(|| state.url_resolver.open_progress_label())
-        .flatten();
+        .flatten()
+        .or_else(|| state.buffering_line.clone());
         (
             state.retry_load_source.is_some(),
             loading_text,
@@ -3728,5 +3766,148 @@ mod embed_parent_commit_tests {
         assert!(!event_needs_embed_parent_commit(&MpvEvent::FileLoaded {
             video_dimensions: None,
         }));
+    }
+}
+
+#[cfg(test)]
+mod network_wait_tests {
+    use super::*;
+    use crate::tests::{on_gtk_thread, settle_main_loop};
+
+    fn streaming() -> PlayerState {
+        PlayerState {
+            current_url: Some("https://example.com/film.mkv".to_owned()),
+            media_load_state: network_media::MediaLoadState::Playing,
+            ..PlayerState::default()
+        }
+    }
+
+    fn unpaused() -> Option<PlaybackState> {
+        Some(PlaybackState::default())
+    }
+
+    fn paused() -> Option<PlaybackState> {
+        Some(PlaybackState {
+            paused: true,
+            ..PlaybackState::default()
+        })
+    }
+
+    fn refilling() -> PlaybackDiagnostics {
+        PlaybackDiagnostics {
+            core_idle: true,
+            paused_for_cache: true,
+            cache_buffering_state: Some(45),
+            ..PlaybackDiagnostics::default()
+        }
+    }
+
+    /// A remote seek: libmpv's last refill is over, but it still reports how full it got.
+    fn seeking() -> PlaybackDiagnostics {
+        PlaybackDiagnostics {
+            core_idle: true,
+            seeking: true,
+            cache_buffering_state: Some(100),
+            ..PlaybackDiagnostics::default()
+        }
+    }
+
+    #[test]
+    fn a_second_of_waiting_names_the_wait_only_for_a_stream_that_should_play() {
+        let line = |mut state: PlayerState, playback, engine: PlaybackDiagnostics| {
+            let start = Instant::now();
+            for poll in 0..=5 {
+                let now = start + Duration::from_millis(200) * poll;
+                follow_network_wait(&mut state, playback, &engine, now);
+            }
+            state.buffering_line
+        };
+        assert_eq!(
+            line(streaming(), unpaused(), refilling()).as_deref(),
+            Some("Buffering 45%")
+        );
+        assert_eq!(
+            line(streaming(), unpaused(), seeking()).as_deref(),
+            Some("Buffering…")
+        );
+        assert_eq!(
+            line(streaming(), unpaused(), PlaybackDiagnostics::default()),
+            None
+        );
+        assert_eq!(line(streaming(), paused(), refilling()), None);
+        let cached = PlayerState {
+            replay_engine_path: Some(PathBuf::from("/cache/film.mkv")),
+            ..streaming()
+        };
+        assert_eq!(line(cached, unpaused(), seeking()), None);
+        let failed = PlayerState {
+            media_load_state: network_media::MediaLoadState::Failed,
+            ..streaming()
+        };
+        assert_eq!(line(failed, unpaused(), seeking()), None);
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_film_that_waits_for_the_network_says_so_on_the_canvas() {
+        on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                history: history::HistoryStore::open_test(root.path().join("history.json")),
+                ..streaming()
+            }));
+            let window = gtk::ApplicationWindow::builder()
+                .default_width(1000)
+                .default_height(700)
+                .build();
+            let toast = Rc::new(StatusToast::new());
+            let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+            let cues = MediaStateOverlay::new(&window, Rc::clone(&state), toast);
+            let canvas = gtk::Overlay::new();
+            canvas.set_child(Some(&gtk::DrawingArea::new()));
+            canvas.add_overlay(surface.widget());
+            canvas.add_overlay(cues.widget());
+            window.set_child(Some(&canvas));
+            window.present();
+            surface.set_has_media(true);
+
+            let start = Instant::now();
+            // What a poll `at` milliseconds after the first leaves on the canvas.
+            let poll = |at: u64, playback, engine: PlaybackDiagnostics| {
+                follow_network_wait(
+                    &mut state.borrow_mut(),
+                    playback,
+                    &engine,
+                    start + Duration::from_millis(at),
+                );
+                let layers = current_canvas_layers(&state, &surface, false, true, playback);
+                update_media_state_surface(&state, layers, &cues);
+                settle_main_loop(20);
+                assert!(!cues.revealer.can_target(), "a press must reach the film");
+                cues.stack
+                    .visible_child_name()
+                    .filter(|_| cues.revealer.reveals_child())
+                    .map(|page| match page.as_str() {
+                        "loading" => cues.loading_label.text().to_string(),
+                        page => page.to_owned(),
+                    })
+            };
+            assert_eq!(poll(0, unpaused(), refilling()), None);
+            assert_eq!(
+                poll(200, unpaused(), refilling()).as_deref(),
+                Some("Buffering 45%")
+            );
+            assert!(cues.spinner.is_mapped() && cues.spinner.is_spinning());
+            assert_eq!(poll(400, paused(), refilling()).as_deref(), Some("paused"));
+            assert_eq!(poll(600, unpaused(), refilling()), None);
+            assert_eq!(
+                poll(800, unpaused(), refilling()).as_deref(),
+                Some("Buffering 45%")
+            );
+            let running = PlaybackDiagnostics::default();
+            assert_eq!(poll(1000, unpaused(), running), None);
+            window.destroy();
+        });
     }
 }

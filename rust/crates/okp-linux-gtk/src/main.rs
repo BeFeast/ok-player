@@ -494,6 +494,9 @@ struct PlayerState {
     /// loading, buffering, and error surfaces read from. Pure core (see
     /// [`okp_core::network_media`]); the shell only transitions and renders it.
     media_load_state: network_media::MediaLoadState,
+    network_wait: okp_core::network_wait::NetworkWait,
+    /// What the canvas says while playback waits for the network.
+    buffering_line: Option<String>,
     /// Successful URL load for this source generation, retained across error/stop.
     url_history_load_confirmed: bool,
     /// Portable mute/restore memory shared by the OSC button and keyboard path.
@@ -1566,11 +1569,12 @@ impl EmptySurface {
 }
 
 /// Canonical in-canvas playback state surface. The shared core owns the load
-/// state; this widget only projects paused, loading, and failed presentations.
+/// state; this widget only projects paused, loading, buffering, and failed presentations.
 #[derive(Clone)]
 struct MediaStateOverlay {
     revealer: gtk::Revealer,
     stack: gtk::Stack,
+    loading: gtk::Box,
     spinner: gtk::Spinner,
     loading_label: gtk::Label,
     retry_button: gtk::Button,
@@ -1778,6 +1782,7 @@ impl MediaStateOverlay {
         Self {
             revealer,
             stack,
+            loading,
             spinner,
             loading_label,
             retry_button,
@@ -1804,11 +1809,11 @@ impl MediaStateOverlay {
     ) {
         let state = layers.cue.map(|cue| match cue {
             CanvasCue::Failed => "error",
-            CanvasCue::Loading => "loading",
+            CanvasCue::Loading | CanvasCue::Buffering => "loading",
             CanvasCue::Paused => "paused",
         });
 
-        if state != Some("loading")
+        if layers.cue != Some(CanvasCue::Loading)
             && let Some(pending) = self.loading_reveal.borrow_mut().take()
         {
             pending.remove();
@@ -1827,7 +1832,7 @@ impl MediaStateOverlay {
             self.revealer.set_valign(align);
             self.revealer.set_sensitive(is_error);
             self.revealer.set_can_target(is_error);
-            if state == "loading" && !self.revealer.reveals_child() {
+            if layers.cue == Some(CanvasCue::Loading) && !self.revealer.reveals_child() {
                 // Reveal after the delay unless the load is over by then.
                 if self.loading_reveal.borrow().is_none() {
                     let revealer = self.revealer.clone();
@@ -1860,6 +1865,15 @@ impl MediaStateOverlay {
                 self.error_body.set_text(&failure.message);
             }
             if state == "loading" {
+                // A wait in the middle of a film has a picture behind it: the ring of the load
+                // goes on in the capsule of the paused cue.
+                if layers.cue == Some(CanvasCue::Buffering) {
+                    self.loading.add_css_class("okp-paused-cue");
+                    self.loading_label.remove_css_class("okp-loading-label");
+                } else {
+                    self.loading.remove_css_class("okp-paused-cue");
+                    self.loading_label.add_css_class("okp-loading-label");
+                }
                 self.loading_label
                     .set_text(loading_text.unwrap_or("Loading"));
                 self.spinner.start();
