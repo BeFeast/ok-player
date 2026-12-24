@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for sharded macOS 2x verification planning, execution, and aggregation."""
 from contextlib import redirect_stdout
+import ctypes
 import functools
 import hashlib
 import http.client
@@ -2176,6 +2177,15 @@ esac
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn(words, result.stdout + result.stderr)
                     self.assertFalse(any("--product" in call for call in calls), "nothing is linked")
+
+    @unittest.skipUnless(sys.platform == "linux", "asks Linux for a parent that collects nobody")
+    def test_a_killed_stage_that_nobody_collects_has_ended(self):
+        # As in a container whose first process does not collect what its children leave behind.
+        ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+        self.addCleanup(ctypes.CDLL(None).prctl, 36, 0, 0, 0, 0)
+        result, _ = self.calls("build-macos-preview.sh", stages=("library", "shell"), LIBRARY="killed")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("library ended with killed", result.stdout + result.stderr)
 
     def test_a_single_stage_needs_the_folder_the_stages_share(self):
         self.assertNotEqual(self.calls("build-macos-preview.sh", "shell", OKP_MACOS_WORK="")[0].returncode, 0)
