@@ -231,6 +231,7 @@ class Queue(Bench):
             options = dict(zip(arguments[1:], arguments[2:]))
             self.assertEqual(arguments[0], "run")
             self.assertEqual(options["--project"], "ok-player")
+            self.assertEqual(options["--needs"], "disposable")
             self.assertEqual(options["--source-rev"], HEAD)
             self.assertEqual(arguments[arguments.index("--"):],
                              ["--", "bash", "scripts/ci-rust-queue-task.sh", task,

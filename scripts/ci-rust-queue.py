@@ -66,7 +66,10 @@ def client_environment():
 
 def start(task, sha, directory):
     label = f"ci-{os.environ.get('GITHUB_RUN_ID', 'manual')}-{task}"
+    # No permanent machine of the queue has the whole list of programs, and nothing may be
+    # installed there.
     command = ["build-slot", "run", "--project", "ok-player", "--label", label,
+               "--needs", "disposable",
                "--source-git", ".", "--source-rev", sha,
                "--wait-minutes", str(WAIT_MINUTES), "--timeout-minutes", str(RUN_MINUTES),
                "--receipt", str(directory / f"{task}.json"),
