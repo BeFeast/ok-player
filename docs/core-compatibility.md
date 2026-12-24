@@ -138,11 +138,6 @@ behaves identically on both sides.
   `<premiered>`/`<aired>` year prefix is the first four characters (C# slices UTF-16 units,
   Rust chars) — identical for any digit prefix.
 
-## MpvConfText → `okp_core::mpv_conf_text`
-
-- **Shapes only.** `Parse(string?)` → `parse(Option<&str>)`; the `MpvOption` readonly record
-  struct → a plain struct. Parsing and serialisation behave identically.
-
 ## LaunchArgs → `okp_core::launch_args`
 
 - **Return shape.** C# returns a tuple whose `int?` Sub/Audio use `-1` as "explicit off"; the
@@ -290,13 +285,6 @@ the file's own chapters and on the seek timeline.
   remaining Windows-leads gap. Existing chapter navigation, hover preview, thumbnails, and
   timeline chapter ticks are unchanged — bookmarks render in their own panel section and on a
   separate timeline rail (the bottom edge, away from the chapters' top rail).
-
-## TrackTags → `okp_core::track_tags`
-
-- **Shapes only.** Nullable strings → `Option<&str>` in, `Option<String>` out. The `" - "`
-  split point is a byte offset where C# uses a UTF-16 index, but both guards ("at least one
-  character before and after the separator") are positional, so behavior is identical for all
-  inputs.
 
 ## NetworkPath → `okp_core::network_path`
 
