@@ -43,6 +43,7 @@ class Jellyfin(tv.Jellyfin):
 
 class Film(tv.Server):
     """A small film, which the emulator's processor decodes. The TV gets its HEVC picture as it is.
+    The playlist names a text subtitle, which the app has no use for yet.
     With `mislabelled` the server's library calls the sound AAC, and it is AC-3, which no
     emulator plays: Media3 then shows the picture without a sound and without an error."""
 
@@ -70,7 +71,12 @@ class Film(tv.Server):
     def master(self, query, raw):
         self.asked.append(self.copies(query))
         text = super().master(query, raw).replace("hvc1.2.4.L120.B0", "hvc1.1.6.L63.B0").replace("1920x1080", "640x360")
-        return text.replace("mp4a.40.2", "ac-3") if self.mislabelled and self.copies(query) else text
+        if self.mislabelled:
+            return text.replace("mp4a.40.2", "ac-3") if self.copies(query) else text
+        # Jellyfin lists a text subtitle of the film like this.
+        subtitle = ('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,'
+                    f'URI="{tv.fake.hover.EDITION}/Subtitles/2/subtitles.m3u8?SegmentLength=30",LANGUAGE="eng"\n')
+        return text.replace("#EXTM3U\n", "#EXTM3U\n" + subtitle, 1).replace(",FRAME-RATE=24", ',FRAME-RATE=24,SUBTITLES="subs"')
 
     def start(self, number, copy, ext, query):
         super().start(number, copy, ext, {**query, "AudioCodec": "ac3"} if copy and self.mislabelled else query)

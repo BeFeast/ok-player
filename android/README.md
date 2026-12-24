@@ -69,6 +69,7 @@ and there are no subtitles yet.
 
 ## Changes
 
+- **0.1.2** (3): films with text subtitles start. They play without the subtitles.
 - **0.1.1** (2): films are copied where the TV plays them, and open at the resume point. The
   player accepts only signed requests from a phone, so the iPhone app must be one that signs.
 - **0.1.0** (1): the first version.
@@ -93,7 +94,7 @@ keystore and a file with its password. An update must have the same key.
 ## Check
 
 `verify-remote.py` runs the whole way on a TV emulator: sign-in with the arrows, pairing, play
-from a closed app with and without the permission, transport, a copied film, one whose sound
+from a closed app with and without the permission, transport, a copied film with a text subtitle, one whose sound
 the TV cannot play, a reboot, and the switch. Every request of its phone is signed. The
 steps on the TV are in `tvtest/`. The emulator's core is built with the feature
 `loopback-fixtures`, which keeps a sign-in at the synthetic server; a release has it not.
