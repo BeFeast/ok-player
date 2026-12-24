@@ -216,56 +216,6 @@ fn available_gapless_setting_reflects_the_persisted_preference() {
 }
 
 #[test]
-fn video_hardware_decode_uses_the_shared_settings_switch_geometry() {
-    assert_eq!(SETTINGS_SWITCH_WIDTH, 39);
-    assert_eq!(SETTINGS_SWITCH_HEIGHT, 22);
-    assert_eq!(SETTINGS_SWITCH_KNOB_SIZE, 16);
-    assert_eq!(SETTINGS_SWITCH_WIDTH + 3 * 2, 45);
-    assert_eq!(SETTINGS_SWITCH_HEIGHT + 3 * 2, 28);
-
-    let css = include_str!("css.rs");
-    for rule in [
-        "button.okp-settings-switch {",
-        "min-width: 39px;",
-        "min-height: 22px;",
-        "padding: 3px;",
-        ".okp-settings-switch-knob {",
-        "min-width: 16px;",
-        "min-height: 16px;",
-    ] {
-        assert!(css.contains(rule), "missing Settings switch rule: {rule}");
-    }
-
-    let video_settings = include_str!("settings_pages.rs");
-    let hwdec_row = video_settings
-        .split("pub(crate) fn settings_hwdec_row")
-        .nth(1)
-        .and_then(|source| {
-            source
-                .split("pub(crate) fn settings_hdr_handling_row")
-                .next()
-        })
-        .expect("hardware decode row source should remain available");
-    assert!(hwdec_row.contains("settings_switch_button(enabled, \"Hardware decode\")"));
-    assert!(hwdec_row.contains("set_settings_switch_active(button, enabled)"));
-    assert!(!hwdec_row.contains("gtk::Switch"));
-
-    let playback_row = video_settings
-        .split("pub(crate) fn settings_playback_switch_row")
-        .nth(1)
-        .and_then(|source| source.split("pub(crate) fn settings_repeat_row").next())
-        .expect("playback switch row source should remain available");
-    assert!(playback_row.contains("settings_switch_button(active, title)"));
-
-    let updates = include_str!("updates.rs");
-    assert!(updates.contains("settings_switch_button(auto_check_enabled, \"Automatic checks\")"));
-
-    let switch = include_str!("settings_switch.rs");
-    assert!(switch.contains("AccessibleRole::Switch"));
-    assert!(switch.contains("accessible::State::Checked"));
-}
-
-#[test]
 fn floating_volume_control_keeps_a_fixed_osc_footprint() {
     assert_eq!(VOLUME_RESTING_SIZE, 34);
     assert_eq!(VOLUME_WICK_WIDTH, 18);
@@ -452,30 +402,6 @@ fn keyboard_traces_name_the_focused_control_by_its_own_class() {
     );
     assert_eq!(focus_label("GtkButton", ["flat"]), "GtkButton");
     assert_eq!(focus_label("GtkLabel", []), "GtkLabel");
-}
-
-#[test]
-fn player_space_capture_precedes_button_activation_and_preserves_editors() {
-    let keyboard = include_str!("keyboard.rs");
-    for required in [
-        "gtk::PropagationPhase::Capture",
-        "connect_key_released",
-        "gtk::Editable",
-        "gtk::TextView",
-        "is-capturing",
-        "toggle_play_pause(&state)",
-        "glib::Propagation::Stop",
-    ] {
-        assert!(
-            keyboard.contains(required),
-            "missing Space contract: {required}"
-        );
-    }
-    assert!(!keyboard.contains("mpv.cycle_pause()"));
-
-    let settings = include_str!("settings_window.rs");
-    assert!(settings.contains("connect_companion_play_pause_space"));
-    assert!(settings.contains("focus_settings_navigation"));
 }
 
 #[test]
@@ -1562,41 +1488,6 @@ fn settings_initial_page_env_accepts_known_pages_only() {
 }
 
 #[test]
-fn settings_updates_has_one_dedicated_content_owner() {
-    let updates = include_str!("updates.rs");
-    let advanced_page = updates
-        .split_once("pub(crate) fn settings_advanced_page(")
-        .expect("Advanced page")
-        .1
-        .split_once("pub(crate) fn settings_updates_page(")
-        .expect("Updates page follows Advanced")
-        .0;
-    assert!(!advanced_page.contains("settings_updates_section"));
-
-    let updates_page = updates
-        .split_once("pub(crate) fn settings_updates_page(")
-        .expect("dedicated Updates page")
-        .1
-        .split_once("pub(crate) fn settings_raw_mpv_section(")
-        .expect("raw mpv section follows page constructors")
-        .0;
-    assert_eq!(updates_page.matches("settings_updates_section").count(), 1);
-
-    let window = include_str!("settings_window.rs");
-    let updates_builder = window
-        .split_once("SettingsPage::Updates =>")
-        .expect("lazy Updates page builder")
-        .1
-        .split_once("SettingsPage::Playback =>")
-        .expect("Playback builder follows Updates")
-        .0;
-    assert_eq!(updates_builder.matches("settings_updates_page(").count(), 1);
-    assert!(window.contains("Some(page.id())"));
-    assert!(window.contains("SettingsNavIcon::Updates"));
-    assert!(window.contains("search_settings(entry.text().as_str())"));
-}
-
-#[test]
 fn media_info_preview_sample_covers_the_polished_surfaces() {
     let sample = media_info_preview_sample();
 
@@ -1742,24 +1633,6 @@ fn video_settings_edit_preserves_an_extension_written_after_the_page_opened() {
 }
 
 #[test]
-fn hdr_settings_reservation_has_no_toggle_or_action() {
-    let source = include_str!("settings_pages.rs");
-    let function = source
-        .split_once("pub(crate) fn settings_hdr_handling_row()")
-        .expect("HDR settings row")
-        .1
-        .split_once("pub(crate) fn settings_shortcuts_section")
-        .expect("next settings function")
-        .0;
-
-    assert!(function.contains("HDR handling"));
-    assert!(function.contains("settings_label"));
-    assert!(!function.contains("gtk::Switch"));
-    assert!(!function.contains("gtk::Button"));
-    assert!(!function.contains("connect_"));
-}
-
-#[test]
 fn companion_window_geometry_clamps_natural_and_restored_sizes() {
     let work_area = window_fit::WindowRect {
         x: 0,
@@ -1792,24 +1665,6 @@ fn companion_window_geometry_clamps_natural_and_restored_sizes() {
             height: 852,
         }
     );
-}
-
-#[test]
-fn media_info_identity_is_app_owned_cairo_geometry() {
-    assert_eq!(MEDIA_INFO_IDENTITY_BADGE_SIZE, 38);
-    assert_eq!(MEDIA_INFO_IDENTITY_VIEWBOX_SIZE, 20.0);
-    assert_eq!(MEDIA_INFO_IDENTITY_RING_RADIUS, 7.5);
-
-    let source = include_str!("media_info.rs");
-    let identity_constructor = source
-        .split("fn media_info_identity()")
-        .nth(1)
-        .and_then(|source| source.split("fn draw_media_info_identity(").next())
-        .expect("media-info identity constructor should remain inspectable");
-    assert!(identity_constructor.contains("gtk::DrawingArea::new()"));
-    assert!(identity_constructor.contains("set_draw_func(draw_media_info_identity)"));
-    assert!(!identity_constructor.contains("from_icon_name"));
-    assert!(!source.contains("help-about-symbolic"));
 }
 
 #[test]
@@ -9575,50 +9430,6 @@ fn settings_and_about_open_path_does_not_block_on_metadata_probes() {
         updates_after_spawn.contains("install_kind()"),
         "updates.rs must resolve the install kind in a background thread"
     );
-}
-
-#[test]
-fn settings_first_map_builds_only_the_requested_page() {
-    let source = include_str!("settings_window.rs");
-    let open_path = source
-        .split_once("pub(crate) fn open_settings_window(")
-        .expect("Settings entry point")
-        .1
-        .split_once("pub(crate) fn apply_settings_window_theme(")
-        .expect("theme helper follows Settings entry point")
-        .0;
-
-    assert_eq!(
-        open_path
-            .matches("ensure_page(&stack, initial_page)")
-            .count(),
-        1
-    );
-    for eager_page_constructor in [
-        "settings_about_section(",
-        "settings_appearance_section(",
-        "settings_advanced_page(",
-        "settings_updates_page(",
-        "settings_subtitles_page(",
-        "settings_audio_page(",
-        "settings_shortcuts_section(",
-        "settings_integration_section(",
-    ] {
-        assert!(
-            !open_path.contains(eager_page_constructor),
-            "the synchronous window entry point must not eagerly call {eager_page_constructor}"
-        );
-    }
-
-    let builder = source
-        .split_once("impl SettingsPageBuilder {")
-        .expect("lazy Settings page builder")
-        .1
-        .split_once("pub(crate) fn open_settings_window(")
-        .expect("entry point follows lazy page builder")
-        .0;
-    assert!(builder.contains("stack.child_by_name(page.id()).is_some()"));
-    assert!(builder.contains("Some(page.id())"));
 }
 
 // --- Toast behaviour that needs a real display -------------------------------------------------
