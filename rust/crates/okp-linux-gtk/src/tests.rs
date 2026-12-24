@@ -8,6 +8,7 @@ mod first_minutes;
 mod history_in_place;
 mod home_scroll;
 mod karaoke;
+mod queue_resume;
 mod resting_pointer;
 mod seek_hover_storyboard;
 mod stream_refusal;
@@ -5740,6 +5741,7 @@ fn load_launch_args_uses_explicit_playlist_for_multiple_items() {
         playlists: Vec::new(),
         subtitles: Vec::new(),
         directives: LaunchDirectives::default(),
+        explicit: true,
     };
 
     assert!(load_launch_args(&state, &launch));

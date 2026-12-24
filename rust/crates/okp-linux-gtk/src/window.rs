@@ -19,6 +19,7 @@ pub(crate) fn parse_launch_args_from_cwd(
         .collect::<Vec<_>>();
     let parsed = launch_args::parse(&utf8_args);
     let mut launch = LaunchArgs {
+        explicit: !args.is_empty(),
         directives: LaunchDirectives {
             resume_seconds: parsed.resume_seconds,
             subtitle: parsed.sub,
@@ -189,6 +190,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
         set_private_session(&mut state.borrow_mut(), true);
     }
+    let explicit_launch = match &launch {
+        CommandLineLaunch::Args(launch_args) => launch_args.explicit,
+        CommandLineLaunch::Link(_) => true,
+    };
+    crate::queue_resume::begin_queue_resume(&state, explicit_launch);
     apply_playback_settings_defaults(&state);
     let auto_check_updates = state.borrow().settings.auto_check_updates()
         && env::var_os("OKP_SKIP_UPDATE_CHECK").is_none();
@@ -1781,6 +1787,9 @@ pub(crate) fn deliver_launch_request(
     if let LaunchRequest::Link(link) = &mut request {
         link.arrive(&state.borrow());
     }
+    // Another program asked for something, so the queue of the last start stays away even if
+    // this request opens nothing in the end.
+    state.borrow_mut().queue_resume.cancel();
     let released = {
         let mut delivery = delivery.borrow_mut();
         // Closing the window detaches the engine before the process quits. A launch forwarded
@@ -1822,6 +1831,9 @@ fn apply_launch_request(
     match request {
         LaunchRequest::Args(launch_args) => {
             while_applying_launch(state, || apply_launch_args(state, &launch_args));
+            if !launch_args.explicit {
+                state.borrow_mut().queue_resume.player_ready();
+            }
             LaunchApply::Applied
         }
         LaunchRequest::Open(PlaylistItem::Local(path)) => {

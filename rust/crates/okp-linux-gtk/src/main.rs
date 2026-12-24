@@ -132,6 +132,7 @@ mod panels;
 mod playback;
 mod playlist_ops;
 mod presentation;
+mod queue_resume;
 mod remote_control;
 mod replay_cache;
 mod save_video;
@@ -399,6 +400,8 @@ struct PlayerState {
     /// Up Next: the session playlist, which also lists a local file's folder (#870) and reads
     /// a chooser or drop open's folders (#1031) off the UI thread (#895).
     playlist: SessionPlaylist,
+    /// Hands Up Next over from one start to the next (#993).
+    queue_resume: okp_session::queue_handoff::ShellQueueResume,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
     /// it, as it would have had the link opened it. Direct media URLs never enter (#849).
     replay_on_reach: HashSet<String>,
@@ -583,6 +586,9 @@ impl PendingAudioDeviceRestore {
 
 #[derive(Clone, Default)]
 struct LaunchArgs {
+    /// The command line named something, even if nothing in it could be opened. Such a start
+    /// never brings back the queue of the last one.
+    explicit: bool,
     items: Vec<PlaylistItem>,
     playlists: Vec<PathBuf>,
     subtitles: Vec<PathBuf>,

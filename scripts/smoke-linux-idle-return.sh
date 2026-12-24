@@ -264,6 +264,8 @@ launch_fixture() {
 
 launch_empty() {
   local log_name="$1"
+  # This start is about Home, not about the queue the last one left.
+  rm -f "$XDG_CONFIG_HOME/ok-player/queue-resume.json"
   setsid "$BINARY" >"$OUT_DIR/$log_name.log" 2>&1 &
   app_pid=$!
   app_pgid="$app_pid"

@@ -410,6 +410,8 @@ pub struct SessionPlaylist {
     url_titles: HashMap<String, String>,
     original_url: Option<String>,
     guest: bool,
+    /// The private session was switched while an open was being read.
+    guest_open: bool,
     /// The opening request and how many more candidates it can try if the
     /// first track turns out to be unavailable. Any queue edit ends this.
     initial_candidates: Option<(u64, usize)>,
@@ -472,6 +474,7 @@ impl SessionPlaylist {
             url_titles: HashMap::new(),
             original_url: None,
             guest: false,
+            guest_open: false,
             initial_candidates: None,
             active: None,
             next_job: 0,
@@ -530,6 +533,34 @@ impl SessionPlaylist {
             // A privacy change does not invalidate pending retry candidates.
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    /// Keep this queue out of the next start until something new is opened: it
+    /// was played in a private session, or a source in it was forgotten. For a
+    /// shell that opens the media itself.
+    pub fn keep_from_next_start(&mut self) {
+        self.set_guest(true);
+    }
+
+    /// Whether the next start may bring this queue back.
+    #[must_use]
+    pub fn is_kept_from_next_start(&self) -> bool {
+        self.guest
+    }
+
+    /// A shell that opens the media itself switched the private session. What
+    /// is queued by then stays private, and so does an open still being read.
+    pub fn private_session_changed(&mut self, private: bool) {
+        if private {
+            self.set_guest(true);
+        }
+        self.guest_open |= self.is_opening();
+    }
+
+    /// A shell that opens the media itself replaced the queue with a new one.
+    pub fn new_queue_opened(&mut self, private: bool) {
+        let across = std::mem::take(&mut self.guest_open);
+        self.set_guest(private || across);
     }
 
     /// A public retry can reuse a guest's folder read, but cannot inherit
@@ -1204,6 +1235,7 @@ impl SessionPlaylist {
     /// The media was closed: the playlist empties and any read stops.
     pub fn closed(&mut self) {
         self.guest = false;
+        self.guest_open = false;
         self.stop_reading();
         self.list.clear();
         self.original_url = None;

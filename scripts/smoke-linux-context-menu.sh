@@ -326,6 +326,8 @@ kill "$app_pid" 2>/dev/null || true
 wait "$app_pid" 2>/dev/null || true
 app_pid=""
 mv "$OUT_DIR/app.log" "$OUT_DIR/playback-app.log"
+# This start is about Home, not about the queue the last one left.
+rm -f "$XDG_CONFIG_HOME/ok-player/queue-resume.json"
 timeout 30s "$BINARY" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
 empty_window_id=""

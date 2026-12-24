@@ -1,6 +1,7 @@
 //! One normal quit, one subsequent launch. The caller owns private mode,
 //! resume preferences, explicit launch arguments and starting paused.
 use crate::jellyfin;
+use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem, RepeatMode};
 use crate::playlist_library::PlaylistSource;
 use crate::url_resolver::{self, UrlRoute};
@@ -617,6 +618,14 @@ pub struct Playback {
     /// Empty for natural order, otherwise a permutation of occurrence indices.
     #[serde(deserialize_with = "read_entries")]
     order: Vec<usize>,
+    /// The lane the queue played in. Only Music is written, so a shell without
+    /// lanes keeps writing the document it always wrote.
+    #[serde(default, skip_serializing_if = "is_video_lane")]
+    lane: MediaLane,
+}
+
+fn is_video_lane(lane: &MediaLane) -> bool {
+    *lane == MediaLane::Video
 }
 
 impl Playback {
@@ -828,8 +837,25 @@ impl ResumeQueue {
                 repeat: list.repeat(),
                 auto_advance: list.auto_advance(),
                 order: list.shuffled_order().unwrap_or_default().to_vec(),
+                lane: MediaLane::Video,
             }),
         })
+    }
+
+    /// Remember that the captured queue played in `lane`.
+    #[must_use]
+    pub fn in_lane(mut self, lane: MediaLane) -> Self {
+        if let Some(playback) = &mut self.playback {
+            playback.lane = lane;
+        }
+        self
+    }
+
+    /// The lane the queue played in.
+    pub fn lane(&self) -> MediaLane {
+        self.playback
+            .as_ref()
+            .map_or(MediaLane::Video, |playback| playback.lane)
     }
 
     /// Restore the visible rows and the actual traversal independently.
@@ -1215,6 +1241,23 @@ mod tests {
             fs::write(dir.path().join(STATE), doc.to_string()).unwrap();
             assert_eq!(take(dir.path()).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn the_music_lane_survives_and_a_film_queue_keeps_the_original_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.flac");
+        fs::write(&path, b"media").unwrap();
+        let list = Playlist::from_items(vec![PlaylistItem::Local(path)], None, false);
+        let queue = ResumeQueue::capture(&list, 5.0).unwrap();
+
+        save(dir.path(), &queue).unwrap();
+        assert_eq!(read_document(dir.path())["playback"].get("lane"), None);
+        assert_eq!(take(dir.path()).unwrap().unwrap().lane(), MediaLane::Video);
+
+        save(dir.path(), &queue.in_lane(MediaLane::Music)).unwrap();
+        assert_eq!(read_document(dir.path())["playback"]["lane"], "music");
+        assert_eq!(take(dir.path()).unwrap().unwrap().lane(), MediaLane::Music);
     }
 
     fn mixed(root: &Path, page: &str) -> Playlist {
@@ -1815,6 +1858,7 @@ mod tests {
                 repeat: RepeatMode::Off,
                 auto_advance: true,
                 order: Vec::new(),
+                lane: MediaLane::Video,
             }),
         };
         let rows = saved.unavailable_jellyfin_rows();

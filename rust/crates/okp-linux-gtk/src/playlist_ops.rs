@@ -571,6 +571,8 @@ fn follow_open(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem) {
     {
         let mut state = state.borrow_mut();
         state.playlist.followed_open(item, OpenOutcome::Opened);
+        let private = state.private_session;
+        state.playlist.new_queue_opened(private);
         let state = &mut *state;
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
     }
@@ -648,7 +650,9 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     // Only once the engine took the current source: a URL becomes the source as its resolve
     // starts, and a prefetch then would race that open. The resolver also waits for the
     // open's own `yt-dlp` to finish (`SessionUrlResolver::open_settled`).
+    // A queue brought back from the last start contacts no server before Play.
     let media_active = has_loaded_media_state(state)
+        && !state.history.awaiting_play()
         && state.media_load_state == network_media::MediaLoadState::Playing;
     let target = okp_session::queue_prefetch::queue_prefetch_target(
         media_active,
@@ -703,6 +707,10 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
             OpenOutcome::Refused
         };
         state.playlist.opened(open, outcome);
+        if new_media && loaded {
+            let private = state.private_session;
+            state.playlist.new_queue_opened(private);
+        }
         let state = &mut *state;
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
     }
@@ -1662,6 +1670,10 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
 /// or drop open, or the current file's folder, is being read, the decision waits for the read
 /// (#1031), and [`poll_playlist`] carries it out when it lands.
 pub(crate) fn advance_playlist_on_eof(state: &Rc<RefCell<PlayerState>>) -> bool {
+    // A restored item that ends before anyone pressed Play leads to nothing.
+    if state.borrow().history.awaiting_play() {
+        return false;
+    }
     state.borrow_mut().playlist.end_of_file();
     poll_playlist(state).played
 }
@@ -1809,6 +1821,8 @@ pub(crate) fn reset_storyboard_state(state: &mut PlayerState) {
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
 /// survives for that start to adopt (#1340); every other new source ends the prefetch.
 fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
+    // Whatever opens or closes wins over a queue that is still coming back.
+    state.queue_resume.cancel();
     state.resolved_playback.clear();
     match resolving {
         Some(url) => state.url_resolver.cancel_for_open(url),

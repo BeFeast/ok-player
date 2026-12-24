@@ -1,0 +1,349 @@
+//! Up Next across a stop and a new start (#993): the shell's own start, launch queue, engine and
+//! close code over one profile directory.
+
+use super::*;
+use crate::queue_resume::{
+    begin_queue_resume, forget_source, poll_queue_resume, save_queue_for_next_start,
+};
+use okp_core::media_lanes::MediaLane;
+
+/// Only a step that never happens uses this up.
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn tone(path: &Path, seconds: u32) {
+    const RATE: u32 = 8_000;
+    let data = vec![0_u8; (RATE * seconds * 2) as usize];
+    let mut bytes = Vec::with_capacity(44 + data.len());
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&RATE.to_le_bytes());
+    bytes.extend_from_slice(&(RATE * 2).to_le_bytes());
+    bytes.extend_from_slice(&2_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&data);
+    fs::write(path, bytes).expect("a sound file");
+}
+
+/// One run of the player.
+struct Run {
+    state: Rc<RefCell<PlayerState>>,
+    delivery: LaunchDeliveryGate,
+}
+
+impl Run {
+    fn start(root: &Path, args: &[&Path]) -> Self {
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.join("config/settings.json")),
+            history: history::HistoryStore::open_test(root.join("history.json")),
+            ..PlayerState::default()
+        }));
+        let args = args.iter().map(|arg| arg.as_os_str().to_owned()).collect();
+        let CommandLineLaunch::Args(launch) = command_line_launch(args, None, None) else {
+            panic!("not a link");
+        };
+        begin_queue_resume(&state, launch.explicit);
+        let delivery = Rc::new(RefCell::new(launch_args::LaunchDelivery::with_startup(
+            LaunchRequest::Args(launch),
+        )));
+        let run = Self { state, delivery };
+        mark_startup_window_mapped(&run.delivery, &run.state);
+        let silent = [("ao".to_owned(), "null".to_owned())];
+        let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+        mpv.start_event_pump();
+        run.state.borrow_mut().mpv = Some(mpv);
+        mark_startup_player_ready(&run.delivery, &run.state);
+        run
+    }
+
+    fn playback(&self) -> PlaybackState {
+        let state = self.state.borrow();
+        state.mpv.as_ref().unwrap().observed_playback_state()
+    }
+
+    fn position(&self) -> f64 {
+        self.playback().time_pos.unwrap_or(-1.0)
+    }
+
+    /// The part of the window's poll that needs no widgets.
+    fn poll(&self) {
+        poll_queue_resume(&self.state);
+        let loading =
+            self.state.borrow().media_load_state == network_media::MediaLoadState::Loading;
+        if loading && self.playback().duration.is_some() && self.playback().time_pos.is_some() {
+            self.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            history_media_loaded(&self.state);
+        }
+        refresh_history(&self.state);
+        poll_playlist(&self.state);
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            self.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn until_loaded(&self) {
+        self.until("the media loads", |run| {
+            run.state.borrow().media_load_state == network_media::MediaLoadState::Playing
+        });
+    }
+
+    /// Long enough for a saved queue to be read and to load, were there one.
+    fn stays_empty(&self) {
+        let deadline = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < deadline {
+            self.poll();
+            assert!(!has_loaded_media(&self.state));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(self.state.borrow().playlist.list().is_empty());
+    }
+
+    fn items(&self) -> Vec<PlaylistItem> {
+        self.state.borrow().playlist.list().items().to_vec()
+    }
+
+    fn index(&self) -> Option<usize> {
+        self.state.borrow().playlist.list().current_index()
+    }
+
+    /// What the window does when it closes, without the window.
+    fn stop(self) {
+        save_current_progress(&self.state);
+        if let Some(worker) = save_queue_for_next_start(&self.state) {
+            worker.join().unwrap();
+        }
+        let _ = self.state.borrow_mut().history.finish();
+        self.state.borrow_mut().mpv.take();
+    }
+}
+
+struct Folder {
+    root: tempfile::TempDir,
+    files: Vec<PathBuf>,
+}
+
+impl Folder {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::create_dir(root.path().join("media")).unwrap();
+        let files: Vec<_> = (0..5)
+            .map(|n| root.path().join(format!("media/track-{n}.wav")))
+            .collect();
+        for file in &files {
+            tone(file, 120);
+        }
+        Self { root, files }
+    }
+
+    fn item(&self, index: usize) -> PlaylistItem {
+        PlaylistItem::Local(self.files[index].clone())
+    }
+
+    fn start(&self) -> Run {
+        Run::start(self.root.path(), &[])
+    }
+
+    /// Plays tracks 0, 1, 2 from the second one.
+    fn playing(&self) -> Run {
+        let run = self.start();
+        assert!(play_list(
+            &run.state,
+            vec![self.item(0), self.item(1), self.item(2)]
+        ));
+        assert!(jump_playlist_index(&run.state, 1));
+        run.until_loaded();
+        run
+    }
+
+    fn document(&self) -> PathBuf {
+        self.root.path().join("config/queue-resume.json")
+    }
+}
+
+#[test]
+fn a_new_start_brings_back_the_edited_queue_paused_and_play_goes_on_from_there() {
+    let folder = Folder::new();
+    let run = folder.start();
+    // The first track is queued twice: the second occurrence plays.
+    let rows = [0, 1, 0, 2].map(|index| folder.item(index)).to_vec();
+    assert!(play_list(&run.state, rows));
+    assert!(jump_playlist_index(&run.state, 2));
+    for index in [4, 3] {
+        assert!(matches!(
+            queue_playlist_items(
+                &run.state,
+                vec![folder.item(index)],
+                QueueInsertMode::PlayNext
+            ),
+            QueueOutcome::Queued(1)
+        ));
+    }
+    run.until_loaded();
+    seek_absolute(&run.state, 77.0);
+    run.until("the track plays past 77 s", |run| run.position() > 77.0);
+    let (items, left) = (run.items(), run.position());
+    run.stop();
+    assert!(folder.document().exists());
+
+    let run = folder.start();
+    run.until_loaded();
+    assert_eq!(run.items(), items);
+    assert_eq!(run.index(), Some(2));
+    run.until("the place is back", |run| {
+        (left - 0.5..left + 5.0).contains(&run.position())
+    });
+    let place = run.position();
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        run.poll();
+        assert!(run.playback().paused, "it played on its own");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(run.position(), place);
+    assert!(run.state.borrow().history.awaiting_play());
+    assert!(!folder.document().exists(), "one quit, one start");
+
+    set_playback_paused(&run.state, false);
+    run.until("it goes on", |run| run.position() > place + 0.2);
+    assert!(!run.state.borrow().history.awaiting_play());
+    for index in [3, 4] {
+        assert!(navigate_playlist(&run.state, 1));
+        assert_eq!(
+            run.state.borrow().current_file.as_deref(),
+            Some(folder.files[index].as_path())
+        );
+    }
+}
+
+#[test]
+fn an_album_comes_back_in_the_music_lane() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let songs = vec![folder.item(0), folder.item(1)];
+    assert!(crate::music_lane::start_lane(
+        &run.state,
+        MediaLane::Music,
+        songs.clone(),
+        1,
+        30.0
+    ));
+    run.until("the song plays", |run| run.position() > 30.0);
+    run.until_loaded();
+    run.stop();
+
+    let run = folder.start();
+    run.until_loaded();
+    assert!(crate::music_lane::music_is_loaded(&run.state));
+    assert_eq!(
+        crate::music_lane::music_queue(&run.state.borrow()),
+        (songs, Some(1))
+    );
+    assert!(run.playback().paused);
+}
+
+#[test]
+fn a_start_with_something_to_open_never_gets_the_old_queue() {
+    let folder = Folder::new();
+    folder.playing().stop();
+    let run = Run::start(folder.root.path(), &[&folder.files[4]]);
+    run.until_loaded();
+    assert_eq!(
+        run.state.borrow().current_file.as_deref(),
+        Some(folder.files[4].as_path())
+    );
+    run.until("it plays", |run| !run.playback().paused);
+    assert!(!folder.document().exists());
+
+    // Naming a file the player cannot open is a start with something to open too.
+    run.stop();
+    assert!(folder.document().exists());
+    let notes = folder.root.path().join("notes.txt");
+    let run = Run::start(folder.root.path(), &[&notes]);
+    run.stays_empty();
+    assert!(!folder.document().exists());
+}
+
+#[test]
+fn a_file_another_program_sends_during_the_start_wins() {
+    let folder = Folder::new();
+    folder.playing().stop();
+    let run = folder.start();
+    deliver_launch_request(
+        &run.delivery,
+        &run.state,
+        LaunchRequest::Open(folder.item(4)),
+    );
+    run.until_loaded();
+    assert_eq!(
+        run.state.borrow().current_file.as_deref(),
+        Some(folder.files[4].as_path())
+    );
+    run.until("it plays", |run| !run.playback().paused);
+}
+
+#[test]
+fn closed_private_and_forgotten_media_do_not_come_back() {
+    type Leave = fn(&Run, &Folder);
+    let ways: [(&str, Leave); 5] = [
+        ("Close Media", |run, _| clear_loaded_media_state(&run.state)),
+        ("Private Session", |run, _| {
+            set_private_session(&mut run.state.borrow_mut(), true);
+        }),
+        ("a queue from a Private Session", |run, _| {
+            set_private_session(&mut run.state.borrow_mut(), true);
+            set_private_session(&mut run.state.borrow_mut(), false);
+        }),
+        ("Resume playback off", |run, _| {
+            run.state.borrow_mut().settings.set_resume_enabled(false);
+        }),
+        ("a row removed from History", |run, folder| {
+            forget_source(&mut run.state.borrow_mut(), &folder.item(2));
+        }),
+    ];
+    for (way, leave) in ways {
+        let folder = Folder::new();
+        let run = folder.playing();
+        leave(&run, &folder);
+        run.stop();
+        assert!(!folder.document().exists(), "{way}");
+        folder.start().stays_empty();
+    }
+}
+
+#[test]
+fn a_missing_current_file_is_not_replaced_by_another_one() {
+    let folder = Folder::new();
+    folder.playing().stop();
+    assert!(folder.document().exists());
+    fs::remove_file(&folder.files[1]).unwrap();
+    folder.start().stays_empty();
+}
+
+#[test]
+fn an_address_with_a_password_never_reaches_the_disk() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let secret = "http://viewer:secret@127.0.0.1:9/film.mp4";
+    assert!(matches!(
+        queue_playlist_items(
+            &run.state,
+            vec![PlaylistItem::Url(secret.to_owned())],
+            QueueInsertMode::Append
+        ),
+        QueueOutcome::Queued(1)
+    ));
+    run.stop();
+    assert!(!folder.document().exists());
+}

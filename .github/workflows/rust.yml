@@ -241,6 +241,8 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
           ./scripts/smoke-linux-resume-after-eof.sh
+      - name: Up Next comes back paused after the player is closed
+        run: ./scripts/smoke-linux-queue-resume.sh
       # Linux plays Up Next through the session playlist (#895): three files of one folder,
       # opened from the command line, must play in natural order through the real engine and
       # return to idle after the last.
