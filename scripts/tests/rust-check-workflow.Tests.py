@@ -103,7 +103,9 @@ class Concurrency(unittest.TestCase):
 
 
 # A job that may use the queue, and whose queue answered.
-QUEUE = {"env.RUST_QUEUE": "true", "steps.queue.outputs.ready": "true"}
+QUEUE = {"env.RUST_QUEUE": "true", "steps.queue.outputs.ready": "true",
+         "steps.queue-answer.outputs.done": "true"}
+NO_MACHINE = {**QUEUE, "steps.queue-answer.outputs.done": ""}
 
 
 class Steps(unittest.TestCase):
@@ -160,7 +162,8 @@ class Steps(unittest.TestCase):
         reused = pull("edited", **{"steps.source-evidence.outputs.reused": "true"})
         for item in STEPS[first:passed + 1]:
             self.assertTrue(runs_step(item, pull("opened"))
-                            or runs_step(item, pull("opened", **QUEUE)), item.get("name"))
+                            or runs_step(item, pull("opened", **QUEUE))
+                            or runs_step(item, pull("opened", **NO_MACHINE)), item.get("name"))
             self.assertFalse(runs_step(item, reused), item.get("name"))
             self.assertNotIn("continue-on-error", item)
 
@@ -246,9 +249,21 @@ class Where(unittest.TestCase):
 
     def test_queue_that_does_not_answer_leaves_the_work_to_the_container(self):
         for ready in ("", "false"):
-            names = self.names(**{**QUEUE, "steps.queue.outputs.ready": ready})
+            names = self.names(**{**NO_MACHINE, "steps.queue.outputs.ready": ready})
             self.assertEqual(names - self.names(), {"Build queue client"})
             self.assertEqual(self.names() - names, set())
+
+    def test_queue_without_a_machine_leaves_the_work_to_the_container(self):
+        more = ["Install Linux dependencies after the build queue had no machine",
+                "Restore Cargo dependencies and build outputs", "Clippy", "Test"]
+        self.assertEqual(self.names(**NO_MACHINE) - self.names(**QUEUE), set(more))
+        self.assertEqual(self.names(**QUEUE) - self.names(**NO_MACHINE), set())
+        # Only after the queue had its say.
+        names = [item.get("name") for item in STEPS]
+        order = ["Clippy and tests in the build queue", *more]
+        places = [names.index(name) for name in order]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual(step(order[0])["id"], "queue-answer")
 
 
 class Client(unittest.TestCase):

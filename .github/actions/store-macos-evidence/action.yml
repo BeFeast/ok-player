@@ -1,0 +1,79 @@
+name: Store the evidence of one part
+description: >-
+  Upload what a part of the macOS verification left behind, three times if need be. When
+  nothing arrives it sets OKP_EVIDENCE_LOST, and the job fails on that at its end.
+inputs:
+  part:
+    description: The part, or nothing when this Mac took none
+    required: true
+  outcome:
+    description: success when the part passed; anything else stores it as failed
+    required: true
+  passed:
+    description: Name of the artifact when the part passed, from claim-macos-part
+    required: true
+  failed:
+    description: Name of the artifact when it did not
+    required: true
+  suffix:
+    description: End of the name
+    required: true
+  path:
+    description: Folder with the evidence
+    required: true
+runs:
+  using: composite
+  steps:
+    # Artifact creation can time out on GitHub's side after the part has already
+    # verified everything (#1157). Retry only the upload, so a transient timeout does not
+    # discard finished verification or force a rerun. An upload that broke off can keep its
+    # name taken for good, so every try has its own; the aggregate counts them as one.
+    # A permanent failure still fails the job, and the aggregate keeps rejecting
+    # a missing, stale or incomplete part.
+    - name: Upload the evidence
+      id: upload_evidence
+      if: always() && inputs.part != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.outcome == 'success' && inputs.passed || inputs.failed }}-${{ inputs.suffix }}
+        path: ${{ inputs.path }}
+        if-no-files-found: warn
+        retention-days: 1
+
+    - name: Wait before retrying the evidence upload
+      if: always() && steps.upload_evidence.outcome == 'failure'
+      shell: bash
+      run: sleep 30
+
+    - name: Retry the evidence upload
+      id: upload_evidence_retry
+      if: always() && steps.upload_evidence.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.outcome == 'success' && inputs.passed || inputs.failed }}-u2-${{ inputs.suffix }}
+        path: ${{ inputs.path }}
+        if-no-files-found: warn
+        retention-days: 1
+
+    - name: Wait before the last evidence upload
+      if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
+      shell: bash
+      run: sleep 90
+
+    - name: Upload the evidence a last time
+      id: upload_evidence_last
+      if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.outcome == 'success' && inputs.passed || inputs.failed }}-u3-${{ inputs.suffix }}
+        path: ${{ inputs.path }}
+        if-no-files-found: warn
+        retention-days: 1
+
+    - name: Remember lost evidence
+      if: always() && steps.upload_evidence_last.outcome == 'failure'
+      shell: bash
+      run: echo "OKP_EVIDENCE_LOST=true" >> "$GITHUB_ENV"

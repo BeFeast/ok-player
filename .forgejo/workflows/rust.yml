@@ -304,6 +304,19 @@ jobs:
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/feeds-workflow.Tests.sh
 
+      # Clippy and the tests on the queue's machines. Says `done=true` when they gave an answer.
+      # When a task has no machine for five minutes, the steps below do the work in this
+      # container. Exit 75 and the word INFRASTRUCTURE mean that a machine was lost or did not
+      # end in time, and that nothing is known about the code.
+      - name: Clippy and tests in the build queue
+        id: queue-answer
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready == 'true'
+        run: ./scripts/ci-rust-queue-background.sh wait "$RUNNER_TEMP/rust-queue"
+
+      - name: Install Linux dependencies after the build queue had no machine
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready == 'true' && steps.queue-answer.outputs.done != 'true'
+        run: ./scripts/ci-linux-deps.sh
+
       # One cache entry per toolchain and lock file, written only by main. Keying on
       # the ref gave every pull request its own 2-3 GB entry, and compressing it after
       # the last smoke took over three minutes, long enough to push a green pull
@@ -312,7 +325,7 @@ jobs:
       # An entry without "deps" in its key is older and also holds the workspace crates;
       # it serves as a fallback until main writes a smaller one on that runner.
       - name: Restore Cargo dependencies and build outputs
-        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready != 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue-answer.outputs.done != 'true'
         id: cargo-cache
         uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -324,18 +337,12 @@ jobs:
           restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Clippy
-        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready != 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue-answer.outputs.done != 'true'
         run: ./scripts/ci-rust-check.sh clippy
 
       - name: Test
-        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready != 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue-answer.outputs.done != 'true'
         run: ./scripts/ci-rust-check.sh tests
-
-      # The same two commands on the queue's machines. Exit 75 and the word INFRASTRUCTURE
-      # mean that nothing is known about the code.
-      - name: Clippy and tests in the build queue
-        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready == 'true'
-        run: ./scripts/ci-rust-queue-background.sh wait "$RUNNER_TEMP/rust-queue"
 
       # An edit run looks for this step by name in the other runs of the head: it succeeds
       # only after every check of the source did, whatever the title and body say later.
