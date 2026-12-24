@@ -6,6 +6,7 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:media="using:Microsoft.UI.Xaml.Media"
+    xmlns:views="using:OkPlayer.App.Views"
     mc:Ignorable="d">
 
     <Window.SystemBackdrop>
@@ -950,6 +951,8 @@
                         </StackPanel>
                         <TextBlock x:Name="YouTubeAccountNote" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left"
                                    FontSize="12" Foreground="{ThemeResource OkAccentTextBrush}" Margin="0,8,0,0" />
+
+                        <views:KaraokeServiceSection Margin="0,30,0,0" />
 
                         <TextBlock Text="PRIVACY" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />

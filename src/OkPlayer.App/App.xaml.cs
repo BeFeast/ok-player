@@ -23,6 +23,15 @@ public partial class App : Application
     /// "Clear history" from Settings is reflected by the player's recents without a stale second copy.</summary>
     public static HistoryService History { get; } = new();
 
+    /// <summary>Karaoke, with the service that Settings names and the songs that History marks. The player gives it its
+    /// engine and closes it.</summary>
+    public static KaraokeSession Karaoke { get; } = new(
+        AppFolder(Environment.SpecialFolder.ApplicationData), AppFolder(Environment.SpecialFolder.LocalApplicationData),
+        FfmpegRunner.FindFile, Log.Warn);
+
+    private static string AppFolder(Environment.SpecialFolder folder) =>
+        System.IO.Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");
+
     /// <summary>The version this build reports about itself, together with whether that string is the
     /// complete package version (#694). The informational assembly version is stamped from the same
     /// csproj <c>&lt;Version&gt;</c> that <c>installer/build-velopack.ps1</c> packs, so it carries the
