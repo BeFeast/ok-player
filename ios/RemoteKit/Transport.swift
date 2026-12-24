@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 
 /// Where a player may answer: a Bonjour service that was just seen, or an address.
 public enum PlayerEndpoint: Hashable, Sendable {
@@ -27,6 +28,10 @@ public enum ConnectionFailure: Error, Equatable, Sendable {
     case localNetworkDenied
     /// The connection closed before a whole reply arrived.
     case closed
+    /// TLS opened, but with another certificate than the one this phone knows. Nothing was sent.
+    case otherCertificate
+    /// Something answered, but not with TLS. Nothing was sent.
+    case notSecure
 
     static func from(_ error: NWError, path: NWPath?) -> ConnectionFailure {
         if path?.unsatisfiedReason == .localNetworkDenied { return .localNetworkDenied }
@@ -35,6 +40,7 @@ public enum ConnectionFailure: Error, Equatable, Sendable {
         case .posix(.ETIMEDOUT): return .timedOut
         case .posix(.ECONNRESET), .posix(.EPIPE), .posix(.ENOTCONN): return .closed
         case .dns(let code): return isPolicyDenied(code) ? .localNetworkDenied : .nameNotFound
+        case .tls: return .notSecure
         default: return .unreachable
         }
     }
@@ -47,25 +53,91 @@ public struct HTTPReply: Sendable {
     public var response: HTTPResponse
     /// The address that answered, to remember for later.
     public var peer: PlayerAddress?
+    /// The certificate of this connection. Nil over plain HTTP.
+    public var fingerprint: Fingerprint?
 
-    public init(response: HTTPResponse, peer: PlayerAddress? = nil) {
+    public init(response: HTTPResponse, peer: PlayerAddress? = nil, fingerprint: Fingerprint? = nil) {
         self.response = response
         self.peer = peer
+        self.fingerprint = fingerprint
     }
 }
 
+/// Which certificate a connection may have.
+public enum Trust: Equatable, Sendable {
+    /// The first connection of a pairing, which tells the fingerprint.
+    case first
+    case only(Fingerprint)
+
+    func accepts(_ seen: Fingerprint) -> Bool {
+        switch self {
+        case .first: return true
+        case .only(let known): return seen == known
+        }
+    }
+}
+
+/// What the certificate check of one connection saw and answered. Errors are read from here,
+/// because the system reports a refused certificate like a damaged one.
+final class CertificateCheck: @unchecked Sendable {
+    private let trust: Trust
+    private let lock = NSLock()
+    private var record: (seen: Fingerprint, accepted: Bool)?
+
+    init(_ trust: Trust) { self.trust = trust }
+
+    func answer(certificate: Data?) -> Bool {
+        guard let seen = certificate.flatMap(Fingerprint.init(certificate:)) else { return false }
+        let accepted = trust.accepts(seen)
+        lock.withLock { record = (seen, accepted) }
+        return accepted
+    }
+
+    /// Nil until a certificate was checked and accepted. Without it nothing may be sent.
+    var fingerprint: Fingerprint? { lock.withLock { record.flatMap { $0.accepted ? $0.seen : nil } } }
+    var refused: Bool { lock.withLock { record?.accepted == false } }
+}
+
 public protocol Transport: Sendable {
+    /// Plain HTTP, as in version 1.
     func send(_ request: HTTPRequest, to endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int) async throws -> HTTPReply
+    /// HTTP inside TLS 1.3. `request` is made after the handshake, for the certificate of this very connection.
+    func sendSecurely(to endpoint: PlayerEndpoint, trust: Trust, timeout: TimeInterval, bodyLimit: Int,
+                      request: @escaping @Sendable (Fingerprint) throws -> HTTPRequest) async throws -> HTTPReply
 }
 
 /// HTTP over NWConnection. App Transport Security blocks cleartext URLSession
-/// requests to 100.64.0.0/10, and this is also where a pinned TLS key goes later.
+/// requests to 100.64.0.0/10, and has no place for a player's own certificate.
 public struct NetworkTransport: Transport {
     public init() {}
 
     public func send(_ request: HTTPRequest, to endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int) async throws -> HTTPReply {
-        let exchange = Exchange(bytes: try request.encoded(), endpoint: endpoint, timeout: timeout, bodyLimit: bodyLimit)
-        return try await exchange.run()
+        let bytes = try request.encoded()
+        return try await Exchange(check: nil, endpoint: endpoint, timeout: timeout, bodyLimit: bodyLimit) { _ in bytes }.run()
+    }
+
+    public func sendSecurely(to endpoint: PlayerEndpoint, trust: Trust, timeout: TimeInterval, bodyLimit: Int,
+                             request: @escaping @Sendable (Fingerprint) throws -> HTTPRequest) async throws -> HTTPReply {
+        try await Exchange(check: CertificateCheck(trust), endpoint: endpoint, timeout: timeout, bodyLimit: bodyLimit) { seen in
+            guard let seen else { throw ConnectionFailure.notSecure }
+            return try request(seen).encoded()
+        }.run()
+    }
+
+    /// TLS 1.3 only. Without tickets and resumption every connection shows its certificate. The name, the dates and
+    /// the issuer do not count: the certificate is the player's own, and the phone's clock may be wrong.
+    static func tls(_ check: CertificateCheck) -> NWProtocolTLS.Options {
+        let tls = NWProtocolTLS.Options(), options = tls.securityProtocolOptions
+        sec_protocol_options_set_min_tls_protocol_version(options, .TLSv13)
+        sec_protocol_options_set_max_tls_protocol_version(options, .TLSv13)
+        sec_protocol_options_set_tls_server_name(options, "okplayer.local")
+        sec_protocol_options_set_tls_resumption_enabled(options, false)
+        sec_protocol_options_set_tls_tickets_enabled(options, false)
+        sec_protocol_options_set_verify_block(options, { _, presented, complete in
+            let chain = SecTrustCopyCertificateChain(sec_trust_copy_ref(presented).takeRetainedValue()) as? [SecCertificate]
+            complete(check.answer(certificate: chain?.first.map { SecCertificateCopyData($0) as Data }))
+        }, DispatchQueue(label: "okplayer.remote.certificate"))
+        return tls
     }
 }
 
@@ -73,18 +145,22 @@ public struct NetworkTransport: Transport {
 private final class Exchange: @unchecked Sendable {
     private let queue = DispatchQueue(label: "okplayer.remote.exchange")
     private let connection: NWConnection
-    private let bytes: Data
+    /// Nil for plain HTTP.
+    private let check: CertificateCheck?
+    private let bytes: @Sendable (Fingerprint?) throws -> Data
     private let timeout: TimeInterval
     private var parser: ResponseParser
     private var continuation: CheckedContinuation<HTTPReply, Error>?
     private var finished = false
     private var sent = false
 
-    init(bytes: Data, endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int) {
+    init(check: CertificateCheck?, endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int,
+         bytes: @escaping @Sendable (Fingerprint?) throws -> Data) {
+        self.check = check
         self.bytes = bytes
         self.timeout = timeout
         parser = ResponseParser(bodyLimit: bodyLimit)
-        let parameters = NWParameters.tcp
+        let parameters = check.map { NWParameters(tls: NetworkTransport.tls($0)) } ?? .tcp
         // The player listens on IPv4 only.
         (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
         connection = NWConnection(to: endpoint.network, using: parameters)
@@ -112,7 +188,10 @@ private final class Exchange: @unchecked Sendable {
             case .ready:
                 guard !self.sent else { return }
                 self.sent = true
-                self.connection.send(content: self.bytes, completion: .contentProcessed { [weak self] error in
+                let bytes: Data
+                // Throws when the certificate was not checked, whatever the reason. Then nothing is sent.
+                do { bytes = try self.bytes(self.check?.fingerprint) } catch { return self.finish(.failure(error)) }
+                self.connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
                     if let error { self?.fail(error) }
                 })
                 self.receive()
@@ -129,7 +208,7 @@ private final class Exchange: @unchecked Sendable {
             guard let self, !self.finished else { return }
             do {
                 if let data, let response = try self.parser.append(data) {
-                    return self.finish(.success(HTTPReply(response: response, peer: self.peer)))
+                    return self.finish(.success(HTTPReply(response: response, peer: self.peer, fingerprint: self.check?.fingerprint)))
                 }
             } catch {
                 return self.finish(.failure(error))
@@ -147,6 +226,7 @@ private final class Exchange: @unchecked Sendable {
     }
 
     private func fail(_ error: NWError) {
+        if check?.refused == true { return finish(.failure(ConnectionFailure.otherCertificate)) }
         finish(.failure(ConnectionFailure.from(error, path: connection.currentPath)))
     }
 

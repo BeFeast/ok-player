@@ -126,37 +126,119 @@ public enum PlayerRace {
         public var peer: PlayerAddress?
     }
 
+    /// No address was the player. What each one did, for the choice of words.
+    struct AllFailed: Error {
+        var failures: [(endpoint: PlayerEndpoint, error: Error)]
+    }
+
     public static func candidates(discovered: PlayerEndpoint?, remembered: [PlayerAddress]) -> [PlayerEndpoint] {
         var seen = Set<PlayerEndpoint>()
         return ([discovered].compactMap { $0 } + remembered.map(PlayerEndpoint.init)).filter { seen.insert($0).inserted }
     }
 
-    /// `expected` nil accepts any player (a typed address before pairing).
-    /// Nothing is signed here: an address may belong to someone else by now.
+    /// Over plain HTTP. `expected` nil accepts any player (a typed address before pairing).
     public static func run(_ endpoints: [PlayerEndpoint], expected: String?, name: String, transport: Transport) async throws -> Winner {
-        try await withThrowingTaskGroup(of: Result<Winner, Error>.self) { group in
+        do { return try await all(endpoints, expected: expected, channel: .open, transport: transport) } catch let failed as AllFailed {
+            throw RemoteProblem.mostTelling(failed.failures.map(\.error), player: name)
+        }
+    }
+
+    /// Nothing is signed here: an address may belong to someone else by now.
+    static func all(_ endpoints: [PlayerEndpoint], expected: String?, channel: PlayerClient.Channel, transport: Transport) async throws -> Winner {
+        try await withThrowingTaskGroup(of: (PlayerEndpoint, Result<Winner, Error>).self) { group in
             for endpoint in endpoints {
                 group.addTask {
                     do {
-                        let (info, peer) = try await PlayerClient(endpoint: endpoint, transport: transport).info()
-                        if let expected, info.id != expected { return .failure(RemoteProblem.wrongPlayer) }
-                        // Without a session the player cannot check signatures, and the token is never sent instead.
-                        guard info.protocolVersion == supportedProtocol, info.session != nil else { return .failure(RemoteProblem.updateNeeded(info.name)) }
-                        return .success(Winner(endpoint: endpoint, info: info, peer: peer))
-                    } catch { return .failure(error) }
+                        let (info, peer) = try await PlayerClient(endpoint: endpoint, channel: channel, transport: transport).info()
+                        if let expected, info.id != expected { throw RemoteProblem.wrongPlayer }
+                        // Without a session the player cannot check signatures, and a secret is never sent instead.
+                        guard info.protocolVersion == (channel == .open ? supportedProtocol : secureProtocol), info.session != nil else {
+                            throw RemoteProblem.updateNeeded(info.name)
+                        }
+                        return (endpoint, .success(Winner(endpoint: endpoint, info: info, peer: peer)))
+                    } catch { return (endpoint, .failure(error)) }
                 }
             }
-            var errors: [Error] = []
-            for try await result in group {
+            var failed = AllFailed(failures: [])
+            for try await (endpoint, result) in group {
                 switch result {
                 case .success(let winner):
                     group.cancelAll()
                     return winner
-                case .failure(let error): errors.append(error)
+                case .failure(let error): failed.failures.append((endpoint, error))
                 }
             }
             try Task.checkCancellation()
-            throw RemoteProblem.mostTelling(errors, player: name)
+            throw failed
+        }
+    }
+}
+
+/// Why a player with a version 2 key was not found. Plain HTTP is asked once, without a signature or this phone's id,
+/// and its answer only chooses the words: anyone can give it.
+enum Explanation {
+    static func problem(_ failed: PlayerRace.AllFailed, player: RememberedPlayer, transport: Transport) async -> RemoteProblem {
+        let errors = failed.failures.map(\.error)
+        if errors.contains(where: { $0 as? ConnectionFailure == .localNetworkDenied }) { return .localNetworkDenied }
+        let others = failed.failures.filter { $0.error as? ConnectionFailure == .otherCertificate }.map(\.endpoint)
+        let asked = others.isEmpty ? failed.failures.map(\.endpoint) : others
+        let answers = await withTaskGroup(of: Result<PlayerInfo, Error>.self) { group in
+            for endpoint in asked {
+                group.addTask {
+                    do { return .success(try await PlayerClient(endpoint: endpoint, transport: transport).info().info) } catch { return .failure(error) }
+                }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+        if let problem = choose(otherCertificate: !others.isEmpty, answers: answers.compactMap { try? $0.get() }, player: player) { return problem }
+        // The words of a fault come from the network too. Only its code counts.
+        if answers.contains(where: { if case .failure(let fault as PlayerFault) = $0 { return fault.code == "private_session" } else { return false } }) {
+            return .privateSession(player.name)
+        }
+        return .mostTelling(errors, player: player.name)
+    }
+
+    /// Nil when there is nothing to add to the errors themselves.
+    static func choose(otherCertificate: Bool, answers: [PlayerInfo], player: RememberedPlayer) -> RemoteProblem? {
+        let same = answers.filter { $0.id == player.id }
+        if same.isEmpty, !answers.isEmpty { return .wrongPlayer }
+        if otherCertificate { return .anotherDevice(player.name) }
+        if same.isEmpty { return nil }
+        return same.contains { $0.offersSecurePairing } ? .busy(player.name) : .updatePlayer(player.name)
+    }
+}
+
+/// A key that was stored before the player had confirmed it, because the reply was lost or the app was closed.
+enum PendingPairing {
+    /// How long a player can still take the last step of a pairing.
+    static let life: TimeInterval = 60
+
+    /// Asks the player whether it knows the key. Its answer decides; without one everything stays as it is.
+    static func settle(_ player: String, at endpoints: [PlayerEndpoint], secrets: PlayerSecrets, phone: String, transport: Transport,
+                       now: Date = Date()) async throws -> PlayerRace.Winner? {
+        guard let pending = secrets.pending(for: player) else { return nil }
+        guard let winner = try await signedInfo(pending, player, at: endpoints, phone: phone, transport: transport) else { return nil }
+        if winner.info.paired {
+            try secrets.confirmPending(for: player)
+            return winner
+        }
+        // A clock that was set back must not keep it for ever.
+        if abs(now.timeIntervalSince(pending.created)) >= life { secrets.dropPending(for: player) }
+        return nil
+    }
+
+    /// Nil when no address is the player with this certificate.
+    static func signedInfo(_ key: PlayerKey, _ player: String, at endpoints: [PlayerEndpoint], phone: String,
+                           transport: Transport) async throws -> PlayerRace.Winner? {
+        do {
+            let known = RememberedPlayer(id: player, name: "")
+            let client = try await PlayerClient.paired(with: known, at: endpoints, credential: .key(key), phone: phone, transport: transport)
+            let (info, peer) = try await client.info()
+            guard info.id == player else { return nil }
+            return PlayerRace.Winner(endpoint: client.endpoint, info: info, peer: peer)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            return nil
         }
     }
 }

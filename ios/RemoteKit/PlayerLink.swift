@@ -27,6 +27,13 @@ public enum LinkPhase: Equatable, Sendable {
     case lost(RemoteProblem)
 }
 
+/// Whether what the phone and the player say to each other can be read or faked on the way.
+public enum Protection: Equatable, Sendable {
+    case protected
+    /// Version 1. `canPair`: the player says that it can do better after one new pairing.
+    case open(canPair: Bool)
+}
+
 /// The connection to the chosen player: finds it, follows its state once a
 /// second, sends commands, and comes back by itself after a loss.
 @MainActor @Observable
@@ -37,6 +44,8 @@ public final class PlayerLink {
     public private(set) var phase = LinkPhase.noPlayer
     public private(set) var info: PlayerInfo?
     public private(set) var clock: PlaybackClock?
+    /// Nil until the first connection to this player.
+    public private(set) var protection: Protection?
     /// Grows with every new connection, so screens know when to load again.
     public private(set) var connections = 0
     /// The last refused action, one sentence.
@@ -48,7 +57,7 @@ public final class PlayerLink {
     private var lostAt: Date?
 
     @ObservationIgnored private let memory: PlayerMemory
-    @ObservationIgnored private let tokens: TokenStore
+    @ObservationIgnored private let secrets: PlayerSecrets
     @ObservationIgnored private let transport: Transport
     @ObservationIgnored private let sleep: Sleep
     @ObservationIgnored private var discovered: [String: PlayerEndpoint] = [:]
@@ -59,10 +68,10 @@ public final class PlayerLink {
     /// Changes when a command starts and ends; a poll that overlaps one is stale.
     @ObservationIgnored private var epoch = 0
 
-    public init(memory: PlayerMemory, tokens: TokenStore, transport: Transport = NetworkTransport(),
+    public init(memory: PlayerMemory, secrets: PlayerSecrets, transport: Transport = NetworkTransport(),
                 sleep: @escaping Sleep = { try await Task.sleep(for: .seconds($0)) }) {
         self.memory = memory
-        self.tokens = tokens
+        self.secrets = secrets
         self.transport = transport
         self.sleep = sleep
     }
@@ -84,6 +93,7 @@ public final class PlayerLink {
         if player?.id != self.player?.id {
             clock = nil
             info = nil
+            protection = nil
             lostAt = nil
             notice = nil
         }
@@ -123,10 +133,10 @@ public final class PlayerLink {
     private func follow(_ chosen: RememberedPlayer) async {
         var schedule = ReconnectSchedule()
         while !Task.isCancelled {
-            guard let token = tokens.token(for: chosen.id) else { phase = .needsPairing; return }
+            guard secrets.credential(for: chosen.id) != nil else { phase = .needsPairing; return }
             var wasConnected = false
             do {
-                let client = try await connect(self.player ?? chosen, token: token)
+                let client = try await connect(self.player ?? chosen)
                 wasConnected = true
                 schedule.reset()
                 while true {
@@ -150,8 +160,16 @@ public final class PlayerLink {
         }
     }
 
-    private func connect(_ player: RememberedPlayer, token: String) async throws -> PlayerClient {
-        let client = try await PlayerClient.paired(with: player, at: endpoints(for: player), token: token, phone: memory.clientID, transport: transport)
+    private func connect(_ player: RememberedPlayer) async throws -> PlayerClient {
+        let endpoints = endpoints(for: player)
+        _ = try await PendingPairing.settle(player.id, at: endpoints, secrets: secrets, phone: memory.clientID, transport: transport)
+        guard let credential = secrets.credential(for: player.id) else { throw RemoteProblem.pairAgain(player.name) }
+        let client: PlayerClient
+        do {
+            client = try await PlayerClient.paired(with: player, at: endpoints, credential: credential, phone: memory.clientID, transport: transport)
+        } catch let failed as PlayerRace.AllFailed {
+            throw await Explanation.problem(failed, player: player, transport: transport)
+        }
         let (info, peer) = try await client.info()
         guard info.id == player.id else { throw RemoteProblem.wrongPlayer }
         guard info.paired else { throw RemoteProblem.pairAgain(info.name) }
@@ -161,6 +179,7 @@ public final class PlayerLink {
         memory.save(updated)
         self.player = updated
         self.info = info
+        if case .token = credential { protection = .open(canPair: info.offersSecurePairing) } else { protection = .protected }
         self.client = client
         clock = PlaybackClock(state: state, receivedAt: Date())
         lostAt = nil

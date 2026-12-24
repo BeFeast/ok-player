@@ -12,6 +12,11 @@ public enum RemoteProblem: Error, Equatable, Sendable {
     case unavailable(String)
     case updateNeeded(String)
     case wrongPlayer
+    /// Another certificate than the one this phone paired with.
+    case anotherDevice(String)
+    /// The player answers without TLS and does not say that it knows it.
+    case updatePlayer(String)
+    case busy(String)
     case other(String)
 
     public var title: String {
@@ -25,6 +30,9 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         case .unavailable: return "Not available right now"
         case .updateNeeded: return "Update needed"
         case .wrongPlayer: return "A different player answered"
+        case .anotherDevice(let name): return "Another device answers as \(name)"
+        case .updatePlayer(let name): return "Update OK Player on \(name)"
+        case .busy(let name): return "\(name) is busy"
         case .other: return "Something went wrong"
         }
     }
@@ -48,6 +56,12 @@ public enum RemoteProblem: Error, Equatable, Sendable {
             return "\(name) and this app have different versions of remote control. Update both."
         case .wrongPlayer:
             return "Another OK Player now uses this address."
+        case .anotherDevice(let name):
+            return "This phone sent it nothing. Pair again only if you set up OK Player on \(name) anew."
+        case .updatePlayer:
+            return "This phone talks to it only over a protected connection, and it did not offer one."
+        case .busy:
+            return "It did not open a protected connection. The app keeps trying."
         }
     }
 
@@ -74,7 +88,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         func rank(_ problem: RemoteProblem) -> Int {
             switch problem {
             case .localNetworkDenied: return 0
-            case .updateNeeded: return 1
+            case .updateNeeded, .updatePlayer: return 1
             case .privateSession: return 2
             case .notListening: return 3
             case .unreachable: return 4

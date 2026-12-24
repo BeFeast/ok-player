@@ -21,15 +21,15 @@ final class AppModel {
     var sheet: Sheet?
 
     @ObservationIgnored let memory: PlayerMemory
-    @ObservationIgnored let tokens: TokenStore
+    @ObservationIgnored let secrets: PlayerSecrets
     @ObservationIgnored private var active = false
 
     init() {
         let memory = PlayerMemory()
-        let tokens = KeychainTokens()
-        let link = PlayerLink(memory: memory, tokens: tokens)
+        let secrets = PlayerSecrets()
+        let link = PlayerLink(memory: memory, secrets: secrets)
         self.memory = memory
-        self.tokens = tokens
+        self.secrets = secrets
         self.link = link
         remembered = memory.players
         root = PagedList { try await link.browse(node: nil, cursor: $0) }
@@ -87,15 +87,16 @@ final class AppModel {
 
     private func isPaired(_ id: String) -> Bool {
         if link.player?.id == id, link.phase == .needsPairing { return false }
-        return remembered.contains { $0.id == id } && tokens.token(for: id) != nil
+        return remembered.contains { $0.id == id } && secrets.credential(for: id) != nil
     }
 
     /// Asks the remembered addresses of players that Bonjour does not show.
     func lookForRemembered() async {
         var found = Set<String>()
         for player in remembered where !discovery.players.contains(where: { $0.id == player.id }) {
-            let winner = try? await PlayerRace.run(link.endpoints(for: player), expected: player.id, name: player.name, transport: NetworkTransport())
-            if winner != nil { found.insert(player.id) }
+            guard let credential = secrets.credential(for: player.id) else { continue }
+            let client = try? await PlayerClient.paired(with: player, at: link.endpoints(for: player), credential: credential, phone: memory.clientID)
+            if client != nil { found.insert(player.id) }
         }
         if !Task.isCancelled { answering = found }
     }
@@ -108,14 +109,14 @@ final class AppModel {
     }
 
     func forget(_ player: RememberedPlayer) {
-        if let token = tokens.token(for: player.id) {
+        if let credential = secrets.credential(for: player.id) {
             let (endpoints, phone) = (link.endpoints(for: player), memory.clientID)
             // Best effort: a player that is off keeps the phone in its list until it is removed there.
             Task {
-                try? await PlayerClient.paired(with: player, at: endpoints, token: token, phone: phone).unpair()
+                try? await PlayerClient.paired(with: player, at: endpoints, credential: credential, phone: phone).unpair()
             }
         }
-        tokens.remove(player.id)
+        secrets.remove(player.id)
         memory.forget(player.id)
         remembered = memory.players
         if link.player?.id == player.id {
@@ -124,13 +125,13 @@ final class AppModel {
         }
     }
 
-    func pairing(id: String, name: String) -> Pairing {
-        let known = remembered.first { $0.id == id } ?? RememberedPlayer(id: id, name: name)
-        return Pairing(name: name, expected: id, candidates: link.endpoints(for: known), memory: memory, tokens: tokens)
+    func pairing(id: String) -> Pairing {
+        let known = remembered.first { $0.id == id } ?? RememberedPlayer(id: id, name: "")
+        return Pairing(expected: id, candidates: link.endpoints(for: known), memory: memory, secrets: secrets)
     }
 
     func pairing(address: PlayerAddress) -> Pairing {
-        Pairing(name: address.host, expected: nil, candidates: [PlayerEndpoint(address)], typed: address, memory: memory, tokens: tokens)
+        Pairing(expected: nil, candidates: [PlayerEndpoint(address)], typed: address, memory: memory, secrets: secrets)
     }
 
     // MARK: Playing
