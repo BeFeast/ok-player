@@ -109,6 +109,7 @@ public sealed class JellyfinQueueReturn(
     private bool _goesOn;    // the question is over, and the queue looks for the next entry
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
     private bool _signInWaits; // it is saved, and the server did not answer
+    private readonly HashSet<string> _cleared = []; // rows that were loaded or parked when the history was cleared
     private ParkedLane? _startsOver; // it waited when the history was cleared
     private JellyfinService? _account;
     private Wish? _wish;
@@ -286,8 +287,11 @@ public sealed class JellyfinQueueReturn(
         bool waits = Unplayed(parked);
         if (waits)
             _startsOver = parked;
+        string[] films = [.. new[] { loaded, waits ? null : parked?.Source }.OfType<string>().Where(JellyfinPlayback.IsStream)];
+        // The place they have on screen serves to bring them back, and not when they are opened anew.
+        _cleared.UnionWith(films.Where(_opened.ContainsKey).Select(film => _opened[film]));
         player.Refresh();
-        return [.. new[] { loaded, waits ? null : parked?.Source }.OfType<string>().Where(JellyfinPlayback.IsStream)];
+        return films;
     }
 
     /// <summary>Where a parked entry goes on.</summary>
@@ -661,6 +665,8 @@ public sealed class JellyfinQueueReturn(
 
     private void Load(string stream, double start, bool paused, bool keepPage)
     {
+        if (!paused && _cleared.Remove(_opened.GetValueOrDefault(stream, stream)))
+            start = 0;
         var playback = (titles.Find(stream) ?? new JellyfinPlayback(stream, WaitingName, 0) { FromPlaylist = true })
             with { Start = start };
         bool loads = player.Load(playback, paused, keepPage);

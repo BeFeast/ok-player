@@ -754,6 +754,45 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal((film, 0.0), (_player.Loads[^1].Stream, _player.Loads[^1].Start));
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // it was under a song when the history was cleared
+    public Task A_film_that_was_loaded_at_the_clearing_starts_over_from_Up_Next(bool parks) => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string film = _player.Shown!, next = _player.Queue!.Items[2];
+        _return.Plays(500, 7200);
+        if (parks)
+        {
+            var parked = new ParkedLane(MediaLane.Video, film, _player.Queue) { Position = 500 };
+            _player.ParkedQueue = _player.Queue;
+            _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+            Assert.Equal([film], _return.HistoryCleared(parked));
+            _player.Opens(film, parked.Queue!); // the way back
+            _player.ParkedQueue = null;
+            _return.InFront(parked);
+        }
+        else
+        {
+            Assert.Equal([film], _return.HistoryCleared(null));
+        }
+        _return.Plays(510, 7200);
+        _player.Active = false; // it breaks off, and Retry goes on
+        _player.Choice++;
+        _return.Open(film);
+        Assert.Equal((film, 510.0, true), _player.Loads[^1]);
+
+        _player.Choice++;
+        _return.Open(next);
+        _player.Choice++;
+        _return.Open(film);
+        Assert.Equal((film, 0.0, false), _player.Loads[^1]);
+        _return.Plays(40, 7200); // from here on it is a film like any other
+        _return.Open(next);
+        _return.Open(film);
+        Assert.Equal(40, _player.Loads[^1].Start);
+    });
+
     [Fact]
     public Task A_title_that_waits_starts_over_after_the_history_was_cleared() => Ui.RunAsync(async () =>
     {

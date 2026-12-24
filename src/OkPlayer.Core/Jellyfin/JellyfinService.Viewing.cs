@@ -28,6 +28,7 @@ public sealed partial class JellyfinService
 
     private Viewing? _viewing;      // what the core said with the policy it applies now
     private string? _open;          // the film the player has open, also when its place is not kept
+    private double? _openAt;        // where it was seen last
     private bool _staysOut;         // the core knows by now that its place in this private session is not to be kept
     private string? _watching;      // the stream whose place is kept
     private bool _onlyShown;        // it came back paused, or is about to play, and has not played yet
@@ -123,7 +124,7 @@ public sealed partial class JellyfinService
         StopWatching();
         if (playback.Audio)
             return;
-        (_open, _staysOut) = (playback.Stream, false);
+        (_open, _openAt, _staysOut) = (playback.Stream, null, false);
         if (begins)
             Tell(JellyfinRequests.FilmBegins(playback.Stream));
         if (_viewing is { Writable: true } && !isPrivate())
@@ -134,8 +135,12 @@ public sealed partial class JellyfinService
     /// <summary>The playhead moved. Cheap enough to call for every frame.</summary>
     public void Observe(double position, double duration, bool playing)
     {
-        if (_open is { } open && isPrivate() && !_staysOut && double.IsFinite(position) && position >= 0 && duration > 0)
-            _staysOut = Tell(JellyfinRequests.FilmInPrivate(open, position, playing));
+        if (_open is { } open && double.IsFinite(position) && position >= 0 && duration > 0)
+        {
+            _openAt = position;
+            if (isPrivate() && !_staysOut)
+                _staysOut = Tell(JellyfinRequests.FilmInPrivate(open, position, playing));
+        }
         if (_watching is not { } stream || !double.IsFinite(position) || !double.IsFinite(duration)
             || position < 0 || duration <= 0 || (_onlyShown && !playing))
             return;

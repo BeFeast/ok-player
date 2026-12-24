@@ -163,14 +163,16 @@ impl LibrarySurface {
     }
 
     /// A film of a restored queue plays: its place is kept like that of any other film, from
-    /// the moment it plays and not while it is only shown.
+    /// the moment it plays and not while it is only shown. So is a film of the library that was
+    /// only shown in a private session.
     pub(super) fn follow_restored(&self, open: Option<&str>, playhead: Option<Playhead>) {
         let (Some(stream), Some(playhead)) = (open, playhead) else {
             return;
         };
         if playhead.playing
             && playhead.position < playhead.duration - 1.0
-            && okp_core::jellyfin::is_saved_playlist_stream(stream)
+            && (okp_core::jellyfin::is_saved_playlist_stream(stream)
+                || self.playing_item(stream).is_some())
             && !self.viewing.follows(stream)
             && !self.viewing.has_refused(stream)
             && okp_core::jellyfin::keeps_place(stream)

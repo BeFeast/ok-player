@@ -162,6 +162,7 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
         state.lane_opening = true;
     }
     let loaded = load_playlist_item(state, current.clone(), false);
+    let shared = state;
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
     state.lane_start = None;
@@ -173,6 +174,10 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
     }
     // Also after a refusal: its place is not lost, and Retry opens it there.
     state.queue_resume.restoring(current.clone(), position);
+    drop(state);
+    if loaded && position <= 0.0 {
+        crate::playlist_ops::item_begins(shared); // nothing private or cleared is left in it
+    }
     loaded
 }
 
@@ -535,15 +540,17 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
     if forgets(&state.playlist) {
         state.playlist.keep_from_next_start();
         state.queue_resume.discard_kept();
-        state.waiting_before_private = None;
+        if title_waits(state) {
+            state.waiting_before_private = None;
+        }
     }
     let waits = parked_title_waits(state);
     if let Some(parked) = state.lanes.parked_mut()
         && forgets(&parked.queue)
     {
-        state.waiting_before_private = None;
         parked.queue.keep_from_next_start();
         if waits {
+            state.waiting_before_private = None;
             state.queue_resume.discard_kept();
         }
     }

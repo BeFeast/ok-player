@@ -7,7 +7,8 @@
 //!
 //! The marks belong to a film of an account, because its address changes, and to the process,
 //! because every sign-in has a client of its own. Nothing here is saved or asks a server, and
-//! nothing waits for a request: a shell tells it on its own thread.
+//! nothing waits for a request: a shell tells it on its own thread. One process of the player
+//! for a folder of places is assumed: a second one would write back what this one cleared.
 
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};

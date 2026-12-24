@@ -146,11 +146,17 @@ public sealed partial class JellyfinService(
     /// <summary>The private session was switched on or off.</summary>
     public async Task PrivateChangedAsync()
     {
-        if (isPrivate())
-            ForgetViewing(); // at once, whatever the server is doing
-        else if (_open is { } open)
-            Tell(JellyfinRequests.FilmInPublic(open));
         _staysOut = false;
+        if (isPrivate())
+        {
+            ForgetViewing(); // at once, whatever the server is doing
+            if (_open is { } film && _openAt is { } at) // while it is paused, a seek is the next thing that says where it is
+                Tell(JellyfinRequests.FilmInPrivate(film, at, playing: false));
+        }
+        else if (_open is { } open)
+        {
+            Tell(JellyfinRequests.FilmInPublic(open));
+        }
         ViewingChanged?.Invoke();
         if (_ready && _session is { } session && session.Private != isPrivate())
             await ApplyPolicyAsync(session);

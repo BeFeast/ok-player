@@ -719,7 +719,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
 }
 
 /// This item of Up Next begins, chosen or in its turn, at its place in the history.
-fn item_begins(state: &Rc<RefCell<PlayerState>>) {
+pub(crate) fn item_begins(state: &Rc<RefCell<PlayerState>>) {
     let (library, url) = {
         let state = state.borrow();
         (state.library.upgrade(), state.current_url.clone())

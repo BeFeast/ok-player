@@ -2150,8 +2150,10 @@ extension JellyfinLibrary {
         clearings += 1
         openFilmSettles = false
         let places: Any = viewingDirectory.map { $0.path as Any } ?? NSNull()
+        // A saved sign-in is only detached in a private session, or not back yet.
+        let signedIn = user != nil || restoring || canRetryRestore || (privateSession && sessionStore != nil)
         if !filmEvent(["event": "cleared", "directory": places, "streams": openFilm.map { [$0] } ?? [String](),
-                       "signed_in": user != nil]) {
+                       "signed_in": signedIn]) {
             problem = "Not every place in a film could be removed."
         }
         guard !privateSession, viewingAvailable else { return }
@@ -2295,8 +2297,8 @@ extension JellyfinLibrary {
         }
     }
 
-    /// A film that starts playing was opened by the viewer or came up in the queue. The session brings one back
-    /// paused: after a launch, a new sign-in or another content policy. A Retry keeps the source.
+    /// A new source was opened by the viewer or came up in the queue, also when the player stays paused over it.
+    /// The session brings a film back only after a launch, when nothing is kept out yet. A Retry keeps the source.
     private func noteOpenFilm(_ snapshot: SessionSnapshot, privateSession guest: Bool) {
         let open = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
         if open != openFilm {
@@ -2306,7 +2308,7 @@ extension JellyfinLibrary {
         guard let open else { return }
         if openFilmSettles, snapshot.status == .playing || snapshot.status == .paused {
             openFilmSettles = false
-            if snapshot.status == .playing { _ = filmEvent(["event": "begins", "stream": open]) }
+            _ = filmEvent(["event": "begins", "stream": open])
         }
         if guest, let position = snapshot.timePos, position.isFinite, position >= 0 {
             _ = filmEvent(["event": "private", "stream": open, "position": position,
@@ -2529,6 +2531,7 @@ extension JellyfinLibrary {
             verifiedFile = (url.path, token)
             approvedPaths.insert(url.path)
             armed = token
+            _ = filmEvent(["event": "begins", "stream": token]) // the player opens it as a local file
             ready(MediaSource(kind: .local, location: url.path), reply.resumeAt ?? 0)
         }
     }

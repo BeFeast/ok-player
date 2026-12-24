@@ -415,6 +415,9 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
         state.playlist.jump(index)
     };
     let loaded = open.is_some_and(|open| crate::playlist_ops::play_planned(state, open));
+    if loaded && start <= 0.0 {
+        crate::playlist_ops::item_begins(state); // nothing private or cleared is left in it
+    }
     let mut state = state.borrow_mut();
     state.lane_opening = false;
     state.lane_start = None;

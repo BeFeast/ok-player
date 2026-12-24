@@ -328,6 +328,14 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.Equal(["public"], Told());
         Service.Watch(film); // opened anew
         Assert.Equal(["begins"], Told());
+
+        Service.Observe(600, Length, playing: true);
+        Service.SetPlaying(false);
+        _app.Private = true;
+        await Service.PrivateChangedAsync(); // where it is now, before any seek
+        var paused = JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement;
+        Assert.Equal(("private", 600.0, false), (paused.GetProperty("event").GetString(),
+            paused.GetProperty("position").GetDouble(), paused.GetProperty("playing").GetBoolean()));
     }
 
     // ---- 2. telling the server ----
