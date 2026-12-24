@@ -119,7 +119,7 @@ public sealed class MusicInsertionTests : MusicFiles
     {
         MusicLibrary library = TwoAlbums();
         Assert.Equal("First Light \u00B7 2", Header(library.Groups(MusicView.Albums).Single(album => album.Title == "First Light")));
-        Assert.Equal("Night Harbour \u00B7 3",
+        Assert.Equal("Night Harbour \u00B7 4", // the file without tags is of that album too
             Header(library.Groups(MusicView.Artists).Single(artist => artist.Title == "Night Harbour")));
         Assert.Equal("FROM THIS FOLDER \u00B7 2", Header(library.Groups(MusicView.Folders)[0]));
 
