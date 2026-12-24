@@ -427,10 +427,20 @@ impl State {
         let player = self.machine.machine();
         let current = player.snapshot();
         let list = self.playlist.list();
+        // A partial copy that ran out goes on with an open of the same page. For the
+        // viewer it never stopped: its place is the one that open was asked for.
+        let playing = match player.status() {
+            PlaybackStatus::Opening => self.continues_playback,
+            status => status.is_active(),
+        };
+        // The engine drops the position of a copy that ran out before it reports the end.
+        let position = current
+            .time_pos
+            .or_else(|| self.playing_partial().and(self.last_vod_position));
         if !self.history.can_resume()
             || self.relaunch.forgotten
             || self.playlist.is_guest()
-            || !player.status().is_active()
+            || !playing
             || self.playlist.is_opening()
             || current.source.as_ref() != list.current()
         {
@@ -438,7 +448,7 @@ impl State {
         }
         Some((
             self.relaunch.profile.clone()?,
-            ResumeQueue::capture(list, current.time_pos?)?,
+            ResumeQueue::capture(list, position?)?,
         ))
     }
 }
