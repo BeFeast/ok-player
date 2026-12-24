@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# One build queue task of the required Linux check: ci-rust-queue-task.sh clippy|tests
+#
+# scripts/ci-rust-queue.py starts it and reads the "okp-queue-task:" lines. The last one is
+# the only proof that a non-zero exit came from Clippy or the tests and not from the queue.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+task="${1:?usage: ci-rust-queue-task.sh clippy|tests}"
+
+# The queue's profile selects another toolchain through this variable.
+export RUSTUP_TOOLCHAIN=1.98.1
+export CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
+# As in the job's container: no download of the player's own tools, no real desktop.
+export OKP_MANAGED_TOOLS=off
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
+[[ -d "${HOME:-}/.cargo/bin" ]] && export PATH="$HOME/.cargo/bin:$PATH"
+
+if ! ./scripts/ci-rust-requirements.sh workspace 2>&1; then
+  echo "okp-queue-task: $task not started"
+  exit 78
+fi
+echo "okp-queue-task: $task started"
+bash scripts/ci-rust-check.sh "$task" 2>&1
+status=$?
+echo "okp-queue-task: $task finished exit=$status"
+exit "$status"

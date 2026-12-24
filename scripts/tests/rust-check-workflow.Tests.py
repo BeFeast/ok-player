@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One build per commit: what .forgejo/workflows/rust.yml does for each event.
+"""What .forgejo/workflows/rust.yml does for each event: one build per commit, and where.
 
 The workflow is parsed and its expressions are evaluated for an event; the shell of a step
 runs for real against stand-ins for the scripts that need the network.
@@ -24,7 +24,15 @@ spec = importlib.util.spec_from_file_location("evidence", ROOT / "scripts/ci-hea
 evidence = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(evidence)
 
-TOKEN = re.compile(r"\s*('(?:[^']|'')*'|&&|\|\||==|!=|!|[()]|[\w.-]+)")
+TOKEN = re.compile(r"\s*('(?:[^']|'')*'|&&|\|\||==|!=|!|[(),]|[\w.-]+)")
+
+
+FUNCTIONS = {
+    "success": lambda: True,
+    # As in Actions: case does not matter, and an unset variable is an empty string.
+    "contains": lambda text, part: part.lower() in text.lower(),
+    "format": lambda pattern, value: pattern.replace("{0}", value),
+}
 
 
 def evaluate(expression, context):
@@ -38,20 +46,19 @@ def evaluate(expression, context):
         word, position = match[1], match.end()
         if word in ("&&", "||", "!"):
             word = {"&&": " and ", "||": " or ", "!": " not "}[word]
-        elif word[0] not in "'()=!":
-            word = repr(word == "true") if word in ("true", "false", "success") \
-                else repr(context.get(word, ""))
-            if match[1] == "success":
-                word = "(lambda: True)"
+        elif word in ("true", "false"):
+            word = str(word == "true")
+        elif word[0] not in "'(),=!" and word not in FUNCTIONS:
+            word = repr(context.get(word, ""))
         words.append(word)
-    return eval("".join(words), {"__builtins__": {}})  # noqa: S307 - our own workflow
+    return eval("".join(words), {"__builtins__": {}, **FUNCTIONS})  # noqa: S307 - our own workflow
 
 
 def render(text, context):
     def value(match):
         result = evaluate(match[1], context)
         return str(result).lower() if isinstance(result, bool) else str(result)
-    return re.sub(r"\$\{\{(.*?)\}\}", value, text)
+    return re.sub(r"\$\{\{(.*?)\}\}", value, text, flags=re.DOTALL)
 
 
 def runs_step(step, context):
@@ -151,11 +158,13 @@ class Steps(unittest.TestCase):
     def test_the_evidence_step_names_mark_the_whole_source_check(self):
         names = [item.get("name") for item in STEPS]
         first, passed = names.index(evidence.SOURCE_START), names.index(evidence.SOURCE_PASSED)
-        for name in ("Clippy", "Test"):
+        for name in ("Clippy", "Test", "Clippy and tests in the build queue"):
             self.assertTrue(first < names.index(name) < passed, name)
         reused = pull("edited", **{"steps.source-evidence.outputs.reused": "true"})
         for item in STEPS[first:passed + 1]:
-            self.assertTrue(runs_step(item, pull("opened")), item.get("name"))
+            self.assertTrue(runs_step(item, pull("opened"))
+                            or runs_step(item, pull("opened", **{"env.RUST_QUEUE": "true"})),
+                            item.get("name"))
             self.assertFalse(runs_step(item, reused), item.get("name"))
             self.assertNotIn("continue-on-error", item)
 
@@ -180,6 +189,76 @@ class Steps(unittest.TestCase):
         result, _ = self.shell(STEPS[-1], pull("opened"),
                                {"read-forgejo-pr-declaration.py": "#!/bin/sh\nexit 1\n"})
         self.assertNotEqual(result.returncode, 0)
+
+
+class Where(unittest.TestCase):
+    """Container or build queue: the variables, the author and the steps that follow."""
+
+    ON = {"vars.RUST_QUEUE_RUNNER": "queue-host", "vars.RUST_QUEUE_AUTHORS": "ann bob",
+          "vars.RUST_CHECK_RUNNER": "fast-container", "github.repository": "owner/player",
+          "github.event.pull_request.head.repo.full_name": "owner/player",
+          "github.event.pull_request.user.login": "bob"}
+
+    def place(self, context):
+        """(label, whether the job takes the queue path) for an event."""
+        queue = render(JOB["env"]["RUST_QUEUE"], context)
+        self.assertIn(queue, ("true", "false"))
+        return render(JOB["runs-on"], context), queue == "true"
+
+    def test_without_variables_nothing_changes(self):
+        off = {**self.ON, "vars.RUST_QUEUE_RUNNER": "", "vars.RUST_QUEUE_AUTHORS": ""}
+        self.assertEqual(self.place(pull("opened", **off)), ("fast-container", False))
+        self.assertEqual(self.place(pull("opened", **{**off, "vars.RUST_CHECK_RUNNER": ""})),
+                         ("ubuntu-latest", False))
+        self.assertEqual(self.place(push(**off)), ("fast-container", False))
+
+    def test_listed_author_in_this_repository_uses_the_queue(self):
+        self.assertEqual(self.place(pull("opened", **self.ON)), ("queue-host", True))
+
+    def test_everybody_else_stays_in_the_container(self):
+        for change in ({"github.event.pull_request.head.repo.full_name": "eve/player"},
+                       {"github.event.pull_request.head.repo.full_name": ""},
+                       {"github.event.pull_request.user.login": "eve"},
+                       {"github.event.pull_request.user.login": "bo"},
+                       {"vars.RUST_QUEUE_AUTHORS": ""}):
+            self.assertEqual(self.place(pull("opened", **{**self.ON, **change})),
+                             ("fast-container", False), change)
+
+    def test_main_stays_in_the_container_that_writes_the_cache(self):
+        self.assertEqual(self.place(push(**self.ON)), ("fast-container", False))
+
+    def test_smokes_stay_in_the_container(self):
+        self.assertEqual(WORKFLOW["jobs"]["smokes"]["runs-on"], "ubuntu-latest")
+
+    def names(self, queue):
+        context = pull("opened", **{"env.RUST_QUEUE": queue})
+        return {item["name"] for item in STEPS if "name" in item and runs_step(item, context)}
+
+    def test_each_way_checks_the_source_once(self):
+        container, queue = self.names("false"), self.names("true")
+        self.assertEqual(queue - container, {"The queue runner has what this job needs",
+                                             "Clippy and tests in the build queue"})
+        self.assertEqual(container - queue, {
+            "Install Rust toolchain", "Install Linux dependencies", "Clippy", "Test",
+            "Restore Cargo dependencies and build outputs"})
+
+    def runner_fits(self, queue, client):
+        with tempfile.TemporaryDirectory() as home:
+            if client:
+                path = Path(home, ".local/bin/build-slot")
+                path.parent.mkdir(parents=True)
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+            return subprocess.run(
+                [shutil.which("bash"), "-e", "-c", step("This runner fits the way the job will run")["run"]],
+                env={"HOME": home, "PATH": "/nonexistent", "RUST_QUEUE": queue},
+                capture_output=True).returncode
+
+    def test_container_steps_never_start_on_the_queue_machine(self):
+        self.assertEqual(self.runner_fits("true", client=True), 0)
+        self.assertEqual(self.runner_fits("false", client=False), 0)
+        self.assertEqual(self.runner_fits("false", client=True), 75)
+        self.assertEqual(self.runner_fits("true", client=False), 75)
 
 
 if __name__ == "__main__":
