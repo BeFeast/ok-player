@@ -86,7 +86,7 @@ OkPlayer.exe "C:\media\show\s01e03.mkv" --resume=22:22   # m:ss / h:mm:ss also a
 - `--resume <time>` (also `--resume=<time>` / `--resume:<time>`, `-resume`, `/resume`)
   takes seconds (`1342`, `1342.5`) or a timecode (`22:22`, `1:23:45`).
 - The given position is honored **verbatim**: it overrides the player's own
-  remembered position and bypasses the auto-resume heuristic (the < 5% / last-30s
+  remembered position and bypasses the auto-resume heuristic (the opening / last-30s
   skip), because in this flow the library — not the player — decides where to start.
   Application waits until the media's duration is known to cover the target (mpv may
   report a provisional duration first for network/progressive media); a value beyond

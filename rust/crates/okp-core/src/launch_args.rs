@@ -27,11 +27,11 @@ pub struct ResumeTarget {
 }
 
 impl ResumeTarget {
-    /// Return the seek position for a known media duration. Explicit launch targets deliberately
-    /// bypass remembered-position thresholds (including an explicit zero); remembered targets use
-    /// the PRD §12.1 5% / completion-window policy.
+    /// Return the seek position in the media with this history key, once its duration is known.
+    /// Explicit launch targets deliberately bypass remembered-position thresholds (including an
+    /// explicit zero); remembered targets use the PRD §12.1 opening / completion-window policy.
     #[must_use]
-    pub fn seek_position(self, duration: f64) -> Option<f64> {
+    pub fn seek_position(self, key: &str, duration: f64) -> Option<f64> {
         if !duration.is_finite() || duration <= 0.0 {
             return None;
         }
@@ -39,7 +39,7 @@ impl ResumeTarget {
         match self.origin {
             ResumeOrigin::ExplicitLaunch => Some(self.seconds.min(duration)),
             ResumeOrigin::Remembered
-                if self.seconds > duration * 0.05
+                if self.seconds > crate::recents_shelf::opening_end(key, duration)
                     && self.seconds < crate::recents_shelf::completion_start(duration) =>
             {
                 Some(self.seconds)
@@ -811,8 +811,11 @@ mod tests {
         let zero = resolve_resume(Some(0.0), Some(240.0)).expect("explicit zero");
         let near_end = resolve_resume(Some(590.0), Some(240.0)).expect("explicit near end");
 
-        assert_eq!(zero.seek_position(600.0), Some(0.0));
-        assert_eq!(near_end.seek_position(600.0), Some(590.0));
+        assert_eq!(zero.seek_position("/media/film.mkv", 600.0), Some(0.0));
+        assert_eq!(
+            near_end.seek_position("/media/film.mkv", 600.0),
+            Some(590.0)
+        );
     }
 
     #[test]
@@ -821,15 +824,15 @@ mod tests {
         let middle = resolve_resume(None, Some(120.0)).expect("remembered middle");
         let near_end = resolve_resume(None, Some(570.0)).expect("remembered end");
 
-        assert_eq!(barely_started.seek_position(600.0), None);
-        assert_eq!(middle.seek_position(600.0), Some(120.0));
-        assert_eq!(near_end.seek_position(600.0), None);
+        assert_eq!(barely_started.seek_position("/media/film.mkv", 600.0), None);
+        assert_eq!(middle.seek_position("/media/film.mkv", 600.0), Some(120.0));
+        assert_eq!(near_end.seek_position("/media/film.mkv", 600.0), None);
     }
 
     #[test]
     fn invalid_explicit_resume_falls_back_to_valid_remembered_position() {
         let target = resolve_resume(Some(f64::NAN), Some(120.0)).expect("remembered fallback");
         assert_eq!(target.origin, ResumeOrigin::Remembered);
-        assert_eq!(target.seek_position(600.0), Some(120.0));
+        assert_eq!(target.seek_position("/media/film.mkv", 600.0), Some(120.0));
     }
 }

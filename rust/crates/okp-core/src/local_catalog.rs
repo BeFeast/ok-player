@@ -56,8 +56,12 @@ pub fn library_marks(
             if entry.view.hidden_from_history {
                 return None;
             }
-            let state =
-                crate::history_format::derive_state(entry.position, entry.duration, entry.finished);
+            let state = crate::history_format::derive_state(
+                path,
+                entry.position,
+                entry.duration,
+                entry.finished,
+            );
             Some(LibraryMark {
                 path: path.clone(),
                 duration: entry.duration,
@@ -68,7 +72,7 @@ pub fn library_marks(
                 } else {
                     state.label
                 },
-                resume_from: (resume_enabled && crate::recents_shelf::is_resumable(entry))
+                resume_from: (resume_enabled && crate::recents_shelf::is_resumable(path, entry))
                     .then_some(entry.position),
                 preview_from: entry.preview_from,
             })

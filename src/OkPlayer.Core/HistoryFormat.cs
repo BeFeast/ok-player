@@ -57,15 +57,16 @@ public static class HistoryFormat
         };
     }
 
-    /// <summary>Resume state for a row. Finished files show a chip; files under 5% watched show a
+    /// <summary>Resume state for a row. Finished files show a chip; files still in the opening part
+    /// (<see cref="OkPlayer.Core.RecentsShelf.OpeningEnd"/>), which open from the start, show a
     /// "barely started" hint ("3m in · 4%"); everything else shows time remaining ("23m left").
     /// Minutes are clamped to ≥ 1 so a just-started or nearly-done file never reads "0m".</summary>
-    public static HistoryRowState DeriveState(double position, double duration, bool finished)
+    public static HistoryRowState DeriveState(string path, double position, double duration, bool finished)
     {
         if (finished)
             return new HistoryRowState(HistoryStateKind.Finished, 0, "");
         double pct = duration > 0 ? position / duration : 0;
-        if (pct < 0.05)
+        if (!(duration > 0) || position <= OkPlayer.Core.RecentsShelf.OpeningEnd(path, duration))
         {
             int minIn = Math.Max(1, (int)Math.Round(position / 60));
             return new HistoryRowState(HistoryStateKind.Barely, pct, $"{minIn}m in · {(int)Math.Round(pct * 100)}%");

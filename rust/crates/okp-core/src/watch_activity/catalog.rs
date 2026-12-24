@@ -238,6 +238,7 @@ impl WatchRow {
         } else {
             None
         };
+        let resume_from = recents_shelf::is_resumable(&item.path, entry).then_some(entry.position);
         Self {
             item,
             category,
@@ -246,7 +247,7 @@ impl WatchRow {
             series_id: None,
             device: entry.view.device.clone(),
             preview_from: entry.preview_from,
-            resume_from: recents_shelf::is_resumable(entry).then_some(entry.position),
+            resume_from,
             hidden_from_continue: entry.view.hidden_from_continue,
             next_episode: false,
             group: None,
@@ -278,7 +279,8 @@ impl WatchRow {
             } else {
                 candidate.position
             };
-        let state = history_format::derive_state(position, duration, candidate.finished);
+        let path = format!("jellyfin:{}", candidate.id);
+        let state = history_format::derive_state(&path, position, duration, candidate.finished);
         let label = if candidate.next_episode {
             "Next episode".to_owned()
         } else if candidate.finished {
@@ -287,7 +289,7 @@ impl WatchRow {
             state.label
         };
         let item = HistoryItem {
-            path: format!("jellyfin:{}", candidate.id),
+            path,
             title: candidate.title.clone(),
             location: "Jellyfin".to_owned(),
             position,

@@ -332,11 +332,11 @@ impl History {
     /// Where reopening `key` should start, or `None` to start at zero.
     ///
     /// The rule is [`crate::recents_shelf::is_resumable`]: a file resumes only from
-    /// strictly inside the window between the opening 5% and
+    /// strictly inside the window between [`crate::recents_shelf::opening_end`] and
     /// [`crate::recents_shelf::completion_start`], and never once it is finished.
     pub fn resume_position(&self, key: &str) -> Option<f64> {
         let entry = self.files.get(key)?;
-        crate::recents_shelf::is_resumable(entry).then_some(entry.position)
+        crate::recents_shelf::is_resumable(key, entry).then_some(entry.position)
     }
 
     fn normalize_preferences(&mut self) {

@@ -1597,8 +1597,8 @@ public sealed partial class PlayerView : UserControl
             return;
         double target = _resumeTarget;
         _resumeTarget = -1; // apply once per open
-        // PRD: skip resume when < 5% watched or within 30s of the end.
-        if (OkPlayer.Core.HomeLead.IsResumable(target, Vm.Duration))
+        // PRD §12.1: skip resume in the opening part or within 30s of the end.
+        if (OkPlayer.Core.HomeLead.IsResumable(_currentPath ?? string.Empty, target, Vm.Duration))
         {
             Vm.SeekToFraction(target / Vm.Duration);
             ShowToast($"Resumed at {FormatPreviewTime(target)}");
