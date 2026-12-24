@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -9,43 +10,75 @@ using OkPlayer.Core;
 namespace OkPlayer.App.Services;
 
 /// <summary>The Recycle Bin of Windows, through the shell's IFileOperation.
-/// <para>What keeps a file from being deleted for good: before the shell deletes anything it calls
-/// <see cref="Sink.PreDeleteItem"/> with TSF_DELETE_RECYCLE_IF_POSSIBLE set only when the item goes to the Recycle Bin.
-/// Without that flag the answer is E_ABORT, and nothing is deleted. A file that is too big, or a bin that is off, is
-/// found out by <see cref="Look"/> before that. And only the place in the bin that Windows names in
-/// <see cref="Sink.PostDeleteItem"/> counts as moved.</para></summary>
+/// <para>What keeps a file from being deleted for good: right before the shell deletes it, it calls
+/// <see cref="Sink.PreDeleteItem"/>, and the answer E_ABORT leaves the file where it is. The flag
+/// TSF_DELETE_RECYCLE_IF_POSSIBLE is missing there for a drive without a Recycle Bin and for a bin that is off, but it is
+/// set for a file that is too big for the bin. So the file is looked at once more in that call
+/// (<see cref="HistoryTrash.MayStillGo"/>): too big, no known limit, another file, or no answer all abort.</para>
+/// <para>FOF_WANTNUKEWARNING is behind that: should Windows still want to delete the file, it asks first. And only the
+/// place in the bin that Windows names in <see cref="Sink.PostDeleteItem"/> counts as moved.</para></summary>
 /// <param name="log">Told why the shell failed.</param>
 internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
 {
-    public TrashFacts Look(string path)
+    public TrashFacts Look(string path) => Look(path, out _);
+
+    /// <param name="place">Where the file really is, as the shell reads it; its folder may be reached through a link, a
+    /// mounted volume or a drive made by subst. Null when there is no file, or none that Windows can name.</param>
+    private static TrashFacts Look(string path, out string? place)
     {
+        place = null;
+        if (TrashPath.ProblemOf(path) is not null)
+            return new TrashFacts(IsUnclear: true);
         if (NetworkPath.IsNetwork(path))
             return new TrashFacts(Drive: DriveType.Network); // may hang, and is refused anyway
         using SafeFileHandle handle = Open(path, out TrashFacts? refused, out bool denied, out bool inUse);
         if (refused is not null)
             return refused;
         if (!GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION info))
-            return new TrashFacts(AccessDenied: true, BinRoom: 0);
+            return new TrashFacts(IsUnclear: true);
         if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
             return new TrashFacts(Exists: false); // a folder has taken the place of the file
+        FileIdentity? file = IdentityOf(handle, info);
+        bool unclear = file is null, link = false;
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            if (GetFileInformationByHandleEx(handle, FileAttributeTagInfo, out FILE_ATTRIBUTE_TAG_INFO tag, (uint)Marshal.SizeOf<FILE_ATTRIBUTE_TAG_INFO>()))
+                link = LeadsElsewhere(tag.ReparseTag);
+            else
+                unclear = true;
+        }
 
-        // Where the file really is: its folder may be reached through a link, a mounted volume or a drive made by subst.
-        string? place = FinalPath(handle, VOLUME_NAME_DOS), onVolume = FinalPath(handle, VOLUME_NAME_GUID);
-        if (place is not null && place.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        string? final = FinalPath(handle, VOLUME_NAME_DOS), onVolume = FinalPath(handle, VOLUME_NAME_GUID);
+        if (final is not null && final.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
             return new TrashFacts(Drive: DriveType.Network);
         int end = onVolume?.IndexOf('}') ?? -1;
-        if (place is null || end < 0)
-            return new TrashFacts(BinRoom: null); // no drive that Windows can name: nothing is known of its bin
+        if (final is null || end < 0)
+            return new TrashFacts(IsLink: link, IsUnclear: unclear, File: file); // nothing is known of its bin
         string volume = onVolume![..(end + 1)];
-        long size = (long)info.nFileSizeHigh << 32 | info.nFileSizeLow;
+        place = Plain(final);
         return new TrashFacts(
-            IsLink: new FileInfo(path).LinkTarget is not null,
+            IsLink: link,
             IsOnlineOnly: (info.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0,
             Drive: (DriveType)GetDriveTypeW(volume + '\\'),
-            Size: size,
+            Size: (long)info.nFileSizeHigh << 32 | info.nFileSizeLow,
             BinRoom: BinRoom(volume),
             AccessDenied: denied,
-            InUse: inUse);
+            InUse: inUse,
+            File: file,
+            IsUnclear: unclear,
+            HasOddName: TrashPath.ProblemOf(final) is not null);
+    }
+
+    /// <summary>The tag stands for another name, as a symbolic link does. A file that OneDrive keeps has a tag as well, and
+    /// is a file all the same.</summary>
+    internal static bool LeadsElsewhere(uint reparseTag) => (reparseTag & 0x20000000) != 0; // IsReparseTagNameSurrogate
+
+    private static FileIdentity? IdentityOf(SafeFileHandle handle, BY_HANDLE_FILE_INFORMATION info)
+    {
+        if (GetFileInformationByHandleEx(handle, FileIdInfo, out FILE_ID_INFO id, (uint)Marshal.SizeOf<FILE_ID_INFO>()))
+            return new FileIdentity(id.VolumeSerialNumber, id.FileIdLow, id.FileIdHigh);
+        ulong index = (ulong)info.nFileIndexHigh << 32 | info.nFileIndexLow; // what other file systems have
+        return index == 0 ? null : new FileIdentity(info.dwVolumeSerialNumber, index, 0);
     }
 
     /// <summary>Open the file itself, not what a link leads to, as somebody who wants to delete it.</summary>
@@ -59,19 +92,22 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
             return handle;
         int error = Marshal.GetLastPInvokeError();
         inUse = error == ERROR_SHARING_VIOLATION;
-        denied = !inUse;
-        handle.Dispose();
-        if (error is not (ERROR_SHARING_VIOLATION or ERROR_ACCESS_DENIED))
+        denied = error == ERROR_ACCESS_DENIED;
+        if (inUse || denied) // its attributes can be read all the same
         {
-            refused = new TrashFacts(Exists: false);
-            return handle;
+            handle.Dispose();
+            handle = CreateFileW(name, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0, OPEN_EXISTING, OPEN_ITSELF, 0);
+            if (!handle.IsInvalid)
+                return handle;
+            error = Marshal.GetLastPInvokeError();
         }
-        // Its attributes can be read all the same.
-        handle = CreateFileW(name, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, 0, OPEN_EXISTING, OPEN_ITSELF, 0);
-        if (handle.IsInvalid)
-            refused = new TrashFacts(AccessDenied: true, BinRoom: 0);
+        refused = IsNotFound(error) ? new TrashFacts(Exists: false)
+            : error == ERROR_ACCESS_DENIED ? new TrashFacts(AccessDenied: true)
+            : new TrashFacts(IsUnclear: true);
         return handle;
     }
+
+    private static bool IsNotFound(int error) => error is ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND;
 
     private static string? FinalPath(SafeFileHandle handle, uint form)
     {
@@ -88,16 +124,16 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
         {
             using RegistryKey? own = Registry.CurrentUser.OpenSubKey(
                 @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\" + volume[volume.IndexOf('{')..]);
-            bool off = own?.GetValue("NukeOnDelete") is int nuke && nuke != 0;
-            int? percent = null;
+            var noRecycleFiles = new List<object?>();
+            var percents = new List<object?>();
             foreach (RegistryKey root in new[] { Registry.LocalMachine, Registry.CurrentUser })
             {
                 using RegistryKey? policy = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer");
-                off |= policy?.GetValue("NoRecycleFiles") is int none && none != 0;
-                percent ??= policy?.GetValue("RecycleBinSize") as int?;
+                noRecycleFiles.Add(policy?.GetValue("NoRecycleFiles"));
+                percents.Add(policy?.GetValue("RecycleBinSize"));
             }
             long driveSize = GetDiskFreeSpaceExW(volume + '\\', out _, out ulong total, out _) ? (long)total : 0;
-            return RecycleBinRoom.Of(off, own?.GetValue("MaxCapacity") is int most ? (uint)most : null, percent, driveSize);
+            return RecycleBinRoom.From(own?.GetValue("NukeOnDelete"), own?.GetValue("MaxCapacity"), noRecycleFiles, percents, driveSize);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
@@ -105,36 +141,44 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
         }
     }
 
-    public RecycleResult Recycle(string path)
+    public RecycleResult Recycle(string path, FileIdentity? expected = null)
     {
-        RecycleResult result = RecycleResult.NotMoved;
-        var thread = new Thread(() => result = RecycleHere(path)) { IsBackground = true, Name = "recycle bin" };
+        RecycleResult result = RecycleResult.Unchecked;
+        var thread = new Thread(() =>
+        {
+            try { result = RecycleHere(path, expected); }
+            catch { result = RecycleResult.Unchecked; } // it would end the player
+        }) { IsBackground = true, Name = "recycle bin" };
         thread.SetApartmentState(ApartmentState.STA); // as the shell wants it
         thread.Start();
         thread.Join();
         return result;
     }
 
-    private RecycleResult RecycleHere(string path)
+    private RecycleResult RecycleHere(string path, FileIdentity? expected)
     {
-        // The place that Look has looked at, so that the shell uses the Recycle Bin of that drive.
-        string? place;
-        using (SafeFileHandle handle = Open(path, out TrashFacts? refused, out _, out _))
-            place = refused is null ? FinalPath(handle, VOLUME_NAME_DOS) : null;
-        if (place is null)
-            return RecycleResult.NotMoved;
         IFileOperation? operation = null;
         IShellItem? item = null;
-        var sink = new Sink();
+        Sink? sink = null;
+        bool handedOver = false;
         try
         {
+            TrashFacts facts = Look(path, out string? place);
+            if (!facts.Exists)
+                return RecycleResult.Gone;
+            expected ??= facts.File;
+            if (place is null || !HistoryTrash.MayStillGo(facts, expected))
+                return RecycleResult.NotMoved;
+            // From here on by the place that was looked at, so that the shell uses the Recycle Bin of that drive.
+            sink = new Sink(() => HistoryTrash.MayStillGo(Look(place), expected), log);
             operation = (IFileOperation)new FileOperationRcw();
             Marshal.ThrowExceptionForHR(operation.SetOperationFlags(
                 FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE | FOF_WANTNUKEWARNING
                 | FOF_NO_CONNECTED_ELEMENTS // the file alone, not what Windows thinks belongs to it
                 | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI));
-            Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(Plain(place), 0, typeof(IShellItem).GUID, out item));
+            Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(place, 0, typeof(IShellItem).GUID, out item));
             Marshal.ThrowExceptionForHR(operation.DeleteItem(item, sink));
+            handedOver = true;
             Marshal.ThrowExceptionForHR(operation.PerformOperations());
         }
         catch (Exception ex) { log(ex); }
@@ -145,31 +189,34 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
             if (operation is not null)
                 Marshal.ReleaseComObject(operation);
         }
-        if (sink.InBin)
-            return RecycleResult.InBin;
-        return IsThere(path) ? RecycleResult.NotMoved : RecycleResult.Unconfirmed;
+        return RecycleResults.After(sink?.InBin == true, handedOver, handedOver ? IsThere(path, expected) : true);
     }
 
     /// <summary>The form the shell reads: without <c>\\?\</c>.</summary>
     private static string Plain(string place) => place.StartsWith(@"\\?\", StringComparison.Ordinal) ? place[4..] : place;
 
-    /// <summary>In doubt it is not there, so that a file that may be lost is not called unmoved.</summary>
-    private static bool IsThere(string path)
+    /// <summary>Whether this very file still has its name. Null when Windows doesn't say.</summary>
+    private static bool? IsThere(string path, FileIdentity? file)
     {
         try
         {
-            File.GetAttributes(NetworkPath.Extended(Path.GetFullPath(path)));
-            return true;
+            using SafeFileHandle handle = CreateFileW(NetworkPath.Extended(Path.GetFullPath(path)), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL, 0, OPEN_EXISTING, OPEN_ITSELF, 0);
+            if (handle.IsInvalid)
+                return IsNotFound(Marshal.GetLastPInvokeError()) ? false : null;
+            return GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION info) && IdentityOf(handle, info) is { } found
+                ? found == file : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return false;
+            return null;
         }
     }
 
     /// <summary>Asked by the shell before it deletes the file, and told afterwards.</summary>
+    /// <param name="mayGo">Looks at the file once more.</param>
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-    internal sealed class Sink : IFileOperationProgressSink
+    internal sealed class Sink(Func<bool> mayGo, Action<Exception> log) : IFileOperationProgressSink
     {
         private bool _recycles;
 
@@ -178,7 +225,9 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
 
         public int PreDeleteItem(uint dwFlags, IntPtr psiItem)
         {
-            _recycles = (dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0;
+            _recycles = false;
+            try { _recycles = (dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0 && mayGo(); }
+            catch (Exception ex) { log(ex); }
             return _recycles ? S_OK : E_ABORT;
         }
 
@@ -225,11 +274,16 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
     private const uint OPEN_EXISTING = 3;
     private const uint OPEN_ITSELF = 0x02200000; // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
     private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
     private const uint FILE_ATTRIBUTE_OFFLINE = 0x1000;
     private const uint FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000;
     private const uint FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000;
     private const uint VOLUME_NAME_DOS = 0;
     private const uint VOLUME_NAME_GUID = 1;
+    private const int FileAttributeTagInfo = 9;
+    private const int FileIdInfo = 18;
+    private const int ERROR_FILE_NOT_FOUND = 2;
+    private const int ERROR_PATH_NOT_FOUND = 3;
     private const int ERROR_ACCESS_DENIED = 5;
     private const int ERROR_SHARING_VIOLATION = 32;
 
@@ -240,6 +294,14 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle hFile, int fileInformationClass, out FILE_ID_INFO lpFileInformation, uint dwBufferSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle hFile, int fileInformationClass, out FILE_ATTRIBUTE_TAG_INFO lpFileInformation, uint dwBufferSize);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
@@ -261,6 +323,18 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
         public uint dwFileAttributes;
         public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
         public uint dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_ID_INFO
+    {
+        public ulong VolumeSerialNumber, FileIdLow, FileIdHigh;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_ATTRIBUTE_TAG_INFO
+    {
+        public uint FileAttributes, ReparseTag;
     }
 
     [ComImport, Guid("3ad05575-8857-4850-9277-11b85bdb8e09")]

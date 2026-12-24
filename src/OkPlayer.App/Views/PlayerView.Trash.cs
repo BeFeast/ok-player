@@ -1,3 +1,4 @@
+using System;
 using OkPlayer.Core;
 
 namespace OkPlayer.App.Views;
@@ -8,24 +9,29 @@ public sealed partial class PlayerView
     private void WireTrash()
     {
         HistorySurface.ClosePlayback = CloseForTrash;
-        HistorySurface.Trashed += DropFromQueues;
+        HistorySurface.DropFromQueues = DropFromQueues;
+        HistorySurface.LongToastRequested += ShowToast;
     }
 
-    /// <summary>Windows cannot move a file that the engine has open.</summary>
-    private bool CloseForTrash(string path)
+    /// <summary>Close the file if it plays.</summary>
+    /// <returns>What opens it again, unless the viewer has opened something meanwhile. Null when it does not
+    /// play.</returns>
+    private Func<bool>? CloseForTrash(string path)
     {
         if (!Vm.HasMedia || !HomeLead.IsSameMedia(path, _currentPath))
-            return false;
+            return null;
+        ParkedLane? closed = FrontLane(evenAtTheEnd: true);
         CloseFile();
-        return true;
+        int chosen = _chosenOpens;
+        return () => closed is not null && !_viewUnloaded && !MediaActive && chosen == _chosenOpens && Reopen(closed);
     }
 
-    /// <summary>The queues must not come to a file that is gone. What plays goes on.</summary>
+    /// <summary>Neither the queue in front nor what waits may lead to a file that is gone. What plays goes on.</summary>
     private void DropFromQueues(string path)
     {
-        bool dropped = _playlist?.RemoveMedia(path) == true;
-        _lanes.Parked?.Queue?.RemoveMedia(path);
-        if (dropped)
+        if (_playlist?.RemoveMedia(path) == true)
             RebuildUpNext();
+        if (_lanes.RemoveMedia(path))
+            ApplyPage(); // the way back to it goes
     }
 }
