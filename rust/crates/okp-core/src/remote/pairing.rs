@@ -75,28 +75,33 @@ impl Pairing {
         }
     }
 
-    /// Returns the id of a prompt this one replaces.
+    /// Also returns the id of a prompt that is over now, whether or not a new one
+    /// follows it.
     pub(super) fn start(
         &mut self,
         offer: Offer,
         now: Duration,
-    ) -> Result<Option<String>, StartError> {
-        self.free(&offer.client_id, now)?;
+    ) -> (Option<String>, Result<(), StartError>) {
+        if let Err(error) = self.free(&offer.client_id, now) {
+            return (None, Err(error));
+        }
         self.locked_until = None;
-        let mut replaced = None;
+        let mut over = None;
         if let Some(active) = &self.active {
             // The same phone asks again: a new code, but it still counts, or
             // asking again would give any number of guesses.
-            replaced = Some(active.offer.id.clone());
+            over = Some(active.offer.id.clone());
             self.unconfirmed(now);
-            self.unlocked(now)?;
+            if let Err(error) = self.unlocked(now) {
+                return (over, Err(error));
+            }
         }
         self.active = Some(Active {
             offer,
             attempts_left: ATTEMPTS,
             expires: now + LIFETIME,
         });
-        Ok(replaced)
+        (over, Ok(()))
     }
 
     /// KE2 for this KE1, and how many attempts are left.
@@ -258,7 +263,7 @@ mod tests {
             client_name: "Phone".to_owned(),
             player: PlayerPairing::start(&code, &id, &exchange(client)).unwrap(),
         };
-        pairing.start(offer, at(now)).map(|_| (id, code))
+        pairing.start(offer, at(now)).1.map(|()| (id, code))
     }
 
     /// Both steps of a phone whose user typed this code.

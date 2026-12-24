@@ -11,7 +11,7 @@ use rustls::server::NoServerSessionStorage;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -158,6 +158,13 @@ impl Write for Timed {
         self.stream.write(bytes)
     }
 
+    /// The parts of a handshake leave together. One by one, each would wait until
+    /// the phone has confirmed the one before.
+    fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream.write_vectored(parts)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
@@ -237,5 +244,37 @@ impl Read for Channel {
             Self::Plain(timed) => timed.read(buffer),
             Self::Tls(stream) => stream.read(buffer),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// The player's end, whose time for the request ends at `until`, and the phone's.
+    fn pair(until: Instant) -> (Timed, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let until = Some(until);
+        (Timed { stream, until }, phone)
+    }
+
+    #[test]
+    fn the_parts_of_a_handshake_leave_in_one_write() {
+        let (mut player, _phone) = pair(Instant::now() + READ_DEADLINE);
+        let parts = [IoSlice::new(b"one"), IoSlice::new(b"two")];
+        assert_eq!(player.write_vectored(&parts).unwrap(), 6);
+    }
+
+    #[test]
+    fn a_reply_may_come_after_the_time_for_the_request() {
+        let (player, mut phone) = pair(Instant::now());
+        phone.shutdown(Shutdown::Write).unwrap();
+        Channel::Plain(player).reply(b"late");
+        let mut heard = String::new();
+        phone.read_to_string(&mut heard).unwrap();
+        assert_eq!(heard, "late");
     }
 }

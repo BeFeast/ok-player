@@ -539,3 +539,25 @@ fn a_phone_with_resumption_off_sees_the_certificate_every_time() {
         Err(Failure::Certificate(_))
     ));
 }
+
+/// The real player does the same: the fourth request in a row gets no new code,
+/// and the old one is over.
+#[test]
+fn the_request_that_locks_the_pairing_takes_the_code_from_the_screen() {
+    let mut player = Player::start(json!({}));
+    let mut phone = player.phone();
+    for _ in 0..3 {
+        phone.pair("Phone").unwrap();
+    }
+    let Err(Failure::Refused(answer)) = phone.pair("Phone") else {
+        panic!("a fourth code");
+    };
+    assert_eq!(answer.code(), "pairing_locked");
+    player.paths();
+    let screens = player
+        .events
+        .iter()
+        .filter(|event| event["event"] == "screen");
+    let last = screens.last().unwrap();
+    assert!(last["code"].is_null());
+}

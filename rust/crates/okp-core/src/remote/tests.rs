@@ -95,7 +95,7 @@ pub(super) struct Player {
     phones: Mutex<Vec<(String, String)>>,
     /// The last request to pair.
     asked: Mutex<Option<secure::Asked>>,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 #[derive(Debug, PartialEq)]
@@ -172,7 +172,7 @@ impl Player {
             seconds,
             phones: Mutex::default(),
             asked: Mutex::default(),
-            _directory: directory,
+            directory,
         }
     }
 
