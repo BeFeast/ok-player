@@ -170,8 +170,11 @@ class Server:
                       "RESOLUTION=1920x1080,FRAME-RATE=24", f"main.m3u8?{raw}",
                       encoded, f"main.m3u8?{raw}&AllowVideoStreamCopy=false"]
         else:
-            lines += ['#EXT-X-STREAM-INF:BANDWIDTH=9640000,VIDEO-RANGE=SDR,CODECS="avc1.640028,ac-3",'
-                      "RESOLUTION=1920x1080,FRAME-RATE=24", f"main.m3u8?{raw}"]
+            # A film with a text subtitle. The proxy leaves its playlist out.
+            lines += ['#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=NO,FORCED=NO,AUTOSELECT=YES,'
+                      f'URI="{fake.hover.EDITION}/Subtitles/2/subtitles.m3u8?SegmentLength=30&ApiKey=fixture",LANGUAGE="eng"',
+                      '#EXT-X-STREAM-INF:BANDWIDTH=9640000,VIDEO-RANGE=SDR,CODECS="avc1.640028,ac-3",'
+                      'RESOLUTION=1920x1080,FRAME-RATE=24,SUBTITLES="subs"', f"main.m3u8?{raw}"]
         return "\n".join([*lines, ""])
 
 
@@ -333,6 +336,7 @@ def flow(phone, code_file, server):
     check(info["platform"] == "tvos", "the player is an Apple TV")
     check(info["capabilities"] == ["browse", "search", "play", "transport"], "it lists only what it can do")
     pair(phone, code_file)
+    check(phone.ask("/v1/state", bearer=True)[0] == 401, "a bare token is refused")
     top = phone.ask("/v1/browse")[1]["items"]
     check([item["role"] for item in top] == ["continue", "movies", "shows"], "no YouTube folder")
     check(phone.ask("/v1/search?source=youtube&q=x")[0] == 503, "no YouTube search")
