@@ -1917,7 +1917,7 @@ fn put(document: &mut Value, path: &[String], value: Value) {
     if value.is_null() && !members.contains_key(name) {
         return;
     }
-    let member = members.entry(name.clone()).or_default();
+    let member = members.entry(name.clone()).or_insert(Value::Null);
     put(member, rest, value);
     if member.is_null() || (!rest.is_empty() && member.as_object().is_some_and(Map::is_empty)) {
         members.remove(name);
