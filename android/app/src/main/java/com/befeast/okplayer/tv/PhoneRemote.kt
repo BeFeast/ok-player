@@ -77,6 +77,17 @@ class PhoneRemote(
     private var presence: Pair<String, List<String>>? = null
     /** The play a phone waits for. Another play or a stop replaces it. */
     private var wantedPlay: String? = null
+        set(id) {
+            field = id
+            // Whatever comes next, a film left behind no longer starts by itself.
+            if (session.phase == Phase.AWAY) session.presentation?.paused = true
+            refused = false
+        }
+    /** Plays a phone asked for that are not settled. The film left behind waits for them. */
+    private var choices = 0
+    private var returns = 0
+    /** Shown to phones for a while: the film left behind may not come back by itself. */
+    private var refused = false
     private var failedPlay: FailedPlay? = null
 
     init {
@@ -174,7 +185,14 @@ class PhoneRemote(
         if (previous?.first != next.first) announce()
     }
 
-    private fun state() = session.hostState().json(session.opens, failedPlay)
+    private fun state(): String {
+        val state = session.hostState()
+        // The core passes a sentence on only with an error.
+        val told = if (refused && session.phase == Phase.AWAY) {
+            state.copy(status = HostState.Status.ERROR, message = CLOSED)
+        } else state
+        return told.json(session.opens, failedPlay)
+    }
 
     private fun publish() {
         if (service != null) server.publish(state())
@@ -187,8 +205,12 @@ class PhoneRemote(
         if (service == null) return
         when (event) {
             is PhoneEvent.Command -> {
-                if (event.command == PhoneCommand.Stop) wantedPlay = null
-                session.run(event.command)
+                val command = event.command
+                refused = false
+                if (command == PhoneCommand.Stop) wantedPlay = null
+                if (!session.run(command) && (command == PhoneCommand.Play || command == PhoneCommand.Toggle)) {
+                    playLeftBehind(command)
+                }
                 // The server waits a moment for the new state before it answers.
                 publish()
             }
@@ -204,6 +226,7 @@ class PhoneRemote(
     private fun play(request: PhoneEvent.Play) {
         wantedPlay = request.id
         if (request.item == null) return failed(request.id, "This TV cannot play that.")
+        choices += 1
         scope.launch {
             val wanted = { service != null && wantedPlay == request.id }
             var problem = if (!appear(wanted)) CLOSED else {
@@ -212,6 +235,37 @@ class PhoneRemote(
             }
             if (problem == Session.REPLACED && !stage.visible) problem = LEFT
             problem?.let { failed(request.id, it) }
+            choices -= 1
+            if (stage.visible) appeared()
+        }
+    }
+
+    /** The app is on the screen. What a phone chose replaces the film left behind. */
+    fun appeared() {
+        if (choices == 0) session.comeBack()
+    }
+
+    /** Brings the app back with the film that was playing when it left the screen. */
+    private fun playLeftBehind(command: PhoneCommand) {
+        val film = session.presentation ?: return
+        if (session.phase != Phase.AWAY) return
+        val coming = !film.paused
+        if (coming && command == PhoneCommand.Play) return
+        val mine = "return ${++returns}"
+        wantedPlay = mine
+        if (coming) return
+        film.paused = false
+        scope.launch {
+            val came = appear { service != null && wantedPlay == mine && !film.paused }
+            if (wantedPlay != mine) return@launch
+            wantedPlay = null
+            if (came || session.phase != Phase.AWAY) return@launch
+            refused = true
+            publish()
+            delay(TOLD_MS)
+            if (mine != "return $returns") return@launch
+            refused = false
+            publish()
         }
     }
 
@@ -265,6 +319,7 @@ class PhoneRemote(
         const val RETRY_MS = 15_000L
         const val RECONNECT_SECONDS = 15
         const val APPEAR_MS = 10_000L
+        const val TOLD_MS = 10_000L
         const val CLOSED = "OK Player is closed on the TV and may not open by itself. Open it there first."
         const val LEFT = "Somebody left OK Player on the TV before the video opened. Choose it again."
     }

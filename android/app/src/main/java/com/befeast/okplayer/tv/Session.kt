@@ -28,9 +28,16 @@ class Presentation(val item: Item, start: Double) {
     var copied = false; internal set
     /** A copy has failed. The server encodes it instead. */
     var safe = false; internal set
+    /** Its stream opens paused. */
+    var paused = false; internal set
+    /** It has been on the screen, so its place is worth keeping. */
+    var seen = false; internal set
+    /** While the app is away nobody else knows it. */
+    var duration: Double? = null; internal set
 }
 
-enum class Phase { LOADING, SHOWING, FAILED }
+/** `AWAY`: the app left the screen. The film keeps its place and has no player and no stream. */
+enum class Phase { LOADING, SHOWING, FAILED, AWAY }
 
 /** The sentence on the TV and on the phone. Never a server's own text. */
 enum class Failure(val message: String) {
@@ -302,14 +309,16 @@ class Session(
     }
 
     fun attach(transport: Transport, request: Presentation) {
-        if (presentation !== request) return
+        if (presentation !== request || phase == Phase.AWAY) return
         this.transport = transport
         playbackChanged()
     }
 
     /** The player started, stopped or moved. */
     fun playbackChanged() {
-        awake = presentation != null && phase != Phase.FAILED && transport?.paused != true
+        awake = presentation?.let {
+            phase != Phase.FAILED && phase != Phase.AWAY && !(transport?.paused ?: it.paused)
+        } ?: false
         onPlaybackChange()
     }
 
@@ -317,6 +326,7 @@ class Session(
     fun showing(request: Presentation) {
         if (presentation !== request || phase != Phase.LOADING) return
         phase = Phase.SHOWING
+        request.seen = true
         playbackChanged()
     }
 
@@ -334,7 +344,7 @@ class Session(
 
     /** `position` is where it was, or was going. Without one nothing has played. */
     fun fail(request: Presentation, why: Failure, position: Double = request.start) {
-        if (presentation !== request || phase == Phase.FAILED) return
+        if (presentation !== request || phase == Phase.FAILED || phase == Phase.AWAY) return
         request.start = position
         phase = Phase.FAILED
         failure = why
@@ -344,7 +354,36 @@ class Session(
     }
 
     fun tryAgain(request: Presentation) {
-        if (presentation === request) present(request.item, request.start)
+        if (presentation !== request) return
+        present(request.item, request.start)
+        presentation?.seen = request.seen
+    }
+
+    /** The app leaves the screen. The decoder and the server's conversion go back at once. A film
+     * that never showed a picture was not opened yet, and does not come back by itself. */
+    fun leave() {
+        val film = presentation ?: return
+        if (phase == Phase.FAILED || phase == Phase.AWAY) return
+        if (!film.seen) return closeVideo(film)
+        transport?.let {
+            film.start = it.position
+            film.duration = it.duration ?: film.duration
+        }
+        film.paused = true
+        phase = Phase.AWAY
+        transport = null
+        onPresentation(null)
+        releaseStream(film)
+        playbackChanged()
+    }
+
+    /** The app is on the screen again: the film opens where it was, paused unless a phone asked. */
+    fun comeBack() {
+        val film = presentation ?: return
+        if (phase != Phase.AWAY) return
+        phase = Phase.LOADING
+        onPresentation(film)
+        playbackChanged()
     }
 
     fun closeVideo(request: Presentation) {

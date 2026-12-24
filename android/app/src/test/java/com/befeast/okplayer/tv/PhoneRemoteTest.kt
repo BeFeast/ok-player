@@ -11,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -264,6 +265,112 @@ class PhoneRemoteTest {
         remote.receive(play("b", "film"))
         advanceTimeBy(200)
         assertEquals("film", core.session.presentation!!.item.id)
+    }
+
+    /** A film that played at 1500 s when somebody pressed Home. */
+    private suspend fun TestScope.leftBehind(core: FakeCore): PhoneRemote = ready(core).also {
+        core.session.present(FakeCore.FILM, 1500.0)
+        core.session.show(FakeTransport(1500.0))
+        stage.visible = false
+        core.session.leave()
+    }
+
+    @Test
+    fun aPhonePlaysTheFilmLeftBehind() = runTest {
+        for (action in listOf("play", "toggle")) {
+            val core = FakeCore(this)
+            val remote = leftBehind(core)
+            val film = core.session.presentation!!
+            val before = stage.opened
+            remote.receive(command("seek", 600))
+            remote.receive(command("skip", -20))
+            remote.receive(command("skip", -9000))
+            remote.receive(command("seek", 700))
+            server.states.last().let {
+                assertEquals("paused", it.getString("status"))
+                assertEquals(700.0, it.getDouble("position"), 0.0)
+                assertTrue(it.getBoolean("can_seek"))
+            }
+            assertEquals("moving it opens nothing", before, stage.opened)
+            remote.receive(command(action))
+            runCurrent()
+            assertEquals(before + 1, stage.opened)
+            assertSame(film, core.session.presentation)
+            assertEquals(Phase.LOADING, core.session.phase)
+            assertFalse("it really plays", film.paused)
+            assertEquals(700.0, film.start, 0.0)
+        }
+    }
+
+    @Test
+    fun aFilmLeftBehindComesBackPausedWhenTheAppMayNotOpenOrTheWishIsOver() = runTest {
+        val core = FakeCore(this)
+        val remote = leftBehind(core)
+        fun status() = server.states.last().getString("status")
+        stage.canOpen = false
+        remote.receive(command("play"))
+        runCurrent()
+        assertEquals("error", status())
+        assertEquals(PhoneRemote.CLOSED, server.states.last().getString("message"))
+        advanceTimeBy(PhoneRemote.TOLD_MS + 1)
+        assertEquals("paused", status())
+        assertTrue(core.session.presentation!!.paused)
+        // It may open, but the window does not come before somebody changes their mind.
+        stage.canOpen = true
+        stage.appears = false
+        for (action in listOf("pause", "toggle")) {
+            remote.receive(command("play"))
+            advanceTimeBy(500)
+            assertFalse(core.session.presentation!!.paused)
+            remote.receive(command(action))
+            advanceTimeBy(500)
+            assertTrue(action, core.session.presentation!!.paused)
+        }
+        remote.receive(command("play"))
+        advanceTimeBy(500)
+        remote.receive(play("a", "gone"))
+        assertTrue(core.session.presentation!!.paused)
+        advanceTimeBy(PhoneRemote.APPEAR_MS + 200)
+        stage.visible = true
+        remote.appeared()
+        assertEquals(Phase.LOADING, core.session.phase)
+        assertTrue(core.session.presentation!!.paused)
+        remote.receive(command("stop"))
+        assertNull(core.session.presentation)
+    }
+
+    @Test
+    fun aChoiceReplacesTheFilmLeftBehindWithoutOpeningItFirst() = runTest {
+        val core = FakeCore(this)
+        val remote = leftBehind(core)
+        val film = core.session.presentation!!
+        val opened = mutableListOf<String?>()
+        core.session.onPresentation = { opened += it?.item?.id }
+        remote.receive(play("a", "episode"))
+        runCurrent()
+        assertEquals("episode", core.session.presentation!!.item.id)
+        assertFalse("film" in opened)
+        // A choice that is refused leaves it as it was.
+        core.session.closeVideo(core.session.presentation!!)
+        core.session.present(FakeCore.FILM, 1500.0)
+        core.session.show(FakeTransport(1500.0))
+        stage.visible = false
+        core.session.leave()
+        remote.receive(play("b", "gone"))
+        runCurrent()
+        assertEquals("film", core.session.presentation!!.item.id)
+        assertTrue(core.session.presentation!!.paused && core.session.phase == Phase.LOADING)
+        assertEquals("film", film.item.id)
+        // Forgotten without opening the app.
+        core.session.show(FakeTransport(1500.0))
+        stage.visible = false
+        core.session.leave()
+        val before = stage.opened
+        remote.receive(command("stop"))
+        assertEquals("idle", server.states.last().getString("status"))
+        assertEquals(before, stage.opened)
+        remote.appeared()
+        assertNull(core.session.presentation)
     }
 
     @Test

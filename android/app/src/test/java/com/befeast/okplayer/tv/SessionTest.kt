@@ -149,6 +149,70 @@ class SessionTest {
     }
 
     @Test
+    fun aFilmLeftBehindKeepsItsPlaceWithoutAPlayerOrAStreamAndComesBackPaused() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        session.present(FakeCore.FILM, 30.0)
+        val film = session.presentation!!
+        val players = mutableListOf<Presentation?>()
+        session.onPresentation = { players += it }
+        assertNotNull(session.stream(film))
+        session.attach(FakeTransport(30.0), film)
+        session.showing(film)
+        session.transport!!.seek(2400.0)
+        val opens = session.opens
+        session.leave()
+        advanceUntilIdle()
+        assertEquals("tvstop", core.actions.last())
+        assertEquals(listOf<Presentation?>(null), players)
+        assertNull(session.transport)
+        assertFalse(session.awake)
+        assertEquals(HostState(HostState.Status.PAUSED, "Last Local", "film", 2400.0, 5400.0), session.hostState())
+        // A late word of the released player.
+        session.fail(film, Failure.STREAM, 1.0)
+        session.attach(FakeTransport(), film)
+        assertEquals(Phase.AWAY, session.phase)
+        session.comeBack()
+        assertSame(film, players.last())
+        assertEquals(opens, session.opens)
+        assertTrue(film.paused)
+        assertFalse("paused, so the TV may sleep again", session.awake)
+        assertNotNull(session.stream(film))
+        assertEquals(2400.0, core.requests.last().getDouble("start"), 0.0)
+        // Left again before it is back, and then it cannot be opened.
+        session.leave()
+        session.comeBack()
+        core.replies["tvplay"] = { Reply(error = "Offline") }
+        assertNull(session.stream(film))
+        assertEquals(Phase.FAILED, session.phase)
+        session.leave()
+        assertEquals("the message stays", Phase.FAILED, session.phase)
+        session.tryAgain(film)
+        assertEquals(2400.0, session.presentation!!.start, 0.0)
+        assertFalse(session.presentation!!.paused)
+        session.leave()
+        assertEquals("tried again, and left before the picture", Phase.AWAY, session.phase)
+    }
+
+    @Test
+    fun aFilmThatNeverOpenedOrWhoseAccountIsGoneDoesNotComeBack() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        session.present(FakeCore.FILM, 30.0)
+        session.leave()
+        assertNull(session.presentation)
+        session.present(FakeCore.FILM, 30.0)
+        session.attach(FakeTransport(30.0), session.presentation!!)
+        session.showing(session.presentation!!)
+        session.leave()
+        session.signOut()
+        session.comeBack()
+        assertNull(session.presentation)
+    }
+
+    @Test
     fun theTvStaysAwakeOnlyWhileTheFilmPlaysOrLoads() = runTest {
         val core = FakeCore(this)
         core.session.pair()

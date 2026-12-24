@@ -64,11 +64,18 @@ before zero, and Media3 refuses that. Other sound of a copied film becomes stere
 stereo AAC. If a copied film fails, shows nothing for 20 seconds, or has a picture or sound that
 Media3 leaves out without an error, the app asks once for the encoded one at the same place.
 
-The stream opens at the resume point, and the server starts ffmpeg once for it. Leaving the app closes the video. Playback is not reported to Jellyfin,
-and there are no subtitles yet.
+The stream opens at the resume point, and the server starts ffmpeg once for it. Playback is
+not reported to Jellyfin, and there are no subtitles yet.
+
+When the app leaves the screen, because somebody pressed Home or the TV went to sleep, the
+decoder and the server's stream go back at once and nothing plays. The film keeps its place and
+is there again, paused, when the app is back. Meanwhile a phone sees it as paused and can move
+or stop it, and **play** brings the app to the front, with the permission above. The place is kept
+in memory only: if Android ends the app's process, it is lost. **Back** closes a film for good.
 
 ## Changes
 
+- **0.1.4** (5): a film keeps its place while the TV sleeps or another app is in front.
 - **0.1.3** (4): **Try again** goes on where the film stopped, the TV may sleep while a film is
   paused, and a phone's choice no longer opens in the background after somebody left the app.
 - **0.1.2** (3): films with text subtitles start. They play without the subtitles.
@@ -97,7 +104,8 @@ keystore and a file with its password. An update must have the same key.
 
 `verify-remote.py` runs the whole way on a TV emulator: sign-in with the arrows, pairing, play
 from a closed app with and without the permission, a killed app, transport, a copied film with a
-text subtitle, one that fails and is tried again, one whose sound the TV cannot play, a reboot,
+text subtitle, one that fails and is tried again,
+one that is left with sleep and with Home, one whose sound the TV cannot play, a reboot,
 and the switch. After each part it looks for titles, addresses, codes and tokens in the log. Every request of its phone is signed. The
 steps on the TV are in `tvtest/`. The emulator's core is built with the feature
 `loopback-fixtures`, which keeps a sign-in at the synthetic server; a release has it not.

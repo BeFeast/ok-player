@@ -15,13 +15,13 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         app.stage.visible = true
+        app.remote.appeared()
         app.remote.resume()
     }
 
     override fun onStop() {
         app.stage.visible = false
-        // The decoder and the server's conversion go back at once.
-        app.session.presentation?.let(app.session::closeVideo)
+        app.session.leave()
         super.onStop()
     }
 }

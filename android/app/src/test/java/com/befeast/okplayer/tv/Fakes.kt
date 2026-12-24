@@ -102,6 +102,7 @@ class FakeStage : Stage {
     override fun open() {
         opened += 1
         visible = appears
+        if (appears) remote.appeared()
     }
     override fun startService() = remote.setServing(true)
     override fun stopService() = remote.setServing(false)
