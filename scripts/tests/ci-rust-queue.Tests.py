@@ -4,6 +4,7 @@
 Nothing here compiles Rust: build-slot, cargo and the system tools are small scripts.
 """
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import fcntl
 import importlib.util
 import json
@@ -307,6 +308,19 @@ class Background(Bench):
             text=True, capture_output=True, timeout=30)
         return result.returncode, result.stdout + result.stderr, time.monotonic() - started
 
+    def adopt_orphans(self):
+        """As the first process of the job's container: orphans come here, and nobody collects them."""
+        prctl, subreaper = ctypes.CDLL(None, use_errno=True).prctl, 36
+        self.assertEqual(prctl(subreaper, 1, 0, 0, 0), 0)
+        self.addCleanup(prctl, subreaper, 0, 0, 0, 0)
+
+    def collect(self, group):
+        try:
+            while True:
+                os.waitpid(-group, 0)
+        except ChildProcessError:
+            pass
+
     def test_start_returns_at_once_and_wait_gives_the_words_and_the_exit_code(self):
         for code in (0, 1, 75):
             shutil.rmtree(self.root / "queue", ignore_errors=True)
@@ -322,10 +336,14 @@ class Background(Bench):
         code, output, _ = self.call("wait")
         self.assertEqual(code, 75)
         self.assertIn("INFRASTRUCTURE, not a test failure", output)
+        self.adopt_orphans()
         self.call("start", "import time\nprint('begun', flush=True)\ntime.sleep(60)")
         time.sleep(0.5)
-        os.killpg(int((self.root / "queue/pid").read_text()), signal.SIGKILL)
+        pid = int((self.root / "queue/pid").read_text())
+        self.addCleanup(self.collect, pid)
+        os.killpg(pid, signal.SIGKILL)
         code, output, _ = self.call("wait")
+        self.assertIn("State:\tZ", Path(f"/proc/{pid}/status").read_text(), "as in the container of the job")
         self.assertEqual(code, 75)
         self.assertIn("INFRASTRUCTURE, not a test failure", output)
         self.assertIn("begun", output)

@@ -10,6 +10,14 @@ set -uo pipefail
 directory="${2:?usage: ci-rust-queue-background.sh start|wait DIRECTORY}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Nobody collects an orphan that ended in the job's container: it stays as a zombie, and
+# `kill -0` still finds it.
+runs() {
+  local state
+  state="$(sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$1/status" 2>/dev/null)"
+  [[ -n "$state" && "$state" != [ZX] ]]
+}
+
 case "${1:-}" in
   start)
     mkdir -p "$directory"
@@ -27,7 +35,7 @@ case "${1:-}" in
       exit 75
     }
     while [[ ! -f "$directory/exit" ]]; do
-      if ! kill -0 "$pid" 2>/dev/null; then
+      if ! runs "$pid"; then
         # It may have ended between the two looks.
         [[ -f "$directory/exit" ]] && break
         cat "$directory/output.log" 2>/dev/null
