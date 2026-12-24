@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import XCTest
 @testable import OKPlayerShell
 
@@ -140,6 +141,35 @@ final class YouTubePageTests: XCTestCase {
         let progress = page.requests.filter { $0["op"] as? String == "progress" }
         XCTAssertEqual(progress.map { $0["position"] as? Double }, [1, 6, 11, 100])
         XCTAssertEqual(progress.last?["finished"] as? Bool, true)
+    }
+
+    @MainActor
+    func testTheSortMenuShowsItsWholeTitle() throws {
+        _ = NSApplication.shared
+        let model = model(FakePage())
+        model.shown()
+        var controls: [String: HistoryControl] = [:]
+        let host = NSHostingView(rootView: YouTubePageView(model: model)
+            .coordinateSpace(name: "history-surface")
+            .onPreferenceChange(HistoryBoundsKey.self) { controls = $0 })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 700),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        for width: CGFloat in [1280, 800, 440] {
+            window.setContentSize(NSSize(width: width, height: 700))
+            let deadline = Date().addingTimeInterval(0.15)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            } while Date() < deadline
+            let frame = try XCTUnwrap(controls["youtube.sort"]?.frame)
+            XCTAssertGreaterThan(frame.width, 80, "\(width)")
+            XCTAssertLessThanOrEqual(frame.maxX, width, "\(width)")
+        }
     }
 
     /// The real core page: every field this shell reads is in its reply.

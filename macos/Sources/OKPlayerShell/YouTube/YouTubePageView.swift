@@ -149,6 +149,9 @@ struct YouTubePageView: View {
         .padding(.horizontal, 18).padding(.top, 12).padding(.bottom, 8)
     }
 
+    private static let sorts = [("for_me", "For Me"), ("newest", "Newest"), ("oldest", "Oldest"),
+                                ("duration_asc", "Shortest"), ("duration_desc", "Longest"), ("viewed", "Viewed")]
+
     private func filters(width: CGFloat) -> some View {
         HStack(spacing: 10) {
             let status = Picker("Watch status", selection: pref(\.statusFilter)) {
@@ -173,14 +176,13 @@ struct YouTubePageView: View {
                 }
             }.fixedSize()
             Spacer(minLength: 0)
-            Picker("Sort by", selection: pref(\.sortMode)) {
-                Text("For Me").tag("for_me")
-                Text("Newest").tag("newest")
-                Text("Oldest").tag("oldest")
-                Text("Shortest").tag("duration_asc")
-                Text("Longest").tag("duration_desc")
-                Text("Viewed").tag("viewed")
-            }.labelsHidden().fixedSize().help("Sort by")
+            // A pop-up picker here was squeezed to its first letter. A menu takes
+            // the width of its title.
+            Menu("Sort: " + (Self.sorts.first { $0.0 == (model.page?.prefs.sortMode ?? "for_me") }?.1 ?? "For Me")) {
+                Picker("Sort by", selection: pref(\.sortMode)) {
+                    ForEach(Self.sorts, id: \.0) { Text($0.1).tag($0.0) }
+                }.labelsHidden().pickerStyle(.inline)
+            }.fixedSize().historyBounds("youtube.sort")
         }
         .disabled(model.page == nil)
         .padding(.horizontal, 18).padding(.bottom, 10)
