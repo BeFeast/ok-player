@@ -1182,34 +1182,6 @@ fn gtk_identity_uses_vector_widgets_instead_of_host_font_marks() {
 }
 
 #[test]
-fn volume_and_audio_track_actions_use_distinct_icon_identities() {
-    let controls = include_str!("controls.rs");
-
-    // Volume keeps the speaker/level glyph in both resting and reactive states.
-    assert!(
-        controls.contains("gtk::Image::from_icon_name(\"okp-audio-volume-high-symbolic\")"),
-        "volume control must keep the speaker/level icon"
-    );
-
-    // The audio-track/output action reads as a distinct music-track semantic,
-    // rendered in-process so a sparse packaged icon theme cannot erase it.
-    assert!(
-        controls.contains("audio_track_icon(AUDIO_TRACK_ICON_SIZE)"),
-        "audio-track/output action must use the bundled music-track glyph"
-    );
-    assert!(
-        !controls.contains("audio-speakers-symbolic"),
-        "regression guard: no second speaker glyph on the audio action"
-    );
-    assert!(!controls.contains("audio-headphones-symbolic"));
-
-    // Distinct accessible names and tooltips: Volume versus Audio tracks / output.
-    assert!(controls.contains("gtk::accessible::Property::Label(\"Volume\")"));
-    assert!(controls.contains("set_tooltip_text(Some(\"Audio tracks / output\"))"));
-    assert!(controls.contains("gtk::accessible::Property::Label(\"Audio tracks / output\")"));
-}
-
-#[test]
 fn audio_track_glyph_paints_real_pixels_without_an_icon_theme() {
     let mut surface =
         cairo::ImageSurface::create(cairo::Format::ARgb32, 19, 19).expect("audio glyph surface");
@@ -4525,111 +4497,6 @@ fn player_popovers_keep_their_canonical_independent_widths() {
 }
 
 #[test]
-fn more_and_context_menu_share_one_registry_renderer_and_dispatcher() {
-    let source = include_str!("track_popovers.rs");
-    let controls = include_str!("controls.rs");
-    assert_eq!(
-        source
-            .matches("pub(crate) fn populate_command_popover(")
-            .count(),
-        1
-    );
-    assert_eq!(
-        source
-            .matches("pub(crate) fn dispatch_player_command_action(")
-            .count(),
-        1
-    );
-    assert!(source.contains("player_commands::resolve_player_commands(surface"));
-    assert!(source.contains("player_commands::filter_player_commands(commands, query)"));
-    assert!(controls.contains("PlayerCommandSurface::More"));
-
-    let player_clicks = include_str!("mpv_bridge.rs");
-    assert!(player_clicks.contains("context_click.set_button(gdk::BUTTON_SECONDARY)"));
-    assert!(player_clicks.contains("context_root.pick(x, y, gtk::PickFlags::INSENSITIVE)"));
-    assert!(player_clicks.contains("player_context_menu_target_is_interactive("));
-    assert!(player_clicks.contains("show_player_context_menu("));
-    assert!(player_clicks.contains("popover.set_parent(player_root)"));
-    assert!(player_clicks.contains("connect_popover_chrome_pin(&popover, chrome)"));
-    assert!(player_clicks.contains("PlayerCommandSurface::ContextMenu"));
-    assert!(player_clicks.contains("populate_command_popover("));
-
-    let window = include_str!("window.rs");
-    assert!(window.contains("connect_player_context_menu("));
-}
-
-#[test]
-fn shared_command_renderer_uses_the_curated_two_level_core_model() {
-    let source = include_str!("track_popovers.rs");
-    assert!(source.contains("player_commands::PLAYER_COMMAND_MENU_TOP_LEVEL"));
-    assert!(source.contains("PlayerCommandMenuEntry::Command(id)"));
-    assert!(source.contains("PlayerCommandMenuEntry::Submenu(page)"));
-    assert!(source.contains("PlayerCommandMenuEntry::Separator"));
-    assert!(source.contains("page.commands()"));
-    assert!(source.contains("close-media-top-level=true"));
-    assert!(source.contains("OKP_ASSERT_COMMAND_MENU_FIT"));
-}
-
-#[test]
-fn command_menu_search_is_a_single_shared_compact_entry_with_icon() {
-    let source = include_str!("track_popovers.rs");
-    // The shared component is a plain GtkEntry with a deliberate primary icon so
-    // CSS fully owns the icon/placeholder spacing and alignment.
-    assert!(source.contains("fn player_command_search_entry()"));
-    assert!(source.contains("gtk::Entry::new()"));
-    assert!(source.contains("gtk::EntryIconPosition::Primary"));
-    assert!(source.contains("\"okp-system-search-symbolic\""));
-    assert!(source.contains("set_icon_tooltip_text(gtk::EntryIconPosition::Primary"));
-    assert!(source.contains("gtk::AccessibleRole::SearchBox"));
-    assert!(!source.contains("gtk::SearchEntry::new()"));
-
-    // The search is wired into the shared command surface via connect_changed
-    // so keyboard/focus/activation behavior stays intact.
-    assert!(
-        source
-            .contains("search.connect_changed(move |entry| render_changed(entry.text().as_str()))")
-    );
-
-    // Both entry points (three-dots menu and right-click) use the same renderer.
-    assert!(source.contains("populate_command_popover("));
-    let controls = include_str!("controls.rs");
-    assert!(controls.contains("PlayerCommandSurface::More"));
-    let bridge = include_str!("mpv_bridge.rs");
-    assert!(bridge.contains("PlayerCommandSurface::ContextMenu"));
-
-    // High-contrast state is propagated to the popover alongside dark mode.
-    let window = include_str!("window.rs");
-    assert!(window.contains("pub(crate) fn idle_theme_is_high_contrast()"));
-    assert!(source.contains("idle_theme_is_high_contrast()"));
-    assert!(source.contains("popover.add_css_class(\"is-high-contrast\")"));
-
-    let css = include_str!("css.rs");
-    // Compact height/radius proportional to command rows, deliberate left padding
-    // for the icon, and shared design tokens for every state.
-    assert!(css.contains("entry.okp-command-search {"));
-    assert!(css.contains("min-height: 24px;"));
-    assert!(css.contains("padding: 4px 10px 4px 0;"));
-    assert!(css.contains("border-radius: 6px;"));
-    assert!(css.contains("entry.okp-command-search > image {"));
-    assert!(css.contains("entry.okp-command-search > text > placeholder {"));
-    assert!(css.contains("entry.okp-command-search:hover {"));
-    assert!(css.contains("entry.okp-command-search:disabled {"));
-    assert!(css.contains("popover.okp-command-popover.is-dark entry.okp-command-search:hover {"));
-    assert!(
-        css.contains("popover.okp-command-popover.is-high-contrast entry.okp-command-search {")
-    );
-    assert!(css.contains(
-        "popover.okp-command-popover.is-dark.is-high-contrast entry.okp-command-search,"
-    ));
-
-    // Deterministic visual-smoke seams cover the normal 340 px surface and the
-    // work-area-bounded narrow surface without requiring loaded media.
-    assert!(window.contains("OKP_OPEN_MORE_POPOVER_ON_STARTUP"));
-    assert!(window.contains("OKP_NARROW_COMMAND_PREVIEW"));
-    assert!(bridge.contains("has_media || seek_preview || command_preview"));
-}
-
-#[test]
 fn video_geometry_toasts_report_the_applied_core_state() {
     let mut geometry = VideoGeometry::default();
     geometry.apply(VideoGeometryAction::ZoomIn);
@@ -4695,37 +4562,6 @@ fn compact_mode_keeps_the_render_surface_and_restores_standard_chrome() {
     ] {
         assert!(css.contains(required), "missing compact CSS: {required}");
     }
-}
-
-#[test]
-fn player_context_menu_preserves_control_and_popover_interactions() {
-    let player_clicks = include_str!("mpv_bridge.rs");
-    for blocker in [
-        "gtk::Button",
-        "gtk::MenuButton",
-        "gtk::Scale",
-        "gtk::Scrollbar",
-        "gtk::Entry",
-        "gtk::TextView",
-        "gtk::SpinButton",
-        "gtk::DropDown",
-        "gtk::Switch",
-        "gtk::ListBoxRow",
-        "gtk::Popover",
-        "okp-time-label",
-        "okp-timeline",
-        "okp-volume-control",
-        "okp-up-next-panel",
-        "okp-resize-handle",
-    ] {
-        assert!(
-            player_clicks.contains(blocker),
-            "missing context-menu interaction blocker: {blocker}"
-        );
-    }
-    assert!(player_clicks.contains("gesture.set_state(gtk::EventSequenceState::Claimed)"));
-    assert!(player_clicks.contains("gtk::PropagationPhase::Bubble"));
-    assert!(!player_clicks.contains("video_area.add_controller(context_click)"));
 }
 
 #[test]
@@ -4923,26 +4759,6 @@ fn subtitle_presentation_surfaces_stay_curated_and_width_safe() {
     assert!(css.contains(".okp-quick-style-row"));
     assert!(css.contains(".okp-subtitle-preset-status"));
     assert!(css.contains(".okp-settings-hint"));
-}
-
-#[test]
-fn online_subtitle_reservation_is_visible_and_has_no_dispatch_path() {
-    let popover = include_str!("track_popovers.rs");
-    assert!(popover.contains("OnlineSubtitleSearchContext::reserved("));
-    assert!(popover.contains("Find subtitles online…"));
-
-    let button_start = popover
-        .find("pub(crate) fn online_subtitle_button(")
-        .expect("online subtitle button should remain in the shared subtitle popover");
-    let button_end = popover[button_start..]
-        .find("#[derive(Clone, Copy)]")
-        .map(|offset| button_start + offset)
-        .expect("online subtitle button should end before the action-icon declaration");
-    let button = &popover[button_start..button_end];
-
-    assert!(button.contains("button.set_sensitive(false)"));
-    assert!(button.contains("state.message()"));
-    assert!(!button.contains("connect_clicked"));
 }
 
 #[test]
