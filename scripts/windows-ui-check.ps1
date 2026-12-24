@@ -1545,10 +1545,10 @@ Scenario 'playlists-change' {
     Send-Key 'Esc'
     Wait-Gone 'Rename playlist' ''
   }
+  $private = { Open-ByRightClick (Find 'Pick up where you left off*' 'Text' $MainWindow); $item = Wait-For 'Private session' { Find-All 'Private session' '' | Select-Object -First 1 }
+    $item.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle(); Start-Sleep -Seconds 1 }
   Step 'a private session hides the playlists, and its end brings them back' {
     [Desk]::SetForegroundWindow($MainWindow) | Out-Null
-    $private = { Open-ByRightClick (Find 'Pick up where you left off*' 'Text' $MainWindow); $item = Wait-For 'Private session' { Find-All 'Private session' '' | Select-Object -First 1 }
-      $item.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle(); Start-Sleep -Seconds 1 }
     & $private
     [Desk]::SetForegroundWindow($window) | Out-Null
     Find 'Playlists are hidden' 'Text' $window | Out-Null
