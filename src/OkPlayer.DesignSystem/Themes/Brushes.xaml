@@ -85,7 +85,10 @@
             <SolidColorBrush x:Key="AccentButtonForeground" />
             <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" />
             <SolidColorBrush x:Key="AccentButtonForegroundPressed" />
-            <SolidColorBrush x:Key="SelectorBarItemSelectedPillFillBrush" />
+            <SolidColorBrush x:Key="SelectorBarItemPillFill" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorBrush" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPointerOverBrush" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPressedBrush" />
             <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" />
             <!-- Status -->
             <SolidColorBrush x:Key="OkErrorBrush" />
@@ -156,7 +159,10 @@
             <SolidColorBrush x:Key="AccentButtonForeground" />
             <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" />
             <SolidColorBrush x:Key="AccentButtonForegroundPressed" />
-            <SolidColorBrush x:Key="SelectorBarItemSelectedPillFillBrush" />
+            <SolidColorBrush x:Key="SelectorBarItemPillFill" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorBrush" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPointerOverBrush" />
+            <SolidColorBrush x:Key="ListViewItemSelectionIndicatorPressedBrush" />
             <SolidColorBrush x:Key="NavigationViewSelectionIndicatorForeground" />
             <SolidColorBrush x:Key="OkErrorBrush" />
         </ResourceDictionary>

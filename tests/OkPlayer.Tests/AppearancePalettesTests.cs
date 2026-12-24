@@ -328,7 +328,8 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(expected.Accent, brushes["CheckBoxCheckBackgroundFillChecked"]);
         Assert.Equal(expected.Accent, brushes["RadioButtonOuterEllipseCheckedStroke"]);
         Assert.Equal(expected.Accent, brushes["AccentButtonBackground"]);
-        Assert.Equal(expected.Accent, brushes["SelectorBarItemSelectedPillFillBrush"]);
+        Assert.Equal(expected.Accent, brushes["SelectorBarItemPillFill"]);
+        Assert.Equal(expected.Accent, brushes["ListViewItemSelectionIndicatorBrush"]);
         Assert.Equal(expected.OnAccent, brushes["TextOnAccentFillColorPrimaryBrush"]);
         Assert.Equal(expected.OnAccent, brushes["ToggleSwitchKnobFillOn"]);
         Assert.Equal(expected.OnAccent, brushes["CheckBoxCheckGlyphForegroundChecked"]);

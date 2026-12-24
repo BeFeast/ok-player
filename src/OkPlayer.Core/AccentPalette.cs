@@ -97,7 +97,10 @@ public sealed record AccentPalette(
         yield return ("AccentButtonForegroundPointerOver", onAccent);
         yield return ("AccentButtonForegroundPressed", onAccentPressed);
 
-        yield return ("SelectorBarItemSelectedPillFillBrush", accent);
+        yield return ("SelectorBarItemPillFill", accent);
+        yield return ("ListViewItemSelectionIndicatorBrush", accent);
+        yield return ("ListViewItemSelectionIndicatorPointerOverBrush", accentHover);
+        yield return ("ListViewItemSelectionIndicatorPressedBrush", accentPressed);
         yield return ("NavigationViewSelectionIndicatorForeground", accent);
     }
 

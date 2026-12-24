@@ -25,8 +25,6 @@ public sealed partial class MusicLibraryWindow : Window
     private IReadOnlyList<MusicSong> _songs = []; // as listed on the right: this is what Play queues
     private MusicLibrary? _shown;
     private bool _filling, _closed;
-    private readonly SolidColorBrush _selectorBarAccentBrush = new();
-    private readonly Windows.UI.ViewManagement.AccessibilitySettings _accessibility = new();
 
     /// <summary>The user chose something to play.</summary>
     public event Action<MusicQueue>? PlayRequested;
@@ -332,16 +330,7 @@ public sealed partial class MusicLibraryWindow : Window
     // ---- window ----
 
     private void ApplyTheme()
-    {
-        Root.RequestedTheme = AccentManager.RequestedTheme;
-        if (_accessibility.HighContrast)
-        {
-            ViewBar.Resources.Remove("AccentFillColorDefaultBrush");
-            return;
-        }
-        _selectorBarAccentBrush.Color = AccentManager.ActiveAccentColor;
-        ViewBar.Resources["AccentFillColorDefaultBrush"] = _selectorBarAccentBrush;
-    }
+        => Root.RequestedTheme = AccentManager.RequestedTheme;
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);

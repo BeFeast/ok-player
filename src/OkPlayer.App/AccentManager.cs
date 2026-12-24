@@ -40,19 +40,6 @@ internal static class AccentManager
     /// <summary>The current palette's own accent, whatever the accent source is.</summary>
     public static AccentPalette PaletteAccent => AppearancePalettes.Accent(Appearance);
 
-    /// <summary>The active accent colour for the currently visible theme side (respects <c>AccentSource == "System"</c>).</summary>
-    public static Color ActiveAccentColor
-    {
-        get
-        {
-            ResolvedAppearance appearance = Appearance;
-            AccentPalette p = App.Settings.Current.AccentSource == "System"
-                ? FromSystem()
-                : AppearancePalettes.Accent(appearance);
-            return ToColor(AppearancePalettes.IsDark(appearance.Active) ? p.AccentDark : p.AccentLight);
-        }
-    }
-
     /// <summary>The <see cref="ElementTheme"/> a window root must request: the active palette's side, or
     /// Default while the appearance follows Windows.</summary>
     public static ElementTheme RequestedTheme
