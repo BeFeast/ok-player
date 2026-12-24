@@ -455,6 +455,19 @@ if [[ "${1:-}" == "--inner" ]]; then
   wait "$app_pid" 2>/dev/null || true
   app_pid=""
 
+  # An update that can be installed is offered over the player.
+  timeout 40s env OKP_DEBUG_INTERACTIONS=1 OKP_SETTINGS_UPDATE_PREVIEW=available "$BINARY" \
+    >"$OUT_DIR/update-app.log" 2>&1 &
+  app_pid=$!
+  wait_for_plane "$OUT_DIR/update-app.log" update || {
+    echo "the player does not show the update it can install" >&2
+    tail -n 60 "$OUT_DIR/update-app.log" >&2
+    exit 1
+  }
+  kill "$app_pid" 2>/dev/null || true
+  wait "$app_pid" 2>/dev/null || true
+  app_pid=""
+
   # Compact mode floats its own controls over the video, the play button in the middle of
   # it. Those planes must be reported too, or the drag target would cover a control.
   timeout 60s env OKP_DEBUG_INTERACTIONS=1 OKP_START_COMPACT=1 "$BINARY" "$FIXTURE" \
@@ -477,6 +490,15 @@ if [[ "${1:-}" == "--inner" ]]; then
     tail -n 60 "$OUT_DIR/compact-app.log" >&2
     exit 1
   fi
+  for _ in $(seq 1 40); do
+    compact_state="$(xprop -id "$compact_window_id" _NET_WM_STATE 2>/dev/null || true)"
+    [[ "$compact_state" == *_NET_WM_STATE_ABOVE* ]] && break
+    sleep 0.1
+  done
+  [[ "$compact_state" == *_NET_WM_STATE_ABOVE* ]] || {
+    echo "the compact window does not stay above other windows: $compact_state" >&2
+    exit 1
+  }
   compact_verdict="$(compact_overlap_verdict "$OUT_DIR/compact-app.log" "$compact_seq")" || {
     printf '%s\n' "$compact_verdict" >&2
     echo "the compact drag target overlaps the compact play control" >&2

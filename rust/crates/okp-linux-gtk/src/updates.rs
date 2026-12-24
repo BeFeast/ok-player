@@ -3547,3 +3547,65 @@ fn set_appearance_theme(
         AppearanceTheme::Auto => "Automatic theme selected",
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::on_gtk_thread;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn skipping_an_update_clears_it_from_the_player_and_keeps_it_in_settings() {
+        on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(path.clone()),
+                linux_update: build_linux_update_preview(InstallKind::AppImage, "available")
+                    .unwrap(),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let banner = persistent_update_surface(Rc::clone(&state), Rc::clone(&toast));
+            let page = build_update_action_surface(
+                LinuxUpdateViewKind::Settings,
+                Rc::clone(&state),
+                toast,
+                None,
+            );
+            let shown_buttons = |surface: &gtk::Box| -> Vec<gtk::Button> {
+                let actions = surface.last_child().expect("the row of actions");
+                std::iter::successors(actions.first_child(), gtk::Widget::next_sibling)
+                    .filter_map(|button| button.downcast::<gtk::Button>().ok())
+                    .filter(|button| button.get_visible())
+                    .collect()
+            };
+            let labels = |surface: &gtk::Box| -> Vec<String> {
+                shown_buttons(surface)
+                    .iter()
+                    .filter_map(|button| button.label().map(String::from))
+                    .collect()
+            };
+
+            assert!(banner.get_visible(), "an update is offered over the player");
+            assert_eq!(labels(&banner), ["Skip this version", "Update now"]);
+            assert_eq!(labels(&page), ["Skip this version", "Update now"]);
+
+            shown_buttons(&banner)[0].emit_clicked();
+
+            assert!(!banner.get_visible(), "a skipped update leaves the player");
+            assert!(page.get_visible());
+            assert_eq!(
+                labels(&page),
+                ["Install anyway"],
+                "Settings still offers the version that was skipped"
+            );
+            let channel = effective_update_channel(state.borrow().settings.update_channel());
+            assert_eq!(
+                settings::SettingsStore::open_at(path).skipped_update_version(channel),
+                Some(PREVIEW_UPDATE_VERSION),
+                "the next start does not offer it again"
+            );
+        });
+    }
+}
