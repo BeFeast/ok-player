@@ -289,6 +289,48 @@ class Queue(Bench):
         self.wait_for("*.withdrawn")
 
 
+class Background(Bench):
+    """ci-rust-queue-background.sh around a stand-in for ci-rust-queue.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+        shutil.copy(SCRIPTS / "ci-rust-queue-background.sh", self.scripts)
+
+    def call(self, mode, body=None):
+        if body is not None:
+            (self.scripts / "ci-rust-queue.py").write_text(body)
+        started = time.monotonic()
+        result = subprocess.run(
+            ["bash", self.scripts / "ci-rust-queue-background.sh", mode, self.root / "queue"],
+            text=True, capture_output=True, timeout=30)
+        return result.returncode, result.stdout + result.stderr, time.monotonic() - started
+
+    def test_start_returns_at_once_and_wait_gives_the_words_and_the_exit_code(self):
+        for code in (0, 1, 75):
+            shutil.rmtree(self.root / "queue", ignore_errors=True)
+            started, _, seconds = self.call(
+                "start", f"import sys, time\ntime.sleep(3)\nprint('verdict {code}')\nsys.exit({code})")
+            self.assertEqual(started, 0)
+            self.assertLess(seconds, 2.5)
+            waited, output, _ = self.call("wait")
+            self.assertEqual(waited, code)
+            self.assertIn(f"verdict {code}", output)
+
+    def test_wait_is_never_green_without_an_answer(self):
+        code, output, _ = self.call("wait")
+        self.assertEqual(code, 75)
+        self.assertIn("INFRASTRUCTURE, not a test failure", output)
+        self.call("start", "import time\nprint('begun', flush=True)\ntime.sleep(60)")
+        time.sleep(0.5)
+        os.killpg(int((self.root / "queue/pid").read_text()), signal.SIGKILL)
+        code, output, _ = self.call("wait")
+        self.assertEqual(code, 75)
+        self.assertIn("INFRASTRUCTURE, not a test failure", output)
+        self.assertIn("begun", output)
+
+
 class Task(Bench):
     """ci-rust-queue-task.sh around stand-ins for the two scripts it calls."""
 
