@@ -176,7 +176,8 @@ final class FeedbackPanelTests: XCTestCase {
                                                 osVersion: "14", arch: "arm64", channel: "preview"),
                                     diagnostics: nil, screenshot: png)
         let form = FeedbackForm(privacy: "The screenshot is public.", reporterName: "",
-                                draft: .init(token: "draft", report: report, message: "Saved for retry."))
+                                draft: .init(token: "draft", report: report, message: "Saved for retry."),
+                                sendLabel: "Send as New Report")
         let panel = FeedbackPanel(app: app, client: .init(directory: ""), form: form)
         let root = try XCTUnwrap(panel.window.contentView)
         root.layoutSubtreeIfNeeded()
@@ -194,7 +195,7 @@ final class FeedbackPanelTests: XCTestCase {
         XCTAssertNil(panel.screenshot)
         XCTAssertEqual(panel.captureButton.title, "Capture Player Window")
         XCTAssertEqual(panel.descriptionView.string, report.text)
-        XCTAssertEqual(panel.sendButton.title, "Retry")
+        XCTAssertEqual(panel.sendButton.title, "Send as New Report")
         XCTAssertEqual(consent.state, .off)
     }
 }

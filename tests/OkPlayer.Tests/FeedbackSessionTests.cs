@@ -59,7 +59,7 @@ public class FeedbackSessionTests
     {
         var token = Guid.NewGuid();
         var report = new FeedbackReport("Saved words", FeedbackKind.Feature, "Grace", OldMeta, diagnostics, Png);
-        _outbox.OnForm = () => new("Public.", "Ada", new FeedbackDraft(token, report, "Not delivered."));
+        _outbox.OnForm = () => new("Public.", "Ada", new FeedbackDraft(token, report, "Not delivered."), "Retry");
         return token;
     }
 
@@ -78,6 +78,7 @@ public class FeedbackSessionTests
         Assert.Equal(FeedbackKind.Bug, session.Kind);
         Assert.True(session.IncludeDiagnostics);
         Assert.False(session.HasSavedReport);
+        Assert.Equal("Send", session.SendLabel);
     }
 
     [Fact]
@@ -88,6 +89,7 @@ public class FeedbackSessionTests
         await session.OpenAsync();
 
         Assert.True(session.HasSavedReport);
+        Assert.Equal("Retry", session.SendLabel);
         Assert.Equal(("Saved words", "Grace", "Not delivered."), (session.Text, session.ReporterName, session.Status));
         Assert.Equal(FeedbackKind.Feature, session.Kind);
         Assert.Same(Png, session.Screenshot);
@@ -216,18 +218,19 @@ public class FeedbackSessionTests
         Guid first = Guid.NewGuid(), second = Guid.NewGuid();
         var session = await Opened();
 
-        _outbox.OnSubmit = () => throw new FeedbackException("Temporarily unavailable.", first);
+        _outbox.OnSubmit = () => throw new FeedbackException("Temporarily unavailable.", first, "Retry");
         await session.SubmitAsync();
         Assert.Equal((FeedbackState.Editing, "Temporarily unavailable."), (session.State, session.Status));
         Assert.True(session.HasSavedReport);
-        Assert.Equal("No sound", session.Text);
+        Assert.Equal(("No sound", "Retry"), (session.Text, session.SendLabel));
 
-        _outbox.OnSubmit = () => throw new FeedbackException("Rate limited.", second);
+        _outbox.OnSubmit = () => throw new FeedbackException("Already arrived.", second, "Send as New Report");
         await session.SubmitAsync();
         // Refused before it was saved: the report of the second attempt is still the pending one.
         _outbox.OnSubmit = () => throw new FeedbackException("Too long.", null);
         await session.SubmitAsync();
         Assert.True(session.HasSavedReport);
+        Assert.Equal("Send as New Report", session.SendLabel);
         _outbox.OnSubmit = () => Receipt;
         await session.SubmitAsync();
 
