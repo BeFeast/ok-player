@@ -14,6 +14,7 @@ use crate::resolved_stream_cache::page_key;
 use crate::url_poster;
 use crate::url_resolver::{ResolvedChapter, ResolvedUrlStream};
 use crate::youtube_access::{self, YoutubeVideo, YoutubeVideoDetails};
+use crate::youtube_open;
 
 /// The most pages remembered; the one used longest ago goes first.
 const MAX_PAGES: usize = 64;
@@ -48,9 +49,10 @@ pub struct PageFacts {
 }
 
 impl PageFacts {
-    /// `None` when `stream` is live, or when YouTube answered with another video.
+    /// `None` when `stream` is live, when YouTube answered with another video, and for a clip of
+    /// YouTube: it comes with the chapters of the whole video it was cut from.
     fn from_stream(stream: &ResolvedUrlStream, chapters_known: bool) -> Option<Self> {
-        let is_youtube = youtube_access::youtube_video_id(&stream.original_url).is_some();
+        let is_youtube = youtube_open::is_youtube_url(&stream.original_url);
         if stream.is_live || (is_youtube && stream.youtube.is_none()) {
             return None;
         }
@@ -314,6 +316,10 @@ mod tests {
         let paid = "https://www.youtube.com/watch?v=factsPaid01";
         crate::url_resolver::parse_yt_dlp_json(&page("trailer0001"), paid).unwrap();
         assert_eq!(recall(paid), None);
+
+        let clip = "https://www.youtube.com/clip/UgkxFactsClip01";
+        crate::url_resolver::parse_yt_dlp_json(&page("factsClip01"), clip).unwrap();
+        assert_eq!(recall(clip), None, "the chapters are of the whole video");
     }
 
     #[test]

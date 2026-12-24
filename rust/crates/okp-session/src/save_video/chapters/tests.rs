@@ -334,6 +334,10 @@ fn a_saved_video_carries_the_page_and_its_streams_are_untouched() {
         assert_eq!(pictures, usize::from(extension != "webm"), "{extension}");
         // Nothing in the file says where the video came from.
         let content = fs::read(&bench.target).unwrap();
+        if extension == "mp4" {
+            let at = |name: &[u8]| content.windows(4).position(|here| here == name).unwrap();
+            assert!(at(b"moov") < at(b"mdat"), "the index comes first");
+        }
         for secret in [bench.url.as_str(), bench.root.path().to_str().unwrap()] {
             let found = content
                 .windows(secret.len())

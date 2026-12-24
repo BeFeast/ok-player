@@ -235,6 +235,10 @@ pub fn remux_args(
             args.push(tag.into());
         }
     }
+    if container == RemuxContainer::Mp4 {
+        // As yt-dlp writes it: what reads the file from its beginning can play it at once.
+        args.extend(words(&["-movflags", "+faststart"]));
+    }
     args.extend(words(&["-progress", "pipe:1", "-nostats", "-f"]));
     args.push(container.muxer().into());
     args.push(file_url(files.output));
