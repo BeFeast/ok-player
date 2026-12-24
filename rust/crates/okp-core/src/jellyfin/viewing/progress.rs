@@ -95,6 +95,11 @@ impl Viewing {
             && self.active.iter().all(|open| open.stream != sample.stream)
     }
 
+    /// The viewer cleared the places while `stream` was open.
+    pub(in crate::jellyfin) fn was_cleared(&self, stream: &str) -> bool {
+        self.writable() && self.cleared.contains(stream)
+    }
+
     /// `stream` plays, but the server could not say anything about it.
     pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str) {
         self.unseen.insert(stream.to_owned());
@@ -111,6 +116,8 @@ impl Viewing {
             && let Some(playback) = self.active.iter_mut().find(|open| open.stream == stream)
         {
             playback.observed_playing = true;
+            // What the server says of the film now may be newer than what was watched here.
+            playback.sync = false;
         }
     }
 

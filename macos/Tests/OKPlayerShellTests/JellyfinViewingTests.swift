@@ -752,12 +752,83 @@ extension JellyfinViewingTests {
         XCTAssertEqual(samples, [3150])
         show(.paused, at: 3152)
         XCTAssertEqual(samples, [3150, 3152])
-        answers.forEach { $0(JellyfinReply(error: "Jellyfin is unavailable.", watching: true)) }
-        show(.playing, at: 3152)
+        show(.playing, at: 3153) // two are on their way
+        XCTAssertEqual(samples, [3150, 3152])
+        answers[0](JellyfinReply(error: "Jellyfin is unavailable.", watching: true))
+        XCTAssertEqual(samples, [3150, 3152, 3153])
+        answers[1](JellyfinReply(saved: true))
         answers[2](JellyfinReply(saved: true))
         Thread.sleep(forTimeInterval: 1.1)
-        show(.playing, at: 3153)
-        XCTAssertEqual(samples, [3150, 3152, 3152, 3153])
+        show(.playing, at: 3154)
+        XCTAssertEqual(samples, [3150, 3152, 3153, 3154])
+    }
+
+    func testAFilmThatBuffersFirstIsFollowedWithoutAProblem() {
+        var playing: [Bool] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: []))
+            case "observe":
+                let plays = request["playing"] as? Bool == true
+                playing.append(plays)
+                reply(plays ? JellyfinReply(saved: true) : JellyfinReply(watching: true)) // as the core answers
+            default: break
+            }
+        }
+        let source = MediaSource(kind: .url, location: "okpjellyfin://back/Jellyfin.mkv")
+        for buffering in [true, false] {
+            library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 60, duration: 7200,
+                                                    buffering: buffering), privateSession: false)
+        }
+        XCTAssertEqual(playing, [false, true])
+        XCTAssertNil(library.viewingProblem)
+    }
+
+    func testAFilmFromAPrivateSessionIsFollowedOnceItIsOpenedAgain() {
+        var samples: [Double] = []
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: []))
+            case "observe": samples.append(request["position"] as? Double ?? -1); reply(JellyfinReply(saved: true))
+            default: break
+            }
+        }
+        let source = MediaSource(kind: .url, location: "okpjellyfin://back/Jellyfin.mkv")
+        func show(_ time: Double, isPrivate: Bool) {
+            library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: time, duration: 7200),
+                                    privateSession: isPrivate)
+        }
+        show(60, isPrivate: true)
+        show(90, isPrivate: false)
+        show(91, isPrivate: false)
+        XCTAssertEqual(samples, [])
+        library.observePlayback(SessionSnapshot(), privateSession: false) // the player closed it
+        show(60, isPrivate: false)
+        XCTAssertEqual(samples, [60])
+    }
+
+    func testAFilmTheCoreNoLongerKnowsIsNoProblemOfTheHistory() {
+        var samples = 0
+        var answer = JellyfinReply(error: "Not available.", expired: false, unknown: true)
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history": reply(JellyfinReply(items: []))
+            case "observe": samples += 1; reply(answer)
+            default: break
+            }
+        }
+        func show(_ stream: String) {
+            library.observePlayback(SessionSnapshot(status: .playing, source: MediaSource(kind: .url, location: stream),
+                                                    timePos: 60, duration: 7200), privateSession: false)
+        }
+        show("okpjellyfin://one/Jellyfin.mkv")
+        show("okpjellyfin://one/Jellyfin.mkv")
+        XCTAssertEqual(samples, 1)
+        XCTAssertNil(library.viewingProblem)
+        answer = JellyfinReply(error: "Could not save the place.")
+        show("okpjellyfin://two/Unavailable") // Retry opened it
+        XCTAssertEqual(samples, 2)
+        XCTAssertNotNil(library.viewingProblem)
     }
 
     func testDecoderFailureReportedAtEOFStopsAtTheLastActualSample() {

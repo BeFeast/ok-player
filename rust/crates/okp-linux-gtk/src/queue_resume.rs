@@ -51,6 +51,9 @@ impl Waits {
     }
 }
 
+/// Up Next while its title waits, and where that starts.
+pub(crate) type Waiting = (Vec<PlaylistItem>, Option<f64>);
+
 /// A row the viewer asked for before its account was there.
 #[derive(Clone, Debug)]
 pub(crate) struct Chosen {
@@ -258,6 +261,23 @@ fn parked_title_waits(state: &PlayerState) -> bool {
     okp_core::jellyfin::is_resume_placeholder(url) || state.queue_resume.is_parked(row)
 }
 
+/// The parked queue is about to be replaced. One that only waited is on disk still, and must
+/// not come back over what the viewer has chosen since.
+pub(crate) fn parked_queue_goes(state: &mut PlayerState) {
+    if !parked_title_waits(state) {
+        return;
+    }
+    let Some(parked) = state.lanes.parked() else {
+        return;
+    };
+    let position = parked.position;
+    let Some(row) = parked.queue.list().current().cloned() else {
+        return;
+    };
+    state.queue_resume.restoring(row, position);
+    state.queue_resume.cancel();
+}
+
 /// Whether the title in front is one that came back and plays or can play now. Asking the
 /// client for other rows would end it.
 pub(crate) fn has_opened(state: &PlayerState) -> bool {
@@ -270,12 +290,10 @@ pub(crate) fn has_opened(state: &PlayerState) -> bool {
 /// The private session was switched. A queue that only waits was not played in it: it may come
 /// back in the next start, unless something was opened or queued meanwhile.
 pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
-    let waits = state
-        .current_url
-        .as_deref()
-        .is_some_and(okp_core::jellyfin::is_resume_placeholder)
-        && !state.playlist.is_opening();
-    let rows = state.playlist.list().items().to_vec();
+    // The server may have answered that it does not offer the title now.
+    let waits = title_waits(state) && !state.playlist.is_opening();
+    let place = current_history_source(state).and_then(|row| state.queue_resume.place_of(&row));
+    let rows = (state.playlist.list().items().to_vec(), place);
     if private {
         let public = waits && !state.playlist.is_kept_from_next_start();
         state.waiting_before_private = public.then_some(rows);

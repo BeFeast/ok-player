@@ -3291,7 +3291,7 @@ public sealed partial class PlayerView : UserControl
             _reachedEnd = true;
             SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out
         }
-        if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceOver(_queueReturn.Unplayed) is string next)
+        if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceOver(_queueReturn.CannotOpen) is string next)
         {
             if (OkPlayer.Core.HomeLead.IsSameMedia(next, _currentPath))
             {

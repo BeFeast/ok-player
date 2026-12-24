@@ -731,9 +731,17 @@ impl Jellyfin {
                         if direct::saved::is_music(sample.stream()) {
                             return Ok(json!({}));
                         }
-                        if self.viewing.may_follow(&sample)
-                            && direct::saved::can_follow(server, sample.stream())
+                        let follows = self.viewing.may_follow(&sample);
+                        if self.viewing.was_cleared(sample.stream())
+                            || (follows && !direct::saved::can_follow(server, sample.stream()))
                         {
+                            // The viewer cleared its place, or it is not this client's any more,
+                            // as after a new content policy. Not a failure of the history, and
+                            // no later sample will do better.
+                            return Ok(json!({"error":Failure::InvalidRequest.message(),
+                                "expired":false, "unknown":true}));
+                        }
+                        if follows {
                             if !sample.plays() && !self.viewing.played_unseen(sample.stream()) {
                                 // Nothing to keep yet, and no mistake: a film may begin with
                                 // buffering. It is followed from the first sample that plays.

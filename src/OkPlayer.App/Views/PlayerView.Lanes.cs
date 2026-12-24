@@ -133,7 +133,7 @@ public sealed partial class PlayerView
                 Vm.Play(); // it did not open, and the viewer has been told
             return;
         }
-        _queueReturn.InFront();
+        _queueReturn.InFront(parked);
         _queueResume.QueueReturned(parked.Withheld);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again

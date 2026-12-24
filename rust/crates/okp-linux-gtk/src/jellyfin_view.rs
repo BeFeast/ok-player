@@ -626,10 +626,15 @@ pub(crate) struct LibrarySurface {
     earlier_profiles: RefCell<Vec<String>>,
     /// The policy in force was asked for in a private session, which has no profile.
     private_policy: Cell<bool>,
+    /// The last policy did not get through, so the client opens nothing. Retry and opening the
+    /// library send it again.
+    policy_owed: Cell<bool>,
     /// The client signed in and then got no policy: it takes no other sign-in.
     unusable_client: Cell<bool>,
     /// The restored title that was open when the viewer cleared the history.
     cleared_title: RefCell<Option<String>>,
+    /// The restored title that played in a private session and has been open since.
+    private_title: RefCell<Option<String>>,
     /// The waiting title the viewer chose while signed out.
     chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
     /// Bumps when the queue is asked for again: an answer to an earlier request is void.
@@ -886,8 +891,10 @@ impl LibrarySurface {
             playlist_profile: RefCell::new(None),
             earlier_profiles: RefCell::default(),
             private_policy: Cell::new(false),
+            policy_owed: Cell::new(false),
             unusable_client: Cell::new(false),
             cleared_title: RefCell::new(None),
+            private_title: RefCell::new(None),
             chosen_title: RefCell::new(None),
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
@@ -1467,6 +1474,9 @@ impl LibrarySurface {
             if let Some(pending) = self.pending_collection.borrow_mut().take() {
                 self.open_collection(&pending);
             }
+            if self.policy_owed.get() {
+                self.resume_queue(None);
+            }
             return;
         }
         if self.silent_restoring.get() {
@@ -1574,6 +1584,7 @@ impl LibrarySurface {
         playhead: Option<Playhead>,
         private: bool,
     ) {
+        self.note_private(open, playhead, private);
         if !private {
             self.leave_private_policy(open);
             self.follow_restored(open, playhead);
@@ -1801,6 +1812,7 @@ impl LibrarySurface {
             if reply["error"].is_string() || reply["expired"] == true {
                 me.restored.set(false);
                 me.unusable_client.set(me.model.borrow().user.is_none());
+                me.policy_owed.set(me.model.borrow().user.is_some());
                 me.queue_still_waits(&reply);
                 if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
                     if me.model.borrow().user.is_none() {

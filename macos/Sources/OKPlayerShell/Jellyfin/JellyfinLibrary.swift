@@ -102,7 +102,7 @@ struct JellyfinReply: Decodable {
     var scopeCounts, genreCounts: [String: Int]?
     var hint: String?
     var verifiedLAN: Bool?
-    var viewing, writable, sync, saved, reported, revokePending, watching: Bool?
+    var viewing, writable, sync, saved, reported, revokePending, watching, unknown: Bool?
     var resumeAt, previewFrom: Double?
     var queued: [JellyfinTitle]?
     var playlistProfile: String?
@@ -600,14 +600,17 @@ final class JellyfinLibrary {
     }
 
     @ObservationIgnored private var armed: String?
-    /// What was open when the viewer cleared the places: it is not followed again.
+    /// What was open when the viewer cleared the places or switched the private session, or what the
+    /// core refused: it is not followed again until it is opened anew.
     @ObservationIgnored private var clearedStream: String?
     @ObservationIgnored private var lastSample: ViewingSample?
     @ObservationIgnored private var lastSent: TimeInterval = 0
     @ObservationIgnored private var checkpoints = 0
-    /// The last checkpoint on its way. Until it is answered the clock sends no other one: a server
-    /// that is silent for seconds would collect one a second, with every library request behind them.
-    @ObservationIgnored private var checking: Int?
+    /// The checkpoints on their way. The clock waits for all of them, a pause for all but one: a server
+    /// that is silent for seconds would collect them, with every library request behind.
+    @ObservationIgnored private var checking: Set<Int> = []
+    /// The last checkpoint the core was told.
+    @ObservationIgnored private var told: ViewingSample?
     @ObservationIgnored private var cancelPendingObservations: () -> Void = {}
     @ObservationIgnored private var pendingStops = 0
     @ObservationIgnored private var quitCallbacks: [() -> Void] = []
@@ -2055,7 +2058,7 @@ extension JellyfinLibrary {
         queued = []
         armed = nil
         lastSample = nil
-        checking = nil
+        checking = []
         viewingAvailable = false
         playlistProfile = nil
         viewingWritable = false
@@ -2182,8 +2185,12 @@ extension JellyfinLibrary {
     // The session owns the playback clock. Project only an actual Direct Play
     // reader from this login, never the selected card or an arbitrary URL.
     func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
+        // Closed, or opened anew: what was refused of it is over. Also while nothing is followed.
+        if clearedStream != snapshot.source?.location || snapshot.status == .opening { clearedStream = nil }
         if guest != privateSession {
             privateSession = guest
+            // The snapshot still has what plays. It is not followed on the other side.
+            clearedStream = snapshot.source?.location
             if let user, !previewing, sessionStore == nil {
                 genre = ""
                 scope = .all
@@ -2225,9 +2232,9 @@ extension JellyfinLibrary {
             sendSample(previous, stopped: true, finished: finished)
         }
         // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
-        // follows it from its first sample. Songs are called "Music" there.
+        // follows it from its first sample, also when Retry opened it. Songs are called "Music" there.
         if armed == nil, snapshot.status == .playing, let stream, stream != clearedStream,
-           stream.hasPrefix("okpjellyfin://"), stream.contains("/Jellyfin.") {
+           stream.hasPrefix("okpjellyfin://"), !stream.contains("/Music.") {
             armed = stream
         }
         guard let stream, armed == stream || lastSample?.stream == stream else { return }
@@ -2247,8 +2254,8 @@ extension JellyfinLibrary {
               position.isFinite, duration.isFinite, position >= 0 else { return }
         let sample = ViewingSample(stream: stream, position: position, duration: duration, playing: playing)
         let now = ProcessInfo.processInfo.systemUptime
-        // A pause or a new film goes out at once. The clock waits for the answer: the next sample says it all.
-        let needsUpdate = ended || lastSample?.playing != playing || (checking == nil && now - lastSent >= 1)
+        let turned = lastSample == nil || told?.playing != playing
+        let needsUpdate = ended || (turned && checking.count < 2) || (checking.isEmpty && now - lastSent >= 1)
         if ended {
             if verifiedFile?.token == stream { verifiedFile = nil }
             if armed == stream { armed = nil }
@@ -2297,14 +2304,14 @@ extension JellyfinLibrary {
         ]
         checkpoints += 1
         let checkpoint = checkpoints
-        if stopped { pendingStops += 1 } else { checking = checkpoint }
+        if stopped { pendingStops += 1 } else { checking.insert(checkpoint); told = sample }
         send(request) { [weak self, epoch = account] reply in
             guard let self else { return }
-            if checking == checkpoint { checking = nil }
+            checking.remove(checkpoint)
             defer { if stopped { self.stopCompleted() } }
             guard epoch == account, !privateSession else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            if let error = reply.error { viewingProblem = error }
+            if let error = reply.error, reply.unknown != true { viewingProblem = error }
             if reply.error != nil, reply.watching != true, !stopped {
                 // The core does not follow this one. Asking again would only fail again.
                 clearedStream = sample.stream
@@ -2319,6 +2326,12 @@ extension JellyfinLibrary {
                 // The movie can still be playing in the corner. Refresh only
                 // on a saved checkpoint, never on every playback clock tick.
                 revisitHome()
+            }
+            // Paused or resumed while two were on their way: no later sample may say so.
+            if !stopped, checking.count < 2, let last = lastSample,
+               last.stream != told?.stream || last.playing != told?.playing {
+                lastSent = ProcessInfo.processInfo.systemUptime
+                sendSample(last, stopped: false, finished: false)
             }
         }
     }

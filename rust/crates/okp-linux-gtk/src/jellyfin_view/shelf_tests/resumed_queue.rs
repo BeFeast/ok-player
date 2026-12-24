@@ -627,3 +627,110 @@ fn a_film_the_server_refuses_to_describe_is_asked_for_once() {
         assert_eq!(asked(), before + 1);
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_was_watched_in_a_private_session_is_no_place_after_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        let stream = player.stream();
+        let playing = |at: f64| Playhead::new(Some(at), Some(LENGTH), true);
+        player.set_private(true);
+        let library = &player.library;
+        library.follow_playback(Some(&stream), playing(left + 30.0), true);
+        player.set_private(false);
+        library.follow_playback(Some(&stream), playing(left + 40.0), false);
+        assert_eq!(library.viewing.followed(), None);
+
+        // Opened anew, it is a film like any other.
+        library.follow_playback(None, None, false);
+        library.follow_playback(Some(&stream), playing(left), false);
+        assert_eq!(library.viewing.followed(), Some(stream));
+        player.settle();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_was_only_shown_in_a_private_session_is_followed_after_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        let stream = player.stream();
+        player.set_private(true);
+        let paused = Playhead::new(Some(left), Some(LENGTH), false);
+        player.library.follow_playback(Some(&stream), paused, true);
+        player.set_private(false);
+        player.poll_at(left);
+        assert_eq!(player.library.viewing.followed(), Some(stream));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_works_after_the_server_was_away_as_a_private_session_ended() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        let waiting = player.shows_the_film();
+        player.set_private(true);
+        player.sign_in(&server);
+        server.host.away.store(true, Ordering::SeqCst);
+        player.set_private(false);
+        assert!(player.card().contains("Your place is kept"));
+        assert!(player.library.playlist_profile.borrow().is_none());
+
+        server.host.away.store(false, Ordering::SeqCst);
+        crate::playlist_ops::load_media_url(&player.state, waiting);
+        player.settle();
+        player.until("Retry brings the film back", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_queue_that_was_replaced_over_a_song_does_not_come_back() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll();
+        assert!(player.document().exists(), "it is only parked");
+        player.open_local("other.mkv");
+        assert!(!player.document().exists());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_the_server_does_not_offer_now_outlives_a_private_session() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let film = server.host.items.lock().unwrap().remove(0);
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.shows_the_film();
+        player.settle();
+        assert!(player.card().contains("does not offer this title now"));
+        player.set_private(true);
+        player.set_private(false);
+        player.close();
+
+        server.host.items.lock().unwrap().push(film);
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+    });
+}

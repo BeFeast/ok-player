@@ -137,7 +137,7 @@ pub(crate) fn start_lane(
     let loaded = open_current(state, start);
     let mut state_mut = state.borrow_mut();
     if loaded {
-        state_mut.lanes.started(lane, outgoing);
+        video_or_album_starts(&mut state_mut, lane, outgoing);
         drop(state_mut);
         set_paused(state, false);
         log_lane(state, "start");
@@ -335,7 +335,19 @@ pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem)
         return;
     }
     let outgoing = if loaded { snapshot_loaded(state) } else { None };
-    state.lanes.started(MediaLane::Video, outgoing);
+    video_or_album_starts(state, MediaLane::Video, outgoing);
+}
+
+/// A fresh queue of `lane` is in front. What was parked may go for it.
+fn video_or_album_starts(
+    state: &mut PlayerState,
+    lane: MediaLane,
+    outgoing: Option<ParkedLane<SessionPlaylist>>,
+) {
+    if outgoing.is_some() || state.lanes.parked_lane() == Some(lane) {
+        crate::queue_resume::parked_queue_goes(state);
+    }
+    state.lanes.started(lane, outgoing);
 }
 
 /// The lanes follow the engine: a closed source leaves nothing loaded.

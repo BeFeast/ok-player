@@ -1086,6 +1086,39 @@ fn a_film_of_a_saved_row_keeps_its_place_once_it_plays() {
 }
 
 #[test]
+fn a_first_sample_that_does_not_play_costs_no_place() {
+    for away in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = movie();
+        let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+        row["MediaSources"] = info["MediaSources"].clone();
+        let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+        let mut answers = vec![(200, account(1), ""), (200, rows, "")];
+        if away {
+            answers.extend([(503, vec![], ""), (503, vec![], "")]);
+        }
+        answers.push((200, original(&["edit"]), ""));
+        let (url, calls) = serve_with_headers(answers);
+        let mut client = Jellyfin::default();
+        login(&mut client, &url);
+        let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+        let stream = saved_film(&mut client, &profile);
+        if away {
+            let missed = request(&mut client, observe(&stream, 600.0, false));
+            assert_eq!(missed["watching"], true, "{missed}");
+        }
+        let mut buffers = observe(&stream, 601.0, false);
+        buffers["playing"] = false.into();
+        let buffers = request(&mut client, buffers);
+        assert_eq!(buffers["watching"], true, "{buffers}");
+        assert_eq!(buffers["error"].is_string(), away, "{buffers}");
+        let plays = request(&mut client, observe(&stream, 602.0, false));
+        assert_eq!(plays["saved"], true, "{plays}");
+        calls.join().unwrap();
+    }
+}
+
+#[test]
 fn a_film_that_played_while_the_server_was_away_keeps_the_place_it_stopped_at() {
     let dir = tempfile::tempdir().unwrap();
     let mut row = movie();
@@ -1119,6 +1152,35 @@ fn a_film_that_played_while_the_server_was_away_keeps_the_place_it_stopped_at() 
 }
 
 #[test]
+fn a_film_that_played_while_the_server_was_away_overwrites_nothing_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let there = serde_json::to_vec(&progress(3120)).unwrap(); // perhaps from a TV meanwhile
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows, ""),
+        (503, vec![], ""),
+        (200, original(&["edit"]), ""),
+        (200, there, ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let consent = request(&mut client, json!({"action":"consent","enabled":true}));
+    assert_eq!(consent["sync"], true);
+    let stream = saved_film(&mut client, &profile);
+    let away = request(&mut client, observe(&stream, 3100.0, false));
+    assert_eq!(away["watching"], true);
+    let stopped = request(&mut client, observe(&stream, 3110.0, true));
+    assert_eq!(stopped["saved"], true, "{stopped}");
+    assert!(stopped["reported"].is_null(), "{stopped}");
+    assert_eq!(calls.join().unwrap().len(), 5);
+}
+
+#[test]
 fn a_film_that_was_open_when_the_places_were_cleared_is_not_followed_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut row = movie();
@@ -1146,6 +1208,7 @@ fn a_film_that_was_open_when_the_places_were_cleared_is_not_followed_again() {
     let paused = request(&mut client, paused);
     assert!(paused["error"].is_string(), "{paused}");
     assert!(paused["watching"].is_null());
+    assert_eq!(paused["unknown"], true, "no failure of the history");
     calls.join().unwrap();
 }
 

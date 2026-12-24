@@ -22,9 +22,11 @@ impl LibrarySurface {
             .current_url
             .as_deref()
             .is_some_and(okp_core::jellyfin::is_direct_play);
-        if self.private_policy.get() && (!plays || queue_resume::title_waits(&self.state.borrow()))
+        if (self.private_policy.get() || self.policy_owed.get())
+            && (!plays || queue_resume::title_waits(&self.state.borrow()))
         {
             self.private_policy.set(false);
+            self.policy_owed.set(false);
             // Signed in during a private session. What follows comes back here.
             *self.chosen_title.borrow_mut() = chosen;
             self.epoch.set(self.epoch.get() + 1);
@@ -145,6 +147,20 @@ impl LibrarySurface {
         }
     }
 
+    /// What plays in a private session is not followed after it either, until it is opened anew.
+    pub(super) fn note_private(
+        &self,
+        open: Option<&str>,
+        playhead: Option<Playhead>,
+        private: bool,
+    ) {
+        if private && playhead.is_some_and(|playhead| playhead.playing) {
+            *self.private_title.borrow_mut() = open.map(str::to_owned);
+        } else if self.private_title.borrow().as_deref() != open {
+            *self.private_title.borrow_mut() = None;
+        }
+    }
+
     /// A film of a restored queue plays: its place is kept like that of any other film, from
     /// the moment it plays and not while it is only shown.
     pub(super) fn follow_restored(&self, open: Option<&str>, playhead: Option<Playhead>) {
@@ -155,6 +171,7 @@ impl LibrarySurface {
             && playhead.position < playhead.duration - 1.0
             && okp_core::jellyfin::is_saved_playlist_stream(stream)
             && self.cleared_title.borrow().as_deref() != Some(stream)
+            && self.private_title.borrow().as_deref() != Some(stream)
             && !self.viewing.follows(stream)
             && !self.viewing.has_refused(stream)
         {
@@ -166,6 +183,7 @@ impl LibrarySurface {
     /// The core applies a content policy now, and `profile` names whose titles it opens.
     pub(super) fn policy_applied(&self, profile: Option<&str>, private: bool) {
         self.private_policy.set(private);
+        self.policy_owed.set(false);
         let before = self.playlist_profile.replace(profile.map(str::to_owned));
         self.earlier_profiles.borrow_mut().extend(before);
     }
