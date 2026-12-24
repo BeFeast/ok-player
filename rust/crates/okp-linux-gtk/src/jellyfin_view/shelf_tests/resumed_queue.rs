@@ -123,7 +123,8 @@ fn the_film_waits_for_the_sign_in_and_then_is_back_paused_where_it_was() {
         crate::playlist_ops::load_media_url(&player.state, waiting.clone());
         assert!(!crate::playlist_ops::jump_playlist_index(&player.state, 0));
         player.settle();
-        assert_eq!(player.told("Sign in to Jellyfin"), 2);
+        // The second time the toast has the same text, which is no change of the label.
+        assert_eq!(player.told("Sign in to Jellyfin"), 1);
         assert_eq!(player.stream(), waiting);
         assert!(player.document().exists());
 
@@ -389,5 +390,66 @@ fn another_waiting_title_that_the_viewer_chose_plays_instead() {
             player.state.borrow().playlist.list().current_index(),
             Some(1)
         );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
+    on_gtk_thread(|| {
+        let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Another Night")];
+        let server = Server::start(films);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let profile = player.library.playlist_profile.borrow().clone().unwrap();
+        let row = |id: &str| {
+            let reference = okp_core::queue_resume::JellyfinRef {
+                profile: profile.clone(),
+                item: id.parse().unwrap(),
+                edition: "edit1".to_owned(),
+            };
+            PlaylistItem::Url(reference.unavailable_row())
+        };
+        let rows = vec![row(FILM), row(OTHER)];
+        let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
+        player.settle();
+        player.until("the first one is back", || player.paused_at(50.0));
+
+        // On to the second one, up to 40 seconds.
+        assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
+        player.until("the second one loads", || {
+            player.playback().time_pos.is_some_and(|time| time < 10.0)
+        });
+        crate::playback::seek_absolute(&player.state, 40.0);
+        player.until("it is at 40 seconds", || player.paused_at(40.0));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        poll_queue_resume(&player.state);
+
+        // A song over it, then the viewer signs out and goes back.
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.library.sign_out();
+        player.settle();
+        player.return_to_film();
+        player.settle();
+        assert!(player.card().starts_with("Sign in to Jellyfin"));
+        assert_eq!(player.state.borrow().playlist.list().len(), 2);
+        player.sign_in(&server);
+        player.until("the second one is back", || player.paused_at(40.0));
+        assert_eq!(
+            player.library.playing_item(&player.stream()).as_deref(),
+            Some(OTHER)
+        );
+
+        // And without the song.
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        poll_queue_resume(&player.state);
+        player.library.sign_out();
+        player.settle();
+        player.sign_in(&server);
+        player.until("it is back again", || player.paused_at(40.0));
     });
 }

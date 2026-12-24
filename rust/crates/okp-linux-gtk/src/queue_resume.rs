@@ -68,11 +68,14 @@ fn follow_place(state: &mut PlayerState) {
         return;
     };
     let time = |mpv: &Mpv| mpv.observed_playback_state().time_pos;
-    if state.queue_resume.place_of(&row).is_some()
-        && let Some(position) = state.mpv.as_ref().and_then(time)
-        && position > 0.0
-    {
+    let Some(position) = state.mpv.as_ref().and_then(time).filter(|at| *at > 0.0) else {
+        return;
+    };
+    if state.queue_resume.place_of(&row).is_some() {
         state.queue_resume.plays(&row, position);
+    } else if has_opened(state) {
+        // A later title of the queue.
+        state.queue_resume.restoring(row, position);
     }
 }
 
@@ -208,6 +211,11 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
                 front = Some(waits.clone());
             }
             state.playlist.authorized_row(&row, waits);
+        }
+        if let Some(parked) = state.lanes.parked_mut() {
+            for (row, waits) in state.queue_resume.wait_again(parked.queue.list(), all) {
+                parked.queue.authorized_row(&row, waits);
+            }
         }
         (front, position.unwrap_or(0.0))
     };

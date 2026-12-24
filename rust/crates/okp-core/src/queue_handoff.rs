@@ -111,6 +111,8 @@ pub struct ShellQueueResume {
     place: Option<Place>,
     /// The Jellyfin document of the last start is on disk, or a thread puts it there.
     kept: bool,
+    /// It is, and the queue in it is parked: what opens now does not replace it.
+    aside: bool,
     /// This process started in a private session, so what is on disk was never shown.
     unseen: bool,
     /// What the client opened of a restored queue. The addresses die with the sign-in and
@@ -222,6 +224,7 @@ impl ShellQueueResume {
     /// removed from History is in it.
     pub fn discard_kept(&mut self) {
         self.discard_unread();
+        self.kept |= std::mem::take(&mut self.aside);
         self.drop_kept();
     }
 
@@ -249,13 +252,24 @@ impl ShellQueueResume {
 
     /// The taken queue is loading `row`, `position` seconds in.
     pub fn restoring(&mut self, row: PlaylistItem, position: f64) {
+        // A title that waits is in front again, so what opens next replaces it.
+        if matches!(&row, PlaylistItem::Url(url) if jellyfin::is_resume_placeholder(url)) {
+            self.kept |= std::mem::take(&mut self.aside);
+        }
         self.place = Some(Place { row, position });
     }
 
     /// The taken queue is on screen, and `row`, its current one, opens nothing until
     /// its account is there. Then it starts `position` seconds in.
     pub fn wait(&mut self, row: PlaylistItem, position: f64) {
-        self.place = Some(Place { row, position });
+        self.restoring(row, position);
+    }
+
+    /// The shell parks the queue that waits, to play something over it. It stays on disk
+    /// until the shell shows it again with [`Self::wait`] or closes.
+    pub fn set_aside(&mut self) {
+        self.place = None;
+        self.aside |= std::mem::take(&mut self.kept);
     }
 
     /// The engine plays `row` and is `position` seconds in. When its source breaks off
@@ -362,6 +376,7 @@ impl ShellQueueResume {
 
     fn clear(&mut self) {
         self.kept = false;
+        self.aside = false;
         let Some(profile) = &self.profile else {
             return;
         };
@@ -387,7 +402,7 @@ impl ShellQueueResume {
         if queue.is_none() && unread.is_none() {
             // What waits for its account is on disk already, unless something was opened
             // or forgotten since.
-            let on_disk = self.kept || self.unseen;
+            let on_disk = self.kept || self.aside || self.unseen;
             if !(on_disk && front.resume_enabled) || self.waiting_row_left(front) {
                 self.clear();
             }

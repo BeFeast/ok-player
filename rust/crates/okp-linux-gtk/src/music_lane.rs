@@ -146,6 +146,11 @@ pub(crate) fn start_lane(
         state_mut.playlist = previous;
         if let Some(outgoing) = outgoing {
             state_mut.playlist = outgoing.queue;
+            let front = state_mut.playlist.list().current().cloned();
+            drop(state_mut);
+            if let Some(row) = front.filter(waits_for_account) {
+                crate::queue_resume::wait_for_account(state, row, outgoing.position);
+            }
         }
     }
     loaded
@@ -418,6 +423,7 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
     // A film that waits for its account has a place, and the engine has nothing of it.
     let waits = current_history_source(state).filter(waits_for_account);
+    let set_aside = waits.is_some();
     let position = match waits {
         Some(row) => state.queue_resume.place_of(&row),
         None => playback.and_then(|playback| playback.time_pos),
@@ -425,6 +431,9 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     .filter(|position| position.is_finite())
     .unwrap_or(0.0)
     .max(0.0);
+    if set_aside {
+        state.queue_resume.set_aside();
+    }
     let paused = playback.is_some_and(|playback| playback.paused);
     let title = display_title(&crate::nfo_title::current_media_title(state));
     let lane = state.lanes.active();

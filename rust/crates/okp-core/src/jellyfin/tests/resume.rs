@@ -497,3 +497,29 @@ fn a_start_in_a_private_session_does_not_drop_a_queue_it_never_showed() {
     assert!(side.quit(&front(&empty), SERVER_WAIT).is_none());
     assert!(!dir.path().join(DOCUMENT).exists());
 }
+
+#[test]
+fn a_song_over_the_waiting_title_leaves_it_on_disk_until_it_is_back() {
+    let mut shell = Shell::shown();
+    let film = shell.list.current().unwrap().clone();
+    shell.side.set_aside();
+    shell.side.cancel(); // the song opens
+    assert!(shell.saved());
+    shell.side.set_private(true);
+    shell.quit(|front| front.private_session = true);
+    assert!(show(shell.dir.path()).is_some(), "nothing was lost");
+
+    // It is back, and something replaces it.
+    let mut shell = Shell::shown();
+    shell.side.set_aside();
+    shell.side.cancel();
+    shell.side.wait(film, 77.5);
+    shell.side.cancel();
+    assert!(!shell.saved());
+
+    // History is cleared while it is parked.
+    let mut shell = Shell::shown();
+    shell.side.set_aside();
+    shell.side.discard_kept();
+    assert!(!shell.saved());
+}
