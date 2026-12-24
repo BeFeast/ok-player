@@ -705,12 +705,6 @@ mod imp {
             &self.inner.sock_path
         }
 
-        /// Short hash of the active bundled solver files.
-        #[must_use]
-        pub fn solver_hash(&self) -> &str {
-            &self.inner.solver_hash
-        }
-
         /// True once background worker initialization failed permanently for
         /// this tool pair.
         #[must_use]
@@ -721,12 +715,6 @@ mod imp {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 == WorkerInitState::Failed
-        }
-
-        /// Path to the real `deno` executable used when fallback is needed.
-        #[must_use]
-        pub fn real_deno_path(&self) -> &Path {
-            &self.inner.deno_exe
         }
 
         /// True if `player_key` already has a preprocessed solver entry in RAM or disk cache.
@@ -2952,18 +2940,8 @@ mod non_unix {
         }
 
         #[must_use]
-        pub fn solver_hash(&self) -> &str {
-            ""
-        }
-
-        #[must_use]
         pub fn is_failed(&self) -> bool {
             false
-        }
-
-        #[must_use]
-        pub fn real_deno_path(&self) -> &Path {
-            Path::new("")
         }
 
         #[must_use]

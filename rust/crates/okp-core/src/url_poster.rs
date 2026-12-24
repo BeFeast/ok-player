@@ -154,11 +154,6 @@ pub fn fetchable_thumbnail_url(url: &str) -> Option<&str> {
     Some(url)
 }
 
-/// Download a thumbnail with [`THUMBNAIL_TIMEOUT`] and [`MAX_THUMBNAIL_BYTES`].
-pub fn fetch_thumbnail(url: &str) -> io::Result<Vec<u8>> {
-    fetch_image(url, 3)
-}
-
 pub(crate) fn fetch_image(url: &str, redirects: u32) -> io::Result<Vec<u8>> {
     fetch_image_with_timeout(url, redirects, THUMBNAIL_TIMEOUT)
 }

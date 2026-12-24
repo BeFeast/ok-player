@@ -1493,10 +1493,6 @@ impl Mpv {
         Self::new_with_options("no", &[])
     }
 
-    pub fn new_with_hwdec(hwdec: &str) -> Result<Self, MpvError> {
-        Self::new_with_options(hwdec, &[])
-    }
-
     pub fn new_with_options(hwdec: &str, options: &[(String, String)]) -> Result<Self, MpvError> {
         let mut this = Self::new_uninitialized()?;
         this.configure_before_initialize(hwdec, "libmpv", options)?;
@@ -2754,10 +2750,6 @@ impl Mpv {
             self.command(&["set", name, value])?;
         }
         Ok(())
-    }
-
-    pub fn adjust_subtitle_scale(&self, delta: f64) -> Result<(), MpvError> {
-        self.set_subtitle_scale(self.observed_subtitle_scale() + delta)
     }
 
     /// Read render API metadata only; never synchronously query core properties.
