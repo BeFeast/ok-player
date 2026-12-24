@@ -43,6 +43,8 @@ public sealed partial class HistoryView : UserControl
     private bool _reloading;        // guards against our own Remove re-triggering a full reload via Changed
     private bool _showMissing;      // only the files that are gone are listed
     private HistoryLayout _layout;
+    private string? _revealed;      // the entry "Show in History" led to, marked until History is opened again
+    private IReadOnlyList<HistoryGroup> _groups = Array.Empty<HistoryGroup>(); // as they are listed
     private bool _dialogOpen;       // a Find or Remove question is on screen; a second one can't open
 
     public HistoryView()
@@ -104,10 +106,47 @@ public sealed partial class HistoryView : UserControl
         _query = string.Empty;
         SearchClear.Visibility = Visibility.Collapsed; // OnSearchChanged is suppressed above, so clear it here
         _showMissing = false;
+        _revealed = null;
         _layout = HistoryLayouts.Of(App.Settings.Current);
 
         Refresh();
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
+    /// <summary>Mark an entry, scroll to it and focus it. Call it after <see cref="Load"/>, which has cleared the search
+    /// and the filter, so that nothing hides the entry.</summary>
+    internal void ShowEntry(string path)
+    {
+        _revealed = path;
+        foreach (var (row, _) in _allRows)
+            row.Revealed = HomeLead.IsSameMedia(row.Path, path);
+        // Once the page is laid out, and what led here has let go of the focus.
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (Visibility != Visibility.Visible || _allRows.FirstOrDefault(x => x.Row.Revealed).Row is not { } row
+                || ElementOf(row) is not { } element)
+                return;
+            (FocusManager.FindFirstFocusableElement(element) as Control)?.Focus(FocusState.Programmatic);
+            element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = 0.5 });
+        });
+    }
+
+    /// <summary>What shows a row, in the list or among the cards. The cards are made only near the visible part, so
+    /// this one is made now.</summary>
+    private FrameworkElement? ElementOf(HistoryRow row)
+    {
+        ItemsControl list = _layout == HistoryLayout.Grid ? CardGroupsList : GroupsList;
+        list.UpdateLayout();
+        int group = _groups.ToList().FindIndex(x => x.Rows.Contains(row));
+        if (group < 0 || list.ContainerFromIndex(group) is not { } container
+            || VisualTreeHelper.GetChildrenCount(container) == 0 || VisualTreeHelper.GetChild(container, 0) is not Panel panel)
+            return null;
+        if (panel.Children.OfType<ItemsControl>().FirstOrDefault() is { } rows)
+            return rows.ContainerFromItem(row) as FrameworkElement;
+        var card = panel.Children.OfType<ItemsRepeater>().FirstOrDefault()?
+            .GetOrCreateElement(_groups[group].Rows.ToList().IndexOf(row)) as FrameworkElement;
+        card?.UpdateLayout();
+        return card;
     }
 
     /// <summary>Re-read history, keeping the search and the filter, and have the files looked at again.</summary>
@@ -131,6 +170,7 @@ public sealed partial class HistoryView : UserControl
                 PlaceholderGradient = AccentManager.PosterPlaceholderBrush(_allRows.Count),
                 AllowFind = !_history.Private,
                 Availability = _history.Availability(path),
+                Revealed = HomeLead.IsSameMedia(path, _revealed),
             };
             if (!string.IsNullOrEmpty(rec.PosterPath) && File.Exists(rec.PosterPath))
             {
@@ -207,6 +247,7 @@ public sealed partial class HistoryView : UserControl
     /// <summary>Fill the list or the cards, whichever the user chose, and empty the other.</summary>
     private void ShowGroups(IReadOnlyList<HistoryGroup> groups)
     {
+        _groups = groups;
         bool grid = _layout == HistoryLayout.Grid;
         GroupsList.ItemsSource = grid ? null : groups;
         CardGroupsList.ItemsSource = grid ? groups : null;
@@ -403,10 +444,7 @@ public sealed partial class HistoryView : UserControl
 
     private void ShowRowMenu(HistoryRow row, FrameworkElement target, Point? at)
     {
-        var menu = new MenuFlyout();
-        if (Application.Current.Resources.TryGetValue("OkMenuFlyoutPresenterStyle", out var style) && style is Style s)
-            menu.MenuFlyoutPresenterStyle = s;
-
+        MenuFlyout menu = NewMenu();
         if (row.IsMissing && row.AllowFind)
         {
             menu.Items.Add(MenuItem("Find file…", (_, _) => _ = FindAsync(row)));
@@ -434,7 +472,15 @@ public sealed partial class HistoryView : UserControl
             menu.ShowAt(target);
     }
 
-    private static MenuFlyoutItem MenuItem(string text, RoutedEventHandler onClick, bool enabled = true)
+    internal static MenuFlyout NewMenu()
+    {
+        var menu = new MenuFlyout();
+        if (Application.Current.Resources.TryGetValue("OkMenuFlyoutPresenterStyle", out var style) && style is Style s)
+            menu.MenuFlyoutPresenterStyle = s;
+        return menu;
+    }
+
+    internal static MenuFlyoutItem MenuItem(string text, RoutedEventHandler onClick, bool enabled = true)
     {
         var item = new MenuFlyoutItem { Text = text, IsEnabled = enabled };
         item.Click += onClick;
@@ -475,7 +521,7 @@ public sealed partial class HistoryView : UserControl
         _reloading = false;        // ...but our own Changed shouldn't trigger a full reload (we update in place)
         if (result == HistoryEditResult.NotSaved)
         {
-            ToastRequested?.Invoke(this, "Not removed: the history could not be saved. Try again");
+            ToastRequested?.Invoke(this, HistoryFormat.RemovalLabel(result));
             return;
         }
         _allRows.RemoveAll(x => ReferenceEquals(x.Row, row));
@@ -484,7 +530,7 @@ public sealed partial class HistoryView : UserControl
             Rebuild();
         else
             Refresh();             // the file was read only now, and there is more in it
-        ToastRequested?.Invoke(this, "Removed from history");
+        ToastRequested?.Invoke(this, HistoryFormat.RemovalLabel(result));
     }
 
     private void OnRowFindClick(object sender, RoutedEventArgs e)

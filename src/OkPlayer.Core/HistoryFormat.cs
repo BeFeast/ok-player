@@ -37,6 +37,10 @@ public static class HistoryFormat
         : pruned > 0 ? $"Removed {pruned} older item{(pruned == 1 ? "" : "s")}"
         : "Retention updated";
 
+    /// <summary>What the viewer is told after "Remove from history", on Home and in History.</summary>
+    public static string RemovalLabel(HistoryEditResult result) => result == HistoryEditResult.NotSaved
+        ? "Not removed: the history could not be saved. Try again" : "Removed from history";
+
     /// <summary>Whether what plays is written down, for the foot of Home and History.</summary>
     public static string RecordingLabel(bool isPrivate) => isPrivate ? "Private mode" : "Recording history";
 
