@@ -108,6 +108,7 @@ mod history_view;
 mod home_view;
 mod integration;
 mod jellyfin_view;
+mod jellyfin_viewing;
 mod jump_ahead;
 mod karaoke;
 mod keyboard;
@@ -1310,6 +1311,8 @@ struct EmptySurface {
     stack: gtk::Stack,
     youtube: Rc<youtube_view::YoutubeView>,
     welcome_host: gtk::Box,
+    /// Home as it is built, unless it is the start page: it takes new content in place.
+    home_page: Rc<RefCell<Option<Rc<home_view::HomePage>>>>,
     history_host: gtk::Box,
     /// OK Player III Library: Jellyfin sign-in, libraries and Direct Play.
     library: Rc<jellyfin_view::LibrarySurface>,
@@ -1477,7 +1480,8 @@ impl EmptySurface {
     ) {
         self.browsing_overlay.set(true);
         self.mark_stale();
-        self.refresh(parent, &state, Rc::clone(&status_toast));
+        // Coming to Home: other content is shown from its top.
+        self.refresh_pages(parent, &state, Rc::clone(&status_toast), false);
         match page {
             IdlePage::Welcome => self.show_welcome(),
             IdlePage::History => self.show_history(parent, state, status_toast),
@@ -1858,6 +1862,10 @@ impl MediaStateOverlay {
     }
 }
 
+const POINTER_BUTTONS: gdk::ModifierType = gdk::ModifierType::BUTTON1_MASK
+    .union(gdk::ModifierType::BUTTON2_MASK)
+    .union(gdk::ModifierType::BUTTON3_MASK);
+
 struct ChromeVisibility {
     revealer: gtk::Revealer,
     linked_revealers: Rc<RefCell<Vec<gtk::Revealer>>>,
@@ -2101,6 +2109,10 @@ impl ChromeVisibility {
         let is_revealed = Rc::clone(&self.is_revealed);
         let osc_visibility = Rc::clone(&self.osc_visibility);
         let source_id = glib::timeout_add_local(Duration::from_millis(2500), move || {
+            // A press held still sends no motion; hiding now would break the drag.
+            if Self::pointer_button_held(&revealer) {
+                return glib::ControlFlow::Continue;
+            }
             hide_source.borrow_mut().take();
             if auto_hide_enabled.get() && pin_count.get() == 0 {
                 if is_revealed.replace(false) {
@@ -2130,6 +2142,18 @@ impl ChromeVisibility {
             glib::ControlFlow::Break
         });
         self.hide_source.borrow_mut().replace(source_id);
+    }
+
+    fn pointer_button_held(widget: &impl IsA<gtk::Widget>) -> bool {
+        let pointer = widget
+            .display()
+            .default_seat()
+            .and_then(|seat| seat.pointer());
+        let surface = widget.native().and_then(|native| native.surface());
+        pointer
+            .zip(surface)
+            .and_then(|(pointer, surface)| surface.device_position(&pointer))
+            .is_some_and(|(_, _, state)| state.intersects(POINTER_BUTTONS))
     }
 
     fn cancel_hide(&self) {

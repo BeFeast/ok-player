@@ -1245,6 +1245,9 @@ media locally and consumes the grant at stop. A brief rewind retains
 arms future single-original playback for a stop report. On stop, recheck
 the original size, runtime, source revision and current UserData. Suppress
 the report for a change or ambiguity. There is no offline write queue.
+A checkpoint that could not be saved returns `error` with `watching: true`:
+keep sending samples, a later one saves the place. An `error` without
+`watching` ends the tracking of that stream.
 The stop endpoint and its preceding reads are separate requests. Jellyfin
 does not guarantee an atomic conditional update.
 
@@ -1525,8 +1528,8 @@ use the series ID instead. These local choices expire on a later view and
 never write to the server.
 
 Clearing history removes local records, including bookmarks and resume
-points. The Mac shell also clears local viewing marks for the connected
-Jellyfin profile when viewing is enabled. A refresh can import server views
+points. The Mac, Windows and Linux shells also clear local viewing marks for
+the connected Jellyfin profile when viewing is enabled. A refresh can import server views
 again. To avoid revealing previously hidden items, `clear` retains the
 profile-scoped dismissal keys and timestamps. They carry no titles, paths,
 devices or progress. A newer event becomes visible and the retention

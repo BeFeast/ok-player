@@ -10,9 +10,11 @@
 #      installed from a file, so `apt-cache policy ok-player` knows it only through dpkg's own
 #      status. The surface must offer the repository instructions and must not offer the
 #      system updater.
-#   2. **The instructions the app shows.** They are the README's, verbatim, and following them
-#      in a clean container end to end must leave a machine that apt can carry — the archive as
-#      a source, and `ok-player` installed from it.
+#   2. **The instructions the app shows.** They are the ones docs/apt-repository.md carries,
+#      verbatim, and following the `stable` ones in a clean container end to end must leave a
+#      machine with the archive as a source and `ok-player` installed from it. The README does
+#      not carry them: the archive is frozen and new installs use the signed AppImage, but a
+#      `.deb` install can still be shown these commands, so they still have to work.
 #   3. **The upgrade command the app shows (#759).** A subscribed machine is handed one command
 #      and told it upgrades OK Player and nothing else. That is a claim about a transaction, so
 #      it is measured as one: the command is run verbatim on a machine that has an unrelated
@@ -65,10 +67,6 @@ probe() {
     --example update-surface-probe -- "$@"
 }
 
-# --- The commands the app shows are the README's -----------------------------------------
-# Per suite, because the app no longer has one block: the commands name a channel, and handing
-# a candidate tester the stable block would move them off the channel they installed for
-# (#726). Both have to be the README's.
 # --- The packaging, run for real against a fixture root ----------------------------------
 # The same substitution scripts/tests/deb-apt-provisioning.Tests.sh uses: the compiler, the
 # bundled mpv runtime and its verifier are stubbed, so what runs is the real control-file
@@ -112,25 +110,31 @@ STUB
   printf 'bundled runtime\n' >"$PKG_FIXTURE/mpv-runtime/libmpv.so.2"
 }
 
+# --- The commands the app shows are the documented ones ----------------------------------
+# Per suite, because the app no longer has one block: the commands name a channel, and handing
+# a candidate tester the stable block would move them off the channel they installed for
+# (#726). Each has to be a whole code block in docs/apt-repository.md, so that an extra or
+# altered line there fails as surely as a missing one.
 probe setup-commands stable >"$WORK/commands.txt"
 probe setup-commands candidate >"$WORK/commands-candidate.txt"
-cat >"$WORK/readme-check.py" <<'PYTHON'
+cat >"$WORK/document-check.py" <<'PYTHON'
 import pathlib
 import sys
 
 commands = pathlib.Path(sys.argv[1]).read_text()
-readme = pathlib.Path(sys.argv[2]).read_text()
-if commands.strip() and commands in readme:
+document = pathlib.Path(sys.argv[2])
+if commands.strip() and f"```bash\n{commands}\n```\n" in document.read_text():
     sys.exit(0)
-print("the app's setup commands do not appear verbatim in the README:", file=sys.stderr)
+print(f"the app's setup commands are not a code block in {document.name}:", file=sys.stderr)
 print(commands, file=sys.stderr)
 sys.exit(1)
 PYTHON
-if python3 "$WORK/readme-check.py" "$WORK/commands.txt" "$ROOT/README.md" &&
-  python3 "$WORK/readme-check.py" "$WORK/commands-candidate.txt" "$ROOT/README.md"; then
-  pass 'the commands the app shows, for both channels, are the ones the README publishes'
+SETUP_DOCUMENT="$ROOT/docs/apt-repository.md"
+if python3 "$WORK/document-check.py" "$WORK/commands.txt" "$SETUP_DOCUMENT" &&
+  python3 "$WORK/document-check.py" "$WORK/commands-candidate.txt" "$SETUP_DOCUMENT"; then
+  pass 'the commands the app shows, for both channels, are the ones docs/apt-repository.md carries'
 else
-  fail 'README parity' 'the app would hand the user commands the README does not document'
+  fail 'document parity' 'the app would hand the user commands docs/apt-repository.md does not carry'
 fi
 
 if grep -q 'ok-player-candidate.sources' "$WORK/commands-candidate.txt" &&
@@ -314,7 +318,7 @@ fi
 
 # --- 2. Following the instructions, end to end --------------------------------------------
 # curl and sudo are prerequisites of the instructions rather than part of them, so they are
-# installed first and the block below is then run exactly as the README prints it.
+# installed first and the block below is then run exactly as the app prints it.
 cat >"$WORK/follow.sh" <<'FOLLOW'
 set -eu
 apt-get update -qq
@@ -339,7 +343,7 @@ if "$RUNTIME" run --rm --mount "type=bind,src=$WORK,dst=/srv,ro" \
   -e DEBIAN_FRONTEND=noninteractive "$IMAGE" \
   sh -c 'sh /srv/follow.sh; dpkg-query -W -f="installed: \${Version}\n" ok-player' \
   >"$WORK/followed.policy" 2>&1; then
-  echo '--- following the README block in a clean container ---'
+  echo '--- following the stable block in a clean container ---'
   cat "$WORK/followed.policy"
   if grep -q 'befeast.github.io/ok-player/apt stable/main' "$WORK/followed.policy" &&
     grep -q '^installed: ' "$WORK/followed.policy"; then
@@ -349,7 +353,7 @@ if "$RUNTIME" run --rm --mount "type=bind,src=$WORK,dst=/srv,ro" \
   fi
 else
   cat "$WORK/followed.policy" >&2
-  fail 'instructions' 'the README block did not run to completion in a clean container'
+  fail 'instructions' 'the stable block did not run to completion in a clean container'
 fi
 
 # --- 3. The same machine, subscribed to `stable`, when a candidate is published -------------

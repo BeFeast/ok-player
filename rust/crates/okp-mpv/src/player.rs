@@ -3569,7 +3569,25 @@ const RENDERER_SIZE: [&str; 3] = ["dwidth", "dheight", "video-out-params/rotate"
 /// Width, height and rotation of the open file's picture as it enters the filters.
 const FILTER_INPUT_SIZE: [&str; 3] = ["video-params/dw", "video-params/dh", "video-params/rotate"];
 
+/// The three values are separate reads, and the engine can go on to the next file between them:
+/// the width of one picture with the height of another. A size counts only when a second reading
+/// agrees. If none does, the size is still changing, and the engine reports the new one.
 fn rotated_size<E>(
+    read: &impl Fn(&str) -> Result<Option<i64>, E>,
+    names: [&str; 3],
+) -> Result<Option<VideoDimensions>, E> {
+    let mut size = read_rotated_size(read, names)?;
+    for _ in 0..3 {
+        let again = read_rotated_size(read, names)?;
+        if again == size {
+            return Ok(size);
+        }
+        size = again;
+    }
+    Ok(None)
+}
+
+fn read_rotated_size<E>(
     read: &impl Fn(&str) -> Result<Option<i64>, E>,
     [width, height, rotation]: [&str; 3],
 ) -> Result<Option<VideoDimensions>, E> {
@@ -4033,6 +4051,45 @@ mod tests {
                 height: 1920,
             }))
         );
+    }
+
+    #[test]
+    fn a_size_read_while_the_file_changes_is_not_a_mix_of_both() {
+        let landscape = [
+            ("dwidth", 64),
+            ("dheight", 36),
+            ("video-out-params/rotate", 0),
+        ];
+        let portrait = [
+            ("dwidth", 36),
+            ("dheight", 64),
+            ("video-out-params/rotate", 0),
+        ];
+        // The engine changes the file after each of the first reads in turn.
+        for change_after in 1..=6 {
+            let reads = Cell::new(0);
+            let read = |name: &str| {
+                reads.set(reads.get() + 1);
+                if reads.get() <= change_after {
+                    read_properties(&landscape)(name)
+                } else {
+                    read_properties(&portrait)(name)
+                }
+            };
+            let size = display_dimensions(read, None).unwrap().unwrap();
+            assert!(
+                [(64, 36), (36, 64)].contains(&(size.width, size.height)),
+                "changed after read {change_after}: {size:?}"
+            );
+        }
+
+        // A size that never holds still is not known yet.
+        let next = Cell::new(100);
+        let restless = |_: &str| {
+            next.set(next.get() + 1);
+            Ok::<_, MpvError>(Some(next.get()))
+        };
+        assert!(matches!(display_dimensions(restless, None), Ok(None)));
     }
 
     #[test]

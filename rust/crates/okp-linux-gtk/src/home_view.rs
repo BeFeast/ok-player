@@ -57,6 +57,27 @@ fn fitted_cover(poster: &Path) -> Option<gdk::Texture> {
     Some(gdk::Texture::for_pixbuf(&cropped))
 }
 
+/// The cover the lead shows for `poster`. The last one is kept, so that a refresh of Home
+/// neither decodes the file again nor takes the same cover for a new one.
+fn lead_cover(poster: &Path) -> Option<gdk::Texture> {
+    type LastCover = (PathBuf, Option<std::time::SystemTime>, gdk::Texture);
+    thread_local! {
+        static LAST: RefCell<Option<LastCover>> = const { RefCell::new(None) };
+    }
+    let modified = fs::metadata(poster).and_then(|meta| meta.modified()).ok();
+    LAST.with_borrow_mut(|last| {
+        if let Some((path, when, texture)) = last
+            && path == poster
+            && *when == modified
+        {
+            return Some(texture.clone());
+        }
+        let texture = fitted_cover(poster).or_else(|| gdk::Texture::from_filename(poster).ok())?;
+        *last = Some((poster.to_path_buf(), modified, texture.clone()));
+        Some(texture)
+    })
+}
+
 /// Decode and scale a thumbnail slot off the GTK main thread so view switches never block
 /// the UI thread on disk I/O or image decoding.
 fn decode_slot_rgba(
@@ -438,6 +459,7 @@ fn is_active_item(item: &HistoryItem, state: &PlayerState) -> bool {
 }
 
 /// What the lead shows beside or behind its text.
+#[derive(Clone, PartialEq)]
 pub(crate) enum LeadArt {
     /// A still of the film: it fills the band.
     Poster(PathBuf),
@@ -455,7 +477,7 @@ pub(crate) enum LeadArt {
 }
 
 /// What the lead's button does.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum LeadAction {
     /// Load the item from history.
     Play(PlaylistItem),
@@ -468,6 +490,7 @@ pub(crate) enum LeadAction {
 }
 
 /// The one thing Home leads with.
+#[derive(Clone)]
 pub(crate) struct LeadModel {
     pub(crate) eyebrow: &'static str,
     /// The media is loaded in this window right now.
@@ -484,6 +507,26 @@ pub(crate) struct LeadModel {
 }
 
 impl LeadModel {
+    /// Whether a lead built from `other` would look and act like this one. The position of a
+    /// loaded film moves on in its history entry, but the lead does not show it.
+    fn shows_the_same(&self, other: &Self) -> bool {
+        let entry = |lead: &Self| {
+            lead.history
+                .as_ref()
+                .map(|item| (item.path.clone(), item.title.clone()))
+        };
+        self.eyebrow == other.eyebrow
+            && self.live == other.live
+            && self.title == other.title
+            && self.meta == other.meta
+            && self.state_text == other.state_text
+            && self.progress == other.progress
+            && self.art == other.art
+            && self.action == other.action
+            && self.button == other.button
+            && entry(self) == entry(other)
+    }
+
     /// The most recent item that can be resumed, or the film loaded in this window when
     /// `active` says the item is that film.
     pub(crate) fn from_history(item: &HistoryItem, active: bool) -> Self {
@@ -496,8 +539,7 @@ impl LeadModel {
             .filter(|path| path.is_file());
         let art = match poster {
             // The cover itself, not the 16:9 poster it was fitted into.
-            Some(path) if is_audio => fitted_cover(&path)
-                .or_else(|| gdk::Texture::from_filename(&path).ok())
+            Some(path) if is_audio => lead_cover(&path)
                 .map(LeadArt::Cover)
                 .unwrap_or(LeadArt::Glyph { audio: true }),
             Some(path) => LeadArt::Poster(path),
@@ -749,71 +791,154 @@ fn release_flow_focus(flow: &gtk::FlowBox) {
 
 /// Home with something to go back to: the lead, what can be continued, the recent rows,
 /// and the Jellyfin rail.
-pub(crate) fn home_page(
-    surface: EmptySurface,
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-    items: &[HistoryItem],
-) -> gtk::Box {
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.add_css_class("okp-home-page");
-    content.set_hexpand(true);
-    content.set_halign(gtk::Align::Fill);
-    content.set_valign(gtk::Align::Start);
-    let narrow = home_is_narrow(page_width(parent));
-    if narrow {
-        content.add_css_class("is-narrow");
-    }
+///
+/// The page stays while its content changes. A playing video files its position every few
+/// seconds, and a page built anew each time starts at its top, without the keyboard focus and
+/// with other widgets under the pointer (#1531).
+pub(crate) struct HomePage {
+    content: gtk::Box,
+    narrow: bool,
+    lead: RefCell<Option<(LeadModel, gtk::Overlay)>>,
+    to_continue: HomeShelf,
+    recent: HomeShelf,
+    see_all: gtk::Button,
+    movies: gtk::Box,
+    /// The place on screen is already being held for the next layout.
+    holding: Rc<Cell<bool>>,
+}
 
-    let resumable: Vec<bool> = items
-        .iter()
-        .map(|item| item.state_kind == HistoryStateKind::Progress)
-        .collect();
-    let loaded = loaded_lead(&surface, &state.borrow(), items);
-    let (lead, lead_index) = match loaded {
-        Some((lead, index)) => (Some(lead), index),
-        None => {
-            let index = okp_core::shell_layout::home_lead_index(None, &resumable);
-            (
-                items
-                    .get(index)
-                    .map(|item| LeadModel::from_history(item, false)),
-                Some(index),
-            )
-        }
-    };
-    if let Some(lead) = lead {
-        content.append(&home_lead(
-            lead,
-            surface.clone(),
-            parent,
-            Rc::clone(&state),
-            Rc::clone(&status_toast),
-        ));
-    }
+/// One group of history items on Home, in the order they are shown.
+struct HomeShelf {
+    section: gtk::Box,
+    heading: gtk::Box,
+    flow: gtk::FlowBox,
+    /// Pictures side by side instead of compact rows.
+    pictures: bool,
+    cards: RefCell<Vec<(HistoryItem, gtk::Overlay)>>,
+}
 
-    let (to_continue, recent) = okp_core::shell_layout::home_shelves(
-        &resumable,
-        lead_index,
-        HOME_CONTINUE_LIMIT,
-        HOME_RECENT_LIMIT,
-    );
-    let see_all = gtk::Button::with_label("All history");
-    {
-        let surface = surface.clone();
-        let parent = parent.clone();
-        let state = Rc::clone(&state);
-        let status_toast = Rc::clone(&status_toast);
-        see_all.connect_clicked(move |_| {
-            surface.show_history(&parent, Rc::clone(&state), Rc::clone(&status_toast));
-        });
-    }
-
-    if !to_continue.is_empty() {
+impl HomeShelf {
+    fn new(title: &str, flow: gtk::FlowBox, pictures: bool) -> Self {
         let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
         section.add_css_class("okp-home-section");
-        section.append(&section_heading("Continue", Some(&see_all)));
+        let heading = section_heading(title, None);
+        section.append(&heading);
+        section.append(&flow);
+        Self {
+            section,
+            heading,
+            flow,
+            pictures,
+            cards: RefCell::default(),
+        }
+    }
+
+    fn card(&self, path: &str) -> Option<gtk::Overlay> {
+        self.cards
+            .borrow()
+            .iter()
+            .find(|(item, _)| item.path == path)
+            .map(|(_, card)| card.clone())
+    }
+
+    /// The item whose card satisfies `test`.
+    fn path_where(&self, test: impl Fn(&gtk::Overlay) -> bool) -> Option<String> {
+        self.cards
+            .borrow()
+            .iter()
+            .find(|(_, card)| test(card))
+            .map(|(item, _)| item.path.clone())
+    }
+
+    /// Show `items`. The card of an item that stays is the same widget, with new content only
+    /// when the item changed.
+    fn update(&self, items: &[&HistoryItem], build: impl Fn(&HistoryItem) -> gtk::Overlay) {
+        let mut cards = self.cards.borrow_mut();
+        cards.retain(|(old, card)| {
+            let stays = items.iter().any(|item| item.path == old.path);
+            if !stays && let Some(slot) = card.parent() {
+                self.flow.remove(&slot);
+            }
+            stays
+        });
+        for (index, item) in items.iter().enumerate() {
+            let at = cards.iter().position(|(old, _)| old.path == item.path);
+            let card = match at {
+                Some(at) => {
+                    let (old, card) = cards.remove(at);
+                    if at != index
+                        && let Some(slot) = card.parent()
+                    {
+                        self.flow.remove(&slot);
+                        self.flow.insert(&slot, index as i32);
+                    }
+                    if old != **item
+                        && let Some(button) = card.child().and_downcast::<gtk::Button>()
+                    {
+                        button.set_child(Some(&card_content(item, self.pictures)));
+                    }
+                    card
+                }
+                None => {
+                    let card = build(item);
+                    self.flow.insert(&card, index as i32);
+                    // Focus and activation stay with the button inside.
+                    if let Some(slot) = card.parent() {
+                        slot.set_focusable(false);
+                    }
+                    card
+                }
+            };
+            cards.insert(index, ((*item).clone(), card));
+        }
+        self.section.set_visible(!items.is_empty());
+    }
+}
+
+/// What must not move on screen while the content of Home changes.
+enum HomeAnchor {
+    Card { to_continue: bool, path: String },
+    Section(gtk::Widget),
+}
+
+/// Where the keyboard focus was on Home.
+enum HomeFocus {
+    Lead,
+    Card { path: String, on_remove: bool },
+}
+
+impl HomePage {
+    pub(crate) fn new(
+        surface: &EmptySurface,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+        items: &[HistoryItem],
+    ) -> Self {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.add_css_class("okp-home-page");
+        content.set_hexpand(true);
+        content.set_halign(gtk::Align::Fill);
+        content.set_valign(gtk::Align::Start);
+        let narrow = home_is_narrow(page_width(parent));
+        if narrow {
+            content.add_css_class("is-narrow");
+        }
+
+        let see_all = gtk::Button::with_label("All history");
+        see_all.add_css_class("okp-home-section-link");
+        see_all.set_has_frame(false);
+        see_all.set_valign(gtk::Align::Center);
+        {
+            let surface = surface.clone();
+            let parent = parent.clone();
+            let state = Rc::clone(state);
+            let status_toast = Rc::clone(status_toast);
+            see_all.connect_clicked(move |_| {
+                surface.show_history(&parent, Rc::clone(&state), Rc::clone(&status_toast));
+            });
+        }
+
         // Pictures while there is room for them side by side; rows in one column.
         let flow = if narrow {
             button_flow("okp-recent-tiles", 1, 1, true)
@@ -826,62 +951,333 @@ pub(crate) fn home_page(
             flow
         };
         flow.add_css_class("okp-continue-shelf");
-        for index in &to_continue {
-            let item = &items[*index];
-            let button = if narrow {
-                recent_tile(
-                    item,
-                    surface.clone(),
-                    Rc::clone(&state),
-                    Rc::clone(&status_toast),
-                )
-            } else {
-                continue_card(
-                    item,
-                    surface.clone(),
-                    Rc::clone(&state),
-                    Rc::clone(&status_toast),
-                )
-            };
-            button.add_css_class("okp-continue-item");
-            flow.append(&button);
-        }
-        release_flow_focus(&flow);
-        section.append(&flow);
-        content.append(&section);
-    }
+        let to_continue = HomeShelf::new("Continue", flow, !narrow);
+        content.append(&to_continue.section);
 
-    if !recent.is_empty() {
-        let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        section.add_css_class("okp-home-section");
-        section.append(&section_heading(
-            "Recently played",
-            to_continue.is_empty().then_some(&see_all),
-        ));
         let tiles = button_flow("okp-recent-tiles", 1, 3, true);
         tiles.set_column_spacing(10);
         tiles.set_row_spacing(4);
-        for index in recent {
-            tiles.append(&recent_tile(
-                &items[index],
-                surface.clone(),
-                Rc::clone(&state),
-                Rc::clone(&status_toast),
-            ));
-        }
-        release_flow_focus(&tiles);
-        section.append(&tiles);
-        content.append(&section);
+        let recent = HomeShelf::new("Recently played", tiles, false);
+        content.append(&recent.section);
+
+        let movies = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        movies.add_css_class("okp-home-movies-section");
+        movies.set_hexpand(true);
+        movies.set_halign(gtk::Align::Fill);
+        movies.set_visible(false);
+        content.append(&movies);
+
+        let page = Self {
+            content,
+            narrow,
+            lead: RefCell::default(),
+            to_continue,
+            recent,
+            see_all,
+            movies,
+            holding: Rc::default(),
+        };
+        page.fill(surface, parent, state, status_toast, items);
+        page
     }
 
-    let movies_section = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    movies_section.add_css_class("okp-home-movies-section");
-    movies_section.set_hexpand(true);
-    movies_section.set_halign(gtk::Align::Fill);
-    movies_section.set_visible(false);
-    *surface.home_movies_host.borrow_mut() = Some(movies_section.clone());
-    content.append(&movies_section);
-    content
+    pub(crate) fn widget(&self) -> &gtk::Box {
+        &self.content
+    }
+
+    pub(crate) fn movies_host(&self) -> &gtk::Box {
+        &self.movies
+    }
+
+    /// Whether the page is laid out for the width the window has now.
+    pub(crate) fn fits(&self, parent: &gtk::ApplicationWindow) -> bool {
+        self.narrow == home_is_narrow(page_width(parent))
+    }
+
+    /// Show `items` on the page as it is on screen: what the reader is looking at, the
+    /// keyboard focus and the item under the pointer stay where they are.
+    pub(crate) fn update(
+        &self,
+        surface: &EmptySurface,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+        items: &[HistoryItem],
+    ) {
+        let adjustment = self
+            .content
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .map(|scroller| scroller.vadjustment());
+        let value = adjustment.as_ref().map(|adjustment| adjustment.value());
+        let focus = self.focus();
+        self.hold_place();
+        self.fill(surface, parent, state, status_toast, items);
+        if let Some((widget, place)) = focus {
+            self.restore_focus(&widget, &place);
+        }
+        // Moving the focus scrolls to it, and nothing has its new place yet.
+        if let (Some(adjustment), Some(value)) = (adjustment, value) {
+            adjustment.set_value(value);
+        }
+    }
+
+    fn fill(
+        &self,
+        surface: &EmptySurface,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+        items: &[HistoryItem],
+    ) {
+        let resumable: Vec<bool> = items
+            .iter()
+            .map(|item| item.state_kind == HistoryStateKind::Progress)
+            .collect();
+        let loaded = loaded_lead(surface, &state.borrow(), items);
+        let (lead, lead_index) = match loaded {
+            Some((lead, index)) => (Some(lead), index),
+            None => {
+                let index = okp_core::shell_layout::home_lead_index(None, &resumable);
+                (
+                    items
+                        .get(index)
+                        .map(|item| LeadModel::from_history(item, false)),
+                    Some(index),
+                )
+            }
+        };
+        self.set_lead(lead, surface, parent, state, status_toast);
+
+        let (to_continue, recent) = okp_core::shell_layout::home_shelves(
+            &resumable,
+            lead_index,
+            HOME_CONTINUE_LIMIT,
+            HOME_RECENT_LIMIT,
+        );
+        for (shelf, indices, class) in [
+            (&self.to_continue, &to_continue, Some("okp-continue-item")),
+            (&self.recent, &recent, None),
+        ] {
+            let shown: Vec<&HistoryItem> = indices.iter().map(|index| &items[*index]).collect();
+            shelf.update(&shown, |item| {
+                let card = history_card(
+                    item,
+                    shelf.pictures,
+                    surface.clone(),
+                    Rc::clone(state),
+                    Rc::clone(status_toast),
+                );
+                if let Some(class) = class {
+                    card.add_css_class(class);
+                }
+                card
+            });
+        }
+
+        // The link to the whole history belongs to the first shelf there is.
+        let heading = if to_continue.is_empty() {
+            &self.recent.heading
+        } else {
+            &self.to_continue.heading
+        };
+        let current = self.see_all.parent().and_downcast::<gtk::Box>();
+        if current.as_ref() != Some(heading) {
+            if let Some(current) = current {
+                current.remove(&self.see_all);
+            }
+            heading.append(&self.see_all);
+        }
+    }
+
+    fn set_lead(
+        &self,
+        lead: Option<LeadModel>,
+        surface: &EmptySurface,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+    ) {
+        let mut shown = self.lead.borrow_mut();
+        if let (Some((old, _)), Some(new)) = (shown.as_ref(), lead.as_ref())
+            && old.shows_the_same(new)
+        {
+            return;
+        }
+        if let Some((_, old)) = shown.take() {
+            self.content.remove(&old);
+        }
+        if let Some(lead) = lead {
+            let widget = home_lead(
+                lead.clone(),
+                surface.clone(),
+                parent,
+                Rc::clone(state),
+                Rc::clone(status_toast),
+            );
+            self.content
+                .insert_child_after(&widget, None::<&gtk::Widget>);
+            *shown = Some((lead, widget));
+        }
+    }
+
+    fn focus(&self) -> Option<(gtk::Widget, HomeFocus)> {
+        let focus = self.content.root()?.focus()?;
+        if let Some((_, lead)) = self.lead.borrow().as_ref()
+            && focus.is_ancestor(lead)
+        {
+            return Some((focus, HomeFocus::Lead));
+        }
+        let within = |card: &gtk::Overlay| focus.is_ancestor(card);
+        let (shelf, path) = [&self.to_continue, &self.recent]
+            .into_iter()
+            .find_map(|shelf| shelf.path_where(within).map(|path| (shelf, path)))?;
+        let on_remove = shelf.card(&path)?.child().as_ref() != Some(&focus);
+        Some((focus, HomeFocus::Card { path, on_remove }))
+    }
+
+    /// Give the focus back when its widget was replaced or changed places.
+    fn restore_focus(&self, widget: &gtk::Widget, place: &HomeFocus) {
+        // The window still names a widget that was taken out as its focus, and moves the focus
+        // on in the next frame unless it is set again. So ask whether the widget is on the page,
+        // not whether it has the focus. For one that stayed this changes nothing.
+        if widget.is_ancestor(&self.content) {
+            widget.grab_focus();
+            return;
+        }
+        match place {
+            HomeFocus::Lead => {
+                if let Some((_, lead)) = self.lead.borrow().as_ref() {
+                    lead.child_focus(gtk::DirectionType::TabForward);
+                }
+            }
+            HomeFocus::Card { path, on_remove } => {
+                let card = self
+                    .to_continue
+                    .card(path)
+                    .or_else(|| self.recent.card(path));
+                let target = card.and_then(|card| {
+                    if *on_remove {
+                        card.last_child()
+                    } else {
+                        card.child()
+                    }
+                });
+                if let Some(target) = target {
+                    target.grab_focus();
+                }
+            }
+        }
+    }
+
+    /// The item or section the reader is at: the one under the pointer, else the focused
+    /// item, else the first section that begins on screen.
+    fn anchor(&self, scroller: &gtk::ScrolledWindow) -> Option<HomeAnchor> {
+        let shelves = [(true, &self.to_continue), (false, &self.recent)];
+        let card_where = |test: &dyn Fn(&gtk::Overlay) -> bool| {
+            shelves.iter().find_map(|(to_continue, shelf)| {
+                shelf.path_where(test).map(|path| HomeAnchor::Card {
+                    to_continue: *to_continue,
+                    path,
+                })
+            })
+        };
+        let on_screen = |widget: &gtk::Widget| {
+            widget.is_mapped()
+                && widget.compute_bounds(scroller).is_some_and(|bounds| {
+                    bounds.y() >= 0.0 && bounds.y() < scroller.height() as f32
+                })
+        };
+        let hovered =
+            |widget: &gtk::Widget| widget.state_flags().contains(gtk::StateFlags::PRELIGHT);
+        let sections: [gtk::Widget; 3] = [
+            self.to_continue.section.clone().upcast(),
+            self.recent.section.clone().upcast(),
+            self.movies.clone().upcast(),
+        ];
+        card_where(&|card| hovered(card.upcast_ref()))
+            .or_else(|| {
+                let section = sections.iter().find(|section| hovered(section))?;
+                Some(HomeAnchor::Section(section.clone()))
+            })
+            .or_else(|| {
+                card_where(&|card| card.focus_child().is_some() && on_screen(card.upcast_ref()))
+            })
+            .or_else(|| {
+                let section = sections.iter().find(|section| on_screen(section))?;
+                Some(HomeAnchor::Section(section.clone()))
+            })
+    }
+
+    /// Before the content changes: when the next layout puts more or less above what the
+    /// reader is at, scroll by the difference in the same frame.
+    fn hold_place(&self) {
+        let Some(scroller) = self
+            .content
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return;
+        };
+        // At the top the reader sees the page from its beginning, whatever that is now.
+        if self.holding.get() || scroller.vadjustment().value() < 0.5 {
+            return;
+        }
+        let (Some(anchor), Some(clock)) = (self.anchor(&scroller), self.content.frame_clock())
+        else {
+            return;
+        };
+        let content = self.content.clone();
+        let top_of = move |widget: &gtk::Widget| {
+            widget
+                .compute_bounds(&content)
+                .map(|bounds| f64::from(bounds.y()))
+        };
+        let (widget, card) = match anchor {
+            HomeAnchor::Section(section) => (section, None),
+            HomeAnchor::Card { to_continue, path } => {
+                let shelf = if to_continue {
+                    &self.to_continue
+                } else {
+                    &self.recent
+                };
+                let Some(card) = shelf.card(&path) else {
+                    return;
+                };
+                (shelf.section.clone().upcast(), Some(card))
+            }
+        };
+        let before = (
+            top_of(&widget),
+            card.as_ref().and_then(|c| top_of(c.upcast_ref())),
+        );
+        self.holding.set(true);
+        self.content.queue_resize();
+        let holding = Rc::clone(&self.holding);
+        let handler = Rc::new(RefCell::new(None::<glib::SignalHandlerId>));
+        let own = Rc::clone(&handler);
+        // Connected after the window's own handler, so the new places are known here.
+        let id = clock.connect_layout(move |clock| {
+            if let Some(id) = own.borrow_mut().take() {
+                clock.disconnect(id);
+            }
+            holding.set(false);
+            // An item that left its shelf gives way to the shelf it was in.
+            let card = card.as_ref().filter(|card| card.is_ancestor(&widget));
+            let (old, new) = match card {
+                Some(card) => (before.1, top_of(card.upcast_ref())),
+                None => (before.0, top_of(&widget)),
+            };
+            if widget.is_mapped()
+                && let (Some(old), Some(new)) = (old, new)
+                && (new - old).abs() >= 0.5
+            {
+                let adjustment = scroller.vadjustment();
+                adjustment.set_value(adjustment.value() + new - old);
+            }
+        });
+        *handler.borrow_mut() = Some(id);
+    }
 }
 
 /// Where an item came from and how far along it is, on one line.
@@ -912,19 +1308,17 @@ fn connect_item_open(
     });
 }
 
+fn card_content(item: &HistoryItem, pictures: bool) -> gtk::Box {
+    if pictures {
+        picture_card_content(item)
+    } else {
+        tile_content(item)
+    }
+}
+
 /// One item to continue, with its picture: the progress runs along the picture's lower
 /// edge, the time left is the second line.
-fn continue_card(
-    item: &HistoryItem,
-    surface: EmptySurface,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) -> gtk::Overlay {
-    let button = gtk::Button::new();
-    button.add_css_class("okp-continue-card");
-    button.set_has_frame(false);
-    button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
-
+fn picture_card_content(item: &HistoryItem) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.set_size_request(CONTINUE_CARD_WIDTH, -1);
     let thumb = media_thumb(item, true, CONTINUE_CARD_WIDTH, CONTINUE_CARD_HEIGHT);
@@ -948,48 +1342,12 @@ fn continue_card(
     meta.set_max_width_chars(1);
     meta.set_ellipsize(pango::EllipsizeMode::End);
     column.append(&meta);
-    button.set_child(Some(&column));
-    connect_item_open(
-        &button,
-        item,
-        surface.clone(),
-        Rc::clone(&state),
-        Rc::clone(&status_toast),
-    );
-
-    let wrap = gtk::Overlay::new();
-    wrap.add_css_class("okp-history-card-wrap");
-    wrap.set_child(Some(&button));
-    let remove = gtk::Button::from_icon_name("okp-window-close-symbolic");
-    remove.add_css_class("okp-history-card-remove");
-    remove.set_has_frame(false);
-    remove.set_focus_on_click(false);
-    remove.set_tooltip_text(Some("Remove from history"));
-    remove.set_halign(gtk::Align::End);
-    remove.set_valign(gtk::Align::Start);
-    remove.set_margin_top(6);
-    remove.set_margin_end(6);
-    let source = item.source();
-    remove.connect_clicked(move |_| {
-        remove_history_source(&surface, &state, &status_toast, &source);
-    });
-    wrap.add_overlay(&remove);
-    wrap
+    column
 }
 
 /// One recent item as a compact row: its picture or glyph, its title on up to two lines,
 /// and where it came from with how far along it is.
-fn recent_tile(
-    item: &HistoryItem,
-    surface: EmptySurface,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) -> gtk::Overlay {
-    let button = gtk::Button::new();
-    button.add_css_class("okp-recent-tile");
-    button.set_has_frame(false);
-    button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
-
+fn tile_content(item: &HistoryItem) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     row.append(&media_thumb(
         item,
@@ -1019,7 +1377,27 @@ fn recent_tile(
     meta.set_ellipsize(pango::EllipsizeMode::End);
     text.append(&meta);
     row.append(&text);
-    button.set_child(Some(&row));
+    row
+}
+
+/// The button that opens a history item, as a picture card or a compact row, with its
+/// "Remove from history".
+fn history_card(
+    item: &HistoryItem,
+    pictures: bool,
+    surface: EmptySurface,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> gtk::Overlay {
+    let button = gtk::Button::new();
+    button.add_css_class(if pictures {
+        "okp-continue-card"
+    } else {
+        "okp-recent-tile"
+    });
+    button.set_has_frame(false);
+    button.set_tooltip_text(Some(&okp_core::playlist::history_key_display(&item.path)));
+    button.set_child(Some(&card_content(item, pictures)));
     connect_item_open(
         &button,
         item,
@@ -1029,15 +1407,22 @@ fn recent_tile(
     );
 
     let wrap = gtk::Overlay::new();
-    wrap.add_css_class("okp-history-row-wrap");
     wrap.set_child(Some(&button));
     let remove = gtk::Button::from_icon_name("okp-window-close-symbolic");
-    remove.add_css_class("okp-history-row-remove");
+    if pictures {
+        wrap.add_css_class("okp-history-card-wrap");
+        remove.add_css_class("okp-history-card-remove");
+        remove.set_valign(gtk::Align::Start);
+        remove.set_margin_top(6);
+    } else {
+        wrap.add_css_class("okp-history-row-wrap");
+        remove.add_css_class("okp-history-row-remove");
+        remove.set_valign(gtk::Align::Center);
+    }
     remove.set_has_frame(false);
     remove.set_focus_on_click(false);
     remove.set_tooltip_text(Some("Remove from history"));
     remove.set_halign(gtk::Align::End);
-    remove.set_valign(gtk::Align::Center);
     remove.set_margin_end(6);
     let source = item.source();
     remove.connect_clicked(move |_| {
@@ -1322,6 +1707,18 @@ pub(crate) fn home_lead(
         }
     };
     fit(page_width(parent));
+    // The page outlives its lead: a lead that is gone must not follow the page's width.
+    let following = Rc::new(RefCell::new(
+        None::<(gtk::Adjustment, glib::SignalHandlerId)>,
+    ));
+    {
+        let following = Rc::clone(&following);
+        lead.connect_unmap(move |_| {
+            if let Some((adjustment, handler)) = following.borrow_mut().take() {
+                adjustment.disconnect(handler);
+            }
+        });
+    }
     lead.connect_map(move |lead| {
         let Some(page) = lead
             .ancestor(gtk::ScrolledWindow::static_type())
@@ -1333,13 +1730,14 @@ pub(crate) fn home_lead(
             fit(page.width());
         }
         let fit = fit.clone();
-        page.hadjustment()
-            .connect_page_size_notify(move |adjustment| {
-                let width = adjustment.page_size() as i32;
-                if width > 0 {
-                    fit(width);
-                }
-            });
+        let adjustment = page.hadjustment();
+        let handler = adjustment.connect_page_size_notify(move |adjustment| {
+            let width = adjustment.page_size() as i32;
+            if width > 0 {
+                fit(width);
+            }
+        });
+        *following.borrow_mut() = Some((adjustment, handler));
     });
     lead
 }

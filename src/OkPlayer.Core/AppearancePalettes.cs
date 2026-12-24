@@ -153,6 +153,44 @@ public static class AppearancePalettes
     public static AccentRgb OscBorder(ResolvedPalette active)
         => active == ResolvedPalette.Scope ? Scope.BorderSubtle : new AccentRgb(0x24, 0xFF, 0xFF, 0xFF);
 
+    /// <summary>Number of rotating placeholder gradients for media cards without a poster.</summary>
+    public const int PosterPlaceholderCount = 5;
+
+    /// <summary>Rotating placeholder gradient for a card without a poster. Light palettes keep the original soft
+    /// light gradients; dark palettes derive subtle dark gradients from the active palette's surfaces so a
+    /// missing-poster thumbnail never flashes near-white on a dark canvas.</summary>
+    public static (AccentRgb Start, AccentRgb End) PosterPlaceholder(ResolvedPalette palette, int index)
+    {
+        int slot = ((index % PosterPlaceholderCount) + PosterPlaceholderCount) % PosterPlaceholderCount;
+        if (!IsDark(palette))
+            return LightPosterGradients[slot];
+
+        BrandThemeColors c = Colors(palette);
+        return slot switch
+        {
+            0 => (c.SurfaceRaised, c.Surface),
+            1 => (Blend(c.SurfaceRaised, c.BorderSubtle, 0.25), Blend(c.Surface, c.Canvas, 0.35)),
+            2 => (Blend(c.SurfaceRaised, c.Selected, 0.35), c.Surface),
+            3 => (Blend(c.Surface, c.BorderSubtle, 0.30), Blend(c.Surface, c.Canvas, 0.50)),
+            _ => (Blend(c.SurfaceRaised, c.Info, 0.14), Blend(c.Surface, c.Selected, 0.25)),
+        };
+    }
+
+    private static AccentRgb Blend(AccentRgb a, AccentRgb b, double t)
+    {
+        byte Mix(byte x, byte y) => (byte)Math.Round(x + (y - x) * t, MidpointRounding.AwayFromZero);
+        return new AccentRgb(0xFF, Mix(a.R, b.R), Mix(a.G, b.G), Mix(a.B, b.B));
+    }
+
+    private static readonly (AccentRgb Start, AccentRgb End)[] LightPosterGradients =
+    {
+        (Hex("#E7EEF4"), Hex("#CFDCE8")),
+        (Hex("#E6EEEB"), Hex("#CEDED7")),
+        (Hex("#EFE9E2"), Hex("#DBD0C4")),
+        (Hex("#EAEAF2"), Hex("#D3D3E4")),
+        (Hex("#EDEAE6"), Hex("#D8D0C6")),
+    };
+
     // The accents of the light palettes are too deep to read on the glass, so they are lifted 35 % to white.
     private static AccentRgb OverVideoAccent(ResolvedPalette active) => active switch
     {

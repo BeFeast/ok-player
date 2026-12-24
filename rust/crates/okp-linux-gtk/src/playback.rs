@@ -1112,6 +1112,10 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
+    // The places in Jellyfin films are part of the history (#1584).
+    if let Some(library) = state.library.upgrade() {
+        library.clear_viewing();
+    }
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps
     // the currently open file from re-applying data that no longer exists.

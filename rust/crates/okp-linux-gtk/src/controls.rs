@@ -930,12 +930,27 @@ impl VolumeControl {
         });
         let moved = self.clone();
         capsule_motion.connect_motion(move |_, _, _| {
+            // Under hidden controls this is GTK repeating the resting position.
+            if !moved.root.is_sensitive() {
+                return;
+            }
             moved.hovered.set(true);
-            moved.cancel_close();
+            if moved.readout_pill.is_visible() {
+                moved.cancel_close();
+            } else {
+                moved.open();
+            }
         });
         let leave = self.clone();
         capsule_motion.connect_leave(move |_| leave.schedule_close());
         self.capsule.add_controller(capsule_motion);
+        // Controls hidden under a resting pointer get no leave event.
+        let hidden = self.clone();
+        self.root.connect_state_flags_changed(move |root, _| {
+            if !root.is_sensitive() {
+                hidden.close_with_controls();
+            }
+        });
 
         for widget in [
             self.button.clone().upcast::<gtk::Widget>(),
@@ -1304,6 +1319,36 @@ impl VolumeControl {
         }
     }
 
+    /// Typing an exact level sends no pointer movement.
+    fn keep_chrome_while_typing(&self, chrome: &Rc<ChromeVisibility>) {
+        let shown = Rc::clone(chrome);
+        self.readout_input.connect_map(move |_| shown.pin());
+        let hidden = Rc::clone(chrome);
+        self.readout_input.connect_unmap(move |_| hidden.unpin());
+    }
+
+    /// The controls went away, so the readout beside them goes at once. No grace
+    /// and no pointer check: the pointer may well still rest where they were.
+    fn close_with_controls(&self) {
+        self.hovered.set(false);
+        self.pill_hovered.set(false);
+        if self.preview_override.get()
+            || self.exact_input_active.get()
+            || self.exact_input_focused.get()
+        {
+            return;
+        }
+        self.cancel_close();
+        self.close();
+    }
+
+    fn close(&self) {
+        self.capsule.remove_css_class("is-open");
+        self.capsule.add_css_class("is-closing");
+        self.readout_pill.remove_css_class("is-open");
+        self.readout_pill.set_visible(false);
+    }
+
     fn schedule_close(&self) {
         self.cancel_close();
         if self.preview_override.get() {
@@ -1325,10 +1370,7 @@ impl VolumeControl {
                 {
                     return;
                 }
-                control.capsule.remove_css_class("is-open");
-                control.capsule.add_css_class("is-closing");
-                control.readout_pill.remove_css_class("is-open");
-                control.readout_pill.set_visible(false);
+                control.close();
             });
         *self.close_source.borrow_mut() = Some(source);
     }
@@ -1828,6 +1870,14 @@ pub(crate) fn build_controls(
             rail_motion.set_pointer_x(Some(x + TIMELINE_THUMB_DIAMETER / 2.0));
         });
         seek.add_controller(hover_motion);
+        // Controls hidden under a resting pointer get no leave event.
+        let rail_hidden = timeline_rail.clone();
+        seek.connect_state_flags_changed(move |seek, _| {
+            if !seek.is_sensitive() {
+                rail_hidden.set_hovered(false);
+                rail_hidden.set_pointer_x(None);
+            }
+        });
     }
 
     let timeline = gtk::Overlay::new();
@@ -1840,6 +1890,7 @@ pub(crate) fn build_controls(
     timeline.set_measure_overlay(&seek, true);
 
     let volume = VolumeControl::new(Rc::clone(&state), Rc::clone(&updating_volume));
+    volume.keep_chrome_while_typing(&chrome);
 
     let chapters_tab = side_panel_segment_button("Chapters", true);
     let up_next_tab = side_panel_segment_button("Up Next", false);
@@ -2288,7 +2339,7 @@ pub(crate) fn build_controls(
 
         glib::Propagation::Proceed
     });
-    let seek_hover_preview = connect_seek_hover(&seek, Rc::clone(&state), Rc::clone(&chrome));
+    let seek_hover_preview = connect_seek_hover(&seek, Rc::clone(&state));
 
     let bar = OscBar::new();
     let jump_ahead = jump_ahead::JumpAheadControl::new(&state);
@@ -2417,11 +2468,55 @@ pub(crate) fn attach_seek_preview(window_overlay: &gtk::Overlay, controls: &Cont
 }
 
 pub(crate) fn connect_chrome_activity(overlay: &gtk::Overlay, chrome: Rc<ChromeVisibility>) {
+    let activity = Rc::new(Cell::new(
+        okp_core::osc_visibility::PointerActivity::default(),
+    ));
     let motion = gtk::EventControllerMotion::new();
-    motion.connect_motion(move |_, _, _| {
-        chrome.show_for_activity();
+    // Capture: a slider that claims its drag must not hide the movement from the chrome.
+    motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let moved = Rc::clone(&activity);
+    let moved_chrome = Rc::clone(&chrome);
+    motion.connect_motion(move |motion, x, y| {
+        let button_held = motion.current_event_state().intersects(POINTER_BUTTONS);
+        let mut pointer = moved.get();
+        let is_activity = pointer.moved(x, y, button_held);
+        moved.set(pointer);
+        if is_activity {
+            moved_chrome.show_for_activity();
+        }
+    });
+    // Coming into the window may be the only event of a short movement.
+    let entered = Rc::clone(&activity);
+    let entered_chrome = Rc::clone(&chrome);
+    motion.connect_enter(move |_, x, y| {
+        let mut pointer = entered.get();
+        pointer.moved(x, y, false);
+        entered.set(pointer);
+        entered_chrome.show_for_activity();
+    });
+    motion.connect_leave(move |_| {
+        let mut pointer = activity.get();
+        pointer.left();
+        activity.set(pointer);
     });
     overlay.add_controller(motion);
+
+    // Use that sends no motion. A finger always counts; a click or the wheel keeps
+    // shown controls up, but does not bring hidden ones back.
+    let input = gtk::EventControllerLegacy::new();
+    input.set_propagation_phase(gtk::PropagationPhase::Capture);
+    input.connect_event(move |_, event| {
+        let in_use = match event.event_type() {
+            gdk::EventType::TouchBegin | gdk::EventType::TouchUpdate => true,
+            gdk::EventType::ButtonPress | gdk::EventType::Scroll => chrome.is_revealed(),
+            _ => false,
+        };
+        if in_use {
+            chrome.show_for_activity();
+        }
+        glib::Propagation::Proceed
+    });
+    overlay.add_controller(input);
 }
 
 pub(crate) fn connect_popover_chrome_pin(popover: &gtk::Popover, chrome: Rc<ChromeVisibility>) {
@@ -2578,18 +2673,11 @@ pub(crate) fn update_fullscreen_button(button: &gtk::Button, is_fullscreen: bool
 pub(crate) fn connect_seek_hover(
     seek: &gtk::Scale,
     state: Rc<RefCell<PlayerState>>,
-    chrome: Rc<ChromeVisibility>,
 ) -> Rc<SeekHoverPreview> {
     let preview = Rc::new(SeekHoverPreview::new());
-    let chrome_pinned = Rc::new(Cell::new(false));
     let motion = gtk::EventControllerMotion::new();
 
-    let enter_chrome = Rc::clone(&chrome);
-    let enter_pinned = Rc::clone(&chrome_pinned);
     motion.connect_enter(move |_, _, _| {
-        if !enter_pinned.replace(true) {
-            enter_chrome.pin();
-        }
         if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
             eprintln!("interaction: seek-hover=entered");
         }
@@ -2598,25 +2686,16 @@ pub(crate) fn connect_seek_hover(
     let motion_seek = seek.clone();
     let motion_state = Rc::clone(&state);
     let motion_preview = Rc::clone(&preview);
-    let motion_chrome = Rc::clone(&chrome);
-    let motion_pinned = Rc::clone(&chrome_pinned);
     motion.connect_motion(move |_, x, _| {
         let width = f64::from(motion_seek.width().max(1));
         let view = seek_hover_view(&motion_state.borrow(), x / width, &motion_preview);
         if !view.visible {
             motion_preview.hide();
-            if motion_pinned.replace(false) {
-                motion_chrome.unpin();
-            }
             if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                 eprintln!("interaction: seek-hover=unavailable");
             }
             return;
         }
-        if !motion_pinned.replace(true) {
-            motion_chrome.pin();
-        }
-
         motion_preview.show(
             &motion_seek,
             x,
@@ -2630,18 +2709,21 @@ pub(crate) fn connect_seek_hover(
     });
 
     let leave_preview = Rc::clone(&preview);
-    let leave_pinned = Rc::clone(&chrome_pinned);
     motion.connect_leave(move |_| {
         leave_preview.hide();
-        if leave_pinned.replace(false) {
-            chrome.unpin();
-        }
         if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
             eprintln!("interaction: seek-hover=left");
         }
     });
 
     seek.add_controller(motion);
+    // The controls also hide under a resting pointer; the card goes with them.
+    let hidden_preview = Rc::clone(&preview);
+    seek.connect_state_flags_changed(move |seek, _| {
+        if !seek.is_sensitive() {
+            hidden_preview.hide();
+        }
+    });
     preview
 }
 

@@ -1101,6 +1101,46 @@ fn a_phone_neither_ends_the_windows_paging_nor_takes_its_rows() {
 }
 
 #[test]
+fn a_phone_reads_the_players_own_sentence_about_a_disc_image() {
+    let disc = json!({"MediaSources":[{"Id":hex(11),"Protocol":"File","Container":"ts",
+        "SupportsDirectPlay":true,"VideoType":"Iso","IsoType":"BluRay"}]});
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies")],
+        vec![
+            page(vec![row(1, 11, "Disc", "Movie")], 1),
+            (200, disc.to_string().into_bytes(), ""),
+        ],
+    );
+    let player = Player::start();
+    *player.shell.jellyfin.lock().unwrap() = Some(Arc::clone(&client));
+    let token = player.pair(CLIENT);
+    let films = player.get("/v1/browse?node=jellyfin.movies", &token).json();
+    let play = json!({"id":"tap","item":films["items"][0]["id"]});
+    assert_eq!(player.post("/v1/play", &token, &play).status, 202);
+
+    // What a shell does: ask the core, and report its refusal for this play.
+    let refused = window(
+        &mut client.lock().unwrap(),
+        json!({"action":"play","id":hex(11)}),
+    );
+    let chosen = player.shell.plays.lock().unwrap()[0].id.clone();
+    player.shell.state.lock().unwrap().failed_play = Some(FailedPlay {
+        id: chosen,
+        message: refused["error"].as_str().unwrap().into(),
+    });
+    let state = player.get("/v1/state", &token).json();
+    assert_eq!(
+        (&state["status"], &state["message"]),
+        (
+            &json!("error"),
+            &json!("OK Player cannot play disc images from Jellyfin yet.")
+        )
+    );
+    calls.join().unwrap();
+}
+
+#[test]
 fn the_players_visibility_policy_hides_the_same_titles_from_a_phone() {
     let ancestors = |root: u128, name: &str| {
         let chain = json!([{"Id":hex(root),"Name":name,"Type":"CollectionFolder"}]);

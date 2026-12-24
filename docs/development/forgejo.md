@@ -9,10 +9,18 @@ the packaging policy tests, the virtual display smokes and the longest playback 
 `main`, and on pull requests that touch what they cover. The repository variable
 `RUST_CHECK_RUNNER` names the runner label of the required job; without it the job runs on
 `ubuntu-latest`. A push to `main` reuses the green check of the pull request it merged when
-both have the same git tree. Pull request declarations are read live from Forgejo so
+both have the same git tree. A title or body edit never builds a head that another run has
+built or is building: it reuses the finished build, or fails at once and leaves the result
+to the building run, which reads the declaration again in its last step. Pull request declarations are read live from Forgejo so
 reruns cannot approve a stale title or acceptance block. The initial bootstrap branch
 push exercised Actions before the workflow reached `main`; its push trigger
 was removed once the canonical PR existed. Only PR runs exercise declarations.
+
+A failed check does not stop "Linux smokes": every check runs, the job is red if any of them
+failed, and its last step lists what failed and how long each check took. A check whose
+precondition (packages, toolchain, player build) failed is listed as not run; its own step
+shows green, because the step that broke the precondition is the red one. A cancelled job,
+or one out of time, stops at once and prints no list.
 
 Windows integration, the separate Debian APT provisioning gate, and the
 `verify-apt-source-instructions.sh` container smoke and

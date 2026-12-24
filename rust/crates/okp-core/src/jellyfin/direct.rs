@@ -281,6 +281,35 @@ pub(super) fn canonical_container(raw: &str) -> Option<String> {
     }
 }
 
+/// A disc image or a disc folder. The server offers an image for Direct Play
+/// like any file, and `Container` can name the format probed inside it, so
+/// only `VideoType` is reliable. Servers may leave it out for ordinary files.
+fn is_disc(source: &Value) -> bool {
+    let one_of = |value: &Value, names: &[&str]| {
+        value
+            .as_str()
+            .is_some_and(|text| names.iter().any(|name| text.eq_ignore_ascii_case(name)))
+    };
+    let kind = &source["VideoType"];
+    one_of(kind, &["Iso", "Dvd", "BluRay"])
+        || one_of(&source["Container"], &["iso"])
+        || !one_of(kind, &["VideoFile"]) && one_of(&source["IsoType"], &["Dvd", "BluRay"])
+}
+
+/// Discs beside a single file leave nothing to choose.
+fn one_file(sources: &[Value]) -> bool {
+    sources.iter().filter(|source| !is_disc(source)).count() == 1
+}
+
+/// Why none of these sources can be played.
+fn refusal<'a>(sources: impl IntoIterator<Item = &'a Value>) -> Failure {
+    if sources.into_iter().any(is_disc) {
+        Failure::DiscImage
+    } else {
+        Failure::NoDirectPlay
+    }
+}
+
 pub(super) fn eligible(source: &Value) -> bool {
     version(source).is_some()
 }
@@ -318,6 +347,9 @@ pub(crate) fn valid_media_source_id(id: &str) -> bool {
 }
 
 fn version(source: &Value) -> Option<Version<'_>> {
+    if is_disc(source) {
+        return None;
+    }
     let id = direct_source_id(source)?;
     let container = canonical_container(source["Container"].as_str()?)?;
     let mut description = container.to_ascii_uppercase();
@@ -364,7 +396,7 @@ pub(super) fn prepare(
         .ok_or(Failure::InvalidReply)?;
     let versions: Vec<_> = sources.iter().filter_map(version).collect();
     if versions.is_empty() {
-        return Err(Failure::NoDirectPlay);
+        return Err(refusal(sources));
     }
     // UserData is item-wide. Never assume the same timeline across editions.
     let multiple = sources.len() > 1;
@@ -372,8 +404,8 @@ pub(super) fn prepare(
         Some(id) => versions
             .iter()
             .find(|v| v.id == id)
-            .ok_or(Failure::NoDirectPlay)?,
-        None if multiple => {
+            .ok_or_else(|| refusal(sources.iter().filter(|s| s["Id"] == id)))?,
+        None if multiple && !one_file(sources) => {
             let choices: Vec<_> = versions
                 .iter()
                 .map(|v| json!({"id":v.id,"label":v.description}))

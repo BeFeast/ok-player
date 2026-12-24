@@ -9758,6 +9758,13 @@ mod tests {
             }
         }
 
+        /// The number of a load, when this engine numbers them. Taken before the load is
+        /// recorded: a test waits for the record and reads `loads` right after it.
+        fn number_load(&self) -> Option<i64> {
+            let reports = self.report_loads.load(Ordering::SeqCst);
+            reports.then(|| self.loads.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+
         fn forwarded(&self) -> Vec<Command> {
             lock(&self.forwarded)
                 .iter()
@@ -9776,8 +9783,12 @@ mod tests {
         }
 
         fn forward(&self, command: &Command, request_id: u64) -> Result<Option<i64>, String> {
+            let refused = lock(&self.0.refuse_with).take();
+            let entry = (refused.is_none() && matches!(command, Command::Open { .. }))
+                .then(|| self.0.number_load())
+                .flatten();
             lock(&self.0.forwarded).push((command.clone(), request_id));
-            if let Some(message) = lock(&self.0.refuse_with).take() {
+            if let Some(message) = refused {
                 return Err(message);
             }
             // libmpv reports its mute flag back, as the pump observes it.
@@ -9787,9 +9798,7 @@ mod tests {
             if matches!(command, Command::Open { .. } | Command::Close {}) {
                 lock(&self.0.observation).ab_loop = okp_mpv::AbLoopState::default();
             }
-            let reports = self.0.report_loads.load(Ordering::SeqCst);
-            Ok((reports && matches!(command, Command::Open { .. }))
-                .then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
+            Ok(entry)
         }
 
         fn open_paused(&self, source: &MediaSource, seconds: f64) -> Result<Option<i64>, String> {
@@ -9814,14 +9823,14 @@ mod tests {
             resume_from: Option<f64>,
             private: bool,
         ) -> Result<(Option<i64>, String), String> {
+            let refused = lock(&self.0.refuse_with).take();
+            let entry = refused.is_none().then(|| self.0.number_load()).flatten();
             lock(&self.0.isolated_opens).push(private);
             lock(&self.0.resolved_opens).push((resolved.clone(), resume_from));
-            if let Some(message) = lock(&self.0.refuse_with).take() {
-                return Err(message);
+            match refused {
+                Some(message) => Err(message),
+                None => Ok((entry, resolved.media_url.clone())),
             }
-            let reports = self.0.report_loads.load(Ordering::SeqCst);
-            let entry = reports.then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1);
-            Ok((entry, resolved.media_url.clone()))
         }
 
         fn youtube_handoff_refusal(&self) -> Option<u16> {
@@ -10048,9 +10057,9 @@ mod tests {
         }
 
         fn commit_staged_cutover(&self, req: &LocalHandoffLoad) -> Result<Option<i64>, String> {
+            let entry = self.0.number_load();
             lock(&self.0.staged_commits).push(req.clone());
-            let reports = self.0.report_loads.load(Ordering::SeqCst);
-            Ok(reports.then(|| self.0.loads.fetch_add(1, Ordering::SeqCst) + 1))
+            Ok(entry)
         }
     }
 

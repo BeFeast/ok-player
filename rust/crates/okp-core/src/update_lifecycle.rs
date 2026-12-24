@@ -321,9 +321,9 @@ pub enum SourceGap {
 /// How a user puts a packaging tool's delivery path in place, for a surface
 /// that has to show it (#700, #725).
 ///
-/// The commands are the README's, verbatim, and they are known to work:
-/// `scripts/verify-apt-source-instructions.sh` reads them out of the app, requires the README
-/// to publish exactly them, and then follows them end to end in a clean Debian container.
+/// The commands are the ones in `docs/apt-repository.md`, verbatim, and they are known to work:
+/// `scripts/verify-apt-source-instructions.sh` reads them out of the app, requires that document
+/// to carry exactly them, and then follows them end to end in a clean Debian container.
 /// Neither half is worth much alone — text that matches a document nobody ran, or a container
 /// run of commands the user is never shown.
 ///
@@ -347,7 +347,7 @@ pub struct RepositorySetup {
     pub downloads_url: &'static str,
 }
 
-/// The signing key fingerprint the README publishes, as apt prints it.
+/// The signing key fingerprint `docs/apt-repository.md` publishes, as apt prints it.
 pub const APT_ARCHIVE_KEY_FINGERPRINT: &str = "77D0 FCDE B0D5 94E1 3E50  F43A 9337 815E B0F7 8C63";
 /// Where a package can be downloaded instead of subscribing to anything.
 pub const OK_PLAYER_DOWNLOADS_URL: &str = "https://github.com/BeFeast/ok-player/releases";

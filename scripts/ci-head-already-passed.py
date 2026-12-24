@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Say whether a check already passed on the exact source this run is about to test.
 
-ci-head-already-passed.py SHA CONTEXT
+ci-head-already-passed.py --edited SHA WORKFLOW JOB
     A pull request `edited` event (title or body) must re-run the declaration gates, but
     the build and tests are evidence about the head commit, not about the description.
+    The steps of the other runs of JOB on SHA decide, newest first (see edit_decision):
+      it was built and tested   prints `reused=true`
+      a run is building it now  exits 1 at once. That run posts to the same check when it
+                                finishes, after reading the title and body again
+      nothing usable            prints `reused=false`: this run builds
+    An API problem exits 1 too: building could repeat a build that is already running.
 
 ci-head-already-passed.py --merged SHA CONTEXT
     A push to main. SHA must be the commit that merged a pull request, by any merge style,
@@ -12,17 +18,24 @@ ci-head-already-passed.py --merged SHA CONTEXT
     of the tree, so an identical tree means the same source was tested by the same
     workflow.
 
-The newest finished status of CONTEXT on the head decides: only a success is reused.
-Prints `reused=true` or `reused=false` for $GITHUB_OUTPUT. Any doubt (a commit that merged
-no pull request, a different tree, an API problem) prints `reused=false`: the run then
-builds as usual, so a failure here can only cost time, never skip evidence.
+    The newest finished status of CONTEXT on the head decides: only a success is reused.
+    Any doubt (a commit that merged no pull request, a different tree, an API problem)
+    prints `reused=false`: the run then builds, so a failure here can only cost time.
+
+The answer goes to $GITHUB_OUTPUT. Neither mode reports a success nobody produced.
 """
 import json
 import os
 import subprocess
 import sys
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
+
+# Steps of the job in .forgejo/workflows/rust.yml. The first one is the first check of the
+# source; the last one runs only when every such check passed.
+SOURCE_START = "Format"
+SOURCE_PASSED = "Source checks passed"
+UNFINISHED = ("waiting", "running", "blocked")
 
 
 def head_passed(statuses, context):
@@ -57,14 +70,61 @@ def merged_head(sha, get, root="."):
     return head
 
 
+def edit_decision(runs, job_of):
+    """"passed", "building" or "build" for a title or body edit.
+
+    runs are the pull request runs of one commit, newest first; job_of(run) is the job
+    with its steps. Every edit run of a commit shares one concurrency group, so an
+    unfinished one is this run itself or is queued behind it: it builds nothing.
+    """
+    for run in runs:
+        edited = json.loads(run["event_payload"]).get("action") == "edited"
+        if edited and run["status"] in UNFINISHED:
+            continue
+        job = job_of(run)
+        steps = {step["name"]: step.get("conclusion") or step["status"]
+                 for step in job.get("steps") or []}
+        if steps.get(SOURCE_PASSED) == "success":
+            return "passed"
+        if job["status"] in UNFINISHED:
+            return "building"
+        if job["status"] == "failure" and steps.get(SOURCE_START) in ("success", "failure"):
+            return "build"
+        # Cancelled, or stopped before it looked at the source: an older run may know.
+    return "build"
+
+
+def edited(sha, workflow, job_name, get):
+    def job_of(run):
+        jobs = get(f"actions/runs/{int(run['id'])}/jobs")
+        job, = [job for job in jobs if job["name"] == job_name]
+        return get(f"actions/jobs/{int(job['id'])}")
+
+    query = urlencode({"head_sha": sha, "workflow_id": workflow, "event": "pull_request",
+                       "limit": 50})
+    runs = get(f"actions/runs?{query}")["workflow_runs"]
+    decision = edit_decision(runs, job_of)
+    if decision == "building":
+        raise SystemExit(
+            f"Not a test failure: another run is still building {sha}. This run only read the "
+            "title and body, and does not build the commit a second time. The other run "
+            "replaces this result when it finishes.")
+    if decision == "build":
+        checkout = subprocess.run(["git", "rev-parse", "HEAD"], check=True, text=True,
+                                  stdout=subprocess.PIPE).stdout.strip()
+        if checkout != sha:
+            # Edited while a push arrived: the checks would test one commit and report on
+            # another. The push has a run of its own.
+            raise SystemExit(f"checked out {checkout}, but the check belongs to {sha}")
+    return decision == "passed"
+
+
 def main():
     arguments = sys.argv[1:]
-    merged = arguments[:1] == ["--merged"]
-    if merged:
-        del arguments[0]
-    if len(arguments) != 2:
-        raise SystemExit("usage: ci-head-already-passed.py [--merged] SHA CONTEXT")
-    sha, context = arguments
+    if (arguments[:1], len(arguments)) not in ((["--edited"], 4), (["--merged"], 3)):
+        raise SystemExit("usage: ci-head-already-passed.py --edited SHA WORKFLOW JOB\n"
+                         "       ci-head-already-passed.py --merged SHA CONTEXT")
+    mode, sha, *names = arguments
     try:
         api = os.environ["FORGEJO_API_URL"].rstrip("/")
         if urlparse(api).scheme != "https":
@@ -81,13 +141,18 @@ def main():
             with urlopen(request, timeout=30) as response:
                 return json.load(response)
 
-        if merged:
+        if mode == "--edited":
+            reused = edited(sha, *names, get)
+        else:
             sha = merged_head(sha, get)
-        statuses = get(f"commits/{sha}/statuses?limit=50")
-        reused = isinstance(statuses, list) and head_passed(statuses, context)
-        print(f"{context} on {sha}: {'success' if reused else 'no success to reuse'}",
+            statuses = get(f"commits/{sha}/statuses?limit=50")
+            reused = isinstance(statuses, list) and head_passed(statuses, *names)
+        print(f"{names[-1]} on {sha}: {'success' if reused else 'no success to reuse'}",
               file=sys.stderr)
-    except Exception as error:  # noqa: BLE001 - fail towards a full build
+    except Exception as error:  # noqa: BLE001 - never a success by accident
+        if mode == "--edited":
+            raise SystemExit("Not a test failure: could not learn whether another run builds "
+                             f"this commit ({error}). Run this job again.") from error
         print(f"source evidence lookup failed, building: {error}", file=sys.stderr)
         reused = False
     print(f"reused={'true' if reused else 'false'}")

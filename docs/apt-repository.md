@@ -39,7 +39,42 @@ apt/dists/<suite>/Release.gpg              detached signature over Release
 apt/dists/<suite>/main/binary-amd64/{Packages,Packages.gz,Release}
 ```
 
-User-facing instructions live in the [README](../README.md#install-on-linux).
+## Setup commands
+
+**For a new install, use the [signed AppImage](linux-appimage.md) instead.** The archive is
+frozen, so these commands install the last package each suite carries and nothing newer follows.
+They are recorded here because a `.deb` install can still show them: when it finds a newer
+published build and apt has no usable OK Player source, **Settings → Updates** offers the block
+for the channel the package came from. `scripts/verify-apt-source-instructions.sh` requires both
+blocks to be exactly what the app shows, so change them together with `apt_repository_setup` in
+`okp-core`.
+
+`stable`:
+
+```bash
+sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://befeast.github.io/ok-player/apt/ok-player-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/ok-player-archive-keyring.gpg >/dev/null
+curl -fsSL https://befeast.github.io/ok-player/apt/ok-player.sources \
+  | sudo tee /etc/apt/sources.list.d/ok-player.sources >/dev/null
+sudo apt update
+sudo apt install ok-player
+```
+
+`candidate` (QA builds, not releases):
+
+```bash
+sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://befeast.github.io/ok-player/apt/ok-player-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/ok-player-archive-keyring.gpg >/dev/null
+curl -fsSL https://befeast.github.io/ok-player/apt/ok-player-candidate.sources \
+  | sudo tee /etc/apt/sources.list.d/ok-player.sources >/dev/null
+sudo apt update
+sudo apt install ok-player
+```
+
+Both write the same `ok-player.sources` file, so following one replaces a subscription to the
+other. The archive is signed with `77D0 FCDE B0D5 94E1 3E50  F43A 9337 815E B0F7 8C63`.
 
 ## Two suites (issue #689)
 
