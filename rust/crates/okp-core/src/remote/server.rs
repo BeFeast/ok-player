@@ -4,6 +4,7 @@ use super::http::{self, ApiError, ReadError};
 use super::pairing::Pairing;
 use super::player::Player;
 use super::signed::Session;
+use super::tls::Channel;
 use super::{DEFAULT_PORT, RemoteHost, RemoteProfile, api, net};
 use crate::youtube_browse::YoutubeBrowseClient;
 use serde_json::Value;
@@ -80,6 +81,11 @@ impl Shared {
         (self.clock)()
     }
 
+    /// Whoever asks now learns nothing, not even that a player is here.
+    fn mute(&self) -> bool {
+        self.stopping() || self.host.private_session()
+    }
+
     pub(super) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
@@ -114,7 +120,7 @@ impl Shared {
 
 /// Running from `start` until `close` or drop.
 pub struct RemoteServer {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     listener: Option<JoinHandle<()>>,
 }
 
@@ -297,7 +303,7 @@ fn admit(mut stream: TcpStream, peer: IpAddr, shared: &Arc<Shared>) {
                 shared: &serving,
                 id,
             };
-            serve(&mut stream, id, peer, &serving);
+            serve(stream, id, peer, &serving);
         });
     match worker {
         Ok(worker) => connections.workers.push(worker),
@@ -317,8 +323,12 @@ impl Drop for Open<'_> {
     }
 }
 
-fn serve(stream: &mut TcpStream, id: u64, peer: IpAddr, shared: &Shared) {
-    let reply = match http::read(stream) {
+fn serve(stream: TcpStream, id: u64, peer: IpAddr, shared: &Shared) {
+    let identity = shared.profile.identity();
+    let Some(mut channel) = Channel::accept(stream, identity, || shared.mute()) else {
+        return;
+    };
+    let reply = match http::read(&mut channel) {
         Ok(request) => {
             match shared.connections().open.get_mut(&id) {
                 Some(connection) => connection.silent = false,
@@ -335,8 +345,8 @@ fn serve(stream: &mut TcpStream, id: u64, peer: IpAddr, shared: &Shared) {
         Err(ReadError::Gone) => return,
     };
     // A private session that began meanwhile must not leak what was asked.
-    if !shared.stopping() && !shared.host.private_session() {
-        http::write(stream, &reply);
+    if !shared.mute() {
+        channel.reply(&http::render(&reply));
     }
 }
 
@@ -369,7 +379,18 @@ mod tests {
 
     #[test]
     fn silent_strangers_do_not_keep_a_new_address_out() {
-        use std::io::{Read, Write};
+        silent_strangers_make_room(|stream| stream);
+    }
+
+    #[test]
+    fn a_handshake_does_not_make_a_silent_stranger_a_guest() {
+        silent_strangers_make_room(|stream| {
+            crate::remote::tests::secure::dial(stream).expect("a handshake")
+        });
+    }
+
+    fn silent_strangers_make_room<T: std::io::Read + std::io::Write>(open: fn(TcpStream) -> T) {
+        use std::io::Read;
         let directory = tempfile::tempdir().unwrap();
         let options = RemoteOptions {
             address: Ipv4Addr::LOCALHOST,
@@ -391,10 +412,11 @@ mod tests {
                 .unwrap();
             let (stream, _) = meet.accept().unwrap();
             admit(stream, IpAddr::from([192, 168, 4, n]), &server.shared);
-            phone
+            let socket = phone.try_clone().unwrap();
+            (open(phone), socket)
         };
         let mut held: Vec<_> = (0..16).map(|n| connect(n / 4)).collect();
-        let mut phone = connect(9);
+        let (mut phone, _) = connect(9);
         phone
             .write_all(b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
@@ -402,15 +424,16 @@ mod tests {
         phone.read_to_string(&mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         assert_eq!(
-            held[0].read(&mut [0; 8]).unwrap(),
+            held[0].1.read(&mut [0; 8]).unwrap(),
             0,
             "the oldest is closed"
         );
         held[1]
+            .1
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         assert!(
-            held[1].read(&mut [0; 8]).is_err(),
+            held[1].1.read(&mut [0; 8]).is_err(),
             "the next one is still open"
         );
     }

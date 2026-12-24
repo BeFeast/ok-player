@@ -308,7 +308,7 @@ pub unsafe extern "C" fn okp_pairing_phone_finish(
         let ke3 = Output::new(ke3, ke3_capacity, OKP_PAIRING_KE3_SIZE)?;
         let key = Output::new(key, key_capacity, OKP_PAIRING_KEY_SIZE)?;
         let ke2 = unsafe { ke2.get() }?;
-        let login = phone.login.take().ok_or(PairingError::OutOfOrder)?;
+        let login = PhoneLogin::take_from(&mut phone.login).ok_or(PairingError::OutOfOrder)?;
         let finished = login.finish(ke2)?;
         unsafe { key.write(finished.key.as_bytes()) };
         unsafe { ke3.write(&finished.ke3) };

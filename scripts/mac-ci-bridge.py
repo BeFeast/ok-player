@@ -73,6 +73,7 @@ MACOS_PATHS = (
     "rust/crates/okp-session/**",
     "rust/crates/okp-mpv/**",
     "rust/crates/okp-core/**",
+    "rust/crates/okp-pairing/**",
     ".github/workflows/macos-player-preview.yml",
     ".forgejo/workflows/macos-pr-check.yml",
 )
