@@ -59,9 +59,27 @@ pub(crate) struct Chosen {
     serial: u64,
 }
 
+/// The restored item moves on, so Retry after a broken source does not go back to its start.
+fn follow_place(state: &mut PlayerState) {
+    if state.media_load_state != network_media::MediaLoadState::Playing {
+        return;
+    }
+    let Some(row) = current_history_source(state) else {
+        return;
+    };
+    let time = |mpv: &Mpv| mpv.observed_playback_state().time_pos;
+    if state.queue_resume.place_of(&row).is_some()
+        && let Some(position) = state.mpv.as_ref().and_then(time)
+        && position > 0.0
+    {
+        state.queue_resume.plays(&row, position);
+    }
+}
+
 /// Show the queue of the last start once it has been read, unless something else was opened
 /// meanwhile. Returns whether its current item is loading.
 pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
+    follow_place(&mut state.borrow_mut());
     let queue = {
         let mut state = state.borrow_mut();
         if state.mpv.is_none() {
@@ -173,6 +191,62 @@ pub(crate) fn wait_for_account(state: &Rc<RefCell<PlayerState>>, row: PlaylistIt
     }
 }
 
+/// The addresses of restored Jellyfin rows are gone or, with `all`, go now: the rows wait for
+/// the account again, and the one in front keeps its place.
+pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
+    follow_place(&mut state.borrow_mut());
+    let (front, position) = {
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let current = current_history_source(state);
+        let position = current
+            .as_ref()
+            .and_then(|row| state.queue_resume.place_of(row));
+        let mut front = None;
+        for (row, waits) in state.queue_resume.wait_again(state.playlist.list(), all) {
+            if current.as_ref() == Some(&row) {
+                front = Some(waits.clone());
+            }
+            state.playlist.authorized_row(&row, waits);
+        }
+        (front, position.unwrap_or(0.0))
+    };
+    let Some(front) = front else {
+        return;
+    };
+    if let Some(mpv) = state.borrow().mpv.as_ref() {
+        let _ = mpv.stop();
+    }
+    crate::playlist_ops::retire_loaded_media(state);
+    wait_for_account(state, front, position);
+}
+
+/// Whether the title in front is one that came back and plays or can play now. Asking the
+/// client for other rows would end it.
+pub(crate) fn has_opened(state: &PlayerState) -> bool {
+    state
+        .current_url
+        .as_deref()
+        .is_some_and(okp_core::jellyfin::is_saved_playlist_stream)
+}
+
+/// The private session was switched. A queue that only waits was not played in it: it may come
+/// back in the next start, unless something was opened or queued meanwhile.
+pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
+    let waits = state
+        .current_url
+        .as_deref()
+        .is_some_and(okp_core::jellyfin::is_resume_placeholder)
+        && !state.playlist.is_opening();
+    let rows = state.playlist.list().items().to_vec();
+    if private {
+        let public = waits && !state.playlist.is_kept_from_next_start();
+        state.waiting_before_private = public.then_some(rows);
+    } else if state.waiting_before_private.take() == Some(rows) && waits {
+        state.playlist.new_queue_opened(false);
+    }
+}
+
 /// Say on the card why the title in front waits. Nothing changes when none does.
 pub(crate) fn say(state: &Rc<RefCell<PlayerState>>, why: &Waits) {
     let mut state = state.borrow_mut();
@@ -241,14 +315,16 @@ pub(crate) fn answered(
     streams: Vec<String>,
     chosen: Option<Chosen>,
 ) -> Option<String> {
-    let (start, chosen) = {
+    if state.borrow().private_session {
+        return None; // asked again when it ends
+    }
+    let (mut start, chosen) = {
         let mut state = state.borrow_mut();
         let state = &mut *state;
         let answered = state
             .queue_resume
             .answered(asked, streams, state.playlist.list())?;
-        let chosen = chosen
-            .filter(|chosen| chosen.serial == state.chosen_open_serial && !state.private_session);
+        let chosen = chosen.filter(|chosen| chosen.serial == state.chosen_open_serial);
         let mut plays = None;
         for (row, stream) in answered.rows {
             let (PlaylistItem::Url(old), PlaylistItem::Url(new)) = (&row, &stream) else {
@@ -269,6 +345,9 @@ pub(crate) fn answered(
     };
     // Rows of another account stay as they are.
     say(state, &Waits::OtherAccount);
+    if chosen.is_some() && chosen.as_ref() != state.borrow().playlist.list().current() {
+        start = None; // the viewer asked for another one
+    }
     if let Some(position) = start {
         let current = state.borrow().playlist.list().current().cloned()?;
         let loaded = load_restored(state, &current, position);
@@ -300,6 +379,24 @@ pub(crate) fn save_queue_for_next_start(
 ) -> Option<std::thread::JoinHandle<()>> {
     let mut state = state.borrow_mut();
     let state = &mut *state;
+    // A song may play over a film that could not open yet. The film is the one that has not
+    // had its turn, so it comes back.
+    if let Some(parked) = state.lanes.parked()
+        && let Some(film @ PlaylistItem::Url(url)) = parked.queue.list().current()
+        && okp_core::jellyfin::is_resume_placeholder(url)
+        && let Some(list) = parked.queue.for_next_start()
+    {
+        state.queue_resume.wait(film.clone(), parked.position);
+        let front = FrontQueue {
+            playlist: Some(list),
+            lane: parked.lane,
+            source: None,
+            position: None,
+            private_session: state.private_session,
+            resume_enabled: state.settings.resume_enabled(),
+        };
+        return state.queue_resume.quit(&front, grace);
+    }
     let loaded = state.media_load_state == network_media::MediaLoadState::Playing;
     let source = (loaded || state.media_load_state == network_media::MediaLoadState::Loading)
         .then(|| current_history_source(state))

@@ -985,7 +985,13 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         view.set_private(enabled);
     }
     state.history.set_private(enabled);
+    if enabled {
+        crate::queue_resume::private_session_switched(state, true);
+    }
     state.playlist.private_session_changed(enabled);
+    if !enabled {
+        crate::queue_resume::private_session_switched(state, false);
+    }
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
     }
@@ -1010,6 +1016,12 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
     };
 
     set_replay_cache_private_session(state, enabled);
+    if !enabled {
+        let library = state.borrow().library.upgrade();
+        if let Some(library) = library {
+            library.resume_queue(None);
+        }
+    }
 
     status_toast.show(if enabled {
         "Private session on — not saving history"

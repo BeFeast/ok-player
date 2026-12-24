@@ -244,3 +244,150 @@ fn server_back(server: &Server) -> &Server {
     server.host.away.store(false, Ordering::SeqCst);
     server
 }
+
+impl Player {
+    /// The film came back in a new start.
+    fn returned(server: &Server, folder: &Path) -> (Self, f64) {
+        let left = Self::watched(server, folder);
+        let player = Self::plain_start(folder);
+        player.shows_the_film();
+        player.sign_in(server);
+        player.until("the film is back at its place", || player.paused_at(left));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        (player, left)
+    }
+
+    fn set_private(&self, private: bool) {
+        crate::playback::set_private_session(&mut self.state.borrow_mut(), private);
+        if !private {
+            self.library.resume_queue(None);
+        }
+        self.settle();
+    }
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_new_content_policy_brings_the_film_back_and_a_sign_out_leaves_it_waiting() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        let first = player.stream();
+        player.library.set_show_adult(true);
+        player.settle();
+        assert_ne!(player.stream(), first, "the core withdrew that address");
+        player.until("the film is back", || player.paused_at(left));
+
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        poll_queue_resume(&player.state);
+        player.library.sign_out();
+        player.settle();
+        assert!(player.card().starts_with("Sign in to Jellyfin"));
+        assert_eq!(player.state.borrow().playlist.list().len(), 2);
+        player.close();
+        let next = Player::plain_start(folder.path());
+        next.shows_the_film();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_session_over_the_waiting_film_costs_nothing() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        let waiting = player.shows_the_film();
+        player.set_private(true);
+        // The sign-in happens in it, so the core names no profile.
+        player.sign_in(&server);
+        assert_eq!(player.stream(), waiting);
+        player.set_private(false);
+        player.until("the film is back at its place", || player.paused_at(left));
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        let document = player.document();
+        assert!(!document.exists());
+        player.close();
+        assert!(
+            document.exists(),
+            "it was not played in the private session"
+        );
+
+        // What is queued in it stays private.
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.set_private(true);
+        let song = folder.path().join("private.wav");
+        fs::write(&song, wav(5)).unwrap();
+        crate::playlist_ops::queue_playlist_items(
+            &player.state,
+            vec![PlaylistItem::Local(song)],
+            okp_core::playlist::QueueInsertMode::Append,
+        );
+        player.set_private(false);
+        player.close();
+        let saved = fs::read_to_string(document).unwrap();
+        assert!(!saved.contains("private.wav"));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_played_over_the_waiting_film_does_not_cost_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll();
+        player.close();
+
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn another_waiting_title_that_the_viewer_chose_plays_instead() {
+    on_gtk_thread(|| {
+        let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Another Night")];
+        let server = Server::start(films);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let profile = player.library.playlist_profile.borrow().clone().unwrap();
+        let row = |id: &str| {
+            let reference = okp_core::queue_resume::JellyfinRef {
+                profile: profile.clone(),
+                item: id.parse().unwrap(),
+                edition: "edit1".to_owned(),
+            };
+            PlaylistItem::Url(reference.unavailable_row())
+        };
+        let rows = vec![row(FILM), row(OTHER)];
+        let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        server.host.away.store(true, Ordering::SeqCst);
+        crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
+        player.settle();
+        server.host.away.store(false, Ordering::SeqCst);
+        crate::playlist_ops::jump_playlist_index(&player.state, 1);
+        player.settle();
+        assert_eq!(
+            player.library.playing_item(&player.stream()).as_deref(),
+            Some(OTHER)
+        );
+        assert_eq!(
+            player.state.borrow().playlist.list().current_index(),
+            Some(1)
+        );
+    });
+}

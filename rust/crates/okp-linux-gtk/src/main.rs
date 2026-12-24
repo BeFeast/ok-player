@@ -401,6 +401,8 @@ struct PlayerState {
     playlist: SessionPlaylist,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
+    /// Up Next as it was when a private session began over a queue that waits for its account.
+    waiting_before_private: Option<Vec<PlaylistItem>>,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
     /// it, as it would have had the link opened it. Direct media URLs never enter (#849).
     replay_on_reach: HashSet<String>,

@@ -380,14 +380,17 @@ fn a_title_that_does_not_open_keeps_its_place() {
             side.restoring(row.clone(), 77.5);
         }
         assert!(side.place_of(&row).is_some());
-        if start.is_none() {
-            let list = Playlist::from_items(vec![row.clone()], Some(&row), false);
-            side.quit(&front(&list), SERVER_WAIT)
-                .expect("a writer")
-                .join()
-                .unwrap();
-            assert_eq!(show(dir.path()).unwrap().2, 77.5);
+        let list = Playlist::from_items(vec![row.clone()], Some(&row), false);
+        let mut place = 77.5;
+        if start.is_some() {
+            side.plays(&row, 99.0); // and breaks off then
+            place = 99.0;
         }
+        side.quit(&front(&list), SERVER_WAIT)
+            .expect("a writer")
+            .join()
+            .unwrap();
+        assert_eq!(show(dir.path()).unwrap().2, place);
     }
 }
 
@@ -427,5 +430,67 @@ fn the_player_that_closed_last_decides_which_queue_comes_back() {
         .join()
         .unwrap();
     assert!(may_have_pending_queue(dir.path()));
+    assert!(!dir.path().join(DOCUMENT).exists());
+}
+
+#[test]
+fn an_address_that_died_with_its_policy_costs_neither_the_queue_nor_the_place() {
+    // These streams have no ticket, like the ones that the core withdrew.
+    let mut shell = Shell::shown();
+    assert_eq!(shell.answer(MINE, "Jellyfin.mkv"), Some(77.5));
+    let dead = shell.list.current().unwrap().clone();
+    let (list, place) = (shell.list.clone(), Some(88.0));
+    let film = dead.clone();
+    shell.quit(|front| {
+        front.source = Some(&film);
+        front.position = place;
+    });
+    let (_, back, position) = show(shell.dir.path()).unwrap();
+    assert_eq!((position, back.len()), (88.0, 4));
+
+    // A file is in front, and its queue holds such rows.
+    let file = list.items()[0].clone();
+    assert!(shell.list.set_current_index(0));
+    shell.quit(|front| {
+        front.source = Some(&file);
+        front.position = place;
+    });
+    assert!(may_have_pending_queue(shell.dir.path()));
+
+    // The same sign-in under its new policy asks for them, another one does not.
+    let again = shell.side.wait_again(&list, false);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].0, dead);
+    shell.list = list;
+    assert!(shell.list.replace_item(&dead, again[0].1.clone()));
+    let new = "c".repeat(64);
+    let none = shell.side.jellyfin_rows(&shell.list, Some(&new));
+    assert!(none.is_empty());
+    let earlier = [MINE.repeat(64)];
+    let asked = shell
+        .side
+        .jellyfin_rows_since(&shell.list, Some(&new), &earlier);
+    let request = asked.request();
+    assert_eq!(request["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(request["sources"][0]["profile"], new);
+}
+
+#[test]
+fn a_start_in_a_private_session_does_not_drop_a_queue_it_never_showed() {
+    let dir = tempfile::tempdir().unwrap();
+    leave(dir.path(), &queue(dir.path(), MINE), 5.0);
+    let start = || {
+        let mut side = ShellQueueResume::default();
+        side.launch(Some(dir.path()), false, true, true);
+        side.set_private(false);
+        side
+    };
+    let empty = Playlist::default();
+    assert!(start().quit(&front(&empty), SERVER_WAIT).is_none());
+    assert!(dir.path().join(DOCUMENT).exists());
+
+    let mut side = start();
+    side.discard_unread();
+    assert!(side.quit(&front(&empty), SERVER_WAIT).is_none());
     assert!(!dir.path().join(DOCUMENT).exists());
 }

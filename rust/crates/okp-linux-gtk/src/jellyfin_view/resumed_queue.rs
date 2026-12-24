@@ -4,28 +4,62 @@
 
 use super::*;
 use crate::queue_resume::{self, Chosen, Waits};
+use okp_session::queue_handoff::JellyfinRows;
 
 impl LibrarySurface {
     /// Ask the signed-in account for the titles that wait for it. `chosen` is the one the
     /// viewer asked for.
     pub(crate) fn resume_queue(&self, chosen: Option<Chosen>) {
+        let user = self.model.borrow().user.clone();
+        let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
+            return;
+        };
+        let waits = {
+            let state = self.state.borrow();
+            !okp_core::queue_resume::unauthorized_rows(state.playlist.list()).is_empty()
+        };
+        if waits && self.private_policy.get() {
+            // Signed in during a private session. What follows comes back here.
+            *self.chosen_title.borrow_mut() = chosen;
+            self.epoch.set(self.epoch.get() + 1);
+            self.apply_visibility_mode(user, false, true);
+            return;
+        }
+        let chosen = chosen.or(self.chosen_title.take());
         let asked = {
             let state = self.state.borrow();
-            if state.private_session || !self.is_signed_in() {
+            if chosen.is_none() && queue_resume::has_opened(&state) {
+                drop(state);
+                let stream = self.state.borrow().current_url.clone();
+                self.open_answered(stream);
                 return;
             }
             let profile = self.playlist_profile.borrow();
-            state
-                .queue_resume
-                .jellyfin_rows(state.playlist.list(), profile.as_deref())
+            state.queue_resume.jellyfin_rows_since(
+                state.playlist.list(),
+                profile.as_deref(),
+                &self.earlier_profiles.borrow(),
+            )
         };
         if asked.is_empty() {
             self.say_why(&Waits::OtherAccount, chosen.is_some());
             return;
         }
+        self.say_why(&Waits::Connecting, chosen.is_some());
+        self.ask_for(asked, chosen);
+    }
+
+    /// A title whose address came during a private session did not load then.
+    fn open_answered(&self, stream: Option<String>) {
+        let failed = self.state.borrow().media_load_state == network_media::MediaLoadState::Failed;
+        if let Some(stream) = stream.filter(|_| failed) {
+            queue_resume::retry(&self.state, &stream);
+        }
+    }
+
+    fn ask_for(&self, asked: JellyfinRows, chosen: Option<Chosen>) {
         let turn = self.resume_turn.get() + 1;
         self.resume_turn.set(turn);
-        self.say_why(&Waits::Connecting, chosen.is_some());
         self.send(asked.request(), move |me, reply| {
             if me.resume_turn.get() != turn {
                 return;
@@ -35,6 +69,12 @@ impl LibrarySurface {
                 rows.map(str::to_owned).collect()
             });
             let Some(streams) = streams else {
+                // One title that the account may not see refuses them all.
+                let current = me.state.borrow().playlist.list().current().cloned();
+                if let Some(one) = current.and_then(|row| asked.only(&row)) {
+                    me.ask_for(one, chosen);
+                    return;
+                }
                 me.say_why(&refused(&reply), chosen.is_some());
                 return;
             };
@@ -72,6 +112,7 @@ impl LibrarySurface {
         } else if self.is_signed_in() {
             self.resume_queue(Some(chosen));
         } else if Self::has_saved_session() {
+            *self.chosen_title.borrow_mut() = Some(chosen);
             self.say_why(&Waits::Connecting, true);
             self.auto_restore_and_fetch_home_movies();
         } else {
@@ -87,6 +128,21 @@ impl LibrarySurface {
             self.say_why(&Waits::Connecting, false);
         } else if Self::has_saved_session() {
             self.say_why(&refused(&Value::Null), false);
+        }
+    }
+
+    /// The core applies a content policy now, and `profile` names whose titles it opens.
+    pub(super) fn policy_applied(&self, profile: Option<&str>, private: bool) {
+        self.private_policy.set(private);
+        let before = self.playlist_profile.replace(profile.map(str::to_owned));
+        self.earlier_profiles.borrow_mut().extend(before);
+    }
+
+    /// Before a saved sign-in is restored. The client that got no policy is dropped here
+    /// only: signing it out would end the saved sign-in.
+    pub(super) fn renew_client(&self) {
+        if self.unusable_client.take() {
+            self.client.take();
         }
     }
 

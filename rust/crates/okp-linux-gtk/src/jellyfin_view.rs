@@ -619,6 +619,14 @@ pub(crate) struct LibrarySurface {
     account: RefCell<Option<String>>,
     /// Whose rows of the last start's queue may open, as the core names it.
     playlist_profile: RefCell<Option<String>>,
+    /// The ones this sign-in had before: the content policy changes it.
+    earlier_profiles: RefCell<Vec<String>>,
+    /// The policy in force was asked for in a private session, which has no profile.
+    private_policy: Cell<bool>,
+    /// The client signed in and then got no policy: it takes no other sign-in.
+    unusable_client: Cell<bool>,
+    /// The waiting title the viewer chose while signed out.
+    chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
     /// Bumps when the queue is asked for again: an answer to an earlier request is void.
     resume_turn: Cell<u64>,
     /// The account whose sign-in expired while its film was parked.
@@ -871,6 +879,10 @@ impl LibrarySurface {
             returning: RefCell::new(None),
             account: RefCell::new(None),
             playlist_profile: RefCell::new(None),
+            earlier_profiles: RefCell::default(),
+            private_policy: Cell::new(false),
+            unusable_client: Cell::new(false),
+            chosen_title: RefCell::new(None),
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
             shelf_turn: Cell::new(0),
@@ -1395,6 +1407,7 @@ impl LibrarySurface {
         let Some(saved) = load_saved_session() else {
             return;
         };
+        self.renew_client();
         self.restored.set(true);
         self.silent_restoring.set(true);
         self.server_entry.set_text(&saved.server);
@@ -1455,15 +1468,13 @@ impl LibrarySurface {
             self.content.set_visible_child_name("connecting");
             return;
         }
-        if self.restored.replace(true) {
-            return;
-        }
-        if self.state.borrow().private_session {
+        if self.state.borrow().private_session || self.restored.replace(true) {
             return;
         }
         let Some(saved) = load_saved_session() else {
             return;
         };
+        self.renew_client();
         self.server_entry.set_text(&saved.server);
         self.set_notice(None);
         self.content.set_visible_child_name("connecting");
@@ -1739,6 +1750,7 @@ impl LibrarySurface {
             return;
         }
         if was && !enabled {
+            crate::queue_resume::wait_again(&self.state, true);
             crate::music_lane::retire_jellyfin(&self.state);
         }
         let user = self.model.borrow().user.clone();
@@ -1755,6 +1767,7 @@ impl LibrarySurface {
 
     fn apply_visibility_mode(&self, user: String, remember: bool, quiet: bool) {
         let private = self.state.borrow().private_session;
+        self.resume_turn.set(self.resume_turn.get() + 1);
         // A new policy drops every playback grant: save the place first, it is queued ahead.
         self.viewing.stop(false);
         self.viewing_writable.set(false);
@@ -1771,8 +1784,10 @@ impl LibrarySurface {
             }
             me.viewing_writable
                 .set(crate::jellyfin_viewing::keeps_places(&reply, private));
+            crate::queue_resume::wait_again(&me.state, false);
             if reply["error"].is_string() || reply["expired"] == true {
                 me.restored.set(false);
+                me.unusable_client.set(me.model.borrow().user.is_none());
                 me.queue_still_waits(&reply);
                 if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
                     if me.model.borrow().user.is_none() {
@@ -1788,8 +1803,7 @@ impl LibrarySurface {
             }
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
             me.accept_account(reply["preferenceProfile"].as_str());
-            *me.playlist_profile.borrow_mut() =
-                reply["playlistProfile"].as_str().map(str::to_owned);
+            me.policy_applied(reply["playlistProfile"].as_str(), private);
             {
                 let mut model = me.model.borrow_mut();
                 model.user = Some(user.clone());
@@ -1853,6 +1867,7 @@ impl LibrarySurface {
         self.viewing_writable.set(false);
         self.returning.take();
         self.new_shelf_turn();
+        crate::queue_resume::wait_again(&self.state, true);
         let account = self.account.take();
         if expired && account.is_some() {
             crate::music_lane::retire_jellyfin_but_parked_film(&self.state);
@@ -1874,6 +1889,8 @@ impl LibrarySurface {
         self.notify_home_movies();
         self.notify_music_albums();
         self.playlist_profile.take();
+        self.earlier_profiles.take();
+        self.unusable_client.set(false);
         self.queue_still_waits(&Value::Null);
         self.set_busy(false);
         self.content.set_visible_child_name("signin");
