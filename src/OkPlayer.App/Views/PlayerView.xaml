@@ -313,7 +313,7 @@
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
                     <!-- lyrics of the playing song -->
-                    <Button x:Name="LyricsButton" Click="OnLyricsToggle"
+                    <Button x:Name="LyricsButton" Click="OnLyricsToggle" AutomationProperties.Name="Lyrics"
                             Background="#26FFFFFF" BorderThickness="0" CornerRadius="14" Padding="14,6"
                             Foreground="{ThemeResource OkOverVideoTextBrush}">
                         <StackPanel Orientation="Horizontal" Spacing="7">
@@ -352,7 +352,7 @@
                         ToolTipService.ToolTip="Show the lyrics across the whole player" />
                 <Button Grid.Column="2" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
                         Foreground="{ThemeResource OkOverVideoTextBrush}" Click="OnLyricsClose"
-                        ToolTipService.ToolTip="Close lyrics" />
+                        ToolTipService.ToolTip="Close lyrics" AutomationProperties.Name="Close lyrics" />
             </Grid>
             <ListView x:Name="LyricsList" Grid.Row="1" SelectionMode="None" IsItemClickEnabled="True"
                       ItemClick="OnLyricLineClick" Padding="24,4,24,48" HorizontalAlignment="Center" MaxWidth="660"
@@ -446,7 +446,7 @@
                     </Border>
                     <TextBlock Text="Welcome to OK Player" FontSize="17" FontWeight="SemiBold"
                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" HorizontalAlignment="Center" />
-                    <Button x:Name="FirstRunOpenButton" Click="OnWelcomeOpenClick" Width="280" HorizontalAlignment="Center" Padding="0"
+                    <Button x:Name="FirstRunOpenButton" Click="OnWelcomeOpenClick" MinWidth="280" HorizontalAlignment="Center" Padding="0"
                             CornerRadius="10" Background="Transparent" BorderThickness="0" AutomationProperties.Name="Open file"
                             HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
                     <Grid>
@@ -460,16 +460,17 @@
                         </StackPanel>
                     </Grid>
                     </Button>
-                    <Grid Width="280" HorizontalAlignment="Center" ColumnDefinitions="*,*" RowDefinitions="Auto,Auto"
+                    <!-- 280 wide in all, and more when Windows shows larger text -->
+                    <Grid HorizontalAlignment="Center" ColumnDefinitions="Auto,Auto" RowDefinitions="Auto,Auto"
                           ColumnSpacing="8" RowSpacing="8">
-                        <Button Grid.Row="0" Grid.Column="0" Click="OnOpenUrlClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                        <Button Grid.Row="0" Grid.Column="0" Click="OnOpenUrlClick" MinWidth="136" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
                                 AutomationProperties.Name="Open URL">
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <FontIcon Glyph="&#xE71B;" FontSize="13" />
                                 <TextBlock Text="Open URL&#x2026;" FontSize="12" FontWeight="Medium" />
                             </StackPanel>
                         </Button>
-                        <Button Grid.Row="0" Grid.Column="1" Click="OnMusicLibraryClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                        <Button Grid.Row="0" Grid.Column="1" Click="OnMusicLibraryClick" MinWidth="136" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
                                 AutomationProperties.Name="Music">
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <FontIcon Glyph="&#xE8D6;" FontSize="13" />

@@ -99,7 +99,7 @@ public readonly record struct TrashOutcome(
     TrashEnd End, TrashProblem? Problem = null, bool Closed = false, bool BroughtBack = false, bool Forgotten = false);
 
 /// <summary>"Move to Trash" of an entry of History, in the order of Linux (<c>history_actions.rs</c>): the file goes to the
-/// Recycle Bin, then what plays of it is closed and the entry goes. Never deletes a file for good, and touches no other
+/// Recycle Bin, then what plays of it is closed, and it leaves the queues and History. Never deletes a file for good, and touches no other
 /// file.</summary>
 /// <param name="forget">Removes the entry.</param>
 /// <param name="close">Closes the file if it plays. Null when it does not; otherwise what opens it again where it was,
@@ -198,8 +198,9 @@ public sealed class HistoryTrash(
     private TrashOutcome Moved(string path, bool closed)
     {
         closed |= Try(() => close(path) is not null, false); // also when it was closed before: it may be open again
-        HistoryEditResult entry = Try(() => forget(path), HistoryEditResult.NotSaved);
+        // Before the entry goes: a queue that holds something removed from History is not kept for the next start.
         Try(() => { drop?.Invoke(path); return true; }, false);
+        HistoryEditResult entry = Try(() => forget(path), HistoryEditResult.NotSaved);
         return entry == HistoryEditResult.NotSaved
             ? new(TrashEnd.MovedHistoryNotSaved, Closed: closed)
             : new(TrashEnd.Moved, Closed: closed, Forgotten: entry == HistoryEditResult.Done);

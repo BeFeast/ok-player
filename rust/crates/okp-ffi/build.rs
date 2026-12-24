@@ -41,6 +41,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/subtitle_services.rs");
     println!("cargo:rerun-if-changed=src/visual_search.rs");
     println!("cargo:rerun-if-changed=src/youtube.rs");
+    println!("cargo:rerun-if-changed=src/youtube_playlist.rs");
     println!("cargo:rerun-if-changed=src/youtube_tools.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 }

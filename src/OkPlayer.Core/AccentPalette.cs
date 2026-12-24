@@ -8,6 +8,25 @@ public readonly record struct AccentRgb(byte A, byte R, byte G, byte B)
 
     // Rec.601 luma; "light" accents need a dark glyph on top, dark ones a white glyph.
     public bool IsLight => 0.299 * R + 0.587 * G + 0.114 * B >= 140;
+
+    /// <summary>This colour, darkened as far as white text on it needs (WCAG 4.5:1).</summary>
+    public AccentRgb UnderWhiteText()
+    {
+        AccentRgb darker = this;
+        for (int percent = 99; 1.05 / (darker.Luminance + 0.05) < 4.5; percent--)
+            darker = new(A, (byte)(R * percent / 100), (byte)(G * percent / 100), (byte)(B * percent / 100));
+        return darker;
+    }
+
+    private double Luminance
+    {
+        get
+        {
+            static double Linear(byte value) =>
+                value / 255.0 is var part && part <= 0.04045 ? part / 12.92 : Math.Pow((part + 0.055) / 1.055, 2.4);
+            return 0.2126 * Linear(R) + 0.7152 * Linear(G) + 0.0722 * Linear(B);
+        }
+    }
 }
 
 /// <summary>The full set of accent colours the app's brushes need, per theme — derived once here so the
@@ -46,12 +65,13 @@ public sealed record AccentPalette(
         AccentRgb secondaryText = dark ? SecondaryDark : SecondaryLight;
         AccentRgb onAccent = dark ? OnAccentDark : OnAccentLight;
         AccentRgb onAccentPressed = onAccent.WithAlpha(0xB3);
+        AccentRgb selectedText = accent.UnderWhiteText(); // Windows writes selected text in white on any colour
 
         // Base Fluent v2 accent tokens
         yield return ("AccentFillColorDefaultBrush", accent);
         yield return ("AccentFillColorSecondaryBrush", accentHover);
         yield return ("AccentFillColorTertiaryBrush", accentPressed);
-        yield return ("AccentFillColorSelectedTextBackgroundBrush", accent);
+        yield return ("AccentFillColorSelectedTextBackgroundBrush", selectedText);
         yield return ("AccentTextFillColorPrimaryBrush", text);
         yield return ("AccentTextFillColorSecondaryBrush", secondaryText);
         yield return ("AccentTextFillColorTertiaryBrush", text.WithAlpha(0xCC));
@@ -117,7 +137,7 @@ public sealed record AccentPalette(
         yield return ("ProgressBarForeground", accent);
         yield return ("ProgressRingForegroundThemeBrush", accent);
         yield return ("ComboBoxItemPillFillBrush", accent);
-        yield return ("TextControlSelectionHighlightColor", accent);
+        yield return ("TextControlSelectionHighlightColor", selectedText);
 
         yield return ("SelectorBarItemPillFill", accent);
         yield return ("ListViewItemSelectionIndicatorBrush", accent);

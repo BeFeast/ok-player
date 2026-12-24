@@ -94,7 +94,7 @@ public sealed class HistoryTrashTests : IDisposable
         TrashOutcome outcome = await Move();
 
         Assert.Equal(new TrashOutcome(TrashEnd.Moved, Forgotten: true), outcome);
-        Assert.Equal(new[] { "ask", "recycle", "forget", "drop" }, _steps);
+        Assert.Equal(new[] { "ask", "recycle", "drop", "forget" }, _steps);
         Assert.Equal(new[] { Film }, _bin.Recycled);
         Assert.Equal(new[] { Other }, new HistoryService(JsonPath).All().Select(entry => entry.Path));
         Assert.Equal("Moved to Trash and removed from history", HistoryTrash.Say(outcome, "film.mkv"));
@@ -120,8 +120,23 @@ public sealed class HistoryTrashTests : IDisposable
 
         TrashOutcome outcome = await Move();
 
-        Assert.Equal(new[] { "ask", "recycle", "close", "forget", "drop" }, _steps);
+        Assert.Equal(new[] { "ask", "recycle", "close", "drop", "forget" }, _steps);
         Assert.Equal(new TrashOutcome(TrashEnd.Moved, Closed: true, Forgotten: true), outcome);
+    }
+
+    /// <summary>An episode that was watched goes while the next one plays.</summary>
+    [Fact]
+    public async Task TheQueueItLeaves_IsStillKeptForTheNextStart()
+    {
+        var queue = new Playlist([Film, Other], Other, sort: false);
+        bool? withheld = null;
+        _onDrop = () => queue.RemoveMedia(Film);
+        _history.Removed += paths => withheld = OkPlayer.Core.Ffi.QueueResume.MayHold(queue, paths);
+
+        await Move();
+
+        Assert.False(withheld);
+        Assert.Equal(new[] { Other }, queue.Items);
     }
 
     [Fact]
@@ -133,7 +148,7 @@ public sealed class HistoryTrashTests : IDisposable
 
         TrashOutcome outcome = await Move();
 
-        Assert.Equal(new[] { "ask", "close", "wait", "wait", "recycle", "forget", "drop" }, _steps);
+        Assert.Equal(new[] { "ask", "close", "wait", "wait", "recycle", "drop", "forget" }, _steps);
         Assert.Equal((TrashEnd.Moved, true), (outcome.End, outcome.Closed));
     }
 
@@ -146,7 +161,7 @@ public sealed class HistoryTrashTests : IDisposable
 
         TrashOutcome outcome = await Move();
 
-        Assert.Equal(new[] { "ask", "close", "recycle", "close", "forget", "drop" }, _steps);
+        Assert.Equal(new[] { "ask", "close", "recycle", "close", "drop", "forget" }, _steps);
         Assert.Equal((TrashEnd.Moved, true, false), (outcome.End, outcome.Closed, _playing));
     }
 
