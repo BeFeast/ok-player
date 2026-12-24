@@ -131,6 +131,50 @@ class SessionTest {
     }
 
     @Test
+    fun tryAgainOpensWhereTheFilmWasAndTheResumePointWithoutOne() = runTest {
+        val core = FakeCore(this)
+        core.session.pair()
+        core.session.present(FakeCore.FILM, 30.0)
+        val never = core.session.presentation!!
+        core.session.fail(never, Failure.OPEN)
+        core.session.tryAgain(never)
+        val played = core.session.presentation!!
+        assertEquals(30.0, played.start, 0.0)
+        core.session.fail(played, Failure.STREAM, 72.5)
+        core.session.tryAgain(never)
+        assertSame("an old one", played, core.session.presentation)
+        core.session.tryAgain(played)
+        assertEquals(72.5, core.session.presentation!!.start, 0.0)
+        assertEquals(Phase.LOADING, core.session.phase)
+    }
+
+    @Test
+    fun theTvStaysAwakeOnlyWhileTheFilmPlaysOrLoads() = runTest {
+        val core = FakeCore(this)
+        core.session.pair()
+        assertFalse(core.session.awake)
+        core.session.present(FakeCore.FILM)
+        assertTrue("loading", core.session.awake)
+        val transport = FakeTransport()
+        val shown = core.session.presentation!!
+        core.session.attach(transport, shown)
+        core.session.showing(shown)
+        assertTrue("playing", core.session.awake)
+        transport.paused = true
+        core.session.playbackChanged()
+        assertFalse("paused", core.session.awake)
+        transport.paused = false
+        core.session.playbackChanged()
+        assertTrue(core.session.awake)
+        core.session.fail(shown, Failure.STREAM)
+        assertFalse("failed", core.session.awake)
+        core.session.tryAgain(shown)
+        assertTrue(core.session.awake)
+        core.session.closeVideo(core.session.presentation!!)
+        assertFalse("closed", core.session.awake)
+    }
+
+    @Test
     fun anEncodedFilmThatFailsIsNotAskedForAgain() = runTest {
         val core = FakeCore(this)
         core.session.pair()

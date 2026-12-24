@@ -211,6 +211,14 @@ class TvSteps {
     }
 
     @Test
+    fun tryAgain() {
+        see("Try again", 60)
+        picture("5-failed")
+        choose("Try again", down)
+        assertTrue("the message goes away", gone(By.textContains("Try again"), 10_000))
+    }
+
+    @Test
     fun leaveTheVideo() {
         device.pressBack()
         see("Last Local")

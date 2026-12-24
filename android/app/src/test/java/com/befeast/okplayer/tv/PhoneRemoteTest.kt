@@ -250,6 +250,23 @@ class PhoneRemoteTest {
     }
 
     @Test
+    fun aChoiceDoesNotOpenAfterSomebodyLeftTheApp() = runTest {
+        val core = FakeCore(this)
+        val remote = ready(core)
+        val row = core.replies["row"]!!
+        core.replies["row"] = { request -> row(request).also { stage.visible = false } }
+        remote.receive(play("a", "film"))
+        runCurrent()
+        assertNull(core.session.presentation)
+        assertEquals(PhoneRemote.LEFT, server.states.last().getJSONObject("failed_play").getString("message"))
+        // The next choice brings the app back.
+        core.replies["row"] = row
+        remote.receive(play("b", "film"))
+        advanceTimeBy(200)
+        assertEquals("film", core.session.presentation!!.item.id)
+    }
+
+    @Test
     fun aFailureIsOneSentence() = runTest {
         val core = FakeCore(this)
         ready(core)

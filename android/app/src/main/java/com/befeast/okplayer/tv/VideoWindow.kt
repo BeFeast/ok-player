@@ -25,7 +25,6 @@ class VideoWindow(context: Context, private val title: String, private val close
         setShowPreviousButton(false)
         setShowNextButton(false)
         controllerAutoShow = false
-        keepScreenOn = true
     }
     private val opening = TextView(context).apply {
         text = context.getString(R.string.opening, title)
@@ -46,8 +45,9 @@ class VideoWindow(context: Context, private val title: String, private val close
         view.requestFocus()
     }
 
-    fun update(player: Player?, showing: Boolean) {
+    fun update(player: Player?, showing: Boolean, awake: Boolean) {
         view.player = player
+        view.keepScreenOn = awake
         opening.visibility = if (showing) View.GONE else View.VISIBLE
     }
 
