@@ -62,6 +62,32 @@ public sealed class LocalCatalogTests : IDisposable
     }
 
     [LiveMpvFact]
+    public void A_shell_that_reads_folders_itself_gets_only_the_list()
+    {
+        string profile = _media.File("profile"), settings = Path.Combine(profile, "library-folders.json");
+        using (var catalog = new LocalCatalog(profile))
+        {
+            Assert.Empty(catalog.Folders());
+            Assert.Contains("private", Assert.Throws<LocalCatalogException>(() => catalog.Choose(_videos)).Message);
+            catalog.SetPrivate(false);
+            Assert.Equal([new ChosenFolder(_videos, Online: false)], catalog.Choose(_videos));
+            string inside = Directory.CreateDirectory(Path.Combine(_videos, "2024")).FullName;
+            Assert.Contains("overlap", Assert.Throws<LocalCatalogException>(() => catalog.Choose(inside)).Message);
+        }
+
+        using var next = new LocalCatalog(profile);
+        next.SetPrivate(false);
+        Assert.Equal([new ChosenFolder(_videos, Online: false)], next.Folders());
+        Assert.Empty(next.Forget(_videos));
+        Assert.True(File.Exists(Video("Album.flac")));
+
+        File.WriteAllText(settings, "{");
+        Assert.Contains("not been changed", Assert.Throws<LocalCatalogException>(() => next.Folders()).Message);
+        Assert.Throws<LocalCatalogException>(() => next.Choose(_videos));
+        Assert.Equal("{", File.ReadAllText(settings));
+    }
+
+    [LiveMpvFact]
     public void What_the_core_refuses_is_explained()
     {
         using var catalog = new LocalCatalog(_media.File("profile"));

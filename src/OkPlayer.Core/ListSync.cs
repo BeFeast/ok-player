@@ -15,9 +15,10 @@ public static class ListSync
         for (int i = rows.Count - 1; i >= 0; i--)
             if (!keys.Contains(rowKey(rows[i])))
                 rows.RemoveAt(i);
+        var known = rows.Select(rowKey).ToHashSet();
         for (int i = 0; i < wanted.Count; i++)
         {
-            int at = i;
+            int at = known.Contains(key(wanted[i])) ? i : rows.Count; // a new row is not looked for in a long list
             while (at < rows.Count && rowKey(rows[at]) != key(wanted[i]))
                 at++;
             if (at == rows.Count)

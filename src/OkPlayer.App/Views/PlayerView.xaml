@@ -235,6 +235,9 @@
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Library&#x2026;" Click="OnLibraryClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8B7;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8D6;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -1031,6 +1034,7 @@
                                 <MenuFlyoutItem Text="Screenshot with subtitles" Click="OnScreenshotWithSubsClick" />
                                 <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
                                 <MenuFlyoutSeparator />
+                                <MenuFlyoutItem Text="Library&#x2026;" Click="OnLibraryClick" />
                                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M" />
                                 <MenuFlyoutItem Text="Playlists&#x2026;" Click="OnPlaylistsClick" />
                                 <MenuFlyoutItem Text="Playlist / Queue" IsEnabled="False" />

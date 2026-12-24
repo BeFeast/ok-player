@@ -12,6 +12,30 @@ public enum LocalVideoKind
     File,
 }
 
+/// <summary>A folder the viewer chose. Nothing is said about whether it is there.</summary>
+public sealed record ChosenFolder(string Path, bool Online);
+
+/// <summary>Which folders are chosen. Reads and writes the settings file, so stay off the UI thread.</summary>
+public interface IChosenFolders : IDisposable
+{
+    /// <exception cref="LocalCatalogException">The list cannot be read. The file stays as it is.</exception>
+    IReadOnlyList<ChosenFolder> Folders();
+
+    /// <summary>Add a folder that does not overlap another.</summary>
+    /// <returns>The list as it is now.</returns>
+    /// <exception cref="LocalCatalogException">The core refused it.</exception>
+    IReadOnlyList<ChosenFolder> Choose(string path);
+
+    /// <summary>Take a folder off the list. Its files stay.</summary>
+    /// <param name="path">As <see cref="ChosenFolder.Path"/> has it.</param>
+    /// <returns>The list as it is now.</returns>
+    /// <exception cref="LocalCatalogException">The core refused it.</exception>
+    IReadOnlyList<ChosenFolder> Forget(string path);
+
+    /// <summary>In a private session the list can be read but not changed.</summary>
+    void SetPrivate(bool enabled);
+}
+
 /// <param name="Online">Whether descriptions for its files may be looked up online.</param>
 /// <param name="Available">It is there now, and still the folder that was added.</param>
 /// <param name="Partial">Some of it could not be read.</param>
@@ -36,7 +60,7 @@ public sealed class LocalCatalogException(string message) : Exception(message);
 /// <see cref="SetPrivate"/> says otherwise it only scans and checks. Requests wait for each other and read the
 /// disk, so stay off the UI thread.
 /// </summary>
-public sealed class LocalCatalog : IDisposable
+public sealed class LocalCatalog : IChosenFolders
 {
     private readonly LocalCatalogHandle _handle;
     private readonly Lock _gate = new();
@@ -74,6 +98,12 @@ public sealed class LocalCatalog : IDisposable
             LiveMpvMethods.okp_local_catalog_set_private(_handle, enabled);
     }
 
+    public IReadOnlyList<ChosenFolder> Folders() => Chosen(new ListFolders());
+
+    public IReadOnlyList<ChosenFolder> Choose(string path) => Chosen(new ChooseFolder(path));
+
+    public IReadOnlyList<ChosenFolder> Forget(string path) => Chosen(new ForgetFolder(path));
+
     /// <exception cref="LocalCatalogException">The folder list cannot be read.</exception>
     public LocalVideos Scan() => Videos(new ScanCatalog());
 
@@ -107,6 +137,9 @@ public sealed class LocalCatalog : IDisposable
     /// <summary>A request still running finishes before the core frees the catalog.</summary>
     public void Dispose() => _handle.Dispose();
 
+    private IReadOnlyList<ChosenFolder> Chosen(LocalCatalogRequest request) =>
+        CoreJson.Decode(Request(request, "path"), LocalCatalogJson.Default.ChosenFoldersReply).Folders;
+
     private LocalVideos Videos(LocalCatalogRequest request) =>
         CoreJson.Decode(Request(request, "path"), LocalCatalogJson.Default.LocalVideos);
 
@@ -136,6 +169,9 @@ public sealed class LocalCatalog : IDisposable
 [JsonDerivedType(typeof(SetFolderPermission), "permission")]
 [JsonDerivedType(typeof(GetVideoDetails), "details")]
 [JsonDerivedType(typeof(CheckVideo), "check")]
+[JsonDerivedType(typeof(ListFolders), "folders")]
+[JsonDerivedType(typeof(ChooseFolder), "choose")]
+[JsonDerivedType(typeof(ForgetFolder), "forget")]
 internal abstract record LocalCatalogRequest;
 
 internal sealed record ScanCatalog : LocalCatalogRequest;
@@ -149,6 +185,14 @@ internal sealed record SetFolderPermission(string Path, bool Online) : LocalCata
 internal sealed record GetVideoDetails(string Path) : LocalCatalogRequest;
 
 internal sealed record CheckVideo(string Path) : LocalCatalogRequest;
+
+internal sealed record ListFolders : LocalCatalogRequest;
+
+internal sealed record ChooseFolder(string Path) : LocalCatalogRequest;
+
+internal sealed record ForgetFolder(string Path) : LocalCatalogRequest;
+
+internal sealed record ChosenFoldersReply(IReadOnlyList<ChosenFolder> Folders);
 
 internal sealed record LocalCatalogFailure(string? Error = null);
 
@@ -166,6 +210,7 @@ internal sealed record LocalCheckReply(bool Available);
 [JsonSerializable(typeof(LocalCatalogRequest))]
 [JsonSerializable(typeof(LocalCatalogFailure))]
 [JsonSerializable(typeof(LocalVideos))]
+[JsonSerializable(typeof(ChosenFoldersReply))]
 [JsonSerializable(typeof(LocalDetailsReply))]
 [JsonSerializable(typeof(LocalCheckReply))]
 internal sealed partial class LocalCatalogJson : JsonSerializerContext;
