@@ -62,6 +62,8 @@ mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;
 pub use playlist_library::*;
+mod poster_rules;
+pub use poster_rules::*;
 mod queue_resume;
 pub use queue_resume::*;
 mod remote;

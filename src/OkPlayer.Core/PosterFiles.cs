@@ -9,6 +9,10 @@ namespace OkPlayer.Core;
 /// <summary>The pictures the player makes for Home and History, all in one folder of its own.</summary>
 public static class PosterFiles
 {
+    /// <summary>What an entry names instead of a picture when its file has none to show, so that it is not looked for
+    /// again on every visit.</summary>
+    public const string None = "(none)";
+
     private const int NameLength = 2 * SHA1.HashSizeInBytes;
 
     /// <summary>The name, without an extension, of the picture for a history entry.</summary>

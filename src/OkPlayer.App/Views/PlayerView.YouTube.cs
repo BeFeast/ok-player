@@ -50,7 +50,6 @@ public sealed partial class PlayerView
 
     private readonly YouTubeWatch _youTubeWatch =
         new(() => new YouTubePage(AppFolder(Environment.SpecialFolder.ApplicationData), privateSession: false));
-    private readonly YouTubePosters _youTubePosters = new();
 
     /// <summary>Whether History keeps the place in what plays, which is so for every file but not for every video on
     /// YouTube. Also tells the YouTube lists how far the video is.</summary>
@@ -73,25 +72,6 @@ public sealed partial class PlayerView
     {
         try { return UrlStart.Of(link.Trim()); }
         catch (Exception e) when (e is OkpCoreException or ArgumentException) { return null; }
-    }
-
-    /// <summary>Give the videos on Home their pictures. A private session asks YouTube for none.</summary>
-    private async Task FetchYouTubePostersAsync(string folder)
-    {
-        foreach (var entry in Recents.Where(entry => entry.Poster is null && IsYouTube(entry.Path)).ToList())
-        {
-            if (_history.Private || _viewUnloaded)
-                return;
-            string poster = Path.Combine(folder, PosterFiles.NameFor(entry.Path) + ".jpg");
-            if (!await _youTubePosters.SaveAsync(entry.Path, poster))
-                continue; // no picture now
-            _history.SetPoster(entry.Path, poster);
-            if (_history.Get(entry.Path) is null)
-                continue; // the entry was removed meanwhile, and the picture with it
-            // Home may have listed its items again while the picture came.
-            DispatcherQueue.TryEnqueue(() =>
-                (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
-        }
     }
 
     private static bool IsYouTube(string path) => YouTubeLink.Classify(path, out _) != YouTubeLinkKind.NotYouTube;

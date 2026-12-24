@@ -16,12 +16,13 @@ public sealed partial class PlayerView
 
     /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end: the last
     /// entry, not just the one in front.</summary>
-    private ParkedLane? FrontLane()
+    /// <param name="evenAtTheEnd">Also when it has played to its end.</param>
+    private ParkedLane? FrontLane(bool evenAtTheEnd = false)
     {
         if (!MediaActive || _currentPath is not { } path)
             return null;
         bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
-        if (ended && _playlist?.PeekNext is null)
+        if (ended && !evenAtTheEnd && _playlist?.PeekNext is null)
             return null;
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
         return new ParkedLane(_lanes.Active, path, _playlist)
@@ -44,7 +45,8 @@ public sealed partial class PlayerView
         ParkedLane? front = FrontLane();
         if (_returning is { } back)
         {
-            _lanes.Return(front);
+            if (_lanes.Parked == back) // else it was in front, and what is parked stays so
+                _lanes.Return(front);
             _playlist = back.Queue;
             (_repeat, _shuffle) = (back.Repeat, back.Shuffle);
         }
@@ -128,6 +130,40 @@ public sealed partial class PlayerView
         _awaitingPlay = parked.AwaitingPlay;
         _reachedEnd = parked.Ended; // it was watched, and stays so
         Focus(FocusState.Programmatic); // the button that was pressed is gone
+    }
+
+    /// <summary>Open again what was in front and was closed for nothing: its queue, at the same place, paused. The page
+    /// stays.</summary>
+    private bool Reopen(ParkedLane closed)
+    {
+        if (_navigation.HistoryOpen)
+            _navigation.ShowHistory(active: true);
+        else
+            _navigation.ShowHome(active: true);
+        bool paused = Vm.IsPaused;
+        Vm.Pause(); // before the file is there, so that it never starts
+        _awaitingPlay = false;
+        _returning = closed;
+        _keepPage = true;
+        try { OpenMedia(closed.Source, fromStart: closed.Position is not null); }
+        finally
+        {
+            _returning = null;
+            _keepPage = false;
+        }
+        if (!_loading)
+        {
+            _navigation.Closed();
+            if (!paused)
+                Vm.Play(); // it did not open; the next file must not wait
+            return false;
+        }
+        _queueResume.QueueReturned(closed.Withheld);
+        if (closed.Position is > 0)
+            _resume.Exact = closed.Position;
+        _awaitingPlay = closed.AwaitingPlay;
+        _reachedEnd = closed.Ended;
+        return true;
     }
 
     /// <summary>The way back, on Home, in History and in both menus.</summary>

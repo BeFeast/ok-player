@@ -34,7 +34,6 @@ public sealed partial class PlayerView : UserControl
     private bool _panelTabUserChosen; // the user tapped a panel tab for this file -> stop auto-defaulting it
     private bool _syncingChapter;
     private readonly ThumbnailService _thumbs = new();
-    private readonly ThumbnailService _posterThumbs = new(); // decode-only engine for continue-watching posters
     private readonly HistoryService _history = App.History; // shared instance; Settings' "Clear history" reflects here
     private IReadOnlyList<ShortcutBinding> _shortcutBindings = ShortcutModel.DefaultBindings();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _saveTimer;
@@ -149,7 +148,9 @@ public sealed partial class PlayerView : UserControl
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _jellyfinQueue.TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
+        _posters = NewPosters();
         InitializeComponent();
+        WirePosters();
 
         _idleTimer = DispatcherQueue.CreateTimer();
         _idleTimer.Interval = TimeSpan.FromMilliseconds(2500); // canonical idle timeout
@@ -285,7 +286,7 @@ public sealed partial class PlayerView : UserControl
         Log.Step("player shutdown: waiting for thumbnail engines");
         System.Threading.Tasks.Task.WhenAll(
             System.Threading.Tasks.Task.Run(_thumbs.Dispose),
-            System.Threading.Tasks.Task.Run(_posterThumbs.Dispose)).GetAwaiter().GetResult();
+            System.Threading.Tasks.Task.Run(_posters.Dispose)).GetAwaiter().GetResult();
         Log.Step("player shutdown: done");
     }
 
@@ -325,6 +326,7 @@ public sealed partial class PlayerView : UserControl
         }
         if (has)
             _navigation.Loaded();
+        TellPosters();
         // While a load is in flight the spinner owns the canvas, unless the user went to Home or History.
         var page = ApplyPage();
         bool onVideo = page == OkPlayer.Core.PlayerPage.Video;
@@ -615,7 +617,11 @@ public sealed partial class PlayerView : UserControl
         {
             FollowLyrics();
             if (Vm.HasMedia) // else it is the playhead of the previous file
+            {
                 _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
+                if (_currentPath is { } path)
+                    _posters.Observe(path, Vm.Position, Vm.Duration);
+            }
         }
         else if (e.PropertyName == nameof(PlayerViewModel.SubDelayMs))
         {
@@ -1373,6 +1379,7 @@ public sealed partial class PlayerView : UserControl
         ForgetLyrics();
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
+        TellPosters();
         _navigation.Closed();
         _playlist = null;        // drop the folder-as-playlist…
         UpNext.Show(null);       // …and its projected rows
@@ -1480,7 +1487,7 @@ public sealed partial class PlayerView : UserControl
         WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
         FirstRunHistoryLink.Visibility = _history.All().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         RebuildVisibleRecents(); // pick the leading cards that fit + the "+N more" hint
-        _ = GeneratePostersAsync(); // fill any missing posters in the background
+        _posters.Want(OkPlayer.Core.PosterPage.Home, Recents.Select(entry => entry.Path).ToList(), again: true);
     }
 
     /// <summary>Split <see cref="Recents"/>, after the first one, which leads the page, into
@@ -1542,183 +1549,6 @@ public sealed partial class PlayerView : UserControl
         int total = (int)Math.Max(0, seconds);
         int h = total / 3600, m = total % 3600 / 60;
         return h > 0 ? $"{h}h {m}m left" : $"{Math.Max(1, m)}m left";
-    }
-
-    private bool _generatingPosters;
-
-    // Sentinel stored as PosterPath when a file has no usable (non-black) frame, so we don't re-derive it
-    // every welcome visit. Treated as "no poster" by consumers (File.Exists is false), so the gradient shows.
-    private const string NoUsablePoster = "(none)";
-
-    private async System.Threading.Tasks.Task GeneratePostersAsync()
-    {
-        if (_generatingPosters)
-            return;
-        _generatingPosters = true;
-        try
-        {
-            string dir = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OkPlayer", "posters");
-            System.IO.Directory.CreateDirectory(dir);
-            const double minUsableLuma = 22; // below this a thumbnail reads as a black block — show the gradient
-            foreach (var entry in Recents.ToList())
-            {
-                if (!OkPlayer.Core.HomeLead.CanMakePicture(entry.Path, Vm.HasMedia ? _currentPath : null))
-                    continue;
-                var rec = _history.Get(entry.Path);
-                string poster = System.IO.Path.Combine(dir, OkPlayer.Core.PosterFiles.NameFor(entry.Path) + ".png");
-                if (IsYouTube(entry.Path))
-                    continue; // a watch page is not a stream the poster engine can decode
-                if (OkPlayer.Core.MediaFormats.IsAudio(entry.Path))
-                {
-                    // Before the no-art gate: a sidecar cover can be dropped in after the track was first seen,
-                    // so EnsureAudioPosterAsync re-checks it cheaply and only the embedded extraction is skipped.
-                    await EnsureAudioPosterAsync(entry, poster);
-                    continue;
-                }
-                if (rec?.PosterPath == NoUsablePoster)
-                    continue; // video: already decided this file has no usable (non-black) frame — keep the gradient
-                // Keep an existing poster only if it isn't (near-)black: earlier builds cached black frames and
-                // a fixed grab can land on a dark scene, so re-validate rather than trusting the cache forever.
-                if (System.IO.File.Exists(poster) && await MeanLumaAsync(poster) is double cached && cached >= minUsableLuma)
-                {
-                    if (entry.Poster is null)
-                        DispatcherQueue.TryEnqueue(() => entry.Poster = PosterImage.Load(poster));
-                    continue;
-                }
-
-                double duration = rec is { Duration: > 0 } ? rec.Duration : 0;
-                var (frame, frameLuma) = Vm.HasMedia ? await PickLoadedFilmFrameAsync(entry.Path, duration) : (null, -1);
-                if (frame is null && !Vm.HasMedia && await _posterThumbs.OpenAsync(entry.Path)) // also when it was closed meanwhile
-                    (frame, frameLuma) = await PickRepresentativeFrameAsync(_posterThumbs, duration);
-                if (frame is null)
-                    continue; // nothing decoded (transient) — retry on a later pass, don't give up
-                if (frameLuma < minUsableLuma)
-                {
-                    // Even the brightest sampled frame is basically black — a clean light gradient beats a black
-                    // block. Drop any stale poster and mark the file so we don't re-derive it every visit.
-                    try { if (System.IO.File.Exists(poster)) System.IO.File.Delete(poster); } catch { /* best effort */ }
-                    _history.SetPoster(entry.Path, NoUsablePoster);
-                    DispatcherQueue.TryEnqueue(() => entry.Poster = null); // show the gradient, not a stale black image
-                    continue;
-                }
-                try { System.IO.File.Copy(frame, poster, overwrite: true); } catch { continue; }
-                _history.SetPoster(entry.Path, poster);
-                // Home may have listed its items again while the frame was made.
-                DispatcherQueue.TryEnqueue(() =>
-                    (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
-            }
-            await FetchYouTubePostersAsync(dir);
-        }
-        catch { /* best effort */ }
-        finally { _generatingPosters = false; }
-    }
-
-    /// <summary>Fill an audio recent's poster from a sidecar cover image or, failing that, its embedded album art
-    /// (there's no video frame to grab). Caches the art into the persistent posters dir and records it on the
-    /// history entry so later visits load instantly; marks the file posterless (gradient) only when it has
-    /// neither, so we don't re-extract embedded art every visit. A cheap sidecar re-check still runs even for a
-    /// posterless entry — a cover dropped in next to the track later overrides the verdict. Best-effort.</summary>
-    private async System.Threading.Tasks.Task EnsureAudioPosterAsync(RecentEntry entry, string posterPath)
-    {
-        if (entry.Poster is not null)
-            return; // already shown (loaded from the cached poster path in LoadRecents)
-        // 1) Cheap sidecar-only check first — runs even when the entry is marked NoUsablePoster, so art added
-        //    after the track was first seen is picked up (the media file's mtime/size don't change).
-        // GetSidecarAsync already found this file by enumerating off-thread; the re-stat just guards a TOCTOU
-        // delete. Skip it for network paths so a flaky share can't block the resumed continuation (UI thread).
-        if (await Services.CoverArtService.GetSidecarAsync(entry.Path) is { } sidecar
-            && (OkPlayer.Core.NetworkPath.IsNetwork(sidecar) || System.IO.File.Exists(sidecar)))
-        {
-            await SetAudioPosterAsync(entry, sidecar, posterPath);
-            return;
-        }
-        // 2) No sidecar. If we already determined there's no embedded picture, don't re-run the costly extractor.
-        if (_history.Get(entry.Path)?.PosterPath == NoUsablePoster)
-            return;
-        var (art, definitelyNoArt) = await Services.CoverArtService.GetWithStatusAsync(entry.Path);
-        if (art is not null && System.IO.File.Exists(art))
-            await SetAudioPosterAsync(entry, art, posterPath);
-        else if (definitelyNoArt)
-            _history.SetPoster(entry.Path, NoUsablePoster); // neither sidecar nor embedded — keep the gradient
-        // else: a transient failure (timeout/locked/unreadable) — leave the gradient and retry on a later pass
-    }
-
-    /// <summary>Copy a resolved cover image into the persistent posters dir, record it on the history entry, and
-    /// show it on the card. The copy makes the poster self-contained (a sidecar the user later moves won't break
-    /// it); the copied file is content-sniffed on load, so a .png-named JPEG/WebP still renders. The copy runs
-    /// OFF the UI thread — the source can be a sidecar next to the media on a (possibly network) share, and a
-    /// synchronous File.Copy of a stalled SMB file would freeze the dispatcher.</summary>
-    private async System.Threading.Tasks.Task SetAudioPosterAsync(RecentEntry entry, string sourceImage, string posterPath)
-    {
-        try { await System.Threading.Tasks.Task.Run(() => System.IO.File.Copy(sourceImage, posterPath, overwrite: true)); }
-        catch { return; }
-        _history.SetPoster(entry.Path, posterPath);
-        DispatcherQueue.TryEnqueue(() => entry.Poster = PosterImage.Load(posterPath));
-    }
-
-    /// <summary>A poster frame of the loaded film, from the engine that makes its seek previews. Null when that
-    /// engine can't open it, or when another file took its place before the choice was made.</summary>
-    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickLoadedFilmFrameAsync(string path, double duration)
-    {
-        bool StillLoaded() => Vm.HasMedia && OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath);
-        if (!StillLoaded() || _thumbReady is not { } ready || !await ready || !StillLoaded())
-            return (null, -1);
-        var picked = await PickRepresentativeFrameAsync(_thumbs, duration, StillLoaded);
-        return StillLoaded() ? picked : (null, -1);
-    }
-
-    /// <summary>Pick a non-black poster frame. A single fixed 20% grab often lands on a fade/dark scene (studio
-    /// logos, dark openings) → a black poster; instead sample a few positions across the file and keep the
-    /// brightest. Stops early once a clearly-lit frame is found. Falls back to the brightest sampled frame when
-    /// the whole film is dark, and to a single fixed grab when the duration is unknown.</summary>
-    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickRepresentativeFrameAsync(
-        ThumbnailService engine, double duration, Func<bool>? stillWanted = null)
-    {
-        const double litEnough = 48; // mean luma (0–255); a clearly-lit scene, well clear of black/fade frames
-        // Sample widely — many films open dark and only brighten mid-reel, so cover 15%–82% of the runtime.
-        double[] fractions = { 0.15, 0.25, 0.38, 0.50, 0.62, 0.75, 0.82 };
-        string? best = null;
-        double bestLuma = -1;
-        foreach (double f in fractions)
-        {
-            if (stillWanted?.Invoke() == false)
-                break;
-            double when = duration > 0 ? Math.Max(3, duration * f) : 30;
-            string? frame = await engine.GetThumbnailAsync(when);
-            if (frame is { } && System.IO.File.Exists(frame)
-                && await MeanLumaAsync(frame) is double luma && luma > bestLuma)
-            {
-                // Only a frame that actually decoded can win — an unreadable/partial PNG (null) must never
-                // become the poster, even though the file "exists".
-                bestLuma = luma;
-                best = frame;
-            }
-            if (duration <= 0 || bestLuma >= litEnough)
-                break; // unknown duration → one grab; otherwise stop as soon as a lit frame is in hand
-        }
-        return (best, bestLuma);
-    }
-
-    /// <summary>Mean luma (0–255) of a PNG via the platform codec, scored by <see cref="OkPlayer.Core.ImageLuma"/>.
-    /// Returns null when the file can't be read/decoded, so the caller skips it rather than letting a broken PNG
-    /// (which would otherwise score 0) win as the poster.</summary>
-    private static async System.Threading.Tasks.Task<double?> MeanLumaAsync(string pngPath)
-    {
-        try
-        {
-            var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(pngPath);
-            using var stream = await file.OpenAsync(Windows.Storage.FileAccessMode.Read);
-            var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
-            var pixels = await decoder.GetPixelDataAsync(
-                Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
-                Windows.Graphics.Imaging.BitmapAlphaMode.Ignore,
-                new Windows.Graphics.Imaging.BitmapTransform(),
-                Windows.Graphics.Imaging.ExifOrientationMode.IgnoreExifOrientation,
-                Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
-            return OkPlayer.Core.ImageLuma.MeanBgra(pixels.DetachPixelData());
-        }
-        catch { return null; }
     }
 
     // ---- media info (design band 13: Streams) ----
@@ -1784,6 +1614,7 @@ public sealed partial class PlayerView : UserControl
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
+        _posters.PrivateChanged();
         _queueResume.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _lanes.Withhold();
