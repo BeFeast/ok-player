@@ -2467,6 +2467,7 @@ dependencies = [
  "okp-core",
  "okp-mpv",
  "okp-session",
+ "okp-test-fixtures",
  "serde",
  "serde_json",
  "tempfile",
@@ -2525,6 +2526,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

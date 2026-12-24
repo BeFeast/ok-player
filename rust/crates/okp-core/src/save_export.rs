@@ -17,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::queue_resume::{contains_credential_marker, fully_decoded, sensitive_query_key};
+
 pub const SAVED_VIDEO_INDEX_VERSION: u32 = 1;
 pub const SAVE_STAGING_MANIFEST_VERSION: u32 = 1;
 pub const SAVE_STAGING_MANIFEST_FILENAME: &str = "save-staging.json";
@@ -125,6 +127,21 @@ pub fn decide_after_picker(
             private_at_start: snapshot.private_at_start,
         },
     }
+}
+
+/// Whether an address names a user, a password, a token or a signature. Such a video is not
+/// public, and its address must not reach a tool's command line or the saved-path index.
+#[must_use]
+pub fn address_has_credentials(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    authority.contains('@')
+        || contains_credential_marker(url)
+        || query.split(['&', ';', '#']).any(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            fully_decoded(key).is_none_or(|key| sensitive_query_key(&key))
+        })
 }
 
 /// Choose the display title for a Save Video operation in priority order:
@@ -1091,6 +1108,28 @@ fn unix_now_i64() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_with_a_password_or_a_token_is_recognized() {
+        for url in [
+            "https://viewer:secret@example.test/film",
+            "https://viewer@example.test/film",
+            "https://example.test/film?access_token=abc",
+            "https://example.test/film?a=1&X-Amz-Signature=abc",
+            "https://example.test/film?api%5Fkey=abc",
+            "https://example.test/film?api%255Fkey=abc",
+            "https://example.test/film#token=abc",
+        ] {
+            assert!(address_has_credentials(url), "{url}");
+        }
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://example.test/@channel/film?page=2&lang=en",
+            "https://example.test/film.mp4",
+        ] {
+            assert!(!address_has_credentials(url), "{url}");
+        }
+    }
 
     fn partials(parent: &Path) -> Vec<PathBuf> {
         fs::read_dir(parent)

@@ -190,6 +190,7 @@ public sealed partial class PlayerView : UserControl
         HistorySurface.CloseRequested += (_, _) => CloseHistory();
         HistorySurface.SettingsRequested += (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.ToastRequested += (_, msg) => ShowToast(msg);
+        WireSaveVideo();
         VolumeCtl.Vm = Vm;
         Seek.SeekRequested += OnSeekRequested;
         Seek.ScrubStateChanged += scrubbing => Vm.IsScrubbing = scrubbing;
@@ -275,6 +276,7 @@ public sealed partial class PlayerView : UserControl
         _lyricsCts?.Dispose();
         _lyricsCts = null;
         _clipDialog?.Stop();
+        CloseSaveVideo();
         CloseInFocus();
 
         FinishQueueSave();

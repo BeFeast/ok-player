@@ -33,6 +33,7 @@ public sealed partial class HistoryView : UserControl
     public event EventHandler? CloseRequested;
     public event EventHandler? SettingsRequested;
     public event EventHandler<string>? ToastRequested;
+    public event Action<HistoryRow>? SaveVideoRequested;
 
     private readonly HistoryService _history = App.History;
     private readonly List<(HistoryRow Row, HistoryBucket Bucket)> _allRows = new();
@@ -405,7 +406,10 @@ public sealed partial class HistoryView : UserControl
         menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
 
         menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
+        if (VideoSave.IsWebAddress(row.Path))
+            menu.Items.Add(MenuItem("Save Video…", (_, _) => SaveVideoRequested?.Invoke(row)));
+        else
+            menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
         menu.Items.Add(MenuItem("Copy path", (_, _) => CopyPath(row)));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(MenuItem("Remove from history", (_, _) => Remove(row)));

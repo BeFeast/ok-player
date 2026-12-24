@@ -97,3 +97,15 @@ internal sealed class YouTubePageHandle : SafeHandleZeroOrMinusOneIsInvalid
         return true;
     }
 }
+
+/// <summary>Owns an <c>OkpSaveVideo*</c>. A call in progress keeps it alive.</summary>
+internal sealed class SaveVideoHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public SaveVideoHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_save_video_free(handle);
+        return true;
+    }
+}

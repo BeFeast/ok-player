@@ -13,14 +13,17 @@ crate-type = ["cdylib", "rlib"]
 default = []
 # For the Android TV emulator check only: a sign-in at a synthetic loopback server is kept.
 loopback-fixtures = ["okp-core/loopback-fixtures"]
-live-mpv = ["dep:okp-session", "dep:okp-mpv"]
+live-mpv = ["okp-session/engine", "dep:okp-mpv"]
 
 [dependencies]
 okp-core = { path = "../okp-core" }
 okp-mpv = { path = "../okp-mpv", optional = true }
-okp-session = { path = "../okp-session", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+
+# Save Video. The TV applications have no yt-dlp to run.
+[target.'cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))'.dependencies]
+okp-session = { path = "../okp-session", default-features = false }
 
 # The macOS player shows who is in the scene.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -29,6 +32,7 @@ okp-core = { path = "../okp-core", features = ["faces"] }
 # Workspace tests and lints cover the same code on every system.
 [dev-dependencies]
 okp-core = { path = "../okp-core", features = ["faces"] }
+okp-test-fixtures = { path = "../okp-test-fixtures" }
 tempfile.workspace = true
 
 [build-dependencies]

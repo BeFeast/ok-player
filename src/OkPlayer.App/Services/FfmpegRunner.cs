@@ -24,6 +24,14 @@ public static class FfmpegRunner
     public static bool IsAvailable =>
         ExecutablePath != "ffmpeg" || File.Exists(WhereOnPath("ffmpeg.exe"));
 
+    /// <summary>The file behind <see cref="ExecutablePath"/>, for a tool that needs to be told where it is. Null
+    /// when there is none. May wait for the disk.</summary>
+    public static string? FindFile()
+    {
+        string? file = ExecutablePath != "ffmpeg" ? ExecutablePath : WhereOnPath("ffmpeg.exe");
+        return Path.IsPathFullyQualified(file ?? string.Empty) ? file : null;
+    }
+
     private static string ResolveExecutable()
     {
         string bundled = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
