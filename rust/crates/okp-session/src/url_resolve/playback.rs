@@ -270,14 +270,7 @@ impl ResolvedPlayback {
 
     /// Poll on the shell's lifecycle tick. Hold only the speculative guest's
     /// FileLoaded event so History cannot start on an already rejected URL.
-    pub fn take_events(&mut self, mpv: &Mpv, resolver: &mut SessionUrlResolver) -> Vec<MpvEvent> {
-        self.take_entry_events(mpv, resolver)
-            .into_iter()
-            .map(|entry| entry.event)
-            .collect()
-    }
-
-    /// [`Self::take_events`] preserving each event's libmpv `playlist_entry_id`.
+    /// Each event keeps its libmpv `playlist_entry_id`.
     pub fn take_entry_events(
         &mut self,
         mpv: &Mpv,

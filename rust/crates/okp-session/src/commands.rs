@@ -414,7 +414,6 @@ impl CommandRegistry {
     }
 
     #[must_use]
-    #[allow(dead_code)]
     pub fn surface(
         &self,
         snapshot: &SessionSnapshot,
