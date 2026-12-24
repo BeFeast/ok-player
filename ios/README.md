@@ -22,6 +22,8 @@ OKP_IOS_TEAM_ID=<team> ./build.sh device     # tests, then a signed Release buil
 
 `OKP_IOS_BUILD=<number>` sets the build number. Colours are generated from `brand/palette.json` on every build. The icon is checked in; `swift tools/make-icon.swift` draws it again from the brand mark.
 
+`CheckPlayerTests` runs the phone against `okp-remote-check player`, which can also cheat. Build it with `cargo build -p okp-remote-check` in `rust/` and name the program in `OKP_REMOTE_CHECK`; otherwise these tests are skipped.
+
 ## Without a player
 
 ```sh
