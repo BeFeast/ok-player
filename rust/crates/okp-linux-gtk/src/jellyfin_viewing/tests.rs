@@ -256,7 +256,7 @@ fn a_place_survives_a_stop_and_a_new_start_of_the_player() {
         player.poll(Some(&stream), 1834.5, true, false);
         // Something else is opened: the film stops where it was.
         player.poll(Some("/films/other.mkv"), 3.0, true, false);
-        assert_eq!(player.viewing.tracked(), None);
+        assert_eq!(player.viewing.followed(), None);
         assert!(player.notices.borrow().is_empty(), "{:?}", player.notices);
     }
     let again = Player::start(&server, folder.path(), false);
@@ -279,7 +279,7 @@ fn closing_in_the_middle_of_a_film_saves_its_last_place() {
         last.expect("the close saves the last place")
             .join()
             .unwrap();
-        assert_eq!(player.viewing.tracked(), None);
+        assert_eq!(player.viewing.followed(), None);
     }
     let again = Player::start(&server, folder.path(), false);
     assert_eq!(again.play(false).1, 401.25);
@@ -333,7 +333,7 @@ fn a_place_that_cannot_be_written_is_said_once_and_the_film_goes_on() {
         player.poll(Some(&stream), 405.0, false, false);
         player.poll(Some(&stream), 406.0, true, false);
         assert_eq!(player.notices.borrow().len(), 1, "{:?}", player.notices);
-        assert_eq!(player.viewing.tracked().as_deref(), Some(stream.as_str()));
+        assert_eq!(player.viewing.followed().as_deref(), Some(stream.as_str()));
         std::fs::rename(&away, &folder).unwrap();
         player.poll(Some(&stream), 2210.0, false, false); // a pause saves it
         player.poll(None, 2210.0, false, false);
@@ -354,7 +354,7 @@ fn any_other_error_ends_the_tracking_of_that_stream() {
         .viewing
         .watch(Arc::clone(&player.client), stream, false, true);
     player.poll(Some(stream), 400.0, true, false);
-    assert_eq!(player.viewing.tracked(), None);
+    assert_eq!(player.viewing.followed(), None);
     assert_eq!(player.notices.borrow().len(), 1);
     player.poll(Some(stream), 405.0, false, false);
     assert_eq!(player.notices.borrow().len(), 1, "said once");
@@ -473,6 +473,16 @@ fn a_film_starts_where_the_core_says() {
     assert_eq!(start_position(listed, &edition, false), 0.0);
     assert_eq!(start_position(listed, &verified, true), 0.0);
     assert_eq!(start_position(VideoStart::Beginning, &verified, false), 0.0);
+}
+
+#[test]
+fn a_chapter_that_was_chosen_wins_over_the_kept_place_also_in_a_private_session() {
+    let verified = json!({"stream":"s","canResume":true,"resumeAt":1200.0});
+    for private in [false, true] {
+        let chapter = |at| start_position(VideoStart::Chapter(at), &verified, private);
+        assert_eq!(chapter(14.5), 14.5);
+        assert_eq!(chapter(0.0), 0.0);
+    }
 }
 
 #[test]

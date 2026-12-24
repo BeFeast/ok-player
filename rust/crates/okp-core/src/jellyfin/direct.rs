@@ -192,7 +192,8 @@ pub(crate) fn resume_placeholder(profile: &str, item: Uuid, edition: &str) -> St
     location
 }
 
-pub(crate) fn is_resume_placeholder(location: &str) -> bool {
+/// Whether `location` is such a stand-in: its row waits for its account or server.
+pub fn is_resume_placeholder(location: &str) -> bool {
     is_direct_play(location) && resume_placeholders().contains_key(location)
 }
 

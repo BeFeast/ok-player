@@ -24,7 +24,7 @@ public sealed partial class PlayerView
     {
         // Whatever the viewer chooses while the scan runs wins over it, and this wins over what was chosen before and is
         // still on its way. (All on the UI thread.)
-        _queueResume.Cancel();
+        _queueReturn.Choosing();
         int chosen = Choose(), switches = _queueResume.PrivateSwitches;
         var cancel = new CancellationTokenSource();
         Task<FolderScanResult?> scan = _folderDrop.ScanAsync(paths, cancel.Token);

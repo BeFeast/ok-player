@@ -269,6 +269,18 @@ impl AppImageUpdates {
     }
 
     fn install(self: &Rc<Self>) {
+        // Before the updater waits for this process to exit.
+        let player = self.player.borrow().upgrade();
+        if let Some(player) = player {
+            let updates = Rc::downgrade(self);
+            if asks_about_mpv_conf_edits(&player, move || {
+                if let Some(updates) = updates.upgrade() {
+                    updates.install();
+                }
+            }) {
+                return;
+            }
+        }
         let Some((channel, sha256)) = self.lifecycle.borrow_mut().start_install() else {
             return;
         };
@@ -569,6 +581,29 @@ printf '%s\n' '{"source":"fixture","build":185,"version":"0.11.0-beta.0.185","fi
             wait_for_update(&check);
             assert!(result.text().contains(&install_error));
             assert!(install.is_sensitive());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn an_install_that_restarts_the_player_asks_about_an_edited_mpv_conf() {
+        use crate::mpv_conf_edit::edited::{Player, QUESTION, SAVED};
+        crate::tests::on_gtk_thread(|| {
+            let player = Player::new();
+            let root = tempfile::tempdir().unwrap();
+            let updates = Rc::new(AppImageUpdates {
+                root: root.path().to_owned(),
+                helper: root.path().join("okp-updater"),
+                build: "184".to_owned(),
+                lifecycle: RefCell::new(AppImageUpdateLifecycle::new(Channel::Beta)),
+                rows: RefCell::new(Vec::new()),
+                about: RefCell::new(Vec::new()),
+                player: RefCell::new(Rc::downgrade(&player.state)),
+            });
+            updates.install();
+            assert!(open_question(QUESTION).is_some(), "no question");
+            player.answer("Cancel");
+            assert_eq!(player.on_disk(), SAVED);
         });
     }
 

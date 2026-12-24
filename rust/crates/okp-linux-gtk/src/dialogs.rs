@@ -118,11 +118,7 @@ pub(crate) fn native_file_dialog_was_cancelled(error: &glib::Error) -> bool {
 }
 
 #[allow(deprecated)]
-pub(crate) fn open_url_dialog(
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) {
+pub(crate) fn open_url_dialog(parent: &gtk::ApplicationWindow, state: Rc<RefCell<PlayerState>>) {
     let dialog = gtk::Dialog::builder()
         .title("Open URL")
         .transient_for(parent)
@@ -154,8 +150,18 @@ pub(crate) fn open_url_dialog(
     // Room for a long link, without holding the dialog wider than a 440 px column.
     entry.set_width_chars(28);
     entry.set_max_width_chars(44);
+    // Why the address was refused, until the viewer changes it.
+    let refusal = gtk::Label::new(None);
+    refusal.add_css_class("okp-info-label");
+    refusal.add_css_class("okp-clip-export-error");
+    refusal.set_xalign(0.0);
+    refusal.set_wrap(true);
+    refusal.set_max_width_chars(44);
+    refusal.set_visible(false);
     let prefetch_state = Rc::clone(&state);
+    let changed_refusal = refusal.clone();
     entry.connect_changed(move |entry| {
+        changed_refusal.set_visible(false);
         let text = entry.text();
         prefetch_state
             .borrow_mut()
@@ -163,6 +169,7 @@ pub(crate) fn open_url_dialog(
             .prefetch(Some(text.as_str()));
     });
     content.append(&entry);
+    content.append(&refusal);
 
     // The session's resolver probes the host for yt-dlp and says what it means up front. This
     // reserves the YouTube slot honestly (PRD §10.2) without any search/browse widget — the
@@ -187,7 +194,10 @@ pub(crate) fn open_url_dialog(
                 if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
                     eprintln!("interaction: open-url-notice={notice}");
                 }
-                status_toast.show(&notice);
+                refusal.set_text(&notice);
+                refusal.set_visible(true);
+                entry.grab_focus_without_selecting();
+                return;
             }
         } else {
             state.borrow_mut().url_resolver.prefetch(None);
@@ -375,6 +385,77 @@ pub(crate) fn open_clear_history_dialog(
     });
 
     dialog.present();
+}
+
+/// A question before something that cannot be taken back. `answered` gets the response of the
+/// button, or another one when the dialog is closed without one; the dialog is gone by then.
+#[allow(deprecated)]
+pub(crate) fn open_question_dialog(
+    parent: Option<&gtk::Window>,
+    title: &str,
+    message: Option<&str>,
+    buttons: &[(&str, gtk::ResponseType)],
+    default: gtk::ResponseType,
+    answered: impl Fn(gtk::ResponseType) + 'static,
+) -> gtk::Window {
+    let dialog = gtk::Dialog::builder().title(title).modal(true).build();
+    dialog.set_transient_for(parent);
+    window_frame::command(&dialog);
+    for (label, response) in buttons {
+        dialog.add_button(label, *response);
+    }
+    dialog.set_default_response(default);
+
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(14);
+    content.set_margin_end(14);
+    content.set_margin_bottom(14);
+    content.set_margin_start(14);
+    content.append(&command_dialog_title(title));
+    if let Some(message) = message {
+        let message = gtk::Label::new(Some(message));
+        message.set_xalign(0.0);
+        message.set_wrap(true);
+        content.append(&message);
+    }
+
+    dialog.connect_response(move |dialog, response| {
+        dialog.destroy();
+        answered(response);
+    });
+
+    dialog.present();
+    dialog.upcast()
+}
+
+/// The open dialog with this title, for tests that answer it.
+#[cfg(test)]
+pub(crate) fn open_question(title: &str) -> Option<gtk::Window> {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|window| window.downcast::<gtk::Window>().ok())
+        .find(|window| window.is_visible() && window.title().as_deref() == Some(title))
+}
+
+/// Press the button with this label, as the viewer does.
+#[cfg(test)]
+pub(crate) fn press_button(root: &impl IsA<gtk::Widget>, label: &str) {
+    let mut widgets = vec![root.as_ref().clone()];
+    while let Some(widget) = widgets.pop() {
+        if let Some(button) = widget.downcast_ref::<gtk::Button>()
+            && button.label().as_deref() == Some(label)
+        {
+            button.emit_clicked();
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            child = next.next_sibling();
+            widgets.push(next);
+        }
+    }
+    panic!("no button {label:?}");
 }
 
 pub(crate) fn command_dialog_title(title: &str) -> gtk::Label {
@@ -727,4 +808,76 @@ pub(crate) fn load_selected_subtitles(
         loaded |= load_subtitle_path(state, path);
     }
     loaded
+}
+
+#[cfg(test)]
+#[allow(deprecated)]
+mod open_url_dialog_tests {
+    use super::*;
+    use crate::tests::{descendants_with_class, find_descendant, on_gtk_thread, settle_main_loop};
+
+    fn dialogs_on_screen() -> Vec<gtk::Dialog> {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::Dialog>().ok())
+            .filter(|dialog| dialog.title().as_deref() == Some("Open URL") && dialog.is_visible())
+            .collect()
+    }
+
+    fn shown_lines(dialog: &gtk::Dialog) -> Vec<String> {
+        descendants_with_class(dialog.upcast_ref(), "okp-info-label")
+            .into_iter()
+            .filter(|label| label.is_visible())
+            .filter_map(|label| label.downcast::<gtk::Label>().ok())
+            .map(|label| label.text().to_string())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_refused_address_stays_in_the_dialog_until_it_is_corrected() {
+        on_gtk_thread(|| {
+            const REFUSED: &str = "Enter a valid stream URL";
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                history: history::HistoryStore::open_test(root.path().join("history.json")),
+                ..PlayerState::default()
+            }));
+            let parent = gtk::ApplicationWindow::builder().build();
+            parent.present();
+            open_url_dialog(&parent, Rc::clone(&state));
+            settle_main_loop(20);
+            let dialog = dialogs_on_screen().pop().expect("the dialog opened");
+            let entry = find_descendant::<gtk::Entry>(dialog.upcast_ref()).unwrap();
+            assert!(!shown_lines(&dialog).contains(&REFUSED.to_owned()));
+
+            entry.set_text("example.com/film.mkv");
+            dialog.response(gtk::ResponseType::Accept);
+            settle_main_loop(20);
+            assert_eq!(dialogs_on_screen().len(), 1, "the dialog closed");
+            assert_eq!(entry.text(), "example.com/film.mkv");
+            assert_eq!(entry.selection_bounds(), None, "typing would replace it");
+            assert!(
+                shown_lines(&dialog).contains(&REFUSED.to_owned()),
+                "nothing says why: {:?}",
+                shown_lines(&dialog)
+            );
+            assert_eq!(state.borrow().current_url, None);
+
+            entry.set_text("https://example.com/film.mkv");
+            assert!(
+                !shown_lines(&dialog).contains(&REFUSED.to_owned()),
+                "the old refusal stands beside a new address"
+            );
+            dialog.response(gtk::ResponseType::Accept);
+            settle_main_loop(20);
+            assert_eq!(
+                state.borrow().current_url.as_deref(),
+                Some("https://example.com/film.mkv")
+            );
+            assert!(dialogs_on_screen().is_empty(), "an accepted address closes");
+            parent.destroy();
+        });
+    }
 }

@@ -1,5 +1,10 @@
 using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Storage.Streams;
 
 namespace OkPlayer.App;
 
@@ -16,5 +21,23 @@ internal static class PosterImage
             bmp.DecodePixelWidth = decodePixelWidth; // must be set before UriSource
         bmp.UriSource = new Uri(path);
         return bmp;
+    }
+
+    /// <summary>A picture that is in memory only. Null when Windows cannot read it.</summary>
+    public static async Task<BitmapImage?> DecodeAsync(byte[] image, int decodePixelWidth)
+    {
+        try
+        {
+            using var stream = new InMemoryRandomAccessStream();
+            await stream.WriteAsync(image.AsBuffer());
+            stream.Seek(0);
+            var bitmap = new BitmapImage { DecodePixelWidth = decodePixelWidth };
+            await bitmap.SetSourceAsync(stream);
+            return bitmap;
+        }
+        catch (Exception e) when (e is COMException or IOException or ArgumentException)
+        {
+            return null;
+        }
     }
 }

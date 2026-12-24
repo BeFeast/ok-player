@@ -379,6 +379,7 @@ final class UpNextController: NSObject {
             panel.dismissRowMenu()
         }
         panel.isHidden = !shown
+        if shown { panel.revealCurrentRow() }
         if shown && canRequestFrames { refreshChapters(framesChanged: true) }
         if shown, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.wantsLayer = true
@@ -399,7 +400,7 @@ final class UpNextController: NSObject {
 // The smoke's check (`--smoke-test`, run by the macOS workflows).
 extension UpNextController {
     /// Open the panel if the menu bar has not, and check that it lists `playlist`
-    /// (at least two items) under its Now Playing card, with the current item marked.
+    /// (at least two items) with the current item marked, and named only by its row.
     /// Returns what failed.
     func smokeShowFailure(playlist: PlaylistState) -> String? {
         guard show(), !panel.isHidden else { return "The Up Next command did not open the panel" }
@@ -411,9 +412,10 @@ extension UpNextController {
             return "Up Next lists \(rows) rows for a playlist of \(playlist.items.count) items"
         }
         guard let current = playlist.currentIndex, panel.list.rows.indices.contains(current),
-              panel.list.rows[current].isCurrent, let nowPlaying = panel.list.nowPlaying,
-              panel.nowPlayingTitle.stringValue == nowPlaying.title else {
-            return "Up Next does not show the current item under Now Playing"
+              panel.list.rows[current].isCurrent, panel.nowPlayingCard.isHidden,
+              let row = panel.tableView.view(atColumn: 0, row: current, makeIfNecessary: true) as? UpNextCellView,
+              row.textField?.stringValue == panel.list.rows[current].displayTitle else {
+            return "Up Next does not show the current item once, by its own row"
         }
         return nil
     }
