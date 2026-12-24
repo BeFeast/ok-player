@@ -139,9 +139,11 @@ public class HistoryServiceTests : IDisposable
     public void RenameUserChapter_ChangesTitleAtThatTime()
     {
         var h = New();
+        h.AddUserChapter(Movie, 10, "other");
         h.AddUserChapter(Movie, 20, "old");
         h.RenameUserChapter(Movie, 20, "new");
-        Assert.Equal("new", h.GetUserChapters(Movie).Single().Title);
+        foreach (var service in new[] { h, New() }) // in memory and from disk
+            Assert.Equal(new[] { "other", "new" }, service.GetUserChapters(Movie).Select(c => c.Title));
     }
 
     [Fact]
@@ -149,8 +151,9 @@ public class HistoryServiceTests : IDisposable
     {
         var h = New();
         h.AddUserChapter(Movie, 20, "x");
+        h.AddUserChapter(Movie, 50, "stays");
         h.RemoveUserChapter(Movie, 20);
-        Assert.Empty(h.GetUserChapters(Movie));
+        Assert.Equal("stays", h.GetUserChapters(Movie).Single().Title);
     }
 
     [Fact]
@@ -184,22 +187,31 @@ public class HistoryServiceTests : IDisposable
         var first = h.GetUserChapters(Movie).Single();
         first.Title = "mutated by caller";
         Assert.Equal("orig", h.GetUserChapters(Movie).Single().Title);
+
+        h.AddBookmark(Movie, 7);
+        if (h.GetBookmarks(Movie) is List<double> bookmarks)
+            bookmarks.Clear();
+        Assert.Equal(new[] { 7.0 }, h.GetBookmarks(Movie));
     }
 
     [Fact]
     public void Private_SuppressesAllWrites_AndPersistsNothing()
     {
+        const string known = @"C:\media\known.mkv";
         var h = New();
+        h.Record(known, 90, 600);
+        string before = File.ReadAllText(_path);
         h.Private = true;
         h.Record(Movie, 120, 600);
         Assert.False(h.AddBookmark(Movie, 30));
         Assert.False(h.AddUserChapter(Movie, 40, "x"));
         h.SetPoster(Movie, @"C:\poster.png");
+        h.SetPoster(known, @"C:\poster.png"); // this one has an entry to write it into
 
         Assert.Null(h.Get(Movie));
         Assert.Empty(h.Recents(10));
-        var fresh = New(); // nothing reached disk
-        Assert.Null(fresh.Get(Movie));
+        Assert.Null(h.Get(known)!.PosterPath);
+        Assert.Equal(before, File.ReadAllText(_path)); // nothing reached disk
     }
 
     [Fact]
@@ -310,7 +322,8 @@ public class HistoryServiceTests : IDisposable
         Assert.True(File.Exists(_path));
 
         var locker = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None);
-        Task release = BriefLock.Release(locker, 60); // free it within the retry budget
+        // Free it within the retry budget.
+        Task release = BriefLock.Release(locker, 60, OkPlayer.Core.ViewerFile.Staged(_path));
         a.Record(Movie, 305, 600, subtitleId: 4); // retries until the lock clears instead of giving up
         release.Wait();
 
@@ -432,6 +445,7 @@ public class HistoryServiceTests : IDisposable
             var all = h.All();
             Assert.Equal(new[] { b, a }, all.Select(x => x.Path)); // newest-opened first
             Assert.True(all.Single(x => x.Path == b).Record.Finished); // finished files are kept
+            Assert.Equal(new[] { b }, h.Recents(1).Select(x => x.Path)); // of too many, the newest are shown
         }
         finally { File.Delete(a); File.Delete(b); }
     }
@@ -526,14 +540,17 @@ public class HistoryServiceTests : IDisposable
         var h = New();
         h.Record(Movie, 100, 5000);
         h.AddBookmark(Movie, 10);
+        h.AddUserChapter(Movie, 11, "Own");
         Thread.Sleep(20);
         h.Record(Linked, 600, 5000);
         h.AddBookmark(Linked, 30);
+        h.AddUserChapter(Linked, 31, "Through the link");
         h.AlsoKnownAs([(Movie, Linked)]);
 
         Assert.Equal(600, h.Get(Movie)!.Position);
         h.RemoveBookmark(Movie, 30);
         Assert.Equal(new[] { 10.0 }, h.GetBookmarks(Movie)); // a removed one does not come back
+        Assert.Equal(new[] { "Own", "Through the link" }, h.GetUserChapters(Movie).Select(c => c.Title));
 
         Thread.Sleep(20);
         h.Record(Movie, 900, 5000);

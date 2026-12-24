@@ -139,8 +139,6 @@ public sealed class MusicFolderStoreTests : MusicFiles
     [Fact]
     public void A_list_that_is_locked_for_a_moment_is_not_replaced()
     {
-        if (!OperatingSystem.IsWindows())
-            return; // elsewhere a lock does not keep readers out
         Open().Add(At("A"));
         MusicFolderStore store;
         using (new FileStream(StorePath, FileMode.Open, FileAccess.Read, FileShare.None))
@@ -203,8 +201,6 @@ public sealed class MusicFolderStoreTests : MusicFiles
     [Fact]
     public void A_list_that_is_locked_is_not_replaced_from_memory()
     {
-        if (!OperatingSystem.IsWindows())
-            return; // elsewhere a lock does not keep readers out
         var store = Open();
         store.Add(At("A"));
         using (new FileStream(StorePath, FileMode.Open, FileAccess.Read, FileShare.None))
