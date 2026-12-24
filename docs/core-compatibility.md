@@ -443,15 +443,8 @@ directly unit-tested, and renders it in the GTK shell; cache and network are def
   discovery — which release, which assets — now lives in the feed generator
   (`scripts/build-linux-feed.sh` re-derives the manifest from the newest `linux-v*` release), so
   the module just compares the feed's single version to the running one. Network fetch, checksum
-  download/verification (fail-closed via the `SHA256SUMS_ASSET` URL the selection carries),
+  download/verification (fail-closed via the `SHA256SUMS` URL the selection carries),
   staging, and installation stay in the shell.
-- **Update decisions are now shared state.** `UpdateOfferState` owns the portable
-  available → skipped/installing → failed-or-installed transitions, exact-version
-  prompt suppression, Install-anyway projection, and retry eligibility. GTK
-  retains only the non-portable verified package/update-manager payload and
-  renders the state in native surfaces. Windows has no equivalent Skip-version
-  behavior today, so there is no C# test suite to port; a future Windows consumer
-  can project the same state without moving decision logic into its shell.
 - **Empty vs failed stays honest.** A failed feed fetch surfaces in the shell as an error
   (`LinuxUpdateStatus::Failed`, "couldn't check"); a feed that is not newer than the running build
   returns `None` (`UpToDate`). `select_deb_update_from_feed` never sees a fetch failure, so the two
