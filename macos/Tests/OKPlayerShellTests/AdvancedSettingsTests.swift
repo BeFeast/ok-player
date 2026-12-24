@@ -62,9 +62,13 @@ final class AdvancedSettingsTests: XCTestCase {
 
         // Quitting closes Settings too.
         var quits = 0
+        var activations = 0
+        settings.activateApp = { activations += 1 }
         XCTAssertFalse(settings.stopsQuit { quits += 1 }, "nothing to decide")
+        XCTAssertEqual(activations, 0)
         reopened.editor.string = "deband=no"
         XCTAssertTrue(settings.stopsQuit { quits += 1 })
+        XCTAssertEqual(activations, 1, "the question comes in front of other apps")
         try XCTUnwrap(answer)(.alertThirdButtonReturn)
         XCTAssertEqual(quits, 0, "Cancel keeps the app open")
         XCTAssertTrue(settings.stopsQuit { quits += 1 })
