@@ -13095,11 +13095,8 @@ exit 1"#,
             }
             assert_eq!(lock(&engine.screenshots).len(), 2);
 
-            let other = okp_core::url_poster::store_url_poster(
-                &png_bytes(),
-                &cache,
-                "https://vimeo.com/7",
-            );
+            let other =
+                okp_core::url_poster::store_url_poster(&png_bytes(), &cache, "https://vimeo.com/7");
             let _ = session.dispatch(&Command::History {
                 action: HistoryAction::Clear {},
             });

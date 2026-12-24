@@ -262,8 +262,7 @@ impl SessionUrlPosters {
         drop(state);
         let (cache_dir, frame_size) = (self.cache_dir.clone()?, self.frame_size);
         self.work(request_id, move |state| {
-            if let Err(error) =
-                store_frame(state, request_id, &frame, frame_size, &cache_dir, &url)
+            if let Err(error) = store_frame(state, request_id, &frame, frame_size, &cache_dir, &url)
             {
                 eprintln!("Failed to cache History poster: {error}");
             }
@@ -677,9 +676,7 @@ mod tests {
             let generation = 1 + u64::from(clear);
             let remove = || match clear {
                 true => posters.history_cleared(),
-                false => {
-                    posters.source_removed(&PlaylistItem::Url(CLIP.to_owned()), &listed(&[]))
-                }
+                false => posters.source_removed(&PlaylistItem::Url(CLIP.to_owned()), &listed(&[])),
             };
             open(&posters, CLIP, generation);
             let id = ask(&posters, at(CLIP, generation, 0.0)).unwrap();
@@ -689,12 +686,8 @@ mod tests {
 
             let key = url_poster::url_poster_relative_path(CLIP);
             let download = lock(&posters.state).begin(&key).unwrap();
-            let staged = url_poster::PosterFrame::from_bgr0(
-                &frame(180).bgr0,
-                (32, 18),
-                128,
-                (640, 360),
-            );
+            let staged =
+                url_poster::PosterFrame::from_bgr0(&frame(180).bgr0, (32, 18), 128, (640, 360));
             let staged = staged.unwrap().stage(cache.path(), CLIP).unwrap();
             remove();
             lock(&posters.state).complete(&key, download, Some(staged));
@@ -710,8 +703,7 @@ mod tests {
         open(&posters, CLIP, 1);
         let download = lock(&posters.state).begin(&key).unwrap();
         assert_eq!(ask(&posters, at(CLIP, 1, 0.0)), None);
-        let staged =
-            url_poster::PosterFrame::from_bgr0(&frame(90).bgr0, (32, 18), 128, (640, 360));
+        let staged = url_poster::PosterFrame::from_bgr0(&frame(90).bgr0, (32, 18), 128, (640, 360));
         let staged = staged.unwrap().stage(cache.path(), CLIP).unwrap();
         lock(&posters.state).complete(&key, download, Some(staged));
         assert_eq!(ask(&posters, at(CLIP, 1, 60.0)), None);

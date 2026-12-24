@@ -457,9 +457,9 @@ mod tests {
             modified.as_secs(),
             modified.subsec_nanos(),
         );
-        let url_poster =
-            okp_core::url_poster::url_poster_path(root.path(), &online.history_key());
-        let own = [format!("{key}.p1600.jpg"), format!("{key}.none")].map(|name| posters.join(name));
+        let url_poster = okp_core::url_poster::url_poster_path(root.path(), &online.history_key());
+        let own =
+            [format!("{key}.p1600.jpg"), format!("{key}.none")].map(|name| posters.join(name));
         let other = posters.join("0123456789abcdef.p1600.jpg");
         let foreign = posters.join("notes.txt");
         for file in own.iter().chain([&url_poster, &other, &foreign]) {
