@@ -471,7 +471,7 @@ class Task(Bench):
         result = self.run_task(self.LIST, "echo compiled", disposable="1")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.installed(), [
-            "ci-linux-deps.sh ", "sudo apt-get install -y jq gnupg",
+            "ci-linux-deps.sh ", "sudo apt-get install -y --no-upgrade jq gnupg",
             "rustup toolchain install 1.98.1 --profile minimal -c clippy --no-self-update"])
         self.assertIn("checked workspace\n", result.stdout)
 

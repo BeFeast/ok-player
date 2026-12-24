@@ -27,10 +27,11 @@ install_all() (
   set -e
   flock 9
   ./scripts/ci-linux-deps.sh
-  # The container's image brings the rest of the list.
+  # The container's image brings the rest of the list. Only what is absent: an upgrade of
+  # what the machine has takes half a minute and changes no check.
   packages="$(./scripts/ci-rust-requirements.sh packages)"
   mapfile -t packages <<<"$packages"
-  sudo apt-get install -y "${packages[@]}"
+  sudo apt-get install -y --no-upgrade "${packages[@]}"
   rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal -c clippy --no-self-update
 ) 9>"$HOME/.okp-queue-install.lock"
 
