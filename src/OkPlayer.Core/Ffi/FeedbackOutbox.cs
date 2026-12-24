@@ -37,17 +37,23 @@ public sealed record FeedbackReport(
 public sealed record FeedbackDraft(Guid Token, FeedbackReport Report, string Message);
 
 /// <param name="Privacy">What the form must tell the viewer about publication.</param>
-public sealed record FeedbackForm(string Privacy, string ReporterName, FeedbackDraft? Draft = null);
+/// <param name="SendLabel">What the send button does next, for the viewer.</param>
+public sealed record FeedbackForm(
+    string Privacy, string ReporterName, FeedbackDraft? Draft = null, string SendLabel = "Send");
 
 public sealed record FeedbackReceipt(ulong IssueNumber, string IssueUrl);
 
 /// <summary>The core did not carry out a feedback request. The message is meant for the viewer.</summary>
 public sealed class FeedbackException : Exception
 {
-    public FeedbackException(string message, Guid? retryToken) : base(message) => RetryToken = retryToken;
+    public FeedbackException(string message, Guid? retryToken, string? sendLabel = null) : base(message) =>
+        (RetryToken, SendLabel) = (retryToken, sendLabel);
 
     /// <summary>Set when the report was saved: submit it again with this token.</summary>
     public Guid? RetryToken { get; }
+
+    /// <summary>The new title of the send button, set together with <see cref="RetryToken"/>.</summary>
+    public string? SendLabel { get; }
 }
 
 /// <summary>
@@ -115,13 +121,14 @@ public sealed class FeedbackOutbox
     }
 
     private static T Unwrap<T>(FeedbackReply<T> reply) =>
-        reply.Error is { } error ? throw new FeedbackException(error, reply.RetryToken)
+        reply.Error is { } error ? throw new FeedbackException(error, reply.RetryToken, reply.SendLabel)
         : reply.Value ?? throw CoreJson.Unreadable();
 }
 
 internal sealed record FeedbackSubmission(Guid? Token, FeedbackReport Report);
 
-internal sealed record FeedbackReply<T>(T? Value = default, string? Error = null, Guid? RetryToken = null);
+internal sealed record FeedbackReply<T>(
+    T? Value = default, string? Error = null, Guid? RetryToken = null, string? SendLabel = null);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,

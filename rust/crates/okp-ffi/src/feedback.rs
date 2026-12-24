@@ -41,9 +41,11 @@ pub unsafe extern "C" fn okp_feedback_submit(
     })();
     match result {
         Ok(receipt) => output(Ok(json!(receipt))),
-        Err(failure) => {
-            into_c_string(json!({ "error": failure.message, "retry_token": failure.token }))
-        }
+        Err(failure) => into_c_string(json!({
+            "error": failure.message,
+            "retry_token": failure.token,
+            "send_label": failure.send_label,
+        })),
     }
 }
 

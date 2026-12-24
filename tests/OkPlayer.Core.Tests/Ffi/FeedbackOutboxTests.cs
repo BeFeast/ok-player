@@ -78,6 +78,19 @@ public sealed class FeedbackOutboxTests : IDisposable
     }
 
     [Fact]
+    public void The_send_button_says_when_the_next_attempt_is_a_new_report()
+    {
+        Assert.Equal("Send", Outbox.Form().SendLabel);
+        _answer = HttpAnswer.Json("", 503);
+        var failure = Assert.Throws<FeedbackException>(() => Outbox.Submit(Report()));
+        Assert.Equal(("Retry", "Retry"), (failure.SendLabel, Outbox.Form().SendLabel));
+
+        _answer = HttpAnswer.Json("", 409);
+        failure = Assert.Throws<FeedbackException>(() => Outbox.Submit(Report("Changed"), failure.RetryToken));
+        Assert.Equal(("Send as New Report", "Send as New Report"), (failure.SendLabel, Outbox.Form().SendLabel));
+    }
+
+    [Fact]
     public void Only_the_pending_report_can_be_discarded()
     {
         _answer = HttpAnswer.Json("", 429);

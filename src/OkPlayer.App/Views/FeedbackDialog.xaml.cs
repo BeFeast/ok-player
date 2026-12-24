@@ -86,7 +86,7 @@ public sealed partial class FeedbackDialog : ContentDialog
         PrimaryButtonText = state switch
         {
             FeedbackState.Editing or FeedbackState.Sending or FeedbackState.Discarding =>
-                _session.HasSavedReport ? "Retry" : "Send",
+                _session.SendLabel,
             FeedbackState.Sent => "Open Issue",
             _ => "", // no button
         };

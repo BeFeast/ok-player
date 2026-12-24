@@ -76,6 +76,9 @@ public sealed class FeedbackSession
     /// <summary>A report is saved: sending retries it, and it can be discarded.</summary>
     public bool HasSavedReport => _token is not null;
 
+    /// <summary>What the send button does next, in the core's words.</summary>
+    public string SendLabel { get; private set; } = "Send";
+
     /// <summary>A call is running that the dialog has to wait for.</summary>
     public bool Busy => State is FeedbackState.Sending or FeedbackState.Discarding;
 
@@ -85,6 +88,7 @@ public sealed class FeedbackSession
         {
             var form = await Task.Run(_outbox.Form);
             Privacy = form.Privacy;
+            SendLabel = form.SendLabel;
             ReporterName = form.ReporterName;
             if (form.Draft is { } draft)
             {
@@ -136,6 +140,7 @@ public sealed class FeedbackSession
         {
             // Without a new token the report was refused before it was saved, and an older one is still there.
             _token = e.RetryToken ?? _token;
+            SendLabel = e.SendLabel ?? SendLabel;
             Enter(FeedbackState.Editing, e.Message);
         }
         catch (ArgumentException e)
