@@ -728,37 +728,36 @@ extension JellyfinViewingTests {
 }
 
 extension JellyfinViewingTests {
-    func testOneCheckpointAtATimeAndAPauseMeanwhileIsNotLost() throws {
+    func testTheClockWaitsForASilentServerButAPauseDoesNot() {
         let title = movie()
         let source = MediaSource(kind: .url, location: "okpjellyfin://key/Jellyfin.mkv")
-        var samples: [[String: Any]] = []
+        var samples: [Double] = []
         var answers: [(JellyfinReply) -> Void] = []
         let library = session { request, reply in
             switch request["action"] as? String {
             case "history": reply(JellyfinReply(items: [title]))
             case "play": reply(JellyfinReply(stream: source.location))
-            case "observe": samples.append(request); answers.append(reply)
+            case "observe": samples.append(request["position"] as? Double ?? -1); answers.append(reply)
             default: break
             }
         }
-        library.resumeViewing(title) { _, _ in }
-        library.observePlayback(SessionSnapshot(status: .playing, source: source, timePos: 3150, duration: 7200),
-                                privateSession: false)
-        XCTAssertEqual(samples.count, 1)
-        // The server is silent. Both the pause and the resume would be sent at once otherwise.
-        for (status, time) in [(Status.paused, 3151.0), (.playing, 3152), (.paused, 3153)] {
+        func show(_ status: Status, at time: Double) {
             library.observePlayback(SessionSnapshot(status: status, source: source, timePos: time, duration: 7200),
                                     privateSession: false)
         }
-        XCTAssertEqual(samples.count, 1)
-        try XCTUnwrap(answers.first)(JellyfinReply(error: "Jellyfin is unavailable.", watching: true))
-        XCTAssertEqual(samples.count, 2)
-        XCTAssertEqual(samples.last?["position"] as? Double, 3153)
-        XCTAssertEqual(samples.last?["playing"] as? Bool, false)
-        // The stop never waits.
-        library.observePlayback(SessionSnapshot(), privateSession: false)
-        XCTAssertEqual(samples.count, 3)
-        XCTAssertEqual(samples.last?["stopped"] as? Bool, true)
+        library.resumeViewing(title) { _, _ in }
+        show(.playing, at: 3150)
+        Thread.sleep(forTimeInterval: 1.1) // the next checkpoint is due
+        show(.playing, at: 3151)
+        XCTAssertEqual(samples, [3150])
+        show(.paused, at: 3152)
+        XCTAssertEqual(samples, [3150, 3152])
+        answers.forEach { $0(JellyfinReply(error: "Jellyfin is unavailable.", watching: true)) }
+        show(.playing, at: 3152)
+        answers[2](JellyfinReply(saved: true))
+        Thread.sleep(forTimeInterval: 1.1)
+        show(.playing, at: 3153)
+        XCTAssertEqual(samples, [3150, 3152, 3152, 3153])
     }
 
     func testDecoderFailureReportedAtEOFStopsAtTheLastActualSample() {

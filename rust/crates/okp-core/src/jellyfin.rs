@@ -734,7 +734,7 @@ impl Jellyfin {
                         if self.viewing.may_follow(&sample)
                             && direct::saved::can_follow(server, sample.stream())
                         {
-                            if !sample.plays() {
+                            if !sample.plays() && !self.viewing.played_unseen(sample.stream()) {
                                 // Nothing to keep yet, and no mistake: a film may begin with
                                 // buffering. It is followed from the first sample that plays.
                                 return Ok(json!({"watching": !sample.stopped()}));
@@ -743,14 +743,20 @@ impl Jellyfin {
                                 direct::saved::follow(server, &mut self.viewing, sample.stream())
                             {
                                 // The next sample asks again. An expired sign-in ends it.
-                                return if matches!(error, Failure::Unavailable) {
-                                    Ok(
-                                        json!({"error":error.message(), "expired":false, "watching":true}),
-                                    )
-                                } else {
-                                    Err(error)
-                                };
+                                let later = matches!(
+                                    error,
+                                    Failure::Unavailable | Failure::RateLimited | Failure::Redirect
+                                );
+                                if sample.stopped() || !later {
+                                    self.viewing.seen(sample.stream());
+                                    return Err(error);
+                                }
+                                self.viewing.plays_unseen(sample.stream());
+                                return Ok(
+                                    json!({"error":error.message(), "expired":false, "watching":true}),
+                                );
                             }
+                            self.viewing.seen(sample.stream());
                         }
                         return self.viewing.observe(server, sample);
                     }

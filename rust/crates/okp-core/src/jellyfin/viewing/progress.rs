@@ -95,6 +95,25 @@ impl Viewing {
             && self.active.iter().all(|open| open.stream != sample.stream)
     }
 
+    /// `stream` plays, but the server could not say anything about it.
+    pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str) {
+        self.unseen.insert(stream.to_owned());
+    }
+
+    pub(in crate::jellyfin) fn played_unseen(&self, stream: &str) -> bool {
+        self.unseen.contains(stream)
+    }
+
+    /// No more questions about `stream`. If it is followed now, what it played before that
+    /// counts too.
+    pub(in crate::jellyfin) fn seen(&mut self, stream: &str) {
+        if self.unseen.remove(stream)
+            && let Some(playback) = self.active.iter_mut().find(|open| open.stream == stream)
+        {
+            playback.observed_playing = true;
+        }
+    }
+
     pub(in crate::jellyfin) fn open(
         &mut self,
         server: &Server,
