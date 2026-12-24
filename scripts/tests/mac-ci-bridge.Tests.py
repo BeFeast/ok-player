@@ -553,6 +553,55 @@ class SpareHelperTests(unittest.TestCase):
                 self.assertFalse(any("allocation" in line for line in report), report)
                 self.assertIn("  log of job 4", lines)
 
+    def test_the_verdict_is_the_job_list_that_ended_the_wait(self):
+        class ReadOnce(SettledGitHub):
+            reads = 0
+
+            def jobs(self, run_id):
+                self.reads += 1
+                if self.reads > 1:
+                    raise bridge.BridgeError("GitHub GET jobs answered 403")
+                return super().jobs(run_id)
+
+        passed, report, _, _ = self.timed(ReadOnce(settled_jobs()))
+        self.assertTrue(passed, report)
+
+    def refusing(self, method, times):
+        """A run whose helper got no Mac, while GitHub refuses the first reads of `method`."""
+        github = SettledGitHub(settled_jobs(helper="cancelled"), "completed", "failure")
+        if method == "run":
+            github.states = [("queued", None), ("completed", "failure")]
+        answer, left = getattr(github, method), [times]
+
+        def read(run_id):
+            if left[0]:
+                left[0] -= 1
+                raise bridge.BridgeError(f"GitHub GET {method} answered 403")
+            return answer(run_id)
+        setattr(github, method, read)
+        return github
+
+    def test_an_unreadable_answer_is_asked_for_again_and_never_taken_for_an_empty_one(self):
+        for method in ("jobs", "run"):
+            with self.subTest(method=method):
+                passed, report, _, _ = self.timed(self.refusing(method, 5))
+                self.assertTrue(passed, report)
+                github = self.refusing(method, 10_000)
+                if method == "run":
+                    github.listed = github.listed[:1]  # no verdict of the aggregate yet
+                passed, report, _, seconds = self.timed(github)
+                self.assertFalse(passed)
+                self.assertLess(seconds, 8 * 60)
+                self.assertTrue(any(line.startswith("Bridge error: GitHub GET") for line in report), report)
+
+    def test_a_helper_that_ran_no_step_is_no_cause_whoever_cancelled_it(self):
+        jobs = settled_jobs("failure", build="failure", helper="cancelled")
+        jobs[0]["steps"] = [{"name": "Upload of the evidence failed", "conclusion": "failure"}]
+        notes = {3: [{"message": "The run was canceled by @someone.", "annotation_level": "failure"}]}
+        diagnosis = bridge.diagnose(jobs, notes, SHA)
+        self.assertEqual(diagnosis.kind, "artifact_upload", diagnosis.lines)
+        self.assertFalse(any(bridge.HELPER_JOB in line for line in diagnosis.lines))
+
     def test_a_red_build_job_is_never_green_whatever_the_aggregate_says(self):
         github = SettledGitHub(settled_jobs("success", build="failure"), "completed", "failure")
         self.assertFalse(self.timed(github)[0])

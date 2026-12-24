@@ -97,7 +97,7 @@ HELPER_JOB = "Help verify the app at 2×"
 # Timeout budgets for the GitHub-hosted workflow (.github/workflows/macos-player-preview.yml):
 #   The build Mac builds the app (23 to 38 minutes) and then verifies it. With two helpers
 #   that takes 27 to 33 minutes more, with none about 85, and its job may take 135. The
-#   Forgejo workflow passes the 135 for the dedicated polling runner.
+#   Forgejo workflow passes 145 for the dedicated polling runner.
 # Queue gaps while waiting for macos-26 runners do not count against the active budget,
 # but the hard wall-clock ceiling (82 min) keeps the run inside the 90 minutes a standard
 # Forgejo runner allows, with headroom for checkout and artifact collection. The dedicated
@@ -114,6 +114,8 @@ DEFAULT_STALL_TIMEOUT_MINUTES = 55
 # to ask for the build for well over an hour. The count only stops a run that GitHub
 # refuses at once every time.
 MAX_ALLOCATION_RERUNS = 5
+# How long the bridge asks again when GitHub does not answer what it needs to go on.
+UNREADABLE_SECONDS = 300
 SHARD_RERUN_MINUTES = 30
 BUILD_RERUN_MINUTES = 65
 QUEUED_STATUSES = ("queued", "waiting", "pending", "requested")
@@ -167,9 +169,10 @@ def unallocated(job, annotations):
     return said or inferred, said, capacity
 
 
-def spare_helper(job, annotations):
-    """A helper that never got a Mac. The Macs that did have one take its parts."""
-    return str(job.get("name", "")).startswith(HELPER_JOB) and unallocated(job, annotations)[0]
+def spare_helper(job):
+    """A helper that ended without a step, whoever cancelled it: the other Macs do its work."""
+    return (str(job.get("name", "")).startswith(HELPER_JOB) and not job.get("steps")
+            and job.get("conclusion") in ("cancelled", "failure"))
 
 
 def aggregate_job(run, jobs):
@@ -207,7 +210,7 @@ def diagnose(jobs, annotations, sha, deadline=False, deadline_reason=None):
     for job in jobs:
         # Neither is a cause: one job only waits for the build, and a helper without a Mac
         # leaves its parts to the others.
-        if job.get("name") == GATE_JOB or spare_helper(job, annotations):
+        if job.get("name") == GATE_JOB or spare_helper(job):
             continue
         missing, said, capacity = unallocated(job, annotations)
         if missing:
@@ -642,7 +645,7 @@ class Bridge:
             started, reruns = self.clock(), 0
             wall_clock = timeout_seconds if max_timeout_seconds is None else max_timeout_seconds
             while True:
-                run, deadline_reason = self._wait_for_completion(
+                run, deadline_reason, jobs = self._wait_for_completion(
                     run, timeout_seconds,
                     max_timeout_seconds=wall_clock - (self.clock() - started),
                     stall_timeout_seconds=stall_timeout_seconds,
@@ -655,11 +658,14 @@ class Bridge:
                 completed = run.get("status") == "completed"
                 conclusion = run.get("conclusion") if completed else "timed out (bridge deadline)"
                 passed = completed and conclusion == "success"
-                diagnosis, jobs = None, []
+                diagnosis = None
                 if not passed:
-                    # Read the jobs before cancelling and before looking for the artifact:
-                    # a job that never got a runner explains a missing ZIP.
-                    jobs = self._jobs(run_id)
+                    # The jobs explain a missing ZIP, and they are the verdict on a run that is
+                    # red for want of a helper: decide by the list that ended the wait, and
+                    # never take one that cannot be read for an empty one.
+                    if completed:
+                        jobs = self._patiently(lambda: self.github.jobs(run_id), "the run's jobs")
+                    jobs = jobs or []
                     if verified(run, jobs):
                         passed, conclusion = True, "success (every check is done; not every Mac was needed)"
                     else:
@@ -791,7 +797,7 @@ class Bridge:
         last_fingerprint = None
         last_state = None
         last_summary = None
-        settled_polls, told_to_end = 0, False
+        settled_polls, told_to_end, unreadable_since = 0, False, None
 
         while True:
             now = self.clock()
@@ -802,7 +808,7 @@ class Bridge:
                 self.out(f"GitHub run {run['id']}: {state}")
                 last_state = state
             if state == "completed":
-                return run, None
+                return run, None, []
 
             jobs = self._poll_jobs(run["id"])
             aggregate = aggregate_job(run, jobs or [])
@@ -811,10 +817,8 @@ class Bridge:
                 # that would wait up to 20 minutes for a Mac to find nothing to do.
                 settled_polls += 1
                 waiting = any(job.get("status") in QUEUED_STATUSES for job in jobs)
-                if (waiting or settled_polls > 2) and verified(run, jobs):
-                    return run, None
-                if settled_polls > 10:
-                    return run, None
+                if (waiting or settled_polls > 2) and verified(run, jobs) or settled_polls > 10:
+                    return run, None, jobs
                 if (waiting or settled_polls > 2) and not told_to_end:
                     # Red already. GitHub reruns failed jobs only once the run has ended.
                     self._cancel(run["id"])
@@ -839,18 +843,37 @@ class Bridge:
             if total_elapsed >= max_timeout_seconds:
                 reason = (f"total wall-clock limit reached "
                           f"({int(total_elapsed // 60)}m / {int(max_timeout_seconds // 60)}m)")
-                return run, reason
+                return run, reason, jobs
             if active_elapsed >= timeout_seconds:
                 reason = (f"active execution limit reached "
                           f"({int(active_elapsed // 60)}m / {int(timeout_seconds // 60)}m)")
-                return run, reason
+                return run, reason, jobs
             if stall_timeout_seconds > 0 and stall_elapsed >= stall_timeout_seconds:
                 reason = (f"no job or step progress for "
                           f"{int(stall_elapsed // 60)}m (stall limit {int(stall_timeout_seconds // 60)}m)")
-                return run, reason
+                return run, reason, jobs
 
             self.sleep(self.poll_seconds)
-            run = self.github.run(run["id"])
+            try:
+                run, unreadable_since = self.github.run(run["id"]), None
+            except BridgeError as error:
+                # Go on with what is known, so that the limits above still count.
+                unreadable_since = unreadable_since or self.clock()
+                if self.clock() - unreadable_since >= UNREADABLE_SECONDS:
+                    raise
+                self.out(f"warning: could not read the run: {error}")
+
+    def _patiently(self, read, what):
+        """What `read` returns, asked for again while GitHub refuses; BridgeError after five minutes."""
+        started = self.clock()
+        while True:
+            try:
+                return read()
+            except BridgeError as error:
+                if self.clock() - started >= UNREADABLE_SECONDS:
+                    raise
+                self.out(f"warning: could not read {what}: {error}")
+            self.sleep(self.poll_seconds)
 
     def _poll_jobs(self, run_id):
         try:
@@ -858,10 +881,6 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not read the run's jobs: {error}")
             return None
-
-    def _jobs(self, run_id):
-        jobs = self._poll_jobs(run_id)
-        return jobs if jobs is not None else []
 
     def _annotations(self, jobs):
         """Check-run annotations of the jobs that ran no step, keyed by job id."""

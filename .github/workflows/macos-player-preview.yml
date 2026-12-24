@@ -434,11 +434,11 @@ jobs:
           printf '%s=\n' OKP_MPV_PREFIX OKP_MACOS_OUTPUT OKP_MACOS_SUBTITLE_FIXTURES >> "$GITHUB_ENV"
           command -v gpg >/dev/null || brew install gnupg
 
-      # One step per claim. A Mac that lost a claim to another one spends a step on it, so
-      # seven are enough to see all six parts taken, with one to spare.
+      # One step per part, and one to spare. A claim that is lost or breaks off is tried again
+      # inside the step.
       - name: Verify a part (1)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -447,7 +447,7 @@ jobs:
 
       - name: Verify a part (2)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -456,7 +456,7 @@ jobs:
 
       - name: Verify a part (3)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -465,7 +465,7 @@ jobs:
 
       - name: Verify a part (4)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -474,7 +474,7 @@ jobs:
 
       - name: Verify a part (5)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -483,7 +483,7 @@ jobs:
 
       - name: Verify a part (6)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -492,7 +492,7 @@ jobs:
 
       - name: Verify a part (7)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -503,6 +503,17 @@ jobs:
         if: always()
         shell: bash
         run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
+
+      # Red, so that a rerun of the failed jobs has a Mac to start.
+      - name: Upload of a claim failed and left a part to nobody
+        if: steps.plan.outputs.run_verify == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TOTAL: ${{ steps.plan.outputs.shard_count }}
+        run: |
+          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" \
+            --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip"
 
       - name: Upload of the evidence failed
         if: always() && env.OKP_EVIDENCE_LOST == 'true'
@@ -559,7 +570,7 @@ jobs:
     needs: gate
     if: needs.gate.outputs.mode == 'matrix'
     runs-on: macos-26
-    # Four parts of 14 minutes at most when the build Mac works too, and all six if it broke down.
+    # Four parts of 14 minutes at most, because the build Mac works too.
     timeout-minutes: 100
     permissions:
       contents: read
@@ -631,7 +642,7 @@ jobs:
 
       - name: Verify a part (1)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ needs.gate.outputs.shard_count }}
@@ -640,7 +651,7 @@ jobs:
 
       - name: Verify a part (2)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ needs.gate.outputs.shard_count }}
@@ -649,7 +660,7 @@ jobs:
 
       - name: Verify a part (3)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ needs.gate.outputs.shard_count }}
@@ -658,7 +669,7 @@ jobs:
 
       - name: Verify a part (4)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ needs.gate.outputs.shard_count }}
@@ -667,7 +678,7 @@ jobs:
 
       - name: Verify a part (5)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ needs.gate.outputs.shard_count }}
@@ -676,7 +687,7 @@ jobs:
 
       - name: Verify a part (6)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ needs.gate.outputs.shard_count }}
@@ -685,7 +696,7 @@ jobs:
 
       - name: Verify a part (7)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 30
+        timeout-minutes: 40
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ needs.gate.outputs.shard_count }}
@@ -696,6 +707,17 @@ jobs:
         if: always()
         shell: bash
         run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
+
+      # Red, so that a rerun of the failed jobs has a Mac to start.
+      - name: Upload of a claim failed and left a part to nobody
+        if: steps.work.outputs.open == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TOTAL: ${{ needs.gate.outputs.shard_count }}
+        run: |
+          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" \
+            --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip"
 
       - name: Upload of the evidence failed
         if: always() && env.OKP_EVIDENCE_LOST == 'true'
@@ -731,8 +753,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # A failed build job is red whatever the helpers find.
       - name: Wait for the parts a helper still runs
-        if: needs.build.outputs.archive != '' && needs.build.outputs.verify_mode == 'matrix'
+        if: needs.build.result == 'success' && needs.build.outputs.verify_mode == 'matrix'
         continue-on-error: true
         shell: bash
         env:
@@ -784,6 +807,7 @@ jobs:
             --mode "${{ needs.build.outputs.verify_mode }}" \
             --expected-shards "${{ needs.build.outputs.shard_count || 0 }}" \
             --source-sha "$SOURCE_SHA" \
+            --archive "${{ needs.build.outputs.archive }}" \
             --build-dir "$RUNNER_TEMP/build-artifact" \
             --shards-dir "$RUNNER_TEMP/shards" \
             --output "$RUNNER_TEMP/merged" \

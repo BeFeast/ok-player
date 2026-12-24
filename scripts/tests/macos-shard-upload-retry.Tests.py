@@ -9,8 +9,8 @@ scripted outcome, every other step succeeds, the claim of the part included. The
 fails at its end when the action has reported lost evidence.
 
 What has to hold:
-- a transient upload failure is retried under the same artifact name, and the job
-  succeeds once one attempt succeeds;
+- a transient upload failure is retried under a name of its own, because an upload that
+  broke off can keep its name taken, and the job succeeds once one attempt succeeds;
 - the verification shard itself runs exactly once whatever the uploads do;
 - an upload that keeps failing fails the job instead of passing silently;
 - a successful first upload makes no further attempts.
@@ -71,8 +71,16 @@ def evaluate(cond, outcomes, job_failed):
         if m:
             result = result and outcomes.get(m.group(1), "skipped") == m.group(2)
             continue
-        if re.fullmatch(r"steps\.part\.outputs\.part\s*!=\s*''", term):
-            continue  # there is a part to take
+        if re.fullmatch(r"steps\.own\.outputs\.part\s*!=\s*''", term):
+            continue  # the first claim got a part
+        if re.fullmatch(r"steps\.settle_\d\.outputs\.claim\s*!=\s*''", term):
+            return False
+        if re.fullmatch(r"steps\.choose\.outputs\.claim\s*!=\s*''", term):
+            continue
+        m = re.fullmatch(r"steps\.(\w+)\.outcome\s*!=\s*'skipped'", term)
+        if m:
+            result = result and outcomes.get(m.group(1), "skipped") != "skipped"
+            continue
         raise AssertionError(f"unsupported condition term: {term!r}")
     if not has_status_fn:
         result = result and not job_failed
@@ -93,7 +101,7 @@ def run_job(upload_results):
         ran.append(step.get("name"))
         if LOST in str(step.get("run", "")):
             job_failed = jobs_fail_on_lost_evidence()
-        if UPLOAD in str(step.get("uses", "")) and sid != "claim":
+        if UPLOAD in str(step.get("uses", "")) and not str(sid).startswith("claim"):
             outcome = pending.pop(0) if pending else "success"
             uploads.append((dict(step.get("with") or {}), outcome))
         else:
@@ -131,17 +139,16 @@ class ShardUploadRetry(unittest.TestCase):
         self.assertFalse(result["failed"])
         self.assertEqual(len(result["uploads"]), 1)
 
-    def test_every_attempt_keeps_the_original_artifact_name_and_content(self):
+    def test_every_attempt_keeps_the_content_and_has_a_name_of_its_own(self):
         result = run_job(["failure", "failure", "success"])
         first, _ = result["uploads"][0]
-        self.assertIn("steps.part.outputs.passed", first["name"])
-        self.assertIn("steps.part.outputs.failed", first["name"])
+        self.assertIn("steps.own.outputs.passed", first["name"])
+        self.assertIn("steps.own.outputs.failed", first["name"])
+        self.assertEqual(len({params["name"] for params, _ in result["uploads"]}), 3)
         for params, _ in result["uploads"]:
-            self.assertEqual(params["name"], first["name"])
             self.assertEqual(params["path"], first["path"])
             self.assertEqual(params.get("retention-days"), first.get("retention-days"))
-        for params, _ in result["uploads"][1:]:
-            self.assertIs(params.get("overwrite"), True, "a retry must replace a partial artifact")
+            self.assertNotIn("overwrite", params)
 
     def test_verification_runs_once_whatever_the_upload_does(self):
         for script in (["success"], ["failure", "success"], ["failure"] * 10):

@@ -240,7 +240,7 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
   mirror. The base is the commit of Forgejo's `main` it stands on; the build tells a commit
   of `main` from a test build by it.
   That push starts `.github/workflows/macos-player-preview.yml`; no GitHub pull request
-  is opened. The bridge waits up to 140 minutes (82 when started by hand), prints the
+  is opened. The bridge waits up to 150 minutes (82 when started by hand), prints the
   run link, fails unless the run's build job and aggregate job passed and its
   `ok-player-macos-arm64.zip` matches `SHA256SUMS.txt`, prints the failing job's log tail when it did not, and deletes the
   branch. Before it looks for the ZIP, the check summary names the cause of a failed
@@ -369,10 +369,13 @@ The Mac that built the app then verifies it. The scenarios and negative controls
 into six parts, and every Mac of the run claims one part after another until none is left
 (`.github/actions/verify-macos-part`). Up to two more Macs join when GitHub has them; one
 that comes late finds nothing to do and ends. A claim is an artifact whose name can exist
-only once in an attempt of the run, so no part runs twice. The build Mac deletes the built
+only once in an attempt of the run. Only a claim that GitHub does not show for four minutes
+is given up for lost, and the part is offered again; if both Macs then run it and one fails,
+the run fails. The build Mac deletes the built
 app, the runtime and the build tree first, and verifies the packaged ZIP as the helpers do.
 The aggregate job starts when the build Mac is done, waits only for parts a helper is still
-running, and fails if any scenario has no result, a wrong one or two. Rerunning the failed
+running, and fails if any scenario has no result or a wrong one, or if the ZIP is not the one
+this attempt built. It does not wait when the build job has failed. Rerunning the failed
 jobs repeats the parts that have no passed result for the same archive.
 
 ## Hosted scenario verification
