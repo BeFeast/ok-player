@@ -37,11 +37,10 @@ public sealed partial class HistoryView : UserControl
 
     private readonly HistoryService _history = App.History;
     private readonly List<(HistoryRow Row, HistoryBucket Bucket)> _allRows = new();
-    private string _query = string.Empty;
+    private readonly HistorySelection _selection = new(); // the filter and the search
     private bool _suppressSearch;   // guards programmatic SearchBox.Text changes
     private bool _sawItems;         // distinguishes "first run" (never had history) from "cleared"
     private bool _reloading;        // guards against our own Remove re-triggering a full reload via Changed
-    private bool _showMissing;      // only the files that are gone are listed
     private HistoryLayout _layout;
     private string? _revealed;      // the entry "Show in History" led to, marked until History is opened again
     private IReadOnlyList<HistoryGroup> _groups = Array.Empty<HistoryGroup>(); // as they are listed
@@ -91,7 +90,7 @@ public sealed partial class HistoryView : UserControl
     {
         foreach (var (row, _) in _allRows)
             row.Availability = _history.Availability(row.Path);
-        if (_showMissing)
+        if (_selection.Filter == HistoryFilter.Missing)
             Rebuild();
         else
             RefreshFilter();
@@ -103,9 +102,8 @@ public sealed partial class HistoryView : UserControl
         _suppressSearch = true;
         SearchBox.Text = string.Empty;
         _suppressSearch = false;
-        _query = string.Empty;
+        _selection.Reset();
         SearchClear.Visibility = Visibility.Collapsed; // OnSearchChanged is suppressed above, so clear it here
-        _showMissing = false;
         _revealed = null;
         _layout = HistoryLayouts.Of(App.Settings.Current);
 
@@ -192,36 +190,24 @@ public sealed partial class HistoryView : UserControl
     private void Rebuild()
     {
         bool isPrivate = _history.Private;
-        string q = _query.Trim();
         RefreshFilter();
         RefreshLayoutSwitch();
-        MissingBar.Visibility = _showMissing && q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        var shown = _allRows.Where(x => !_showMissing || x.Row.IsMissing).ToList();
+        bool searching = _selection.IsSearching;
+        MissingBar.Visibility = _selection.Filter == HistoryFilter.Missing && !searching ? Visibility.Visible : Visibility.Collapsed;
+        SearchWrap.Visibility = _allRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        PrivateBanner.Visibility = _allRows.Count > 0 && isPrivate ? Visibility.Visible : Visibility.Collapsed;
+        RefreshFooter(isPrivate);
 
-        if (_allRows.Count == 0)
+        var shown = _allRows.Where(x => _selection.Shows(x.Row.Entry)).ToList();
+        if (shown.Count == 0)
         {
-            SearchWrap.Visibility = Visibility.Collapsed;
-            PrivateBanner.Visibility = Visibility.Collapsed;
-            if (_sawItems)
-                ShowState("", "History cleared", "Nothing left to show. New files you open will start a fresh history.", clearButton: false);
-            else
-                ShowState("", "Nothing here yet", "Files you open will show up here — in progress, finished, and everything in between.", clearButton: false);
-            RefreshFooter(isPrivate);
+            ShowNothing(_selection.Nothing(_allRows.Count, _sawItems));
             return;
         }
 
-        SearchWrap.Visibility = Visibility.Visible;
-        PrivateBanner.Visibility = isPrivate ? Visibility.Visible : Visibility.Collapsed;
-
-        if (q.Length > 0)
+        if (searching)
         {
-            var matches = shown.Where(x => Match(x.Row, q)).Select(x => x.Row).ToList();
-            if (matches.Count == 0)
-            {
-                ShowState("", "No matches", $"Nothing in your history matches “{_query.Trim()}”.", clearButton: true);
-                RefreshFooter(isPrivate);
-                return;
-            }
+            var matches = shown.Select(x => x.Row).ToList();
             ResultsCaption.Text = $"{matches.Count} result{(matches.Count == 1 ? "" : "s")}";
             ResultsCaption.Visibility = Visibility.Visible;
             ShowGroups(new[] { new HistoryGroup { Header = string.Empty, ShowHeader = false, Rows = matches } });
@@ -241,7 +227,6 @@ public sealed partial class HistoryView : UserControl
 
         ListPanel.Visibility = Visibility.Visible;
         StateCard.Visibility = Visibility.Collapsed;
-        RefreshFooter(isPrivate);
     }
 
     /// <summary>Fill the list or the cards, whichever the user chose, and empty the other.</summary>
@@ -277,44 +262,78 @@ public sealed partial class HistoryView : UserControl
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
 
-    /// <summary>The Missing filter is offered while any file is missing; when the last one is found or
+    /// <summary>The buttons of the filters. Missing is offered while any file is missing; when the last one is found or
     /// removed, the list goes back to all.</summary>
     private void RefreshFilter()
     {
         int missing = _allRows.Count(x => x.Row.IsMissing);
-        _showMissing &= missing > 0;
-        FilterBar.Visibility = missing > 0 ? Visibility.Visible : Visibility.Collapsed;
-        AllFilterActive.Visibility = _showMissing ? Visibility.Collapsed : Visibility.Visible;
-        MissingFilterActive.Visibility = _showMissing ? Visibility.Visible : Visibility.Collapsed;
-        AutomationProperties.SetItemStatus(AllFilter, _showMissing ? string.Empty : "Selected");
-        AutomationProperties.SetItemStatus(MissingFilter, _showMissing ? "Selected" : string.Empty);
+        _selection.Settle(_allRows.Count, missing);
+        if (missing == 0 && XamlRoot is not null && ReferenceEquals(FocusManager.GetFocusedElement(XamlRoot), MissingFilter))
+            AllFilter.Focus(FocusState.Programmatic); // the button goes, and the focus would go with it
+        FilterBar.Visibility = _allRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        MissingFilter.Visibility = missing > 0 ? Visibility.Visible : Visibility.Collapsed;
+        MarkFilter(HistoryFilter.All, AllFilter, AllFilterActive);
+        MarkFilter(HistoryFilter.Videos, VideosFilter, VideosFilterActive);
+        MarkFilter(HistoryFilter.YouTube, YouTubeFilter, YouTubeFilterActive);
+        MarkFilter(HistoryFilter.Audio, AudioFilter, AudioFilterActive);
+        MarkFilter(HistoryFilter.Finished, FinishedFilter, FinishedFilterActive);
+        MarkFilter(HistoryFilter.Missing, MissingFilter, MissingFilterActive);
         MissingFilterText.Text = $"Missing {missing}";
+        AutomationProperties.SetName(MissingFilter, $"Show missing {missing}");
         MissingBarTitle.Text = missing == 1 ? "1 file is no longer where you opened it"
             : $"{missing} files are no longer where you opened them";
         RemoveMissingButton.Content = missing == 1 ? "Remove…" : $"Remove All {missing}…";
     }
 
-    private void OnAllFilterClick(object sender, RoutedEventArgs e) => SetShowMissing(false);
-    private void OnMissingFilterClick(object sender, RoutedEventArgs e) => SetShowMissing(true);
-
-    private void SetShowMissing(bool show)
+    private void MarkFilter(HistoryFilter filter, Button button, Border active)
     {
-        if (_showMissing == show)
+        bool selected = _selection.Filter == filter;
+        active.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetItemStatus(button, selected ? "Selected" : string.Empty);
+    }
+
+    private void OnFilterClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string name } && Enum.TryParse(name, out HistoryFilter filter))
+            SetFilter(filter);
+    }
+
+    /// <summary>Left and Right go from filter to filter; Space or Enter chooses, and Tab goes on as well.</summary>
+    private void OnFilterKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        int step = e.Key == VirtualKey.Left ? -1 : e.Key == VirtualKey.Right ? 1 : 0;
+        var buttons = FilterBar.Children.OfType<Button>().Where(button => button.Visibility == Visibility.Visible).ToList();
+        int at = buttons.FindIndex(button => ReferenceEquals(button, e.OriginalSource));
+        if (step == 0 || at < 0)
             return;
-        _showMissing = show;
+        if (at + step >= 0 && at + step < buttons.Count)
+            buttons[at + step].Focus(FocusState.Keyboard);
+        e.Handled = true;
+    }
+
+    /// <summary>The way out of a filter that lists nothing. The search stays.</summary>
+    private void OnShowAllClick(object sender, RoutedEventArgs e)
+    {
+        AllFilter.Focus(FocusState.Programmatic); // the button that was pressed goes
+        SetFilter(HistoryFilter.All);
+    }
+
+    private void SetFilter(HistoryFilter filter)
+    {
+        if (_selection.Filter == filter)
+            return;
+        _selection.Filter = filter;
         Rebuild();
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
 
-    private static bool Match(HistoryRow row, string q)
-        => (row.Title + " " + row.Folder).Contains(q, StringComparison.OrdinalIgnoreCase);
-
-    private void ShowState(string glyph, string title, string body, bool clearButton)
+    private void ShowNothing(HistoryNothing nothing)
     {
-        StateIcon.Glyph = glyph;
-        StateTitle.Text = title;
-        StateBody.Text = body;
-        StateButton.Visibility = clearButton ? Visibility.Visible : Visibility.Collapsed;
+        StateIcon.Glyph = _allRows.Count > 0 ? "\uE721" : _sawItems ? "\uE73E" : "\uE81C";
+        StateTitle.Text = nothing.Title;
+        StateBody.Text = nothing.Body;
+        StateClearSearch.Visibility = nothing.OffersClearSearch ? Visibility.Visible : Visibility.Collapsed;
+        StateShowAll.Visibility = nothing.OffersShowAll ? Visibility.Visible : Visibility.Collapsed;
         StateCard.Visibility = Visibility.Visible;
         ListPanel.Visibility = Visibility.Collapsed;
     }
@@ -338,8 +357,8 @@ public sealed partial class HistoryView : UserControl
     {
         if (_suppressSearch)
             return;
-        _query = SearchBox.Text;
-        SearchClear.Visibility = string.IsNullOrEmpty(_query) ? Visibility.Collapsed : Visibility.Visible;
+        _selection.Query = SearchBox.Text;
+        SearchClear.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Collapsed : Visibility.Visible;
         Rebuild();
     }
 
