@@ -81,7 +81,7 @@ public sealed partial class PlayerView
         if (_jellyfinQueue.Opening == source)
             return; // on its way
         int chosen = Choose();
-        if (_queueReturn.Waits(source))
+        if (_queueReturn.Waits(source) || _queueReturn.IsPage(source))
         {
             BringBackWaiting(parked, source);
             return;

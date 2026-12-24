@@ -214,6 +214,8 @@ public sealed partial class PlayerView
     private async Task FailYouTubeOpenAsync(string title, string message)
     {
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
+        if (_currentPath is { } page)
+            _queueReturn.PageFailed(page, message);
         _navigation.Closed();
         _loading = false;
         ApplyMediaPresence();

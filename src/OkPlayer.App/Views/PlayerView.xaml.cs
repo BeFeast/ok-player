@@ -1015,7 +1015,7 @@ public sealed partial class PlayerView : UserControl
     {
         switch (action)
         {
-            case ShortcutAction.PlayPause: Vm.TogglePlay(); break;
+            case ShortcutAction.PlayPause: PlayOrPause(); break;
             case ShortcutAction.SeekBack: Vm.SeekRelative(-App.Settings.Current.SkipStep); break;
             case ShortcutAction.SeekForward: Vm.SeekRelative(App.Settings.Current.SkipStep); break;
             case ShortcutAction.FrameForward: Vm.FrameStep(true); break;
@@ -1080,7 +1080,7 @@ public sealed partial class PlayerView : UserControl
 
     // ---- OSC clicks ----
 
-    private void OnPlayClick(object sender, RoutedEventArgs e) { Vm.TogglePlay(); RevealChrome(); }
+    private void OnPlayClick(object sender, RoutedEventArgs e) { PlayOrPause(); RevealChrome(); }
     private void OnCloseFileClick(object sender, RoutedEventArgs e) => CloseFile();
     private void OnPrevClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(-1); RevealChrome(); }
     private void OnNextClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(1); RevealChrome(); }
@@ -1445,6 +1445,7 @@ public sealed partial class PlayerView : UserControl
     {
         switch (command)
         {
+            case MediaControlCommand.Play when WaitsForPlay: RetryWaiting(); break;
             case MediaControlCommand.Play: Vm.Play(); break;
             case MediaControlCommand.Pause: Vm.Pause(); break;
             case MediaControlCommand.Stop: CloseFile(); break;
@@ -2677,6 +2678,10 @@ public sealed partial class PlayerView : UserControl
                 ShowToast("This YouTube link is not a video or a playlist");
             return;
         }
+        // From History, Home or Up Next: the video that waits comes with its queue, at its place.
+        if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
+            && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart))
+            return;
         if (!_keepPage)
             Choose();
         RememberYouTubeAddress(youTube, pathOrUrl);

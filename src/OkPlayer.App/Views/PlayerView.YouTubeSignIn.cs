@@ -27,6 +27,7 @@ public sealed partial class PlayerView
     private async Task OfferYouTubeSignInAsync(YouTubeResolveException refusal, YouTubeLink link)
     {
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
+        _queueReturn.PageFailed(link.WatchUrl, refusal.Message);
         _navigation.Closed();
         _loading = false;
         ApplyMediaPresence();

@@ -31,6 +31,9 @@ public interface IQueueReturnPlayer
     /// <returns>False when it did not open.</returns>
     bool Load(JellyfinPlayback playback, bool paused, bool keepPage);
 
+    /// <summary>Open the YouTube video in front, which came back, with its queue.</summary>
+    void PlayPage(string page, double position);
+
     /// <summary>Close what is loaded and show this entry of the queue, which waits.</summary>
     void ShowWaiting(string row);
 
@@ -48,10 +51,11 @@ public interface IQueueReturnPlayer
     void Say(string message);
 }
 
-/// <summary>A Jellyfin title in front that has not opened.</summary>
+/// <summary>A Jellyfin title or a YouTube video in front that came back and has not opened.</summary>
 /// <param name="Position">Where it will start, in seconds.</param>
-/// <param name="Reason">What it waits for, for the viewer.</param>
-public sealed record WaitingTitle(string Row, double Position, string Reason)
+/// <param name="Reason">What it waits for, for the viewer. Empty for a YouTube video that nobody has tried to play.</param>
+/// <param name="IsPage">It is a YouTube video, which waits for Play.</param>
+public sealed record WaitingTitle(string Row, double Position, string Reason, bool IsPage = false)
 {
     public override string ToString() => nameof(WaitingTitle);
 }
@@ -76,7 +80,8 @@ public enum JellyfinCardClick
 /// The Jellyfin titles of the queue that came back from the last start (#1476). They wait, visible in Up Next, until
 /// their account is there; then the one in front loads paused where it was. Nothing waits for the server. When the account
 /// or the content policy goes, its titles wait again. The rules are the shared core's (<c>okp_core::queue_handoff</c>),
-/// behind <see cref="QueueResume"/>. Call it from the UI thread.
+/// behind <see cref="QueueResume"/>. A YouTube video in front (#1313) waits in the same way, for Play instead of an account.
+/// Call it from the UI thread.
 /// </summary>
 /// <param name="service">The account. Not asked for before a title waits for it.</param>
 /// <param name="canPlay">Whether the player can open an <c>okpjellyfin://</c> location.</param>
@@ -112,6 +117,9 @@ public sealed class JellyfinQueueReturn(
     private readonly HashSet<string> _cleared = []; // rows that were loaded or parked when the history was cleared
     private ParkedLane? _startsOver; // it waited when the history was cleared
     private JellyfinService? _account;
+    private string? _page;            // the YouTube video that came back and has not played
+    private bool _pageOpens;
+    private string _pageReason = "";  // why it did not, once it was tried
     private Wish? _wish;
     private string _reason = SignIn;
     private int _choice; // of the viewer when the title in front, or the wish, was theirs
@@ -123,8 +131,48 @@ public sealed class JellyfinQueueReturn(
     /// <summary>The title in front that has not opened, or null.</summary>
     public WaitingTitle? Front =>
         player.Shown is { } row && (Waits(row) || !player.Active) && PlaceOf(row) is { } place
-            ? new WaitingTitle(row, place, Waits(row) ? _reason : JellyfinPlaylist.IsUnavailable(row) ? Gone : Ready)
+            ? row == _page ? new WaitingTitle(row, place, _pageReason, IsPage: true)
+                : new WaitingTitle(row, place, Waits(row) ? _reason : JellyfinPlaylist.IsUnavailable(row) ? Gone : Ready)
             : null;
+
+    /// <summary>This YouTube video came back and waits for Play, here or parked.</summary>
+    public bool IsPage(string? row) => row is not null && row == _page;
+
+    /// <summary>The viewer opens this address. When it is the video that waits in front, its queue comes back with it.</summary>
+    /// <param name="fromStart">They asked for its beginning.</param>
+    /// <returns>Whether it is that one, and is opening.</returns>
+    public bool PlaysPage(string address, bool fromStart = false)
+    {
+        if (Front is not { IsPage: true } page || page.Row != address)
+            return false;
+        PlayPage(page.Row, fromStart ? 0 : page.Position);
+        return true;
+    }
+
+    /// <summary>It did not open. It stays in front with its queue and place, and nothing else starts.</summary>
+    public void PageFailed(string address, string reason)
+    {
+        if (IsPage(address))
+            _pageReason = reason;
+    }
+
+    private void PlayPage(string row, double position)
+    {
+        _choice = player.Choice;
+        resume.PageOpening(true);
+        _pageOpens = true;
+        try
+        {
+            player.PlayPage(row, position);
+        }
+        finally
+        {
+            _pageOpens = false;
+            resume.PageOpening(false);
+        }
+        _places[row] = position;
+        resume.Restoring(row, position); // a quit before it plays keeps it
+    }
 
     /// <summary>A queue of the player has a location that opens again and again, a song's too. Listing the libraries again
     /// would withdraw it; see <see cref="JellyfinService.PlaylistInUse"/>.</summary>
@@ -135,7 +183,7 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>This entry waits, or the server does not offer it: nothing of it was played.</summary>
     public bool Unplayed(string? row) =>
-        Waits(row) || (row is not null && _opened.ContainsKey(row) && JellyfinPlaylist.IsUnavailable(row));
+        Waits(row) || IsPage(row) || (row is not null && _opened.ContainsKey(row) && JellyfinPlaylist.IsUnavailable(row));
 
     /// <summary>The same for a parked queue, which knows it even when its title could open by now.</summary>
     public bool Unplayed(ParkedLane? parked) => parked is not null && (parked.NotOpened || Unplayed(parked.Source));
@@ -193,11 +241,13 @@ public sealed class JellyfinQueueReturn(
     }
 
     /// <summary>Whether <see cref="Open"/> is the way to open this entry: it came back from the last start.</summary>
-    public bool Knows(string row) => Waits(row) || _opened.ContainsKey(row);
+    public bool Knows(string row) => Waits(row) || IsPage(row) || _opened.ContainsKey(row);
 
     /// <summary>The queue is in front. Call it before Up Next shows it, and once the player has everything else.</summary>
     public void CameBack(ResumedQueue queue)
     {
+        if (queue is { WaitsForPlay: true, Playlist.Current: { } page })
+            (_page, _pageReason, _places[page]) = (page, "", queue.Position);
         var rows = queue.Playlist.Items.Where(JellyfinPlayback.IsStream).ToList();
         if (rows.Count == 0)
             return;
@@ -218,7 +268,8 @@ public sealed class JellyfinQueueReturn(
         _places[row] = position;
         InFront();
         resume.Restoring(row, position);
-        Ask();
+        if (AnyWaits())
+            Ask();
     }
 
     /// <summary>What was parked is in front again, as the viewer chose.</summary>
@@ -252,6 +303,8 @@ public sealed class JellyfinQueueReturn(
                 EndAside(front.Row, front.Position); // for a song that did not open
         }
         resume.Cancel();
+        if (!parks && !_pageOpens)
+            _page = null;
     }
 
     /// <summary>This one was parked, and something else took its place.</summary>
@@ -261,6 +314,8 @@ public sealed class JellyfinQueueReturn(
             return;
         EndAside(parked.Source, parked.Position ?? 0);
         resume.Cancel();
+        if (IsPage(parked.Source))
+            _page = null;
     }
 
     /// <summary>The core sees a title that is set aside in front again by the row it came back as.</summary>
@@ -312,6 +367,11 @@ public sealed class JellyfinQueueReturn(
     /// <param name="automatic">It did so because the entry before had ended.</param>
     public void Open(string row, bool keepPage = false, bool automatic = false)
     {
+        if (IsPage(row))
+        {
+            PlayPage(row, PlaceOf(row) ?? 0);
+            return;
+        }
         if (!Waits(row) && _account?.OpensAgain(row) != true)
         {
             row = _opened.GetValueOrDefault(row, row);
@@ -334,7 +394,15 @@ public sealed class JellyfinQueueReturn(
     /// <see cref="IQueueReturnPlayer.Shown"/>.</param>
     public void Plays(double position, double duration)
     {
-        if (!(position > 0) || !double.IsFinite(position) || player.Shown is not { } row || !_opened.ContainsKey(row))
+        if (!(position > 0) || !double.IsFinite(position) || player.Shown is not { } row)
+            return;
+        if (IsPage(row) && player.Active)
+        {
+            _page = null; // from here on its queue is one like any other
+            _places.Remove(row);
+            resume.PagePlaying();
+        }
+        if (!_opened.ContainsKey(row))
             return;
         _played.Add(row);
         if (duration > 0 && position >= duration - 1)

@@ -18,6 +18,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private readonly QueueResume _queueResume = new(AppFolder(Environment.SpecialFolder.ApplicationData), Log.Warn);
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _queueTimer;
     private readonly JellyfinQueueReturn _queueReturn;
+    private bool _openingPage;  // OpenMedia opens the YouTube video that waited
     private bool _awaitingPlay; // the queue came back, and nothing has played since
 
     /// <summary>The process started; <paramref name="named"/> when its command line named something to open.</summary>
@@ -71,8 +72,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         RebuildUpNext();
     }
 
-    /// <summary>The player was closed in a Jellyfin title, which opens nothing before its account is there: Home says what
-    /// it waits for, and Up Next has the queue.</summary>
+    /// <summary>The player was closed in a Jellyfin title, which opens nothing before its account is there, or in a YouTube
+    /// video, which opens when the viewer presses Play: Home says what it waits for, and Up Next has the queue.</summary>
     private void ShowWaitingQueue(ResumedQueue queue, string current)
     {
         _lanes.Open(queue.Lane, inQueue: false, front: null);
@@ -82,6 +83,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _queueReturn.CameBack(queue);
         RebuildUpNext();
         ApplyMediaPresence();
+        MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty); // the Play key of the system works too
     }
 
     /// <summary>The queue in front as it is parked while its title has not opened.</summary>
@@ -121,7 +123,10 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         WaitingBar.Visibility = VisIf(waiting is not null);
         if (waiting is null)
             return false;
-        WaitingReason.Text = waiting.Reason;
+        bool untried = waiting is { IsPage: true, Reason: "" }; // nothing went wrong: it waits for Play
+        WaitingHeading.Text = waiting.IsPage ? "You stopped in a YouTube video" : "You stopped in a Jellyfin title";
+        WaitingReason.Text = untried ? DisplayNameFor(waiting.Row) : waiting.Reason;
+        WaitingButtonText.Text = untried ? "Play" : "Retry";
         WaitingTime.Text = FormatPreviewTime(waiting.Position);
         WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
         return true;
@@ -135,6 +140,26 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             return;
         Choose();
         _queueReturn.Open(waiting.Row);
+    }
+
+    /// <summary>The YouTube video of the last start is in front and waits for Play.</summary>
+    internal bool WaitsForPlay => _queueReturn.Front is { IsPage: true };
+
+    /// <summary>The play button, its key and the like: with nothing loaded they start the video that waits.</summary>
+    private void PlayOrPause()
+    {
+        if (WaitsForPlay)
+            RetryWaiting();
+        else
+            Vm.TogglePlay();
+    }
+
+    void IQueueReturnPlayer.PlayPage(string page, double position)
+    {
+        _openingPage = true;
+        try { OpenMedia(page, fromStart: true, startAt: position > 0 ? position : null); }
+        finally { _openingPage = false; }
+        Vm.Play(); // a pause from before carries over
     }
 
     /// <summary>The playhead moved. While the title is still to go to its place, that is where it is.</summary>
@@ -231,7 +256,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
                 position = kept; // what comes back starts from the place in the queue, not the one in History
             else if (_resume.Exact is > 0)
                 position = _resume.Exact;
-            else if (Vm.HasMedia)
+            else if (Vm.HasMedia && _youTubeVideo is not { CanResume: false }) // the place in a live stream means nothing later
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
             FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance,
                 _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null);

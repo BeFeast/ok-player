@@ -1198,6 +1198,76 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         await _app.Service.RefreshAsync();
     });
 
+    // ---- a YouTube video in front (#1313) ----
+
+    private const string Page = "https://www.youtube.com/watch?v=SameVideo01";
+
+    /// <summary>The next start after the player was closed in a video, with a file after it.</summary>
+    private void StartInAVideo()
+    {
+        var queue = _core.Take([Page, File], 0, Left);
+        Assert.True(queue is { Waits: true, WaitsForPlay: true });
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, Page, false);
+        _return.CameBack(queue);
+    }
+
+    [Fact]
+    public Task A_video_waits_for_Play_and_a_failure_keeps_its_queue_and_place() => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        StartInAVideo();
+        await SettledAsync();
+        Assert.Empty(_player.Loads);
+        Assert.Empty(Server.Actions); // no account is needed for it
+        Assert.Equal(new WaitingTitle(Page, Left, "", IsPage: true), _return.Front);
+
+        _player.Choice++;
+        _return.Open(Page); // Play
+        Assert.Equal((Page, Left, false), _player.Loads.Single());
+        Assert.True(_core.OnDisk); // it may still fail
+        _player.Active = false;
+        _return.PageFailed(Page, "This video is private.");
+        Assert.Equal(new WaitingTitle(Page, Left, "This video is private.", IsPage: true), _return.Front);
+        Assert.Equal((Page, Left), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+
+        Assert.True(_return.PlaysPage(Page)); // its card on Home
+        Assert.False(_return.PlaysPage("https://www.youtube.com/watch?v=OtherVid_-2"));
+        _return.Plays(Left, 600);
+        Assert.False(_return.IsPage(Page));
+        Assert.False(_core.OnDisk);
+        Assert.Equal([Page, File], _player.Queue!.Items);
+    });
+
+    [Fact]
+    public void A_video_that_waits_goes_when_something_else_opens()
+    {
+        StartInAVideo();
+        _player.Opens(File, _player.Queue!);
+        Assert.False(_core.OnDisk);
+        Assert.False(_return.IsPage(Page));
+    }
+
+    [Fact]
+    public Task A_video_under_a_song_and_after_a_cleared_history_does_what_a_film_does() => Ui.RunAsync(async () =>
+    {
+        StartInAVideo();
+        var parked = new ParkedLane(MediaLane.Video, Page, _player.Queue) { Position = Left, NotOpened = true };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        Assert.True(_core.OnDisk);
+        Assert.True(_return.IsPage(parked.Source));
+        Assert.Equal((Page, Left), (Quit(parked)!.Value.Current, _core.Kept!.Value.Position));
+
+        (_player.Queue, _player.ParkedQueue, _player.Shown, _player.Active) = (parked.Queue, null, Page, false);
+        _return.Returned(Page, Left);
+        await SettledAsync();
+        Assert.Equal(Left, _return.Front!.Position);
+        Resume.HistoryCleared();
+        Assert.Empty(_return.HistoryCleared(null));
+        Assert.Equal(0, _return.Front.Position);
+        Assert.False(_core.OnDisk);
+    });
+
     /// <summary>The player as its view tells and serves it.</summary>
     private sealed class Player : IQueueReturnPlayer
     {
@@ -1230,6 +1300,13 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             (Place, KeptPage) = (playback.Start, keepPage);
             Loads.Add((playback.Stream, playback.Start, paused));
             return true;
+        }
+
+        public void PlayPage(string page, double position)
+        {
+            Opens(page, Queue!);
+            Place = null; // it is looked up first
+            Loads.Add((page, position, false));
         }
 
         public void ShowWaiting(string row) => (Shown, Active, Place) = (row, false, null);
