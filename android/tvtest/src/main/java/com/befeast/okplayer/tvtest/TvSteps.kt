@@ -2,13 +2,15 @@ package com.befeast.okplayer.tvtest
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
-import androidx.test.uiautomator.Until
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -39,11 +41,30 @@ class TvSteps {
         if (name != "failure") throw AssertionError("no picture: $name")
     }
 
+    /** The only way to look at the screen. Android 14 can answer from its cache for many seconds
+     * after the screen has changed. */
+    private fun find(what: BySelector): UiObject2? {
+        if (Build.VERSION.SDK_INT >= 34) instrumentation.uiAutomation.clearCache()
+        return device.findObject(what)
+    }
+
+    private fun has(what: BySelector) = find(what) != null
+
+    private fun <Result : Any> waitFor(milliseconds: Long, look: () -> Result?): Result? {
+        val end = System.currentTimeMillis() + milliseconds
+        while (true) {
+            look()?.let { return it }
+            if (System.currentTimeMillis() > end) return null
+            Thread.sleep(150)
+        }
+    }
+
+    private fun gone(what: BySelector, milliseconds: Long) = waitFor(milliseconds) { if (has(what)) null else true } == true
+
     private fun see(text: String, seconds: Int = 20): UiObject2 {
-        val found = device.wait(Until.findObject(By.textContains(text)), seconds * 1000L)
+        val found = waitFor(seconds * 1000L) { find(By.textContains(text)) }
         if (found == null) picture("failure")
-        assertNotNull("not on the screen: $text", found)
-        return found
+        return checkNotNull(found) { "not on the screen: $text" }
     }
 
     private fun open() {
@@ -51,7 +72,7 @@ class TvSteps {
         context.startActivity(
             context.packageManager.getLeanbackLaunchIntentForPackage(APP)!!.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
-        assertTrue("the app opens", device.wait(Until.hasObject(By.pkg(APP)), 40_000))
+        assertNotNull("the app opens", waitFor(40_000) { find(By.pkg(APP)) })
     }
 
     /** It keeps the arrows to itself while it is open. */
@@ -63,19 +84,33 @@ class TvSteps {
         while (shown() && System.currentTimeMillis() < end + 5_000) Thread.sleep(250)
     }
 
-    private fun focused(text: String) = device.hasObject(By.focused(true).textStartsWith(text)) ||
-        device.hasObject(By.focused(true).hasDescendant(By.textStartsWith(text)))
+    private fun focused(text: String) = has(By.focused(true).textStartsWith(text)) ||
+        has(By.focused(true).hasDescendant(By.textStartsWith(text)))
+
+    private fun withFocus(): String = try {
+        val found = device.findObjects(By.focused(true)).map { node ->
+            node.text ?: node.findObjects(By.textContains("")).mapNotNull(UiObject2::getText).joinToString("/")
+        }
+        "$found"
+    } catch (_: StaleObjectException) {
+        "changing"
+    }
 
     /** Moves with the arrows until the row that starts with this text has the focus. */
     private fun focus(text: String, press: () -> Unit) {
+        val seen = mutableListOf<String>()
         repeat(12) {
-            if (focused(text)) return
+            // A press too many would leave the row behind, so a slow screen gets time.
+            val settled = System.currentTimeMillis() + 1_500
+            do {
+                if (focused(text)) return
+                Thread.sleep(100)
+            } while (System.currentTimeMillis() < settled)
+            seen += withFocus()
             press()
-            Thread.sleep(400)
         }
-        if (focused(text)) return
         picture("failure")
-        throw AssertionError("the arrows do not reach: $text")
+        throw AssertionError("the arrows do not reach: $text. They reached: $seen")
     }
 
     private fun choose(text: String, press: () -> Unit) {
@@ -86,8 +121,8 @@ class TvSteps {
     private fun openPhoneRemote() {
         see("Last Local", 40)
         // Up reaches the nearest button of the header, and this one is its first.
-        repeat(8) {
-            if (listOf("Phone remote", "Refresh", "Sign out").any(::focused)) return@repeat
+        for (press in 1..8) {
+            if (listOf("Phone remote", "Refresh", "Sign out").any(::focused)) break
             up()
             Thread.sleep(400)
         }
@@ -97,11 +132,11 @@ class TvSteps {
 
     private fun close() {
         repeat(4) {
-            if (!device.hasObject(By.pkg(APP))) return
+            if (!has(By.pkg(APP))) return
             device.pressBack()
-            device.wait(Until.gone(By.pkg(APP)), 2_000)
+            gone(By.pkg(APP), 2_000)
         }
-        assertTrue("Back closes the app", !device.hasObject(By.pkg(APP)))
+        assertTrue("Back closes the app", !has(By.pkg(APP)))
     }
 
     @Test
@@ -109,8 +144,7 @@ class TvSteps {
         open()
         see("Connect to Jellyfin")
         picture("1-sign-in")
-        val field = device.wait(Until.findObject(By.clazz("android.widget.EditText")), 5_000)
-        assertNotNull("the address field", field)
+        val field = checkNotNull(waitFor(5_000) { find(By.clazz("android.widget.EditText")) }) { "the address field" }
         assertTrue("the address field has the focus", field.isFocused)
         field.text = arguments.getString("server")
         closeKeyboard()
@@ -134,12 +168,12 @@ class TvSteps {
     /** The button leads to Android's own screen, or the page says that there is none. */
     private fun seeWhereToAllow() {
         choose("Allow in Settings", down)
-        val left = device.wait(Until.gone(By.textContains("Phone remote: On")), 8_000)
+        val left = gone(By.textContains("Phone remote: On"), 8_000)
         picture("3-where-to-allow")
         if (!left) see("has no settings screen for that permission")
         tell("settings", if (left) "opened" else "missing")
         repeat(4) {
-            if (device.wait(Until.hasObject(By.textContains("Phone remote: On")), 2_000)) return
+            if (waitFor(2_000) { find(By.textContains("Phone remote: On")) } != null) return
             device.pressBack()
         }
         see("Phone remote: On")
@@ -157,22 +191,22 @@ class TvSteps {
     fun readTheCode() {
         see("wants to control OK Player", 30)
         picture("4-code")
-        val code = device.findObject(By.text(Regex("[0-9]{3} [0-9]{3}").toPattern())).text
+        val code = find(By.text(Regex("[0-9]{3} [0-9]{3}").toPattern()))!!.text
         tell("code", code.replace(" ", ""))
-        assertTrue("the code goes away", device.wait(Until.gone(By.textContains("wants to control")), 30_000))
+        assertTrue("the code goes away", gone(By.textContains("wants to control"), 30_000))
     }
 
     @Test
     fun closeTheApp() = close()
 
     @Test
-    fun nothingOpened() = assertTrue("the app stays closed", !device.hasObject(By.pkg(APP)))
+    fun nothingOpened() = assertTrue("the app stays closed", !has(By.pkg(APP)))
 
     /** The player's picture is on the screen, whatever was there before. */
     @Test
     fun seeTheVideo() {
         assertEquals(APP, device.currentPackageName)
-        assertTrue("the library is covered", !device.hasObject(By.textContains("Phone remote")))
+        assertTrue("the library is covered", !has(By.textContains("Phone remote")))
         picture(arguments.getString("name")!!)
     }
 

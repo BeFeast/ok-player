@@ -56,13 +56,24 @@ class Emulator:
         self.run("reverse", f"tcp:{self.server_port}", f"tcp:{self.server_port}")
         self.port = int(self.run("forward", f"tcp:{self.port or 0}", f"tcp:{PLAYER_PORT}") or self.port)
 
+    def settle(self):
+        """A TV image that has just started is so busy that Android gives up on its own launcher."""
+        end = time.monotonic() + 240
+        while (load := float(self.run("shell", "cat", "/proc/loadavg").split()[0])) > 3 and time.monotonic() < end:
+            time.sleep(3)
+        print(f"     the emulator's load is {load}", flush=True)
+
     def keep_logs(self):
         self.logs += self.run("logcat", "-d")
 
     def reboot(self):
         self.keep_logs()
         before = self.run("shell", "cat", "/proc/sys/kernel/random/boot_id")
-        self.run("reboot")
+        # A normal shutdown, as a person restarts a TV. `adb reboot` skips it, and Android 14
+        # then forgets a permission given in the last half hour. The image of Android 10 does
+        # not start again after a normal one. Both end the connection, an error for adb.
+        modern = int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34
+        subprocess.run([*self.adb, *(["shell", "svc", "power", "reboot"] if modern else ["reboot"])], capture_output=True)
         end = time.monotonic() + 240
         while time.monotonic() < end:
             time.sleep(1)
@@ -135,7 +146,13 @@ def pair(phone, emulator):
 
 def plays(phone, what, film, start="beginning", reached=0.5):
     phone.play(film, start)
-    return phone.wait(what, lambda s: s["status"] == "playing" and s["position"] >= reached and s["duration"], 60)
+
+    def playing(state):
+        # Shown to the user for a while only, so the last state of a failure would not have it.
+        if state["message"]:
+            raise SystemExit(f"FAIL {what}: {state['message']}")
+        return state["status"] == "playing" and state["position"] >= reached and state["duration"]
+    return phone.wait(what, playing, 60)
 
 
 def first_use(phone, emulator, server):
@@ -209,8 +226,10 @@ def with_permission(phone, emulator, server, film):
 
 def after_reboot(phone, emulator, film):
     emulator.reboot()
+    check("allow" in emulator.run("shell", "appops", "get", APP, "SYSTEM_ALERT_WINDOW"), "the permission is still there")
     wait_until("after a reboot it answers without anybody opening it", lambda: listens(phone), 90)
     wait_until("it signs in by itself", lambda: phone.ask("/v1/browse?node=jellyfin.movies")[0] == 200, 60)
+    emulator.settle()
     emulator.step("nothingOpened").done()
     plays(phone, "a choice after the reboot plays", film)
     phone.command("pause")
@@ -241,9 +260,14 @@ def main():
         server.stopped, server.sheets, server.subtitle_requests, server.devices = 0, 0, [], set()
         Thread(target=server.serve_forever, daemon=True).start()
         emulator = Emulator(args.adb, args.serial, server.server_port)
+        emulator.run("wait-for-device")
         subprocess.run([*emulator.adb, "uninstall", APP], capture_output=True)
         emulator.run("install", "-r", str(args.app))
         emulator.run("install", "-r", "-t", str(args.test))
+        # It updates itself and other apps after every start.
+        subprocess.run([*emulator.adb, "shell", "pm", "disable-user", "--user", "0", "com.android.vending"],
+                       capture_output=True)
+        emulator.settle()
         emulator.run("logcat", "-c")
         emulator.connect()
         phone = tv.Phone(emulator.port)

@@ -29,7 +29,11 @@ screen for the permission; then only a computer with adb can give it:
 
 ```sh
 adb shell appops set com.befeast.okplayer.tv SYSTEM_ALERT_WINDOW allow
+adb shell cmd appops write-settings
 ```
+
+The second line saves it at once. Android 14 otherwise does that within half an hour or at a
+normal shutdown, and a TV that loses its power before then forgets the permission.
 
 - Phones find the player as `<TV name> (OK Player)`. Android 14 does not announce a service
   whose name another one on the TV has, and the TV's own services use its plain name.
