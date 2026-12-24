@@ -155,7 +155,7 @@ public sealed partial class PlayerView : UserControl
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, _jellyfinQueue!.TitleOf(path)));
-        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue();
+        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _jellyfinQueue.TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         InitializeComponent();
@@ -1495,6 +1495,7 @@ public sealed partial class PlayerView : UserControl
             return;
         }
         _opens.CancelLookup();
+        _jellyfinQueue.Cancel();
         SaveProgress();          // persist the outgoing file's position before we unload it
         _jellyfin?.StopWatching();
         if (_panelOpen)
@@ -2903,6 +2904,7 @@ public sealed partial class PlayerView : UserControl
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
+            _jellyfinQueue.Cancel();
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
@@ -3269,8 +3271,7 @@ public sealed partial class PlayerView : UserControl
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
             !string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase))
         {
-            OpenMedia(path);
-            Vm.Play();
+            PlayFromPlaylist(path, keepPage: false);
         }
     }
 
@@ -3439,8 +3440,7 @@ public sealed partial class PlayerView : UserControl
         // failed open can't leave the cursor ahead of the Up-Next rows.
         if (_playlist?.PeekNext is string next)
         {
-            OpenFromPlaylist(next);
-            Vm.Play(); // a hop from a played-out (keep-open paused) file must not inherit that pause
+            PlayFromPlaylist(next, keepPage: true);
         }
     }
 
@@ -3449,8 +3449,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (_playlist?.PeekPrev is string prev)
         {
-            OpenFromPlaylist(prev);
-            Vm.Play();
+            PlayFromPlaylist(prev, keepPage: true);
         }
     }
 
@@ -3476,8 +3475,7 @@ public sealed partial class PlayerView : UserControl
             else
             {
                 ShowToast("Up next… " + UpNext.TitleOf(next));
-                OpenFromPlaylist(next);
-                Vm.Play(); // the just-ended file left pause=yes (keep-open); play the next one through
+                PlayFromPlaylist(next, keepPage: true);
             }
         }
     }

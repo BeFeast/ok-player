@@ -19,6 +19,7 @@ public sealed partial class JellyfinService(
     Func<IJellyfinTransport> connect, IJellyfinSessionStore store, Func<bool> isPrivate, Action<string> log,
     JellyfinHistoryPlace? history = null) : IDisposable
 {
+    internal const string SignInFirst = "Sign in to Jellyfin first.";
     internal const string StillSaved = " Your sign-in is still saved.";
 
     private sealed class Session(IJellyfinTransport transport)
@@ -166,19 +167,33 @@ public sealed partial class JellyfinService(
     public async Task<IReadOnlyDictionary<string, byte[]>> ArtworksAsync(IReadOnlyCollection<string> ids) =>
         (await AskAsync(JellyfinRequests.Artworks(ids), JellyfinContract.Default.JellyfinImagesReply)).Images;
 
-    /// <summary>Ask for the original file of a listed video.</summary>
+    /// <summary>Ask for the original file of a video that was listed for this account.</summary>
     /// <param name="version">One of the editions an earlier answer offered.</param>
     public async Task<JellyfinPlayResult> PlayAsync(JellyfinVideo video, string? version = null)
     {
-        var reply = await AskAsync(
-            JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+        JellyfinPlayReply reply;
+        try
+        {
+            reply = await AskAsync(JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+        }
+        catch (JellyfinException e) when (e.Message == JellyfinRequests.Refused)
+        {
+            // The core plays only what its latest lists hold, and a new search or policy replaces them.
+            var found = (await SearchAsync(video.Title)).FirstOrDefault(listed => listed.Id == video.Id)
+                ?? throw new JellyfinException(JellyfinFailureKind.Failed, "This title is not in your Jellyfin libraries any more.");
+            video = found;
+            reply = await AskAsync(JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+        }
         if (reply.Versions is { Count: > 0 } versions)
             return new JellyfinPlayResult(null, versions);
         if (!JellyfinPlayback.IsStream(reply.Stream))
             throw Unreadable();
         // The position of the title fits only a title with a single edition. The core knows the file itself.
         return new JellyfinPlayResult(
-            new JellyfinPlayback(reply.Stream!, video.Title, reply.ResumeAt ?? (reply.CanResume ? video.Position : 0)), []);
+            new JellyfinPlayback(reply.Stream!, video.Title, reply.ResumeAt ?? (reply.CanResume ? video.Position : 0))
+            {
+                Video = video, Version = version,
+            }, []);
     }
 
     /// <summary>End the session on this computer without waiting. The server keeps the sign-in. The app closes with
@@ -286,7 +301,7 @@ public sealed partial class JellyfinService(
 
     private Session Current() => _ready && _session is { } session
         ? session
-        : throw new JellyfinException(JellyfinFailureKind.Expired, "Sign in to Jellyfin first.");
+        : throw new JellyfinException(JellyfinFailureKind.Expired, SignInFirst);
 
     private async Task<T> AskAsync<T>(string request, JsonTypeInfo<T> type)
     {

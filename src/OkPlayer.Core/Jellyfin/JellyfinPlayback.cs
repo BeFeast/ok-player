@@ -10,6 +10,12 @@ public sealed record JellyfinPlayback(string Stream, string Title, double Start)
 {
     private const string Scheme = "okpjellyfin://";
 
+    /// <summary>What was asked for, to ask for it again: the location opens once.</summary>
+    public JellyfinVideo? Video { get; init; }
+
+    /// <summary>The edition that was chosen, or null for a title with a single one.</summary>
+    public string? Version { get; init; }
+
     public static bool IsStream(string? location) =>
         location is not null && location.StartsWith(Scheme, StringComparison.Ordinal);
 

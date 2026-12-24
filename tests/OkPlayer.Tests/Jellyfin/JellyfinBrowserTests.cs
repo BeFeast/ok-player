@@ -249,7 +249,7 @@ public sealed class JellyfinBrowserTests : IDisposable
     {
         await SignInAsync();
         var result = await _browser.PlayAsync(Row("Half seen").Video!);
-        Assert.Equal(new JellyfinPlayback(FakeJellyfin.Stream, "Half seen", 600), result!.Playback);
+        Assert.Equal(new JellyfinPlayback(FakeJellyfin.Stream, "Half seen", 600), result!.Playback! with { Video = null });
         Assert.Equal("a1", Core.Requests("play")[0].GetProperty("id").GetString());
     }
 
