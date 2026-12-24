@@ -403,8 +403,7 @@ public sealed partial class MusicLibraryWindow : Window
 
     // ---- window ----
 
-    private void ApplyTheme()
-        => Root.RequestedTheme = AccentManager.RequestedTheme;
+    private void ApplyTheme() => AccentManager.ApplyTo(this);
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);

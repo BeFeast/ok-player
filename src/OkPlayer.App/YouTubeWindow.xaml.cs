@@ -542,7 +542,7 @@ public sealed partial class YouTubeWindow : Window
             FrameworkElementAutomationPeer.CreatePeerForElement(block)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
-    private void ApplyTheme() => Root.RequestedTheme = AccentManager.RequestedTheme;
+    private void ApplyTheme() => AccentManager.ApplyTo(this);
 
     private static Visibility Show(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
 
