@@ -303,7 +303,7 @@ fn chapter_images_already_shown_stay_when_the_page_is_read_again() {
     load(&session, &handle, 10.0);
     // As if a finished copy were there, so the query starts no request.
     let shown = || lock(&session.shared.state).chapter_frames.images(true);
-    assert_eq!(shown(), [image.clone()]);
+    assert_eq!(shown(), std::slice::from_ref(&image));
     page_reply_arrives(&session, &handle, PAGE);
     assert_eq!(shown(), [image]);
 }
