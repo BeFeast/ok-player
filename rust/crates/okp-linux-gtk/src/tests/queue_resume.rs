@@ -428,6 +428,45 @@ fn a_file_named_from_the_folder_above_comes_back() {
 }
 
 #[test]
+fn a_film_left_for_the_next_one_in_a_playlist_file_keeps_its_place_after_a_new_start() {
+    let folder = Folder::new();
+    let lists = folder.root.path().join("lists");
+    fs::create_dir(&lists).unwrap();
+    let list = lists.join("films.m3u");
+    fs::write(&list, "../media/track-0.wav\n../media/track-1.wav\n").unwrap();
+    let run = Run::start(folder.root.path(), &[&list]);
+    run.until_loaded();
+    seek_absolute(&run.state, 77.0);
+    run.until("the first one plays past 77 s", |run| run.position() > 77.0);
+    let left = run.position();
+    // History saves the place that the last poll saw.
+    run.poll();
+    assert!(navigate_playlist(&run.state, 1));
+    // The engine shows the time of the one before for a moment.
+    run.until("the second one plays", |run| {
+        run.position() > 0.0 && run.position() < 60.0
+    });
+    run.until_loaded();
+    run.stop();
+
+    let run = folder.start();
+    run.until_loaded();
+    assert_eq!(run.items(), [folder.item(0), folder.item(1)]);
+    assert_eq!(run.index(), Some(1));
+    assert!(navigate_playlist(&run.state, -1));
+    let start = run
+        .state
+        .borrow()
+        .pending_resume
+        .map(|pending| pending.target.seconds);
+    assert!(
+        start.is_some_and(|start| (left - 0.5..left + 5.0).contains(&start)),
+        "it starts at {start:?}, left at {left}"
+    );
+    assert_eq!(run.state.borrow().history.entry_count(), 2, "one row each");
+}
+
+#[test]
 fn a_step_up_from_a_linked_folder_names_the_file_the_system_opens() {
     let folder = Folder::new();
     let root = folder.root.path();

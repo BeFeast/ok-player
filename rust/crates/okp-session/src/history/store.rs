@@ -60,7 +60,7 @@ impl HistoryStore {
     }
 
     pub(crate) fn open_path_with_clock(path: PathBuf, clock: fn() -> i64) -> Self {
-        let (data, read_failed) = match fs::read_to_string(&path) {
+        let (mut data, read_failed) = match fs::read_to_string(&path) {
             Ok(json) => match History::load(&json) {
                 Some(data) => (data, false),
                 None => (History::default(), true),
@@ -68,7 +68,9 @@ impl HistoryStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (History::default(), false),
             Err(_) => (History::default(), true),
         };
+        let renamed = drop_parent_steps(&mut data);
         let mut store = Self::with_data(Some(path), data, clock);
+        store.dirty = renamed;
         store.read_failed = read_failed;
         if let Some(file) = store.file.as_mut() {
             file.unread = read_failed;
@@ -935,6 +937,44 @@ impl HistoryPageRow {
     }
 }
 
+/// Entries that an M3U file once named with `..` move to the name their file has now,
+/// joining the entry already there. Looks at the disk only if there are such entries,
+/// and waits only briefly; the others stay for a later start. True if any moved.
+fn drop_parent_steps(data: &mut History) -> bool {
+    let mut paths: Vec<(String, PathBuf)> = data
+        .files
+        .keys()
+        .filter(|key| key.contains(".."))
+        .filter_map(|key| match PlaylistItem::from_history_key(key) {
+            PlaylistItem::Local(path) => Some((key.clone(), path)),
+            PlaylistItem::Url(_) => None,
+        })
+        .collect();
+    let written: Vec<PathBuf> = paths.iter().map(|(_, path)| path.clone()).collect();
+    okp_core::parent_steps::drop_parent_steps(paths.iter_mut().map(|(_, path)| path));
+    let mut moved = false;
+    for ((old, path), written) in paths.into_iter().zip(written) {
+        if path == written {
+            continue;
+        }
+        let new = PlaylistItem::Local(path).history_key();
+        let is_hidden = |key: &str| {
+            data.files
+                .get(key)
+                .is_none_or(|entry| entry.view.hidden_from_history)
+        };
+        let hidden = is_hidden(&old) && is_hidden(&new);
+        if data.relocate(&old, &new) {
+            // Nobody went looking for this file: a row that was hidden stays hidden.
+            if let Some(entry) = data.files.get_mut(&new) {
+                entry.view.hidden_from_history = hidden;
+            }
+            moved = true;
+        }
+    }
+    moved
+}
+
 struct HistoryStoreSnapshot {
     data: History,
     listable_paths: BTreeSet<String>,
@@ -1449,6 +1489,56 @@ mod tests {
         // Without an active source nothing is suppressed: the next sample records again.
         record(&mut history, "/media/movie.mkv", 130.0, 600.0, false);
         assert_eq!(history.resume_position_for_source(&source), Some(130.0));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn entries_named_with_parent_steps_join_the_file_they_name() {
+        let dir = unique_temp_dir("okp-session-history-steps");
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("lists")).unwrap();
+        fs::create_dir_all(root.join("disk/films")).unwrap();
+        std::os::unix::fs::symlink(root.join("disk/films"), root.join("link")).unwrap();
+        let name = |name: &str| root.join(name).to_str().unwrap().to_owned();
+        let path = root.join("history.json");
+        let mut history = HistoryStore::open_path(path.clone());
+        for (file, position) in [
+            ("lists/../a.mkv", 300.0),
+            ("a.mkv", 60.0),
+            ("link/../film.mkv", 200.0),
+            ("film.mkv", 100.0),
+            ("gone/../c.mkv", 150.0),
+            ("lists/../hidden.mkv", 250.0),
+        ] {
+            record(&mut history, &name(file), position, 600.0, false);
+        }
+        let hidden = name("lists/../hidden.mkv");
+        let entry = history.data.files.get_mut(&hidden).unwrap();
+        entry.view.hidden_from_history = true;
+        history.save().unwrap();
+
+        let mut history = HistoryStore::open_path(path.clone());
+        let place = |history: &HistoryStore, file: &str| {
+            history.resume_position_for_source(&local(&name(file)))
+        };
+        assert_eq!(place(&history, "a.mkv"), Some(300.0));
+        assert_eq!(place(&history, "lists/../a.mkv"), None);
+        assert_eq!(place(&history, "disk/film.mkv"), Some(200.0));
+        assert_eq!(place(&history, "film.mkv"), Some(100.0));
+        assert_eq!(place(&history, "gone/../c.mkv"), Some(150.0));
+        assert_eq!(place(&history, "c.mkv"), None, "never guessed");
+        assert!(
+            history.data.files[&name("hidden.mkv")]
+                .view
+                .hidden_from_history
+        );
+        assert_eq!(history.entry_count(), 5);
+
+        // Written once; the next start finds nothing to move.
+        history.save().unwrap();
+        let history = HistoryStore::open_path(path);
+        assert_eq!(history.entry_count(), 5);
+        assert!(!history.is_dirty());
     }
 
     #[test]
