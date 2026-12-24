@@ -167,9 +167,10 @@ fn answer(mut socket: &TcpStream, film: &[u8]) -> Call {
 
     let page = |value: Value| (200, String::new(), value.to_string().into_bytes());
     let (status, headers, body) = match (target.as_str(), range) {
-        ("/Users/AuthenticateByName", _) => {
-            page(json!({"User": {"Name": "Ada"}, "AccessToken": TOKEN}))
-        }
+        ("/Users/AuthenticateByName", _) => page(
+            json!({"User": {"Name": "Ada", "Id": "00000000000000000000000000000001"},
+                "ServerId": "00000000000000000000000000000321", "AccessToken": TOKEN}),
+        ),
         ("/Sessions/Logout", _) => (204, String::new(), Vec::new()),
         (path, _) if path.contains("/PlaybackInfo") => page(json!({"MediaSources": [{
             "Id": "edition1", "Protocol": "File", "SupportsDirectPlay": true, "Container": "mkv"}]})),
@@ -348,4 +349,53 @@ fn signing_out_or_freeing_the_client_ends_its_streams() {
     unsafe { okp_jellyfin_free(client) };
     assert_eq!(stream.read(8), Err(-1));
     assert_eq!(engine.open(&unopened).err(), Some(-13));
+}
+
+/// One step of the queue between two starts, as the Windows shell asks for it.
+fn queue_step(queue: *const crate::queue_resume::OkpQueueResume, step: Value) -> Value {
+    let step = CString::new(step.to_string()).unwrap();
+    unsafe {
+        let reply = crate::queue_resume::okp_queue_resume_request(queue, step.as_ptr());
+        assert!(!reply.is_null(), "the step was refused");
+        let value = serde_json::from_slice(CStr::from_ptr(reply).to_bytes()).unwrap();
+        crate::okp_string_free(reply);
+        value
+    }
+}
+
+#[test]
+fn a_film_whose_address_was_withdrawn_while_it_played_is_kept_for_the_next_start() {
+    let folder = tempfile::tempdir().unwrap();
+    let (address, calls) = server();
+    let client = signed_in(&address);
+    let policy = json!({"action": "visibility", "show_adult": true, "private_libraries": [],
+        "viewing": {"directory": folder.path()}});
+    request(client, policy.clone());
+    request(client, json!({"action": "recent"}));
+    let stream = play(client).into_string().unwrap();
+
+    let queue = crate::queue_resume::okp_queue_resume_new();
+    queue_step(
+        queue,
+        json!({"op": "launch", "configDir": folder.path(), "explicit": true,
+            "private": false, "resume": true}),
+    );
+    queue_step(queue, json!({"op": "openedFilm", "stream": stream}));
+    request(client, policy);
+    queue_step(
+        queue,
+        json!({"op": "quit", "playing": true, "position": 40.0, "private": false,
+            "resume": true, "graceMs": 40_000, "queue": {"items": [stream], "index": 0,
+            "repeat": "off", "autoAdvance": true, "order": []}}),
+    );
+    queue_step(queue, json!({"op": "finish"}));
+    let document = folder.path().join("queue-resume-jellyfin.json");
+    let saved: Value = serde_json::from_slice(&std::fs::read(document).unwrap()).unwrap();
+    assert_eq!(saved["position"], 40.0);
+    assert_eq!(saved["paths"][0]["jellyfin"]["edition"], "edition1");
+
+    unsafe { crate::queue_resume::okp_queue_resume_free(queue) };
+    request(client, json!({"action": "logout"}));
+    unsafe { okp_jellyfin_free(client) };
+    calls.join().unwrap();
 }

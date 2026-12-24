@@ -89,6 +89,9 @@ enum Request {
     Cancel,
     DiscardUnread,
     LeaveUnread,
+    OpenedFilm {
+        stream: String,
+    },
     SetAside,
     DiscardKept,
     SetPrivate {
@@ -185,6 +188,7 @@ impl State {
             Request::Cancel => shell.cancel(),
             Request::DiscardUnread => shell.discard_unread(),
             Request::LeaveUnread => shell.leave_unread(),
+            Request::OpenedFilm { stream } => shell.opened_film(&stream),
             Request::SetAside => shell.set_aside(),
             Request::DiscardKept => shell.discard_kept(),
             Request::SetPrivate { private } => shell.set_private(private),
@@ -309,6 +313,8 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `cancel`: something else was opened or closed.
 /// - `leaveUnread`: something was chosen that may open nothing. A queue still being read
 ///   does not come back in this process; one that waits for its account stays on disk.
+/// - `openedFilm` (`stream`): this film was opened from the library. A quit can name it also
+///   when a later request has withdrawn its address while it plays on.
 /// - `setAside`: the queue that waits is parked, and something plays over it. It stays
 ///   on disk until `restoring` shows it again.
 /// - `discardUnread`: History was cleared or something was removed from it.

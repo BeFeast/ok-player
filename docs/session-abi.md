@@ -853,6 +853,8 @@ one JSON request at a time to `okp_queue_resume_request(handle, request)`:
   `{"op":"discardKept"}` when the queue that waits holds that entry.
 - `{"op":"leaveUnread"}` when something was chosen that may open nothing: a queue
   still being read does not come back, and one that waits stays on disk.
+- `{"op":"openedFilm","stream":"..."}` when a film opened from the library, so that a
+  quit can name it also when its address was withdrawn while it played on.
 - `{"op":"setPrivate","private":true}` when the private session is switched.
 - `{"op":"quit","queue":{...},"playing":true,"position":77.5,"private":false,"resume":true,"graceMs":1500}`
   when the window closes, then `{"op":"finish"}`, the only step that waits, and
