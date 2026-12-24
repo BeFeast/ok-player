@@ -220,6 +220,7 @@ public sealed partial class PlayerView : UserControl
         Vm.MetadataChanged += () =>
         {
             ObserveLyrics(); // late tags may name the song
+            OnNowPlayingTagsChanged();
             MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty);
         };
         SetPanelTab(false);            // initial visual; RefreshPanelTabs picks the real default per file on open
@@ -375,6 +376,7 @@ public sealed partial class PlayerView : UserControl
                 ShowAudioArtFallback();             // music-note tile until the art (if any) lands
                 _ = LoadCoverArtAsync(_currentPath!);
             }
+            ShowNowPlayingTags();
             ShowLyrics(); // left open with the previous song, or before Home
         }
         else
@@ -2960,8 +2962,7 @@ public sealed partial class PlayerView : UserControl
         int cur = _playlist?.CurrentIndex ?? -1;
         int count = _playlist?.Count ?? 0;
         bool hasFolder = count > 1;
-        UpNextFolderHeader.Text = hasFolder ? $"FROM THIS FOLDER · {count}" : string.Empty;
-        UpNextFolderHeader.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
+        ShowUpNextHeader(OkPlayer.Core.QueueHeader.For(_playlist));
         RefreshUpNextSearch(count);
         UpNextList.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
         UpNextEmpty.Visibility = hasFolder ? Visibility.Collapsed : Visibility.Visible;

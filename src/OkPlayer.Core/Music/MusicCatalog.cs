@@ -16,6 +16,7 @@ public sealed class MusicCatalog(MusicFolderStore folders, MusicScanner scanner)
     private State _state = new(MusicLibrary.Empty, MusicScan.Empty);
     private CancellationTokenSource? _running;
     private int _found;
+    private bool _scanned; // under _lock
 
     public MusicFolderStore Folders => folders;
     public MusicLibrary Library => Volatile.Read(ref _state).Library;
@@ -30,6 +31,16 @@ public sealed class MusicCatalog(MusicFolderStore folders, MusicScanner scanner)
 
     /// <summary>A scan started or ended. Raised on any thread.</summary>
     public event Action? Changed;
+
+    /// <summary>Read the folders if that was not done yet and one of them may have this file: the player asks for its
+    /// album before the library was ever opened. Null when there is nothing to wait for.</summary>
+    public Task? ScanFor(string path)
+    {
+        lock (_lock)
+            if (_scanned || _running is not null)
+                return null;
+        return folders.Folders.Any(folder => MusicScanner.IsUnder(path, folder)) ? ScanAsync() : null;
+    }
 
     /// <summary>Read the folders again. A scan that still runs is given up. The task ends when this scan did and never
     /// fails.</summary>
@@ -66,7 +77,10 @@ public sealed class MusicCatalog(MusicFolderStore folders, MusicScanner scanner)
                     {
                         _running = null;
                         if (next is not null)
+                        {
                             Volatile.Write(ref _state, next);
+                            _scanned = true;
+                        }
                     }
                 }
                 if (current)
