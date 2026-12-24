@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 # Fetch the native binaries OK Player ships but does not commit (the public repo stays lean):
 #   * libmpv-2.dll  -> native/libmpv/   (the playback engine; OkPlayer.Render / OkPlayer.App + integration tests)
-#   * ffmpeg.exe     -> native/ffmpeg/    (media processing: subtitle-sync audio clips, future cut/convert/remux)
+#   * ffmpeg.exe     -> native/ffmpeg/    (Save Video, Export Clip, subtitle sync; pinned, see scripts/fetch-ffmpeg.ps1)
 #   * yt-dlp.exe     -> native/yt-dlp/    (YouTube links; pinned version and SHA-256, see scripts/fetch-yt-dlp.ps1)
 #   * deno.exe       -> native/deno/      (JavaScript runtime for yt-dlp; pinned the same way, see scripts/fetch-deno.ps1)
 # All are GPL builds, matching OK Player's GPL-3.0-or-later licence, except Deno (MIT). Idempotent: each is skipped when present.
@@ -63,33 +63,8 @@ else {
     Write-Host "Done: $dll"
 }
 
-# --- ffmpeg (GPL, win64) -> native/ffmpeg/ffmpeg.exe  (OPTIONAL — failure warns, never blocks the build/tests
-#     that only need libmpv; the ffmpeg-backed features just degrade until it's present) ---
-$ffDest = Join-Path (Split-Path -Parent $Dest) 'ffmpeg'
-$ffexe = Join-Path $ffDest 'ffmpeg.exe'
-if (Test-Path $ffexe) {
-    Write-Host "ffmpeg already present: $ffexe"
-}
-else {
-    try {
-        New-Item -ItemType Directory -Force $ffDest | Out-Null
-        # BtbN publishes a rolling `latest` tag with stable asset names — use the direct download URL rather than
-        # the releases API (the auto-build release is a prerelease, so `releases/latest` can miss it). Static
-        # (non-shared) GPL win64 build = a single self-contained ffmpeg.exe, no extra DLLs to ship.
-        $ffUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'
-        $ffarchive = Join-Path $env:TEMP 'ffmpeg-master-latest-win64-gpl.zip'
-        Write-Host "Downloading ffmpeg (GPL, win64 static) from BtbN/FFmpeg-Builds..."
-        Invoke-WebRequest $ffUrl -OutFile $ffarchive -Headers $headers
-        # The zip nests bin/ffmpeg.exe under a versioned top folder; -r finds it, and we extract only ffmpeg.exe
-        # (not ffprobe/ffplay) — media inspection already goes through libmpv.
-        & (Get-SevenZip) e $ffarchive "-o$ffDest" 'ffmpeg.exe' -r -y | Out-Null
-        if (-not (Test-Path $ffexe)) { throw "Extraction did not produce $ffexe" }
-        Write-Host "Done: $ffexe"
-    }
-    catch {
-        Write-Warning "ffmpeg fetch failed ($($_.Exception.Message)). The media-processing features (subtitle auto-sync) will be unavailable until you re-run this script. The libmpv-only build/tests are unaffected."
-    }
-}
+# --- ffmpeg (GPL, win64) -> native/ffmpeg/ffmpeg.exe  (REQUIRED — a failed download or a wrong SHA-256 is fatal) ---
+& (Join-Path $PSScriptRoot 'fetch-ffmpeg.ps1') -Dest (Join-Path (Split-Path -Parent $Dest) 'ffmpeg')
 
 # --- yt-dlp (win64) -> native/yt-dlp/yt-dlp.exe  (REQUIRED — a failed download or a wrong SHA-256 is fatal) ---
 & (Join-Path $PSScriptRoot 'fetch-yt-dlp.ps1') -Dest (Join-Path (Split-Path -Parent $Dest) 'yt-dlp')

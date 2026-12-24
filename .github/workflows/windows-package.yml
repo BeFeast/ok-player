@@ -42,6 +42,7 @@ on:
       - 'Directory.Build.props'
       - 'Directory.Packages.props'
       - 'scripts/fetch-natives.ps1'
+      - 'scripts/fetch-ffmpeg.ps1'
       - 'scripts/fetch-yt-dlp.ps1'
       - 'scripts/fetch-deno.ps1'
       - 'scripts/build-windows-ffi.ps1'
@@ -122,8 +123,8 @@ jobs:
 
       # A window on screen does not prove the app shipped complete: libmpv-2.dll
       # and ffmpeg.exe are both bundled through Condition="Exists(...)" Content
-      # items, and the ffmpeg fetch is best-effort, so an installer with no
-      # engine and no ffmpeg installs and starts just fine.
+      # items, so an installer with no engine and no ffmpeg installs and starts
+      # just fine.
       - name: Assert the installed tree is complete
         shell: pwsh
         run: |
@@ -132,12 +133,11 @@ jobs:
 
       # A size floor separates "present" from "empty or obviously truncated"; it
       # cannot separate a complete ffmpeg from a partial one that is still over
-      # 1 MB. fetch-natives.ps1 does not check 7-Zip's exit code and keeps
-      # whatever it extracted, and nothing else in this lane ever runs ffmpeg -
-      # the app only reaches it for subtitle auto-sync, which the idle-window
-      # launch below does not exercise. So run it and require it to identify
-      # itself. libmpv-2.dll needs no equivalent step: the launch below fails
-      # without a working engine.
+      # 1 MB, and nothing else in this lane ever runs ffmpeg - the app only
+      # reaches it for Save Video, Export Clip and subtitle auto-sync, which the
+      # idle-window launch below does not exercise. So run it and require it to
+      # identify itself. libmpv-2.dll needs no equivalent step: the launch below
+      # fails without a working engine.
       - name: Assert the bundled ffmpeg runs
         shell: pwsh
         run: |
