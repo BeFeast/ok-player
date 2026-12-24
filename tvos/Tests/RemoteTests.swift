@@ -29,6 +29,7 @@ final class RemoteTests: XCTestCase {
     private var actions: [String] = []
     private var plays: [[String: Any]] = []
     private var refusals = 0
+    private var onRefusal: () async -> Void = {}
     private var rows: [String: TVRow] = [
         "film": TVRow(id: "film", title: "Last Local", kind: "Movie", year: 2025),
         "episode": TVRow(id: "episode", title: "Arrival", kind: "Episode", series: "Space", season: 1, episode: 3),
@@ -49,6 +50,7 @@ final class RemoteTests: XCTestCase {
                 plays.append(request)
                 if refusals > 0 {
                     refusals -= 1
+                    await onRefusal()
                     return TVReply(error: "Jellyfin does not answer.")
                 }
                 return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", copied: request["safe"] as? Bool == false)
@@ -173,11 +175,16 @@ final class RemoteTests: XCTestCase {
         let player = FakeTransport()
         session.attach(player, for: shown)
         session.reached(.picture, shown)
+        XCTAssertFalse(player.paused, "the session starts a new player")
+        XCTAssertEqual(session.answer(.player, shown, safe: false), .tell)
         player.position = 2400
         session.setAsleep(true)
+        XCTAssertTrue(player.paused)
+        XCTAssertEqual(session.answer(.player, shown, safe: false), .ignore, "the old player's last words")
         // What the screen does then.
         session.attach(nil, for: shown)
-        session.releaseStream(shown)
+        for _ in 0..<50 where actions.last != "tvstop" { await Task.yield() }
+        XCTAssertEqual(actions.last, "tvstop", "the stream is given back")
         let early = await session.stream(shown)
         XCTAssertNil(early, "nothing opens in the background")
         XCTAssertEqual(session.presentation?.id, shown.id)
@@ -192,10 +199,16 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(plays.count, 5)
         XCTAssertEqual(plays.last?["start"] as? Double, 2400)
         XCTAssertEqual(session.remoteState().item, "film", "the phone still sees it")
+        XCTAssertEqual(session.answer(.player, shown, safe: false), .encode, "a copy without a picture")
+        XCTAssertEqual(session.answer(.player, shown, safe: true), .tell)
+        XCTAssertEqual(session.answer(.audioSession, shown, safe: false), .tell)
+        let next = FakeTransport()
+        session.attach(next, for: shown)
+        XCTAssertTrue(next.paused, "nothing plays by itself")
         // Play in the phone ends that, also for a retry with the encoded stream.
-        session.attach(FakeTransport(), for: shown)
         XCTAssertTrue(session.run(.play))
         XCTAssertFalse(session.holds)
+        XCTAssertFalse(next.paused)
 
         // Without sleep a refusal is told at once.
         session.releaseStream(shown)
@@ -227,6 +240,74 @@ final class RemoteTests: XCTestCase {
         await session.signOut()
         session.setAsleep(false)
         XCTAssertNil(session.presentation)
+    }
+
+    func testAServerThatStaysAwayAfterSleepIsReportedInTime() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film")
+        let shown = try XCTUnwrap(session.presentation)
+        session.setAsleep(true)
+        session.setAsleep(false)
+        session.retryPause = .milliseconds(5)
+        session.retryLimit = .milliseconds(200)
+        refusals = .max
+        // Play during an attempt does not end the attempts.
+        onRefusal = { session.playPressed() }
+        let begun = ContinuousClock.now
+        let url = await session.stream(shown)
+        XCTAssertNil(url)
+        XCTAssertFalse(session.holds)
+        XCTAssertGreaterThan(plays.count, 2)
+        XCTAssertLessThan(begun.duration(to: .now), .seconds(2))
+        XCTAssertEqual(session.playback.phase, .failed)
+
+        // The first request counts as well: it can take longer than the limit.
+        session.releaseStream(shown)
+        session.setAsleep(true)
+        session.setAsleep(false)
+        onRefusal = { try? await Task.sleep(for: .milliseconds(250)) }
+        let before = plays.count
+        _ = await session.stream(shown)
+        XCTAssertEqual(plays.count, before + 1)
+    }
+
+    func testPlayOnTheSiriRemoteCountsUntilThereIsAPicture() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film")
+        let shown = try XCTUnwrap(session.presentation)
+        /// Leaves the screen with a picture on it, and comes back.
+        func sleep() async {
+            _ = await session.stream(shown)
+            session.reached(.picture, shown)
+            session.setAsleep(true)
+            session.setAsleep(false)
+            XCTAssertTrue(session.holds)
+        }
+        await sleep()
+        // Before there is a stream, with the old picture long gone.
+        session.playPressed()
+        _ = await session.stream(shown)
+        let first = FakeTransport()
+        session.attach(first, for: shown)
+        XCTAssertFalse(first.paused)
+
+        session.releaseStream(shown)
+        await sleep()
+        _ = await session.stream(shown)
+        let second = FakeTransport()
+        session.attach(second, for: shown)
+        XCTAssertTrue(second.paused)
+        session.playPressed()
+        XCTAssertFalse(second.paused, "a player without a picture starts")
+
+        session.releaseStream(shown)
+        await sleep()
+        _ = await session.stream(shown)
+        let third = FakeTransport()
+        session.attach(third, for: shown)
+        session.reached(.picture, shown)
+        session.playPressed()
+        XCTAssertTrue(third.paused, "the player itself answers now")
     }
 
     func testTimeAsleepIsNotWaiting() {

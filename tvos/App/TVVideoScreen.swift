@@ -17,9 +17,8 @@ private final class PlayerTransport: TVTransport {
     private var target: Double?
     private var seeks = 0
 
-    init(_ player: AVPlayer, from start: Double, paused: Bool) {
+    init(_ player: AVPlayer, from start: Double) {
         self.player = player
-        pausedByViewer = paused
         target = start > 0 ? start : nil
     }
 
@@ -31,7 +30,7 @@ private final class PlayerTransport: TVTransport {
         player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
     var paused: Bool { player.timeControlStatus == .paused }
-    private(set) var pausedByViewer: Bool
+    private(set) var pausedByViewer = false
     func setPaused(_ paused: Bool) {
         pausedByViewer = paused
         paused ? player.pause() : player.play()
@@ -114,7 +113,6 @@ struct TVVideoScreen: View {
         .onChange(of: session.asleep) { _, asleep in
             guard asleep, failure == nil else { return }
             releasePlayer()
-            session.releaseStream(request)
             loading = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
@@ -127,6 +125,7 @@ struct TVVideoScreen: View {
             failed(.playToEnd, error ?? item.error)
         }
         .onExitCommand { finish(.stopped) }
+        .onPlayPauseCommand { session.playPressed() }
         .onDisappear { finish(.stopped) }
     }
 
@@ -154,13 +153,12 @@ struct TVVideoScreen: View {
             return
         }
         let player = AVPlayer(url: url)
-        let transport = PlayerTransport(player, from: session.place, paused: session.holds)
-        controller.player = player
-        session.attach(transport, for: request)
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
-        if !session.holds { player.play() }
+        let transport = PlayerTransport(player, from: session.place)
+        controller.player = player
+        session.attach(transport, for: request)
         var shown = false
         var progress = TVVideoProgress()
         var waited = TVWaiting()
@@ -218,13 +216,16 @@ struct TVVideoScreen: View {
     }
 
     private func failed(_ stage: TVPlayback.FailureStage, _ error: Error?) {
-        if session.opening.copied, session.opening.picture == nil, !safe, stage != .audioSession {
+        switch session.answer(stage, request, safe: safe) {
+        case .ignore: return
+        case .encode:
             releasePlayer()
             session.releaseStream(request)
             safe = true
             loading = true
             attempt += 1
             return
+        case .tell: break
         }
         let code = controller.player?.currentItem?.errorLog()?.events.last?.errorStatusCode
         session.reportFailure(request, at: stage, error: error, streamCode: code)

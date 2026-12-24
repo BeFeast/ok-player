@@ -76,7 +76,8 @@ final class TVSession {
     private(set) var asleep = false
     /// The video opens paused, because it was on when the app left the screen.
     @ObservationIgnored private(set) var holds = false
-    /// Between two attempts to open a video again after sleep.
+    /// How long opening a video again after sleep is tried, and the pause between attempts.
+    @ObservationIgnored var retryLimit = Duration.seconds(15)
     @ObservationIgnored var retryPause = Duration.seconds(1)
     @ObservationIgnored var onPlaybackChange: (() -> Void)?
     // The library's SwiftUI observers can be suspended under a full-screen player.
@@ -362,18 +363,37 @@ extension TVSession {
     }
 
     /// tvOS may suspend the app and close its loopback server at any time from here on. The
-    /// screen gives the stream back, and opens the video at its place, paused, on return.
+    /// stream is given back, and on return the screen opens the video at its place, paused.
     func setAsleep(_ value: Bool) {
         guard value != asleep else { return }
-        if value, let presentation {
-            rememberPlace(presentation)
-            holds = true
-        }
         asleep = value
+        guard value, let presentation else { return }
+        rememberPlace(presentation)
+        holds = true
+        opening = TVOpening()
+        transport?.setPaused(true)
+        releaseStream(presentation)
     }
 
     /// The viewer wants it to play.
     func release() { holds = false }
+
+    /// The Siri Remote's button while a video opens paused. Once there is a picture, the
+    /// player answers it.
+    func playPressed() {
+        guard holds, !asleep, opening.picture == nil else { return }
+        release()
+        transport?.setPaused(false)
+    }
+
+    enum FailureAnswer { case ignore, encode, tell }
+
+    /// A copied stream that shows nothing is asked for once more, encoded. What the old
+    /// player still reports after the app has left the screen means nothing.
+    func answer(_ stage: TVPlayback.FailureStage, _ request: TVPresentation, safe: Bool) -> FailureAnswer {
+        guard presentation?.id == request.id, !asleep else { return .ignore }
+        return opening.copied && opening.picture == nil && !safe && stage != .audioSession ? .encode : .tell
+    }
 
     /// Moves the player. The place is kept even if the video fails before it gets there.
     func seek(_ transport: TVTransport, to seconds: Double) {
@@ -385,6 +405,7 @@ extension TVSession {
     func attach(_ transport: TVTransport?, for request: TVPresentation) {
         guard presentation?.id == request.id else { return }
         self.transport = transport
+        transport?.setPaused(holds)
         onPlaybackChange?()
     }
 
@@ -399,14 +420,18 @@ extension TVSession {
         let play: [String: Any] = [
             "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
         ]
+        // Right after sleep the network may not be back yet. The core's reply does not tell
+        // that from a refusal that stays, so only the time ends the attempts.
+        let patient = holds
+        let deadline = ContinuousClock.now + retryLimit
         var reply = await send(play)
-        // Right after sleep the network may not be back yet.
-        for _ in 0..<15 where holds && reply.error != nil && reply.expired != true && reply.accessDenied != true {
+        while patient, reply.error != nil, reply.expired != true, reply.accessDenied != true,
+              .now + retryPause < deadline {
             do { try await Task.sleep(for: retryPause) } catch { return nil }
             guard presentation?.id == request.id, streamOwner == request.id, !asleep else { return nil }
             reply = await send(play)
         }
-        guard presentation?.id == request.id else { return nil }
+        guard presentation?.id == request.id, !asleep, !Task.isCancelled else { return nil }
         if reply.expired == true || reply.accessDenied == true {
             reportFailure(request, at: .openStream)
             closeVideo(request, phase: .failed)
