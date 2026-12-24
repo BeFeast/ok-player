@@ -2165,61 +2165,6 @@ pub struct PartialReplay {
     pub boundary: PartialReplayBoundary,
 }
 
-/// The same selection with the audio of every `video+audio` pair named first.
-///
-/// `yt-dlp` downloads the tracks of a pair in the order they are named. The audio is a
-/// hundredth of the download; named first it is whole on disk within seconds, and a
-/// partial copy needs it whole. Every other selection is returned as it is.
-#[must_use]
-pub fn audio_first_format(selector: &str) -> String {
-    if selector.contains(['(', ')']) {
-        return selector.to_owned();
-    }
-    // Only a pair that is plainly one video-only and one audio-only selection. A name
-    // with `*` may carry sound, `best` does, and a format id says nothing: with the
-    // audio first `yt-dlp` would drop such a format and keep the sound alone.
-    let one_of = |part: &str, names: &[&str]| {
-        names.iter().any(|name| {
-            part.strip_prefix(*name)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['[', '.']))
-        })
-    };
-    let video = |part: &str| one_of(part, &["bestvideo", "worstvideo", "bv", "wv"]);
-    let audio = |part: &str| one_of(part, &["bestaudio", "worstaudio", "ba", "wa"]);
-    split_outside_filters(selector, '/')
-        .into_iter()
-        .map(
-            |alternative| match split_outside_filters(alternative, '+').as_slice() {
-                [first, second] if video(first.trim()) && audio(second.trim()) => {
-                    format!("{second}+{first}")
-                }
-                _ => alternative.to_owned(),
-            },
-        )
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Split at `separator` wherever it is not inside a `[filter]`.
-fn split_outside_filters(text: &str, separator: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0_usize;
-    let mut start = 0;
-    for (index, character) in text.char_indices() {
-        match character {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            found if found == separator && depth == 0 => {
-                parts.push(&text[start..index]);
-                start = index + found.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&text[start..]);
-    parts
-}
-
 impl SessionReplayCache {
     /// The copy of `source_url` that is still downloading, when playback can start from
     /// disk at `start_seconds` without a request to the network. `None` sends the open
@@ -3673,39 +3618,5 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         cache.finish_test_cancel();
         cache.offer_continued_stream(other.to_owned(), 8, None);
         assert_eq!(cache.armed_url(), Some(other));
-    }
-
-    #[test]
-    fn audio_first_format_names_the_audio_of_each_pair_first() {
-        for (selector, expected) in [
-            ("bestvideo+bestaudio/best", "bestaudio+bestvideo/best"),
-            (
-                "bestvideo[height<=2160][vcodec^=av01]+bestaudio[acodec=opus]/best[height<=2160]",
-                "bestaudio[acodec=opus]+bestvideo[height<=2160][vcodec^=av01]/best[height<=2160]",
-            ),
-            // A pair whose first part may carry sound, or says nothing of what it is:
-            // with the audio first the download would keep the sound alone.
-            ("bestvideo*+bestaudio/best", "bestvideo*+bestaudio/best"),
-            ("bv*+ba/b", "bv*+ba/b"),
-            ("best+bestaudio", "best+bestaudio"),
-            ("401+251", "401+251"),
-            ("bestvideo+251", "bestvideo+251"),
-            ("bestvideo+bestaudio*", "bestvideo+bestaudio*"),
-            ("wv.2+wa[abr<64]", "wa[abr<64]+wv.2"),
-            // A filter may hold the separators.
-            (
-                "bv[format_note!*=a/b+c]+ba/b",
-                "ba+bv[format_note!*=a/b+c]/b",
-            ),
-            // Already audio first, not a pair, or not safe to read: unchanged.
-            ("bestaudio+bestvideo", "bestaudio+bestvideo"),
-            ("ba[acodec=opus]+bv", "ba[acodec=opus]+bv"),
-            ("best", "best"),
-            ("bv+ba+ba", "bv+ba+ba"),
-            ("(bv+ba)/b", "(bv+ba)/b"),
-            ("", ""),
-        ] {
-            assert_eq!(audio_first_format(selector), expected, "{selector}");
-        }
     }
 }
