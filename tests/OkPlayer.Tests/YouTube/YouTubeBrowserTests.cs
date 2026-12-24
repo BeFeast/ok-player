@@ -293,6 +293,14 @@ public sealed class YouTubeBrowserTests : IDisposable
         Assert.False(changed);
     }
 
+    [Theory]
+    [InlineData(1004, 410, 2, false)] // a wide window with large text
+    [InlineData(482, 313, 1, false)]  // a narrow one
+    [InlineData(482, 410, 2, true)]   // both
+    [InlineData(482, 410, 9, true)]
+    public void The_title_of_the_page_gets_a_row_when_it_could_not_be_read(double width, double controls, double text, bool own) =>
+        Assert.Equal(own, YouTubeText.TitleNeedsARow(width, controls, text));
+
     [Fact]
     public void A_video_is_put_into_words()
     {
