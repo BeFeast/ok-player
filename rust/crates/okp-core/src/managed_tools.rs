@@ -1368,7 +1368,10 @@ mod tests {
         assert_eq!(*release.fetched.borrow(), ["SHA2-256SUMS"]);
 
         // Only a name the player gives a release is followed.
-        for other in ["../../../../elsewhere", "", "0123456789abcdeg"] {
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::copy(&executable, elsewhere.join("yt-dlp.exe")).unwrap();
+        for other in ["../../../elsewhere", "", "0123456789abcdeg"] {
             fs::write(&current, other).unwrap();
             assert_eq!(copy.installed(), None, "{other}");
         }
