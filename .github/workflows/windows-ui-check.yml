@@ -5,6 +5,11 @@ name: Windows UI check
 
 on:
   workflow_dispatch:
+    inputs:
+      google-sign-in:
+        description: Also open the sign-in page of Google
+        type: boolean
+        default: false
   push:
     branches:
       - 'win-ui/**'
@@ -122,9 +127,8 @@ jobs:
           - { name: newer-settings, scenarios: "'newer-settings'" }
           - { name: library-look, scenarios: "'library-look'" }
           - { name: youtube-signed-out, scenarios: "'youtube-signed-out'" }
-          - { name: youtube-stand-in, scenarios: "'youtube-subscriptions', 'youtube-up-next', 'save-video-chapters'" }
-          - { name: youtube-sign-in, scenarios: "'youtube-sign-in'" }
-          - { name: youtube-sign-in-look, scenarios: "'youtube-sign-in-look'" }
+          - { name: youtube-stand-in, scenarios: "'youtube-subscriptions', 'youtube-up-next', 'youtube-returns', 'youtube-sign-in-text', 'save-video-chapters'" }
+          - { name: youtube-sign-in, scenarios: "'youtube-sign-in', 'youtube-sign-in-look'" }
           - { name: questions, scenarios: "'questions'" }
           - { name: selected-text, scenarios: "'selected-text'" }
           - { name: first-run-text, scenarios: "'first-run-text'" }
@@ -148,7 +152,7 @@ jobs:
 
       - name: Walk the windows
         shell: pwsh
-        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -Only ${{ matrix.part.scenarios }}
+        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -Only ${{ matrix.part.scenarios }} -GoogleSignIn:$${{ inputs.google-sign-in == true }}
 
       - name: Upload the pictures and the journal
         if: always()
