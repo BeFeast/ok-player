@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Nobody goes on with the film on another device while it plays here for so long.
+const SHORT_OUTAGE: Duration = Duration::from_secs(60);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::jellyfin) struct Sample {
@@ -102,22 +105,27 @@ impl Viewing {
 
     /// `stream` plays, but the server could not say anything about it.
     pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str) {
-        self.unseen.insert(stream.to_owned());
+        self.unseen
+            .entry(stream.to_owned())
+            .or_insert_with(Instant::now);
     }
 
     pub(in crate::jellyfin) fn played_unseen(&self, stream: &str) -> bool {
-        self.unseen.contains(stream)
+        self.unseen.contains_key(stream)
     }
 
     /// No more questions about `stream`. If it is followed now, what it played before that
-    /// counts too.
-    pub(in crate::jellyfin) fn seen(&mut self, stream: &str) {
-        if self.unseen.remove(stream)
+    /// counts too. `plays` is whether it goes on.
+    pub(in crate::jellyfin) fn seen(&mut self, stream: &str, plays: bool) {
+        if let Some(since) = self.unseen.remove(stream)
             && let Some(playback) = self.active.iter_mut().find(|open| open.stream == stream)
         {
             playback.observed_playing = true;
-            // What the server says of the film now may be newer than what was watched here.
-            playback.sync = false;
+            // What the server says of the film by now may be newer than what was watched here:
+            // another device can have gone on with it. A short failure does not matter.
+            if !plays || since.elapsed() > SHORT_OUTAGE {
+                playback.sync = false;
+            }
         }
     }
 

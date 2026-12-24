@@ -694,6 +694,30 @@ fn retry_works_after_the_server_was_away_as_a_private_session_ended() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_policy_whose_answer_was_dropped_is_sent_again_by_retry() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        let waiting = player.shows_the_film();
+        player.set_private(true);
+        player.sign_in(&server);
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+        player.library.resume_queue(None);
+        // The viewer goes to another page before the server has answered.
+        player.library.epoch.set(player.library.epoch.get() + 1);
+        player.settle();
+        assert!(player.library.playlist_profile.borrow().is_none());
+
+        crate::playlist_ops::load_media_url(&player.state, waiting);
+        player.settle();
+        player.until("Retry brings the film back", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_waiting_queue_that_was_replaced_over_a_song_does_not_come_back() {
     on_gtk_thread(|| {
         let server = server();

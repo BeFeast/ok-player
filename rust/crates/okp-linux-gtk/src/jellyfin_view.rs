@@ -626,8 +626,8 @@ pub(crate) struct LibrarySurface {
     earlier_profiles: RefCell<Vec<String>>,
     /// The policy in force was asked for in a private session, which has no profile.
     private_policy: Cell<bool>,
-    /// The last policy did not get through, so the client opens nothing. Retry and opening the
-    /// library send it again.
+    /// The last policy was sent and has not been answered, or did not get through, so the client
+    /// opens nothing. Retry and opening the library send it again.
     policy_owed: Cell<bool>,
     /// The client signed in and then got no policy: it takes no other sign-in.
     unusable_client: Cell<bool>,
@@ -1795,6 +1795,7 @@ impl LibrarySurface {
         // A new policy drops every playback grant: save the place first, it is queued ahead.
         self.viewing.stop(false);
         self.viewing_writable.set(false);
+        self.policy_owed.set(true); // also when the viewer goes elsewhere and the answer is void
         self.new_shelf_turn();
         let request = visibility_request(
             self.show_adult.get(),
@@ -1806,6 +1807,7 @@ impl LibrarySurface {
             if me.epoch.get() != epoch {
                 return;
             }
+            me.policy_owed.set(false);
             me.viewing_writable
                 .set(crate::jellyfin_viewing::keeps_places(&reply, private));
             crate::queue_resume::wait_again(&me.state, false);

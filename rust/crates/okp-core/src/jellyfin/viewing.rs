@@ -39,9 +39,9 @@ pub(super) struct Viewing {
     active: Vec<progress::Playback>,
     /// What was open when the viewer cleared the places: it is not followed again.
     cleared: HashSet<String>,
-    /// What played while the server could not say anything about it. It was watched, so a
-    /// pause or the stop is worth another question.
-    unseen: HashSet<String>,
+    /// What played while the server could not say anything about it, and since when. It was
+    /// watched, so a pause or the stop is worth another question.
+    unseen: std::collections::HashMap<String, std::time::Instant>,
     copies: std::collections::HashMap<Uuid, progress::CopyProof>,
 }
 
@@ -322,7 +322,8 @@ impl Viewing {
     pub(super) fn clear(&mut self) -> Result<Value, Failure> {
         let open = self.active.drain(..).map(progress::Playback::into_stream);
         self.cleared.extend(open);
-        self.cleared.extend(self.unseen.drain());
+        self.cleared
+            .extend(self.unseen.drain().map(|(stream, _)| stream));
         self.copies.clear();
         self.profile
             .as_mut()

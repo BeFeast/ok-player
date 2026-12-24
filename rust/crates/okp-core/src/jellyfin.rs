@@ -756,7 +756,7 @@ impl Jellyfin {
                                     Failure::Unavailable | Failure::RateLimited | Failure::Redirect
                                 );
                                 if sample.stopped() || !later {
-                                    self.viewing.seen(sample.stream());
+                                    self.viewing.seen(sample.stream(), sample.plays());
                                     return Err(error);
                                 }
                                 self.viewing.plays_unseen(sample.stream());
@@ -764,7 +764,7 @@ impl Jellyfin {
                                     json!({"error":error.message(), "expired":false, "watching":true}),
                                 );
                             }
-                            self.viewing.seen(sample.stream());
+                            self.viewing.seen(sample.stream(), sample.plays());
                         }
                         return self.viewing.observe(server, sample);
                     }
