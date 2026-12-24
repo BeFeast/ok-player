@@ -134,11 +134,10 @@ mod tests {
     #[test]
     fn stopping_ends_what_the_tool_started_and_removes_its_files() {
         let mut command = Command::new("cmd.exe");
-        command.args([
-            "/d",
-            "/c",
-            "echo unpacked> \"%TEMP%\\file\" & cmd.exe /d /c ping -n 60 127.0.0.1 > nul",
-        ]);
+        // As it is typed: cmd.exe does not know the way Rust escapes quotes.
+        command.raw_arg(
+            r#"/d /c "echo unpacked> "%TEMP%\file" & cmd.exe /d /c ping -n 60 127.0.0.1 > nul""#,
+        );
         let job = ToolJob::prepare(&mut command).expect("job");
         let folder = job.unpacked.as_ref().expect("folder").path().to_path_buf();
         let mut child = command.spawn().expect("tool");

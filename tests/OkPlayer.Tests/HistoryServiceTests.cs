@@ -524,6 +524,30 @@ public class HistoryServiceTests : IDisposable
         Assert.Equal(2, h.All().Count);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OfTwoNamesOfOneFilm_TheOneOpenedLaterSaysWhetherItIsFinished(bool startedAgain)
+    {
+        const string old = @"C:\media\lists\..\movie.mkv";
+        var before = New();
+        if (startedAgain)
+        {
+            before.Record(old, 0, 5000, finished: true);
+            Thread.Sleep(5);
+            before.Record(Movie, 3000, 5000);
+        }
+        else
+        {
+            before.Record(Movie, 3000, 5000);
+            Thread.Sleep(5);
+            before.Record(old, 0, 5000, finished: true);
+        }
+
+        FileRecord film = New().Get(Movie)!;
+        Assert.Equal(startedAgain ? (3000, false) : (0, true), (film.Position, film.Finished));
+    }
+
     [Fact]
     public void ThePlaceSavedLast_Wins_AndMarksOfBothStay()
     {

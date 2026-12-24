@@ -169,7 +169,14 @@ public sealed partial class PlayerView : UserControl
         _toastTimer = DispatcherQueue.CreateTimer();
         _toastTimer.Interval = ToastTime;
         _toastTimer.IsRepeating = false;
-        _toastTimer.Tick += (_, _) => ToastHideSb.Begin();
+        _toastTimer.Tick += (_, _) =>
+        {
+            _noticeShown = false;
+            if (_heldToast is { } held)
+                ShowToast(held);
+            else
+                ToastHideSb.Begin();
+        };
 
         _loadWatchdog = DispatcherQueue.CreateTimer();
         _loadWatchdog.Interval = TimeSpan.FromSeconds(30); // generous: a real load (even a slow stream) starts well within this
@@ -307,10 +314,9 @@ public sealed partial class PlayerView : UserControl
         string notice = string.Join(". ", new[] { _history.TakeNotice(), App.Settings.TakeNotice() }.OfType<string>());
         if (notice.Length == 0)
             return;
-        ShowToast(notice);
-        _toastTimer.Stop();
-        _toastTimer.Interval = TimeSpan.FromSeconds(7); // more to read than usual
-        _toastTimer.Start();
+        _noticeShown = false; // a newer one may take the place of the last
+        ShowToast(notice, TimeSpan.FromSeconds(7)); // more to read than usual
+        _noticeShown = true;
     }
 
     // Light-first shell: over Mica show the Welcome card with no video plane / no over-video chrome;
@@ -1618,7 +1624,7 @@ public sealed partial class PlayerView : UserControl
     /// not in the opening part or within 30s of the end (PRD §12.1).</summary>
     private void TryResume()
     {
-        if (_resume.Take(Vm.HasMedia, _currentPath ?? string.Empty, Vm.Duration) is not { } place)
+        if (_resume.Take(Vm.HasMedia, _currentPath ?? string.Empty, Vm.Duration, Vm.Position) is not { } place)
             return;
         Vm.SeekToSeconds(place);
         ShowToast($"Resumed at {FormatPreviewTime(place)}");
@@ -1918,11 +1924,30 @@ public sealed partial class PlayerView : UserControl
         catch (Exception ex) { Log.Warn($"feedback: the dialog did not open ({ex.GetType().Name})"); } // e.g. another dialog is open
     }
 
+    private bool _openedBeforeHistory; // what is open was opened while History could not be read, so its place was not known
+
+    /// <summary>History was in use at the start and is read now: go to the place it has for what is open, unless the
+    /// viewer is well into it already. Otherwise the next save would write the beginning over that place.</summary>
+    private void ResumeFromLateHistory()
+    {
+        if (!_openedBeforeHistory || _history.Unread)
+            return;
+        _openedBeforeHistory = false;
+        if (_currentPath is not { } path || _history.Get(path) is not { } record || (Vm.HasMedia && Vm.Position > 30))
+            return;
+        if (App.Settings.Current.ResumePlayback)
+            _resume.Remembered = record.Position;
+        (_resumeSubId, _resumeAudioId) = (record.SubtitleId, record.AudioId);
+        ApplyRememberedTracks();
+        TryResume();
+    }
+
     /// <summary>History was cleared or pruned out-of-band (from the Settings window). Refresh the
     /// welcome recents and, if a file is open, its now-stale bookmarks/user-chapters too.</summary>
     private void OnHistoryChanged() => DispatcherQueue.TryEnqueue(() =>
     {
         ShowFileNotices(); // it may have been read only now, and be damaged
+        ResumeFromLateHistory();
         LoadRecents();
         if (_currentPath is not null)
         {
@@ -2764,13 +2789,21 @@ public sealed partial class PlayerView : UserControl
 
     private static readonly TimeSpan ToastTime = TimeSpan.FromMilliseconds(1700);
 
-    private void ShowToast(string message)
+    private bool _noticeShown;  // about the viewer's own files, and said only once: nothing else takes its place
+    private string? _heldToast; // the latest message meanwhile, shown after it
+
+    private void ShowToast(string message) => ShowToast(message, ToastTime);
+
+    private void ShowToast(string message, TimeSpan time)
     {
         if (_viewUnloaded) return;
+        _heldToast = _noticeShown ? message : null;
+        if (_noticeShown)
+            return;
         ToastText.Text = message;
         ToastShowSb.Begin();
         _toastTimer.Stop();
-        _toastTimer.Interval = ToastTime;
+        _toastTimer.Interval = time;
         _toastTimer.Start();
     }
 
@@ -2970,6 +3003,7 @@ public sealed partial class PlayerView : UserControl
             // (History's "Play from start"); applied on the first Duration
             var record = _history.Get(pathOrUrl);
             _resume.Remembered = !fromStart && App.Settings.Current.ResumePlayback ? record?.Position : null;
+            _openedBeforeHistory = _history.Unread && !fromStart && _resume.Exact is null;
             // Remember the per-file subtitle/audio track choice from a previous viewing. Independent of the
             // resume position (and of ResumePlayback / "Play from start"): null = none recorded -> leave mpv's
             // default. Applied right after open, mirroring the launch preselect; a launch --sub/--audio override

@@ -141,6 +141,9 @@ public sealed class HistoryService
         CatchUp(ViewerFile.Retries);
     }
 
+    /// <summary>The file is there but could not be read yet, so what is asked for may be missing.</summary>
+    public bool Unread => _file is { Unread: true };
+
     /// <summary>What the viewer has to be told about the file, once each, or null.</summary>
     public string? TakeNotice()
     {
@@ -710,15 +713,21 @@ public sealed class HistoryService
         };
     }
 
-    /// <summary><see cref="Merge"/> for two entries that were one file all along: the chapters the viewer added to either
-    /// stay as well.</summary>
+    /// <summary><see cref="Merge"/> for two entries that were one file all along. The chapters the viewer added to either
+    /// stay as well, and when one says that the film is finished, the one opened later is right.</summary>
     private static FileRecord MergeAll(FileRecord record, FileRecord? other)
     {
         FileRecord both = Merge(record, other);
-        if (other is not null)
-            both.UserChapters = record.UserChapters
-                .Concat(other.UserChapters.Where(c => !record.UserChapters.Any(r => Math.Abs(r.Time - c.Time) < 0.5)))
-                .OrderBy(c => c.Time).ToList();
+        if (other is null)
+            return both;
+        both.UserChapters = record.UserChapters
+            .Concat(other.UserChapters.Where(c => !record.UserChapters.Any(r => Math.Abs(r.Time - c.Time) < 0.5)))
+            .OrderBy(c => c.Time).ToList();
+        if (record.Finished != other.Finished)
+        {
+            FileRecord later = string.CompareOrdinal(record.LastOpenedUtc, other.LastOpenedUtc) >= 0 ? record : other;
+            (both.Position, both.Duration, both.Finished) = (later.Position, later.Duration, later.Finished);
+        }
         return both;
     }
 

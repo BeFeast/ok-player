@@ -14,12 +14,14 @@ public sealed partial class PlayerView
     private ParkedLane? _returning; // OpenMedia is bringing it back
     private int _chosenOpens;       // what somebody chose to open or close; the next item of a queue does not count
 
-    /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end.</summary>
+    /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end: the last
+    /// entry, not just the one in front.</summary>
     private ParkedLane? FrontLane()
     {
         if (!MediaActive || _currentPath is not { } path)
             return null;
-        if (_reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0)
+        bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
+        if (ended && _playlist?.PeekNext is null)
             return null;
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
         return new ParkedLane(_lanes.Active, path, _playlist)
@@ -27,6 +29,7 @@ public sealed partial class PlayerView
             Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration),
             Paused = Vm.IsPaused,
             AwaitingPlay = _awaitingPlay,
+            Ended = ended,
             Repeat = _repeat,
             Shuffle = _shuffle,
             Title = ParkedLane.DisplayTitle(string.IsNullOrWhiteSpace(title) ? DisplayNameFor(path) : title),
@@ -123,6 +126,7 @@ public sealed partial class PlayerView
         else
             Vm.Play();
         _awaitingPlay = parked.AwaitingPlay;
+        _reachedEnd = parked.Ended; // it was watched, and stays so
         Focus(FocusState.Programmatic); // the button that was pressed is gone
     }
 

@@ -28,14 +28,20 @@ public sealed class ResumePlace
     /// <param name="loaded">The media that was opened last is loaded. Before that, a duration can still be the one of
     /// the media it replaced (#1592).</param>
     /// <param name="duration">Seconds. A stream can report a smaller number first.</param>
-    public double? Take(bool loaded, string path, double duration)
+    /// <param name="position">Seconds into it. A live stream starts anew each time and only ever grows: once it plays, a
+    /// place beyond its length belongs to an earlier visit.</param>
+    public double? Take(bool loaded, string path, double duration, double position = 0)
     {
         if (!loaded || !(duration > 0))
             return null;
         if (Exact is { } exact)
         {
             if (exact > duration)
+            {
+                if (position > 5)
+                    Clear();
                 return null; // a later, larger duration may cover it
+            }
             Clear();
             return Math.Min(exact, Math.Max(0, duration - 0.5)); // not onto the end, which would count as watched
         }

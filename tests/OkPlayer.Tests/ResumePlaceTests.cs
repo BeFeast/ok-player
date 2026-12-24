@@ -38,6 +38,16 @@ public class ResumePlaceTests
     }
 
     [Fact]
+    public void A_place_beyond_a_live_stream_is_given_up_once_that_plays()
+    {
+        _place.Exact = 300;
+        Assert.Null(_place.Take(loaded: true, Film, duration: 8, position: 0.2));
+        Assert.Equal(300, _place.Exact);
+        Assert.Null(_place.Take(loaded: true, Film, duration: 14, position: 6));
+        Assert.Null(_place.Take(loaded: true, Film, duration: 301, position: 293)); // no jump five minutes later
+    }
+
+    [Fact]
     public void The_start_and_the_end_are_places_too_when_they_are_named()
     {
         _place.Exact = 0;

@@ -1074,10 +1074,33 @@ pub struct PreparedSave {
     path: PathBuf,
 }
 
+/// Windows refuses to move or replace a file that another program has open, as a virus scanner does
+/// with a new one for a moment. Waits, and says whether to try again.
+fn refused_for_now(error: &io::Error, tries: &mut u32) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    let again = cfg!(windows)
+        && *tries < 8
+        && (error.kind() == ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(SHARING_VIOLATION));
+    if again {
+        *tries += 1;
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    again
+}
+
 impl PreparedSave {
     pub fn commit(self) -> io::Result<()> {
-        self.staged.persist(self.path).map_err(|e| e.error)?;
-        Ok(())
+        let (mut staged, mut tries) = (self.staged, 0);
+        loop {
+            match staged.persist(&self.path) {
+                Ok(_) => return Ok(()),
+                Err(refusal) if refused_for_now(&refusal.error, &mut tries) => {
+                    staged = refusal.file;
+                }
+                Err(refusal) => return Err(refusal.error),
+            }
+        }
     }
 
     /// Publish only when no newer document was saved in the meantime.
@@ -1144,22 +1167,29 @@ pub struct PendingQueue(tempfile::TempPath);
 
 pub fn claim(config_dir: &Path) -> io::Result<Option<PendingQueue>> {
     let path = state_path(config_dir)?;
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(meta) if !meta.is_file() && !meta.is_symlink() => return Ok(None),
-        Ok(_) => {}
+    let mut tries = 0;
+    loop {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if refused_for_now(&e, &mut tries) => {}
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() && !meta.is_symlink() => return Ok(None),
+            Ok(_) => break,
+        }
     }
 
     // Claim one generation before reading. Concurrent launches cannot both
     // return it, and dropping the claim cannot unlink a newer save.
     let claim = tempfile::NamedTempFile::new_in(config_dir)?.into_temp_path();
-    match fs::rename(path, &claim) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(()) => {}
+    loop {
+        match fs::rename(&path, &claim) {
+            Ok(()) => return Ok(Some(PendingQueue(claim))),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            // On Windows also while another launch takes it: then it is gone the next time.
+            Err(e) if refused_for_now(&e, &mut tries) => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(Some(PendingQueue(claim)))
 }
 
 impl PendingQueue {
@@ -1198,9 +1228,13 @@ fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
 
 /// Discard the pending queue, if any, without opening it.
 pub fn clear(config_dir: &Path) -> io::Result<()> {
-    match fs::remove_file(state_path(config_dir)?) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
+    let (path, mut tries) = (state_path(config_dir)?, 0);
+    loop {
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if refused_for_now(&e, &mut tries) => {}
+            result => return result,
+        }
     }
 }
 
@@ -1487,10 +1521,20 @@ mod tests {
         let mut first = File::open(&path).unwrap();
         let original = fs::read(&path).unwrap();
         queue.position = 0.0;
-        save(&config, &queue).unwrap();
-        let mut still_open = Vec::new();
-        first.read_to_end(&mut still_open).unwrap();
-        assert_eq!(still_open, original);
+        if cfg!(windows) {
+            // Nobody replaces an open file there. The save waits until it is let go.
+            let reader = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(first);
+            });
+            save(&config, &queue).unwrap();
+            reader.join().unwrap();
+        } else {
+            save(&config, &queue).unwrap();
+            let mut still_open = Vec::new();
+            first.read_to_end(&mut still_open).unwrap();
+            assert_eq!(still_open, original);
+        }
         let doc = read_document(&config);
         assert_eq!(doc.as_object().unwrap().len(), 5);
         assert_eq!(doc["version"], 1);

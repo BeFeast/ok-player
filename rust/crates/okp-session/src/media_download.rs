@@ -1240,6 +1240,9 @@ fn base_yt_dlp_command(executable: &Path) -> Command {
         .arg("--no-warnings")
         .arg("--socket-timeout")
         .arg(SOCKET_TIMEOUT_SECONDS);
+    // On Windows yt-dlp writes to a pipe in the legacy code page of the system.
+    #[cfg(windows)]
+    command.args(["--encoding", "utf-8"]);
     command
 }
 
@@ -1808,24 +1811,27 @@ fn read_download_output(
     track_spec: &Mutex<Option<DownloadTrackSpec>>,
 ) -> io::Result<()> {
     let mut last_downloaded_bytes = 0;
-    for line in BufReader::new(stdout).lines() {
+    for line in BufReader::new(stdout).split(b'\n') {
+        // An odd byte in a line for information must not fail a finished download.
         let line = line?;
-        if let Some(mut progress) = parse_progress_line(job_id, &line) {
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end_matches('\r');
+        if let Some(mut progress) = parse_progress_line(job_id, line) {
             last_downloaded_bytes = last_downloaded_bytes.max(progress.downloaded_bytes);
             progress.downloaded_bytes = last_downloaded_bytes;
             push_event(events, notify, MediaDownloadEvent::Progress(progress));
-        } else if let Some(path) = parse_output_line(&line) {
+        } else if let Some(path) = parse_output_line(line) {
             *output_path
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
-        } else if let Some(meta) = parse_meta_line(&line) {
+        } else if let Some(meta) = parse_meta_line(line) {
             *print_meta
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(meta);
         } else if line.starts_with(TRACKS_PREFIX) {
             *track_spec
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = parse_tracks_line(&line);
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = parse_tracks_line(line);
         }
     }
     Ok(())
@@ -3371,6 +3377,30 @@ printf '%s\n' '{meta_line}'
                 "ReplayCache download case `{case}` must be rejected fail-closed"
             );
         }
+    }
+
+    #[test]
+    fn a_line_in_another_encoding_does_not_fail_a_finished_download() {
+        let notify: Notify = Arc::new(|| {});
+        let (output, meta) = (Mutex::new(None), Mutex::new(None));
+        // What yt-dlp says about "Фильм.mp4" in the Russian code page of Windows.
+        let mut said = b"OKP-META\t\xd4\xe8\xeb\xfc\xec\t24.0\t1080\tavc1\tmp4a\t29.97\r\n".to_vec();
+        said.extend_from_slice(b"OKP-OUTPUT\t\"/stage/media.mkv\"\r\n");
+        read_download_output(
+            said.as_slice(),
+            DownloadJobId(7),
+            &Arc::new(Mutex::new(VecDeque::new())),
+            &notify,
+            &output,
+            &meta,
+            &Mutex::new(None),
+        )
+        .expect("the download is finished");
+        assert_eq!(
+            output.into_inner().unwrap().as_deref(),
+            Some(Path::new("/stage/media.mkv"))
+        );
+        assert_eq!(meta.into_inner().unwrap().unwrap().video_height, Some(1080));
     }
 
     #[test]

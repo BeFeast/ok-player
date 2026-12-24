@@ -1265,7 +1265,11 @@ mod tests {
             |_| {},
         );
 
-        assert!(matches!(result, Err(SaveExportError::SourceNotFile)));
+        // Windows does not even open a folder as a file.
+        assert!(
+            matches!(result, Err(SaveExportError::SourceNotFile))
+                || cfg!(windows) && matches!(result, Err(SaveExportError::SourceOpen(_)))
+        );
         assert!(!target.exists());
         assert_eq!(fs::read(&unrelated).unwrap(), b"keep me");
         assert!(partials(root.path()).is_empty());
