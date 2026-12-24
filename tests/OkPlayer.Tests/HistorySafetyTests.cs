@@ -46,7 +46,7 @@ public sealed class HistorySafetyTests : IDisposable
     {
         Seed();
         FileStream locked = Lock();
-        Task release = Task.Run(async () => { await Task.Delay(80); locked.Dispose(); });
+        Task release = BriefLock.Release(locked, 80);
 
         var h = New();
 

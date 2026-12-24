@@ -88,7 +88,7 @@ public class SettingsServiceTests : IDisposable
 
         a.Current.DefaultVolume = 42;          // a change we expect to survive despite the lock
         var locker = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None);
-        var release = Task.Run(() => { Thread.Sleep(60); locker.Dispose(); }); // free it within the retry budget
+        Task release = BriefLock.Release(locker, 60); // free it within the retry budget
         a.Save();                              // retries until the lock clears instead of giving up
         release.Wait();
 
