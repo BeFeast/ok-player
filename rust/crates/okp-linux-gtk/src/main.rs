@@ -446,6 +446,8 @@ struct PlayerState {
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
+    /// Files on their way to the Trash whose volume has not answered yet.
+    trashing: HashSet<PathBuf>,
     karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
