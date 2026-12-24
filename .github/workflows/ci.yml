@@ -131,6 +131,14 @@ jobs:
         shell: pwsh
         run: ./scripts/tests/windows-installed-tree.Tests.ps1
 
+      - name: Test the pinned yt-dlp fetch
+        shell: pwsh
+        run: ./scripts/tests/fetch-yt-dlp.Tests.ps1
+
+      - name: Test the pinned Deno fetch
+        shell: pwsh
+        run: ./scripts/tests/fetch-deno.Tests.ps1
+
       - name: Test the Windows release lane invariants
         shell: pwsh
         run: ./scripts/tests/windows-release-lane.Tests.ps1

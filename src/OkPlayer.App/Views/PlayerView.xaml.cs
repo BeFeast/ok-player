@@ -201,7 +201,7 @@ public sealed partial class PlayerView : UserControl
         // Recolour the caption glyphs when the welcome shell flips light<->dark (no effect over video — white wins).
         ActualThemeChanged += (_, _) =>
         {
-            if (!Vm.HasMedia) ApplyCaptionPalette(false);
+            if (!OnVideo) ApplyCaptionPalette(false);
             RefreshModeButtons(); // the side panel's code-set brushes belong to one theme: pick them again
             SetPanelTab(UpNextView.Visibility == Visibility.Visible);
         };
@@ -209,6 +209,7 @@ public sealed partial class PlayerView : UserControl
         LyricsList.ItemsSource = _lyrics;
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
+        _history.Cleared += OnHistoryCleared;
         Vm.EndReached += OnEndReached; // auto-advance the folder playlist when a file plays out
         Vm.LoadFailed += OnLoadFailed; // tear down the loading spinner if an open fails (e.g. a dead URL)
         Vm.MetadataChanged += () =>
@@ -228,6 +229,7 @@ public sealed partial class PlayerView : UserControl
         PanelHideSb.Completed += (_, _) => ChaptersPanel.Visibility = Visibility.Collapsed;
         // Handle keys on the UserControl itself (a Control holds focus reliably, unlike a Grid).
         KeyDown += OnRootKeyDown;
+        KeyDown += OnMusicKeyDown; // after the bindings of the user, which may claim the same keys
         Loaded += OnLoaded;
     }
 
@@ -245,6 +247,7 @@ public sealed partial class PlayerView : UserControl
         _toastTimer.Stop();
         _loadWatchdog.Stop();
         _history.Changed -= OnHistoryChanged;
+        _history.Cleared -= OnHistoryCleared;
         App.Settings.Changed -= OnSettingsChanged;
         App.Updates.Changed -= OnUpdateStateChanged;
         Vm.PropertyChanged -= OnVmPropertyChanged;
@@ -253,11 +256,14 @@ public sealed partial class PlayerView : UserControl
         Vm.LoadFailed -= OnLoadFailed;
         try { SaveProgress(); }
         catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
+        _jellyfin?.StopWatching(); // saved while the engine stops; CloseJellyfin waits for it
 
         Vm.Detach();
         Video.Dispose();
+        CloseJellyfin(); // after the engine, which may still read from it
         _mediaInfoWindow?.Close();
         _scribeWindow?.Shutdown();
+        CloseMusicLibrary();
         _lyricsCts?.Cancel();
         _lyricsCts?.Dispose();
         _lyricsCts = null;
@@ -284,7 +290,6 @@ public sealed partial class PlayerView : UserControl
     // Light-first shell: over Mica show the Welcome card with no video plane / no over-video chrome;
     // once media is loaded, show the video plane + reveal the OSC, and let the host darken→whiten the
     // caption buttons.
-    private bool _historyOpen; // the History surface is showing (idle-only; mutually exclusive with playback)
     private bool _loading;     // an open is in flight (load accepted, awaiting the first frame or a load error)
     private string? _audioArtForPath; // the audio file we've resolved the now-playing cover art for
 
@@ -296,18 +301,15 @@ public sealed partial class PlayerView : UserControl
             _loading = false;       // the file is ready — drop the loading spinner
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
-        if (has && _historyOpen)
-            _historyOpen = false; // opening a file from History (or anywhere) takes over the canvas
-        // While a load is in flight the spinner owns the canvas, so suppress the welcome/History idle surfaces.
-        bool idle = !has && !_loading;
-        WelcomeCard.Visibility = (idle && !_historyOpen) ? Visibility.Visible : Visibility.Collapsed;
-        HistorySurface.Visibility = (idle && _historyOpen) ? Visibility.Visible : Visibility.Collapsed;
-        VideoBackdrop.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
-        LoadingOverlay.Visibility = _loading ? Visibility.Visible : Visibility.Collapsed;
-        ApplyAudioSurface(has); // owns Video plane visibility (hidden for audio so a stale video frame can't show)
-        ApplyCaptionPalette(has); // white caption glyphs over video; theme-aware on the welcome shell
-        MediaPresenceChanged?.Invoke(this, has);
         if (has)
+            _navigation.Loaded();
+        // While a load is in flight the spinner owns the canvas, unless the user went to Home or History.
+        var page = ApplyPage();
+        bool onVideo = page == OkPlayer.Core.PlayerPage.Video;
+        ApplyAudioSurface(onVideo); // owns Video plane visibility (hidden for audio so a stale video frame can't show)
+        ApplyCaptionPalette(onVideo); // white caption glyphs over video; theme-aware on the welcome shell
+        MediaPresenceChanged?.Invoke(this, has);
+        if (onVideo)
         {
             RevealChrome();
         }
@@ -322,8 +324,8 @@ public sealed partial class PlayerView : UserControl
             CaptionBar.IsHitTestVisible = true;
             ChromeHideSb.Begin();
             CaptionShowSb.Begin(); // caption buttons are always available on the idle welcome/History surface
-            if (idle && !_historyOpen)
-                LoadRecents(); // refresh the welcome shelf (skip while History owns the canvas or a load is in flight)
+            if (page == OkPlayer.Core.PlayerPage.Home)
+                LoadRecents(); // refresh Home (skip while History or a load owns the canvas)
         }
     }
 
@@ -569,6 +571,8 @@ public sealed partial class PlayerView : UserControl
 
     private void OnLoadFailed()
     {
+        _jellyfin?.StopWatching(); // a film that breaks is not a film watched to the end
+        _navigation.Closed();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
         ApplyMediaPresence();  // back to the idle welcome surface
@@ -581,6 +585,7 @@ public sealed partial class PlayerView : UserControl
         sender.Stop();
         if (!_loading || Vm.HasMedia)
             return; // already resolved between the tick firing and now
+        _navigation.Closed();
         _loading = false;
         ApplyMediaPresence();
         ShowToast("Couldn't play this file");
@@ -644,16 +649,16 @@ public sealed partial class PlayerView : UserControl
         // up until the video is ready and remains if the file fails to load (async decode errors leave
         // HasMedia false and never re-run ApplyMediaPresence, so collapsing to a bare canvas would strand it).
         CloseHistory();
-        OpenMedia(req.Path, req.FromStart);
+        OpenFromHome(req.Path, req.FromStart);
     }
 
-    /// <summary>Open the full History surface — a third idle-canvas state alongside Welcome and playback.
-    /// Idle-only: a file must be closed first (the OSC's Close file / X), so History never sits over video.</summary>
+    /// <summary>Open the full History surface. Loaded media plays on in the background.</summary>
     private void OpenHistory()
     {
-        if (Vm.HasMedia || _historyOpen)
+        if (CurrentPage == OkPlayer.Core.PlayerPage.History)
             return;
-        _historyOpen = true;
+        LeaveVideo();
+        _navigation.ShowHistory(MediaActive);
         HistorySurface.Load();
         ApplyMediaPresence();
         HistorySurface.Focus(FocusState.Programmatic); // History owns the keyboard (search / Esc) while open
@@ -663,7 +668,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (!_historyOpen)
             return;
-        _historyOpen = false;
+        _navigation.CloseHistory();
         ApplyMediaPresence();   // back to the welcome shelf (and refresh it for any removals)
         Focus(FocusState.Programmatic);
     }
@@ -726,6 +731,7 @@ public sealed partial class PlayerView : UserControl
                 RevealChrome();     // paused: reveal now; "hide when paused" (Settings) lets the idle timer hide it
             else
                 ResetIdleTimer();   // playing: allow auto-hide
+            _jellyfin?.SetPlaying(!Vm.IsPaused);
         }
         else if (e.PropertyName == nameof(PlayerViewModel.CurrentChapterIndex))
         {
@@ -742,12 +748,12 @@ public sealed partial class PlayerView : UserControl
         else if (e.PropertyName == nameof(PlayerViewModel.VideoWidth))
         {
             // dwidth can arrive after file-loaded (or flip when cover art decodes), so re-decide the audio card.
-            ApplyAudioSurface(Vm.HasMedia);
+            ApplyAudioSurface(OnVideo);
         }
         else if (e.PropertyName == nameof(PlayerViewModel.MediaTitle))
         {
             if (AudioNowPlaying.Visibility == Visibility.Visible)
-                ApplyAudioSurface(Vm.HasMedia); // the metadata title arrives after file-loaded — refresh the card
+                ApplyAudioSurface(OnVideo); // the metadata title arrives after file-loaded — refresh the card
             ReloadOpenLyricsIf(metadataChanged: false); // title change marks a track change for the open overlay
         }
         else if (e.PropertyName == nameof(PlayerViewModel.Duration))
@@ -759,6 +765,8 @@ public sealed partial class PlayerView : UserControl
         else if (e.PropertyName == nameof(PlayerViewModel.Position))
         {
             UpdateLyricHighlight(); // advance the synced-lyrics highlight (no-op unless the overlay is open + timed)
+            if (Vm.HasMedia) // else it is the playhead of the previous file
+                _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
         }
         else if (e.PropertyName == nameof(PlayerViewModel.SubDelayMs))
         {
@@ -853,8 +861,8 @@ public sealed partial class PlayerView : UserControl
 
     private void RevealChrome()
     {
-        if (!Vm.HasMedia)
-            return; // no over-video chrome on the light welcome shell
+        if (!OnVideo)
+            return; // no over-video chrome on Home or History
         if (!_chromeVisible)
         {
             _chromeVisible = true;
@@ -956,8 +964,10 @@ public sealed partial class PlayerView : UserControl
     private void OnSettingsChanged()
     {
         ReloadShortcutBindings();
+        RefreshHomeLead(); // Play or Resume depends on a setting
         if (Vm.IsPaused)
             RevealChrome();
+        _ = RunJellyfinAsync(jellyfin => jellyfin.RetentionChangedAsync());
     }
 
     private void ReloadShortcutBindings()
@@ -1085,8 +1095,8 @@ public sealed partial class PlayerView : UserControl
             _ = OpenClipboardMediaAsync();
             handled = true;
         }
-        // History has no shared shortcut action. Keep the idle-only H affordance as an unclaimed shell fallback.
-        else if (!handled && keyName == "h" && modifiers == default && !Vm.HasMedia)
+        // History has no shared shortcut action. Keep H on Home as an unclaimed shell fallback.
+        else if (!handled && keyName == "h" && modifiers == default && !OnVideo)
         {
             OpenHistory();
             handled = true;
@@ -1258,6 +1268,8 @@ public sealed partial class PlayerView : UserControl
     {
         if (!Vm.HasMedia)
             return; // the menu items are IsEnabled-bound to HasMedia, but guard here too: never enter PiP on the welcome screen
+        if (!OnVideo)
+            ReturnToVideo(); // the small window is for the film, not for Home or History
         MiniPlayerRequested?.Invoke(this, EventArgs.Empty);
     }
 
@@ -1480,6 +1492,7 @@ public sealed partial class PlayerView : UserControl
         }
         _opens.CancelLookup();
         SaveProgress();          // persist the outgoing file's position before we unload it
+        _jellyfin?.StopWatching();
         if (_panelOpen)
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
         Vm.CloseFile();          // stop mpv + clear title/tracks/chapters; flips HasMedia → ApplyMediaPresence → Welcome
@@ -1493,6 +1506,7 @@ public sealed partial class PlayerView : UserControl
         ResetLyricsData();       // …and the loaded sheet
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
+        _navigation.Closed();
         _playlist = null;        // drop the folder-as-playlist…
         UpNext.Clear();          // …and its projected rows
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
@@ -1579,7 +1593,7 @@ public sealed partial class PlayerView : UserControl
         double target = _resumeTarget;
         _resumeTarget = -1; // apply once per open
         // PRD: skip resume when < 5% watched or within 30s of the end.
-        if (target > Vm.Duration * 0.05 && target < Vm.Duration - 30)
+        if (OkPlayer.Core.HomeLead.IsResumable(target, Vm.Duration))
         {
             Vm.SeekToFraction(target / Vm.Duration);
             ShowToast($"Resumed at {FormatPreviewTime(target)}");
@@ -1589,7 +1603,7 @@ public sealed partial class PlayerView : UserControl
     private void LoadRecents()
     {
         Recents.Clear();
-        foreach (var (path, rec) in _history.Recents(30))
+        foreach (var (path, rec) in OkPlayer.Core.HomeLead.ByRecency(_history.Recents(30)))
         {
             // The shelf selects by last-opened recency alone (#776) — "pick up where you left off, or
             // open something new". Finished files stay on it, showing their Finished state instead of a
@@ -1612,13 +1626,11 @@ public sealed partial class PlayerView : UserControl
             if (Recents.Count >= 10) // a bounded pool; the shelf shows what fits, the rest live in History
                 break;
         }
-        // Two welcome layouts: recents-forward "Continue watching" when there is any history,
+        RefreshHomeLead();
+        // Two welcome layouts: recents-forward Home when there is any history,
         // else the centred first-run hero.
         bool hasRecents = Recents.Count > 0;
-        // You don't "watch" audio: when every recent item is a track, call the shelf "Continue listening".
-        // Mixed or any video keeps "Continue watching" (there's something to watch).
-        bool allAudio = hasRecents && Recents.All(r => OkPlayer.Core.MediaFormats.IsAudio(r.Path));
-        ContinueHeader.Text = allAudio ? "Continue listening" : "Continue watching";
+        RecentsHeader.Visibility = Recents.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
         WelcomeVariationA.Visibility = hasRecents ? Visibility.Visible : Visibility.Collapsed;
         WelcomeFirstRun.Visibility = hasRecents ? Visibility.Collapsed : Visibility.Visible;
         FirstRunHistoryLink.Visibility = _history.All().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -1626,8 +1638,8 @@ public sealed partial class PlayerView : UserControl
         _ = GeneratePostersAsync(); // fill any missing posters in the background
     }
 
-    /// <summary>Split <see cref="Recents"/> into <see cref="VisibleRecents"/> (as many cards as fit the row
-    /// width — never overflowing into a horizontal scrollbar) and <see cref="OverflowRecents"/> (the rest,
+    /// <summary>Split <see cref="Recents"/>, after the first one, which leads the page, into
+    /// <see cref="VisibleRecents"/> (as many cards as fit the row width — never overflowing into a horizontal scrollbar) and <see cref="OverflowRecents"/> (the rest,
     /// reached through the "+N more" flyout so nothing becomes unreachable). Idempotent and flicker-free: each
     /// collection is only mutated when its slice actually differs.</summary>
     private void RebuildVisibleRecents()
@@ -1639,13 +1651,14 @@ public sealed partial class PlayerView : UserControl
         // and inset by its horizontal padding. 0 before first layout → VisibleCount falls back to its default.
         double viewport = VariationAScroll?.ViewportWidth ?? 0;
         double avail = viewport <= 0 ? 0 : Math.Min(RecentsShelfMaxWidth, viewport) - 2 * RecentsShelfPadding;
+        int first = Math.Min(1, Recents.Count);
         int want = OkPlayer.Core.RecentsShelf.VisibleCount(
-            avail, Recents.Count, RecentCardWidth, RecentCardSpacing);
+            avail, Recents.Count - first, RecentCardWidth, RecentCardSpacing);
 
-        SyncSlice(VisibleRecents, 0, want);
-        SyncSlice(OverflowRecents, want, Recents.Count);
+        SyncSlice(VisibleRecents, first, first + want);
+        SyncSlice(OverflowRecents, first + want, Recents.Count);
 
-        int more = Recents.Count - want;
+        int more = Recents.Count - first - want;
         MoreRecentsText.Text = more > 0 ? $"+{more} more" : string.Empty;
         MoreRecentsLink.Visibility = more > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -1669,7 +1682,7 @@ public sealed partial class PlayerView : UserControl
     private void OnRecentClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string path })
-            OpenMedia(path);
+            OpenFromHome(path);
     }
 
     private static string FormatRuntime(double seconds)
@@ -1735,8 +1748,8 @@ public sealed partial class PlayerView : UserControl
             const double minUsableLuma = 22; // below this a thumbnail reads as a black block — show the gradient
             foreach (var entry in Recents.ToList())
             {
-                if (Vm.HasMedia) // playback started — stop the background pass
-                    break;
+                if (!OkPlayer.Core.HomeLead.CanMakePicture(entry.Path, Vm.HasMedia ? _currentPath : null))
+                    continue;
                 var rec = _history.Get(entry.Path);
                 string poster = System.IO.Path.Combine(dir, PosterHash(entry.Path) + ".png");
                 if (IsYouTube(entry.Path))
@@ -1759,9 +1772,10 @@ public sealed partial class PlayerView : UserControl
                     continue;
                 }
 
-                if (!await _posterThumbs.OpenAsync(entry.Path))
-                    continue;
-                var (frame, frameLuma) = await PickRepresentativeFrameAsync(rec is { Duration: > 0 } ? rec.Duration : 0);
+                double duration = rec is { Duration: > 0 } ? rec.Duration : 0;
+                var (frame, frameLuma) = Vm.HasMedia ? await PickLoadedFilmFrameAsync(entry.Path, duration) : (null, -1);
+                if (frame is null && !Vm.HasMedia && await _posterThumbs.OpenAsync(entry.Path)) // also when it was closed meanwhile
+                    (frame, frameLuma) = await PickRepresentativeFrameAsync(_posterThumbs, duration);
                 if (frame is null)
                     continue; // nothing decoded (transient) — retry on a later pass, don't give up
                 if (frameLuma < minUsableLuma)
@@ -1775,7 +1789,9 @@ public sealed partial class PlayerView : UserControl
                 }
                 try { System.IO.File.Copy(frame, poster, overwrite: true); } catch { continue; }
                 _history.SetPoster(entry.Path, poster);
-                DispatcherQueue.TryEnqueue(() => entry.Poster = PosterImage.Load(poster));
+                // Home may have listed its items again while the frame was made.
+                DispatcherQueue.TryEnqueue(() =>
+                    (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
             }
         }
         catch { /* best effort */ }
@@ -1825,11 +1841,23 @@ public sealed partial class PlayerView : UserControl
         DispatcherQueue.TryEnqueue(() => entry.Poster = PosterImage.Load(posterPath));
     }
 
+    /// <summary>A poster frame of the loaded film, from the engine that makes its seek previews. Null when that
+    /// engine can't open it, or when another file took its place before the choice was made.</summary>
+    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickLoadedFilmFrameAsync(string path, double duration)
+    {
+        bool StillLoaded() => Vm.HasMedia && OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath);
+        if (!StillLoaded() || _thumbReady is not { } ready || !await ready || !StillLoaded())
+            return (null, -1);
+        var picked = await PickRepresentativeFrameAsync(_thumbs, duration, StillLoaded);
+        return StillLoaded() ? picked : (null, -1);
+    }
+
     /// <summary>Pick a non-black poster frame. A single fixed 20% grab often lands on a fade/dark scene (studio
     /// logos, dark openings) → a black poster; instead sample a few positions across the file and keep the
     /// brightest. Stops early once a clearly-lit frame is found. Falls back to the brightest sampled frame when
     /// the whole film is dark, and to a single fixed grab when the duration is unknown.</summary>
-    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickRepresentativeFrameAsync(double duration)
+    private async System.Threading.Tasks.Task<(string? Frame, double Luma)> PickRepresentativeFrameAsync(
+        ThumbnailService engine, double duration, Func<bool>? stillWanted = null)
     {
         const double litEnough = 48; // mean luma (0–255); a clearly-lit scene, well clear of black/fade frames
         // Sample widely — many films open dark and only brighten mid-reel, so cover 15%–82% of the runtime.
@@ -1838,8 +1866,10 @@ public sealed partial class PlayerView : UserControl
         double bestLuma = -1;
         foreach (double f in fractions)
         {
+            if (stillWanted?.Invoke() == false)
+                break;
             double when = duration > 0 ? Math.Max(3, duration * f) : 30;
-            string? frame = await _posterThumbs.GetThumbnailAsync(when);
+            string? frame = await engine.GetThumbnailAsync(when);
             if (frame is { } && System.IO.File.Exists(frame)
                 && await MeanLumaAsync(frame) is double luma && luma > bestLuma)
             {
@@ -1917,6 +1947,8 @@ public sealed partial class PlayerView : UserControl
         _history.Private = PrivateModeToggle.IsChecked;
         if (_history.Private)
             _scribeWindow?.CancelSending();
+        _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
+        _jellyfinWindow?.PrivateChanged();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
@@ -2738,23 +2770,33 @@ public sealed partial class PlayerView : UserControl
     private double? _pendingInitialResume; // explicit resume paired with _pendingInitialPath
     private int? _pendingInitialSub, _pendingInitialAudio; // launch-time track preselection paired with _pendingInitialPath
 
+    private readonly OkPlayer.Core.SubtitleDefaults _subtitleDefaults = new(App.Settings.Current);
+
+    /// <summary>After any setting was saved: write only the subtitle settings that changed, so that the size
+    /// chosen for the playing film survives the others.</summary>
+    public void ApplyChangedSubtitleDefaults()
+        => ApplySubtitleDefaults(_subtitleDefaults.Update(App.Settings.Current));
+
     /// <summary>Apply the user's default subtitle size/position (Settings -> Subtitles) to the engine. Live —
     /// safe to call any time; a no-op when no engine/file is up.</summary>
-    public void ApplySubtitleDefaults()
+    private void ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges changes)
     {
         try
         {
             if (Video.Engine is { } e)
             {
-                e.SetProperty("sub-scale", App.Settings.Current.SubtitleScale);
+                if (changes.HasFlag(OkPlayer.Core.SubtitleChanges.Size))
+                    e.SetProperty("sub-scale", App.Settings.Current.SubtitleScale);
                 // Appearance preset (Settings -> Subtitles -> STYLE): a fixed set of sub-* style options.
                 // Every preset writes the same options, so switching fully overrides the previous look.
                 // These style mpv's own text-sub renderer; ASS subs keep their embedded styling by design.
-                foreach (var (name, value) in OkPlayer.Core.SubtitleStyle.FromKey(App.Settings.Current.SubtitleStyle).Options)
-                    e.SetProperty(name, value);
+                if (changes.HasFlag(OkPlayer.Core.SubtitleChanges.Style))
+                    foreach (var (name, value) in OkPlayer.Core.SubtitleStyle.FromKey(App.Settings.Current.SubtitleStyle).Options)
+                        e.SetProperty(name, value);
                 // sub-pos is owned by the OSC-lift (it both positions and lifts subtitles); re-apply it for
                 // the current chrome state so a live position change keeps the lift consistent.
-                Vm.ApplySubtitlePosition(App.Settings.Current.SubtitlePosition, _chromeVisible ? ComputeOscLift() : 0);
+                if (changes.HasFlag(OkPlayer.Core.SubtitleChanges.Position))
+                    Vm.ApplySubtitlePosition(App.Settings.Current.SubtitlePosition, _chromeVisible ? ComputeOscLift() : 0);
             }
         }
         catch { /* setting a property never blocks startup/open */ }
@@ -2879,6 +2921,7 @@ public sealed partial class PlayerView : UserControl
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
@@ -2887,6 +2930,7 @@ public sealed partial class PlayerView : UserControl
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
             _loading = true;
+            _navigation.Opening(_keepPage);
             LoadingName.Text = DisplayNameFor(pathOrUrl);
             _loadWatchdog.Stop();
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
@@ -2910,7 +2954,7 @@ public sealed partial class PlayerView : UserControl
             _resumeAudioId = record?.AudioId;
             Vm.SetSpeed(App.Settings.Current.DefaultSpeed); // every file starts at the default speed, incl. 1x
                                                             // (so a manual speed change doesn't carry over)
-            ApplySubtitleDefaults(); // default sub size/position (Settings -> Subtitles)
+            ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges.All); // default sub size/position (Settings -> Subtitles)
             ApplyAudioDefaults();    // loudness normalization (Settings -> Audio)
             ApplyRememberedTracks(); // reselect the remembered sub/audio track (mpv honours sid/aid as the file loads)
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
@@ -3410,7 +3454,7 @@ public sealed partial class PlayerView : UserControl
         // failed open can't leave the cursor ahead of the Up-Next rows.
         if (_playlist?.PeekNext is string next)
         {
-            OpenMedia(next);
+            OpenFromPlaylist(next);
             Vm.Play(); // a hop from a played-out (keep-open paused) file must not inherit that pause
         }
     }
@@ -3420,7 +3464,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (_playlist?.PeekPrev is string prev)
         {
-            OpenMedia(prev);
+            OpenFromPlaylist(prev);
             Vm.Play();
         }
     }
@@ -3431,6 +3475,7 @@ public sealed partial class PlayerView : UserControl
         // opening another file) loaded a fresh file at position 0 — that stale event must neither skip a file
         // nor mark anything watched. A real EOF leaves position at (≈) duration.
         bool atRealEof = Vm.Duration > 0 && Vm.Position >= Vm.Duration - 1.0;
+        _jellyfin?.ReachedEnd(); // it asks the same about its own film
         if (atRealEof)
         {
             _reachedEnd = true;
@@ -3446,7 +3491,7 @@ public sealed partial class PlayerView : UserControl
             else
             {
                 ShowToast("Up next… " + System.IO.Path.GetFileNameWithoutExtension(next));
-                OpenMedia(next);
+                OpenFromPlaylist(next);
                 Vm.Play(); // the just-ended file left pause=yes (keep-open); play the next one through
             }
         }

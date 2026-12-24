@@ -535,10 +535,8 @@ mod tests {
     }
 
     fn write_fake_yt_dlp(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("yt-dlp");
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&script, body);
         script
     }
 

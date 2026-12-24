@@ -1,0 +1,143 @@
+using System.Text.Json;
+using OkPlayer.Core.Music;
+
+namespace OkPlayer.Tests.Music;
+
+public sealed class MusicFolderStoreTests : MusicFiles
+{
+    private bool _private;
+
+    private string StorePath => At("appdata/music-folders.json");
+
+    private MusicFolderStore Open() => new(StorePath, () => _private);
+
+    [Fact]
+    public void Folders_survive_a_restart_in_the_order_they_were_added()
+    {
+        var store = Open();
+        Assert.Empty(store.Folders);
+        Assert.Equal(MusicFolderEdit.Done, store.Add(At("Zoo")));
+        Assert.Equal(MusicFolderEdit.Done, store.Add(At("Абба")));
+
+        Assert.Equal([At("Zoo"), At("Абба")], Open().Folders);
+        using var json = JsonDocument.Parse(File.ReadAllText(StorePath));
+        Assert.Equal(2, json.RootElement.GetProperty("folders").GetArrayLength());
+        Assert.False(File.Exists(StorePath + ".tmp"));
+    }
+
+    [Fact]
+    public void A_folder_is_listed_once_however_it_is_written()
+    {
+        var store = Open();
+        store.Add(At("Music"));
+        Assert.Equal(MusicFolderEdit.Unchanged, store.Add(At("Music") + Path.DirectorySeparatorChar));
+        Assert.Equal(MusicFolderEdit.Unchanged, store.Add(Path.Combine(Root, "Other", "..", "Music")));
+        if (OperatingSystem.IsWindows())
+            Assert.Equal(MusicFolderEdit.Unchanged, store.Add(At("MUSIC")));
+        Assert.Equal([At("Music")], store.Folders);
+        Assert.Equal([At("Music")], Open().Folders);
+    }
+
+    [Fact]
+    public void Duplicates_and_nonsense_in_the_file_are_left_out()
+    {
+        Write("appdata/music-folders.json", JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            folders = new string?[] { At("A"), At("A") + Path.DirectorySeparatorChar, null, "", "relative", At("B") },
+        }));
+        Assert.Equal([At("A"), At("B")], Open().Folders);
+    }
+
+    [Fact]
+    public void Removing_forgets_only_that_folder()
+    {
+        var store = Open();
+        store.Add(At("A"));
+        store.Add(At("B"));
+        Assert.Equal(MusicFolderEdit.Done, store.Remove(At("A") + Path.DirectorySeparatorChar));
+        Assert.Equal(MusicFolderEdit.Unchanged, store.Remove(At("A")));
+        Assert.Equal([At("B")], Open().Folders);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("Music")]
+    [InlineData("../Music")]
+    public void Only_a_full_path_is_a_folder(string folder)
+    {
+        Assert.Equal(MusicFolderEdit.NotAFolder, Open().Add(folder));
+        Assert.False(File.Exists(StorePath));
+    }
+
+    [Fact]
+    public void A_private_session_uses_the_list_but_does_not_write()
+    {
+        Open().Add(At("A"));
+        byte[] before = File.ReadAllBytes(StorePath);
+        _private = true;
+        var store = Open();
+        Assert.True(store.ReadOnly);
+        Assert.Equal([At("A")], store.Folders);
+        Assert.Equal(MusicFolderEdit.Private, store.Add(At("B")));
+        Assert.Equal(MusicFolderEdit.Private, store.Remove(At("A")));
+        Assert.Equal([At("A")], store.Folders);
+        Assert.Equal(before, File.ReadAllBytes(StorePath));
+        Assert.Single(Directory.GetFiles(At("appdata")));
+
+        _private = false; // the same store, once the session is over
+        Assert.Equal(MusicFolderEdit.Done, store.Add(At("B")));
+        Assert.Equal([At("A"), At("B")], Open().Folders);
+    }
+
+    [Fact]
+    public void A_private_session_does_not_even_create_the_folder()
+    {
+        _private = true;
+        Open().Add(At("A"));
+        Assert.False(Directory.Exists(At("appdata")));
+    }
+
+    [Fact]
+    public void A_broken_file_is_kept_beside_the_new_list_and_touched_only_by_a_change()
+    {
+        Write("appdata/music-folders.json", "{ \"folders\": [\"C:"u8.ToArray());
+        _private = true;
+        Assert.Empty(Open().Folders);
+        Assert.Single(Directory.GetFiles(At("appdata")));
+
+        _private = false;
+        Assert.Equal(MusicFolderEdit.Done, Open().Add(At("A")));
+        Assert.Equal([At("A")], Open().Folders);
+        Assert.StartsWith("{ \"folders\": [\"C:", File.ReadAllText(StorePath + ".unreadable"));
+    }
+
+    [Fact]
+    public void A_change_that_cannot_be_written_changes_nothing()
+    {
+        var store = Open();
+        store.Add(At("A"));
+        Directory.CreateDirectory(StorePath + ".tmp"); // the place it writes to first is taken
+        Assert.Equal(MusicFolderEdit.NotSaved, store.Add(At("B")));
+        Assert.Equal(MusicFolderEdit.NotSaved, store.Remove(At("A")));
+        Assert.Equal([At("A")], store.Folders);
+        Assert.Equal([At("A")], Open().Folders);
+    }
+
+    [Fact]
+    public void A_list_that_is_locked_for_a_moment_is_not_replaced()
+    {
+        if (!OperatingSystem.IsWindows())
+            return; // elsewhere a lock does not keep readers out
+        Open().Add(At("A"));
+        MusicFolderStore store;
+        using (new FileStream(StorePath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            store = Open();
+            Assert.Empty(store.Folders);
+            Assert.Equal(MusicFolderEdit.NotSaved, store.Add(At("B")));
+        }
+        Assert.Equal(MusicFolderEdit.Done, store.Add(At("B"))); // reads what is there first
+        Assert.Equal([At("A"), At("B")], Open().Folders);
+    }
+}

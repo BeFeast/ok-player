@@ -130,6 +130,7 @@ ACTION_CONTROLS = {
     "karaoke-stems": ("karaoke_cancel_disabled", {"karaoke_stems:cancel_in_flight"}),
     "karaoke-vocal-blend": ("karaoke_blend_disabled", {"karaoke_blend:level_applied"}),
     "karaoke-service-settings": ("karaoke_service_test_disabled", {"karaoke_service:test_reports_states"}),
+    "remote-control-settings": ("remote_control_switch_disabled", {"remote_control:switch_starts_server"}),
     "karaoke-live-progress": ("karaoke_live_ws_refused", {"karaoke_live:progress_over_ws"}),
     "karaoke-history": ("karaoke_history_badge_hidden", {"karaoke_history:badge_shown"}),
     "ok-player-links": ("ok_player_link_validation_disabled", {"ok_player_links:reject_unsafe"}),
@@ -294,6 +295,7 @@ def read_scenario(path):
                "karaoke_service_open", "karaoke_service_blank", "karaoke_service_bad_url",
                "karaoke_service_unreachable", "karaoke_service_unauthorized", "karaoke_service_connected",
                "karaoke_service_remove_token",
+               "remote_control_open", "remote_control_enable", "remote_control_pair", "remote_control_remove",
                "karaoke_live_progress", "karaoke_live_cancel", "karaoke_live_ready", "karaoke_live_drop",
                "karaoke_history_ready", "karaoke_history_badge", "karaoke_history_open", "karaoke_history_stale",
                "karaoke_history_cache_miss",
@@ -394,7 +396,7 @@ def read_scenario(path):
                                            "lyrics_synced", "lyrics_plain", "lyrics_missing",
                                            "lyrics_loading", "lyrics_instrumental", "lyrics_not_found",
                                            "karaoke_progress", "karaoke_ready", "karaoke_failed",
-                                           "karaoke_service", "karaoke_blend", "karaoke_history",
+                                           "karaoke_service", "karaoke_blend", "karaoke_history", "remote_control",
                                            "integration_evidence", "integration_settings",
                                            "screenshot_evidence", "screenshot_settings",
                                            "subtitle_extended", "subtitle_search",
@@ -1895,6 +1897,10 @@ def http_fixture(video, enabled):
             thread.join()
 
 
+# The second part of a test build's number starts here; see generate-macos-info-plist.py.
+TEST_BUILD = 1_000_000
+
+
 @contextmanager
 def feedback_fixture(folder, appearance):
     requests = []
@@ -1919,7 +1925,12 @@ def feedback_fixture(folder, appearance):
                 assert parts["text"].decode() == f"OK Player verifier — {appearance}"
                 assert parts["kind"] == b"bug" and UUID(parts["install_id"].decode()).version == 4
                 meta = json.loads(parts["meta"])
-                assert set(meta) == {"version", "build", "source", "os", "os_version", "arch", "channel"}
+                fields = {"version", "build", "source", "os", "os_version", "arch", "channel"}
+                # Every build but one of main is a test build and says what it is made of.
+                if int(meta["build"].partition(".")[2]) >= TEST_BUILD:
+                    fields.add("test_build")
+                    assert meta["test_build"].strip()
+                assert set(meta) == fields
                 assert meta["os"] == "macOS" and meta["arch"] == "aarch64" and len(meta["source"]) == 40
                 assert json.loads(parts["log"])["playback"] == "paused"
                 assert parts["screenshot"].startswith(b"\x89PNG\r\n\x1a\n")

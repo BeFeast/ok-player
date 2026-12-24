@@ -215,6 +215,7 @@ extension PlayerApp: PlayerCommandResponder, NSMenuItemValidation {
             self.commands.invalidate()
             self.prepareScenes()
             if self.system.isStarted { self.system.refreshTransport() }
+            self.remote.publish()
         }
         commands.connect(
             session: { [weak self, weak client] command in

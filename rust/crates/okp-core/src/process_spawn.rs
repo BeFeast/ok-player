@@ -61,15 +61,13 @@ fn is_busy(error: &io::Error) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::fs::{self, OpenOptions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::fs::OpenOptions;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
 
     fn script(dir: &Path) -> PathBuf {
         let path = dir.join("busy-script");
-        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&path, "#!/bin/sh\nexit 0\n");
         path
     }
 

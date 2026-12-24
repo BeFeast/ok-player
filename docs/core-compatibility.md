@@ -533,6 +533,10 @@ cover the Windows reader/writer and legacy-settings upgrade.
 - **`integration.restore_uri_scheme_default` is Linux-only.** It remembers that turning
   `ok-player://` link handling back on should make OK Player the scheme's default handler again
   (#850). It is absent unless set, and a migrated Windows document leaves it absent.
+- **`remote_control` is read by Linux so far.** `enabled` (absent means off) and `name` (absent
+  means the computer's own name) belong to the server for paired phones
+  (`docs/remote-protocol.md`). Paired phones are not settings: they live beside the document in
+  `remote/phones.json`, which only its owner can read.
 
 ### Video adjustment parity ledger
 
@@ -636,8 +640,12 @@ point, duration or track id (the ABI reads them as "none"), an enum value outsid
 
 The other types in `OkPlayer.Core.Ffi` bind the rest of the default `okp-ffi` surface the same way:
 library navigation, update intervals, feedback, the playlist library and preview, Jellyfin, and the
-reference film. The Windows app only loads the library at startup and logs its ABI version or why it is
-not usable. The `live-mpv` exports have no C# binding.
+reference film. The Windows app loads the library at startup and logs its ABI version or why it is
+not usable. Its Jellyfin window uses the Jellyfin binding to sign in and browse. To play,
+it hands its own libmpv engine to `okp_jellyfin_add_stream_protocol`, which adds the core's `okpjellyfin://`
+stream protocol. The caller passes the address of `mpv_stream_cb_add_ro`, so `okp-ffi` still loads without
+libmpv; with a library that lacks the export the app browses but does not play. The `live-mpv` exports have
+no C# binding.
 
 - **Sentinels are `Option`/enums, never magic values.** The convention noted for `Playlist`,
   `ChapterMath`, and the rest carries through: "no active media"/"unknown" are `Option`

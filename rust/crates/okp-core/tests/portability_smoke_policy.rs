@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
+use okp_test_fixtures::write_executable;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -163,13 +163,6 @@ fn policy_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .join("scripts/linux-bundled-mpv-runtime-policy.sh")
-}
-
-fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("runner should be written");
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
 }
 
 const INFRA_THEN_PASS: &str = r#"#!/usr/bin/env bash

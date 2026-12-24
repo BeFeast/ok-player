@@ -1,0 +1,111 @@
+using System;
+using System.IO;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using OkPlayer.App.Services;
+using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Jellyfin;
+using OkPlayer.Mpv;
+
+namespace OkPlayer.App.Views;
+
+/// <summary>Jellyfin: the account, its window, and playing what the viewer picks there.</summary>
+public sealed partial class PlayerView
+{
+    private MpvContext? _jellyfinEngine; // the engine that has the okpjellyfin:// protocol
+
+    /// <summary>
+    /// Whether the engine can open the <c>okpjellyfin://</c> location a Play request returns. Its bytes come from
+    /// the shared core through a libmpv stream protocol, which the first question adds to the engine. False
+    /// without an engine, or with an okp-ffi that is missing or too old: then no stream is asked for.
+    /// </summary>
+    private bool EngineOpensJellyfin()
+    {
+        if (Video.Engine is not { } engine)
+            return false;
+        if (engine == _jellyfinEngine)
+            return true;
+        string? problem = null;
+        if (!engine.AddStreamProtocol((mpv, add) => JellyfinStreamProtocol.TryAdd(mpv, add, out problem)))
+        {
+            Log.Warn($"jellyfin: the engine cannot play streams ({problem ?? "it is closed"})");
+            return false;
+        }
+        _jellyfinEngine = engine;
+        return true;
+    }
+
+    // The account outlives its window: closing the session would stop what is playing from it.
+    private JellyfinService? _jellyfin;
+    private JellyfinWindow? _jellyfinWindow;
+
+    /// <summary>How long closing the player may wait for the last place in a film, as on macOS.</summary>
+    private static readonly TimeSpan JellyfinCloseLimit = TimeSpan.FromSeconds(4);
+
+    private JellyfinService Jellyfin => _jellyfin ??= new JellyfinService(
+        () => new CoreJellyfinTransport(),
+        new JellyfinSessionFile(AppFolder(Environment.SpecialFolder.LocalApplicationData)),
+        () => _history.Private, Log.Step,
+        new JellyfinHistoryPlace( // next to history.json
+            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.Current.HistoryRetentionDays));
+
+    private static string AppFolder(Environment.SpecialFolder folder) =>
+        Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");
+
+    private void OnJellyfinClick(object sender, RoutedEventArgs e)
+    {
+        if (_jellyfinWindow is null)
+        {
+            var window = new JellyfinWindow(Jellyfin, EngineOpensJellyfin);
+            window.PlayRequested += PlayJellyfin;
+            window.Closed += (_, _) => _jellyfinWindow = null;
+            _jellyfinWindow = window;
+        }
+        _jellyfinWindow.Activate();
+    }
+
+    private void PlayJellyfin(JellyfinPlayback playback)
+    {
+        OpenMedia(playback.Stream);
+        if (_currentPath != playback.Stream)
+            return; // it did not open, and the viewer has been told
+        LoadingName.Text = playback.Title; // instead of the location
+        Vm.ApplyNfoTitle(playback.Title);
+        if (playback.Start > 0 && App.Settings.Current.ResumePlayback)
+            _explicitResume = playback.Start; // the core has decided: no second opinion near the start or the end
+        _jellyfin?.Watch(playback);
+    }
+
+    private void OnHistoryCleared() // on the UI thread: Settings asks for it
+    {
+        _ = Jellyfin.ClearViewingAsync().ContinueWith(
+            task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
+            TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    /// <summary>Something for the account to do that nobody waits for. It keeps its own notice for the window.</summary>
+    private async Task RunJellyfinAsync(Func<JellyfinService, Task> action)
+    {
+        if (_jellyfin is not { } jellyfin)
+            return;
+        try
+        {
+            await action(jellyfin);
+        }
+        catch (OperationCanceledException)
+        {
+            // Something newer took over.
+        }
+        catch (JellyfinException e)
+        {
+            Log.Warn($"jellyfin: {e.Kind}");
+        }
+    }
+
+    private void CloseJellyfin()
+    {
+        _jellyfinWindow?.Close();
+        _jellyfin?.Shutdown(JellyfinCloseLimit);
+        _jellyfin = null;
+    }
+}

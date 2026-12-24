@@ -1,0 +1,59 @@
+namespace OkPlayer.Core;
+
+/// <summary>What fills the player window.</summary>
+public enum PlayerPage { Home, History, Loading, Video }
+
+/// <summary>Which page the window shows. Home and History can be opened over loaded media, which plays on;
+/// <see cref="CanReturn"/> then offers the way back. Knows nothing of the engine, so no step here can pause,
+/// seek or close anything.</summary>
+public sealed class HomeNavigation
+{
+    /// <summary>History, rather than Home, is the page beside the video.</summary>
+    public bool HistoryOpen { get; private set; }
+
+    /// <summary>The user went to Home or History while media was loaded.</summary>
+    public bool Away { get; private set; }
+
+    public PlayerPage Page(bool hasMedia, bool loading)
+    {
+        if ((hasMedia || loading) && !Away)
+            return hasMedia ? PlayerPage.Video : PlayerPage.Loading;
+        return HistoryOpen ? PlayerPage.History : PlayerPage.Home;
+    }
+
+    /// <summary>Whether to offer the way back: there is media, and it is not what the window shows.</summary>
+    public bool CanReturn(bool hasMedia, bool loading) => Away && (hasMedia || loading);
+
+    /// <param name="active">Media is loaded or loading.</param>
+    public void ShowHome(bool active)
+    {
+        HistoryOpen = false;
+        Away = active;
+    }
+
+    /// <param name="active">Media is loaded or loading.</param>
+    public void ShowHistory(bool active)
+    {
+        HistoryOpen = true;
+        Away = active;
+    }
+
+    /// <summary>Back from History to Home; loaded media stays in the background.</summary>
+    public void CloseHistory() => HistoryOpen = false;
+
+    public void ReturnToVideo()
+    {
+        HistoryOpen = false;
+        Away = false;
+    }
+
+    /// <summary>Media is being opened. Something the user chose takes over the window;
+    /// <paramref name="keepPage"/> is for the next item of the playlist, which must not pull them off Home.</summary>
+    public void Opening(bool keepPage) => Away &= keepPage;
+
+    /// <summary>The media is ready. Unless the user is away, it replaces History, so closing it leads Home.</summary>
+    public void Loaded() => HistoryOpen &= Away;
+
+    /// <summary>The media was closed or failed to load.</summary>
+    public void Closed() => Away = false;
+}

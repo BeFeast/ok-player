@@ -1,0 +1,440 @@
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using OkPlayer.Core.Ffi;
+
+namespace OkPlayer.Core.Jellyfin;
+
+/// <summary>
+/// The app's Jellyfin account: sign-in, the saved sign-in, and requests to the shared core, one at a time. Call it
+/// from the UI thread; the requests themselves run elsewhere. An action throws a <see cref="JellyfinException"/>
+/// with a message for the viewer, or an <see cref="OperationCanceledException"/> when the account or the private
+/// session changed under it.
+/// </summary>
+/// <param name="connect">Opens a session of the core.</param>
+/// <param name="isPrivate">Whether a private session is on. It neither reads nor changes the saved sign-in, and
+/// the core asks the server for no viewing data.</param>
+/// <param name="log">Takes one line about what happened, without addresses, names or titles.</param>
+/// <param name="history">Where to keep what was watched, or null to keep nothing.</param>
+public sealed partial class JellyfinService(
+    Func<IJellyfinTransport> connect, IJellyfinSessionStore store, Func<bool> isPrivate, Action<string> log,
+    JellyfinHistoryPlace? history = null) : IDisposable
+{
+    internal const string StillSaved = " Your sign-in is still saved.";
+
+    private sealed class Session(IJellyfinTransport transport)
+    {
+        public readonly IJellyfinTransport Transport = transport;
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public string? User;
+        public bool SignedIn;  // the server knows this session
+        public bool Private;   // the policy the core applies now
+        public bool Saved;     // the sign-in on disk is this one
+    }
+
+    private volatile Session? _session;
+    private bool _ready;
+
+    /// <summary>The account or its libraries changed: everything listed before is void.</summary>
+    public event Action? Changed;
+
+    /// <summary>The name of the signed-in account, or null.</summary>
+    public string? User => _ready ? _session?.User : null;
+
+    public IReadOnlyList<JellyfinEntry> Libraries { get; private set; } = [];
+
+    /// <summary>Something the viewer should know: why the account is gone, or what a sign-in left undone.</summary>
+    public string? Notice { get; private set; }
+
+    public void DismissNotice() => Notice = null;
+
+    /// <summary>The last logout that still talks to the server.</summary>
+    internal Task Retiring { get; private set; } = Task.CompletedTask;
+
+    /// <summary>Why Jellyfin cannot be used at all, or null.</summary>
+    public string? CoreProblem()
+    {
+        if (_session is not null)
+            return null;
+        try
+        {
+            connect().Dispose();
+            return null;
+        }
+        catch (OkpCoreException e)
+        {
+            return Unavailable(e).Message;
+        }
+    }
+
+    /// <summary>Sign in with a password. A sign-in saved before is replaced, also when this one is not kept.</summary>
+    public async Task SignInAsync(string server, string username, string password, bool remember)
+    {
+        (server, username) = (server.Trim(), username.Trim());
+        if (server.Length == 0)
+            throw new JellyfinException(JellyfinFailureKind.InvalidInput, "Enter the address of your Jellyfin server.");
+        if (username.Length == 0)
+            throw new JellyfinException(JellyfinFailureKind.InvalidInput, "Enter your Jellyfin username.");
+        if (IsRemoteHttp(server))
+            throw new JellyfinException(JellyfinFailureKind.InvalidInput,
+                "Use an https:// address. OK Player does not send a password over an unencrypted connection.");
+
+        Session session = await OpenAsync(JellyfinRequests.Login(server, username, password), saved: false);
+        if (!isPrivate())
+            await RememberAsync(session, remember);
+    }
+
+    /// <summary>Use the saved sign-in. False when there is none, or in a private session.</summary>
+    public async Task<bool> RestoreAsync()
+    {
+        if (isPrivate() || _session is not null)
+            return false;
+        if (await Task.Run(store.Load) is not { } saved || isPrivate() || _session is not null)
+            return false;
+        try
+        {
+            await OpenAsync(JellyfinRequests.Restore(saved), saved: true);
+            return true;
+        }
+        catch (JellyfinException e) when (e.Kind is JellyfinFailureKind.Failed or JellyfinFailureKind.ServerChanged)
+        {
+            throw new JellyfinException(e.Kind, e.Message + StillSaved);
+        }
+    }
+
+    /// <summary>Forget the account here at once and end the session on the server in the background.</summary>
+    public async Task SignOutAsync()
+    {
+        bool forget = _session is { Saved: true } || !isPrivate();
+        Notice = null;
+        Close(logout: true);
+        log("jellyfin: signed out");
+        if (forget && !await Task.Run(store.Forget))
+            throw new JellyfinException(JellyfinFailureKind.Failed,
+                "Signed out, but the saved sign-in could not be deleted from this computer.");
+    }
+
+    /// <summary>Read the libraries again.</summary>
+    public async Task RefreshAsync()
+    {
+        if (_watching is not null) // the core would lose track of the film
+            throw new JellyfinException(JellyfinFailureKind.Failed, "Library refresh is available after playback finishes.");
+        await ApplyPolicyAsync(Current());
+    }
+
+    /// <summary>The private session was switched on or off.</summary>
+    public async Task PrivateChangedAsync()
+    {
+        if (isPrivate())
+            ForgetViewing(); // at once, whatever the server is doing
+        ViewingChanged?.Invoke();
+        if (_ready && _session is { } session && session.Private != isPrivate())
+            await ApplyPolicyAsync(session);
+    }
+
+    public async Task<IReadOnlyList<JellyfinVideo>> ContinueWatchingAsync() =>
+        (await AskAsync(JellyfinRequests.Resume, JellyfinContract.Default.JellyfinItemsReply)).Items;
+
+    public async Task<IReadOnlyList<JellyfinVideo>> RecentAsync() =>
+        (await AskAsync(JellyfinRequests.Recent, JellyfinContract.Default.JellyfinItemsReply)).Items;
+
+    public async Task<IReadOnlyList<JellyfinVideo>> SearchAsync(string query) =>
+        (await AskAsync(JellyfinRequests.Search(query), JellyfinContract.Default.JellyfinItemsReply)).Items;
+
+    /// <summary>One page of a folder. An offset other than 0 has to be the one the page before gave.</summary>
+    /// <param name="root">The library the folder was reached through.</param>
+    public async Task<(IReadOnlyList<JellyfinEntry> Entries, long? Next)> ChildrenAsync(string root, string parent, long offset)
+    {
+        try
+        {
+            var page = await AskAsync(
+                JellyfinRequests.Children(root, parent, offset), JellyfinContract.Default.JellyfinChildrenReply);
+            return (page.Entries, page.NextOffset);
+        }
+        catch (JellyfinException e) when (e.Kind == JellyfinFailureKind.AccessDenied)
+        {
+            // The core has withdrawn every folder: ask for the libraries again. That ends the watching of a film,
+            // so it waits for one that plays.
+            if (_watching is null)
+                await ApplyPolicyAsync(Current());
+            else
+                _policyDue = true;
+            throw;
+        }
+    }
+
+    /// <summary>Posters as JPEG by id. One that is missing is left out.</summary>
+    public async Task<IReadOnlyDictionary<string, byte[]>> ArtworksAsync(IReadOnlyCollection<string> ids) =>
+        (await AskAsync(JellyfinRequests.Artworks(ids), JellyfinContract.Default.JellyfinImagesReply)).Images;
+
+    /// <summary>Ask for the original file of a listed video.</summary>
+    /// <param name="version">One of the editions an earlier answer offered.</param>
+    public async Task<JellyfinPlayResult> PlayAsync(JellyfinVideo video, string? version = null)
+    {
+        var reply = await AskAsync(
+            JellyfinRequests.Play(video.Id, version), JellyfinContract.Default.JellyfinPlayReply);
+        if (reply.Versions is { Count: > 0 } versions)
+            return new JellyfinPlayResult(null, versions);
+        if (!JellyfinPlayback.IsStream(reply.Stream))
+            throw Unreadable();
+        // The position of the title fits only a title with a single edition. The core knows the file itself.
+        return new JellyfinPlayResult(
+            new JellyfinPlayback(reply.Stream!, video.Title, reply.ResumeAt ?? (reply.CanResume ? video.Position : 0)), []);
+    }
+
+    /// <summary>End the session on this computer without waiting. The server keeps the sign-in. The app closes with
+    /// <see cref="Shutdown"/>, which does not lose the place in a film.</summary>
+    public void Dispose()
+    {
+        Session? session = _session;
+        (_session, _ready, Libraries, _viewing, _watching, _last) = (null, false, [], null, null, null);
+        session?.Transport.Dispose();
+    }
+
+    private async Task<Session> OpenAsync(string request, bool saved)
+    {
+        Close(logout: true);
+        Notice = null;
+        Session session;
+        try
+        {
+            session = new Session(connect()) { Saved = saved };
+        }
+        catch (OkpCoreException e)
+        {
+            throw Unavailable(e);
+        }
+        _session = session;
+        try
+        {
+            var reply = await SendAsync(session, request);
+            session.SignedIn = true;
+            session.User = Decode(reply, JellyfinContract.Default.JellyfinUserReply).User;
+            await ApplyPolicyAsync(session);
+            log(saved ? "jellyfin: saved sign-in restored" : "jellyfin: signed in");
+            return session;
+        }
+        catch (Exception e)
+        {
+            log($"jellyfin: sign-in failed ({(e as JellyfinException)?.Kind.ToString() ?? e.GetType().Name})");
+            if (_session == session)
+                Close(logout: !saved);
+            throw;
+        }
+    }
+
+    private async Task ApplyPolicyAsync(Session session)
+    {
+        StopWatching(); // the core starts over
+        (_viewing, _policyDue) = (null, false);
+        try
+        {
+            JellyfinLibrariesReply reply;
+            do
+            {
+                session.Private = isPrivate();
+                _retentionDays = history?.RetentionDays() ?? 0;
+                reply = Decode(await SendAsync(session,
+                        JellyfinRequests.Visibility(session.Private, history?.Directory, _retentionDays)),
+                    JellyfinContract.Default.JellyfinLibrariesReply);
+            }
+            while (session.Private != isPrivate()); // switched while the server was answering
+            Libraries = reply.Libraries;
+            _viewing = new Viewing(reply.Viewing, reply.Viewing && reply.Writable, reply.Sync, reply.RevokePending);
+            _ready = true;
+        }
+        catch (JellyfinException e) when (_session == session && _ready)
+        {
+            // Without a policy the core shows nothing. The sign-in itself is still good.
+            Notice = session.Saved ? e.Message + StillSaved : e.Message;
+            Close(logout: !session.Saved);
+            throw;
+        }
+        Changed?.Invoke();
+    }
+
+    private async Task RememberAsync(Session session, bool remember)
+    {
+        bool forgotten = await Task.Run(store.Forget);
+        if (!remember)
+        {
+            if (!forgotten)
+                Notice = "An older saved sign-in could not be deleted from this computer.";
+            return;
+        }
+        bool saved = false;
+        try
+        {
+            var reply = Decode(await SendAsync(session, JellyfinRequests.Credential),
+                JellyfinContract.Default.JellyfinCredentialReply);
+            if (isPrivate())
+                return;
+            saved = await Task.Run(() => store.Save(new JellyfinSavedSession(reply.Server, reply.Credential)));
+        }
+        catch (JellyfinException e) when (e.Kind != JellyfinFailureKind.Expired)
+        {
+            // Signed in all the same.
+        }
+        if (saved && _session != session)
+        {
+            await Task.Run(store.Forget); // signed out while the file was written
+            throw new OperationCanceledException();
+        }
+        session.Saved = saved;
+        if (!saved)
+            Notice = "Signed in for this session only. The sign-in could not be saved.";
+    }
+
+    private Session Current() => _ready && _session is { } session
+        ? session
+        : throw new JellyfinException(JellyfinFailureKind.Expired, "Sign in to Jellyfin first.");
+
+    private async Task<T> AskAsync<T>(string request, JsonTypeInfo<T> type)
+    {
+        Session session = Current();
+        if (session.Private != isPrivate())
+        {
+            await ApplyPolicyAsync(session);
+            throw new OperationCanceledException(); // what the caller refers to is gone
+        }
+        return Decode(await SendAsync(session, request), type);
+    }
+
+    /// <summary>Do the work on another thread when the requests before it are done. It needs no other thread to get
+    /// its turn, so the UI thread may wait for it.</summary>
+    private static Task<T> InTurn<T>(Session session, Func<T> work)
+    {
+        Task turn = session.Gate.WaitAsync(); // here and not below, so that requests keep the order of the calls
+        return Task.Run(async () =>
+        {
+            await turn;
+            try
+            {
+                return work();
+            }
+            finally
+            {
+                session.Gate.Release();
+            }
+        });
+    }
+
+    private async Task<JellyfinReply> SendAsync(Session session, string request)
+    {
+        var reply = await ExchangeAsync(session, request);
+        if (reply.Error is { } error)
+        {
+            bool denied = reply.Body.TryGetProperty("accessDenied", out var flag) && flag.ValueKind == JsonValueKind.True;
+            throw new JellyfinException(
+                denied ? JellyfinFailureKind.AccessDenied
+                : reply.ServerChanged ? JellyfinFailureKind.ServerChanged
+                : JellyfinFailureKind.Failed, error);
+        }
+        return reply;
+    }
+
+    /// <summary>The reply may hold an error. An expired sign-in does not get that far.</summary>
+    private async Task<JellyfinReply> ExchangeAsync(Session session, string request)
+    {
+        JellyfinReply reply;
+        try
+        {
+            reply = await InTurn(session, () =>
+            {
+                RequireCurrent(session);
+                return session.Transport.Request(request);
+            });
+        }
+        catch (OkpCoreException e)
+        {
+            RequireCurrent(session);
+            throw e.Failure == OkpCoreFailure.InvalidResponse ? Unreadable() : Unavailable(e);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            RequireCurrent(session);
+            log($"jellyfin: request failed ({e.GetType().Name})"); // its message may quote the request
+            throw Unreadable();
+        }
+        RequireCurrent(session);
+        if (reply.Expired)
+            throw await ExpireAsync(session, reply);
+        return reply;
+    }
+
+    private async Task<JellyfinException> ExpireAsync(Session session, JellyfinReply reply)
+    {
+        bool forget = session.Saved && !isPrivate();
+        Notice = forget
+            ? "Your saved Jellyfin sign-in has expired. Sign in again."
+            : reply.Error ?? "Sign in to Jellyfin again.";
+        var expired = new JellyfinException(JellyfinFailureKind.Expired, Notice);
+        Close(logout: false);
+        if (forget)
+            await Task.Run(store.Forget);
+        return expired;
+    }
+
+    private void RequireCurrent(Session session)
+    {
+        if (_session != session)
+            throw new OperationCanceledException();
+    }
+
+    /// <summary>Leave the session. A request still running finishes first, on its own.</summary>
+    private void Close(bool logout)
+    {
+        if (_session is not { } session)
+            return;
+        StopWatching(); // goes out before the logout
+        bool listed = _ready;
+        (_session, _ready, Libraries, _viewing) = (null, false, [], null);
+        Retiring = InTurn(session, () =>
+        {
+            try
+            {
+                if (logout && session.SignedIn)
+                    session.Transport.Request(JellyfinRequests.Logout);
+            }
+            catch (Exception e)
+            {
+                log($"jellyfin: logout failed ({e.GetType().Name})");
+            }
+            finally
+            {
+                session.Transport.Dispose();
+            }
+            return true;
+        });
+        if (listed)
+            Changed?.Invoke();
+    }
+
+    private static T Decode<T>(JellyfinReply reply, JsonTypeInfo<T> type)
+    {
+        try
+        {
+            return reply.Body.Deserialize(type) ?? throw Unreadable();
+        }
+        catch (JsonException)
+        {
+            throw Unreadable();
+        }
+    }
+
+    private static JellyfinException Unreadable() =>
+        new(JellyfinFailureKind.Failed, "Jellyfin gave an answer OK Player does not understand.");
+
+    private JellyfinException Unavailable(OkpCoreException e)
+    {
+        log($"jellyfin: the shared core cannot be used ({e.Failure})");
+        return new JellyfinException(JellyfinFailureKind.CoreUnavailable, e.Failure == OkpCoreFailure.LibraryMissing
+            ? $"Jellyfin needs {OkpCore.LibraryFileName}, which is missing. Reinstall OK Player."
+            : $"Jellyfin needs {OkpCore.LibraryFileName}, which does not work here. Reinstall OK Player.");
+    }
+
+    /// <summary>Plain HTTP to another computer. The core refuses it too, but advises Quick Connect, which this app
+    /// does not have.</summary>
+    private static bool IsRemoteHttp(string server) =>
+        server.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+        && !(Uri.TryCreate(server, UriKind.Absolute, out var uri) && uri.IsLoopback);
+}

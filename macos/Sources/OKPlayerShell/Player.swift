@@ -104,6 +104,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var companionSpaceMonitor: Any?
     /// The registry commands of the menu bar and the window keys (Menu/).
     let commands = PlayerCommands()
+    /// The server for paired phones (Remote/). Off until Settings turns it on.
+    let remote = RemoteControl()
+    /// The picture Now Playing shows for the open item.
+    var remoteItemArtwork: (source: MediaSource, image: CGImage)?
+    /// What a phone chose, until it plays.
+    var phoneStart: MediaSource?
+    /// Off in tests, which never put a window on screen.
+    var remotePresentsWindows = true
     lazy var settings = PlayerSettings(updateDefaults: verification == nil && !smoke ? .standard : nil)
     var feedback: FeedbackPanel?
     var openURLPanel: OpenURLPanel?
@@ -421,6 +429,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             music.artworkLoader = MusicArtworkLoader(posters: history.posters, audioExtensions: formats.audio)
         }
         settings.jellyfinLibrary = jellyfinLibrary
+        settings.remoteControl = remote
         settings.onClearHistory = { [weak self] in
             self?.history.requestClearHistory(from: self?.settings.window)
         }
@@ -495,6 +504,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.upNext.panel.showArtwork(image, for: source)
                 self?.osc.showArtwork(image, for: source)
                 self?.browser.chrome.updateArtwork(image, for: source)
+                self?.remoteItemArtwork = source.flatMap { source in image.map { (source, $0) } }
+                self?.remote.publish()
             }
             system.artworkLoader = { [weak self] request in
                 guard let posters = self?.history.posters else { return nil }
@@ -653,6 +664,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let handle = client.handle { video.videoLayer.attach(session: handle) }
         connectPlayerCommands(client)
         updateWelcome(client.store.snapshot)
+        connectRemoteControl(sessionConfig)
         if !SessionConfig.isPreview { PlayerUpdates.confirmStartup() }
         if let error = ProcessInfo.processInfo.environment["OKP_UPDATE_RESTART_ERROR"] {
             settings.updates.relaunchFailed(error)
@@ -714,14 +726,17 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Open `source`; `resumeFrom` `nil` leaves the start position to the session's
     /// resume rule. The status layer shows it loading, or the session's failure card.
-    func play(_ source: MediaSource, resumeFrom: Double? = nil) {
-        guard let client else { return }
+    /// Returns the session's answer.
+    @discardableResult
+    func play(_ source: MediaSource, resumeFrom: Double? = nil) -> DispatchResult? {
+        guard let client else { return nil }
         let single = source.kind == .local && navigation.section != nil
         let result = client.dispatch(single ? .playlist(action: .openTitle(source: source, resumeFrom: resumeFrom)) :
                                          .open(source: source, resumeFrom: resumeFrom))
         statusLayer.opened(result)
-        if case .rejected = result { return }
+        if case .rejected = result { return result }
         showOpening(OpenNotice.displayName(for: source))
+        return result
     }
     /// A History or Continue watching reopen: like `play`, except that the session
     /// plays a URL from its saved replay when one is valid (only this reopen does, as
@@ -893,6 +908,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The session reported a batch; the store already holds the new state.
     func sessionChanged(_ batch: EventBatch) {
         guard !shuttingDown, let client else { return }
+        remote.setPrivateSession(client.store.privateSession)
+        defer {
+            startPhoneChoice()
+            remote.sessionChanged(batch)
+        }
         if client.store.snapshot.source != nil || client.store.privateSession { queueRestorePending = false }
         jellyfinLibrary.musicSession.primaryChanged(client.store.snapshot)
         if jellyfinLibrary.musicTrack != nil, client.store.snapshot.status == .playing,
@@ -1014,6 +1034,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if batch.events.contains(.shutdown) { fail("The playback engine stopped"); return }
         statusLayer.sessionChanged(shown)
         let snapshot = client.store.snapshot
+        browser.chrome.youTube?.observe(snapshot)
         if HistoryIntegration.shouldCloseAtEOF(snapshot, scanning: playlist.state.scanning, errorShown: errorShown) {
             if advanceServerQueue(snapshot) { return }
             jellyfinLibrary.offerNextEpisode(for: snapshot)
@@ -1090,6 +1111,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
+        remote.shutDown()
         statusLayer.query = nil
         statusLayer.refresh()
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)

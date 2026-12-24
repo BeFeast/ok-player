@@ -59,6 +59,8 @@ pub struct Settings {
     pub integration: IntegrationSettings,
     #[serde(default, skip_serializing_if = "LyricsSettings::is_empty")]
     pub lyrics: LyricsSettings,
+    #[serde(default, skip_serializing_if = "RemoteControlSettings::is_empty")]
+    pub remote_control: RemoteControlSettings,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             online_video: OnlineVideoSettings::default(),
             integration: IntegrationSettings::default(),
             lyrics: LyricsSettings::default(),
+            remote_control: RemoteControlSettings::default(),
         }
     }
 }
@@ -752,6 +755,7 @@ impl WindowsSettings {
             online_video: OnlineVideoSettings::default(),
             integration: IntegrationSettings::default(),
             lyrics: LyricsSettings::default(),
+            remote_control: RemoteControlSettings::default(),
         }
     }
 }
@@ -782,6 +786,22 @@ impl LyricsSettings {
             && self.karaoke_service_url.is_none()
             && self.karaoke_service_token.is_none()
             && self.karaoke_vocal_level.is_none()
+    }
+}
+
+/// Control from a paired phone ([`crate::remote`]). Off until the user turns it on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteControlSettings {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    /// The name phones show for this player; absent means the computer's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl RemoteControlSettings {
+    fn is_empty(&self) -> bool {
+        !self.enabled && self.name.is_none()
     }
 }
 

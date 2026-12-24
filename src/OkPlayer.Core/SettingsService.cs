@@ -23,6 +23,7 @@ public sealed class AppSettings
     /// <summary>The stored <see cref="AccentSource"/> value for the app's own palette. The id predates the
     /// current palette; it is kept so existing settings files and the shared settings schema still read it.</summary>
     public const string BrandAccentSource = "OkTeal";
+    public string? HistoryLayout { get; set; }         // "List" | "Grid" (see HistoryLayouts); null until the user picks one
 
     // Playback (design band 9)
     public bool ResumePlayback { get; set; } = true;     // resume from the last position on open
@@ -251,6 +252,7 @@ public sealed class SettingsService
         settings.LightPalette = ReadString(appearance, "light_palette");
         settings.DarkPalette = ReadString(appearance, "dark_palette");
         settings.AccentSource = ReadString(appearance, "accent_source") ?? settings.AccentSource;
+        settings.HistoryLayout = ReadString(appearance, "history_layout");
         settings.AutoCheckUpdates = ReadBool(updates, "auto_check") ?? settings.AutoCheckUpdates;
         settings.Keybindings = ReadString(advanced, "keybindings") ?? "";
         settings.HistoryRetentionDays =
@@ -296,6 +298,7 @@ public sealed class SettingsService
         SetOptional(appearance, "light_palette", settings.LightPalette);
         SetOptional(appearance, "dark_palette", settings.DarkPalette);
         appearance["accent_source"] = settings.AccentSource;
+        SetOptional(appearance, "history_layout", settings.HistoryLayout);
         updates["auto_check"] = settings.AutoCheckUpdates;
         updates["channel"] = ReadString(updates, "channel") == "candidate" ? "candidate" : "public";
         SetOptional(

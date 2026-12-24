@@ -1034,15 +1034,13 @@ fn a_gif_from_deep_inside_a_playlist_stays_small() {
     fs::write(tmp.path().join("hls_playlist.m3u8"), playlist).unwrap();
     // macOS has no such limit; there the test only checks the result.
     let limited = tmp.path().join("limited-ffmpeg");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &limited,
         format!(
             "#!/bin/sh\nulimit -v 3000000 2>/dev/null\nMALLOC_ARENA_MAX=2 exec '{}' \"$@\"\n",
             ffmpeg.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&limited, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let (base, _) = serve(tmp.path(), None);
     let (session, engine) = play_page(&tmp, &playlist_page(&base, "hls_playlist"));

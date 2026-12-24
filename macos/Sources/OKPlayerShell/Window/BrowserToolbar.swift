@@ -13,7 +13,7 @@ enum VideoNavigation {
 struct BrowserToolbar: View {
     static let height: CGFloat = 52
     /// Below this width the destinations fold into one menu.
-    static let tabsWidth: CGFloat = 860
+    static let tabsWidth: CGFloat = 950
 
     let model: BrowserChrome
     @AppStorage(Riviera.key) private var themed = false
@@ -30,7 +30,7 @@ struct BrowserToolbar: View {
             // The return button, the Private chip and the pin take their room
             // from the destinations and the search field.
             let room = width - extras
-            let wide = width >= Self.tabsWidth && room >= 660
+            let wide = width >= Self.tabsWidth && room >= 750
             let tabs = wide && !model.nowPlaying
             // The smallest window holds every control only with tighter gaps.
             let gap: CGFloat = width < 500 && extras >= 188 ? 4 : 10
@@ -40,7 +40,7 @@ struct BrowserToolbar: View {
                         .padding(.leading, model.fullscreen ? 0 : 8)
                 }
                 if tabs {
-                    destinations(showsSources: width >= 1080 && room >= 1045).padding(.leading, showsBack ? 6 : 18)
+                    destinations(showsSources: width >= 1170 && room >= 1135).padding(.leading, showsBack ? 6 : 18)
                 } else {
                     BrowserSourceMenu(chrome: model, selection: model.destination,
                                       collections: BrowserShortcut.allCases.flatMap(model.shortcutRoots),
@@ -62,7 +62,7 @@ struct BrowserToolbar: View {
                         .historyBounds("browser.pin", action: model.togglePin)
                 }
                 HStack(spacing: gap) {
-                    search(field: width >= 980 && room >= 830)
+                    search(field: width >= 1070 && room >= 920)
                     menu
                     if overVideo { icon("Close Media", "xmark", model.close) }
                 }
@@ -118,9 +118,10 @@ struct BrowserToolbar: View {
         let root = model.destination == .jellyfin ? model.library?.folders.first?.node : nil
         let shortcuts = BrowserShortcut.allCases.map { ($0, model.shortcutRoots($0)) }.filter { !$0.1.isEmpty }
         let shortcut = shortcuts.first { item in item.1.contains { $0 === root } }?.0
-        let library = model.selected == .library && shortcut == nil
+        let library = model.selected == .library && shortcut == nil && model.destination != .youtube
         return HStack(spacing: 24) {
             tab("Home", id: "home", active: model.destination == .home) { model.navigate(to: .home) }
+            tab("YouTube", id: "youtube", active: model.destination == .youtube) { model.navigate(to: .youtube) }
             ForEach(shortcuts, id: \.0) { kind, roots in
                 collection(kind, roots: roots, active: shortcut == kind)
             }

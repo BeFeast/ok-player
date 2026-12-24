@@ -1,0 +1,575 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
+using OkPlayer.Core.Jellyfin;
+
+namespace OkPlayer.Tests.Jellyfin;
+
+/// <summary>What the shared core is told about a film that plays, and when it is told nothing.</summary>
+public sealed class JellyfinViewingTests : IDisposable
+{
+    private const double Length = 7200;
+    private static readonly JellyfinPlayback Film = new(FakeJellyfin.Stream, "Half seen", 0);
+    private static readonly JellyfinPlayback Other = new("okpjellyfin://other/Jellyfin.mkv", "Other", 0);
+    private static readonly TimeSpan Soon = TimeSpan.FromSeconds(10);
+
+    private readonly string _directory = Directory.CreateTempSubdirectory("okp-viewing").FullName;
+    private readonly JellyfinFixture _app;
+    private int _retention;
+    private FakeJellyfin Core => _app.Core;
+    private JellyfinService Service => _app.Service;
+
+    public JellyfinViewingTests()
+    {
+        _app = new JellyfinFixture(new JellyfinHistoryPlace(_directory, () => _retention));
+        Core["visibility"] = request => Policy(viewing: request.TryGetProperty("viewing", out _));
+    }
+
+    public void Dispose()
+    {
+        _app.Dispose();
+        Directory.Delete(_directory, recursive: true);
+    }
+
+    private static string Policy(bool viewing = true, bool writable = true, bool sync = false, bool pending = false) =>
+        JsonSerializer.Serialize(new { libraries = Array.Empty<object>(), viewing, writable, sync, revokePending = pending });
+
+    private sealed record Told(string Stream, double Position, bool Playing, bool Stopped, bool Finished);
+
+    private IReadOnlyList<Told> Observed => [.. Core.Requests("observe").Select(r => new Told(
+        r.GetProperty("stream").GetString()!, r.GetProperty("position").GetDouble(), r.GetProperty("playing").GetBoolean(),
+        r.GetProperty("stopped").GetBoolean(), r.GetProperty("finished").GetBoolean()))];
+
+    private static async Task Until(Func<bool> done)
+    {
+        for (var clock = Stopwatch.StartNew(); !done(); await Task.Delay(5))
+            Assert.True(clock.Elapsed < Soon, "It did not happen in time.");
+    }
+
+    /// <summary>Signed in, with a film at this place that the core knows about.</summary>
+    private async Task WatchAsync(double position = 600)
+    {
+        await _app.SignInAsync();
+        Service.Watch(Film);
+        Service.Observe(position, Length, playing: true);
+        await Until(() => Observed.Count == 1);
+    }
+
+    /// <summary>Holds the answer to an action until <see cref="Release"/>, like a server that does not reply.</summary>
+    private sealed class Stuck : IDisposable
+    {
+        private readonly ManualResetEventSlim _arrived = new(), _release = new();
+
+        public Stuck(FakeJellyfin core, string action, string answer) => core[action] = _ =>
+        {
+            _arrived.Set();
+            _release.Wait(TimeSpan.FromSeconds(30));
+            return answer;
+        };
+
+        public Task Arrived => Task.Run(() => Assert.True(_arrived.Wait(Soon)));
+
+        public void Release() => _release.Set();
+
+        public void Dispose() => Release();
+    }
+
+    // ---- 1. the place is kept and used ----
+
+    [Fact]
+    public async Task The_core_is_told_the_position_a_pause_and_the_end_of_watching()
+    {
+        await WatchAsync(600);
+        Service.SetPlaying(false);
+        await Until(() => Observed.Count == 2);
+        Service.SetPlaying(true);
+        await Until(() => Observed.Count == 3);
+        Service.Observe(612.5, Length, playing: true);
+        Service.StopWatching();
+        await Until(() => Observed.Count == 4);
+
+        Assert.Equal(
+            [new(Film.Stream, 600, true, false, false), new(Film.Stream, 600, false, false, false),
+             new(Film.Stream, 600, true, false, false), new(Film.Stream, 612.5, false, true, false)], Observed);
+        Assert.All(Core.Requests("observe"), r => Assert.Equal(Length, r.GetProperty("duration").GetDouble()));
+    }
+
+    [Fact]
+    public async Task The_core_gets_the_folder_and_the_retention_of_the_history()
+    {
+        _retention = 30;
+        await _app.SignInAsync();
+        var viewing = Core.Requests("visibility")[0].GetProperty("viewing");
+        Assert.Equal(_directory, viewing.GetProperty("directory").GetString());
+        Assert.Equal(30, viewing.GetProperty("retention_days").GetInt32());
+
+        await Service.RetentionChangedAsync(); // another setting changed
+        Assert.Empty(Core.Requests("retainviewing"));
+        _retention = 7;
+        await Service.RetentionChangedAsync();
+        Assert.Equal(7, Core.Requests("retainviewing").Single().GetProperty("days").GetInt32());
+    }
+
+    [Fact]
+    public async Task Playback_starts_at_the_place_the_core_kept()
+    {
+        await _app.SignInAsync();
+        var video = new JellyfinVideo("a1", "Half seen", "Movie", Position: 600);
+
+        Core["play"] = _ => $$"""{"stream":"{{FakeJellyfin.Stream}}","canResume":true,"resumeAt":905.5}""";
+        Assert.Equal(905.5, (await Service.PlayAsync(video)).Playback!.Start);
+        Core["play"] = _ => $$"""{"stream":"{{FakeJellyfin.Stream}}","canResume":true,"resumeAt":0.0}""";
+        Assert.Equal(0, (await Service.PlayAsync(video)).Playback!.Start); // seen to the end here since
+    }
+
+    [Fact]
+    public async Task Home_offers_the_kept_place_and_follows_a_stopped_film()
+    {
+        using var browser = new JellyfinBrowser(Service, () => true);
+        double Place() => browser.Current.Sections.Single(s => s.Title == "Continue watching").Entries.Single().Video!.Position;
+        await _app.SignInAsync();
+        await browser.Background;
+        Assert.Equal(900, Place()); // the server says 600
+
+        Core["history"] = _ => FakeJellyfin.Home([FakeJellyfin.Video("a1", "Half seen", position: 1200)], []);
+        Service.Watch(Film);
+        Service.Observe(1200, Length, playing: true);
+        Service.StopWatching();
+        await Until(() => Core.Requests("history").Count == 2);
+        await browser.Background;
+        Assert.Equal(1200, Place());
+    }
+
+    [Fact]
+    public async Task Every_frame_may_be_observed_but_the_core_is_not_asked_every_time()
+    {
+        await WatchAsync(600);
+        var clock = Stopwatch.StartNew();
+        for (int i = 0; i < 60; i++)
+        {
+            Service.Observe(600 + i / 25.0, Length, playing: true);
+            await Task.Delay(5); // long enough for an answer
+        }
+        Service.StopWatching();
+        await Until(() => Observed.Any(told => told.Stopped));
+
+        Assert.InRange(Observed.Count, 2, 3 + (int)clock.Elapsed.TotalSeconds); // 1 a second, not 60
+        Assert.Equal(600 + 59 / 25.0, Observed[^1].Position);
+    }
+
+    [Theory]
+    [InlineData(double.NaN, 7200)]
+    [InlineData(-1, 7200)]
+    [InlineData(5, 0)]
+    [InlineData(5, double.PositiveInfinity)]
+    public async Task A_playhead_that_is_not_known_yet_is_not_a_place(double position, double length)
+    {
+        await _app.SignInAsync();
+        Service.Watch(Film);
+        Service.Observe(position, length, playing: true);
+        Service.StopWatching();
+        await Service.RecentAsync(); // everything before it was sent
+
+        Assert.Empty(Observed);
+    }
+
+    [Fact]
+    public async Task Refreshing_the_libraries_does_not_drop_the_film()
+    {
+        await WatchAsync();
+        var error = await Assert.ThrowsAsync<JellyfinException>(Service.RefreshAsync);
+        Assert.Contains("after playback finishes", error.Message);
+
+        Core["children"] = _ => FakeJellyfin.Error("No access.", more: ""","accessDenied":true""");
+        await Assert.ThrowsAsync<JellyfinException>(() => Service.ChildrenAsync("r", "p", 0));
+        Assert.Single(Core.Requests("visibility")); // a new policy makes the core forget the film
+        Service.StopWatching();
+        await Until(() => Core.Requests("visibility").Count == 2);
+        Assert.Equal(["children", "observe", "visibility"], Core.Actions.TakeLast(3));
+    }
+
+    [Fact]
+    public async Task Clearing_the_history_clears_the_places_too()
+    {
+        string file = Path.Combine(_directory, "jellyfin-viewing-v1-abc.json");
+        string other = Path.Combine(_directory, "history.json");
+        File.WriteAllText(file, "{}");
+        File.WriteAllText(other, "{}");
+        await Service.ClearViewingAsync(); // nobody is signed in: the core has no file open
+        Assert.False(File.Exists(file));
+        Assert.True(File.Exists(other));
+
+        await WatchAsync();
+        await Service.ClearViewingAsync();
+        Service.Observe(700, Length, playing: true);
+        Service.StopWatching(); // the film that was playing leaves nothing either
+        await Service.RecentAsync();
+        Assert.Single(Core.Requests("clearviewing"));
+        Assert.Single(Observed);
+    }
+
+    // ---- 2. telling the server ----
+
+    [Fact]
+    public async Task Sharing_is_off_until_the_viewer_allows_it()
+    {
+        Assert.False(Service.CanChangeSync);
+        await _app.SignInAsync();
+        Assert.False(Service.SyncEnabled);
+        Assert.True(Service.CanChangeSync);
+        Assert.Equal("Saved to OK Player history. Jellyfin progress sharing is off.", Service.ReportingSummary);
+        await Service.SetSyncAsync(false, Service.ConsentScope); // nothing to change
+        await Service.SetSyncAsync(true, new object());          // an answer for another account
+        Assert.Empty(Core.Requests("consent"));
+
+        await Service.SetSyncAsync(true, Service.ConsentScope);
+
+        Assert.True(Service.SyncEnabled);
+        Assert.Equal("Sync on · Only verified single editions can update Jellyfin.", Service.ReportingSummary);
+        Assert.True(Core.Requests("consent").Single().GetProperty("enabled").GetBoolean());
+        Assert.Empty(Core.Cancelled);
+    }
+
+    [Fact]
+    public async Task Switching_off_stops_reports_without_waiting_for_the_server()
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await WatchAsync();
+        using var stuck = new Stuck(Core, "observe", """{"saved":true}""");
+        Service.StopWatching(); // the report is on its way
+        await stuck.Arrived;
+        int asked = Core.Actions.Count;
+
+        var off = Service.SetSyncAsync(false, Service.ConsentScope);
+
+        Assert.Equal([asked], Core.Cancelled); // before any further request
+        Assert.False(Service.SyncEnabled);
+        Assert.False(off.IsCompleted);
+        stuck.Release();
+        await off.WaitAsync(Soon);
+        Assert.False(Service.SyncEnabled);
+        Assert.False(Core.Requests("consent").Single().GetProperty("enabled").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(""","sync":false,"revokePending":true""")]
+    [InlineData("")]
+    public async Task Switching_off_that_cannot_be_saved_is_said_and_can_be_repeated(string more)
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        Core["consent"] = _ => FakeJellyfin.Error("Could not save.", more: more);
+
+        await Assert.ThrowsAsync<JellyfinException>(() => Service.SetSyncAsync(false, Service.ConsentScope));
+
+        Assert.True(Service.RevokePending);
+        Assert.False(Service.SyncEnabled);
+        Assert.StartsWith("Sharing is paused. Retry saving before quitting", Service.ReportingSummary);
+        await Service.SetSyncAsync(true, Service.ConsentScope); // not before the refusal is saved
+        Assert.Single(Core.Requests("consent"));
+        Core["consent"] = _ => """{"sync":false}""";
+        await Service.SetSyncAsync(false, Service.ConsentScope);
+        Assert.False(Service.RevokePending);
+        Assert.True(Service.CanChangeSync);
+    }
+
+    [Theory]
+    [InlineData(false, false, "Direct Play · Progress sharing unavailable for this profile.")]
+    [InlineData(true, false, "Could not save viewing history for this profile.")]
+    public async Task A_history_that_cannot_be_kept_is_explained(bool viewing, bool writable, string summary)
+    {
+        Core["visibility"] = _ => Policy(viewing, writable, sync: true);
+        await _app.SignInAsync();
+        Service.Watch(Film);
+        Service.Observe(600, Length, playing: true);
+        Service.StopWatching();
+        await Service.RecentAsync();
+
+        Assert.Equal(summary, Service.ReportingSummary);
+        Assert.False(Service.SyncEnabled || Service.CanChangeSync);
+        Assert.Empty(Observed);
+    }
+
+    [Fact]
+    public async Task A_report_the_server_did_not_get_is_said()
+    {
+        await WatchAsync();
+        Core["observe"] = _ => """{"saved":true,"reported":false}""";
+        Service.StopWatching();
+        await Until(() => Service.Notice is not null);
+        Assert.Equal("The Jellyfin edition or progress changed. Your local position is saved.", Service.Notice);
+    }
+
+    [Fact]
+    public async Task A_place_that_cannot_be_saved_is_said_once()
+    {
+        await _app.SignInAsync();
+        Core["observe"] = _ => FakeJellyfin.Error("Could not save this profile’s Jellyfin history or preference.");
+        Service.Watch(Film);
+        Service.Observe(600, Length, playing: true);
+        await Until(() => Service.Notice is not null);
+        Service.Observe(601, Length, playing: false); // the core has let go of the stream
+        await Service.RecentAsync();
+
+        Assert.StartsWith("Could not save", Service.Notice);
+        Assert.Single(Observed);
+    }
+
+    // ---- 3. private session ----
+
+    [Fact]
+    public async Task A_private_session_keeps_nothing()
+    {
+        _app.Private = true;
+        await _app.SignInAsync();
+        Assert.False(Core.Requests("visibility")[0].TryGetProperty("viewing", out _));
+        Service.Watch(Film);
+        Service.Observe(600, Length, playing: true);
+        Service.StopWatching();
+        await Service.RecentAsync();
+
+        Assert.Empty(Observed);
+        Assert.False(Service.CanChangeSync);
+        Assert.Equal("Private Session · No history or progress is saved.", Service.ReportingSummary);
+        Assert.Null(await Service.HomeAsync());
+    }
+
+    [Fact]
+    public async Task A_private_session_switched_on_in_the_middle_of_a_film_drops_it_at_once()
+    {
+        Core["visibility"] = request => Policy(viewing: request.TryGetProperty("viewing", out _), sync: true);
+        await WatchAsync(600);
+        using var stuck = new Stuck(Core, "recent", FakeJellyfin.Items());
+        var recent = Service.RecentAsync();
+        await stuck.Arrived;
+        Service.SetPlaying(false); // waits for its turn
+        int asked = Core.Actions.Count;
+
+        _app.Private = true;
+        var changed = Service.PrivateChangedAsync();
+        Assert.Equal([asked], Core.Cancelled);
+        _app.Private = false; // even when it was on for a moment only
+        Service.Observe(700, Length, playing: true);
+        Service.StopWatching();
+        stuck.Release();
+        await recent;
+        await changed;
+        await Service.RecentAsync();
+
+        Assert.Equal([new(Film.Stream, 600, true, false, false)], Observed);
+    }
+
+    [Fact]
+    public async Task Whatever_is_still_waiting_when_the_private_session_starts_is_not_saved()
+    {
+        await WatchAsync(600);
+        using var stuck = new Stuck(Core, "recent", FakeJellyfin.Items());
+        var recent = Service.RecentAsync();
+        await stuck.Arrived;
+        Service.StopWatching();
+        _app.Private = true; // and nobody has told the service yet
+        stuck.Release();
+        await recent;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(Service.RecentAsync);
+
+        Assert.Single(Observed);
+    }
+
+    // ---- 4. the last place ----
+
+    [Fact]
+    public async Task Another_film_does_not_lose_the_place_in_the_first()
+    {
+        await WatchAsync(600);
+        Service.Observe(640, Length, playing: true);
+        Service.Watch(Other);
+        Service.Observe(5, 100, playing: true);
+        await Until(() => Observed.Count == 3);
+
+        Assert.Equal([new(Film.Stream, 640, false, true, false), new(Other.Stream, 5, true, false, false)], Observed.Skip(1));
+    }
+
+    [Fact]
+    public async Task Signing_out_saves_the_place_before_the_logout()
+    {
+        await WatchAsync(600);
+        Service.Observe(640, Length, playing: true);
+        await Service.SignOutAsync();
+        await Service.Retiring;
+
+        Assert.Equal(["observe", "logout"], Core.Actions.TakeLast(2));
+        Assert.Equal(new(Film.Stream, 640, false, true, false), Observed[^1]);
+    }
+
+    /// <summary>Runs on one thread, as the window does, and that thread is blocked while the app closes.</summary>
+    [Fact]
+    public async Task Closing_the_app_saves_the_place_although_the_ui_thread_waits()
+    {
+        await Ui.RunAsync(async () =>
+        {
+            await _app.SignInAsync();
+            Service.Watch(Film);
+            Service.Observe(600, Length, playing: true);
+            Core["recent"] = _ =>
+            {
+                Thread.Sleep(100);
+                return FakeJellyfin.Items();
+            };
+            var recent = Service.RecentAsync(); // its answer would come back to this thread
+            Service.Observe(640, Length, playing: true);
+            var clock = Stopwatch.StartNew();
+            Service.Shutdown(TimeSpan.FromSeconds(8));
+
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(4), "It waited for the UI thread.");
+            Assert.Equal(new(Film.Stream, 640, false, true, false), Observed[^1]);
+            Assert.Equal(1, Core.Closed);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recent);
+        });
+    }
+
+    [Fact]
+    public async Task Closing_the_app_does_not_wait_for_a_dead_server()
+    {
+        await WatchAsync(600);
+        using var stuck = new Stuck(Core, "observe", """{"saved":true}""");
+        var clock = Stopwatch.StartNew();
+        await Task.Run(() => Service.Shutdown(TimeSpan.FromMilliseconds(300))).WaitAsync(Soon);
+
+        Assert.InRange(clock.Elapsed.TotalSeconds, 0.25, 5);
+        Assert.True(Observed[^1].Stopped); // the core has it
+        Assert.Contains("jellyfin: closed without waiting for the server", _app.Log);
+    }
+
+    // ---- 5. only the end is the end ----
+
+    [Fact]
+    public async Task A_film_that_ran_to_its_end_is_finished()
+    {
+        await WatchAsync(600);
+        Service.Observe(Length - 0.4, Length, playing: true);
+        Service.ReachedEnd();
+        Service.Observe(Length, Length, playing: false); // the last frame stays on screen
+        Service.StopWatching();
+        await Service.RecentAsync();
+
+        Assert.Equal(new(Film.Stream, Length, false, true, true), Observed[^1]);
+        Assert.Single(Observed, told => told.Stopped);
+    }
+
+    [Fact]
+    public async Task A_stream_that_breaks_off_is_not_finished()
+    {
+        await WatchAsync(3600);
+        Service.ReachedEnd(); // libmpv says so when the connection is gone
+        Service.StopWatching();
+        await Until(() => Observed.Count == 2);
+        Assert.Equal(new(Film.Stream, 3600, false, true, false), Observed[^1]);
+    }
+
+    [Fact]
+    public async Task A_decoder_error_with_the_end_right_behind_it_is_not_finished()
+    {
+        await WatchAsync(Length - 0.4);
+        Service.StopWatching(); // the load failed
+        Service.ReachedEnd();
+        await Service.RecentAsync();
+        Assert.Equal(new(Film.Stream, Length - 0.4, false, true, false), Observed[^1]);
+        Assert.DoesNotContain(Observed, told => told.Finished);
+    }
+
+    [Fact]
+    public async Task A_film_that_never_started_leaves_nothing()
+    {
+        await _app.SignInAsync();
+        Service.Watch(Film);
+        Service.StopWatching();
+        Service.ReachedEnd();
+        await Service.RecentAsync();
+        Assert.Empty(Observed);
+    }
+
+    // ---- 6. the window stays responsive ----
+
+    [Fact]
+    public async Task No_request_runs_on_the_ui_thread_or_makes_it_wait()
+    {
+        await Ui.RunAsync(async () =>
+        {
+            int ui = Environment.CurrentManagedThreadId;
+            var threads = new ConcurrentBag<int>();
+            string Slow(string answer)
+            {
+                threads.Add(Environment.CurrentManagedThreadId);
+                Thread.Sleep(150);
+                return answer;
+            }
+            Core["observe"] = _ => Slow("""{"saved":true}""");
+            Core["consent"] = _ => Slow("""{"sync":true}""");
+            await _app.SignInAsync();
+            var clock = Stopwatch.StartNew();
+            Service.Watch(Film);
+            Service.Observe(600, Length, playing: true);
+            Service.SetPlaying(false);
+            var consent = Service.SetSyncAsync(true, Service.ConsentScope);
+            Service.StopWatching();
+            Assert.True(clock.ElapsedMilliseconds < 140, $"The calls took {clock.ElapsedMilliseconds} ms.");
+            await consent;
+            await Service.RecentAsync();
+
+            Assert.Equal(3, threads.Count);
+            Assert.DoesNotContain(ui, threads);
+        });
+    }
+
+    [Fact]
+    public async Task Neither_the_log_nor_a_notice_names_the_stream()
+    {
+        await _app.SignInAsync();
+        Core["observe"] = _ => throw new IOException(FakeJellyfin.Stream);
+        Service.Watch(Film);
+        Service.Observe(600, Length, playing: true);
+        await Until(() => Service.Notice is not null);
+
+        Assert.Equal("Could not save your place in this film.", Service.Notice);
+        Assert.Contains("jellyfin: the place was not saved (IOException)", _app.Log);
+        Assert.All(FakeJellyfin.Secrets, secret => Assert.DoesNotContain(_app.Log, line => line.Contains(secret)));
+    }
+
+    /// <summary>One thread that runs everything posted to it, like the thread of a window.</summary>
+    private sealed class Ui : SynchronizationContext
+    {
+        private readonly BlockingCollection<(SendOrPostCallback, object?)> _queue = [];
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            try
+            {
+                _queue.Add((d, state));
+            }
+            catch (InvalidOperationException)
+            {
+                // The test is over, perhaps because it failed. The window is gone and nobody listens.
+            }
+        }
+
+        public static Task RunAsync(Func<Task> action)
+        {
+            var done = new TaskCompletionSource();
+            var thread = new Thread(() =>
+            {
+                var ui = new Ui();
+                SetSynchronizationContext(ui);
+                Task task = action();
+                task.ContinueWith(_ => ui._queue.CompleteAdding(), TaskScheduler.Default);
+                foreach (var (callback, state) in ui._queue.GetConsumingEnumerable())
+                    callback(state);
+                if (task.IsFaulted)
+                    done.SetException(task.Exception!.InnerExceptions);
+                else
+                    done.SetResult();
+            }) { IsBackground = true };
+            thread.Start();
+            return done.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+    }
+}

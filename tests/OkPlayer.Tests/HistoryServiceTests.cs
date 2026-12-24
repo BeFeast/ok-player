@@ -262,6 +262,18 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
+    public void Clear_says_so_even_when_this_list_is_empty()
+    {
+        var h = new HistoryService(path: null);
+        int cleared = 0;
+        h.Cleared += () => cleared++;
+
+        Assert.Equal(0, h.Clear());
+
+        Assert.Equal(1, cleared); // places kept elsewhere may still have to go
+    }
+
+    [Fact]
     public void Clear_WipesEverything_AndReturnsCount()
     {
         var h = New();

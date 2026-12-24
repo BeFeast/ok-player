@@ -4,7 +4,6 @@
 
 use super::*;
 use okp_core::url_resolver::UrlResolverMode;
-use std::os::unix::fs::PermissionsExt;
 
 const PAGE: &str = "https://music.youtube.com/playlist?list=PLfixture";
 const WATCH: &str = "https://www.youtube.com/watch?v=fixture0009";
@@ -25,7 +24,7 @@ fn player(root: &Path) -> Rc<RefCell<PlayerState>> {
         .as_secs()
         + 6 * 60 * 60;
     let base = format!("http://127.0.0.1:9/videoplayback?expire={expire}");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &executable,
         format!(
             r#"#!/bin/sh
@@ -38,9 +37,7 @@ case "$*" in
 esac
 "#
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut state = PlayerState {
         mpv: Some(Mpv::new().unwrap()),
         history: history::HistoryStore::open_test(root.join("history.json")),
@@ -311,7 +308,7 @@ fn poll_url_resolution_handles_take_refused_without_refcell_panic() {
         .as_secs()
         + 6 * 60 * 60;
     let executable = root.path().join("yt-dlp");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &executable,
         format!(
             r#"#!/bin/sh
@@ -320,9 +317,7 @@ printf '%s\n' "$*" >> calls
 printf '%s\n' '{{"title":"Song","duration":600,"url":"http://127.0.0.1:{port}/video?expire={expire}"}}'
 "#
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let mut state = PlayerState {
         mpv: Some(Mpv::new().unwrap()),
@@ -398,8 +393,7 @@ fn system_mode_guest_metadata_and_post_refusal_recovery_work_through_poll_url_re
         let deno =
             okp_core::managed_tools::ManagedTool::new(root.path(), deno_spec).executable_path();
         fs::create_dir_all(deno.parent().unwrap()).unwrap();
-        fs::write(&deno, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&deno, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&deno, "#!/bin/sh\nexit 0\n");
         fs::write(
             root.path().join("tools").join("deno").join("state.json"),
             r#"{"checked_at":4102444800}"#,
@@ -412,7 +406,7 @@ fn system_mode_guest_metadata_and_post_refusal_recovery_work_through_poll_url_re
         .as_secs()
         + 6 * 60 * 60;
     let flag = root.path().join("botwall");
-    fs::write(
+    okp_test_fixtures::write_executable(
         &managed,
         format!(
             r#"#!/bin/sh
@@ -427,9 +421,7 @@ printf '%s\n' '{{"title":"Full Title","duration":600,"url":"http://127.0.0.1:{po
 "#,
             dir = root.path().display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&managed, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let guest_stream = okp_core::url_resolver::ResolvedUrlStream {
         original_url: WATCH.to_owned(),

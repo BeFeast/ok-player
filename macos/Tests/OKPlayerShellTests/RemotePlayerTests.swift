@@ -1,0 +1,305 @@
+import AppKit
+import XCTest
+@testable import OKPlayerShell
+
+final class RemoteHostStateTests: XCTestCase {
+    private let film = MediaSource(kind: .local, location: "/m/film.mkv")
+
+    func testTheStateFollowsTheSnapshot() {
+        var snapshot = SessionSnapshot(status: .paused, source: film, timePos: 12.5, duration: 90, volume: 60)
+        var state = RemoteHostState(snapshot: snapshot, display: .clear, title: "film.mkv")
+        XCTAssertEqual(state, RemoteHostState(status: .paused, title: "film.mkv", media: "/m/film.mkv", position: 12.5,
+                                              duration: 90, volume: 60, canSeek: true))
+        snapshot.duration = nil
+        snapshot.timePos = .nan
+        state = RemoteHostState(snapshot: snapshot, display: .clear, title: "film.mkv")
+        XCTAssertEqual(state.position, 0)
+        XCTAssertNil(state.duration)
+        XCTAssertFalse(state.canSeek)
+        state = RemoteHostState(snapshot: SessionSnapshot(), display: .clear, title: "old")
+        XCTAssertEqual(state.status, .idle)
+        XCTAssertNil(state.title)
+    }
+
+    func testBothKindsOfMuteAndABoostStayWithinTheContract() {
+        func volume(_ level: Double?, mute: Bool = false) -> (Double, Bool) {
+            let state = RemoteHostState(snapshot: SessionSnapshot(status: .playing, source: film, volume: level, mute: mute),
+                                        display: .clear, title: nil)
+            return (state.volume, state.muted)
+        }
+        XCTAssertTrue(volume(0) == (0, true), "muting is a level of zero")
+        XCTAssertTrue(volume(40, mute: true) == (40, true))
+        XCTAssertTrue(volume(130) == (100, false))
+        XCTAssertTrue(volume(nil) == (100, false))
+    }
+
+    func testAFailureIsOneSentenceWithoutAnAddress() {
+        func state(_ message: String) -> RemoteHostState {
+            let card = FailureCard(kind: FailureKind.allCases[0], title: "Failed", message: message, detail: "", source: film,
+                                   actions: [])
+            return RemoteHostState(snapshot: SessionSnapshot(status: .ended, source: film), display: .failure(card), title: nil)
+        }
+        XCTAssertEqual(state("The file is gone.\nMore").message, "The file is gone.")
+        XCTAssertEqual(state("The file is gone.").status, .error)
+        XCTAssertEqual(state("Could not open https://example.com/?token=1").message, RemoteControl.openFailure)
+        XCTAssertEqual(state("").message, RemoteControl.openFailure)
+    }
+
+    func testEventsOfThisVersionDecodeAndOthersAreSkipped() throws {
+        let json = #"""
+        [{"command":{"action":"skip","value":-10.0}},{"command":{"action":"mute","value":true}},{"later":{}},
+         {"play":{"id":"r","title":"Film","media":{"source":"jellyfin","item":"x","position":30.0},"resume":true}},
+         {"show_pairing":{"pairing_id":"p","client_name":"Phone","code":"012345","expires_in":60}},
+         {"hide_pairing":{"pairing_id":"p"}}]
+        """#
+        let entries = try SessionJSON.makeDecoder().decode([RemoteEvent.Entry].self, from: Data(json.utf8))
+        XCTAssertEqual(entries.compactMap(\.event), [
+            .command(.skip(-10)), .command(.mute(true)),
+            .play(PhonePlay(id: "r", title: "Film", media: .init(source: .jellyfin, item: "x", position: 30), resume: true)),
+            .showPairing(PairingPrompt(pairingId: "p", clientName: "Phone", code: "012345", expiresIn: 60)),
+            .hidePairing("p"),
+        ])
+    }
+}
+
+/// A phone's choice through the library's own play path, over scripted server replies.
+final class JellyfinPhonePlayTests: XCTestCase {
+    private static let row = JellyfinTitle(id: "film", title: "Film", kind: "Movie", series: nil, overview: nil, year: 2025,
+                                           season: nil, episode: nil, duration: 90, position: 30, progress: 0.3, artwork: false)
+    private var requests: [[String: Any]] = []
+    private var answer: ([String: Any]) -> JellyfinReply = { _ in JellyfinReply() }
+    private var opened: (source: MediaSource, start: Double)?
+    private var failure: String?
+    private lazy var library = JellyfinLibrary { [unowned self] request, reply in
+        requests.append(request)
+        switch request["action"] as? String {
+        case "login": reply(JellyfinReply(user: "Viewer"))
+        case "visibility": reply(JellyfinReply(viewing: true, writable: true))
+        case "row": reply(JellyfinReply(items: [Self.row]))
+        case "play": reply(answer(request))
+        default: reply(JellyfinReply())
+        }
+    }
+
+    private func choose(fromStart: Bool = false, wanted: @escaping () -> Bool = { true }) {
+        library.playChosen("film", position: 30, fromStart: fromStart, wanted: wanted, failed: { self.failure = $0 }) {
+            self.opened = ($0, $1)
+        }
+    }
+
+    private var plays: [[String: Any]] { requests.filter { $0["action"] as? String == "play" } }
+
+    func testAChosenFilmOpensWithItsTitleWhereItStopped() {
+        choose()
+        XCTAssertEqual(failure, "Sign in to Jellyfin on the player.")
+        failure = nil
+        library.connect(password: "fixture")
+        answer = { _ in JellyfinReply(stream: "okpjellyfin://1/Film.mkv", canResume: true) }
+        choose()
+        XCTAssertEqual(opened?.start, 30)
+        XCTAssertEqual(library.playbackTitle(for: opened?.source), Self.row, "the title and history of a click")
+        choose(fromStart: true)
+        XCTAssertEqual(opened?.start, 0)
+        XCTAssertNil(failure)
+    }
+
+    func testSeveralVersionsPlayTheFirstOne() throws {
+        library.connect(password: "fixture")
+        let two = try JSONDecoder().decode([JellyfinVersion].self, from: Data(#"[{"id":"a","label":"4K"},{"id":"b","label":"HD"}]"#.utf8))
+        answer = { $0["version"] == nil ? JellyfinReply(versions: two) : JellyfinReply(stream: "okpjellyfin://1/Film.mkv") }
+        choose()
+        XCTAssertEqual(plays.last?["version"] as? String, "a")
+        XCTAssertEqual(opened?.start, 30, "the point the phone showed")
+        XCTAssertEqual(library.playbackEdition(for: opened?.source)?.version, "a")
+        choose(fromStart: true)
+        XCTAssertEqual(opened?.start, 0)
+    }
+
+    func testAFailureReachesThePhoneAndLeavesTheOpenPage() {
+        library.connect(password: "fixture")
+        answer = { _ in JellyfinReply(error: "The file is gone.") }
+        choose()
+        XCTAssertEqual(failure, "The file is gone.")
+        XCTAssertNil(library.selection)
+        XCTAssertNil(opened)
+        failure = nil
+        choose(wanted: { false })
+        XCTAssertNotNil(failure)
+        XCTAssertEqual(plays.count, 1, "a replaced choice asks the server nothing")
+    }
+}
+
+/// The real player, session, library client and server against the synthetic Jellyfin,
+/// with a phone on loopback. No window, no sound, no network.
+@MainActor
+final class RemotePlayerEndToEndTests: XCTestCase {
+    private var root: URL!
+    private var client: SessionClient!
+    private var app: PlayerApp!
+    private var jellyfin: Process?
+    private let jellyfinInput = Pipe()
+
+    override func setUp() async throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("okp-remote-e2e-\(UUID().uuidString)")
+        let config = SessionConfig(
+            app: AppIdentity(name: "OK Player", platform: .macos),
+            dataDir: root.appendingPathComponent("data").path, configDir: root.appendingPathComponent("config").path,
+            cacheDir: root.appendingPathComponent("cache").path, hwdec: "no",
+            mpvOptions: [MpvOption(name: "ao", value: "null"), MpvOption(name: "vo", value: "null")])
+        client = try SessionClient(config: config)
+        app = PlayerApp()
+        app.remotePresentsWindows = false
+        app.settings = PlayerSettings(updateDefaults: nil)
+        app.window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400), styleMask: [.titled],
+                              backing: .buffered, defer: true)
+        app.window.contentView = app.makeDropTarget(content: NSView())
+        app.system = SystemIntegration(session: { _ in .noOp }, open: { _ in }, nowPlayingCenter: RecordingNowPlayingCenter(),
+                                       remoteSource: FakeRemoteCommandSource(), power: FakePowerAssertions(),
+                                       recentList: FakeRecentDocumentList(), artwork: nil, clock: { 0 })
+        app.client = client
+        client.onBatch = { [weak app] batch in app?.sessionChanged(batch) }
+        app.jellyfinLibrary.configureHistory(directory: root.appendingPathComponent("config"),
+                                             dataDirectory: root.appendingPathComponent("data"),
+                                             cacheDirectory: root.appendingPathComponent("cache"))
+        app.connectRemoteControl(config, options: .loopback)
+        XCTAssertNil(app.remote.setEnabled(true))
+    }
+
+    override func tearDown() async throws {
+        app.shutdown()
+        app = nil
+        client = nil
+        try? jellyfinInput.fileHandleForWriting.close()
+        jellyfin?.waitUntilExit()
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func wait(_ what: String, _ done: () async -> Bool) async throws {
+        let end = Date().addingTimeInterval(15)
+        while !(await done()) {
+            guard Date() < end else {
+                let now = client.store.snapshot
+                XCTFail("\(what); the player is \(now.status) at \(now.timePos ?? -1), \(app.statusLayer.display)")
+                throw CancellationError()
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private func pair() async throws -> LoopbackPhone {
+        let port = try XCTUnwrap(app.remote.port)
+        let asked = await LoopbackPhone(port: port).post("/v1/pair", ["client_id": LoopbackPhone.client, "client_name": "Phone"])
+        try await wait("the code shows") { app.remote.pairingPanel != nil }
+        let panel = try XCTUnwrap(app.remote.pairingPanel as? RemotePairingPanel)
+        XCTAssertFalse(panel.window.isVisible)
+        let code = panel.codeLabel.stringValue.filter(\.isNumber)
+        let reply = await LoopbackPhone(port: port).post("/v1/pair/confirm",
+                                                         ["pairing_id": asked?["pairing_id"] ?? "", "code": code])
+        return LoopbackPhone(port: port, token: try XCTUnwrap(reply?["token"]))
+    }
+
+    /// Silence of `seconds`, which every decoder reads.
+    private func makeMedia(seconds: UInt32) throws -> URL {
+        let samples = seconds * 8_000
+        func field(_ value: UInt32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+        var wave = Data("RIFF".utf8) + field(36 + samples) + Data("WAVEfmt ".utf8) + field(16)
+        wave += Data([1, 0, 1, 0]) + field(8_000) + field(8_000) + Data([1, 0, 8, 0]) + Data("data".utf8) + field(samples)
+        wave += Data(repeating: 128, count: Int(samples))
+        let file = root.appendingPathComponent("silence.wav")
+        try wave.write(to: file)
+        return file
+    }
+
+    private func signIn(_ media: URL, seconds: UInt32) async throws {
+        let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../scripts/tests/serve-fake-jellyfin.py").standardizedFileURL
+        let server = Process(), output = Pipe()
+        server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        server.arguments = [script.path, media.path, "\(seconds)"]
+        server.standardInput = jellyfinInput
+        server.standardOutput = output
+        try server.run()
+        jellyfin = server
+        let port = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        app.jellyfinLibrary.server = "http://127.0.0.1:\(port)"
+        app.jellyfinLibrary.username = "Viewer"
+        app.jellyfinLibrary.connect(password: "fixture", allowLANHTTP: true)
+        try await wait("the library signs in: \(app.jellyfinLibrary.problem ?? "")") {
+            app.jellyfinLibrary.user != nil && !app.jellyfinLibrary.applyingVisibility
+        }
+    }
+
+    func testAPhoneBrowsesTheLibraryAndItsChoicePlaysAsIfClicked() async throws {
+        let media = try makeMedia(seconds: 120)
+        try await signIn(media, seconds: 120)
+        let phone = try await pair()
+        let movies = await phone.get("/v1/browse?node=jellyfin.movies")
+        let items = try XCTUnwrap(movies?.json["items"] as? [[String: Any]])
+        let film = try XCTUnwrap(items.first { $0["title"] as? String == "Last Local" })
+
+        let found = await phone.get("/v1/search?source=jellyfin&q=midnight")
+        let show = try XCTUnwrap((found?.json["items"] as? [[String: Any]])?.first)
+        XCTAssertEqual(show["title"] as? String, "Midnight Line")
+        XCTAssertEqual(show["subtitle"] as? String, "TV show")
+        let seasons = await phone.get("/v1/browse?node=\(try XCTUnwrap(show["id"] as? String))")
+        XCTAssertEqual((seasons?.json["items"] as? [[String: Any]])?.first?["title"] as? String, "Season 1")
+
+        app.navigation.browse(.library)
+        let answer = await phone.post("/v1/play", ["id": "a", "item": try XCTUnwrap(film["id"]), "start": "resume"])
+        XCTAssertEqual(answer?["status"], "opening")
+        try await wait("the film plays") { client.store.snapshot.status == .playing && client.store.snapshot.duration != nil }
+        XCTAssertNil(app.navigation.section, "the video shows, not the library over it")
+        XCTAssertEqual(app.jellyfinLibrary.playbackTitle(for: client.store.snapshot.source)?.title, "Last Local")
+        XCTAssertNil(app.jellyfinLibrary.selection)
+        XCTAssertGreaterThanOrEqual(client.store.snapshot.timePos ?? 0, 29, "resumed")
+        var state = await phone.get("/v1/state")
+        XCTAssertEqual(state?["status"], "playing")
+        XCTAssertEqual((state?.json["item"] as? [String: Any])?["title"] as? String, "Last Local")
+
+        state = await phone.post("/v1/command", ["id": "b", "action": "pause"])
+        XCTAssertEqual(state?["status"], "paused")
+        state = await phone.post("/v1/command", ["id": "c", "action": "seek", "value": 60])
+        XCTAssertEqual(try XCTUnwrap(state?.json["position"] as? Double), 60, accuracy: 3)
+        state = await phone.post("/v1/command", ["id": "d", "action": "skip", "value": -20])
+        XCTAssertEqual(try XCTUnwrap(state?.json["position"] as? Double), 40, accuracy: 3)
+        _ = await phone.post("/v1/command", ["id": "e", "action": "volume", "value": 35])
+        state = await phone.post("/v1/command", ["id": "f", "action": "mute", "value": true])
+        XCTAssertEqual(state?.json["muted"] as? Bool, true)
+        XCTAssertEqual(state?.json["volume"] as? Int, 35)
+        state = await phone.post("/v1/command", ["id": "g", "action": "mute", "value": false])
+        XCTAssertEqual(state?.json["muted"] as? Bool, false)
+        try await wait("the level comes back") { client.store.snapshot.volume == 35 }
+
+        // Again from the beginning: a new source although it is the same film.
+        _ = await phone.post("/v1/play", ["id": "h", "item": try XCTUnwrap(film["id"]), "start": "beginning"])
+        try await wait("the film starts over") {
+            client.store.snapshot.status == .playing && (client.store.snapshot.timePos ?? 99) < 20
+        }
+        state = await phone.post("/v1/command", ["id": "i", "action": "stop"])
+        XCTAssertEqual(state?["status"], "idle")
+        XCTAssertNotNil(app.navigation.section, "back in the library")
+    }
+
+    func testSubscriptionsNeedTheAccountAndAPrivateSessionHangsUp() async throws {
+        let phone = try await pair()
+        let feed = await phone.get("/v1/browse?node=youtube.subscriptions")
+        XCTAssertEqual(feed?.status, 503)
+        XCTAssertEqual((feed?.json["error"] as? [String: Any])?["message"] as? String,
+                       "Sign in to YouTube on the player to see subscriptions.")
+        client.dispatch(.history(action: .setPrivate(enabled: true)))
+        XCTAssertFalse(app.remote.running)
+        let silent = await phone.get("/v1/info")
+        XCTAssertNil(silent)
+        client.dispatch(.history(action: .setPrivate(enabled: false)))
+        XCTAssertTrue(app.remote.running)
+    }
+
+    func testAnAddressTheSessionRefusesIsAFailureForThePhone() {
+        var failure: String?
+        let media = PhonePlay.Media(source: .youtube, item: nil, position: nil, url: "not an address")
+        app.play(PhonePlay(id: "r", title: "", media: media, resume: true), wanted: { true }) { failure = $0 }
+        XCTAssertNotNil(failure)
+        XCTAssertEqual(client.store.snapshot.status, .idle)
+    }
+}

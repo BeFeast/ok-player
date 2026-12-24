@@ -72,14 +72,14 @@ public sealed partial class MainWindow : Window
             _systemMediaControls?.Dispose();
             _systemMediaControls = null;
             App.Settings.Changed -= ApplyAppTheme; // don't keep this closed window rooted
-            App.Settings.Changed -= Player.ApplySubtitleDefaults;
+            App.Settings.Changed -= Player.ApplyChangedSubtitleDefaults;
             App.Settings.Changed -= Player.ApplyAudioDefaults;
             App.Settings.Changed -= Player.ApplyVideoDefaults;
             _settingsWindow?.Close();              // don't leave Settings as a headless window
         };
         ApplyAppTheme();
         App.Settings.Changed += ApplyAppTheme;                 // theme chosen in Settings applies to the player too
-        App.Settings.Changed += Player.ApplySubtitleDefaults;  // subtitle size/position changes apply live
+        App.Settings.Changed += Player.ApplyChangedSubtitleDefaults; // subtitle size/position changes apply live
         App.Settings.Changed += Player.ApplyAudioDefaults;     // loudness normalization toggles apply live
         App.Settings.Changed += Player.ApplyVideoDefaults;     // picture adjustment sliders apply live
         if (!string.IsNullOrEmpty(initialFile))
@@ -219,6 +219,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         _miniPlayer = on; // commit the flag only once the presenter actually switched
+        Player.InMiniPlayer = on;
         Services.Log.Step("SetPresenter done [mini-player]");
         if (!on) // back to the overlapped presenter — it restores the native title bar, so re-hide it
         {

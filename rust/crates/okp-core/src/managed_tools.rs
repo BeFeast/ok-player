@@ -1149,8 +1149,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn warm_up_deno_populates_allowed_cache_dir_offline_or_runs_version_when_disabled() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().expect("tempdir");
         let exe = root.path().join("deno");
         let log = root.path().join("deno.log");
@@ -1158,8 +1156,7 @@ mod tests {
             "#!/bin/sh\nprintf 'args=%s|dir=%s|noupdate=%s\\n' \"$*\" \"${{DENO_DIR:-}}\" \"${{DENO_NO_UPDATE_CHECK:-}}\" >> '{}'\n",
             log.display()
         );
-        fs::write(&exe, script).unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        okp_test_fixtures::write_executable(&exe, script);
 
         let deno_dir = root.path().join("cache/deno");
         warm_up_deno(&exe, Some(&deno_dir), Duration::from_secs(5)).unwrap();
@@ -1188,17 +1185,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_warm_up_waits_for_an_executable_that_is_still_busy() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().expect("tempdir");
         let exe = root.path().join("yt-dlp");
         let log = root.path().join("args.log");
-        fs::write(
+        okp_test_fixtures::write_executable(
             &exe,
             format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let writer = fs::OpenOptions::new().append(true).open(&exe).unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(1_500));
