@@ -1009,6 +1009,56 @@ mod tests {
         assert!(settings.online_video.replay_cache_enabled);
     }
 
+    /// The names in the files the viewers have. A setting under another name would be lost.
+    #[test]
+    fn every_setting_keeps_its_name_in_the_file() {
+        let stored = serde_json::json!({
+            "version": 2,
+            "playback": {
+                "volume": 55.0, "resume": false, "auto_advance": false, "repeat": "all",
+                "shuffle": true, "gapless": true, "default_speed": 1.25,
+                "skip_step_seconds": 15, "hide_controls_when_paused": false
+            },
+            "audio": {
+                "normalization": true, "downmix_surround_to_stereo": true,
+                "device": "pulse/device", "preferred_language": "eng"
+            },
+            "video": {
+                "hwdec": "no", "brightness": 1.0, "contrast": 2.0, "saturation": 3.0,
+                "gamma": 4.0
+            },
+            "subtitles": {
+                "scale": 1.4, "position": 90, "style": "Contrast", "default_language": "ru",
+                "auto_load_external": false
+            },
+            "appearance": {
+                "theme": "Dark", "accent_source": "System", "palette": "Auto",
+                "light_palette": "Riviera", "dark_palette": "Scope"
+            },
+            "updates": {
+                "auto_check": false, "channel": "candidate",
+                "skipped_versions": { "public": "0.11.0", "candidate": "0.11.0-beta.2.41" }
+            },
+            "advanced": { "mpv_conf": "profile=gpu-hq", "keybindings": "play-pause=P" },
+            "screenshots": { "format": "webp", "directory": "/captures" },
+            "privacy": { "history_retention_days": 30 },
+            "online_video": {
+                "replay_cache_enabled": false, "replay_cache_max_bytes": 2_147_483_648_u64,
+                "youtube_cookies_source": "file", "youtube_cookies_browser": "firefox",
+                "youtube_cookies_file": "/cookies.txt"
+            },
+            "integration": { "restore_uri_scheme_default": true, "handle_uri_scheme": false },
+            "lyrics": {
+                "lrclib_base_url": "https://lyrics.example",
+                "karaoke_service_url": "https://karaoke.example",
+                "karaoke_service_token": "token", "karaoke_vocal_level": 40
+            },
+            "remote_control": { "enabled": true, "name": "Living room" }
+        });
+        let settings = Settings::load(&stored.to_string()).expect("a stored document loads");
+        assert_eq!(serde_json::to_value(settings).expect("serialize"), stored);
+    }
+
     #[test]
     fn a_canonical_document_round_trips() {
         // Every field is named and none is at its default: a new field has to be added
