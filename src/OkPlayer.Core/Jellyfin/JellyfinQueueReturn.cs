@@ -104,7 +104,9 @@ public sealed class JellyfinQueueReturn(
     private readonly Dictionary<string, string> _opened = []; // locations of the account, and the rows they stand for
     private readonly HashSet<string> _profiles = [];          // those this sign-in had
     private readonly HashSet<string> _played = [];            // of the opened ones, also when they were unavailable at first
-    private readonly HashSet<string> _refused = [];           // that wait, and were refused when asked for alone
+    private readonly HashSet<string> _refused = [];           // that wait, and could not open when they were asked for
+    private int _refusedAt;  // the choice of then: once something else has opened, they are asked for again
+    private bool _goesOn;    // the question is over, and the queue looks for the next entry
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
     private JellyfinService? _account;
     private Wish? _wish;
@@ -141,7 +143,24 @@ public sealed class JellyfinQueueReturn(
     {
         if (!Waits(row))
             return NotOffered(row);
-        return isPrivate() || !canPlay() || _account?.User is null || _refused.Contains(row) || OfAnother(player.Queue, row);
+        return isPrivate() || !canPlay() || _account?.User is null || Refused(row) || OfAnother(player.Queue, row);
+    }
+
+    private bool Refused(string row) => _refusedAt == player.Choice && _refused.Contains(row);
+
+    private void Refuse(string row)
+    {
+        if (_refusedAt != player.Choice)
+            _refused.Clear();
+        _refusedAt = player.Choice;
+        _refused.Add(row);
+    }
+
+    private void GoOn()
+    {
+        _goesOn = true;
+        try { player.GoOn(); }
+        finally { _goesOn = false; }
     }
 
     /// <summary>The server did not offer it, and no Retry has opened it since.</summary>
@@ -150,7 +169,7 @@ public sealed class JellyfinQueueReturn(
     /// <summary>This entry waits for another account than the one that is signed in.</summary>
     private bool OfAnother(Playlist? queue, string row) =>
         Waits(row) && queue is not null && !isPrivate() && _account is { User: not null } account
-        && Asking.IsCompleted // the core remembers the last question until its answer
+        && (_goesOn || Asking.IsCompleted) // the core remembers the last question until its answer
         && resume.JellyfinRows(queue, account.PlaylistProfile, _profiles, row).Count == 0;
 
     /// <summary>What a click on the card of this film does. An entry of the queue that this account cannot open is no way
@@ -454,10 +473,10 @@ public sealed class JellyfinQueueReturn(
         }
         catch (JellyfinException e) when (turn == _turn)
         {
-            bool goesOn = WantedWish() is { Automatic: true } wish && _refused.Contains(wish.Row);
+            bool goesOn = WantedWish() is { Automatic: true } wish && Refused(wish.Row);
             Say(e.Kind == JellyfinFailureKind.Expired ? SignIn : $"{e.Message} Your place is kept. Retry later.");
             if (goesOn)
-                player.GoOn();
+                GoOn();
         }
         catch (JellyfinException)
         {
@@ -504,10 +523,8 @@ public sealed class JellyfinQueueReturn(
         catch (JellyfinException e) when (sources.Count == 1 && turn == _turn
             && e.Kind is JellyfinFailureKind.Failed or JellyfinFailureKind.AccessDenied)
         {
-            // Which one it was: the viewer may have asked for nothing.
-            if (queue.Items.FirstOrDefault(row => Waits(row)
-                && resume.JellyfinRows(queue, account.PlaylistProfile, _profiles, row).Count == 1) is { } asked)
-                _refused.Add(asked);
+            if (WantedWish() is { } asked) // else the server may only have been away for a moment
+                Refuse(asked.Row);
             throw;
         }
         catch (JellyfinException e) when (sources.Count > 1 && StillWanted(queue, turn)
@@ -530,7 +547,7 @@ public sealed class JellyfinQueueReturn(
             catch (JellyfinException refused) when (turn == _turn && only is not null
                 && refused.Kind is JellyfinFailureKind.Failed or JellyfinFailureKind.AccessDenied)
             {
-                _refused.Add(only);
+                Refuse(only);
                 throw;
             }
         }
@@ -598,7 +615,7 @@ public sealed class JellyfinQueueReturn(
         Say(wished is not null && JellyfinPlaylist.IsUnavailable(wished) ? Gone : OtherAccount,
             aloud: wish is not null && (wished is null || JellyfinPlaylist.IsUnavailable(wished)));
         if (wish is { Automatic: true } && wished is not null && JellyfinPlaylist.IsUnavailable(wished))
-            player.GoOn();
+            GoOn();
     }
 
     // ---- the player ----

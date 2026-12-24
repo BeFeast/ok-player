@@ -184,8 +184,8 @@ impl LibrarySurface {
         }
     }
 
-    /// The viewer opened this row of Up Next: whatever it was before, it begins anew.
-    pub(crate) fn opened_by_viewer(&self, stream: &str) {
+    /// This row of Up Next begins anew, at its place from before the private session.
+    pub(crate) fn item_begins(&self, stream: &str) {
         if let Some(film) = self.film_of(stream) {
             self.private_films.borrow_mut().remove(&film);
         }

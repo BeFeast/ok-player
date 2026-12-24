@@ -634,8 +634,8 @@ pub(crate) struct LibrarySurface {
     /// The films that were followed when the viewer cleared the history, by their item: a film
     /// gets another address. Until they are opened from the library.
     cleared_films: RefCell<HashSet<String>>,
-    /// The films that played in a private session, until the viewer opens them anew. The player
-    /// brings them back at the place they had there.
+    /// The films that played in a private session, until they are opened anew. The player brings
+    /// one back at the place it had there, from under a song or after a new policy.
     private_films: RefCell<HashSet<String>>,
     /// The waiting title the viewer chose while signed out.
     chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
@@ -1972,6 +1972,7 @@ impl LibrarySurface {
 
     /// Open a collection by id: "" is the overview, [`COMPUTER_ID`] is this computer.
     fn open_root(&self, id: &str) {
+        self.pending_collection.take(); // this choice is the later one
         if id == COMPUTER_ID {
             self.epoch.set(self.epoch.get() + 1);
             self.showing_computer.set(true);

@@ -23,6 +23,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     private readonly HashSet<string> _gone = [];
     private string _profile = Mine;
     private bool _canPlay = true;
+    private bool _away; // the server, when it is asked for a queue
     private int _streams;
 
     private FakeJellyfin Server => _app.Core;
@@ -42,7 +43,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Server["prepareplaylist"] = request =>
         {
             string[] items = [.. request.GetProperty("sources").EnumerateArray().Select(source => source.GetProperty("item").GetString()!)];
-            if (items.Any(_refused.Contains))
+            if (_away || items.Any(_refused.Contains))
                 return FakeJellyfin.Error("Jellyfin refused this title.");
             var streams = items.Select(item => $"\"okpjellyfin://s{++_streams}/{(_gone.Contains(item) ? "Unavailable" : "Jellyfin.mkv")}\"");
             return $$"""{"playlistBatch":"{{Guid.NewGuid()}}","playlistStreams":[{{string.Join(',', streams)}}]}""";
@@ -878,16 +879,39 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     });
 
     [Fact]
-    public Task A_title_that_was_refused_at_the_start_is_not_asked_for_again_when_the_file_ends() => Ui.RunAsync(async () =>
+    public Task A_title_that_failed_once_is_asked_for_again_when_the_next_file_ends() => Ui.RunAsync(async () =>
     {
         const string last = "/films/last.mkv";
-        _refused.Add(Item(1));
+        _away = true; // for a moment
         SaveSignIn();
         var queue = _core.Take([File, _film, last], 0, 0);
         (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
         _return.CameBack(queue);
         await SettledAsync();
-        Assert.Equal(last, _player.Queue!.AutoAdvanceOver(_return.CannotOpen));
+        Assert.Equal(_film, _player.Queue!.AutoAdvanceOver(_return.CannotOpen));
+
+        _return.Open(_film, keepPage: true, automatic: true);
+        await SettledAsync();
+        Assert.Equal([last], _player.WentOn);
+        _away = false;
+        _player.Opens(last, _player.Queue);
+        _player.Opens(File, _player.Queue);
+        Assert.Equal(_film, _player.Queue.AutoAdvanceOver(_return.CannotOpen));
+    });
+
+    [Fact]
+    public Task The_queue_goes_over_a_refused_title_and_one_of_another_account() => Ui.RunAsync(async () =>
+    {
+        const string last = "/films/last.mkv";
+        _refused.Add(Item(1));
+        SaveSignIn();
+        var queue = _core.Take([File, _film, _core.Row(Theirs, 7), last], 0, 0);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
+        _return.CameBack(queue);
+        await SettledAsync();
+        _return.Open(_film, keepPage: true, automatic: true);
+        await SettledAsync();
+        Assert.Equal([last], _player.WentOn);
     });
 
     [Fact]
