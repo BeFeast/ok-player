@@ -22,7 +22,7 @@
                 <!-- header: back + title + search -->
                 <Grid ColumnDefinitions="Auto,*,Auto" MinHeight="44" ColumnSpacing="11">
                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="11" VerticalAlignment="Center">
-                        <Button Click="OnBackClick" Width="32" Height="32" Padding="0" CornerRadius="8"
+                        <Button Click="OnBackClick" AutomationProperties.Name="Back" Width="32" Height="32" Padding="0" CornerRadius="8"
                                 Background="{ThemeResource OkSubtleFillStrongBrush}" BorderThickness="0"
                                 Foreground="{ThemeResource TextFillColorPrimaryBrush}" ToolTipService.ToolTip="Back to Home">
                             <FontIcon Glyph="&#xE76B;" FontSize="15" />
@@ -354,7 +354,7 @@
         <!-- footer: left goes back Home, center records pill, right gear -->
         <Grid Grid.Row="1" Height="42" Padding="24,0" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}"
               ColumnDefinitions="Auto,*,Auto">
-            <Button Grid.Column="0" Click="OnFooterLeftClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+            <Button Grid.Column="0" Click="OnFooterLeftClick" AutomationProperties.Name="Home" Background="Transparent" BorderThickness="0" Padding="2,4"
                     Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <FontIcon Glyph="&#xE76B;" FontSize="12" />
@@ -365,7 +365,7 @@
                 <Ellipse x:Name="FooterDot" Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
                 <TextBlock x:Name="FooterPill" Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
             </StackPanel>
-            <Button Grid.Column="2" Click="OnSettingsClick" Background="Transparent" BorderThickness="0" Padding="6"
+            <Button Grid.Column="2" Click="OnSettingsClick" AutomationProperties.Name="Settings" Background="Transparent" BorderThickness="0" Padding="6"
                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="Settings">
                 <FontIcon Glyph="&#xE713;" FontSize="15" />
             </Button>
