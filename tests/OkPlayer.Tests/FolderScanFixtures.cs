@@ -102,6 +102,8 @@ internal sealed class FakeFolderFiles : IFolderFiles, IDisposable
     }
 
     public FakeFolderFiles Fail(string name, Exception fault) { _faults[this[name]] = fault; return this; }
+    /// <summary>Nothing is there any more, as when a disk was unplugged. What <see cref="Fail"/> says is the reason.</summary>
+    public void Forget(string name) => _folders.Remove(this[name]);
     /// <summary>Answers only after this time, like a disk that has to start.</summary>
     public FakeFolderFiles Slow(string name, int ms) { _slow[this[name]] = ms; return this; }
     /// <summary>What is under this name is on its own disk, or on a share written as <c>\\server\share</c>.</summary>

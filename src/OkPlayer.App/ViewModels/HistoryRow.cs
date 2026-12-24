@@ -25,7 +25,18 @@ public sealed partial class HistoryRow : ObservableObject
 
     public Brush? PlaceholderGradient { get; init; } // shown until/without a poster
     [ObservableProperty] private ImageSource? _poster;
-    [ObservableProperty] private bool _hovered;       // pointer-over: reveals row bg + the ⋮ button
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Lit))]
+    private bool _hovered;       // pointer-over: reveals row bg + the ⋮ button
+
+    /// <summary>"Show in History" on Home led to this row.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Lit), nameof(RevealedVisibility))]
+    private bool _revealed;
+
+    public bool Lit => Hovered || Revealed;
+    public Visibility RevealedVisibility => Vis(Revealed);
+    public string MenuName => "More, " + Title; // for screen readers
 
     public bool AllowFind { get; init; } // off in a private session, which must not write down a new place
 
@@ -34,6 +45,12 @@ public sealed partial class HistoryRow : ObservableObject
     [NotifyPropertyChangedFor(nameof(FinishedVisibility), nameof(ProgressVisibility), nameof(BarelyVisibility),
         nameof(UnavailableVisibility), nameof(UnavailableLabel), nameof(FindVisibility), nameof(LeadOpacity))]
     private FileAvailability? _availability;
+
+    /// <summary>A video on YouTube: a link, not a file in a folder.</summary>
+    public bool IsOnline => Path.Contains("://", System.StringComparison.Ordinal);
+
+    /// <summary>What the filters and the search go by.</summary>
+    public HistoryEntry Entry => new(Path, Title, Folder, IsFinished, IsMissing);
 
     public bool IsMissing => Availability == FileAvailability.Missing;
     public bool IsAvailable => Availability is null or FileAvailability.Present;

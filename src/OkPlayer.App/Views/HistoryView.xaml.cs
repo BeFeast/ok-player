@@ -33,15 +33,26 @@ public sealed partial class HistoryView : UserControl
     public event EventHandler? CloseRequested;
     public event EventHandler? SettingsRequested;
     public event EventHandler<string>? ToastRequested;
+    public event Action<HistoryRow>? SaveVideoRequested;
+
+    /// <summary>Something to read for longer than usual.</summary>
+    internal event Action<string, TimeSpan>? LongToastRequested;
+
+    /// <summary>Closes the file at this path if it plays; see <see cref="HistoryTrash"/>.</summary>
+    internal Func<string, Func<bool>?>? ClosePlayback { get; set; }
+
+    /// <summary>Takes a file that is in the Recycle Bin out of the queues.</summary>
+    internal Action<string>? DropFromQueues { get; set; }
 
     private readonly HistoryService _history = App.History;
     private readonly List<(HistoryRow Row, HistoryBucket Bucket)> _allRows = new();
-    private string _query = string.Empty;
+    private readonly HistorySelection _selection = new(); // the filter and the search
     private bool _suppressSearch;   // guards programmatic SearchBox.Text changes
     private bool _sawItems;         // distinguishes "first run" (never had history) from "cleared"
     private bool _reloading;        // guards against our own Remove re-triggering a full reload via Changed
-    private bool _showMissing;      // only the files that are gone are listed
     private HistoryLayout _layout;
+    private string? _revealed;      // the entry "Show in History" led to, marked until History is opened again
+    private IReadOnlyList<HistoryGroup> _groups = Array.Empty<HistoryGroup>(); // as they are listed
     private bool _dialogOpen;       // a Find or Remove question is on screen; a second one can't open
 
     public HistoryView()
@@ -51,10 +62,12 @@ public sealed partial class HistoryView : UserControl
         // Reflect out-of-band history changes (Settings "Clear history" / retention prune) while open.
         _history.Changed += OnHistoryChanged;
         _history.AvailabilityChanged += OnAvailabilityChanged;
+        App.Settings.Changed += OnSettingsChanged; // how long history is kept
         Unloaded += (_, _) => // shared instance outlives the view
         {
             _history.Changed -= OnHistoryChanged;
             _history.AvailabilityChanged -= OnAvailabilityChanged;
+            App.Settings.Changed -= OnSettingsChanged;
         };
     }
 
@@ -62,6 +75,15 @@ public sealed partial class HistoryView : UserControl
     internal double BottomInset
     {
         set => Scroll.Margin = new Thickness(0, 0, 0, value);
+    }
+
+    private void OnSettingsChanged() => DispatcherQueue.TryEnqueue(() => RefreshFooter(_history.Private));
+
+    /// <summary>The private session began or ended while History is shown.</summary>
+    internal void PrivateChanged()
+    {
+        if (Visibility == Visibility.Visible)
+            Refresh();
     }
 
     private void OnHistoryChanged()
@@ -77,7 +99,8 @@ public sealed partial class HistoryView : UserControl
     {
         foreach (var (row, _) in _allRows)
             row.Availability = _history.Availability(row.Path);
-        if (_showMissing)
+        LookForPosters(again: true); // a drive may be back
+        if (_selection.Filter == HistoryFilter.Missing)
             Rebuild();
         else
             RefreshFilter();
@@ -89,13 +112,70 @@ public sealed partial class HistoryView : UserControl
         _suppressSearch = true;
         SearchBox.Text = string.Empty;
         _suppressSearch = false;
-        _query = string.Empty;
+        _selection.Reset();
         SearchClear.Visibility = Visibility.Collapsed; // OnSearchChanged is suppressed above, so clear it here
-        _showMissing = false;
+        _revealed = null;
         _layout = HistoryLayouts.Of(App.Settings.Current);
 
         Refresh();
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
+    /// <summary>Mark an entry, scroll to it and focus it. Call it after <see cref="Load"/>, which has cleared the search
+    /// and the filter, so that nothing hides the entry.</summary>
+    internal void ShowEntry(string path)
+    {
+        _revealed = path;
+        foreach (var (row, _) in _allRows)
+            row.Revealed = HomeLead.IsSameMedia(row.Path, path);
+        // Once the page is laid out, and what led here has let go of the focus.
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (FocusRow(_allRows.FirstOrDefault(x => x.Row.Revealed).Row) is { } element)
+                element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = 0.5 });
+        });
+    }
+
+    /// <returns>What shows the row, or null when nothing does.</returns>
+    private FrameworkElement? FocusRow(HistoryRow? row)
+    {
+        if (Visibility != Visibility.Visible || row is null || ElementOf(row) is not { } element)
+            return null;
+        (FocusManager.FindFirstFocusableElement(element) as Control)?.Focus(FocusState.Programmatic);
+        return element;
+    }
+
+    /// <summary>The entries on the page, in their order.</summary>
+    private List<HistoryRow> ShownRows() =>
+        ListPanel.Visibility == Visibility.Visible ? _groups.SelectMany(group => group.Rows).ToList() : [];
+
+    /// <summary>An entry went, and the focus with it. Its neighbour gets it, not whatever comes first in the
+    /// window.</summary>
+    /// <param name="before">The entries that were on the page.</param>
+    private void FocusNeighbourOf(string removed, IReadOnlyList<string> before) =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => // the list is rebuilt first
+        {
+            List<HistoryRow> after = ShownRows();
+            string? next = HomeMenu.NeighbourOf(removed, before, after.Select(row => row.Path).ToList());
+            FocusRow(after.FirstOrDefault(row => row.Path == next));
+        });
+
+    /// <summary>What shows a row, in the list or among the cards. The cards are made only near the visible part, so
+    /// this one is made now.</summary>
+    private FrameworkElement? ElementOf(HistoryRow row)
+    {
+        ItemsControl list = _layout == HistoryLayout.Grid ? CardGroupsList : GroupsList;
+        list.UpdateLayout();
+        int group = _groups.ToList().FindIndex(x => x.Rows.Contains(row));
+        if (group < 0 || list.ContainerFromIndex(group) is not { } container
+            || VisualTreeHelper.GetChildrenCount(container) == 0 || VisualTreeHelper.GetChild(container, 0) is not Panel panel)
+            return null;
+        if (panel.Children.OfType<ItemsControl>().FirstOrDefault() is { } rows)
+            return rows.ContainerFromItem(row) as FrameworkElement;
+        var card = panel.Children.OfType<ItemsRepeater>().FirstOrDefault()?
+            .GetOrCreateElement(_groups[group].Rows.ToList().IndexOf(row)) as FrameworkElement;
+        card?.UpdateLayout();
+        return card;
     }
 
     /// <summary>Re-read history, keeping the search and the filter, and have the files looked at again.</summary>
@@ -106,7 +186,7 @@ public sealed partial class HistoryView : UserControl
         foreach (var (path, rec) in _history.All())
         {
             DateTime opened = ParseLocal(rec.LastOpenedUtc, now);
-            var state = HistoryFormat.DeriveState(rec.Position, rec.Duration, rec.Finished);
+            var state = HistoryFormat.DeriveState(path, rec.Position, rec.Duration, rec.Finished);
             var row = new HistoryRow
             {
                 Path = path,
@@ -119,12 +199,13 @@ public sealed partial class HistoryView : UserControl
                 PlaceholderGradient = AccentManager.PosterPlaceholderBrush(_allRows.Count),
                 AllowFind = !_history.Private,
                 Availability = _history.Availability(path),
+                Revealed = HomeLead.IsSameMedia(path, _revealed),
             };
             if (!string.IsNullOrEmpty(rec.PosterPath) && File.Exists(rec.PosterPath))
             {
                 // Decode to ~thumbnail size, not the poster's native frame size — a long history would
                 // otherwise hold hundreds of full-res bitmaps for 64px rows.
-                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: _layout == HistoryLayout.Grid ? 400 : 128); }
+                try { row.Poster = PosterImage.Load(rec.PosterPath!, decodePixelWidth: PosterWidth); }
                 catch { /* unreadable poster -> gradient */ }
             }
             _allRows.Add((row, HistoryFormat.BucketFor(opened, now)));
@@ -132,6 +213,7 @@ public sealed partial class HistoryView : UserControl
 
         if (_allRows.Count > 0)
             _sawItems = true;
+        LookForPosters(again: true);
         Rebuild();
         _history.CheckFiles();
     }
@@ -140,36 +222,24 @@ public sealed partial class HistoryView : UserControl
     private void Rebuild()
     {
         bool isPrivate = _history.Private;
-        string q = _query.Trim();
         RefreshFilter();
         RefreshLayoutSwitch();
-        MissingBar.Visibility = _showMissing && q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        var shown = _allRows.Where(x => !_showMissing || x.Row.IsMissing).ToList();
+        bool searching = _selection.IsSearching;
+        MissingBar.Visibility = _selection.Filter == HistoryFilter.Missing && !searching ? Visibility.Visible : Visibility.Collapsed;
+        SearchWrap.Visibility = _allRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        PrivateBanner.Visibility = _allRows.Count > 0 && isPrivate ? Visibility.Visible : Visibility.Collapsed;
+        RefreshFooter(isPrivate);
 
-        if (_allRows.Count == 0)
+        var shown = _allRows.Where(x => _selection.Shows(x.Row.Entry)).ToList();
+        if (shown.Count == 0)
         {
-            SearchWrap.Visibility = Visibility.Collapsed;
-            PrivateBanner.Visibility = Visibility.Collapsed;
-            if (_sawItems)
-                ShowState("", "History cleared", "Nothing left to show. New files you open will start a fresh history.", clearButton: false);
-            else
-                ShowState("", "Nothing here yet", "Files you open will show up here — in progress, finished, and everything in between.", clearButton: false);
-            RefreshFooter(isPrivate);
+            ShowNothing(_selection.Nothing(_allRows.Count, _sawItems));
             return;
         }
 
-        SearchWrap.Visibility = Visibility.Visible;
-        PrivateBanner.Visibility = isPrivate ? Visibility.Visible : Visibility.Collapsed;
-
-        if (q.Length > 0)
+        if (searching)
         {
-            var matches = shown.Where(x => Match(x.Row, q)).Select(x => x.Row).ToList();
-            if (matches.Count == 0)
-            {
-                ShowState("", "No matches", $"Nothing in your history matches “{_query.Trim()}”.", clearButton: true);
-                RefreshFooter(isPrivate);
-                return;
-            }
+            var matches = shown.Select(x => x.Row).ToList();
             ResultsCaption.Text = $"{matches.Count} result{(matches.Count == 1 ? "" : "s")}";
             ResultsCaption.Visibility = Visibility.Visible;
             ShowGroups(new[] { new HistoryGroup { Header = string.Empty, ShowHeader = false, Rows = matches } });
@@ -189,17 +259,18 @@ public sealed partial class HistoryView : UserControl
 
         ListPanel.Visibility = Visibility.Visible;
         StateCard.Visibility = Visibility.Collapsed;
-        RefreshFooter(isPrivate);
     }
 
     /// <summary>Fill the list or the cards, whichever the user chose, and empty the other.</summary>
     private void ShowGroups(IReadOnlyList<HistoryGroup> groups)
     {
+        _groups = groups;
         bool grid = _layout == HistoryLayout.Grid;
         GroupsList.ItemsSource = grid ? null : groups;
         CardGroupsList.ItemsSource = grid ? groups : null;
         GroupsList.Visibility = grid ? Visibility.Collapsed : Visibility.Visible;
         CardGroupsList.Visibility = grid ? Visibility.Visible : Visibility.Collapsed;
+        LookForPosters();
     }
 
     private void RefreshLayoutSwitch()
@@ -224,51 +295,89 @@ public sealed partial class HistoryView : UserControl
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
 
-    /// <summary>The Missing filter is offered while any file is missing; when the last one is found or
+    /// <summary>The buttons of the filters. Missing is offered while any file is missing; when the last one is found or
     /// removed, the list goes back to all.</summary>
     private void RefreshFilter()
     {
         int missing = _allRows.Count(x => x.Row.IsMissing);
-        _showMissing &= missing > 0;
-        FilterBar.Visibility = missing > 0 ? Visibility.Visible : Visibility.Collapsed;
-        AllFilterActive.Visibility = _showMissing ? Visibility.Collapsed : Visibility.Visible;
-        MissingFilterActive.Visibility = _showMissing ? Visibility.Visible : Visibility.Collapsed;
-        AutomationProperties.SetItemStatus(AllFilter, _showMissing ? string.Empty : "Selected");
-        AutomationProperties.SetItemStatus(MissingFilter, _showMissing ? "Selected" : string.Empty);
+        _selection.Settle(_allRows.Count, missing);
+        if (missing == 0 && XamlRoot is not null && ReferenceEquals(FocusManager.GetFocusedElement(XamlRoot), MissingFilter))
+            AllFilter.Focus(FocusState.Programmatic); // the button goes, and the focus would go with it
+        FilterBar.Visibility = _allRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        MissingFilter.Visibility = missing > 0 ? Visibility.Visible : Visibility.Collapsed;
+        MarkFilter(HistoryFilter.All, AllFilter, AllFilterActive);
+        MarkFilter(HistoryFilter.Videos, VideosFilter, VideosFilterActive);
+        MarkFilter(HistoryFilter.YouTube, YouTubeFilter, YouTubeFilterActive);
+        MarkFilter(HistoryFilter.Audio, AudioFilter, AudioFilterActive);
+        MarkFilter(HistoryFilter.Finished, FinishedFilter, FinishedFilterActive);
+        MarkFilter(HistoryFilter.Missing, MissingFilter, MissingFilterActive);
         MissingFilterText.Text = $"Missing {missing}";
+        AutomationProperties.SetName(MissingFilter, $"Show missing {missing}");
         MissingBarTitle.Text = missing == 1 ? "1 file is no longer where you opened it"
             : $"{missing} files are no longer where you opened them";
         RemoveMissingButton.Content = missing == 1 ? "Remove…" : $"Remove All {missing}…";
     }
 
-    private void OnAllFilterClick(object sender, RoutedEventArgs e) => SetShowMissing(false);
-    private void OnMissingFilterClick(object sender, RoutedEventArgs e) => SetShowMissing(true);
-
-    private void SetShowMissing(bool show)
+    private void MarkFilter(HistoryFilter filter, Button button, Border active)
     {
-        if (_showMissing == show)
+        bool selected = _selection.Filter == filter;
+        active.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetItemStatus(button, selected ? "Selected" : string.Empty);
+    }
+
+    private void OnFilterClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string name } && Enum.TryParse(name, out HistoryFilter filter))
+            SetFilter(filter);
+    }
+
+    /// <summary>Left and Right go from filter to filter; Space or Enter chooses, and Tab goes on as well.</summary>
+    private void OnFilterKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        int step = e.Key == VirtualKey.Left ? -1 : e.Key == VirtualKey.Right ? 1 : 0;
+        var buttons = FilterBar.Children.OfType<Button>().Where(button => button.Visibility == Visibility.Visible).ToList();
+        int at = buttons.FindIndex(button => ReferenceEquals(button, e.OriginalSource));
+        if (step == 0 || at < 0)
             return;
-        _showMissing = show;
+        if (at + step >= 0 && at + step < buttons.Count)
+            buttons[at + step].Focus(FocusState.Keyboard);
+        e.Handled = true;
+    }
+
+    /// <summary>The way out of a filter that lists nothing. The search stays.</summary>
+    private void OnShowAllClick(object sender, RoutedEventArgs e)
+    {
+        AllFilter.Focus(FocusState.Programmatic); // the button that was pressed goes
+        SetFilter(HistoryFilter.All);
+    }
+
+    private void SetFilter(HistoryFilter filter)
+    {
+        if (_selection.Filter == filter)
+            return;
+        _selection.Filter = filter;
         Rebuild();
         Scroll.ChangeView(null, 0, null, disableAnimation: true);
     }
 
-    private static bool Match(HistoryRow row, string q)
-        => (row.Title + " " + row.Folder).Contains(q, StringComparison.OrdinalIgnoreCase);
-
-    private void ShowState(string glyph, string title, string body, bool clearButton)
+    private void ShowNothing(HistoryNothing nothing)
     {
-        StateIcon.Glyph = glyph;
-        StateTitle.Text = title;
-        StateBody.Text = body;
-        StateButton.Visibility = clearButton ? Visibility.Visible : Visibility.Collapsed;
+        StateIcon.Glyph = _allRows.Count > 0 ? "\uE721" : _sawItems ? "\uE73E" : "\uE81C";
+        StateTitle.Text = nothing.Title;
+        StateBody.Text = nothing.Body;
+        StateClearSearch.Visibility = nothing.OffersClearSearch ? Visibility.Visible : Visibility.Collapsed;
+        StateShowAll.Visibility = nothing.OffersShowAll ? Visibility.Visible : Visibility.Collapsed;
         StateCard.Visibility = Visibility.Visible;
         ListPanel.Visibility = Visibility.Collapsed;
     }
 
     private void RefreshFooter(bool isPrivate)
     {
-        FooterPill.Text = isPrivate ? "Private mode" : "Recording history";
+        string kept = HistoryFormat.RetentionLabel(App.Settings.SavedRetentionDays);
+        RetentionText.Text = kept;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RetentionLink, kept);
+        EndCapText.Text = $"End of history · {kept}";
+        FooterPill.Text = HistoryFormat.RecordingLabel(isPrivate);
         FooterDot.Opacity = isPrivate ? 0.4 : 1.0;
     }
 
@@ -282,10 +391,16 @@ public sealed partial class HistoryView : UserControl
     {
         if (_suppressSearch)
             return;
-        _query = SearchBox.Text;
-        SearchClear.Visibility = string.IsNullOrEmpty(_query) ? Visibility.Collapsed : Visibility.Visible;
+        _selection.Query = SearchBox.Text;
+        ShowSearchClear();
         Rebuild();
     }
+
+    private void OnSearchFocusChanged(object sender, RoutedEventArgs e) => ShowSearchClear();
+
+    /// <summary>The text box has a cross of its own while it is focused.</summary>
+    private void ShowSearchClear() => SearchClear.Visibility =
+        SearchBox.Text.Length > 0 && SearchBox.FocusState == FocusState.Unfocused ? Visibility.Visible : Visibility.Collapsed;
 
     private void OnSearchKeyDown(object sender, KeyRoutedEventArgs e)
     {
@@ -325,8 +440,7 @@ public sealed partial class HistoryView : UserControl
     private void OnBackClick(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
     private void OnFooterLeftClick(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
     private void OnSettingsClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke(this, EventArgs.Empty);
-    private void OnRetentionClick(Microsoft.UI.Xaml.Documents.Hyperlink sender, Microsoft.UI.Xaml.Documents.HyperlinkClickEventArgs args)
-        => SettingsRequested?.Invoke(this, EventArgs.Empty);
+    private void OnRetentionClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke(this, EventArgs.Empty);
 
     // ---- row interaction ----
 
@@ -388,10 +502,7 @@ public sealed partial class HistoryView : UserControl
 
     private void ShowRowMenu(HistoryRow row, FrameworkElement target, Point? at)
     {
-        var menu = new MenuFlyout();
-        if (Application.Current.Resources.TryGetValue("OkMenuFlyoutPresenterStyle", out var style) && style is Style s)
-            menu.MenuFlyoutPresenterStyle = s;
-
+        MenuFlyout menu = NewMenu();
         if (row.IsMissing && row.AllowFind)
         {
             menu.Items.Add(MenuItem("Find file…", (_, _) => _ = FindAsync(row)));
@@ -405,10 +516,15 @@ public sealed partial class HistoryView : UserControl
         menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
 
         menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
-        menu.Items.Add(MenuItem("Copy path", (_, _) => CopyPath(row)));
+        if (row.IsOnline)
+            menu.Items.Add(MenuItem("Save Video…", (_, _) => SaveVideoRequested?.Invoke(row)));
+        else
+            menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
+        menu.Items.Add(MenuItem(row.IsOnline ? "Copy link" : "Copy path", (_, _) => CopyPath(row)));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(MenuItem("Remove from history", (_, _) => Remove(row)));
+        if (!row.IsOnline)
+            menu.Items.Add(MenuItem("Move to Trash…", (_, _) => _ = MoveToTrashAsync(row), row.IsAvailable));
 
         if (at is { } pt)
             menu.ShowAt(target, new FlyoutShowOptions { Position = pt });
@@ -416,7 +532,15 @@ public sealed partial class HistoryView : UserControl
             menu.ShowAt(target);
     }
 
-    private static MenuFlyoutItem MenuItem(string text, RoutedEventHandler onClick, bool enabled = true)
+    internal static MenuFlyout NewMenu()
+    {
+        var menu = new MenuFlyout();
+        if (Application.Current.Resources.TryGetValue("OkMenuFlyoutPresenterStyle", out var style) && style is Style s)
+            menu.MenuFlyoutPresenterStyle = s;
+        return menu;
+    }
+
+    internal static MenuFlyoutItem MenuItem(string text, RoutedEventHandler onClick, bool enabled = true)
     {
         var item = new MenuFlyoutItem { Text = text, IsEnabled = enabled };
         item.Click += onClick;
@@ -447,18 +571,94 @@ public sealed partial class HistoryView : UserControl
         var data = new DataPackage();
         data.SetText(row.Path);
         Clipboard.SetContent(data);
-        ToastRequested?.Invoke(this, "Path copied");
+        ToastRequested?.Invoke(this, row.IsOnline ? "Link copied" : "Path copied");
     }
 
     private void Remove(HistoryRow row)
     {
-        _allRows.RemoveAll(x => ReferenceEquals(x.Row, row));
+        var before = ShownRows().Select(shown => shown.Path).ToList();
         _reloading = true;
-        _history.Remove(row.Path); // persists + fires Changed so the welcome recents refresh too
-        _reloading = false;        // ...but our own Changed shouldn't trigger a full reload (we updated in place)
+        HistoryEditResult result = _history.Remove(row.Path); // fires Changed so the welcome recents refresh too
+        _reloading = false;        // ...but our own Changed shouldn't trigger a full reload (we update in place)
+        if (result == HistoryEditResult.NotSaved)
+        {
+            ToastRequested?.Invoke(this, HistoryFormat.RemovalLabel(result));
+            return;
+        }
+        _allRows.RemoveAll(x => ReferenceEquals(x.Row, row));
         _sawItems = true;          // a removal that empties the list reads as "cleared", not "first run"
-        Rebuild();
-        ToastRequested?.Invoke(this, "Removed from history");
+        if (_history.All().Count == _allRows.Count)
+            Rebuild();
+        else
+            Refresh();             // the file was read only now, and there is more in it
+        FocusNeighbourOf(row.Path, before);
+        ToastRequested?.Invoke(this, HistoryFormat.RemovalLabel(result));
+    }
+
+    /// <summary>Ask, then move the file to the Recycle Bin and forget it. The steps are those of
+    /// <see cref="HistoryTrash"/>.</summary>
+    private async Task MoveToTrashAsync(HistoryRow row)
+    {
+        if (_dialogOpen)
+            return;
+        _dialogOpen = true;
+        string name = Path.GetFileName(row.Path);
+        try
+        {
+            void Failed(Exception ex) => Log.Exception("history: move to Trash", ex);
+            var trash = new HistoryTrash(new RecycleBin(Failed), _history.Remove,
+                path => _history.NamesOf(path).Select(of => ClosePlayback?.Invoke(of)).FirstOrDefault(back => back is not null),
+                path =>
+                {
+                    foreach (string of in _history.NamesOf(path))
+                        DropFromQueues?.Invoke(of);
+                }, Failed);
+            IReadOnlyList<string> before = [];
+            TrashOutcome outcome = await trash.MoveAsync(row.Path, async () =>
+            {
+                bool move = await ConfirmTrashAsync(row.Path);
+                before = ShownRows().Select(shown => shown.Path).ToList();
+                return move;
+            });
+            if (outcome.End is TrashEnd.Moved)
+            {
+                _sawItems = true;
+                if (SearchBox.FocusState == FocusState.Unfocused) // a file in use takes a while: the viewer may type by now
+                    FocusNeighbourOf(row.Path, before);
+            }
+            if (HistoryTrash.Say(outcome, name) is { } message)
+            {
+                if (HistoryTrash.ToastTime(outcome) is { } time)
+                    LongToastRequested?.Invoke(message, time);
+                else
+                    ToastRequested?.Invoke(this, message);
+            }
+            _history.CheckFiles(); // an entry that stayed may have lost its file
+        }
+        catch (Exception ex)
+        {
+            Log.Exception("history: move to Trash", ex);
+            ToastRequested?.Invoke(this, $"Something went wrong with “{name}”. Look for it in its folder and in the Recycle Bin");
+        }
+        finally { _dialogOpen = false; }
+    }
+
+    private async Task<bool> ConfirmTrashAsync(string path)
+    {
+        if (Visibility != Visibility.Visible || XamlRoot is null)
+            return false; // History was left while the disk was looked at
+        var (title, body) = HistoryTrash.Question(path);
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = "Move to Trash",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
     private void OnRowFindClick(object sender, RoutedEventArgs e)
@@ -522,6 +722,7 @@ public sealed partial class HistoryView : UserControl
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Close,
                 XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
                 return;

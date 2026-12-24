@@ -823,7 +823,33 @@ The call may come before or after `restore_queue`:
   gone), nothing opens. The other rows appear in Up Next, and the saved queue
   stays for a later launch until something else plays.
 
+A shell with a playlist and an engine of its own has no session to do this. It
+uses `okp_core::queue_handoff`, which follows the same rules over the same
+document: the Linux shell directly, the Windows shell through the
+`okp_queue_resume_*` functions. Those need no `live-mpv`. The shell passes
+one JSON request at a time to `okp_queue_resume_request(handle, request)`:
+
+- `{"op":"launch","configDir":"...","explicit":false,"private":false,"resume":true}`
+  once at the start. With `explicit` or without `resume` the saved queue is
+  dropped. With `private` it is neither read nor dropped.
+- `{"op":"ready"}` when the engine can take media, then `{"op":"take"}` for as
+  long as the reply says `"reading":true`. The reply's `queue` has `items`,
+  `index`, `repeat`, `autoAdvance` and `order`. The shell opens the current item
+  paused at the reply's `position`.
+- `{"op":"cancel"}` when anything else opens or closes, and
+  `{"op":"discardUnread"}` when History is cleared or loses an entry.
+- `{"op":"quit","queue":{...},"playing":true,"position":77.5,"private":false,"resume":true,"graceMs":1500}`
+  when the window closes, then `{"op":"finish"}`, the only step that waits, and
+  only until the grace period is over. `queue` is null when it must not come
+  back: it was played in a private session or holds something the viewer
+  removed from History.
+
+Both shells keep Jellyfin rows as unavailable rows. A queue whose current item is
+from Jellyfin is not kept: nothing asks the account for a new grant at the start yet.
+
 The bounded `queue-resume.json` document lives in the configuration directory.
+Local files are stored without `..`: the save names each one by the folder it
+really leads to, and a document that contains `..` is dropped when it is read.
 Local-only queues keep the v1 format. A v2 queue can also contain public
 YouTube video pages before or after the current **local file**. In the
 `paths` array, local paths stay strings and each video is a single
@@ -860,8 +886,10 @@ ignored. Jellyfin titles always come from the current authenticated grant.
 `okp_playlist_library_request` performs one operation against the application
 profile on a worker thread. `load` returns the saved records. `saveOriginal`
 stores a canonical YouTube playlist page. `saveSnapshot` stores the visible
-order, duplicates, labels and stable media identities. `replaceSnapshot` and
-`remove` apply only to the specified UUID. The shell calls these operations
+order, duplicates, labels and stable media identities. `replaceSnapshot`,
+`rename` and `remove` apply only to the specified UUID. A single unsuitable
+entry rejects the whole save: `refusedEntries` returns the positions of such
+entries, so that the shell can name them first. The shell calls these operations
 only outside private sessions. A profile or visibility change invalidates
 Jellyfin playback grants and hides playlists bound to another scope.
 
@@ -870,6 +898,12 @@ original. Run `okp_playlist_preview_request` off the UI thread. The caller can
 request cancellation with `okp_playlist_preview_cancel` and must wait for
 both calls to finish before `okp_playlist_preview_free`. Free returned strings
 with `okp_string_free`. Explicit playback resolves the original again.
+
+A shell that runs yt-dlp itself opens a playlist with `okp_youtube_playlist_page`,
+which gives the canonical address of a playlist page, or null for any other
+address, and `okp_youtube_playlist_request`, which reads its title and videos
+with one of the programs the shell names. It uses the same single-use handle and
+the same cancellation as the preview. Each video resolves when it is reached.
 
 `queue_view {}` projects the same playlist for the Up Next panel. It returns
 `rows` in playlist identity order, `current_index` for the pinned card, a
@@ -1063,7 +1097,7 @@ configuration directory. It starts in private mode. Use
 `okp_local_catalog_set_private` on each privacy transition and discard replies
 from older sessions. Serialize blocking `okp_local_catalog_request` calls on
 a worker queue. Release replies with `okp_string_free` and the idle handle
-with `okp_local_catalog_free`. Request and response documents contain local
+with `okp_local_catalog_free`. These functions need no `live-mpv`. Request and response documents contain local
 paths and should stay out of logs.
 
 Each request has an `action`. After the user chooses a directory and answers
@@ -1440,8 +1474,10 @@ their write succeeds or rolls back.
 What the session does on its own:
 
 - An `open` without `resume_from` starts at the remembered position when the
-  core resume rule allows it: past the first 5%, before the last 30 s (the last
-  5% for media under 10 minutes), and not finished. Once that media has loaded,
+  core resume rule allows it: past the opening part (the first 5%, at most
+  60 s of a sound file and 6 minutes of anything else), before the last 30 s
+  (the last 5% for media under 10 minutes), and not finished. Once that
+  media has loaded,
   a `resumed` event reports the position. A `resume_from` in the open wins.
 - Progress is saved every 10 s while playing, and on pause, `close`, the next
   `open`, `okp_session_free` and the engine quitting. Playing to the end marks

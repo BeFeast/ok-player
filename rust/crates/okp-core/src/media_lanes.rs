@@ -6,6 +6,9 @@
 //! parked in turn. Only one lane is loaded in the engine at a time; the other
 //! is a [`ParkedLane`] snapshot. The queue type is generic so the shell can
 //! park its own session playlist without this model knowing it.
+//!
+//! The Windows shell has its own copy, `MediaLanes.cs`; `tests/fixtures/media_lanes.json`
+//! holds both to the same cases.
 
 use serde::{Deserialize, Serialize};
 
@@ -239,5 +242,72 @@ mod tests {
         assert_eq!(lanes.plan_resume(MediaLane::Video), LaneChange::Replace);
         assert!(lanes.swap(None).is_some());
         assert!(lanes.swap(None).is_none());
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        steps: Vec<Step>,
+    }
+
+    #[derive(Deserialize)]
+    struct Step {
+        r#do: String,
+        lane: Option<MediaLane>,
+        queue: Option<String>,
+        /// Where the queue in front was when this happened.
+        #[serde(default)]
+        left: f64,
+        front: Option<String>,
+        active: MediaLane,
+        parked: Option<Waiting>,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Waiting {
+        queue: String,
+        lane: MediaLane,
+        position: f64,
+    }
+
+    /// The cases the Windows shell is held to as well (`MediaLanesTests.cs`).
+    #[test]
+    fn the_shared_cases() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/media_lanes.json");
+        let json = std::fs::read_to_string(file).expect("the shared cases");
+        let cases: Vec<Case> = serde_json::from_str(&json).expect("readable cases");
+        assert!(!cases.is_empty());
+        for Case { name, steps } in cases {
+            let mut lanes = MediaLanes::<String>::default();
+            let mut front: Option<String> = None;
+            for (index, step) in steps.into_iter().enumerate() {
+                let active = lanes.active();
+                let outgoing = front.as_deref().map(|queue| park(active, queue, step.left));
+                match step.r#do.as_str() {
+                    "choose" => {
+                        let lane = step.lane.expect("a lane");
+                        let parks = lanes.plan_start(lane) == LaneChange::ParkAndStart;
+                        lanes.started(lane, outgoing.filter(|_| parks));
+                        front = step.queue;
+                    }
+                    "return" => front = lanes.swap(outgoing).map(|back| back.queue),
+                    "close" => {
+                        lanes.set_loaded(false);
+                        front = None;
+                    }
+                    other => panic!("unknown step {other}"),
+                }
+                let parked = lanes.parked().map(|parked| Waiting {
+                    queue: parked.queue.clone(),
+                    lane: parked.lane,
+                    position: parked.position,
+                });
+                assert_eq!(front, step.front, "{name}, step {index}");
+                assert_eq!(lanes.active(), step.active, "{name}, step {index}");
+                assert_eq!(parked, step.parked, "{name}, step {index}");
+                assert_eq!(lanes.is_loaded(), front.is_some(), "{name}, step {index}");
+            }
+        }
     }
 }

@@ -26,8 +26,8 @@ const THUMB_HEIGHT: u32 = 81;
 /// A history poster is shown as wide as the Home lead, so it is kept at a size that
 /// survives that on a 2x panel: the band is about 1230 logical pixels wide there, and a
 /// 960 pixel frame was upscaled 2.6 times.
-const POSTER_WIDTH: u32 = 1600;
-const POSTER_HEIGHT: u32 = 900;
+pub(crate) const POSTER_WIDTH: u32 = 1600;
+pub(crate) const POSTER_HEIGHT: u32 = 900;
 /// File name suffix of a poster at [`POSTER_WIDTH`].
 const POSTER_SUFFIX: &str = ".p1600";
 /// Posters written before, newest first: one of them is shown until its replacement at
@@ -430,6 +430,16 @@ impl PosterShelf {
         self.controller.cancel_active();
     }
 
+    /// Let posters that were made in this session be made again.
+    fn forget(&self, gone: impl Fn(&str) -> bool) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .done
+            .retain(|name| !gone(name.split_once('.').map_or(name.as_str(), |(key, _)| key)));
+    }
+
     fn resume(&self) {
         let mut state = self
             .shared
@@ -447,6 +457,10 @@ impl PosterShelf {
     fn project(&self, items: &mut [HistoryItem], private_session: bool) {
         for item in items.iter_mut() {
             item.poster_path = self.resolve(item, !private_session);
+            item.poster_modified = item
+                .poster_path
+                .as_deref()
+                .and_then(|path| poster_modified(Path::new(path)));
         }
     }
 
@@ -733,6 +747,77 @@ pub(crate) fn suspend_poster_generation() {
     }
 }
 
+/// Delete the posters and the "no usable frame" marks of a local file that left History, as
+/// macOS does. A file that is gone or changed has no key any more: its poster stays until
+/// History is cleared. The file may be on a volume that does not answer, so a thread asks for it
+/// and the window does not wait.
+pub(crate) fn forget_local_poster(cache_dir: &Path, media_path: &Path) {
+    forget_local_poster_with(cache_dir, media_path, |path| fs::metadata(path));
+}
+
+fn forget_local_poster_with(
+    cache_dir: &Path,
+    media_path: &Path,
+    look: impl FnOnce(&Path) -> io::Result<fs::Metadata> + Send + 'static,
+) {
+    // Work under way must not write a poster after this; the next projection resumes.
+    suspend_poster_generation();
+    let (cache_dir, media_path) = (cache_dir.to_owned(), media_path.to_owned());
+    // Without a thread the poster stays until History is cleared.
+    let _ = thread::Builder::new()
+        .name("okp-forget-poster".to_owned())
+        .spawn(move || {
+            if let Ok(metadata) = look(&media_path) {
+                remove_posters_of(&cache_dir, &media_path, &metadata);
+            }
+        });
+}
+
+fn remove_posters_of(cache_dir: &Path, media_path: &Path, metadata: &fs::Metadata) {
+    let (seconds, nanos) = modified_parts(metadata);
+    let history_path = PlaylistItem::Local(media_path.to_owned()).history_key();
+    let video = poster_cache_key(&history_path, metadata.len(), seconds, nanos);
+    let audio = media_path
+        .to_str()
+        .and_then(okp_core::local_artwork::LocalPoster::discover)
+        .map(|poster| poster.key());
+    remove_local_posters(cache_dir, |key| {
+        key == video || Some(key) == audio.as_deref()
+    });
+}
+
+/// Delete the posters of all local files: History was cleared.
+pub(crate) fn clear_local_posters(cache_dir: &Path) {
+    suspend_poster_generation(); // as above
+    remove_local_posters(cache_dir, |_| true);
+}
+
+fn remove_local_posters(cache_dir: &Path, gone: impl Fn(&str) -> bool) {
+    let directory = cache_dir.join(okp_core::url_poster::URL_POSTER_DIR);
+    if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+        return;
+    }
+    if let Some(shelf) = POSTER_SHELF.get() {
+        shelf.forget(&gone);
+    }
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(local_poster_key)
+            .is_some_and(&gone)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The file key a local poster is named by: 16 hex digits before the first dot.
+fn local_poster_key(name: &str) -> Option<&str> {
+    let (key, _) = name.split_once('.')?;
+    (key.len() == 16 && key.bytes().all(|c| c.is_ascii_hexdigit())).then_some(key)
+}
+
 /// Shared with the session, which stores page thumbnails of online sources there
 /// ([`okp_core::url_poster`]); lookups and played-frame captures use the same key.
 pub(crate) fn poster_cache_dir() -> PathBuf {
@@ -751,6 +836,11 @@ fn poster_key_of(job: &PosterJob) -> String {
         .and_then(|stem| stem.to_str())
         .map(str::to_owned)
         .unwrap_or_default()
+}
+
+/// Which version of the poster at `path` is there: a URL poster is replaced under its name.
+pub(crate) fn poster_modified(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
 fn is_nonempty_file(path: &Path) -> bool {
@@ -1012,6 +1102,7 @@ mod tests {
             state_label: "20%".to_owned(),
             updated_at_unix: 0,
             poster_path: None,
+            poster_modified: None,
         }
     }
 
@@ -1034,6 +1125,36 @@ mod tests {
             sender.send(job.media_path.clone()).unwrap();
         });
         (shelf, receiver)
+    }
+
+    #[test]
+    fn a_volume_that_does_not_answer_does_not_hold_up_a_removal() {
+        let cache = unique_dir("forget");
+        let film = cache.join("film.mkv");
+        fs::write(&film, b"fixture").unwrap();
+        let metadata = fs::metadata(&film).unwrap();
+        let (seconds, nanos) = modified_parts(&metadata);
+        let history_path = PlaylistItem::Local(film.clone()).history_key();
+        let key = poster_cache_key(&history_path, metadata.len(), seconds, nanos);
+        let posters = cache.join(okp_core::url_poster::URL_POSTER_DIR);
+        fs::create_dir(&posters).unwrap();
+        let poster = posters.join(format!("{key}{POSTER_SUFFIX}.jpg"));
+        fs::write(&poster, b"fixture").unwrap();
+
+        let (answer, answered) = mpsc::channel::<()>();
+        forget_local_poster_with(&cache, &film, move |path| {
+            let _ = answered.recv_timeout(Duration::from_secs(5));
+            fs::metadata(path)
+        });
+        assert!(poster.is_file(), "the volume has not answered yet");
+
+        answer.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while poster.exists() {
+            assert!(std::time::Instant::now() < deadline, "the poster stayed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
@@ -1109,6 +1230,30 @@ mod tests {
             Ok(media.clone())
         );
         assert_eq!(POSTER_SUFFIX, ".p1600");
+    }
+
+    #[test]
+    fn a_poster_replaced_under_its_name_is_another_item() {
+        let dir = unique_dir("replaced");
+        let url = "https://example.com/watch?id=802";
+        let poster = url_poster_path(&dir, url);
+        touch(&poster, b"dim frame");
+        let shelf = PosterShelf::with_processor(dir.clone(), |_, _| {});
+        let project = || {
+            let mut items = [video_item(url, 100.0)];
+            shelf.project(&mut items, false);
+            items
+        };
+        let dim = project();
+        assert_eq!(dim, project(), "an unchanged file changes nothing");
+        touch(&poster, b"lit frame");
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        let file = fs::File::options().write(true).open(&poster).unwrap();
+        file.set_modified(later).unwrap();
+        let lit = project();
+        assert_eq!(lit[0].poster_path, dim[0].poster_path);
+        assert_ne!(lit, dim);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

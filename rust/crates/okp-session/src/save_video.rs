@@ -13,7 +13,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -289,6 +289,8 @@ pub struct SessionSaveVideo {
     next_job_id: u64,
     state: SaveJobState,
     closing: bool,
+    js_runtime: Vec<String>,
+    ffmpeg: Option<PathBuf>,
 }
 
 impl SessionSaveVideo {
@@ -325,6 +327,8 @@ impl SessionSaveVideo {
             next_job_id: 1,
             state: SaveJobState::Idle,
             closing: false,
+            js_runtime: Vec::new(),
+            ffmpeg: None,
         }
     }
 
@@ -332,6 +336,13 @@ impl SessionSaveVideo {
     /// during export can also persist a versioned quarantine tombstone directly.
     pub fn set_replay_cache(&mut self, cache: Option<ReplayCache>) {
         self.replay_cache = cache;
+    }
+
+    /// The player's own tools, which `yt-dlp` does not find by itself: the options that name
+    /// its JavaScript runtime, and its ffmpeg. They apply to the next download.
+    pub fn set_download_tools(&mut self, js_runtime: Vec<String>, ffmpeg: Option<PathBuf>) {
+        self.js_runtime = js_runtime;
+        self.ffmpeg = ffmpeg;
     }
 
     pub fn prepare(&mut self, input: PrepareInput) -> SaveVideoActionResult {
@@ -526,9 +537,13 @@ impl SessionSaveVideo {
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => {
+                        self.state = SaveJobState::AwaitingDestination(prepared);
                         return (
-                            SaveVideoActionResult::Unavailable {
+                            SaveVideoActionResult::ChooseAgain {
+                                job_id,
                                 message: format!("Could not inspect that destination: {error}"),
+                                suggested_filename,
+                                required_extension,
                             },
                             Vec::new(),
                         );
@@ -570,9 +585,13 @@ impl SessionSaveVideo {
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => {
+                        self.state = SaveJobState::AwaitingDestination(prepared);
                         return (
-                            SaveVideoActionResult::Unavailable {
+                            SaveVideoActionResult::ChooseAgain {
+                                job_id,
                                 message: format!("Could not inspect that destination: {error}"),
+                                suggested_filename,
+                                required_extension,
                             },
                             Vec::new(),
                         );
@@ -934,7 +953,14 @@ impl SessionSaveVideo {
                                 message: "Save canceled".to_owned(),
                             });
                         }
-                        CopyOutcome::ExportError(SaveExportError::DestinationExists) => {
+                        CopyOutcome::ExportError(error) if error.blames_destination() => {
+                            // The video is there, and only this place would not take it.
+                            let message = if matches!(error, SaveExportError::DestinationExists) {
+                                "A file appeared there; choose another name"
+                            } else {
+                                eprintln!("Save video copy failed: {error}");
+                                "The video could not be saved there; choose another place"
+                            };
                             let prepared = PreparedJob {
                                 job_id,
                                 snapshot: active.snapshot,
@@ -950,7 +976,7 @@ impl SessionSaveVideo {
                             self.state = SaveJobState::AwaitingDestination(prepared);
                             out.push(SaveVideoEvent::ChooseAgain {
                                 job_id,
-                                message: "A file appeared there; choose another name".to_owned(),
+                                message: message.to_owned(),
                                 suggested_filename,
                                 required_extension,
                             });
@@ -1171,7 +1197,7 @@ impl SessionSaveVideo {
 
         let staging = tempfile::Builder::new()
             .prefix(SAVE_DOWNLOAD_STAGING_PREFIX)
-            .tempdir_in(&parent_directory)
+            .tempdir_in(download_folder(&parent_directory, std::env::temp_dir()))
             .map_err(|error| format!("Could not prepare the destination folder: {error}"))?;
         let staging_path = staging.path().to_path_buf();
         let download_journal = if prepared.snapshot.private_at_start {
@@ -1198,12 +1224,14 @@ impl SessionSaveVideo {
         )
         .map_err(|error| format!("This video cannot be saved: {error}"))?;
         request.format_selector = prepared.snapshot.format_selector.clone();
+        request.ffmpeg_location = self.ffmpeg.clone();
 
         let job_id = prepared.job_id;
-        let download = MediaDownloadJob::start(
+        let download = MediaDownloadJob::start_with_js_runtime(
             DownloadJobId(job_id),
             request,
             executable,
+            self.js_runtime.clone(),
             Arc::clone(&self.notify),
         )
         .map_err(|error| format!("Could not start the video download worker: {error}"))?;
@@ -1354,6 +1382,21 @@ impl SessionSaveVideo {
         let initial = active.progress_event();
         self.state = SaveJobState::Copying(active);
         Ok(initial)
+    }
+}
+
+/// The longest folder, in UTF-16 units, that the names of a download in progress still fit
+/// below: Windows ends a path at 259 of them for the programs that download.
+const MAX_DOWNLOAD_FOLDER: usize = 160;
+
+/// Where to download to: next to the destination, which has the room for a video. The copy
+/// to the destination manages a long path, yt-dlp and ffmpeg may not.
+fn download_folder(destination: &Path, temporary: PathBuf) -> PathBuf {
+    let length = destination.to_string_lossy().encode_utf16().count();
+    if cfg!(windows) && length > MAX_DOWNLOAD_FOLDER {
+        temporary
+    } else {
+        destination.to_path_buf()
     }
 }
 
@@ -1586,6 +1629,83 @@ mod tests {
     }
 
     #[test]
+    fn a_destination_that_fails_at_the_end_is_asked_for_again_and_the_video_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let (cache, _cached_path, wav) = seed_cached_wav(root.path(), url);
+        let mut save = SessionSaveVideo::new(None, Arc::new(|| {}));
+        save.set_replay_cache(Some(cache.clone()));
+        let pinned = cache.pin_for_verification(url, None).unwrap().unwrap();
+        save.prepare_with_pinned(
+            PrepareInput {
+                original_url: url.to_owned(),
+                requested_title: Some("Clip".to_owned()),
+                current_title: None,
+                history_title: None,
+                format_selector: None,
+                private_at_start: false,
+                is_live: false,
+                yt_dlp_available: false,
+                acquired_replay: None,
+            },
+            Some(pinned),
+        );
+        let confirm = |save: &mut SessionSaveVideo, target: &Path| {
+            save.confirm_destination(1, target.to_string_lossy().into_owned(), None)
+                .0
+        };
+
+        // Nothing is there yet, so the name looks free. Only the write finds out.
+        let gone = root.path().join("gone").join("Clip.wav");
+        assert!(matches!(
+            confirm(&mut save, &gone),
+            SaveVideoActionResult::Started { .. }
+        ));
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
+        let message = 'asked: loop {
+            for event in save.poll(false) {
+                match event {
+                    SaveVideoEvent::ChooseAgain { message, .. } => break 'asked message,
+                    SaveVideoEvent::Progress { .. } => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            message,
+            "The video could not be saved there; choose another place"
+        );
+
+        // A name the system refuses at once does not lose the video either.
+        let refused = root.path().join(format!("{}.wav", "x".repeat(300)));
+        let refusal = confirm(&mut save, &refused);
+        if cfg!(unix) {
+            assert!(
+                matches!(refusal, SaveVideoActionResult::ChooseAgain { .. }),
+                "{refusal:?}"
+            );
+            let target = root.path().join("Clip.wav");
+            confirm(&mut save, &target);
+            wait_terminal_events(&mut save);
+            assert_eq!(fs::read(&target).unwrap(), wav);
+        }
+    }
+
+    #[test]
+    fn a_download_leaves_a_destination_folder_too_deep_for_windows() {
+        let temporary = PathBuf::from("temporary");
+        let deep = PathBuf::from("d".repeat(MAX_DOWNLOAD_FOLDER + 1));
+        let expected = if cfg!(windows) { &temporary } else { &deep };
+        assert_eq!(&download_folder(&deep, temporary.clone()), expected);
+        assert_eq!(
+            download_folder(Path::new("videos"), temporary),
+            Path::new("videos")
+        );
+    }
+
+    #[test]
     fn pinned_replay_defers_sha256_to_copy_worker_and_rejects_tamper_without_writing_dest() {
         let root = tempfile::tempdir().unwrap();
         let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
@@ -1699,6 +1819,7 @@ mod tests {
                     kind: SaveStagingKind::CopyPartialFile,
                     target_file_name: "interrupted.mkv".to_owned(),
                     owner_pid: dead_pid,
+                    owner_started: None,
                     created_at_unix: 1,
                 },
                 SaveStagingRecord {
@@ -1706,6 +1827,7 @@ mod tests {
                     kind: SaveStagingKind::DownloadTempDir,
                     target_file_name: "interrupted.mkv".to_owned(),
                     owner_pid: dead_pid,
+                    owner_started: None,
                     created_at_unix: 1,
                 },
                 SaveStagingRecord {
@@ -1713,6 +1835,7 @@ mod tests {
                     kind: SaveStagingKind::CopyPartialFile,
                     target_file_name: "active.mkv".to_owned(),
                     owner_pid: std::process::id(),
+                    owner_started: None,
                     created_at_unix: unix_now_i64(),
                 },
                 SaveStagingRecord {
@@ -1720,6 +1843,7 @@ mod tests {
                     kind: SaveStagingKind::CopyPartialFile,
                     target_file_name: "interrupted.mkv".to_owned(),
                     owner_pid: dead_pid,
+                    owner_started: None,
                     created_at_unix: 1,
                 },
             ],
@@ -1771,6 +1895,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "priv.mkv".to_owned(),
                 owner_pid: 999_999,
+                owner_started: None,
                 created_at_unix: 1,
             }],
         };

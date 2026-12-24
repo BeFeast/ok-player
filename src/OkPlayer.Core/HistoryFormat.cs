@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Linq;
+using OkPlayer.Core;
 
 namespace OkPlayer.App.Services;
 
@@ -22,6 +23,35 @@ public readonly record struct HistoryRowState(HistoryStateKind Kind, double Perc
 /// the bucket table and the master "when" strings) exactly.</summary>
 public static class HistoryFormat
 {
+    /// <summary>How long history is kept, for "Everything you've opened · …" and "End of history · …". The words of
+    /// the shared core (<c>retention_summary</c>).</summary>
+    /// <param name="days">The setting; 0 keeps everything.</param>
+    public static string RetentionLabel(int days) => days <= 0 ? "kept forever" : $"keeping last {days} day{(days == 1 ? "" : "s")}";
+
+    /// <summary>What Settings says after the viewer chose how long history is kept.</summary>
+    /// <param name="saved">The choice was written down. Nothing was removed otherwise.</param>
+    /// <param name="days">What is kept now, as the settings file has it.</param>
+    public static string RetentionChangeLabel(bool saved, int days, int pruned) =>
+        !saved ? "Not saved: the settings file can't be written right now. Nothing was removed"
+        : days <= 0 ? "History kept forever"
+        : pruned > 0 ? $"Removed {pruned} older item{(pruned == 1 ? "" : "s")}"
+        : "Retention updated";
+
+    /// <summary>What the viewer is told after "Remove from history", on Home and in History.</summary>
+    public static string RemovalLabel(HistoryEditResult result) => result == HistoryEditResult.NotSaved
+        ? "Not removed: the history could not be saved. Try again" : "Removed from history";
+
+    /// <summary>Whether what plays is written down, for the foot of Home and History.</summary>
+    public static string RecordingLabel(bool isPrivate) => isPrivate ? "Private mode" : "Recording history";
+
+    /// <summary>Why a bookmark or a chapter was not added, in the words of the shared core.</summary>
+    /// <param name="mark">"bookmark" or "chapter".</param>
+    /// <returns>Null when there is no such reason, as for a stream or for a mark that is there already.</returns>
+    public static string? NotAddedLabel(bool isPrivate, bool removed, string mark) =>
+        isPrivate ? $"Private session — {mark} not saved"
+        : removed ? $"Removed from history — reopen the file to save {mark}s"
+        : null;
+
     /// <summary>Bucket a file by its last-opened day relative to <paramref name="nowLocal"/>:
     /// same day → Today, one day back → Yesterday, 2–6 days → EarlierThisWeek (a rolling week, not the
     /// calendar week), 7+ → Earlier. A future timestamp (clock skew) folds into Today.</summary>
@@ -57,22 +87,32 @@ public static class HistoryFormat
         };
     }
 
-    /// <summary>Resume state for a row. Finished files show a chip; files under 5% watched show a
+    /// <summary>Resume state for a row. Finished files show a chip; files still in the opening part
+    /// (<see cref="OkPlayer.Core.RecentsShelf.OpeningEnd"/>), which open from the start, show a
     /// "barely started" hint ("3m in · 4%"); everything else shows time remaining ("23m left").
     /// Minutes are clamped to ≥ 1 so a just-started or nearly-done file never reads "0m".</summary>
-    public static HistoryRowState DeriveState(double position, double duration, bool finished)
+    public static HistoryRowState DeriveState(string path, double position, double duration, bool finished)
     {
         if (finished)
             return new HistoryRowState(HistoryStateKind.Finished, 0, "");
         double pct = duration > 0 ? position / duration : 0;
-        if (pct < 0.05)
+        if (!(duration > 0) || position <= OkPlayer.Core.RecentsShelf.OpeningEnd(path, duration))
         {
             int minIn = Math.Max(1, (int)Math.Round(position / 60));
             return new HistoryRowState(HistoryStateKind.Barely, pct, $"{minIn}m in · {(int)Math.Round(pct * 100)}%");
         }
-        int leftMin = Math.Max(1, (int)Math.Ceiling((duration - position) / 60));
-        return new HistoryRowState(HistoryStateKind.Progress, pct, $"{leftMin}m left");
+        return new HistoryRowState(HistoryStateKind.Progress, pct, $"{MinutesLeft(duration - position)}m left");
     }
+
+    /// <summary>The same for a card of Home, with the hours by themselves: "1h 52m left". Home and History round alike, so
+    /// one film never has two times.</summary>
+    public static string TimeLeft(double seconds)
+    {
+        int minutes = MinutesLeft(seconds);
+        return minutes >= 60 ? $"{minutes / 60}h {minutes % 60}m left" : $"{minutes}m left";
+    }
+
+    private static int MinutesLeft(double seconds) => Math.Max(1, (int)Math.Ceiling(seconds / 60));
 
     /// <summary>A short location breadcrumb for the row's secondary line: the last two folder segments
     /// of the file's directory joined with " › " (e.g. "Severance › Season 02"). Bare drive roots
@@ -83,6 +123,8 @@ public static class HistoryFormat
     {
         if (string.IsNullOrEmpty(path))
             return string.Empty;
+        if (YouTubeLink.Classify(path, out _) == YouTubeLinkKind.Video)
+            return "YouTube";
         string[] parts = path.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length <= 1)
             return string.Empty; // just a bare filename — no folder to show

@@ -17,10 +17,6 @@ public sealed partial class PlayerView
     private InFocusSession? _inFocus; // while the panel is open
     private bool _inFocusWired;
 
-    /// <summary>Trailers, similar films and facts of a Jellyfin stream. Null until a Jellyfin account supplies
-    /// them; then the panel leaves these parts out.</summary>
-    internal IFilmPageSource? FilmPages { get; set; }
-
     private void OnInFocusClick(object sender, RoutedEventArgs e) => ToggleInFocus();
 
     private void ToggleInFocus()
@@ -37,7 +33,7 @@ public sealed partial class PlayerView
         WireInFocus();
         if (_panelOpen)
             TogglePanel(); // the two panels share the right edge
-        var session = new InFocusSession(new InFocusCore(), () => _history.Private, Log.Step, FilmPages);
+        var session = new InFocusSession(new InFocusCore(), () => _history.Private, Log.Step, _jellyfinQueue);
         _inFocus = session;
         session.Open(new InFocusMedia(path!, Vm.Duration), Vm.Position, PlaysOriginalAudio(), InFocusChapters());
         InFocusHost.Attach(session);
@@ -64,6 +60,7 @@ public sealed partial class PlayerView
         InFocusHost.CloseRequested += CloseInFocus;
         InFocusHost.SeekRequested += Vm.SeekToSeconds;
         InFocusHost.LinkRequested += OpenInFocusLink;
+        InFocusHost.FilmRequested += film => _ = OpenJellyfinFilmAsync(film);
         PrivateModeToggle.Click += (_, _) => _inFocus?.PrivateChanged(); // runs after OnPrivateModeClick
         MiniPlayerRequested += (_, _) => CloseInFocus(); // it would cover the whole mini player
     }

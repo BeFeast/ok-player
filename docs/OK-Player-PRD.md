@@ -349,15 +349,15 @@ Only a confirmed open asks the shell for the current app-owned session. No guest
 
 If the host refuses a resolved video or separate audio URL, the player requests a fresh stream once at the current position using the same active connection. Losing the connection, entering Private or losing the managed tool stops this retry. Refusal of account access itself is terminal. No account refusal is retried as a guest. Playback through the managed extractor does not synchronize YouTube Watch History.
 
-This policy applies to every shell with an app-owned account. The macOS shell currently supplies one. Linux's separately authorized browser and file sources are for recovery only. Their permissions do not imply a connected account. Windows does not currently supply an app-owned YouTube sign-in.
+This policy applies to every shell with an app-owned account. The macOS shell currently supplies one. Linux's separately authorized browser and file sources are for recovery only. Their permissions do not imply a connected account. Windows supplies only the recovery sign-in of step 4 below, never a playback connection: every open there first goes signed out, and the sign-in is taken only after YouTube refused the video without it. Windows has no **Use for Playback** and mints no PO token (step 3) yet; both are separate work.
 
 A public video that plays in a browser must play in OK Player. Without a connected account, when YouTube answers "Sign in to confirm you're not a bot", the shared core (okp-core/okp-session) recovers by itself, in this order, and shells only render:
 
-1. **Current yt-dlp and its JavaScript runtime:** the player keeps its own copy of the official yt-dlp release binary in its data directory, verified against the release's SHA2-256SUMS, and its own copy of Deno, the JavaScript runtime yt-dlp needs for full YouTube support and enables by default, verified against Deno's published SHA-256. Both are checked daily and again after a bot-wall failure. The managed yt-dlp is preferred over a yt-dlp on PATH (an explicit executable path still wins). The first run is plain; if YouTube blocks it, the next run uses the managed Deno, which switches yt-dlp to its JavaScript-backed clients. A resolved stream YouTube refuses to serve (HTTP 403/410/429 on a small probe) counts as blocked, so the chain moves on.
+1. **Current yt-dlp and its JavaScript runtime:** the player keeps its own copy of the official yt-dlp release binary in its data directory, verified against the release's SHA2-256SUMS, and its own copy of Deno, the JavaScript runtime yt-dlp needs for full YouTube support and enables by default, verified against Deno's published SHA-256. Both are checked daily and again after a bot-wall failure. The managed yt-dlp is preferred over a yt-dlp on PATH (an explicit executable path still wins). Windows also bundles both programs: a new release must run once before the player switches to it, and the bundled copy resolves the video when the managed one is missing or does not run. The first run is plain; if YouTube blocks it, the next run uses the managed Deno, which switches yt-dlp to its JavaScript-backed clients. A resolved stream YouTube refuses to serve (HTTP 403/410/429 on a small probe) counts as blocked, so the chain moves on.
    Opening a URL, by any route and including the URL that just failed, always starts a fresh resolve and replaces the failure card.
 2. **Alternative YouTube player clients** that need no sign-in, in one more yt-dlp run.
 3. **A PO token from a player-owned web view, without an account:** a guest web view (non-persistent store) loads YouTube and mints the token with YouTube's own web client. The token is kept in memory only, at most six hours.
-4. **Legacy recovery-only YouTube sign-in:** the user signs in once in a visible web view the player owns, with its own website data store, so no browser's data is ever read. Before a resolve that needs it, the player exports that store's youtube.com/google.com cookies to a private (0600) temporary Netscape cookies file, passes it to yt-dlp, deletes it afterwards, and writes cookies YouTube rotated back to its store, which stays the source of truth. Settings → Integration → YouTube shows the sign-in state with Sign in and Sign out (Sign out clears the store). A Private session never uses the sign-in. The same temporary handoff serves connected playback. Save and background downloads never receive the sign-in.
+4. **Legacy recovery-only YouTube sign-in:** the user signs in once in a visible web view the player owns, with its own website data store, so no browser's data is ever read. Before a resolve that needs it, the player exports that store's youtube.com/google.com cookies to a private (0600) temporary Netscape cookies file, passes it to yt-dlp, deletes it afterwards, and writes cookies YouTube rotated back to its store, which stays the source of truth. Settings → Integration → YouTube shows the sign-in state with Sign in and Sign out (Sign out clears the store). A Private session never uses the sign-in. The same temporary handoff serves connected playback. On Windows the sign-in window is WebView2 with a profile of its own that is removed when the window closes; the exported cookies are the store, kept in one file encrypted for the current Windows user (DPAPI), the temporary cookies file is readable by that user only, and the copy of yt-dlp installed with the player counts as managed. Sign out, a new sign-in and a Private session stop a yt-dlp that runs with the sign-in, and cookies it rotated are written back only to the sign-in they were taken from. Save and background downloads never receive the sign-in.
 5. **The failure card** appears only when every step failed. It says what the player tried, never yt-dlp's raw text, and offers "Sign in to YouTube" only if that video and extractor can use the app sign-in and no sign-in has been used.
 
 ### 10.3 Playlist, queue & play modes
@@ -397,7 +397,7 @@ Audio and video are deliberately under-exposed. The user must rarely visit these
 
 ### 12.1 Resume [MVP]
 - On reopen, **auto-resume** from last position.
-- **Skip resume** if `< 5%` watched ("barely started") or **near the end** ("finished" — no resume 30 s before credits).
+- **Skip resume** in the opening part ("barely started") or **near the end** ("finished" — no resume 30 s before credits). The opening part is the first **5%**, but at most **60 seconds** of a sound file (by its extension, `.m4b` included) and at most **6 minutes** of anything else, so a long recording keeps its place. Home, History and the player use the same rule.
 - A companion-app launch with an explicit "resume from X" **overrides** the player's remembered position (§13.1).
 
 ### 12.2 Per-file memory [MVP]
@@ -405,7 +405,7 @@ Persisted per media file (keyed to path; stable keying for moved files is a Late
 
 | Remembered | Notes |
 |---|---|
-| Playback position | Drives resume; subject to the 5% / near-end rule. |
+| Playback position | Drives resume; subject to the opening / near-end rule. |
 | Subtitle track + offset | Aligns with P2-S10. |
 | Audio track | Selected audio track only. |
 | Volume | Including >100% boost level. |
@@ -619,7 +619,7 @@ instance instead of stacking another. Curated-simplicity = 3/10 — smart defaul
 | Panel | Contains | Notes |
 |---|---|---|
 | **Appearance** | Theme (Light / Auto), accent source (system accent vs. OK Player accent), Mica intensity/tint per surface. | Home for all theming — resolves the IA gap (§21 Q12); see §16.3. |
-| **Playback** | Resume behavior (auto-resume; skip if <5%/near-end), auto-advance, repeat/shuffle defaults, default speed + step size, jump ±N value, A–B defaults, gapless toggle. | Smart defaults preselected. |
+| **Playback** | Resume behavior (auto-resume; skip the opening/near-end), auto-advance, repeat/shuffle defaults, default speed + step size, jump ±N value, A–B defaults, gapless toggle. | Smart defaults preselected. |
 | **Subtitles** | Default track-language pref, auto-load external SRT (on), **2–3 style presets** (preview swatches), default delay, per-file offset memory (on), Scribe **Generate** defaults + Online-search source (Day-2 grouped, may be disabled). | Presets only — NOT a per-property editor. |
 | **Video** | Hardware decoding (auto), HDR handling (Later: tone-map/passthrough — shown future/disabled), **"Rarely used" group** (aspect, zoom/pan, rotate, deinterlace). No upscaling/shaders (absent by design). | Geometry collapsed by default. |
 | **Audio** | Output device, volume boost >100% cap, default audio delay. Normalization is a non-exposed sensible default (no control). | Lightly exposed. |

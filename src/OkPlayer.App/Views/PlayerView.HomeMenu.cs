@@ -1,0 +1,134 @@
+using System.Linq;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using OkPlayer.App.Services;
+using OkPlayer.App.ViewModels;
+using OkPlayer.Core;
+using Windows.Foundation;
+
+namespace OkPlayer.App.Views;
+
+/// <summary>The menu of the cards on Home, and where the focus goes when one of them is removed.</summary>
+public sealed partial class PlayerView
+{
+    /// <summary>A right-click on a card, or the Menu key or Shift+F10 while it has the focus.</summary>
+    private void OnHomeCardContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        e.Handled = true; // the menu of the player stays away
+        if (sender is not FrameworkElement { Tag: string path } card)
+            return;
+        if (e.TryGetPosition(card, out Point at))
+            ShowHomeMenu(path, card, at);
+        else
+            ShowHomeMenu(path, e.OriginalSource as FrameworkElement ?? card, null);
+    }
+
+    private void OnHomeCardMoreClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string path } button)
+            ShowHomeMenu(path, button, null);
+    }
+
+    private void ShowHomeMenu(string path, FrameworkElement target, Point? at)
+    {
+        if (Recents.FirstOrDefault(entry => entry.Path == path) is not { } card || _history.Get(path) is not { } record)
+            return;
+        MenuFlyout menu = HistoryView.NewMenu();
+        HomeMenuAction? chosen = null;
+        foreach (HomeMenuItem item in HomeMenu.For(path, record, App.Settings.Current.ResumePlayback,
+                     MediaActive ? _currentPath : null, _lanes.Parked))
+        {
+            if (item.BeginsGroup)
+                menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(HistoryView.MenuItem(item.Text, (_, _) => chosen = item.Action));
+        }
+        // A menu that closes gives the focus back to the card. Only then may it move on, or it would be taken back.
+        menu.Closed += (_, _) =>
+        {
+            if (chosen is { } action && !_viewUnloaded)
+                RunHomeMenu(action, card);
+        };
+        if (at is { } point)
+            menu.ShowAt(target, new FlyoutShowOptions { Position = point });
+        else
+            menu.ShowAt(target);
+    }
+
+    private void RunHomeMenu(HomeMenuAction action, RecentEntry card)
+    {
+        switch (action)
+        {
+            case HomeMenuAction.Open:
+                OpenFromHome(card.Path);
+                break;
+            case HomeMenuAction.PlayFromStart:
+                OpenFromHome(card.Path, fromStart: true);
+                break;
+            case HomeMenuAction.SaveVideo:
+                SaveVideo(new VideoToSave(card.Path, card.Title, Live: false));
+                break;
+            case HomeMenuAction.ShowInHistory:
+                OpenHistory();
+                HistorySurface.ShowEntry(card.Path);
+                break;
+            case HomeMenuAction.Remove:
+                RemoveFromHome(card.Path);
+                break;
+        }
+    }
+
+    /// <summary>Forget it. The file stays, and when it plays, it plays on.</summary>
+    private void RemoveFromHome(string path)
+    {
+        var before = Recents.Select(entry => entry.Path).ToList();
+        HistoryEditResult result = _history.Remove(path);
+        ShowToast(HistoryFormat.RemovalLabel(result));
+        if (result != HistoryEditResult.NotSaved)
+            DispatcherQueue.TryEnqueue(() => // after OnHistoryChanged, which lists the cards again
+                FocusHomeCard(HomeMenu.NeighbourOf(path, before, Recents.Select(entry => entry.Path).ToList())));
+    }
+
+    /// <summary>Focus the card of <paramref name="path"/>, wherever it is now: the large one, one of the row, or one
+    /// behind "+N more". With null, what an empty Home begins with.</summary>
+    private void FocusHomeCard(string? path)
+    {
+        if (_viewUnloaded || CurrentPage != PlayerPage.Home)
+            return;
+        RecentEntry? card = Recents.FirstOrDefault(entry => entry.Path == path);
+        bool overflow = card is not null && OverflowRecents.Contains(card);
+        if (MoreRecentsLink.Flyout.IsOpen && !overflow)
+        {
+            // The last row of the list is gone. The list gives the focus back when it closes, so wait for that.
+            void OnClosed(object? sender, object e)
+            {
+                MoreRecentsLink.Flyout.Closed -= OnClosed;
+                FocusHomeCard(path);
+            }
+            MoreRecentsLink.Flyout.Closed += OnClosed;
+            MoreRecentsLink.Flyout.Hide();
+            return;
+        }
+        if (card is null)
+        {
+            WelcomeCard.UpdateLayout();
+            FirstRunOpenButton.Focus(FocusState.Programmatic);
+        }
+        else if (overflow && !MoreRecentsLink.Flyout.IsOpen)
+            MoreRecentsLink.Focus(FocusState.Programmatic);
+        else if (overflow)
+            FocusItem(OverflowRecentsList, card);
+        else if (HomeLeads.FirstOrDefault() is { } lead && lead.Item == card)
+            FocusItem(HomeLeadList, lead);
+        else
+            FocusItem(RecentsList, card);
+    }
+
+    private static void FocusItem(ItemsControl list, object item)
+    {
+        list.UpdateLayout(); // the card may have been listed only now
+        if (list.ContainerFromItem(item) is { } container)
+            (FocusManager.FindFirstFocusableElement(container) as Control)?.Focus(FocusState.Programmatic);
+    }
+}

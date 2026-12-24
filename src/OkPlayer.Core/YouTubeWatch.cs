@@ -1,0 +1,60 @@
+using OkPlayer.Core.Ffi;
+
+namespace OkPlayer.Core;
+
+/// <summary>
+/// Tells the core's YouTube page what the player watches, so that its lists show a video as started or viewed.
+/// An open YouTube window is told, because it holds the lists; otherwise a page of its own is used. Nothing goes to
+/// YouTube. Call it from the UI thread, and never for a private session.
+/// </summary>
+public sealed class YouTubeWatch(Func<IYouTubePage> open)
+{
+    /// <summary>Shorter steps are not worth a write.</summary>
+    private const double Step = 5;
+
+    private Task _queue = Task.CompletedTask;
+    private IYouTubePage? _page; // used and set only inside the queue
+    private (string Url, double Position, bool Finished)? _last;
+
+    /// <param name="window">The lists of the open YouTube window, or null.</param>
+    public void Report(YouTubeBrowser? window, string url, double position, double duration, bool finished)
+    {
+        if (!double.IsFinite(position) || !double.IsFinite(duration) || duration <= 0 || position <= 0)
+            return;
+        if (_last is { } last && last.Url == url && last.Finished == finished && Math.Abs(last.Position - position) < Step)
+            return;
+        _last = (url, position, finished);
+        if (window is not null)
+        {
+            Release(); // it would not see what the window writes
+            _ = window.WatchedAsync(url, position, duration, finished);
+            return;
+        }
+        Then(() => (_page ??= open()).Progress(url, position, duration, finished));
+    }
+
+    /// <summary>The player closes: wait for what is still being written, but not for long.</summary>
+    public void Finish(TimeSpan limit)
+    {
+        Release();
+        _queue.Wait(limit);
+    }
+
+    private void Release() => Then(() =>
+    {
+        _page?.Dispose();
+        _page = null;
+    });
+
+    private void Then(Action step) => _queue = _queue.ContinueWith(_ =>
+    {
+        try
+        {
+            step();
+        }
+        catch (Exception e) when (e is OkpCoreException or ArgumentException)
+        {
+            // The place itself is in History. Only the mark in the lists is missing.
+        }
+    }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+}

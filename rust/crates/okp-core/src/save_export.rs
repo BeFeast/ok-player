@@ -17,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::queue_resume::{contains_credential_marker, fully_decoded, sensitive_query_key};
+
 pub const SAVED_VIDEO_INDEX_VERSION: u32 = 1;
 pub const SAVE_STAGING_MANIFEST_VERSION: u32 = 1;
 pub const SAVE_STAGING_MANIFEST_FILENAME: &str = "save-staging.json";
@@ -125,6 +127,21 @@ pub fn decide_after_picker(
             private_at_start: snapshot.private_at_start,
         },
     }
+}
+
+/// Whether an address names a user, a password, a token or a signature. Such a video is not
+/// public, and its address must not reach a tool's command line or the saved-path index.
+#[must_use]
+pub fn address_has_credentials(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    authority.contains('@')
+        || contains_credential_marker(url)
+        || query.split(['&', ';', '#']).any(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            fully_decoded(key).is_none_or(|key| sensitive_query_key(&key))
+        })
 }
 
 /// Choose the display title for a Save Video operation in priority order:
@@ -357,6 +374,28 @@ impl SaveExportError {
     }
 }
 
+impl SaveExportError {
+    /// The video itself is fine and only this destination would not take it, so another one may.
+    #[must_use]
+    pub const fn blames_destination(&self) -> bool {
+        match self {
+            Self::InvalidRequest(_)
+            | Self::DestinationInspect(_)
+            | Self::DestinationExists
+            | Self::StagingCreate(_)
+            | Self::DestinationWrite(_)
+            | Self::DestinationFlush(_)
+            | Self::DestinationSync(_)
+            | Self::Publish(_) => true,
+            Self::SourceOpen(_)
+            | Self::SourceMetadata(_)
+            | Self::SourceNotFile
+            | Self::SourceRead(_)
+            | Self::Cancelled => false,
+        }
+    }
+}
+
 impl fmt::Display for SaveExportError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -475,7 +514,8 @@ fn export_from_reader(
     report_progress: &mut impl FnMut(SaveExportProgress),
 ) -> Result<SavedVideo, SaveExportError> {
     reject_existing_destination(&request.target)?;
-    let parent = destination_parent(&request.target);
+    let target = working_path(&request.target).map_err(SaveExportError::DestinationInspect)?;
+    let parent = destination_parent(&target);
     let prefix = staging_prefix(&request.target);
     // Declared before `staging` so `staging` is dropped (unlinking the partial)
     // before this guard unregisters the path from the staging journal.
@@ -537,7 +577,7 @@ fn export_from_reader(
         return Err(SaveExportError::Cancelled);
     }
 
-    match staging.persist_noclobber(&request.target) {
+    match staging.persist_noclobber(&target) {
         Ok(file) => drop(file),
         Err(error) => {
             let tempfile::PersistError { error, file } = error;
@@ -587,13 +627,60 @@ fn destination_parent(target: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// What a staging file adds to the name of its target: `.` + `.ok-player-` + six random
+/// characters + `.partial`.
+const STAGING_NAME_EXTRA: usize = 26;
+/// The longest name of a file, in bytes on Linux and in UTF-16 units, which are never more, on
+/// Windows and macOS.
+const MAX_FILE_NAME: usize = 255;
+
 fn staging_prefix(target: &Path) -> String {
     let name = target
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or("video");
-    format!(".{name}.ok-player-")
+    // A name that is itself about as long as a name can be is cut.
+    let mut end = name.len().min(MAX_FILE_NAME - STAGING_NAME_EXTRA);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(".{}.ok-player-", &name[..end])
+}
+
+/// The path as the copy uses it. Windows takes no path beyond 259 characters in its usual form,
+/// and the staging file has a longer one than its target.
+fn working_path(target: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let full = std::path::absolute(target)?;
+        if let Some(text) = full.to_str()
+            && text.encode_utf16().count() + STAGING_NAME_EXTRA >= WINDOWS_LONG_PATH
+        {
+            return Ok(PathBuf::from(extended_length(text)));
+        }
+        Ok(target.to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(target.to_path_buf())
+    }
+}
+
+/// Well below the limit of 259 characters. A folder has to stay below 248.
+#[cfg(windows)]
+const WINDOWS_LONG_PATH: usize = 240;
+
+/// The form of a full Windows path that has no limit of 259 characters.
+#[cfg(any(windows, test))]
+fn extended_length(path: &str) -> String {
+    if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+        path.to_owned()
+    } else if let Some(share) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{share}")
+    } else {
+        format!(r"\\?\{path}")
+    }
 }
 
 /// Minimal human-readable state linking an original public URL to the latest
@@ -736,6 +823,10 @@ pub struct SaveStagingRecord {
     pub kind: SaveStagingKind,
     pub target_file_name: String,
     pub owner_pid: u32,
+    /// When the owner was started, where the system says so. Tells it from a later process
+    /// with the same id. Records of older versions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_started: Option<u64>,
     pub created_at_unix: i64,
 }
 
@@ -767,7 +858,11 @@ impl SaveStagingManifest {
 /// Result of checking whether a recorded owner PID is still running.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessLiveness {
-    Alive,
+    Alive {
+        /// When the process that has this id now was started. `None` where the system does not
+        /// say; the id alone counts there.
+        started: Option<u64>,
+    },
     Dead,
     Unknown,
 }
@@ -790,11 +885,9 @@ pub fn default_process_liveness(pid: u32) -> ProcessLiveness {
     if pid == 0 {
         return ProcessLiveness::Unknown;
     }
-    if pid == std::process::id() {
-        return ProcessLiveness::Alive;
-    }
     #[cfg(unix)]
     {
+        const ALIVE: ProcessLiveness = ProcessLiveness::Alive { started: None };
         let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
             return ProcessLiveness::Unknown;
         };
@@ -804,17 +897,89 @@ pub fn default_process_liveness(pid: u32) -> ProcessLiveness {
         // SAFETY: `raw_pid > 0` and signal 0 only checks process existence.
         let rc = unsafe { libc::kill(raw_pid, 0) };
         if rc == 0 {
-            return ProcessLiveness::Alive;
+            return ALIVE;
         }
         match io::Error::last_os_error().raw_os_error() {
             Some(libc::ESRCH) => ProcessLiveness::Dead,
-            Some(libc::EPERM) => ProcessLiveness::Alive,
+            Some(libc::EPERM) => ALIVE,
             _ => ProcessLiveness::Unknown,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_process_liveness(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         ProcessLiveness::Unknown
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_liveness(pid: u32) -> ProcessLiveness {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const NEVER: FILETIME = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: plain values; the handle is checked and closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        // The system's answer for an id that no process has.
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+        {
+            ProcessLiveness::Dead
+        } else {
+            ProcessLiveness::Unknown
+        };
+    }
+    let mut exit_code = 0_u32;
+    let (mut created, mut exited, mut kernel, mut user) = (NEVER, NEVER, NEVER, NEVER);
+    // SAFETY: `process` is an open handle, and every pointer is to a live local.
+    let (has_code, has_times) = unsafe {
+        let answers = (
+            GetExitCodeProcess(process, &mut exit_code) != 0,
+            GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0,
+        );
+        CloseHandle(process);
+        answers
+    };
+    // An id stays taken after the end while somebody still has a handle.
+    if has_code && exit_code != STILL_ACTIVE as u32 {
+        return ProcessLiveness::Dead;
+    }
+    if !has_times {
+        return ProcessLiveness::Unknown;
+    }
+    ProcessLiveness::Alive {
+        started: Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)),
+    }
+}
+
+/// When this process was started, as [`default_process_liveness`] tells it.
+fn own_start() -> Option<u64> {
+    match default_process_liveness(std::process::id()) {
+        ProcessLiveness::Alive { started } => started,
+        ProcessLiveness::Dead | ProcessLiveness::Unknown => None,
+    }
+}
+
+/// Whether nobody works on a recorded artifact any more. In doubt it has to be a day old.
+fn is_orphan(record: &SaveStagingRecord, owner: ProcessLiveness, now_unix: i64) -> bool {
+    match (owner, record.owner_started) {
+        (ProcessLiveness::Dead, _) => true,
+        (ProcessLiveness::Alive { started: None }, _) => false,
+        // Windows gives an id out again soon, so another process may have it by now.
+        (ProcessLiveness::Alive { started: Some(now) }, Some(then)) => now != then,
+        (ProcessLiveness::Alive { started: Some(_) }, None) | (ProcessLiveness::Unknown, _) => {
+            now_unix.saturating_sub(record.created_at_unix) >= UNKNOWN_LIVENESS_STALE_SECS
+        }
     }
 }
 
@@ -849,7 +1014,7 @@ pub fn is_valid_staging_record(record: &SaveStagingRecord) -> bool {
             if !is_plain_file_name(&record.target_file_name) {
                 return false;
             }
-            let expected_prefix = format!(".{}.ok-player-", record.target_file_name);
+            let expected_prefix = staging_prefix(Path::new(&record.target_file_name));
             file_name.starts_with(&expected_prefix)
                 && file_name.ends_with(".partial")
                 && file_name.len() > expected_prefix.len() + ".partial".len()
@@ -897,6 +1062,7 @@ impl SaveStagingJournal {
             kind: SaveStagingKind::CopyPartialFile,
             target_file_name,
             owner_pid: std::process::id(),
+            owner_started: own_start(),
             created_at_unix: unix_now_i64(),
         })
     }
@@ -912,6 +1078,7 @@ impl SaveStagingJournal {
             kind: SaveStagingKind::DownloadTempDir,
             target_file_name,
             owner_pid: std::process::id(),
+            owner_started: own_start(),
             created_at_unix: unix_now_i64(),
         })
     }
@@ -1017,14 +1184,7 @@ impl SaveStagingJournal {
                 continue;
             }
 
-            let is_orphan = match liveness(record.owner_pid) {
-                ProcessLiveness::Alive => false,
-                ProcessLiveness::Dead => true,
-                ProcessLiveness::Unknown => {
-                    now_unix.saturating_sub(record.created_at_unix) >= UNKNOWN_LIVENESS_STALE_SECS
-                }
-            };
-            if !is_orphan {
+            if !is_orphan(&record, liveness(record.owner_pid), now_unix) {
                 report.kept_active.push(record.staging_path.clone());
                 remaining.push(record);
                 continue;
@@ -1091,6 +1251,28 @@ fn unix_now_i64() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_with_a_password_or_a_token_is_recognized() {
+        for url in [
+            "https://viewer:secret@example.test/film",
+            "https://viewer@example.test/film",
+            "https://example.test/film?access_token=abc",
+            "https://example.test/film?a=1&X-Amz-Signature=abc",
+            "https://example.test/film?api%5Fkey=abc",
+            "https://example.test/film?api%255Fkey=abc",
+            "https://example.test/film#token=abc",
+        ] {
+            assert!(address_has_credentials(url), "{url}");
+        }
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://example.test/@channel/film?page=2&lang=en",
+            "https://example.test/film.mp4",
+        ] {
+            assert!(!address_has_credentials(url), "{url}");
+        }
+    }
 
     fn partials(parent: &Path) -> Vec<PathBuf> {
         fs::read_dir(parent)
@@ -1226,7 +1408,11 @@ mod tests {
             |_| {},
         );
 
-        assert!(matches!(result, Err(SaveExportError::SourceNotFile)));
+        // Windows does not even open a folder as a file.
+        assert!(
+            matches!(result, Err(SaveExportError::SourceNotFile))
+                || cfg!(windows) && matches!(result, Err(SaveExportError::SourceOpen(_)))
+        );
         assert!(!target.exists());
         assert_eq!(fs::read(&unrelated).unwrap(), b"keep me");
         assert!(partials(root.path()).is_empty());
@@ -1568,6 +1754,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             },
             SaveStagingRecord {
@@ -1575,6 +1762,7 @@ mod tests {
                 kind: SaveStagingKind::DownloadTempDir,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             },
             // Tampered record pointing directly at user-owned final file.
@@ -1583,6 +1771,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             },
             // Tampered wrong-type records.
@@ -1591,6 +1780,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             },
             SaveStagingRecord {
@@ -1598,6 +1788,7 @@ mod tests {
                 kind: SaveStagingKind::DownloadTempDir,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             },
             // Tampered parent-traversal path.
@@ -1609,6 +1800,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             },
         ];
@@ -1620,6 +1812,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             });
             entries.push(SaveStagingRecord {
@@ -1627,6 +1820,7 @@ mod tests {
                 kind: SaveStagingKind::DownloadTempDir,
                 target_file_name: "movie.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             });
         }
@@ -1688,6 +1882,116 @@ mod tests {
     }
 
     #[test]
+    fn a_name_as_long_as_a_name_can_be_is_saved_and_its_staging_file_is_recognized() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mkv");
+        fs::write(&source, b"film").unwrap();
+        let journal = SaveStagingJournal::open_path(root.path().join("state.json"));
+        for stem in [
+            "x".repeat(226),
+            "x".repeat(236),
+            "x".repeat(251),
+            "я".repeat(125),
+        ] {
+            let target = root.path().join(format!("{stem}.mkv"));
+            let mut registered = 0;
+            export_saved_video_with_journal(
+                SaveExportRequest::new("https://example.test/film", &source, &target),
+                &SaveExportCancellation::default(),
+                Some(&journal),
+                |_| registered = journal.load_manifest_unlocked().unwrap().entries.len(),
+            )
+            .unwrap();
+            assert_eq!(registered, 1);
+            assert_eq!(fs::read(&target).unwrap(), b"film");
+            assert_eq!(partials(root.path()), Vec::<PathBuf>::new());
+        }
+    }
+
+    #[test]
+    fn a_long_windows_path_gets_the_form_without_a_limit() {
+        for (path, extended) in [
+            (r"C:\Videos\film.mkv", r"\\?\C:\Videos\film.mkv"),
+            (r"\\nas\films\film.mkv", r"\\?\UNC\nas\films\film.mkv"),
+            (r"\\?\C:\film.mkv", r"\\?\C:\film.mkv"),
+            (r"\\.\C:\film.mkv", r"\\.\C:\film.mkv"),
+        ] {
+            assert_eq!(extended_length(path), extended);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_just_below_the_windows_limit_is_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.mkv");
+        fs::write(&source, b"film").unwrap();
+        let folder = root
+            .path()
+            .join("f".repeat(200 - root.path().as_os_str().len()));
+        fs::create_dir(&folder).unwrap();
+        for length in 230..=259 {
+            let stem = "x".repeat(length - folder.as_os_str().len() - ".mkv".len() - 1);
+            let target = folder.join(format!("{stem}.mkv"));
+            assert_eq!(target.as_os_str().len(), length);
+            let saved = export_saved_video(
+                SaveExportRequest::new("https://example.test/film", &source, &target),
+                &SaveExportCancellation::default(),
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(saved.path, target);
+            assert_eq!(fs::read(&target).unwrap(), b"film");
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 30);
+    }
+
+    /// One fresh record of process 4242, started at `recorded`. Whether it is removed when
+    /// `owner` is what the system says about that process.
+    fn removes(recorded: Option<u64>, owner: ProcessLiveness) -> bool {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join(".film.mkv.ok-player-abc123.partial");
+        fs::write(&staging, b"part").unwrap();
+        let journal = SaveStagingJournal::open_path(root.path().join("state.json"));
+        journal
+            .register_record(SaveStagingRecord {
+                staging_path: staging.clone(),
+                kind: SaveStagingKind::CopyPartialFile,
+                target_file_name: "film.mkv".to_owned(),
+                owner_pid: 4242,
+                owner_started: recorded,
+                created_at_unix: 1_700_000_000,
+            })
+            .unwrap();
+        journal.recover_orphaned_with(1_700_000_060, |_| owner);
+        !staging.exists()
+    }
+
+    #[test]
+    fn a_later_process_with_the_same_id_is_not_the_owner() {
+        let started = |at| ProcessLiveness::Alive { started: Some(at) };
+        assert!(removes(Some(100), started(200)));
+        assert!(!removes(Some(100), started(100)));
+        assert!(!removes(None, started(200))); // of an older version: not known, so it waits a day
+        assert!(!removes(None, ProcessLiveness::Alive { started: None }));
+        assert!(removes(Some(100), ProcessLiveness::Dead));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_a_running_process_from_an_ended_one() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        // `child` still has a handle, so the id is not free yet.
+        assert_eq!(default_process_liveness(child.id()), ProcessLiveness::Dead);
+        assert!(own_start().is_some_and(|started| started > 0));
+        assert_eq!(own_start(), own_start());
+    }
+
+    #[test]
     fn staging_journal_preserves_live_pid_and_uses_age_fallback_when_liveness_unknown() {
         let root = tempfile::tempdir().unwrap();
         let dest_dir = root.path().join("videos");
@@ -1722,6 +2026,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "young.mkv".to_owned(),
                 owner_pid: 4242,
+                owner_started: None,
                 created_at_unix: now - 60,
             })
             .unwrap();
@@ -1731,13 +2036,14 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "stale.mkv".to_owned(),
                 owner_pid: 4243,
+                owner_started: None,
                 created_at_unix: now - UNKNOWN_LIVENESS_STALE_SECS - 1,
             })
             .unwrap();
 
         let report2 = journal.recover_orphaned_with(now, |pid| {
             if pid == std::process::id() {
-                ProcessLiveness::Alive
+                ProcessLiveness::Alive { started: None }
             } else {
                 ProcessLiveness::Unknown
             }
@@ -1830,6 +2136,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "clip.mkv".to_owned(),
                 owner_pid: 999_999,
+                owner_started: None,
                 created_at_unix: 1_700_000_000,
             });
         }

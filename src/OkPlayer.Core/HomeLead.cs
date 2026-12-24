@@ -34,11 +34,12 @@ public sealed record HomeLead(string Path, HomeAction Action, string Eyebrow, st
         IEnumerable<(string Path, FileRecord Record)> entries)
         => entries.OrderByDescending(entry => OpenedAt(entry.Record)).ToList();
 
-    /// <summary>Whether opening an item goes back to <paramref name="position"/>: more than 5% in and more than
-    /// 30 seconds before the end. The player applies the same rule, so a card never promises another start.</summary>
-    public static bool IsResumable(double position, double duration)
+    /// <summary>Whether opening an item goes back to <paramref name="position"/>: past the opening part
+    /// (<see cref="RecentsShelf.OpeningEnd"/>) and more than 30 seconds before the end. The player applies
+    /// the same rule, so a card never promises another start.</summary>
+    public static bool IsResumable(string path, double position, double duration)
         => double.IsFinite(position) && double.IsFinite(duration)
-            && position > duration * 0.05 && position < duration - 30;
+            && position > RecentsShelf.OpeningEnd(path, duration) && position < duration - 30;
 
     /// <param name="path">The latest item.</param>
     /// <param name="record">Its history.</param>
@@ -50,7 +51,7 @@ public sealed record HomeLead(string Path, HomeAction Action, string Eyebrow, st
         bool audio = MediaFormats.IsAudio(path);
         if (IsSameMedia(path, activePath))
             return new HomeLead(path, HomeAction.ReturnToVideo, "Now playing", ReturnLabel(path), string.Empty);
-        if (resumeEnabled && !record.Finished && IsResumable(record.Position, record.Duration))
+        if (resumeEnabled && !record.Finished && IsResumable(path, record.Position, record.Duration))
             return new HomeLead(path, HomeAction.Resume, audio ? "Continue listening" : "Continue watching", "Resume", timeLeft);
         return new HomeLead(path, HomeAction.Play, "Recently played", "Play", record.Finished ? "Finished" : string.Empty);
     }

@@ -32,40 +32,18 @@ public static class CoverArtService
         return Task.Run(async () => await ResolveSidecarAsync(mediaPath) ?? Extract(mediaPath, out _), ct);
     }
 
-    /// <summary>Like <see cref="GetAsync"/>, but also reports whether the file <em>definitively</em> has no cover
-    /// (no sidecar and no embedded picture, <c>DefinitelyNoArt</c>), distinct from a transient failure (timeout,
-    /// locked file, …). A caller that caches a "no art" verdict should only trust <c>DefinitelyNoArt</c> — a
-    /// transient null must not become a permanent gradient.</summary>
-    public static Task<(string? Path, bool DefinitelyNoArt)> GetWithStatusAsync(string mediaPath, CancellationToken ct = default)
-    {
-        if (string.IsNullOrEmpty(mediaPath) || mediaPath.Contains("://", StringComparison.Ordinal))
-            return Task.FromResult<(string?, bool)>((null, false));
-        return Task.Run<(string?, bool)>(async () =>
-        {
-            if (await ResolveSidecarAsync(mediaPath) is { } sidecar)
-                return (sidecar, false); // a sidecar image IS art — never a "no art" verdict
-            string? p = Extract(mediaPath, out bool noArt);
-            return (p, noArt);
-        }, ct);
-    }
-
-    /// <summary>Just the sidecar resolution — no embedded extraction. Lets a caller cheaply re-check for a cover
-    /// dropped in next to a track <em>after</em> it was first marked art-less (a sidecar can appear without the
-    /// media file changing, so a cached "no art" verdict must not block it). Null when there's no usable sidecar.</summary>
-    public static Task<string?> GetSidecarAsync(string mediaPath, CancellationToken ct = default)
-    {
-        if (string.IsNullOrEmpty(mediaPath) || mediaPath.Contains("://", StringComparison.Ordinal))
-            return Task.FromResult<string?>(null);
-        return Task.Run(() => ResolveSidecarAsync(mediaPath), ct);
-    }
-
-    /// <summary>Like <see cref="GetSidecarAsync"/>, but an image that is not on this computer counts as missing: opening
-    /// it would download it.</summary>
+    /// <summary>Only the image beside a file. One that is not on this computer counts as missing: opening it would
+    /// download it.</summary>
     public static Task<string?> GetLocalSidecarAsync(string mediaPath) =>
         Task.Run(() => ResolveSidecarAsync(mediaPath, localOnly: true));
 
     /// <summary>Only the picture inside a local file, cached on disk. Reads the file.</summary>
     public static Task<string?> GetEmbeddedAsync(string mediaPath) => Task.Run(() => Extract(mediaPath, out _));
+
+    /// <summary>Like <see cref="GetEmbeddedAsync"/>, and whether the file certainly has none. Only that may be
+    /// remembered: a file that was locked or slow may give its picture later.</summary>
+    public static Task<(string? Path, bool DefinitelyNoArt)> GetEmbeddedWithStatusAsync(string mediaPath) =>
+        Task.Run<(string?, bool)>(() => (Extract(mediaPath, out bool none), none));
 
     /// <summary>A cover image sitting next to the media file: a same-named image first (<c>track.flac</c> →
     /// <c>track.jpg</c>), else a well-known folder cover (<c>cover</c>/<c>folder</c>/<c>front</c>/<c>poster</c>/…).

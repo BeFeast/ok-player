@@ -524,7 +524,7 @@ pub(crate) fn settings_resume_row(
     let active = state.borrow().settings.resume_enabled();
     settings_playback_switch_row(
         "Resume playback",
-        "Reopen files at the saved position, skipping the first 5% and final stretch.",
+        "Reopen files at the saved position, skipping the opening and the final stretch.",
         active,
         state,
         status_toast,

@@ -215,17 +215,24 @@ public partial class PlayerViewModel : ObservableObject
 
     private void OnFileLoaded(object? sender, System.EventArgs e)
     {
+        int open = Opens.Current; // first: the reads below take time, and another file may be opened meanwhile
         // Read track/chapter metadata here (pump thread); marshal only the finished lists to the UI.
         var subs = new List<TrackInfo>();
         var auds = new List<TrackInfo>();
         var secondarySubs = new List<TrackInfo>();
         var (subOff, secondaryOff) = ReadTracks(subs, auds, secondarySubs);
         var chapters = ReadChapters();
+        double? duration = _engine?.GetPropertyDouble("duration");
+        string? title = _engine?.GetPropertyString("media-title");
         _dispatcher?.TryEnqueue(() =>
         {
-            if (Opens.EngineIsWaiting)
-                return; // the previous file, reported after a YouTube lookup replaced it
+            if (Opens.EngineIsWaiting || open != Opens.Current)
+                return; // the previous file, reported after another one replaced it
             _awaitingSeek = false;
+            if (duration is > 0)
+                Duration = duration.Value; // the engine does not repeat a value it has reported for the file before
+            if (!string.IsNullOrEmpty(title))
+                MediaTitle = _nfoTitle ?? title; // before anything shows it: the event for it can come after this one
             HasMedia = true;
             ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff);
             ApplyChapters(chapters);
@@ -290,10 +297,11 @@ public partial class PlayerViewModel : ObservableObject
     {
         if (reason != MpvEndFileReason.Error)
             return; // EOF holds the last frame (keep-open); only a real failure clears to the empty state
+        int open = Opens.Current;
         _dispatcher?.TryEnqueue(() =>
         {
-            if (Opens.EngineIsWaiting)
-                return; // the previous file failed; the lookup that replaced it still runs
+            if (Opens.EngineIsWaiting || open != Opens.Current)
+                return; // the previous file failed, and another one has replaced it
             HasMedia = false;
             MediaTitle = string.Empty;
             _nfoTitle = null; // so a late media-title after the failure can't restore the dead file's .nfo title
@@ -322,13 +330,14 @@ public partial class PlayerViewModel : ObservableObject
             return;
         }
 
+        int open = Opens.Current;
         // Scalars: the value is parsed from the event — never call Get*Property here.
         d.TryEnqueue(() =>
         {
             switch (name)
             {
                 case "time-pos": if (!IsScrubbing && !_awaitingSeek && value is double tp) Position = tp; break;
-                case "duration": if (value is double du) Duration = du; break;
+                case "duration": if (value is double du && open == Opens.Current) Duration = du; break; // else of the file before
                 case "pause": if (value is bool pa) IsPaused = pa; break;
                 case "eof-reached": if (value is bool eof && eof) EndReached?.Invoke(); break; // natural EOF (keep-open)
                 case "volume": if (value is double vo) Volume = vo; break;

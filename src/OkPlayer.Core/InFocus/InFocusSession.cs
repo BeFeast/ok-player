@@ -375,10 +375,12 @@ public sealed class InFocusSession(
     // Read on the worker right before the request: the session may have become private after it was queued.
     private bool MayAskServer() => !isPrivate();
 
-    /// <summary>Run on a worker. An answer that comes after the cancellation is not returned.</summary>
+    /// <summary>Run on a worker. However fast the answer is, the caller goes on first, so that nothing changes during
+    /// the call that asked. An answer that comes after the cancellation is not returned.</summary>
     private static async Task<T> Run<T>(Func<T> ask, CancellationToken cancel)
     {
-        T answer = await Task.Run(ask, cancel);
+        T answer = await Task.Run(ask, cancel)
+            .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.ForceYielding);
         cancel.ThrowIfCancellationRequested();
         return answer;
     }

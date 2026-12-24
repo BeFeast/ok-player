@@ -8,7 +8,7 @@
 //! history rules of its own:
 //!
 //! - An open that names no start position starts where the core resume rule
-//!   allows (past the first 5%, before the last 30 s or 5%, unfinished), and a
+//!   allows (past the opening part, before the last 30 s or 5%, unfinished), and a
 //!   `resumed` event follows once the media has loaded.
 //! - Progress is saved every [`PROGRESS_SAVE_INTERVAL`] while playing, and on
 //!   pause, close, opening the next media, the session closing and the engine
@@ -206,6 +206,10 @@ impl SessionHistory {
             unsaved_since,
             missing: MissingFiles::new(),
         }
+    }
+
+    pub(crate) fn store(&self) -> &HistoryStore {
+        &self.store
     }
 
     /// Navigation within a guest queue can outlive the private-mode toggle.

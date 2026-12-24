@@ -93,6 +93,31 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial QueueResumeHandle okp_queue_resume_new();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_queue_resume_request(QueueResumeHandle handle, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_queue_resume_free(nint handle);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_youtube_tools_request(byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_youtube_playlist_page(byte* url);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_youtube_playlist_request(
+        PlaylistPreviewHandle lookup, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial JellyfinHandle okp_jellyfin_new();
 
     [LibraryImport(Library)]
@@ -137,6 +162,91 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial OwnedUtf8Handle okp_reference_scene_at(
         double seconds, [MarshalAs(UnmanagedType.U1)] bool originalAudio);
+
+    // The YouTube page. Every build of the core has it, also one without live-mpv.
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial YouTubePageHandle okp_youtube_new(
+        byte* directory, [MarshalAs(UnmanagedType.U1)] bool privateSession);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_youtube_request(YouTubePageHandle page, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_youtube_free(nint page);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static unsafe partial bool okp_url_start_time(byte* url, double* seconds);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial nuint okp_poster_sample_offsets(double duration, double* output, nuint capacity);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial PosterLight okp_poster_light(double luma);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial PlaybackPosterHandle okp_playback_poster_new();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool okp_playback_poster_begin(PlaybackPosterHandle sampler, double position, double duration);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool okp_playback_poster_is_better(PlaybackPosterHandle sampler, double luma);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_playback_poster_keep(PlaybackPosterHandle sampler, double luma);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_playback_poster_free(nint sampler);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial SaveVideoHandle okp_save_video_new(
+        byte* directory, [MarshalAs(UnmanagedType.U1)] bool privateSession);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_save_video_request(SaveVideoHandle save, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_save_video_free(nint save);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial LocalCatalogHandle okp_local_catalog_new(byte* configDir);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_local_catalog_set_private(
+        LocalCatalogHandle catalog, [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_local_catalog_request(
+        LocalCatalogHandle catalog, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_local_catalog_free(nint catalog);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static unsafe partial bool okp_is_episode_path(byte* path);
 }
 
 internal enum OkpCommandKind

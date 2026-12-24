@@ -119,6 +119,8 @@ pub(crate) struct ChipModel<'a> {
     pub(crate) audio: bool,
     /// A poster file on disk, for a film.
     pub(crate) poster: Option<&'a str>,
+    /// When that file was written: it can be replaced under the same name.
+    pub(crate) poster_modified: Option<std::time::SystemTime>,
     /// Album artwork already in memory, with a key that changes when the artwork does.
     pub(crate) texture: Option<(&'a gdk::Texture, &'a str)>,
     /// The album's name and artist, for the sleeve Music draws where the files carry no
@@ -299,7 +301,7 @@ impl NowChip {
         }
         let key = match (model.texture, model.poster, model.sleeve) {
             (Some((_, key)), _, _) => format!("texture:{key}"),
-            (None, Some(path), _) => format!("file:{path}"),
+            (None, Some(path), _) => format!("file:{path}:{:?}", model.poster_modified),
             (None, None, Some((album, artist))) => {
                 format!("sleeve:{album}:{}", artist.unwrap_or_default())
             }

@@ -428,6 +428,159 @@ fn a_file_named_from_the_folder_above_comes_back() {
 }
 
 #[test]
+fn a_film_left_for_the_next_one_in_a_playlist_file_keeps_its_place_after_a_new_start() {
+    let folder = Folder::new();
+    let lists = folder.root.path().join("lists");
+    fs::create_dir(&lists).unwrap();
+    let list = lists.join("films.m3u");
+    fs::write(&list, "../media/track-0.wav\n../media/track-1.wav\n").unwrap();
+    let run = Run::start(folder.root.path(), &[&list]);
+    run.until_loaded();
+    seek_absolute(&run.state, 77.0);
+    run.until("the first one plays past 77 s", |run| run.position() > 77.0);
+    let left = run.position();
+    // History saves the place that the last poll saw.
+    run.poll();
+    assert!(navigate_playlist(&run.state, 1));
+    // The engine shows the time of the one before for a moment.
+    run.until("the second one plays", |run| {
+        run.position() > 0.0 && run.position() < 60.0
+    });
+    run.until_loaded();
+    run.stop();
+
+    let run = folder.start();
+    run.until_loaded();
+    assert_eq!(run.items(), [folder.item(0), folder.item(1)]);
+    assert_eq!(run.index(), Some(1));
+    assert!(navigate_playlist(&run.state, -1));
+    let start = run
+        .state
+        .borrow()
+        .pending_resume
+        .map(|pending| pending.target.seconds);
+    assert!(
+        start.is_some_and(|start| (left - 0.5..left + 5.0).contains(&start)),
+        "it starts at {start:?}, left at {left}"
+    );
+    assert_eq!(run.state.borrow().history.entry_count(), 2, "one row each");
+}
+
+/// The engine loaded the open source, as the window learns it.
+fn take_file_loaded(run: &Run) {
+    let events = {
+        let mut state = run.state.borrow_mut();
+        let state = &mut *state;
+        let mpv = state.mpv.as_ref().unwrap();
+        state
+            .resolved_playback
+            .take_entry_events(mpv, &mut state.url_resolver)
+    };
+    for event in events {
+        if matches!(event.event, MpvEvent::FileLoaded { .. })
+            && !is_stale_engine_entry(&run.state, event.playlist_entry_id)
+        {
+            run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            history_media_loaded(&run.state);
+        }
+    }
+}
+
+#[test]
+fn a_file_opened_over_another_starts_from_its_own_place() {
+    // The place History remembers, and one that a link or a command line names.
+    for named in [None, Some(80.0)] {
+        let folder = Folder::new();
+        let run = folder.start();
+        assert!(play_list(&run.state, vec![folder.item(0), folder.item(1)]));
+        run.until_loaded();
+        let before = run.playback().duration.expect("the length of the first");
+        run.state.borrow_mut().history.record_source_with_title(
+            &folder.item(1),
+            50.0,
+            120.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        assert!(navigate_playlist(&run.state, 1));
+        if let Some(seconds) = named {
+            seek_current_media_to(&run.state, seconds);
+        }
+        let place = named.unwrap_or(50.0);
+        let pending = || {
+            let state = run.state.borrow();
+            state.pending_resume.map(|pending| pending.target.seconds)
+        };
+
+        // A poll that still sees the length of the first file.
+        try_pending_resume(&run.state, before);
+        assert_eq!(pending(), Some(place), "the first file took the seek");
+
+        let deadline = Instant::now() + LIMIT;
+        while run.state.borrow().media_load_state != network_media::MediaLoadState::Playing {
+            assert!(Instant::now() < deadline, "the second file never loaded");
+            take_file_loaded(&run);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Some streams tell their length later than they load.
+        try_pending_resume(&run.state, 0.0);
+        assert_eq!(pending(), Some(place));
+
+        run.until("the second file goes on from its place", |run| {
+            try_pending_resume(&run.state, run.playback().duration.unwrap_or(0.0));
+            (place - 0.5..place + 5.0).contains(&run.position())
+        });
+        assert_eq!(pending(), None);
+    }
+}
+
+#[test]
+fn subtitles_for_a_file_that_is_still_loading_wait_for_it() {
+    let folder = Folder::new();
+    let run = folder.start();
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    let subtitles = folder.root.path().join("next.srt");
+    fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+
+    // The next file was asked for and the engine still has this one.
+    run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+    assert!(load_subtitle_path(&run.state, subtitles.clone()));
+    try_pending_subtitles(&run.state);
+    assert_eq!(run.state.borrow().pending_subtitles, [subtitles]);
+
+    run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    try_pending_subtitles(&run.state);
+    assert!(run.state.borrow().pending_subtitles.is_empty());
+}
+
+#[test]
+fn nothing_waits_for_a_file_that_failed_to_load() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.state.borrow_mut().next_launch_directives = Some(LaunchDirectives {
+        resume_seconds: Some(30.0),
+        ..LaunchDirectives::default()
+    });
+    let missing = folder.root.path().join("gone.mkv");
+    load_media_path(&run.state, missing.clone());
+    assert!(run.state.borrow().pending_resume.is_some());
+    load_subtitle_path(&run.state, folder.root.path().join("gone.srt"));
+    apply_endfile_error(&run.state, 13, None, missing.to_str(), &[]);
+
+    try_pending_resume(&run.state, 0.0);
+    try_pending_subtitles(&run.state);
+    let state = run.state.borrow();
+    assert_eq!(
+        state.media_load_state,
+        network_media::MediaLoadState::Failed
+    );
+    assert_eq!(state.pending_resume, None);
+    assert!(state.pending_subtitles.is_empty());
+}
+
+#[test]
 fn a_step_up_from_a_linked_folder_names_the_file_the_system_opens() {
     let folder = Folder::new();
     let root = folder.root.path();

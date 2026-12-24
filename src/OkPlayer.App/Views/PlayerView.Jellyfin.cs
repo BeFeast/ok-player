@@ -47,7 +47,7 @@ public sealed partial class PlayerView
         new JellyfinSessionFile(AppFolder(Environment.SpecialFolder.LocalApplicationData)),
         () => _history.Private, Log.Step,
         new JellyfinHistoryPlace( // next to history.json
-            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.Current.HistoryRetentionDays));
+            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays));
 
     private static string AppFolder(Environment.SpecialFolder folder) =>
         Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");
@@ -79,34 +79,49 @@ public sealed partial class PlayerView
             return; // it did not open, and the viewer has been told
         Vm.ApplyNfoTitle(playback.Title);
         if (playback.Start > 0 && App.Settings.Current.ResumePlayback)
-            _explicitResume = playback.Start; // the core has decided: no second opinion near the start or the end
+            _resume.Exact = playback.Start; // the core has decided: no second opinion near the start or the end
         _jellyfin?.Watch(playback);
+        Vm.Play(); // a pause, also the one at the end of the title before, carries over into the next one
     }
 
     /// <summary>Open a title of the queue again. What plays now goes on until the server has answered, and when it
     /// says no, the queue stays and the viewer is told why.</summary>
     private async Task ReopenJellyfinAsync(string location, bool keepPage)
     {
+        if (_jellyfinQueue.Opening == location)
+            return; // on its way
         string title = UpNext.TitleOf(location);
-        int open = _openGeneration;
-        if (_jellyfinQueue.Opening != location)
-            ShowToast($"Opening \u201C{title}\u201D\u2026");
+        int chosen = keepPage ? _opens.Choice : Choose(), open = _openGeneration;
+        ShowToast($"Opening \u201C{title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.ReopenAsync(location, () => _playlist);
-        if (_viewUnloaded || open != _openGeneration)
+        if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
             return; // something else was opened meanwhile
         if (playback is not null)
-        {
             PlayJellyfin(playback, keepPage);
-            Vm.Play();
-        }
         else if (problem is not null)
-        {
             await ShowProblemAsync($"Couldn't open \u201C{title}\u201D", problem);
-        }
+    }
+
+    /// <summary>Play a film chosen in the In Focus panel, as the Jellyfin window would. What plays now goes on until
+    /// the server has answered.</summary>
+    private async Task OpenJellyfinFilmAsync(JellyfinVideo film)
+    {
+        int chosen = Choose(), open = _openGeneration;
+        ShowToast($"Opening \u201C{film.Title}\u201D\u2026");
+        var (playback, problem) = await _jellyfinQueue.OpenAsync(
+            film, versions => JellyfinVersionDialog.PickAsync(film.Title, versions, XamlRoot, ActualTheme));
+        if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
+            return; // something else was opened meanwhile
+        if (playback is not null)
+            PlayJellyfin(playback);
+        else if (problem is not null)
+            await ShowProblemAsync($"Couldn't open \u201C{film.Title}\u201D", problem);
     }
 
     private void OnHistoryCleared() // on the UI thread: Settings asks for it
     {
+        _queueResume.HistoryCleared();
+        _lanes.Withhold();
         _ = Jellyfin.ClearViewingAsync().ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);

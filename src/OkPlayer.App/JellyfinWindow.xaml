@@ -12,24 +12,27 @@
 
         <!-- sign in; also the place where a missing core is explained -->
         <ScrollViewer x:Name="SignInPanel" Grid.Row="2" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
-            <StackPanel MaxWidth="380" Spacing="12" Padding="24,12,24,24">
-                <TextBlock Text="Sign in to Jellyfin" Style="{StaticResource OkSettingsTitleTextStyle}" />
-                <StackPanel x:Name="SignInForm" Spacing="12">
-                    <TextBox x:Name="ServerBox" Header="Server address" PlaceholderText="https://jellyfin.example.org"
-                             IsSpellCheckEnabled="False" KeyDown="OnSignInKeyDown" />
-                    <TextBox x:Name="UserBox" Header="Username" IsSpellCheckEnabled="False" KeyDown="OnSignInKeyDown" />
-                    <PasswordBox x:Name="PasswordInput" Header="Password" KeyDown="OnSignInKeyDown" />
-                    <CheckBox x:Name="RememberBox" Content="Stay signed in on this computer" IsChecked="True" />
-                    <TextBlock x:Name="PrivateNote" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5"
-                               Foreground="{ThemeResource OkTextSecondaryBrush}"
-                               Text="Private session: this sign-in is not saved." />
-                    <Button x:Name="SignInButton" Content="Sign in" Click="OnSignIn" HorizontalAlignment="Stretch"
-                            CornerRadius="7" Padding="18,8" FontWeight="SemiBold" BorderThickness="0"
-                            Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}" />
-                    <Button x:Name="RetryRestoreButton" Content="Try the saved sign-in again" Click="OnRetryRestore"
-                            HorizontalAlignment="Stretch" CornerRadius="7" Padding="18,8" Visibility="Collapsed" />
+            <!-- The Grid centres the form. A ScrollViewer does it by the width of the longest line and not by MaxWidth. -->
+            <Grid>
+                <StackPanel MaxWidth="380" Spacing="12" Padding="24,12,24,24">
+                    <TextBlock Text="Sign in to Jellyfin" Style="{StaticResource OkSettingsTitleTextStyle}" />
+                    <StackPanel x:Name="SignInForm" Spacing="12">
+                        <TextBox x:Name="ServerBox" Header="Server address" PlaceholderText="https://jellyfin.example.org"
+                                 IsSpellCheckEnabled="False" KeyDown="OnSignInKeyDown" />
+                        <TextBox x:Name="UserBox" Header="Username" IsSpellCheckEnabled="False" KeyDown="OnSignInKeyDown" />
+                        <PasswordBox x:Name="PasswordInput" Header="Password" KeyDown="OnSignInKeyDown" />
+                        <CheckBox x:Name="RememberBox" Content="Stay signed in on this computer" IsChecked="True" />
+                        <TextBlock x:Name="PrivateNote" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5"
+                                   Foreground="{ThemeResource OkTextSecondaryBrush}"
+                                   Text="Private session: this sign-in is not saved." />
+                        <Button x:Name="SignInButton" Content="Sign in" Click="OnSignIn" HorizontalAlignment="Stretch"
+                                CornerRadius="7" Padding="18,8" FontWeight="SemiBold" BorderThickness="0"
+                                Style="{StaticResource AccentButtonStyle}" />
+                        <Button x:Name="RetryRestoreButton" Content="Try the saved sign-in again" Click="OnRetryRestore"
+                                HorizontalAlignment="Stretch" CornerRadius="7" Padding="18,8" Visibility="Collapsed" />
+                    </StackPanel>
                 </StackPanel>
-            </StackPanel>
+            </Grid>
         </ScrollViewer>
 
         <StackPanel x:Name="ConnectingPanel" Grid.Row="2" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12"

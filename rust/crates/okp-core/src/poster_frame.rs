@@ -153,6 +153,73 @@ impl PosterFrameScorer {
     }
 }
 
+/// Playback seconds between two frames of an online source. Such a source is never seeked or
+/// opened again for a poster, so the frames are the ones the viewer passes anyway: soon after
+/// the start for a fade-in, then further apart for a long intro.
+const PLAYBACK_SAMPLE_GAPS: [f64; 6] = [3.0, 7.0, 20.0, 30.0, 60.0, 120.0];
+
+/// Picks the poster of an online source from a bounded number of frames of one playback, by the
+/// same score as [`PosterFrameScorer`] gives the frames of a local file. A failed capture uses up
+/// an attempt too, so a source that never yields a frame is left alone.
+#[derive(Clone, Debug, Default)]
+pub struct PlaybackPosterSampler {
+    scorer: PosterFrameScorer,
+    attempts: usize,
+    last_position: Option<f64>,
+}
+
+impl PlaybackPosterSampler {
+    /// Most frames asked for during one playback.
+    pub const MAX_ATTEMPTS: usize = PLAYBACK_SAMPLE_GAPS.len() + 1;
+
+    /// Whether to capture the frame at `position` now; a `true` counts as an attempt. The first
+    /// frame is due at once. A later one is due when playback has moved on far enough, so a
+    /// paused video is not captured again. A short clip spreads its attempts over its length.
+    pub fn begin_attempt(&mut self, position: Option<f64>, duration: Option<f64>) -> bool {
+        if self.scorer.is_satisfied() {
+            return false;
+        }
+        if self.attempts > 0 {
+            let Some(gap) = PLAYBACK_SAMPLE_GAPS.get(self.attempts - 1) else {
+                return false;
+            };
+            let gap = duration
+                .filter(|length| length.is_finite() && *length > 0.0)
+                .map_or(*gap, |length| gap.min(length / Self::MAX_ATTEMPTS as f64));
+            let Some(position) = position else {
+                return false;
+            };
+            // A first frame without a position counts as the start.
+            if (position - self.last_position.unwrap_or(0.0)).abs() < gap {
+                return false;
+            }
+        }
+        self.attempts += 1;
+        self.last_position = position;
+        true
+    }
+
+    /// Whether the captured frame is usable and brighter than the one kept so far.
+    #[must_use]
+    pub fn is_better(&self, luma: f64) -> bool {
+        self.scored(luma).1
+    }
+
+    /// The captured frame is stored: only a brighter one replaces it.
+    pub fn keep(&mut self, luma: f64) {
+        self.scorer = self.scored(luma).0;
+    }
+
+    fn scored(&self, luma: f64) -> (PosterFrameScorer, bool) {
+        let mut scorer = self.scorer;
+        let attempt = self.attempts as f64;
+        scorer.observe(attempt, luma);
+        let wins =
+            matches!(scorer.verdict(), PosterVerdict::Usable { offset, .. } if offset == attempt);
+        (scorer, wins)
+    }
+}
+
 /// A stable per-file cache identity: path plus byte length plus modification time. The same
 /// file reuses its poster across sessions; an edited or replaced file (different size or mtime)
 /// derives a fresh key so a stale frame is never shown; two different files never collide.
@@ -200,6 +267,45 @@ pub(crate) fn exact_url_poster_cache_key(url: &str) -> String {
 mod tests {
     use super::*;
     use okp_test_fixtures::assert_close;
+
+    #[test]
+    fn playback_sampling_waits_for_progress_and_stops_at_its_limit() {
+        let mut sampler = PlaybackPosterSampler::default();
+        assert!(sampler.begin_attempt(Some(0.0), Some(7200.0)));
+        // Paused, or polled again at once: no hot loop.
+        assert!(!sampler.begin_attempt(Some(0.0), Some(7200.0)));
+        assert!(!sampler.begin_attempt(Some(2.9), Some(7200.0)));
+        assert!(!sampler.begin_attempt(None, Some(7200.0)));
+        let mut taken = vec![0];
+        for second in 1..7200 {
+            if sampler.begin_attempt(Some(f64::from(second)), Some(7200.0)) {
+                taken.push(second);
+            }
+        }
+        assert_eq!(taken, [0, 3, 10, 30, 60, 120, 240]);
+        assert_eq!(taken.len(), PlaybackPosterSampler::MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn playback_sampling_fits_a_short_clip_and_ends_with_a_lit_frame() {
+        let mut sampler = PlaybackPosterSampler::default();
+        let taken = (0..140)
+            .filter(|tenth| sampler.begin_attempt(Some(f64::from(*tenth) / 10.0), Some(14.0)))
+            .count();
+        assert_eq!(taken, PlaybackPosterSampler::MAX_ATTEMPTS);
+
+        let mut sampler = PlaybackPosterSampler::default();
+        assert!(sampler.begin_attempt(Some(0.0), None));
+        assert!(!sampler.is_better(POSTER_MIN_USABLE_LUMA - 1.0), "black");
+        assert!(sampler.begin_attempt(Some(3.0), None));
+        assert!(sampler.is_better(30.0), "dim but usable");
+        sampler.keep(30.0);
+        assert!(sampler.begin_attempt(Some(10.0), None));
+        assert!(!sampler.is_better(25.0), "darker than the kept frame");
+        assert!(sampler.is_better(POSTER_LIT_ENOUGH));
+        sampler.keep(POSTER_LIT_ENOUGH);
+        assert!(!sampler.begin_attempt(Some(500.0), None), "lit: done");
+    }
 
     #[test]
     fn classify_separates_local_video_audio_and_remote() {

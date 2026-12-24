@@ -121,6 +121,12 @@
                 <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseIn" /></DoubleAnimation.EasingFunction>
             </DoubleAnimation>
         </Storyboard>
+        <Storyboard x:Name="StageLineSb">
+            <DoubleAnimation Storyboard.TargetName="StageCurrentText" Storyboard.TargetProperty="Opacity" From="0.3" To="1" Duration="0:0:0.22" />
+            <DoubleAnimation Storyboard.TargetName="StageCurrentShift" Storyboard.TargetProperty="Y" From="22" To="0" Duration="0:0:0.25">
+                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+            </DoubleAnimation>
+        </Storyboard>
         <Storyboard x:Name="ToastShowSb">
             <DoubleAnimation Storyboard.TargetName="ToastHost" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.15" />
             <DoubleAnimation Storyboard.TargetName="ToastTransform" Storyboard.TargetProperty="Y" To="0" Duration="0:0:0.15">
@@ -178,6 +184,9 @@
                 <MenuFlyoutItem x:Name="ExportClipItem" Text="Export clip/GIF&#x2026;" Click="OnExportClipClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C6;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Save Video&#x2026;" Click="OnSaveVideoClick" IsEnabled="{x:Bind CanSaveVideo(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE896;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Add bookmark here" Click="OnAddBookmarkClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE840;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -220,17 +229,29 @@
                 <MenuFlyoutItem Text="Jellyfin&#x2026;" Click="OnJellyfinClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F1;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="YouTube&#x2026;" Click="OnYouTubeClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE714;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Library&#x2026;" Click="OnLibraryClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8B7;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8D6;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Playlists&#x2026;" Click="OnPlaylistsClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE90B;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="SendToScribeItem" Text="Send to Scribe&#x2026;" Click="OnSendToScribeClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F2;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE711;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="ReturnMenuItem" Text="Return to video" Click="OnReturnToParkedClick" Visibility="Collapsed">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE72B;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Home" Click="OnHomeClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE80F;" /></MenuFlyoutItem.Icon>
@@ -283,20 +304,36 @@
                         </Border.Background>
                     </Border>
                 </Grid>
-                <TextBlock x:Name="AudioTitle" HorizontalAlignment="Center" TextAlignment="Center" FontSize="19"
-                           FontWeight="SemiBold" Foreground="{ThemeResource OkOverVideoTextBrush}"
-                           TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
-                <TextBlock Text="Audio" HorizontalAlignment="Center" FontSize="12" CharacterSpacing="40"
-                           Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
-                <!-- on-demand synced lyrics (karaoke) for the playing track -->
-                <Button x:Name="LyricsButton" HorizontalAlignment="Center" Click="OnLyricsToggle"
-                        Background="#26FFFFFF" BorderThickness="0" CornerRadius="14" Padding="14,6" Margin="0,2,0,0"
-                        Foreground="{ThemeResource OkOverVideoTextBrush}">
-                    <StackPanel Orientation="Horizontal" Spacing="7">
-                        <FontIcon Glyph="&#xE720;" FontSize="13" />
-                        <TextBlock Text="Lyrics" FontSize="12.5" FontWeight="SemiBold" />
-                    </StackPanel>
-                </Button>
+                <StackPanel Spacing="4">
+                    <TextBlock x:Name="AudioTitle" HorizontalAlignment="Center" TextAlignment="Center" FontSize="19"
+                               FontWeight="SemiBold" Foreground="{ThemeResource OkOverVideoTextBrush}"
+                               TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
+                    <!-- from the tags; without one there is no line (PlayerView.NowPlaying.cs) -->
+                    <TextBlock x:Name="AudioArtist" Visibility="Collapsed" HorizontalAlignment="Center" FontSize="14"
+                               Foreground="{ThemeResource OkOverVideoTextDimBrush}" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="AudioAlbum" Visibility="Collapsed" HorizontalAlignment="Center" FontSize="12.5"
+                               Foreground="{ThemeResource OkOverVideoTextDimBrush}" MaxLines="1" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+                    <!-- lyrics of the playing song -->
+                    <Button x:Name="LyricsButton" Click="OnLyricsToggle" AutomationProperties.Name="Lyrics"
+                            Background="#26FFFFFF" BorderThickness="0" CornerRadius="14" Padding="14,6"
+                            Foreground="{ThemeResource OkOverVideoTextBrush}">
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <FontIcon Glyph="&#xE720;" FontSize="13" />
+                            <TextBlock Text="Lyrics" FontSize="12.5" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </Button>
+                    <!-- there while the music library has the playing song -->
+                    <Button x:Name="ShowAlbumButton" Visibility="Collapsed" Click="OnShowAlbumClick"
+                            Background="#26FFFFFF" BorderThickness="0" CornerRadius="14" Padding="14,6"
+                            Foreground="{ThemeResource OkOverVideoTextBrush}">
+                        <StackPanel Orientation="Horizontal" Spacing="7">
+                            <FontIcon Glyph="&#xE93C;" FontSize="13" />
+                            <TextBlock Text="Show album" FontSize="12.5" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
             </StackPanel>
         </Grid>
 
@@ -306,12 +343,19 @@
              OSC (bottom). Toggled by the Lyrics button; only meaningful for audio. -->
         <Grid x:Name="LyricsOverlay" Visibility="Collapsed" Background="#E6101014"
               Margin="0,40,0,84" RowDefinitions="Auto,*">
-            <Grid Grid.Row="0" Padding="22,14,10,6" ColumnDefinitions="*,Auto">
-                <TextBlock x:Name="LyricsHeader" Text="LYRICS" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
-                           VerticalAlignment="Center" Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
-                <Button Grid.Column="1" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
+            <Grid Grid.Row="0" Padding="22,14,10,6" ColumnDefinitions="*,Auto,Auto">
+                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <TextBlock x:Name="LyricsHeader" Text="LYRICS" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                               Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
+                    <TextBlock x:Name="LyricsBadge" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                               Foreground="{ThemeResource OkOverVideoTextDimBrush}" Visibility="Collapsed" />
+                </StackPanel>
+                <Button x:Name="LyricsStageButton" Grid.Column="1" RequestedTheme="Dark" Content="Stage" Padding="12,4" Margin="0,0,6,0"
+                        AllowFocusOnInteraction="False" Click="OnLyricsStageClick" Visibility="Collapsed"
+                        ToolTipService.ToolTip="Show the lyrics across the whole player" />
+                <Button Grid.Column="2" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
                         Foreground="{ThemeResource OkOverVideoTextBrush}" Click="OnLyricsClose"
-                        ToolTipService.ToolTip="Close lyrics" />
+                        ToolTipService.ToolTip="Close lyrics" AutomationProperties.Name="Close lyrics" />
             </Grid>
             <ListView x:Name="LyricsList" Grid.Row="1" SelectionMode="None" IsItemClickEnabled="True"
                       ItemClick="OnLyricLineClick" Padding="24,4,24,48" HorizontalAlignment="Center" MaxWidth="660"
@@ -332,8 +376,47 @@
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
-            <TextBlock x:Name="LyricsStatus" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center"
-                       Foreground="{ThemeResource OkOverVideoTextFaintBrush}" FontSize="13" Visibility="Collapsed" />
+            <!-- while there are no lyrics: why, and the button that asks LRCLIB. Nothing is sent before it is pressed -->
+            <ScrollViewer x:Name="LyricsStatus" Grid.Row="1" RequestedTheme="Dark" Visibility="Collapsed"
+                          HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto" VerticalAlignment="Center">
+                <StackPanel HorizontalAlignment="Center" MaxWidth="380" Padding="24,8" Spacing="8">
+                    <ProgressRing x:Name="LyricsBusy" Width="28" Height="28" IsActive="False" Visibility="Collapsed" />
+                    <FontIcon x:Name="LyricsIcon" Glyph="&#xE8D6;" FontSize="28"
+                              Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
+                    <TextBlock x:Name="LyricsMessage" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"
+                               TextAlignment="Center" Foreground="{ThemeResource OkOverVideoTextBrush}"
+                               AutomationProperties.LiveSetting="Polite" />
+                    <TextBlock x:Name="LyricsDetail" FontSize="12.5" TextWrapping="Wrap" TextAlignment="Center"
+                               Foreground="{ThemeResource OkOverVideoTextDimBrush}" />
+                    <Button x:Name="LyricsActionButton" HorizontalAlignment="Center" Margin="0,6,0,0" AllowFocusOnInteraction="False"
+                            Click="OnLyricsActionClick" />
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Stage: the line being sung, large, in the middle of the whole player, and the next one under it. The margins
+             above and below are equal, so the middle is that of the player; the control bar and the caption buttons lie
+             over them. A click on a line does not take the focus, so that Space still pauses. -->
+        <Grid x:Name="LyricsStageSurface" Visibility="Collapsed" Background="#FF0B0E12" RequestedTheme="Dark"
+              SizeChanged="OnLyricsStageSizeChanged" AutomationProperties.Name="Lyrics Stage">
+            <Button x:Name="LyricsStageBackButton" Content="Back to Lyrics" HorizontalAlignment="Left" VerticalAlignment="Top"
+                    Margin="22,48,0,0" Padding="12,4" AllowFocusOnInteraction="False" Click="OnLyricsStageBackClick" />
+            <Grid Margin="36,92" RowDefinitions="*,2*,*">
+                <Button x:Name="StageCurrentButton" Grid.Row="1" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                        HorizontalContentAlignment="Center" Padding="12,8" Background="Transparent" BorderThickness="0"
+                        AllowFocusOnInteraction="False" Click="OnStageCurrentClick" ToolTipService.ToolTip="Replay this line">
+                    <TextBlock x:Name="StageCurrentText" FontWeight="Bold" TextWrapping="Wrap" TextAlignment="Center"
+                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkOverVideoTextBrush}">
+                        <TextBlock.RenderTransform><TranslateTransform x:Name="StageCurrentShift" /></TextBlock.RenderTransform>
+                    </TextBlock>
+                </Button>
+                <Button x:Name="StageNextButton" Grid.Row="2" HorizontalAlignment="Stretch" VerticalAlignment="Top"
+                        HorizontalContentAlignment="Center" Padding="12,6" Background="Transparent" BorderThickness="0"
+                        AllowFocusOnInteraction="False" Click="OnStageNextClick" ToolTipService.ToolTip="Jump to next line">
+                    <TextBlock x:Name="StageNextText" FontWeight="Medium" TextWrapping="Wrap" TextAlignment="Center"
+                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
+                </Button>
+            </Grid>
         </Grid>
 
         <!-- light-first empty / welcome state (over Mica) — hero + continue-watching shelf (PRD 2.2).
@@ -341,11 +424,11 @@
              clips the title) when the recents shelf makes it tall. -->
         <!-- light-first empty / welcome state (over Mica). Two layouts (design 2.2): a recents-forward
              "Continue watching" view when there are recents, and a centred first-run hero when there aren't. -->
-        <Grid x:Name="WelcomeCard">
+        <Grid x:Name="WelcomeCard" RowDefinitions="Auto,*">
 
             <!-- FIRST RUN / no recents: centred hero. Scrollable + min-height-locked to the viewport so the
                  hero centres when the window is tall and scrolls (never clips) when it is short. -->
-            <ScrollViewer x:Name="WelcomeFirstRun" Visibility="Collapsed"
+            <ScrollViewer x:Name="WelcomeFirstRun" Grid.Row="1" Visibility="Collapsed"
                           VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" ZoomMode="Disabled">
                 <Grid MinHeight="{Binding ViewportHeight, ElementName=WelcomeFirstRun}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="13" Padding="24">
@@ -366,7 +449,10 @@
                     </Border>
                     <TextBlock Text="Welcome to OK Player" FontSize="17" FontWeight="SemiBold"
                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" HorizontalAlignment="Center" />
-                    <Grid Width="280" HorizontalAlignment="Center" Background="Transparent" Tapped="OnWelcomeOpenTapped">
+                    <Button x:Name="FirstRunOpenButton" Click="OnWelcomeOpenClick" MinWidth="280" HorizontalAlignment="Center" Padding="0"
+                            CornerRadius="10" Background="Transparent" BorderThickness="0" AutomationProperties.Name="Open file"
+                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                    <Grid>
                         <Rectangle RadiusX="10" RadiusY="10" StrokeThickness="1.5" StrokeDashArray="4,3"
                                    Stroke="{ThemeResource TextFillColorTertiaryBrush}" Fill="{ThemeResource CardBackgroundFillColorSecondaryBrush}" />
                         <StackPanel Padding="16" Spacing="4" HorizontalAlignment="Center">
@@ -376,8 +462,42 @@
                                        FontSize="11" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Grid>
+                    </Button>
+                    <!-- 280 wide in all, and more when Windows shows larger text -->
+                    <Grid HorizontalAlignment="Center" ColumnDefinitions="Auto,Auto" RowDefinitions="Auto,Auto"
+                          ColumnSpacing="8" RowSpacing="8">
+                        <Button Grid.Row="0" Grid.Column="0" Click="OnOpenUrlClick" MinWidth="136" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="Open URL">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE71B;" FontSize="13" />
+                                <TextBlock Text="Open URL&#x2026;" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Row="0" Grid.Column="1" Click="OnMusicLibraryClick" MinWidth="136" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="Music">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE8D6;" FontSize="13" />
+                                <TextBlock Text="Music" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Row="1" Grid.Column="0" Click="OnJellyfinClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="Jellyfin">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE8F1;" FontSize="13" />
+                                <TextBlock Text="Jellyfin" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Row="1" Grid.Column="1" Click="OnYouTubeClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="YouTube">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE714;" FontSize="13" />
+                                <TextBlock Text="YouTube" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
                     <!-- every remembered file may be gone from its place: History is where they are found again -->
                     <Button x:Name="FirstRunHistoryLink" Visibility="Collapsed" Click="OnHistoryClick" HorizontalAlignment="Center"
+                            AutomationProperties.Name="History"
                             Background="Transparent" BorderThickness="0" Padding="8,4"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
@@ -390,7 +510,7 @@
             </ScrollViewer>
 
             <!-- VARIATION A / has recents: recents-forward, left-aligned, footer pinned bottom -->
-            <Grid x:Name="WelcomeVariationA" Visibility="Collapsed" RowDefinitions="*,Auto">
+            <Grid x:Name="WelcomeVariationA" Grid.Row="1" Visibility="Collapsed" RowDefinitions="*,Auto">
                 <ScrollViewer x:Name="VariationAScroll" Grid.Row="0" VerticalScrollBarVisibility="Auto"
                               HorizontalScrollMode="Disabled" ZoomMode="Disabled"
                               SizeChanged="OnRecentsViewportSizeChanged">
@@ -402,10 +522,11 @@
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
                         <!-- the latest item, whatever its source, with what its button does -->
-                        <ItemsControl ItemsSource="{x:Bind HomeLeads}" Margin="0,22,0,0">
+                        <ItemsControl x:Name="HomeLeadList" ItemsSource="{x:Bind HomeLeads}" Margin="0,22,0,0">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="vm:HomeLeadEntry">
-                                    <Border CornerRadius="12" Padding="14" Background="{ThemeResource OkSubtleFillStrongBrush}"
+                                    <Border Tag="{x:Bind Item.Path}" ContextRequested="OnHomeCardContextRequested"
+                                            CornerRadius="12" Padding="14" Background="{ThemeResource OkSubtleFillStrongBrush}"
                                             BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
                                         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="20">
                                             <Border Grid.Column="0" Width="288" Height="162" CornerRadius="8">
@@ -429,14 +550,21 @@
                                                 </StackPanel>
                                                 <ProgressBar Value="{x:Bind Item.Progress}" Maximum="1" Visibility="{x:Bind ProgressVisibility}"
                                                              Foreground="{ThemeResource OkAccentBrush}" Margin="0,4,0,0" />
-                                                <Button Click="OnHomeLeadClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
-                                                        CornerRadius="7" Padding="20,9" BorderThickness="0" Margin="0,8,0,0"
-                                                        AutomationProperties.Name="{x:Bind ButtonName}">
-                                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                                        <FontIcon Glyph="{x:Bind Glyph}" FontSize="14" />
-                                                        <TextBlock Text="{x:Bind Lead.Button}" FontSize="13" FontWeight="SemiBold" />
-                                                    </StackPanel>
-                                                </Button>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                                                    <Button Click="OnHomeLeadClick" Style="{StaticResource AccentButtonStyle}"
+                                                            CornerRadius="7" Padding="20,9" BorderThickness="0"
+                                                            AutomationProperties.Name="{x:Bind ButtonName}">
+                                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                                            <FontIcon Glyph="{x:Bind Glyph}" FontSize="14" />
+                                                            <TextBlock Text="{x:Bind Lead.Button}" FontSize="13" FontWeight="SemiBold" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button Click="OnHomeCardMoreClick" Tag="{x:Bind Item.Path}" Width="36" Padding="0" CornerRadius="7"
+                                                            VerticalAlignment="Stretch" AutomationProperties.Name="{x:Bind MoreName}"
+                                                            ToolTipService.ToolTip="More actions">
+                                                        <FontIcon Glyph="&#xE712;" FontSize="15" />
+                                                    </Button>
+                                                </StackPanel>
                                             </StackPanel>
                                         </Grid>
                                     </Border>
@@ -451,13 +579,14 @@
                              visible count is recomputed from the viewport width in OnRecentsViewportSizeChanged
                              (not this row's own width, which is content-sized and can't grow back once shrunk). -->
                         <Grid x:Name="RecentsRow" Margin="0,12,0,0">
-                            <ItemsControl ItemsSource="{x:Bind VisibleRecents}">
+                            <ItemsControl x:Name="RecentsList" ItemsSource="{x:Bind VisibleRecents}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="14" /></ItemsPanelTemplate>
                                 </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="vm:RecentEntry">
                                         <Button Click="OnRecentClick" Tag="{x:Bind Path}" Width="194" Padding="0"
+                                                ContextRequested="OnHomeCardContextRequested" AutomationProperties.Name="{x:Bind CardName}"
                                                 Background="Transparent" BorderThickness="0" HorizontalContentAlignment="Stretch">
                                             <StackPanel Spacing="7">
                                                 <Border Height="110" CornerRadius="8">
@@ -487,6 +616,7 @@
                         <!-- recents that don't fit the row, opened in a flyout so every recent file stays
                              reachable without a horizontal scrollbar (a full History view is separate work) -->
                         <Button x:Name="MoreRecentsLink" Visibility="Collapsed" Margin="2,7,0,0" Padding="4,2"
+                                AutomationProperties.Name="{Binding Text, ElementName=MoreRecentsText}"
                                 Background="Transparent" BorderThickness="0">
                             <TextBlock x:Name="MoreRecentsText" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                             <Button.Flyout>
@@ -495,10 +625,11 @@
                                         <TextBlock Text="MORE RECENT" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
                                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="6,2,6,6" />
                                         <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto">
-                                            <ItemsControl ItemsSource="{x:Bind OverflowRecents}">
+                                            <ItemsControl x:Name="OverflowRecentsList" ItemsSource="{x:Bind OverflowRecents}">
                                                 <ItemsControl.ItemTemplate>
                                                     <DataTemplate x:DataType="vm:RecentEntry">
                                                         <Button Click="OnRecentClick" Tag="{x:Bind Path}" Style="{StaticResource OkSwitcherRowStyle}"
+                                                                ContextRequested="OnHomeCardContextRequested" AutomationProperties.Name="{x:Bind CardName}"
                                                                 HorizontalContentAlignment="Stretch">
                                                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
                                                                 <TextBlock Grid.Column="0" Text="{x:Bind Title}" MaxLines="1" TextTrimming="CharacterEllipsis"
@@ -519,14 +650,14 @@
                         <!-- actions + drop zone -->
                         <Grid Margin="0,26,0,0" ColumnDefinitions="Auto,*" ColumnSpacing="14">
                             <StackPanel Grid.Column="0" Spacing="9" VerticalAlignment="Center">
-                                <Button Click="OnWelcomeOpenClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
+                                <Button Click="OnWelcomeOpenClick" AutomationProperties.Name="Open file" Style="{StaticResource AccentButtonStyle}"
                                         CornerRadius="7" Padding="20,11" BorderThickness="0">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <FontIcon Glyph="&#xE8B7;" FontSize="15" />
                                         <TextBlock Text="Open file&#x2026;" FontSize="13" FontWeight="SemiBold" />
                                     </StackPanel>
                                 </Button>
-                                <Button Click="OnOpenUrlClick" Background="{ThemeResource OkSubtleFillStrongBrush}"
+                                <Button Click="OnOpenUrlClick" AutomationProperties.Name="Open URL" Background="{ThemeResource OkSubtleFillStrongBrush}"
                                         Foreground="{ThemeResource TextFillColorPrimaryBrush}" CornerRadius="7" Padding="18,10"
                                         BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" HorizontalContentAlignment="Center">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
@@ -553,26 +684,40 @@
                 <Grid Grid.Row="1" Height="42" Padding="24,0" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}"
                       ColumnDefinitions="Auto,*,Auto">
                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="14">
-                        <Button Click="OnHistoryClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                        <Button Click="OnHistoryClick" AutomationProperties.Name="History" Background="Transparent" BorderThickness="0" Padding="2,4"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE81C;" FontSize="13" />
                                 <TextBlock Text="History" FontSize="12" FontWeight="Medium" />
                             </StackPanel>
                         </Button>
-                        <Button Click="OnJellyfinClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                        <Button Click="OnMusicLibraryClick" AutomationProperties.Name="Music" Background="Transparent" BorderThickness="0" Padding="2,4"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE8D6;" FontSize="13" />
+                                <TextBlock Text="Music" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Click="OnJellyfinClick" AutomationProperties.Name="Jellyfin" Background="Transparent" BorderThickness="0" Padding="2,4"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE8F1;" FontSize="13" />
                                 <TextBlock Text="Jellyfin" FontSize="12" FontWeight="Medium" />
                             </StackPanel>
                         </Button>
+                        <Button Click="OnYouTubeClick" AutomationProperties.Name="YouTube" Background="Transparent" BorderThickness="0" Padding="2,4"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE714;" FontSize="13" />
+                                <TextBlock Text="YouTube" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <Ellipse Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
-                        <TextBlock Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        <Ellipse x:Name="RecordingDot" Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
+                        <TextBlock x:Name="RecordingText" Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                     </StackPanel>
-                    <Button Grid.Column="2" Click="OnSettingsClick" Background="Transparent" BorderThickness="0" Padding="6"
+                    <Button Grid.Column="2" Click="OnSettingsClick" AutomationProperties.Name="Settings" Background="Transparent" BorderThickness="0" Padding="6"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="Settings">
                         <FontIcon Glyph="&#xE713;" FontSize="15" />
                     </Button>
@@ -582,7 +727,8 @@
             <!-- Engine-unavailable notice (#653): the machine has no usable OpenGL / WGL_NV_DX_interop, so
                  video output cannot initialise. The welcome shell stays fully usable; this states why
                  playback won't work instead of the app crashing or going silently video-less. -->
-            <InfoBar x:Name="EngineNotice" IsOpen="False" Severity="Warning" IsClosable="True"
+            <InfoBar x:Name="EngineNotice" Grid.Row="0" Visibility="Collapsed" IsOpen="False" Severity="Warning" IsClosable="True"
+                     Closed="OnEngineNoticeClosed" SizeChanged="OnEngineNoticeSizeChanged"
                      VerticalAlignment="Top" HorizontalAlignment="Stretch" Margin="16,52,16,0"
                      Title="Video output is unavailable on this machine" />
         </Grid>
@@ -591,8 +737,26 @@
         <views:HistoryView x:Name="HistorySurface" Visibility="Collapsed" />
 
         <!-- ===== media that plays on while Home or History is shown, and the way back ===== -->
-        <Border x:Name="ActiveVideoBar" Visibility="Collapsed" VerticalAlignment="Bottom" HorizontalAlignment="Center"
-                Margin="24,0,24,50" MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
+        <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="24,0,24,50" Spacing="8">
+        <!-- the film a song parked, or the album a film did -->
+        <Border x:Name="ParkedBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
+                BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10" MinHeight="34">
+                <FontIcon x:Name="ParkedIcon" Grid.Column="0" FontSize="15" Margin="9,0" VerticalAlignment="Center"
+                          Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="ParkedTitle" Grid.Column="1" FontSize="13" FontWeight="Medium" MaxLines="1"
+                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                <TextBlock x:Name="ParkedTime" Grid.Column="2" FontSize="12" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Button x:Name="ParkedButton" Grid.Column="3" Click="OnReturnToParkedClick" CornerRadius="7" Padding="14,7">
+                    <TextBlock x:Name="ParkedButtonText" FontSize="12.5" FontWeight="SemiBold" />
+                </Button>
+            </Grid>
+        </Border>
+        <Border x:Name="ActiveVideoBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
                 BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" AutomationProperties.Name="Now playing">
             <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
                 <Button Grid.Column="0" Click="OnReturnBarPlayClick" Width="34" Height="34" Padding="0" CornerRadius="7"
@@ -604,13 +768,14 @@
                            TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                            Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                 <TextBlock Grid.Column="2" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" FontSize="12" VerticalAlignment="Center"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <Button Grid.Column="3" Click="OnReturnToVideoClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
+                           Typography.NumeralAlignment="Tabular" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Button Grid.Column="3" Click="OnReturnToVideoClick" Style="{StaticResource AccentButtonStyle}"
                         CornerRadius="7" Padding="14,7" BorderThickness="0">
                     <TextBlock x:Name="ReturnButtonText" Text="Return to video" FontSize="12.5" FontWeight="SemiBold" />
                 </Button>
             </Grid>
         </Border>
+        </StackPanel>
 
         <!-- ===== top chrome: drag region + scrim/title (fade) + custom caption buttons ===== -->
         <!-- TitleChrome is the SetTitleBar drag region and the caption host (kept opacity 1); the scrim+title
@@ -688,7 +853,7 @@
                         <FontIcon Glyph="&#xE893;" FontSize="17" Foreground="White" />
                     </Button>
                     <TextBlock Grid.Column="3" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="54" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
+                               Typography.NumeralAlignment="Tabular" MinWidth="54" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
 
                     <ctl:SeekBar x:Name="Seek" Grid.Column="4" VerticalAlignment="Center"
                                  Fraction="{x:Bind Vm.PositionFraction, Mode=OneWay}"
@@ -699,7 +864,7 @@
                                  AbLoopB="{x:Bind Vm.AbLoopBFraction, Mode=OneWay}" />
 
                     <TextBlock Grid.Column="5" Text="{x:Bind Vm.TrailingTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="62" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium"
+                               Typography.NumeralAlignment="Tabular" MinWidth="62" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium"
                                Tapped="OnTrailingTimeTapped" />
 
                     <!-- volume: mute icon + inline bar + readout (scroll to adjust, click % to type; boost reads amber) -->
@@ -858,17 +1023,22 @@
                             <MenuFlyout MenuFlyoutPresenterStyle="{StaticResource OkMenuFlyoutPresenterStyle}">
                                 <MenuFlyoutItem Text="Open file&#x2026;" Click="OnOpenFromMenu" />
                                 <MenuFlyoutItem Text="Jellyfin&#x2026;" Click="OnJellyfinClick" />
+                                <MenuFlyoutItem Text="YouTube&#x2026;" Click="OnYouTubeClick" />
                                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
                                 <MenuFlyoutItem Text="Export clip/GIF&#x2026;" Click="OnExportClipClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
+                                <MenuFlyoutItem Text="Save Video&#x2026;" Click="OnSaveVideoClick" IsEnabled="{x:Bind CanSaveVideo(Vm.HasMedia), Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Fit window to video" Click="OnFitToVideoClick" />
+                                <MenuFlyoutItem x:Name="ReturnMoreItem" Text="Return to video" Click="OnReturnToParkedClick" Visibility="Collapsed" />
                                 <MenuFlyoutItem Text="Home" Click="OnHomeClick" />
                                 <MenuFlyoutItem Text="History" Click="OnHistoryClick" />
                                 <MenuFlyoutSeparator />
                                 <MenuFlyoutItem Text="Screenshot with subtitles" Click="OnScreenshotWithSubsClick" />
                                 <MenuFlyoutItem Text="Copy frame to clipboard" Click="OnCopyFrameClick" />
                                 <MenuFlyoutSeparator />
+                                <MenuFlyoutItem Text="Library&#x2026;" Click="OnLibraryClick" />
                                 <MenuFlyoutItem Text="Music library&#x2026;" Click="OnMusicLibraryClick" KeyboardAcceleratorTextOverride="Ctrl+M" />
+                                <MenuFlyoutItem Text="Playlists&#x2026;" Click="OnPlaylistsClick" />
                                 <MenuFlyoutItem Text="Playlist / Queue" IsEnabled="False" />
                                 <MenuFlyoutItem Text="In Focus" Click="OnInFocusClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}"
                                                 KeyboardAcceleratorTextOverride="Ctrl+Shift+J" />
@@ -895,7 +1065,8 @@
                         <Image x:Name="PreviewImage" Stretch="UniformToFill" />
                     </Border>
                     <StackPanel Padding="9,6">
-                        <TextBlock x:Name="PreviewTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                        <TextBlock x:Name="PreviewTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White"
+                                   Typography.NumeralAlignment="Tabular" />
                         <TextBlock x:Name="PreviewChapter" FontSize="10" Foreground="#A6FFFFFF" Margin="0,1,0,0"
                                    TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
                     </StackPanel>
@@ -1003,7 +1174,7 @@
                             Background="{ThemeResource OkSubtleFillStrongBrush}" Foreground="{ThemeResource OkTextBodyBrush}" CornerRadius="7" Padding="9"
                             FontSize="12.5" FontWeight="SemiBold" Content="Add chapter here" />
                     <Button Click="OnAddBookmarkClick" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                            Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}" CornerRadius="7" Padding="9"
+                            Style="{StaticResource AccentButtonStyle}" CornerRadius="7" Padding="9"
                             FontSize="12.5" FontWeight="SemiBold" Content="Bookmark here" />
                 </StackPanel>
             </Border>
@@ -1031,10 +1202,14 @@
                         </StackPanel>
                     </Grid>
                 </Border>
-                <!-- FROM THIS FOLDER · N -->
+                <!-- what the queue was made of · N; a long name is cut, the count is not -->
                 <StackPanel Grid.Row="1">
-                    <TextBlock x:Name="UpNextFolderHeader" Text="FROM THIS FOLDER" FontSize="11" FontWeight="SemiBold"
-                               CharacterSpacing="60" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="2,2,0,5" />
+                    <Grid x:Name="UpNextHeader" ColumnDefinitions="*,Auto" HorizontalAlignment="Left" Margin="2,2,0,5">
+                        <TextBlock x:Name="UpNextHeaderTitle" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                                   MaxLines="1" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                        <TextBlock x:Name="UpNextHeaderCount" Grid.Column="1" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                                   AutomationProperties.AccessibilityView="Raw" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                    </Grid>
                     <!-- also finds the names of linked folders (PlayerView.FolderDrop.cs) -->
                     <TextBox x:Name="UpNextSearch" PlaceholderText="Search&#x2026;" AutomationProperties.Name="Search Up Next"
                              FontSize="12.5" CornerRadius="7" Margin="0,0,0,8" Visibility="Collapsed"
@@ -1164,6 +1339,24 @@
                            Foreground="{ThemeResource OkOverVideoTextFaintBrush}" TextTrimming="CharacterEllipsis" MaxWidth="440" />
             </StackPanel>
         </Grid>
+
+        <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. -->
+        <views:SaveVideoCard x:Name="SaveVideoHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top"
+                             MaxWidth="340" Margin="14,56,14,0" />
+
+        <!-- A YouTube playlist is being read, below the toast. What plays goes on. -->
+        <Border x:Name="PlaylistBar" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Top"
+                Margin="14,112,14,0" Padding="14,6,6,6" CornerRadius="12" RequestedTheme="Dark"
+                Background="{StaticResource OkOverVideoToastBrush}"
+                BorderThickness="0,1,0,0" BorderBrush="{StaticResource OkOverVideoHairlineBrush}">
+            <StackPanel Orientation="Horizontal" Spacing="12">
+                <ProgressRing x:Name="PlaylistRing" IsActive="False" Width="18" Height="18" />
+                <TextBlock x:Name="PlaylistBarText" Text="Reading the YouTube playlist&#x2026;" VerticalAlignment="Center"
+                           Foreground="#F2FFFFFF" FontSize="13" FontWeight="Medium" AutomationProperties.LiveSetting="Polite" />
+                <Button Content="Cancel" Click="OnPlaylistCancelClick" AllowFocusOnInteraction="False"
+                        AutomationProperties.Name="Cancel reading the playlist" />
+            </StackPanel>
+        </Border>
 
         <!-- ===== OSD toast (top-center, shared scrim style) ===== -->
         <Border x:Name="ToastHost" VerticalAlignment="Top" HorizontalAlignment="Center"

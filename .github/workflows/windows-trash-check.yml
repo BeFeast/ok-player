@@ -1,0 +1,45 @@
+name: Windows Recycle Bin check
+
+# The Recycle Bin tests that change the settings of Windows, on a machine that is thrown away. It gates nothing.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'win-ui/trash**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-trash-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trash:
+    name: No file is lost (without ${{ matrix.without }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        without: [nothing, first-look, first-look-and-question, every-look-and-question, every-answer]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Try the Recycle Bin
+        shell: pwsh
+        run: ./scripts/windows-trash-check.ps1 -Out artifacts/trash-check -Without ${{ matrix.without }}
+
+      - name: Upload the journal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-trash-check-${{ matrix.without }}
+          path: artifacts/trash-check
+          if-no-files-found: warn
+          retention-days: 14

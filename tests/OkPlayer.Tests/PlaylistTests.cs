@@ -47,6 +47,29 @@ public class PlaylistTests
     }
 
     [Fact]
+    public void Restore_KeepsTheOccurrenceAndTheShuffledOrder()
+    {
+        var p = Playlist.Restore(["a", "b", "a", "c"], 2, [1, 2, 3, 0], RepeatMode.All);
+
+        Assert.Equal(2, p.CurrentIndex);
+        Assert.True(p.Shuffle);
+        Assert.Equal([1, 2, 3, 0], p.ShuffledOrder);
+        Assert.Equal(RepeatMode.All, p.Repeat);
+        Assert.Equal(("b", "c"), (p.PeekPrev, p.PeekNext));
+    }
+
+    [Fact]
+    public void Restore_WithoutAnOrderPlaysAsListed()
+    {
+        var p = Playlist.Restore(["c", "a", "b"], 1, [], RepeatMode.Off);
+
+        Assert.False(p.Shuffle);
+        Assert.Empty(p.ShuffledOrder);
+        Assert.Equal(["c", "a", "b"], p.Items);
+        Assert.Equal(("c", "b"), (p.PeekPrev, p.PeekNext));
+    }
+
+    [Fact]
     public void NextPrev_WalkTheList()
     {
         var p = new Playlist(Folder, @"C:\v\ep1.mkv");
@@ -180,6 +203,58 @@ public class PlaylistTests
             @"C:\v\previous.mkv", @"C:\v\current.mkv", @"C:\v\later.mkv", @"C:\v\new.mp4", @"C:\v\final.mkv",
         }, p.Items);
         Assert.Equal(1, p.CurrentIndex);
+    }
+
+    /// <summary>Compares paths as the playlist does, until that is more work than allowed.</summary>
+    private sealed class Counted(int allowed) : IEqualityComparer<string>
+    {
+        private int _work;
+
+        private void Count() => Assert.True(++_work <= allowed, $"more than {allowed} looks at a path");
+
+        public bool Equals(string? a, string? b)
+        {
+            Count();
+            return System.StringComparer.OrdinalIgnoreCase.Equals(a, b);
+        }
+
+        public int GetHashCode(string path)
+        {
+            Count();
+            return System.StringComparer.OrdinalIgnoreCase.GetHashCode(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(QueueInsertMode.Append)]
+    [InlineData(QueueInsertMode.PlayNext)]
+    public void QueueInsert_LooksAtEachPathAFewTimes_HoweverLongTheLists(QueueInsertMode mode)
+    {
+        const int count = 20_000;
+        string[] queued = [.. Enumerable.Range(0, count).Select(i => $@"C:\music\{i:00000}.flac")];
+        string[] added = [.. Enumerable.Range(count / 2, count).Select(i => $@"C:\MUSIC\{i:00000}.flac")]; // half are queued
+        var p = new Playlist(queued, queued[0], new System.Random(1), sort: false, new Counted(12 * count));
+
+        Assert.Equal(mode == QueueInsertMode.Append ? count / 2 : count, p.QueueInsert(queued[0], added, mode));
+
+        string[] expected = mode == QueueInsertMode.Append
+            ? [.. queued, .. added[(count / 2)..]]
+            : [queued[0], .. added, .. queued[1..(count / 2)]];
+        Assert.Equal(expected, p.Items);
+        Assert.Equal(0, p.CurrentIndex);
+    }
+
+    [Theory]
+    [InlineData(QueueInsertMode.Append)]
+    [InlineData(QueueInsertMode.PlayNext)]
+    public void QueueInsert_KeepsVideosApartThatDifferOnlyByCase_ButNotFiles(QueueInsertMode mode)
+    {
+        const string small = "https://www.youtube.com/watch?v=abcdefghijk", large = "https://www.youtube.com/watch?v=ABCDEFGHIJK";
+        var p = new Playlist(new[] { small }, small, sort: false);
+
+        Assert.Equal(2, p.QueueInsert(small, new[] { large, @"C:\v\a.mkv", @"c:\V\A.mkv", small }, mode));
+
+        Assert.Equal(new[] { small, large, @"C:\v\a.mkv" }, p.Items);
     }
 
     [Fact]

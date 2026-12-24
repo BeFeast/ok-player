@@ -17,7 +17,10 @@
 //! every run. That measured about 5.9 s before `--version` printed on a Mac,
 //! against 0.2 s unpacked; on Linux every run of a YouTube open paid it again
 //! (#1250). A single-file copy an earlier version installed keeps working
-//! until the unpacked release replaces it.
+//! until the unpacked release replaces it. Windows gets the unpacked builds too.
+//! There a program that runs cannot be replaced and links need a privilege, so
+//! every release of either tool keeps its own folder and a small file names the
+//! one in use; the player bundles both tools and falls back to those copies.
 //!
 //! The player checks for a new release on a schedule ([`CHECK_INTERVAL`]) and
 //! after a bot-wall failure ([`BOT_WALL_RECHECK`]). Discovery prefers the
@@ -50,13 +53,22 @@ pub const BOT_WALL_RECHECK: Duration = Duration::from_secs(60 * 60);
 /// The largest download the player accepts for one tool.
 pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
+/// How long the first run of a new release may take on Windows, where a virus
+/// scanner looks at every file of it.
+const FIRST_RUN_LIMIT: Duration = Duration::from_secs(120);
+
+/// How often a release may be kept from its first run, as by that scanner, before
+/// it counts as one that does not run on this machine.
+const FIRST_RUN_TRIES: u32 = 3;
+
 /// The most an unpacked directory release may hold.
 pub const MAX_UNPACKED_BYTES: u64 = 768 * 1024 * 1024;
 
 /// Under a [`Packaging::ZipDir`] tool's folder: the unpacked releases, and the
-/// link naming the one in use.
-#[cfg_attr(not(unix), allow(dead_code))]
+/// link (on Windows a file) naming the one in use.
 const RELEASES_DIR: &str = "releases";
+/// Digits of a release's digest in the name of its folder.
+const RELEASE_NAME_LEN: usize = 16;
 const CURRENT_LINK: &str = "current";
 
 const STATE_FILE: &str = "state.json";
@@ -79,7 +91,8 @@ pub enum Packaging {
     Zip { entry: &'static str },
     /// The asset is a zip of a whole program directory (a PyInstaller
     /// "onedir" build); `entry` is its executable. It is unpacked to
-    /// `releases/<digest>/` and `current` links to the release in use.
+    /// `releases/<digest>/` and `current` links to the release in use (on
+    /// Windows it is a file that names it).
     ZipDir { entry: &'static str },
 }
 
@@ -127,8 +140,18 @@ impl ToolSpec {
                     entry: "yt-dlp_linux_aarch64",
                 },
             ),
-            ("windows", "x86_64") => ("yt-dlp.exe", Packaging::Binary),
-            ("windows", "aarch64") => ("yt-dlp_arm64.exe", Packaging::Binary),
+            ("windows", "x86_64") => (
+                "yt-dlp_win.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp.exe",
+                },
+            ),
+            ("windows", "aarch64") => (
+                "yt-dlp_win_arm64.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp_arm64.exe",
+                },
+            ),
             _ => return None,
         };
         Some(Self {
@@ -144,28 +167,32 @@ impl ToolSpec {
     /// enables by default.
     #[must_use]
     pub fn deno() -> Option<Self> {
-        let asset = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            "deno-aarch64-apple-darwin.zip"
-        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            "deno-x86_64-apple-darwin.zip"
-        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            "deno-x86_64-unknown-linux-gnu.zip"
-        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-            "deno-aarch64-unknown-linux-gnu.zip"
-        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-            "deno-x86_64-pc-windows-msvc.zip"
-        } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-            "deno-aarch64-pc-windows-msvc.zip"
-        } else {
-            return None;
+        Self::deno_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// Deno's release zip for `os` and `arch`.
+    #[must_use]
+    pub fn deno_for(os: &str, arch: &str) -> Option<Self> {
+        let asset = match (os, arch) {
+            ("macos", "aarch64") => "deno-aarch64-apple-darwin.zip",
+            ("macos", "x86_64") => "deno-x86_64-apple-darwin.zip",
+            ("linux", "x86_64") => "deno-x86_64-unknown-linux-gnu.zip",
+            ("linux", "aarch64") => "deno-aarch64-unknown-linux-gnu.zip",
+            ("windows", "x86_64") => "deno-x86_64-pc-windows-msvc.zip",
+            ("windows", "aarch64") => "deno-aarch64-pc-windows-msvc.zip",
+            _ => return None,
         };
         Some(Self {
             name: "deno",
             base_url: "https://github.com/denoland/deno/releases/latest/download",
             asset,
             checksums: Checksums::PerAsset,
-            packaging: Packaging::Zip {
-                entry: if cfg!(windows) { "deno.exe" } else { "deno" },
+            // A folder for each release on Windows, where a file that runs
+            // cannot be replaced.
+            packaging: if os == "windows" {
+                Packaging::ZipDir { entry: "deno.exe" }
+            } else {
+                Packaging::Zip { entry: "deno" }
             },
         })
     }
@@ -306,6 +333,23 @@ pub struct ManagedState {
     /// When the player last looked for a release (Unix seconds).
     #[serde(default)]
     pub checked_at: Option<u64>,
+    /// When the player last started to download a release (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempted_at: Option<u64>,
+    /// SHA-256 of a release asset whose program does not run on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<String>,
+    /// The release asset whose program was kept from its first run last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldRelease>,
+}
+
+/// A release that was downloaded but could not be tried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRelease {
+    /// SHA-256 of its asset.
+    pub sha256: String,
+    pub times: u32,
 }
 
 /// What one update check did.
@@ -345,7 +389,10 @@ impl ManagedTool {
     #[must_use]
     pub fn executable_path(&self) -> PathBuf {
         if let Packaging::ZipDir { entry } = self.spec.packaging {
-            return self.dir.join(CURRENT_LINK).join(entry);
+            return match self.named_release().filter(|_| self.names_current()) {
+                Some(release) => self.dir.join(RELEASES_DIR).join(release).join(entry),
+                None => self.dir.join(CURRENT_LINK).join(entry),
+            };
         }
         self.single_file_path()
     }
@@ -354,7 +401,8 @@ impl ManagedTool {
     /// packaging but [`Packaging::ZipDir`], whose tool kept one there before.
     fn single_file_path(&self) -> PathBuf {
         let windows = self.spec.asset.ends_with(".exe")
-            || matches!(self.spec.packaging, Packaging::Zip { entry } if entry.ends_with(".exe"));
+            || matches!(self.spec.packaging, Packaging::Zip { entry } | Packaging::ZipDir { entry }
+                if entry.ends_with(".exe"));
         let name = if windows {
             format!("{}.exe", self.spec.name)
         } else {
@@ -413,6 +461,21 @@ impl ManagedTool {
             .is_none_or(|checked| now.saturating_sub(checked) >= interval.as_secs())
     }
 
+    /// [`Self::check_due`] for a player that bundles the tool as well: without a
+    /// copy of its own it still has one that works, so a download that failed is
+    /// not repeated at every start but after [`BOT_WALL_RECHECK`].
+    #[must_use]
+    pub fn check_due_beside_bundled(&self, now: u64, interval: Duration) -> bool {
+        if self.current_installed() {
+            return self.check_due(now, interval);
+        }
+        let state = self.state();
+        state
+            .attempted_at
+            .max(state.checked_at)
+            .is_none_or(|tried| now.saturating_sub(tried) >= BOT_WALL_RECHECK.as_secs())
+    }
+
     /// The SHA-256 the release publishes for its asset.
     fn expected_digest(&self, source: &dyn ReleaseSource) -> io::Result<String> {
         let name = self.spec.checksum_file();
@@ -442,8 +505,23 @@ impl ManagedTool {
         if self.current_installed() && state.sha256.as_deref() == Some(expected.as_str()) {
             state.checked_at = Some(now);
             self.save_state(&state)?;
+            if let Packaging::ZipDir { entry } = self.spec.packaging
+                && self.names_current()
+            {
+                self.discard_other_releases(entry, &[self.named_release()]);
+            }
             return Ok(UpdateOutcome::UpToDate);
         }
+        if state.rejected.as_deref() == Some(expected.as_str()) {
+            state.checked_at = Some(now);
+            self.save_state(&state)?;
+            return Err(io::Error::other(format!(
+                "{} does not run on this machine",
+                self.spec.asset
+            )));
+        }
+        state.attempted_at = Some(now);
+        self.save_state(&state)?;
         let download = source.fetch(self.spec.base_url, self.spec.asset, MAX_DOWNLOAD_BYTES)?;
         let actual = sha256sums::sha256_hex(&download);
         if actual != expected {
@@ -456,7 +534,13 @@ impl ManagedTool {
             Packaging::Binary => download,
             Packaging::Zip { entry } => unzip_entry(&download, entry)?,
             Packaging::ZipDir { entry } => {
-                self.install_dir_release(&download, entry, &expected)?;
+                if self.names_current() {
+                    self.install_named_release(&download, entry, &expected)?;
+                } else {
+                    self.install_dir_release(&download, entry, &expected)?;
+                }
+                state.rejected = None;
+                state.held = None;
                 state.sha256 = Some(expected.clone());
                 state.checked_at = Some(now);
                 self.save_state(&state)?;
@@ -489,6 +573,11 @@ impl ManagedTool {
     /// `current` at it in one rename. The release before stays on disk (a
     /// resolve may still be running from it); older ones and a single-file
     /// copy are removed.
+    #[cfg(not(unix))]
+    fn install_dir_release(&self, archive: &[u8], entry: &str, digest: &str) -> io::Result<()> {
+        self.install_named_release(archive, entry, digest)
+    }
+
     #[cfg(unix)]
     fn install_dir_release(&self, archive: &[u8], entry: &str, digest: &str) -> io::Result<()> {
         let releases = self.dir.join(RELEASES_DIR);
@@ -500,7 +589,7 @@ impl ManagedTool {
         if !crate::url_resolver::is_executable_file(&staging.path().join(entry)) {
             return Err(invalid(format!("the archive holds no executable {entry}")));
         }
-        let name: String = digest.chars().take(16).collect();
+        let name: String = digest.chars().take(RELEASE_NAME_LEN).collect();
         let target = releases.join(&name);
         if target.exists() {
             fs::remove_dir_all(&target)?;
@@ -534,21 +623,167 @@ impl ManagedTool {
         Ok(())
     }
 
-    #[cfg(not(unix))]
-    fn install_dir_release(&self, _archive: &[u8], _entry: &str, _digest: &str) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "directory releases are installed on Unix only",
-        ))
+    /// Whether `current` is a file that names the release in use instead of a
+    /// link to it: links need a privilege on Windows.
+    fn names_current(&self) -> bool {
+        cfg!(not(unix))
+            || matches!(self.spec.packaging, Packaging::ZipDir { entry } if entry.ends_with(".exe"))
+    }
+
+    /// The folder name of the release that the `current` file names.
+    fn named_release(&self) -> Option<String> {
+        let name = fs::read_to_string(self.dir.join(CURRENT_LINK)).ok()?;
+        (name.len() == RELEASE_NAME_LEN && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(name)
+    }
+
+    /// [`Self::install_dir_release`] for Windows. A running program cannot be
+    /// replaced there, so nothing ever is: the release gets a folder of its own
+    /// and only the `current` file changes, in one rename. The program must run
+    /// once before that, which also warms it up.
+    fn install_named_release(&self, archive: &[u8], entry: &str, digest: &str) -> io::Result<()> {
+        let releases = self.dir.join(RELEASES_DIR);
+        fs::create_dir_all(&releases)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".unpack-")
+            .tempdir_in(&releases)?;
+        unzip_dir(archive, staging.path())?;
+        let staged = staging.path().join(entry);
+        if !crate::url_resolver::is_executable_file(&staged) {
+            return Err(invalid(format!("the archive holds no executable {entry}")));
+        }
+        let first = first_run(&staged, FIRST_RUN_LIMIT);
+        if first != FirstRun::Good {
+            let _ = self.save_state(&after_first_run(self.state(), first, digest));
+            return Err(io::Error::other(format!("the new {entry} does not run")));
+        }
+        let name: String = digest.chars().take(RELEASE_NAME_LEN).collect();
+        let target = releases.join(&name);
+        discard_release(&target, entry);
+        // What cannot be discarded runs, and is this same release.
+        if !target.join(entry).exists() {
+            rename_settled(staging.path(), &target)?;
+        }
+        let previous = self.named_release();
+        let mut current = tempfile::NamedTempFile::new_in(&self.dir)?;
+        current.write_all(name.as_bytes())?;
+        current
+            .persist(self.dir.join(CURRENT_LINK))
+            .map_err(|error| error.error)?;
+        self.discard_other_releases(entry, &[Some(name), previous]);
+        Ok(())
+    }
+
+    /// Remove every release that is not among `kept`. One that still runs stays
+    /// until a later check.
+    fn discard_other_releases(&self, entry: &str, kept: &[Option<String>]) {
+        let Ok(releases) = fs::read_dir(self.dir.join(RELEASES_DIR)) else {
+            return;
+        };
+        for old in releases.filter_map(Result::ok) {
+            let name = old.file_name();
+            if !kept.iter().flatten().any(|keep| name == keep.as_str()) {
+                discard_release(&old.path(), entry);
+            }
+        }
+    }
+}
+
+/// Remove a release folder, its program first: Windows refuses to delete a
+/// program that runs, and the rest of the folder must then stay with it.
+fn discard_release(folder: &Path, entry: &str) {
+    match fs::remove_file(folder.join(entry)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+        _ => {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
+}
+
+/// `fs::rename` for a folder that was just written. On Windows a virus scanner
+/// may hold one of its files for a moment, which refuses the rename.
+fn rename_settled(from: &Path, to: &Path) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstRun {
+    Good,
+    /// The program itself failed, and will again.
+    Failed,
+    /// It was not allowed to start or to end. That says nothing about the program.
+    Held,
+}
+
+/// What the state remembers when the first run of the release `digest` was not good.
+fn after_first_run(mut state: ManagedState, run: FirstRun, digest: &str) -> ManagedState {
+    let times = match state.held.take() {
+        Some(held) if held.sha256 == digest => held.times + 1,
+        _ => 1,
+    };
+    if run == FirstRun::Failed || times >= FIRST_RUN_TRIES {
+        state.rejected = Some(digest.to_owned());
+    } else {
+        state.held = Some(HeldRelease {
+            sha256: digest.to_owned(),
+            times,
+        });
+        // The older copy stays in use, and the next look is as far away as after any other.
+        state.checked_at = state.attempted_at;
+    }
+    state
+}
+
+/// Whether another program, such as a virus scanner, kept a program from starting.
+fn is_held(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ExecutableFileBusy
+            | io::ErrorKind::ResourceBusy
+    ) || (cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+/// Run `executable --version`, which must end within `timeout`.
+fn first_run(executable: &Path, timeout: Duration) -> FirstRun {
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("--version")
+        .env("DENO_NO_UPDATE_CHECK", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: the player has no console to show it in.
+        command.creation_flags(0x0800_0000);
+    }
+    match run_within(command, timeout) {
+        Ok(Some(status)) if status.success() => FirstRun::Good,
+        Ok(None) => FirstRun::Held,
+        Err(error) if is_held(&error) => FirstRun::Held,
+        Ok(Some(_)) | Err(_) => FirstRun::Failed,
     }
 }
 
 /// Unpack every file of `archive` under `into`, keeping each file's
 /// executable bit. Entries that would land outside `into`, links and
 /// archives larger than [`MAX_UNPACKED_BYTES`] are refused.
-#[cfg(unix)]
 fn unzip_dir(archive: &[u8], into: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(io::Error::other)?;
     let mut total: u64 = 0;
     for index in 0..zip.len() {
@@ -576,11 +811,15 @@ fn unzip_dir(archive: &[u8], into: &Path) -> io::Result<()> {
                 "the archive unpacks to more than {MAX_UNPACKED_BYTES} bytes"
             )));
         }
-        let executable = file.unix_mode().is_some_and(|mode| mode & 0o111 != 0);
-        fs::set_permissions(
-            &path,
-            fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
-        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = file.unix_mode().is_some_and(|mode| mode & 0o111 != 0);
+            fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+            )?;
+        }
     }
     Ok(())
 }
@@ -647,7 +886,16 @@ pub fn warm_up_deno(
 /// Start `command` and wait for it, both within `timeout`. Only a start that
 /// fails is an error: a run that fails or is killed at the deadline has
 /// still done the warming.
-fn run_warm_up(mut command: std::process::Command, timeout: Duration) -> io::Result<()> {
+fn run_warm_up(command: std::process::Command, timeout: Duration) -> io::Result<()> {
+    run_within(command, timeout).map(|_| ())
+}
+
+/// Run `command` and return how it ended, or `None` when it was killed at the
+/// deadline.
+fn run_within(
+    mut command: std::process::Command,
+    timeout: Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
     let deadline = std::time::Instant::now() + timeout;
     // Right after an install another thread's fork can still hold the new
     // file open for writing; waiting through that keeps the warm-up from
@@ -655,11 +903,12 @@ fn run_warm_up(mut command: std::process::Command, timeout: Duration) -> io::Res
     let mut child = crate::process_spawn::spawn_waiting(&mut command, timeout)?;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return Ok(()),
+            Ok(status @ Some(_)) => return Ok(status),
+            Err(_) => return Ok(None),
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(());
+                return Ok(None);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -932,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_and_linux_get_the_unpacked_yt_dlp_build_and_windows_keeps_its_own() {
+    fn every_platform_gets_the_unpacked_yt_dlp_build() {
         let mac = ToolSpec::yt_dlp_for("macos", "aarch64").expect("macOS release");
         assert_eq!(mac.asset, "yt-dlp_macos.zip");
         assert_eq!(
@@ -965,7 +1214,23 @@ mod tests {
         let windows = ToolSpec::yt_dlp_for("windows", "x86_64").expect("Windows release");
         assert_eq!(
             (windows.asset, windows.packaging),
-            ("yt-dlp.exe", Packaging::Binary)
+            (
+                "yt-dlp_win.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp.exe"
+                }
+            )
+        );
+        assert_eq!(windows.checksum_file(), "SHA2-256SUMS");
+        let arm = ToolSpec::yt_dlp_for("windows", "aarch64").expect("Windows arm release");
+        assert_eq!(
+            (arm.asset, arm.packaging),
+            (
+                "yt-dlp_win_arm64.zip",
+                Packaging::ZipDir {
+                    entry: "yt-dlp_arm64.exe"
+                }
+            )
         );
         assert_eq!(ToolSpec::yt_dlp_for("freebsd", "x86_64"), None);
     }
@@ -1063,6 +1328,260 @@ mod tests {
     }
 
     #[test]
+    fn deno_for_windows_keeps_a_folder_for_each_release() {
+        let windows = ToolSpec::deno_for("windows", "x86_64").expect("Windows release");
+        assert_eq!(
+            (windows.asset, windows.packaging),
+            (
+                "deno-x86_64-pc-windows-msvc.zip",
+                Packaging::ZipDir { entry: "deno.exe" }
+            )
+        );
+        let linux = ToolSpec::deno_for("linux", "x86_64").expect("Linux release");
+        assert_eq!(linux.packaging, Packaging::Zip { entry: "deno" });
+        assert_eq!(ToolSpec::deno_for("freebsd", "x86_64"), None);
+    }
+
+    const WINDOWS: ToolSpec = ToolSpec {
+        name: "yt-dlp",
+        base_url: "https://releases.invalid/yt-dlp",
+        asset: "yt-dlp_win.zip",
+        checksums: Checksums::Manifest("SHA2-256SUMS"),
+        packaging: Packaging::ZipDir {
+            entry: "yt-dlp.exe",
+        },
+    };
+
+    /// A program for the host. `--version` ends with success when it is `good`;
+    /// the good one goes on running with [`hold`]'s arguments.
+    fn program(good: bool) -> Vec<u8> {
+        if cfg!(windows) {
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            // cmd.exe ignores the argument and ends with its input; find.exe refuses it.
+            return fs::read(system.join(if good { "cmd.exe" } else { "find.exe" })).unwrap();
+        }
+        let exit = if good { 0 } else { 3 };
+        format!("#!/bin/sh\n[ \"$1\" = /k ] && read -r line\nexit {exit}\n").into_bytes()
+    }
+
+    /// `executable`, running until it is killed: it waits for input.
+    fn hold(executable: &Path) -> std::process::Child {
+        std::process::Command::new(executable)
+            .arg("/k")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn windows_zip(program: &[u8], version: &str) -> Vec<u8> {
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            writer.start_file("_internal/version.txt", options).unwrap();
+            writer.write_all(version.as_bytes()).unwrap();
+            writer.start_file("yt-dlp.exe", options).unwrap();
+            writer.write_all(program).unwrap();
+            writer.finish().unwrap();
+        }
+        buffer.into_inner()
+    }
+
+    fn windows_release(archive: &[u8]) -> FakeRelease {
+        FakeRelease::new(&[
+            (
+                "SHA2-256SUMS",
+                format!("{}  yt-dlp_win.zip\n", sha256sums::sha256_hex(archive)).into_bytes(),
+            ),
+            ("yt-dlp_win.zip", archive.to_vec()),
+        ])
+    }
+
+    fn version_beside(executable: &Path) -> String {
+        let folder = executable.parent().unwrap();
+        fs::read_to_string(folder.join("_internal/version.txt")).unwrap()
+    }
+
+    fn releases_in(root: &Path) -> usize {
+        fs::read_dir(root.join("tools/yt-dlp/releases")).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn a_windows_release_is_unpacked_whole_and_named_by_a_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let copy = ManagedTool::new(root.path(), WINDOWS);
+        assert_eq!(copy.installed(), None);
+        let first = windows_zip(&program(true), "first");
+        copy.update(&windows_release(&first), 1).expect("install");
+
+        let executable = copy.installed().expect("a copy");
+        assert_eq!(version_beside(&executable), "first");
+        let current = root.path().join("tools/yt-dlp/current");
+        assert!(fs::symlink_metadata(&current).unwrap().is_file());
+        let release = windows_release(&first);
+        assert_eq!(copy.update(&release, 2).unwrap(), UpdateOutcome::UpToDate);
+        assert_eq!(*release.fetched.borrow(), ["SHA2-256SUMS"]);
+
+        // Only a name the player gives a release is followed.
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::copy(&executable, elsewhere.join("yt-dlp.exe")).unwrap();
+        for other in ["../../../elsewhere", "", "0123456789abcdeg"] {
+            fs::write(&current, other).unwrap();
+            assert_eq!(copy.installed(), None, "{other}");
+        }
+    }
+
+    /// The case that matters on Windows, which neither replaces nor deletes a
+    /// program that runs. It holds everywhere, so it is tested everywhere.
+    #[test]
+    fn updates_leave_a_copy_that_still_runs_alone() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let copy = ManagedTool::new(root.path(), WINDOWS);
+        let first = windows_zip(&program(true), "first");
+        copy.update(&windows_release(&first), 1).expect("install");
+        let old = copy.installed().expect("a copy");
+        let mut running = hold(&old);
+
+        let second = windows_zip(&program(true), "second");
+        assert!(matches!(
+            copy.update(&windows_release(&second), 2).expect("second"),
+            UpdateOutcome::Installed { .. }
+        ));
+        assert_eq!(version_beside(&copy.installed().unwrap()), "second");
+        assert_eq!(version_beside(&old), "first", "it runs beside its files");
+        let third = windows_zip(&program(true), "third");
+        copy.update(&windows_release(&third), 3).expect("third");
+        assert_eq!(version_beside(&copy.installed().unwrap()), "third");
+        assert_eq!(running.try_wait().unwrap(), None, "still running");
+        if cfg!(windows) {
+            assert_eq!(version_beside(&old), "first", "nothing of it is deleted");
+        }
+
+        running.kill().unwrap();
+        running.wait().unwrap();
+        // The next check clears what is not in use any more.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while releases_in(root.path()) > 1 {
+            assert!(std::time::Instant::now() < deadline, "old releases stay");
+            copy.update(&windows_release(&third), 4).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(version_beside(&copy.installed().unwrap()), "third");
+    }
+
+    #[test]
+    fn a_windows_release_that_is_wrong_or_does_not_run_changes_nothing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let copy = ManagedTool::new(root.path(), WINDOWS);
+        let good = windows_zip(&program(true), "good");
+        copy.update(&windows_release(&good), 1).expect("install");
+
+        let mut tampered = windows_release(&good);
+        tampered.files.insert(
+            "SHA2-256SUMS".into(),
+            format!("{}  yt-dlp_win.zip\n", sha256sums::sha256_hex(b"other")).into_bytes(),
+        );
+        let error = copy.update(&tampered, 2).expect_err("mismatch fails");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(version_beside(&copy.installed().unwrap()), "good");
+
+        for program in [program(false), b"not a program".to_vec()] {
+            let broken = windows_release(&windows_zip(&program, "broken"));
+            assert!(copy.update(&broken, 3).is_err());
+            assert_eq!(version_beside(&copy.installed().unwrap()), "good");
+            assert_eq!(releases_in(root.path()), 1, "nothing is left behind");
+            // The same release is not downloaded again only to fail again.
+            broken.fetched.borrow_mut().clear();
+            assert!(copy.update(&broken, 4).is_err());
+            assert_eq!(*broken.fetched.borrow(), ["SHA2-256SUMS"]);
+        }
+        let next = windows_zip(&program(true), "next");
+        copy.update(&windows_release(&next), 5)
+            .expect("the next one");
+        assert_eq!(version_beside(&copy.installed().unwrap()), "next");
+    }
+
+    #[test]
+    fn a_release_that_was_only_held_up_is_tried_again_a_few_times() {
+        let seen = ManagedState {
+            attempted_at: Some(50),
+            ..ManagedState::default()
+        };
+        let mut state = seen.clone();
+        for times in 1..FIRST_RUN_TRIES {
+            state = after_first_run(state, FirstRun::Held, "one");
+            let held = state.held.as_ref().expect("counted");
+            assert_eq!((held.sha256.as_str(), held.times), ("one", times));
+            assert_eq!((&state.rejected, state.checked_at), (&None, Some(50)));
+        }
+        // Another release starts from the beginning.
+        let other = after_first_run(state.clone(), FirstRun::Held, "two");
+        assert_eq!(other.held.map(|held| held.times), Some(1));
+        assert_eq!(other.rejected, None);
+
+        state = after_first_run(state, FirstRun::Held, "one");
+        assert_eq!((state.rejected.as_deref(), state.held), (Some("one"), None));
+        let failed = after_first_run(seen, FirstRun::Failed, "one");
+        assert_eq!(failed.rejected.as_deref(), Some("one"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_run_tells_a_broken_program_from_one_that_was_held_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let program = root.path().join("program");
+        let run = |text: &str, mode: u32, limit: Duration| {
+            fs::write(&program, text).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(mode)).unwrap();
+            first_run(&program, limit)
+        };
+        let long = Duration::from_secs(40);
+        assert_eq!(run("#!/bin/sh\nexit 0\n", 0o755, long), FirstRun::Good);
+        assert_eq!(run("#!/bin/sh\nexit 3\n", 0o755, long), FirstRun::Failed);
+        assert_eq!(run("#!/bin/sh\nexit 0\n", 0o644, long), FirstRun::Held);
+        let short = Duration::from_millis(100);
+        assert_eq!(
+            run("#!/bin/sh\nexec sleep 600\n", 0o755, short),
+            FirstRun::Held
+        );
+    }
+
+    #[test]
+    fn beside_a_bundled_copy_a_failed_download_waits_before_the_next() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let copy = ManagedTool::new(root.path(), WINDOWS);
+        assert!(copy.check_due_beside_bundled(10_000, CHECK_INTERVAL));
+
+        // Without a network nothing was downloaded, so the next start asks again.
+        assert!(copy.update(&FakeRelease::new(&[]), 10_000).is_err());
+        assert!(copy.check_due_beside_bundled(10_001, CHECK_INTERVAL));
+
+        let mut release = windows_release(&windows_zip(&program(true), "first"));
+        let archive = release
+            .files
+            .insert("yt-dlp_win.zip".into(), b"cut".to_vec());
+        assert!(copy.update(&release, 10_000).is_err());
+        assert!(!copy.check_due_beside_bundled(13_599, CHECK_INTERVAL));
+        assert!(copy.check_due_beside_bundled(13_600, CHECK_INTERVAL));
+        assert!(
+            copy.check_due(10_001, CHECK_INTERVAL),
+            "nothing to fall back to"
+        );
+
+        release
+            .files
+            .insert("yt-dlp_win.zip".into(), archive.unwrap());
+        copy.update(&release, 20_000).expect("install");
+        assert!(!copy.check_due_beside_bundled(20_000 + 86_399, CHECK_INTERVAL));
+        assert!(copy.check_due_beside_bundled(20_000 + 86_400, CHECK_INTERVAL));
+    }
+
+    #[test]
     fn checks_are_due_on_schedule_and_when_the_copy_is_missing() {
         let root = tempfile::tempdir().expect("tempdir");
         let copy = managed(root.path());
@@ -1115,14 +1634,19 @@ mod tests {
         let setting = |switch: Option<&str>, source: Option<&str>| {
             ManagedToolsSetting::from_values(switch.map(OsStr::new), source.map(OsStr::new))
         };
+        let folder = if cfg!(windows) {
+            r"C:\release"
+        } else {
+            "/srv/release"
+        };
         assert_eq!(setting(None, None), ManagedToolsSetting::Github);
         assert_eq!(setting(Some("on"), None), ManagedToolsSetting::Github);
         for off in ["off", "0", "OFF", " false ", "no"] {
-            assert_eq!(setting(Some(off), Some("/srv/r")), ManagedToolsSetting::Off);
+            assert_eq!(setting(Some(off), Some(folder)), ManagedToolsSetting::Off);
         }
         assert_eq!(
-            setting(None, Some("/srv/release")),
-            ManagedToolsSetting::Directory(PathBuf::from("/srv/release"))
+            setting(None, Some(folder)),
+            ManagedToolsSetting::Directory(PathBuf::from(folder))
         );
         assert_eq!(setting(None, Some("relative")), ManagedToolsSetting::Github);
         assert_eq!(setting(None, Some("")), ManagedToolsSetting::Github);

@@ -112,6 +112,10 @@ public sealed class UpdateService
     /// fire OFF the UI thread — marshal before touching XAML.</summary>
     public event Action? Changed;
 
+    /// <summary>The process is about to be replaced, without the window closing first: stop what would leave something
+    /// behind. Raised on the UI thread, and the restart waits for the handlers.</summary>
+    public event Action? Restarting;
+
     /// <summary>Ask the update feed for a newer release and, if found, download it in the background.
     /// Safe to call fire-and-forget on launch. No-ops on dev/portable builds, when a check is already
     /// running, or when an update is already staged. Never throws — a failed check (offline,
@@ -206,6 +210,8 @@ public sealed class UpdateService
         // Written before the apply, because a successful ApplyUpdatesAndRestart never returns: the
         // next process reads it to settle whether the restart actually landed on the new build.
         PendingRestartMarker.Write(target);
+        try { Restarting?.Invoke(); }
+        catch (Exception ex) { Log.Warn("UpdateService.Restarting: " + ex.Message); } // no reason to stay
         try
         {
             _mgr.ApplyUpdatesAndRestart(staged);

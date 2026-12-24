@@ -10442,6 +10442,7 @@ pub(crate) fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
         state_label: "75m left".to_owned(),
         updated_at_unix: 1_700_000_000,
         poster_path: None,
+        poster_modified: None,
     }
 }
 
@@ -10481,9 +10482,6 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
     let root = tempfile::tempdir().unwrap();
     let state = Rc::new(RefCell::new(PlayerState {
         history: history::HistoryStore::open_test(root.path().join("history.json")),
-        screenshot_jobs: screenshots::ScreenshotJobs::with_poster_directory(
-            root.path().join("posters"),
-        ),
         ..PlayerState::default()
     }));
     let previous = "https://x.com/example/status/1";
@@ -10496,24 +10494,52 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
         1,
         "FileLoaded still records History"
     );
-    assert_eq!(
-        state.borrow().screenshot_jobs.poster_request_count(),
-        0,
+    assert!(
+        !may_capture_url_poster(&state.borrow()),
         "FileLoaded must not capture the prior decoded frame"
     );
     record_ready_url_poster(&state, Some(previous));
     record_ready_url_poster(&state, None);
-    assert_eq!(
-        state.borrow().screenshot_jobs.poster_request_count(),
-        0,
+    assert!(
+        !may_capture_url_poster(&state.borrow()),
         "an old or unbound restart must not authorize capture"
     );
     set_private_session(&mut state.borrow_mut(), true);
     record_ready_url_poster(&state, Some(current));
-    assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
+    assert!(!may_capture_url_poster(&state.borrow()));
+    // History stays silent about a playback that was private until the next open, and so
+    // does its poster.
     set_private_session(&mut state.borrow_mut(), false);
     record_ready_url_poster(&state, Some(current));
-    assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 1);
+    assert!(!may_capture_url_poster(&state.borrow()));
+    state.borrow_mut().history.begin_source_open(
+        &PlaylistItem::Url(current.to_owned()),
+        okp_core::history::HistoryOpenIntent::Explicit,
+    );
+    remember_loaded_url(&state, current.to_owned());
+    state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+    history_media_loaded(&state);
+    assert!(!may_capture_url_poster(&state.borrow()));
+    record_ready_url_poster(&state, Some(current));
+    assert!(may_capture_url_poster(&state.borrow()));
+}
+
+#[test]
+fn a_direct_play_film_leaves_no_poster_as_it_leaves_no_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let film = "okpjellyfin://00000000-0000-4000-8000-000000000802";
+    for (url, kept) in [(film, false), ("https://example.com/film.mp4", true)] {
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        remember_loaded_url(&state, url.to_owned());
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        history_media_loaded(&state);
+        record_ready_url_poster(&state, Some(url));
+        assert_eq!(state.borrow().history.search("").len(), usize::from(kept));
+        assert_eq!(may_capture_url_poster(&state.borrow()), kept, "{url}");
+    }
 }
 
 #[test]
@@ -10591,18 +10617,15 @@ fn confirmed_url_final_save_survives_failure_but_not_a_failed_reopen() {
     let url = "https://example.com/watch?v=same";
     let state = Rc::new(RefCell::new(PlayerState {
         history: history::HistoryStore::open_test(root.path().join("history.json")),
-        screenshot_jobs: screenshots::ScreenshotJobs::with_poster_directory(
-            root.path().join("posters"),
-        ),
         ..PlayerState::default()
     }));
     remember_loaded_url(&state, url.to_owned());
     assert!(!state.borrow().url_history_load_confirmed);
     state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
     history_media_loaded(&state);
-    assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
+    assert!(!may_capture_url_poster(&state.borrow()));
     record_ready_url_poster(&state, Some(url));
-    assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 1);
+    assert!(may_capture_url_poster(&state.borrow()));
     set_load_failure(&state, url.to_owned(), "late network error".to_owned());
     let eligible = || {
         let state = state.borrow();
@@ -10620,9 +10643,8 @@ fn confirmed_url_final_save_survives_failure_but_not_a_failed_reopen() {
         "an old history row cannot authorize a failed new load"
     );
     assert_eq!(state.borrow().history.search("").len(), 1);
-    assert_eq!(
-        state.borrow().screenshot_jobs.poster_request_count(),
-        1,
+    assert!(
+        !may_capture_url_poster(&state.borrow()),
         "a failed reopen must not schedule another poster capture"
     );
     clear_loaded_media_state(&state);
@@ -10636,9 +10658,6 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
     let url = "https://example.com/live/channel";
     let state = Rc::new(RefCell::new(PlayerState {
         history: history::HistoryStore::open_test(history_path),
-        screenshot_jobs: screenshots::ScreenshotJobs::with_poster_directory(
-            root.path().join("posters"),
-        ),
         ..PlayerState::default()
     }));
 
@@ -10647,7 +10666,7 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
     state.borrow_mut().media_load_state = network_media::MediaLoadState::Failed;
     history_media_loaded(&state);
     assert!(state.borrow().history.search("").is_empty());
-    assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
+    assert!(!may_capture_url_poster(&state.borrow()));
 
     // It loads in a private session.
     set_private_session(&mut state.borrow_mut(), true);
@@ -10655,9 +10674,8 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
     state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
     history_media_loaded(&state);
     assert!(state.borrow().history.search("").is_empty());
-    assert_eq!(
-        state.borrow().screenshot_jobs.poster_request_count(),
-        0,
+    assert!(
+        !may_capture_url_poster(&state.borrow()),
         "private playback must not schedule a poster capture"
     );
 
@@ -10671,9 +10689,9 @@ fn only_a_confirmed_non_private_url_open_creates_the_initial_row() {
     assert_eq!(rows[0].source(), PlaylistItem::Url(url.to_owned()));
     assert_eq!(rows[0].duration, 0.0);
     assert_eq!(rows[0].state_label, "Duration unknown");
-    assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
+    assert!(!may_capture_url_poster(&state.borrow()));
     record_ready_url_poster(&state, Some(url));
-    assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 1);
+    assert!(may_capture_url_poster(&state.borrow()));
 }
 
 #[test]
@@ -11114,6 +11132,7 @@ fn the_browse_top_bar_fits_narrow_windows_without_overflow() {
             paused: false,
             audio: false,
             poster: None,
+            poster_modified: None,
             texture: None,
             sleeve: None,
             tooltip: "Playing",

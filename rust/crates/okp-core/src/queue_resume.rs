@@ -2,6 +2,7 @@
 //! resume preferences, explicit launch arguments and starting paused.
 use crate::jellyfin;
 use crate::media_lanes::MediaLane;
+use crate::parent_steps;
 use crate::playlist::{Playlist, PlaylistItem, RepeatMode};
 use crate::playlist_library::PlaylistSource;
 use crate::url_resolver::{self, UrlRoute};
@@ -9,10 +10,11 @@ use crate::youtube_access::YoutubeVideo;
 use crate::youtube_open;
 use serde::{Deserialize, Serialize, de};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 const STATE: &str = "queue-resume.json";
@@ -146,7 +148,7 @@ impl HttpEntry {
 
 // Percent-decode until stable, so `api%5Fkey` and `api%255Fkey` read as
 // `api_key`. `None` when the text is still encoded after the bounded passes.
-fn fully_decoded(text: &str) -> Option<String> {
+pub(crate) fn fully_decoded(text: &str) -> Option<String> {
     let mut current = text.to_owned();
     for _ in 0..4 {
         let next = String::from_utf8_lossy(&crate::media_formats::percent_decode_lenient(&current))
@@ -159,7 +161,7 @@ fn fully_decoded(text: &str) -> Option<String> {
     None
 }
 
-fn contains_credential_marker(text: &str) -> bool {
+pub(crate) fn contains_credential_marker(text: &str) -> bool {
     let Some(decoded) = fully_decoded(text) else {
         return true;
     };
@@ -251,7 +253,7 @@ fn sanitize_smb(url: &str, strip_userinfo: bool) -> Option<String> {
     Some(normalized)
 }
 
-fn sensitive_query_key(key: &str) -> bool {
+pub(crate) fn sensitive_query_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -922,6 +924,54 @@ impl ResumeQueue {
         true
     }
 
+    /// The queue with its local files named without `..`, which a stored queue
+    /// may not contain: an M3U names files that way on Unix. `folder` is asked
+    /// once per folder, not per row. The current row must be resolved for sure,
+    /// or it stays as it is and the save is refused. Another row whose folder is
+    /// gone or does not answer within `wait` is named as its text reads, so that
+    /// it never costs the rest of the queue.
+    fn without_parent_steps(
+        &self,
+        wait: Duration,
+        folder: impl Fn(&Path) -> Option<PathBuf> + Send + 'static,
+    ) -> Cow<'_, Self> {
+        let split = |entry: &Entry| {
+            entry
+                .local_path()
+                .filter(|path| path.is_absolute())
+                .and_then(parent_steps::split)
+        };
+        let rows: Vec<_> = self.entries.iter().map(split).collect();
+        if rows.iter().all(Option::is_none) {
+            return Cow::Borrowed(self);
+        }
+        let mut folders = HashMap::new();
+        if let Some(Some((steps, _))) = rows.get(self.index) {
+            let Some(found) = folder(steps) else {
+                return Cow::Borrowed(self);
+            };
+            folders.insert(steps.clone(), found);
+        }
+        let others: Vec<PathBuf> = rows
+            .iter()
+            .flatten()
+            .map(|(steps, _)| steps)
+            .filter(|steps| !folders.contains_key(*steps))
+            .cloned()
+            .collect();
+        folders.extend(parent_steps::folders(others, wait, folder));
+        let mut queue = self.clone();
+        for (entry, row) in queue.entries.iter_mut().zip(rows) {
+            if let Some((steps, rest)) = row {
+                let found = folders
+                    .entry(steps)
+                    .or_insert_with_key(|steps| parent_steps::as_written(steps));
+                *entry = Entry::Local(found.join(rest));
+            }
+        }
+        Cow::Owned(queue)
+    }
+
     // Check the entire list before probing just the current occurrence (when
     // local). Earlier and future entries may live on disconnected volumes.
     fn fingerprint(&self) -> io::Result<Option<Fingerprint>> {
@@ -1024,10 +1074,33 @@ pub struct PreparedSave {
     path: PathBuf,
 }
 
+/// Windows refuses to move or replace a file that another program has open, as a virus scanner does
+/// with a new one for a moment. Waits, and says whether to try again.
+fn refused_for_now(error: &io::Error, tries: &mut u32) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    let again = cfg!(windows)
+        && *tries < 8
+        && (error.kind() == ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(SHARING_VIOLATION));
+    if again {
+        *tries += 1;
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    again
+}
+
 impl PreparedSave {
     pub fn commit(self) -> io::Result<()> {
-        self.staged.persist(self.path).map_err(|e| e.error)?;
-        Ok(())
+        let (mut staged, mut tries) = (self.staged, 0);
+        loop {
+            match staged.persist(&self.path) {
+                Ok(_) => return Ok(()),
+                Err(refusal) if refused_for_now(&refusal.error, &mut tries) => {
+                    staged = refusal.file;
+                }
+                Err(refusal) => return Err(refusal.error),
+            }
+        }
     }
 
     /// Publish only when no newer document was saved in the meantime.
@@ -1047,6 +1120,12 @@ pub fn keep(config_dir: &Path, queue: &ResumeQueue) -> io::Result<()> {
 
 pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSave> {
     let path = state_path(config_dir)?;
+    // Windows paths lose `..` before they reach a queue.
+    let queue = if cfg!(windows) {
+        Cow::Borrowed(queue)
+    } else {
+        queue.without_parent_steps(parent_steps::WAIT, parent_steps::folder)
+    };
     let bytes = serde_json::to_vec(&Document {
         version: queue.version(),
         paths: Cow::Borrowed(&queue.entries),
@@ -1088,22 +1167,29 @@ pub struct PendingQueue(tempfile::TempPath);
 
 pub fn claim(config_dir: &Path) -> io::Result<Option<PendingQueue>> {
     let path = state_path(config_dir)?;
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(meta) if !meta.is_file() && !meta.is_symlink() => return Ok(None),
-        Ok(_) => {}
+    let mut tries = 0;
+    loop {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if refused_for_now(&e, &mut tries) => {}
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() && !meta.is_symlink() => return Ok(None),
+            Ok(_) => break,
+        }
     }
 
     // Claim one generation before reading. Concurrent launches cannot both
     // return it, and dropping the claim cannot unlink a newer save.
     let claim = tempfile::NamedTempFile::new_in(config_dir)?.into_temp_path();
-    match fs::rename(path, &claim) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(()) => {}
+    loop {
+        match fs::rename(&path, &claim) {
+            Ok(()) => return Ok(Some(PendingQueue(claim))),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            // On Windows also while another launch takes it: then it is gone the next time.
+            Err(e) if refused_for_now(&e, &mut tries) => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(Some(PendingQueue(claim)))
 }
 
 impl PendingQueue {
@@ -1113,15 +1199,24 @@ impl PendingQueue {
 }
 
 fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
-    let Some((file, meta)) = open_regular(&claim)? else {
-        return Ok(None);
+    let (file, meta) = match open_regular(&claim) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return Ok(None),
+        // On Windows a rename that is under way follows the file to its new name: another launch has
+        // taken the claim from this one.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
     if meta.len() > MAX_BYTES as u64 {
         return Ok(None);
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    claim.close()?;
+    // Only one launch can remove the document, and the queue is that one's.
+    match claim.close() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        removed => removed?,
+    }
     if bytes.len() > MAX_BYTES || !bytes.trim_ascii_start().starts_with(b"{") {
         return Ok(None);
     }
@@ -1142,9 +1237,13 @@ fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
 
 /// Discard the pending queue, if any, without opening it.
 pub fn clear(config_dir: &Path) -> io::Result<()> {
-    match fs::remove_file(state_path(config_dir)?) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
+    let (path, mut tries) = (state_path(config_dir)?, 0);
+    loop {
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if refused_for_now(&e, &mut tries) => {}
+            result => return result,
+        }
     }
 }
 
@@ -1431,10 +1530,20 @@ mod tests {
         let mut first = File::open(&path).unwrap();
         let original = fs::read(&path).unwrap();
         queue.position = 0.0;
-        save(&config, &queue).unwrap();
-        let mut still_open = Vec::new();
-        first.read_to_end(&mut still_open).unwrap();
-        assert_eq!(still_open, original);
+        if cfg!(windows) {
+            // Nobody replaces an open file there. The save waits until it is let go.
+            let reader = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(first);
+            });
+            save(&config, &queue).unwrap();
+            reader.join().unwrap();
+        } else {
+            save(&config, &queue).unwrap();
+            let mut still_open = Vec::new();
+            first.read_to_end(&mut still_open).unwrap();
+            assert_eq!(still_open, original);
+        }
         let doc = read_document(&config);
         assert_eq!(doc.as_object().unwrap().len(), 5);
         assert_eq!(doc["version"], 1);
@@ -1478,6 +1587,134 @@ mod tests {
         assert_eq!(results, [queue]);
     }
 
+    #[cfg(unix)]
+    fn local_paths(queue: &ResumeQueue) -> Vec<&Path> {
+        queue
+            .entries
+            .iter()
+            .map(|entry| entry.local_path().unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rows_named_through_the_folder_above_come_back_as_the_files_they_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("lists")).unwrap();
+        fs::create_dir_all(root.join("disk/films")).unwrap();
+        std::os::unix::fs::symlink(root.join("disk/films"), root.join("link")).unwrap();
+        // The text of `link/../film.mkv` names this other file.
+        fs::write(root.join("film.mkv"), b"another film").unwrap();
+        fs::write(root.join("disk/film.mkv"), b"media").unwrap();
+        let mut queue = fixture(&root);
+        queue.entries = [
+            "lists/../Album/01.flac",
+            "link/../film.mkv",
+            "gone/../Album/02.flac",
+            "plain.mkv",
+            "lists/../Album/01.flac",
+        ]
+        .map(|name| Entry::Local(root.join(name)))
+        .to_vec();
+        queue.index = 1;
+
+        save(&root, &queue).unwrap();
+        let restored = take(&root).unwrap().expect("the saved queue");
+        assert_eq!(
+            local_paths(&restored),
+            [
+                "Album/01.flac",
+                "disk/film.mkv",
+                "Album/02.flac",
+                "plain.mkv",
+                "Album/01.flac"
+            ]
+            .map(|name| root.join(name))
+        );
+        assert_eq!((restored.index, restored.position), (1, 12.25));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_current_row_in_an_unreachable_folder_is_never_guessed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = fixture(dir.path());
+        // The file the text names exists, but this path does not open it.
+        queue.entries[0] = Entry::Local(dir.path().join("gone/../track.flac"));
+        assert!(save(dir.path(), &queue).is_err());
+        assert!(!dir.path().join(STATE).exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_long_queue_asks_once_per_folder() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let queue = ResumeQueue {
+            entries: (0..MAX_ENTRIES)
+                .map(|n| format!("/m/lists/{}/../Album/{n}.flac", n % 3).into())
+                .map(Entry::Local)
+                .collect(),
+            index: 7,
+            position: 0.0,
+            playback: None,
+        };
+        let named = queue.without_parent_steps(Duration::from_secs(60), move |steps| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Some(parent_steps::as_written(steps))
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(named.entries.len(), MAX_ENTRIES);
+        assert_eq!(
+            named.entries[9_999].local_path(),
+            Some(Path::new("/m/lists/Album/9999.flac"))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_that_never_answers_does_not_hold_or_lose_the_queue() {
+        let queue = ResumeQueue {
+            entries: ["/m/a/../1.flac", "/dead/a/../2.flac", "/m/3.flac"]
+                .map(|path| Entry::Local(path.into()))
+                .to_vec(),
+            index: 0,
+            position: 0.0,
+            playback: None,
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let named = queue.without_parent_steps(Duration::from_millis(20), move |steps| {
+            if steps.starts_with("/dead") {
+                let _ = held.recv();
+                return None;
+            }
+            Some(parent_steps::as_written(steps))
+        });
+        assert_eq!(
+            local_paths(&named),
+            ["/m/1.flac", "/dead/2.flac", "/m/3.flac"].map(Path::new)
+        );
+        drop(release);
+    }
+
+    #[test]
+    fn a_stored_row_with_a_parent_step_rejects_the_whole_document() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path();
+        let mut queue = fixture(config);
+        save(config, &queue).unwrap();
+        let mut doc = read_document(config);
+        queue
+            .entries
+            .push(Entry::Local(config.join("..").join("outside.mp4")));
+        doc["paths"] = json!(queue.entries);
+        fs::write(config.join(STATE), doc.to_string()).unwrap();
+        assert_eq!(take(config).unwrap(), None);
+    }
+
     #[test]
     fn one_unsafe_row_rejects_the_whole_queue_on_save_and_take() {
         let root = tempfile::tempdir().unwrap();
@@ -1496,7 +1733,6 @@ mod tests {
             PathBuf::from("edl://song.mp3"),
             PathBuf::from("/dev/fd/song.mp3"),
             config.join("https://cdn.example/song.mp3"),
-            config.join("..").join("outside.mp4"),
             config.join("TOKEN=private.mp3"),
             config.join("bad\0name.wav"),
             config.join("line\nbreak.mp4"),

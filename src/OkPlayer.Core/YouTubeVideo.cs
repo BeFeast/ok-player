@@ -30,6 +30,13 @@ public sealed record YouTubeVideo
     public DateOnly? Published { get; init; }
     public double? Duration { get; init; }
     public bool IsLive { get; init; }
+
+    /// <summary>YouTube gave another video than the one asked for, such as the trailer of a paid film.</summary>
+    public bool IsSubstitute { get; init; }
+
+    /// <summary>A place in it means something the next time.</summary>
+    public bool CanResume => !IsLive && !IsSubstitute;
+
     public long? Views { get; init; }
     public long? Likes { get; init; }
     public string? ThumbnailUrl { get; init; }
@@ -88,7 +95,7 @@ public static class YouTubeMetadata
         // yt-dlp may answer with another video (a trailer in place of a paid film). It plays, but its page
         // facts must not be shown under the link the user opened.
         if (Text(entry, "id") is { } id && id != link.VideoId)
-            return video;
+            return video with { IsSubstitute = true };
         return video with
         {
             Channel = Label(Text(entry, "channel")) ?? Label(Text(entry, "uploader")),

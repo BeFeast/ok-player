@@ -123,7 +123,7 @@ final class PlaybackSettingsPane: NSView {
 
         let resumeRow = controlRow(
             title: "Resume playback",
-            detail: "Skip the first 5% and the final stretch when resuming.",
+            detail: "Skip the opening and the final stretch when resuming.",
             control: resumeSwitch
         )
         let autoAdvanceRow = controlRow(

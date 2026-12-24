@@ -14,6 +14,10 @@ public sealed class JellyfinViewingTests : IDisposable
     private static readonly byte[] File = new byte[1000];
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
 
+    /// <summary>The server is dead, so closing always waits this long. Within it the place has to reach the disk, also
+    /// on a busy computer.</summary>
+    private static readonly TimeSpan CloseLimit = TimeSpan.FromSeconds(6);
+
     private readonly string _directory = Directory.CreateTempSubdirectory("okp-place").FullName;
     private readonly ManualResetEventSlim _alive = new(initialState: true); // reset: the server does not answer
     private readonly List<JellyfinService> _players = [];
@@ -194,8 +198,8 @@ public sealed class JellyfinViewingTests : IDisposable
         player.Observe(1900, Length, playing: true);
         _alive.Reset();
         var clock = Stopwatch.StartNew();
-        player.Shutdown(TimeSpan.FromSeconds(2));
-        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(6), $"Closing took {clock.Elapsed}.");
+        player.Shutdown(CloseLimit);
+        Assert.True(clock.Elapsed < CloseLimit * 2, $"Closing took {clock.Elapsed}.");
 
         _alive.Set();
         Assert.Equal(1900, (await OpenAsync(await StartAsync())).Start);

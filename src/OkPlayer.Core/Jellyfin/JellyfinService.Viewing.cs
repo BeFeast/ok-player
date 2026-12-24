@@ -17,7 +17,10 @@ public sealed partial class JellyfinService
     private const double EndTolerance = 1.0;
     private const string HistoryFiles = "jellyfin-viewing-v1-*.json"; // as okp_core::jellyfin names them
 
-    private sealed record Viewing(bool Available, bool Writable, bool Sync, bool RevokePending);
+    /// <param name="PlaylistStreams">The locations of the saved playlist that plays. The core withdraws them with the
+    /// policy they were given under.</param>
+    private sealed record Viewing(
+        bool Available, bool Writable, bool Sync, bool RevokePending, string? PlaylistProfile, HashSet<string> PlaylistStreams);
 
     private sealed record Sample(string Stream, double Position, double Duration, bool Playing);
 
@@ -108,7 +111,7 @@ public sealed partial class JellyfinService
     public void Watch(JellyfinPlayback playback)
     {
         StopWatching();
-        if (_viewing is { Writable: true } && !isPrivate())
+        if (!playback.FromPlaylist && _viewing is { Writable: true } && !isPrivate())
             (_watching, _checking, _checkedAt, _unsaved) = (playback.Stream, false, long.MinValue / 2, false);
     }
 

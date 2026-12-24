@@ -1,0 +1,201 @@
+using System.IO;
+using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
+using OkPlayer.Core;
+using OkPlayer.Core.Jellyfin;
+
+namespace OkPlayer.App.Views;
+
+/// <summary>The film and the music beside each other: a song from Music parks the film with its queue and place, an
+/// open from anywhere else parks the song, and Home and the menus lead back.</summary>
+public sealed partial class PlayerView
+{
+    private readonly MediaLanes _lanes = new();
+    private ParkedLane? _returning; // OpenMedia is bringing it back
+
+    /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end: the last
+    /// entry, not just the one in front.</summary>
+    /// <param name="evenAtTheEnd">Also when it has played to its end.</param>
+    private ParkedLane? FrontLane(bool evenAtTheEnd = false)
+    {
+        if (!MediaActive || _currentPath is not { } path)
+            return null;
+        bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
+        if (ended && !evenAtTheEnd && _playlist?.PeekNext is null)
+            return null;
+        string? title = Vm.HasMedia ? Vm.MediaTitle : null;
+        return new ParkedLane(_lanes.Active, path, _playlist)
+        {
+            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration),
+            Paused = Vm.IsPaused,
+            AwaitingPlay = _awaitingPlay,
+            Ended = ended,
+            Repeat = _repeat,
+            Shuffle = _shuffle,
+            Title = ParkedLane.DisplayTitle(string.IsNullOrWhiteSpace(title) ? DisplayNameFor(path) : title),
+            Withheld = _queueResume.Withheld,
+        };
+    }
+
+    /// <summary>The engine has accepted <paramref name="path"/>: park what it replaces when that is of the other
+    /// lane. Call it while the state of the outgoing media is still there.</summary>
+    private void EnterLane(string path, MediaLane? chosen)
+    {
+        ParkedLane? front = FrontLane();
+        if (_returning is { } back)
+        {
+            if (_lanes.Parked == back) // else it was in front, and what is parked stays so
+                _lanes.Return(front);
+            _playlist = back.Queue;
+            (_repeat, _shuffle) = (back.Repeat, back.Shuffle);
+        }
+        else if (_lanes.Open(chosen, _playlist?.Contains(path) == true, front))
+        {
+            _playlist = null; // it waits with what was parked, and this open makes its own
+        }
+    }
+
+    /// <summary>Somebody chose something to open or close: it wins over whatever was chosen before and is still being
+    /// read.</summary>
+    /// <returns>To compare with <see cref="OpenTracker.Choice"/> once it has been read.</returns>
+    private int Choose()
+    {
+        _youTubePlaylists.Cancel();
+        _jellyfinQueue.Cancel();
+        EndPlaylistFile();
+        return _opens.Choose();
+    }
+
+    private void OnReturnToParkedClick(object sender, RoutedEventArgs e) => _ = ReturnToParkedAsync();
+
+    /// <summary>Bring back what is parked, where it was left. What plays now goes on until that can be opened, and when
+    /// it cannot, everything stays as it is and the viewer is told why.</summary>
+    private async Task ReturnToParkedAsync()
+    {
+        if (_lanes.Parked is not { } parked)
+            return;
+        string source = parked.Source;
+        if (_jellyfinQueue.Opening == source)
+            return; // on its way
+        int chosen = Choose();
+        bool Superseded() => _viewUnloaded || chosen != _opens.Choice || _lanes.Parked != parked;
+
+        JellyfinPlayback? playback = null;
+        if (JellyfinPlayback.IsStream(source))
+        {
+            ShowToast($"Opening \u201C{parked.Title}\u201D\u2026");
+            (playback, string? problem) = await _jellyfinQueue.ReopenAsync(
+                source, () => _lanes.Parked == parked ? parked.Queue : null); // the address opened once already
+            if (Superseded())
+                return;
+            if (playback is null)
+            {
+                if (problem is not null)
+                    await ShowProblemAsync($"Couldn't open \u201C{parked.Title}\u201D", problem);
+                return;
+            }
+            source = playback.Stream;
+        }
+        else if (!source.Contains("://"))
+        {
+            bool there = await Task.Run(() => File.Exists(source)); // a drive that is away takes its time
+            if (Superseded())
+                return;
+            if (!there)
+            {
+                ShowToast($"\u201C{parked.Title}\u201D cannot be opened. Its folder may be away, or the file was moved.");
+                return;
+            }
+        }
+        BringBack(parked, source, playback);
+    }
+
+    private void BringBack(ParkedLane parked, string source, JellyfinPlayback? playback)
+    {
+        bool paused = Vm.IsPaused;
+        if (parked.Paused)
+            Vm.Pause(); // the engine takes commands in order: before the file is there, so that it never starts
+        _returning = parked;
+        try { OpenMedia(source, fromStart: parked.Position is not null); }
+        finally { _returning = null; }
+        if (_lanes.Parked == parked)
+        {
+            if (!paused)
+                Vm.Play(); // it did not open, and the viewer has been told
+            return;
+        }
+        _queueResume.QueueReturned(parked.Withheld);
+        if (parked.Queue is null && parked.Withheld)
+            _privateQueues.Keep(_playlist); // its folder is listed again
+        double? place = parked.Position ?? playback?.Start;
+        if (place > 0)
+            _resume.Exact = place;
+        if (playback is not null)
+        {
+            Vm.ApplyNfoTitle(playback.Title);
+            _jellyfin?.Watch(playback);
+        }
+        if (parked.Paused)
+            Vm.Pause();
+        else
+            Vm.Play();
+        _awaitingPlay = parked.AwaitingPlay;
+        _reachedEnd = parked.Ended; // it was watched, and stays so
+        Focus(FocusState.Programmatic); // the button that was pressed is gone
+    }
+
+    /// <summary>Open again what was in front and was closed for nothing: its queue, at the same place, paused. The page
+    /// stays.</summary>
+    private bool Reopen(ParkedLane closed)
+    {
+        if (_navigation.HistoryOpen)
+            _navigation.ShowHistory(active: true);
+        else
+            _navigation.ShowHome(active: true);
+        bool paused = Vm.IsPaused;
+        Vm.Pause(); // before the file is there, so that it never starts
+        _awaitingPlay = false;
+        _returning = closed;
+        _keepPage = true;
+        try { OpenMedia(closed.Source, fromStart: closed.Position is not null); }
+        finally
+        {
+            _returning = null;
+            _keepPage = false;
+        }
+        if (!_loading)
+        {
+            _navigation.Closed();
+            if (!paused)
+                Vm.Play(); // it did not open; the next file must not wait
+            return false;
+        }
+        _queueResume.QueueReturned(closed.Withheld);
+        if (closed.Queue is null && closed.Withheld)
+            _privateQueues.Keep(_playlist); // its folder is listed again
+        if (closed.Position is > 0)
+            _resume.Exact = closed.Position;
+        _awaitingPlay = closed.AwaitingPlay;
+        _reachedEnd = closed.Ended;
+        return true;
+    }
+
+    /// <summary>The way back, on Home, in History and in both menus.</summary>
+    /// <returns>Whether the bar is shown.</returns>
+    private bool ShowParked(bool onPage)
+    {
+        ParkedLane? parked = _lanes.Parked;
+        ReturnMenuItem.Visibility = ReturnMoreItem.Visibility = VisIf(parked is not null);
+        ParkedBar.Visibility = VisIf(onPage && parked is not null);
+        if (parked is null)
+            return false;
+        string label = MediaLanes.ReturnLabel(parked.Lane);
+        ReturnMenuItem.Text = ReturnMoreItem.Text = ParkedButtonText.Text = label;
+        ParkedTitle.Text = parked.Title;
+        ParkedTime.Text = parked.Position is { } position ? FormatPreviewTime(position) : string.Empty;
+        ParkedIcon.Glyph = parked.Lane == MediaLane.Music ? "\uE8D6" : "\uE714";
+        Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(ParkedButton, MediaLanes.ReturnHint(parked.Lane));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ParkedButton, $"{label}: {parked.Title}");
+        return onPage;
+    }
+}

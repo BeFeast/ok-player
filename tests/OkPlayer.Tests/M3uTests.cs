@@ -34,6 +34,20 @@ public class M3uTests
         Assert.Equal("https://host/ep3.mp4", entries[2]);   // URL → unchanged
     }
 
+    [Theory]
+    [InlineData(@"C:\v\lists\..\a.mkv", @"C:\v\a.mkv")]
+    [InlineData(@"C:/v/lists/./../a.mkv", @"C:\v\a.mkv")]
+    [InlineData(@"C:\..\..\a.mkv", @"C:\a.mkv")]
+    [InlineData(@"\\nas\films\lists\..\a.mkv", @"\\nas\films\a.mkv")]
+    [InlineData(@"\\nas\films\..\..\a.mkv", @"\\nas\films\a.mkv")] // nothing above the share
+    // Left alone: no step, a name with dots, a device path, an address.
+    [InlineData(@"C:/v/a.mkv", @"C:/v/a.mkv")]
+    [InlineData(@"\\nas\films\a..b\c.mkv", @"\\nas\films\a..b\c.mkv")]
+    [InlineData(@"\\?\C:\v\..\a.mkv", @"\\?\C:\v\..\a.mkv")]
+    [InlineData("https://host/x/../a.mp4", "https://host/x/../a.mp4")]
+    public void Parse_NamesAFileWithoutParentSteps(string line, string expected)
+        => Assert.Equal(new[] { expected }, M3u.Parse(line + "\n", null));
+
     [Fact]
     public void RoundTrips()
     {

@@ -2581,6 +2581,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -2593,6 +2594,7 @@ dependencies = [
  "okp-mpv",
  "okp-remote-check",
  "okp-session",
+ "okp-test-fixtures",
  "serde",
  "serde_json",
  "tempfile",

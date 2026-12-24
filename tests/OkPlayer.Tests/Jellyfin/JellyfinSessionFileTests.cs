@@ -48,6 +48,16 @@ public sealed class JellyfinSessionFileTests : IDisposable
     }
 
     [Fact]
+    public async Task A_file_in_use_for_a_moment_does_not_sign_the_viewer_out()
+    {
+        Assert.True(Open().Save(Session));
+        var locked = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.None);
+        Task release = BriefLock.Release(locked, 80);
+        Assert.Equal(Session, Open().Load());
+        await release;
+    }
+
+    [Fact]
     public void A_damaged_file_is_no_sign_in()
     {
         Directory.CreateDirectory(_directory);

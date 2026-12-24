@@ -548,6 +548,14 @@ impl SessionPlaylist {
         self.guest
     }
 
+    /// The queue the next start may bring back, for
+    /// [`FrontQueue`](crate::queue_handoff::FrontQueue): none while it is kept
+    /// away, or while an open that replaces it is being read.
+    #[must_use]
+    pub fn for_next_start(&self) -> Option<&Playlist> {
+        (!self.guest && !self.is_opening()).then_some(&self.list)
+    }
+
     /// A shell that opens the media itself switched the private session. What
     /// is queued by then stays private, and so does an open still being read.
     pub fn private_session_changed(&mut self, private: bool) {

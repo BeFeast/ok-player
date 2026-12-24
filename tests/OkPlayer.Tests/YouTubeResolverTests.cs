@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using OkPlayer.Core;
+using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Tests;
 
@@ -126,6 +127,97 @@ public class YouTubeResolverTests
         // The current folder may hold a downloaded binary: relative PATH entries are never used.
         Assert.Null(YouTubeResolver.FindTool(toolName, app, "", path, candidate => !Path.IsPathFullyQualified(candidate)));
         Assert.Null(YouTubeResolver.FindTool(toolName, app, data, null, _ => false));
+    }
+
+    // ---- the copies the player keeps up to date ----
+
+    private static readonly YouTubeToolset Updated = new("updated-yt-dlp.exe", "updated-deno.exe", Own: true);
+    private static readonly YouTubeToolset Bundled = new("yt-dlp.exe", "deno.exe");
+
+    [Fact]
+    public void The_updated_copies_come_before_the_installed_ones()
+    {
+        static IReadOnlyList<(string, string?)> Pairs(IReadOnlyList<YouTubeToolset> sets) => sets.Select(set => (set.YtDlp, set.Deno)).ToList();
+        IReadOnlyList<(string, string?)> Sets(string? ownTool, string? ownDeno, string? tool, string? deno) =>
+            Pairs(YouTubeResolver.Toolsets(new YouTubeToolPaths(ownTool, ownDeno, Updating: false), tool, deno));
+        (string, string?) updated = (Updated.YtDlp, Updated.Deno), bundled = (Bundled.YtDlp, Bundled.Deno);
+
+        Assert.Equal([updated, bundled], Sets(Updated.YtDlp, Updated.Deno, Bundled.YtDlp, Bundled.Deno));
+        Assert.Equal([updated], Sets(Updated.YtDlp, Updated.Deno, null, null));
+        // Only one of the two was updated yet.
+        Assert.Equal([(Updated.YtDlp, Bundled.Deno), bundled], Sets(Updated.YtDlp, null, Bundled.YtDlp, Bundled.Deno));
+        Assert.Equal([(Bundled.YtDlp, Updated.Deno)], Sets(null, Updated.Deno, Bundled.YtDlp, null));
+        Assert.Equal([bundled], Pairs(YouTubeResolver.Toolsets(null, Bundled.YtDlp, Bundled.Deno)));
+        Assert.Empty(YouTubeResolver.Toolsets(null, null, Bundled.Deno));
+        Assert.Equal([true, false], YouTubeResolver.Toolsets(
+            new YouTubeToolPaths(Updated.YtDlp, null, Updating: false), Bundled.YtDlp, null).Select(set => set.Own));
+    }
+
+    [Fact]
+    public void A_video_is_saved_with_the_tools_that_playback_tries_first()
+    {
+        Assert.Equal(new SaveTools(Updated.YtDlp, Updated.Deno, "ffmpeg"), SaveTools.Best([Updated, Bundled], "ffmpeg"));
+        Assert.Equal(new SaveTools(null, null, "ffmpeg"), SaveTools.Best([], "ffmpeg"));
+    }
+
+    /// <summary>Resolve with both copies. The updated one does what is given, the bundled one works.</summary>
+    private static async Task<(List<string> Runs, YouTubeVideo Video)> WithUpdatedAsync(Func<ToolOutput> updated)
+    {
+        var runs = new List<string>();
+        var resolver = new YouTubeResolver(() => [Updated, Bundled], (tool, arguments, _, _) =>
+        {
+            runs.Add(tool + " " + arguments[arguments.ToList().IndexOf("--js-runtimes") + 1]);
+            return Task.FromResult(tool == Updated.YtDlp
+                ? updated() : new ToolOutput(0, """{"url":"https://media.test/bundled"}""", ""));
+        }, Soon);
+        return (runs, await resolver.ResolveAsync(Link()));
+    }
+
+    [Fact]
+    public async Task An_updated_copy_that_does_not_run_leaves_the_video_to_the_bundled_one()
+    {
+        Func<ToolOutput>[] broken =
+        [
+            () => throw new Win32Exception(193, "not a valid application"),
+            () => new ToolOutput(-1073741515, "", ""), // a DLL is missing
+            () => new ToolOutput(1, "", "[PYI-4242:ERROR] Failed to load Python DLL"),
+            () => new ToolOutput(2, "", "Usage: yt-dlp.exe [OPTIONS] URL\n\nyt-dlp.exe: error: no such option: --x"),
+        ];
+        foreach (var updated in broken)
+        {
+            var (runs, video) = await WithUpdatedAsync(updated);
+            Assert.Equal(["updated-yt-dlp.exe deno:updated-deno.exe", "yt-dlp.exe deno:deno.exe"], runs);
+            Assert.Equal("https://media.test/bundled", video.MediaUrl);
+        }
+    }
+
+    [Fact]
+    public async Task An_updated_copy_that_works_has_the_last_word()
+    {
+        var (runs, video) = await WithUpdatedAsync(
+            () => new ToolOutput(0, """{"url":"https://media.test/updated"}""", ""));
+        Assert.Equal("https://media.test/updated", video.MediaUrl);
+        Assert.Single(runs);
+
+        int asked = 0;
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => WithUpdatedAsync(() =>
+        {
+            asked++;
+            return new ToolOutput(1, "", "ERROR: [youtube] x: Private video");
+        }));
+        Assert.Equal((YouTubeErrorKind.PrivateVideo, 1), (error.Kind, asked));
+    }
+
+    [Theory]
+    [InlineData("ERROR: [youtube] x: Sign in to confirm you're not a bot", 1)]
+    [InlineData("ERROR: [youtube] x: Private video", 0)]
+    public async Task A_refusal_of_YouTube_asks_for_a_newer_copy(string stderr, int expected)
+    {
+        int refused = 0;
+        var resolver = new YouTubeResolver(
+            () => [Bundled], (_, _, _, _) => Task.FromResult(new ToolOutput(1, "", stderr)), Soon, () => refused++);
+        await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link()));
+        Assert.Equal(expected, refused);
     }
 
     // ---- error classification and privacy ----

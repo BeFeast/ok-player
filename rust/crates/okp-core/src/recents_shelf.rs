@@ -23,6 +23,9 @@ pub struct HistoryItem {
     pub state_label: String,
     pub updated_at_unix: i64,
     pub poster_path: Option<String>,
+    /// When the file at `poster_path` was written, set by the shell that looks it up: a poster
+    /// can be replaced under the same name, and the item then shows another picture.
+    pub poster_modified: Option<std::time::SystemTime>,
 }
 
 impl HistoryItem {
@@ -94,15 +97,37 @@ pub fn search_where(
         .collect()
 }
 
-/// Whether a record has a useful resume point: past the first 5%, before the completion
-/// window, unfinished, and backed by finite progress values. This is the resume rule only —
-/// the welcome shelf no longer filters on it (#776); shelf membership is recency alone.
-pub fn is_resumable(entry: &FileEntry) -> bool {
+/// Longest opening part that does not count in a sound file.
+const SOUND_OPENING_SECONDS: f64 = 60.0;
+/// Longest opening part that does not count in anything else: 5% of a two-hour film.
+const VIDEO_OPENING_SECONDS: f64 = 360.0;
+
+/// End of the opening part that does not count as started: the first 5%, but at most a minute
+/// of sound and six minutes of video, so a long recording keeps its place (#1591).
+///
+/// `key` is the history key. Sound is what [`crate::media_formats::is_audio`] says by the
+/// file extension, with or without a cover picture. Everything else, such as a web page or a
+/// stream without a file name, gets the video limit. The Windows shell has its own copy;
+/// `tests/fixtures/resume_opening.json` holds both to the same cases.
+pub fn opening_end(key: &str, duration: f64) -> f64 {
+    let limit = if crate::media_formats::is_audio(key) {
+        SOUND_OPENING_SECONDS
+    } else {
+        VIDEO_OPENING_SECONDS
+    };
+    (duration * 0.05).min(limit)
+}
+
+/// Whether the record under `key` has a useful resume point: past the opening part
+/// ([`opening_end`]), before the completion window, unfinished, and backed by finite progress
+/// values. This is the resume rule only — the welcome shelf no longer filters on it (#776);
+/// shelf membership is recency alone.
+pub fn is_resumable(key: &str, entry: &FileEntry) -> bool {
     !entry.finished
         && entry.duration.is_finite()
         && entry.duration > 0.0
         && entry.position.is_finite()
-        && entry.position > entry.duration * 0.05
+        && entry.position > opening_end(key, entry.duration)
         && entry.position < completion_start(entry.duration)
 }
 
@@ -164,7 +189,7 @@ fn sorted_items(history: &History) -> Vec<HistoryItem> {
 }
 
 pub(crate) fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
-    let state = history_format::derive_state(entry.position, entry.duration, entry.finished);
+    let state = history_format::derive_state(path, entry.position, entry.duration, entry.finished);
     // A path that is not UTF-8 is keyed exactly; rows show its display string.
     let shown = history_key_display(path);
     let title = entry.title.as_deref().unwrap_or_default().trim();
@@ -215,6 +240,7 @@ pub(crate) fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
         },
         updated_at_unix: entry.updated_at_unix,
         poster_path: entry.poster_path.clone(),
+        poster_modified: None,
     }
 }
 
@@ -380,7 +406,7 @@ mod tests {
         }
     }
 
-    fn history(entries: [(&str, FileEntry); 4]) -> History {
+    fn history<const N: usize>(entries: [(&str, FileEntry); N]) -> History {
         History {
             files: entries
                 .into_iter()
@@ -479,11 +505,60 @@ mod tests {
         for (path, entry) in &history.files {
             let unknown = !(entry.duration.is_finite() && entry.duration > 0.0);
             if unknown {
-                assert!(!is_resumable(entry), "{path} must not resume");
+                assert!(!is_resumable(path, entry), "{path} must not resume");
                 assert_eq!(history.resume_position(path), None, "{path}");
             }
         }
         assert_eq!(history.resume_position("/media/progress.mkv"), Some(240.0));
+    }
+
+    /// The cases the Windows shell's copy of the rule is held to as well (HomeLeadTests.cs).
+    #[test]
+    fn home_history_and_the_player_agree_on_the_shared_opening_cases() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            path: String,
+            position: f64,
+            duration: f64,
+            resumes: bool,
+        }
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/resume_opening.json");
+        let json = std::fs::read_to_string(file).expect("the shared cases");
+        let cases: Vec<Case> = serde_json::from_str(&json).expect("readable cases");
+        assert!(!cases.is_empty());
+
+        for Case {
+            path,
+            position,
+            duration,
+            resumes,
+        } in cases
+        {
+            let what = format!("{path} at {position} of {duration}");
+            let expected = resumes.then_some(position);
+            let history = history([(path.as_str(), entry(position, duration, false, 10))]);
+            assert_eq!(history.resume_position(&path), expected, "{what}");
+            let row = &search(&history, "")[0];
+            assert_eq!(
+                row.state_kind == HistoryStateKind::Progress,
+                resumes,
+                "{what}"
+            );
+            let remembered = crate::launch_args::resolve_resume(None, Some(position)).unwrap();
+            assert_eq!(
+                remembered.seek_position(&path, duration),
+                expected,
+                "{what}"
+            );
+            // A position given at launch is never second-guessed.
+            let explicit = crate::launch_args::resolve_resume(Some(position), Some(1.0)).unwrap();
+            assert_eq!(
+                explicit.seek_position(&path, duration),
+                Some(position),
+                "{what}"
+            );
+        }
     }
 
     #[test]

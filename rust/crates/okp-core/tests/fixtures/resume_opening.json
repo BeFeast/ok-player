@@ -1,0 +1,19 @@
+[
+  {"path": "/books/novel.m4b", "position": 300, "duration": 36000, "resumes": true},
+  {"path": "/books/novel.m4b", "position": 60, "duration": 36000, "resumes": false},
+  {"path": "/books/novel.m4b", "position": 60.5, "duration": 36000, "resumes": true},
+  {"path": "/music/set.FLAC", "position": 61, "duration": 3600, "resumes": true},
+  {"path": "/music/song.mp3", "position": 12, "duration": 240, "resumes": false},
+  {"path": "/music/song.mp3", "position": 12.5, "duration": 240, "resumes": true},
+  {"path": "/media/film.mkv", "position": 300, "duration": 7200, "resumes": false},
+  {"path": "/media/film.mkv", "position": 360, "duration": 7200, "resumes": false},
+  {"path": "/media/film.mkv", "position": 361, "duration": 7200, "resumes": true},
+  {"path": "/media/clip.mp4", "position": 4, "duration": 100, "resumes": false},
+  {"path": "/media/clip.mp4", "position": 6, "duration": 100, "resumes": true},
+  {"path": "/media/long.mkv", "position": 360, "duration": 36000, "resumes": false},
+  {"path": "/media/long.mkv", "position": 600, "duration": 36000, "resumes": true},
+  {"path": "https://www.youtube.com/watch?v=abcdefghijk", "position": 300, "duration": 36000, "resumes": false},
+  {"path": "https://www.youtube.com/watch?v=abcdefghijk", "position": 600, "duration": 36000, "resumes": true},
+  {"path": "https://example.com/books/novel.m4b", "position": 300, "duration": 36000, "resumes": true},
+  {"path": "https://example.com/listen?id=7", "position": 300, "duration": 36000, "resumes": false}
+]

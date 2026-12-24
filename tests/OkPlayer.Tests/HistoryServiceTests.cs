@@ -1,5 +1,6 @@
 using System.Threading;
 using OkPlayer.App.Services;
+using OkPlayer.Core;
 
 namespace OkPlayer.Tests;
 
@@ -67,6 +68,91 @@ public class HistoryServiceTests : IDisposable
     [Fact]
     public void AddUserChapter_RejectsUrls()
         => Assert.False(New().AddUserChapter("https://example.com/stream", 5, "x"));
+
+    private const string Watch = "https://www.youtube.com/watch?v=";
+
+    [Fact]
+    public void EveryAddressOfAVideo_IsOneEntryUnderItsPlainPage()
+    {
+        var h = New();
+        h.Record("https://youtu.be/abcdefghijk?si=SECRET&t=90", 700, 3600, title: "Winter tide");
+        h.Record("https://www.youtube.com/shorts/abcdefghijk", 800, 3600);
+        Assert.True(h.AddBookmark("https://m.youtube.com/watch?list=PL1&v=abcdefghijk", 20));
+
+        var (path, record) = Assert.Single(New().All());
+        Assert.Equal(Watch + "abcdefghijk", path);
+        Assert.Equal((800, "Winter tide", 20), (record.Position, record.Title, record.Bookmarks.Single()));
+        Assert.Equal(800, h.Get("https://youtu.be/abcdefghijk")?.Position);
+        Assert.Single(h.Recents(10));
+        Assert.DoesNotContain("SECRET", File.ReadAllText(_path));
+        Assert.Equal(HistoryEditResult.Done, h.Remove("https://youtu.be/abcdefghijk"));
+        Assert.Empty(New().All());
+    }
+
+    [Fact]
+    public void VideosThatDifferOnlyByCase_AreKeptApart_AlsoInAFileAnOlderVersionReads()
+    {
+        var h = New();
+        h.Record(Watch + "abcdefghijk", 100, 3600, title: "Small");
+        h.Record(Watch + "ABCDEFGHIJK", 200, 3600, title: "Large");
+        h.Record(Watch + "Abcdefghijk", 300, 3600, title: "Mixed");
+        h.Record(Movie, 5, 600);
+        h.Record(Movie.ToUpperInvariant(), 6, 600); // a Windows path is the same file in any case
+
+        var next = New();
+        Assert.Equal(4, next.All().Count);
+        Assert.Equal((100, 200, 300), (next.Get(Watch + "abcdefghijk")!.Position,
+            next.Get(Watch + "ABCDEFGHIJK")!.Position, next.Get(Watch + "Abcdefghijk")!.Position));
+        Assert.Equal(6, next.Get(Movie)!.Position);
+
+        // How earlier versions load it: two keys that are equal without case would throw, and lose everything.
+        var stored = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, FileRecord>>(File.ReadAllText(_path))!;
+        var old = new Dictionary<string, FileRecord>(stored, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(4, old.Count);
+        foreach (var (key, record) in old.Where(entry => entry.Key.Contains("://")))
+        {
+            Assert.Equal(YouTubeLinkKind.Video, YouTubeLink.Classify(key, out var link));
+            Assert.Equal(record.Position, next.Get(link!.WatchUrl)!.Position);
+        }
+    }
+
+    [Theory]
+    [InlineData("https://example.com/watch?v=abcdefghijk")]
+    [InlineData("https://www.youtube.com/playlist?list=PL1")]
+    [InlineData("okpjellyfin://item/abcdefghijk")]
+    [InlineData("rtsp://camera/1")]
+    public void OtherAddresses_AreNotKept(string address)
+    {
+        var h = New();
+        h.Record(address, 700, 3600, title: "x");
+        h.SetPoster(address, "x.jpg");
+        Assert.False(h.AddBookmark(address, 5));
+        Assert.Empty(h.All());
+    }
+
+    [Fact]
+    public void AnOldFile_IsReadWithoutLoss()
+    {
+        File.WriteAllText(_path, """
+            {"C:\\media\\movie.mkv": {"Position": 120, "Duration": 600, "Finished": false, "LastOpenedUtc": "2026-01-01T00:00:00Z",
+              "Title": "movie", "SubtitleId": -1, "Bookmarks": [7], "UserChapters": [{"Time": 42, "Title": "Saved"}]}}
+            """);
+        New().Record(Watch + "abcdefghijk", 700, 3600);
+        var h = New();
+        Assert.Equal((120, -1, 7), (h.Get(Movie)!.Position, h.Get(Movie)!.SubtitleId, h.GetBookmarks(Movie).Single()));
+        Assert.Equal("Saved", h.GetUserChapters(Movie).Single().Title);
+        Assert.Equal("YouTube video", h.Get(Watch + "abcdefghijk")!.Title); // never its address
+    }
+
+    [Fact]
+    public void Private_KeepsNoVideo()
+    {
+        var h = New();
+        h.Private = true;
+        h.Record(Watch + "abcdefghijk", 700, 3600, title: "x");
+        Assert.Empty(h.All());
+        Assert.False(File.Exists(_path));
+    }
 
     [Fact]
     public void Chapters_AreKeptSortedByTime()
@@ -252,7 +338,7 @@ public class HistoryServiceTests : IDisposable
         Assert.True(File.Exists(_path));
 
         var locker = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None);
-        var release = Task.Run(() => { Thread.Sleep(60); locker.Dispose(); }); // free it within the retry budget
+        Task release = BriefLock.Release(locker, 60); // free it within the retry budget
         a.Record(Movie, 305, 600, subtitleId: 4); // retries until the lock clears instead of giving up
         release.Wait();
 
@@ -318,14 +404,14 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void Remove_DropsRecord_ReturnsTrue_FiresChanged_AndPersists()
+    public void Remove_DropsRecord_SaysDone_FiresChanged_AndPersists()
     {
         var h = New();
         h.Record(Movie, 10, 100);
         int changed = 0;
         h.Changed += () => changed++;
 
-        Assert.True(h.Remove(Movie));
+        Assert.Equal(HistoryEditResult.Done, h.Remove(Movie));
         Assert.Null(h.Get(Movie));
         Assert.Equal(1, changed);
 
@@ -333,14 +419,29 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void Remove_AbsentOrEmptyPath_ReturnsFalse_AndDoesNotFireChanged()
+    public void Remove_names_the_file_also_by_its_path_behind_a_link()
+    {
+        const string shown = @"C:\link\movie.mkv";
+        var h = New();
+        h.Record(shown, 10, 100);
+        h.AlsoKnownAs([(Movie, shown)]);
+        var removed = new List<string>();
+        h.Removed += removed.AddRange;
+
+        h.Remove(shown);
+
+        Assert.Equal([shown, Movie], removed);
+    }
+
+    [Fact]
+    public void Remove_AbsentOrEmptyPath_SaysUnchanged_AndDoesNotFireChanged()
     {
         var h = New();
         int changed = 0;
         h.Changed += () => changed++;
 
-        Assert.False(h.Remove(Movie)); // never recorded
-        Assert.False(h.Remove(""));
+        Assert.Equal(HistoryEditResult.Unchanged, h.Remove(Movie)); // never recorded
+        Assert.Equal(HistoryEditResult.Unchanged, h.Remove(""));
         Assert.Equal(0, changed);
     }
 
@@ -404,6 +505,50 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
+    public void AnEntryNamedWithParentSteps_IsFoundUnderThePlainName_AndIsOneRow()
+    {
+        var before = New();
+        before.Record(@"C:\media\lists\..\movie.mkv", 1800, 5000, subtitleId: 2);
+        before.AddBookmark(@"C:\media\lists\..\movie.mkv", 30);
+        before.AddUserChapter(@"C:\media\lists\..\movie.mkv", 40, "Old name");
+        before.Record(Movie, 90, 5000);
+        before.AddBookmark(Movie, 60);
+        before.AddUserChapter(Movie, 20, "Plain name");
+        before.Record(@"\\nas\films\lists\..\other.mkv", 700, 5000);
+
+        var h = New();
+        Assert.Equal((1800, 2), (h.Get(Movie)!.Position, h.Get(Movie)!.SubtitleId));
+        Assert.Equal(new[] { 30.0, 60.0 }, h.GetBookmarks(Movie));
+        Assert.Equal(new[] { "Plain name", "Old name" }, h.GetUserChapters(Movie).Select(c => c.Title));
+        Assert.Equal(700, h.Get(@"\\nas\films\other.mkv")!.Position);
+        Assert.Equal(2, h.All().Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OfTwoNamesOfOneFilm_TheOneOpenedLaterSaysWhetherItIsFinished(bool startedAgain)
+    {
+        const string old = @"C:\media\lists\..\movie.mkv";
+        var before = New();
+        if (startedAgain)
+        {
+            before.Record(old, 0, 5000, finished: true);
+            Thread.Sleep(5);
+            before.Record(Movie, 3000, 5000);
+        }
+        else
+        {
+            before.Record(Movie, 3000, 5000);
+            Thread.Sleep(5);
+            before.Record(old, 0, 5000, finished: true);
+        }
+
+        FileRecord film = New().Get(Movie)!;
+        Assert.Equal(startedAgain ? (3000, false) : (0, true), (film.Position, film.Finished));
+    }
+
+    [Fact]
     public void ThePlaceSavedLast_Wins_AndMarksOfBothStay()
     {
         var h = New();
@@ -433,7 +578,7 @@ public class HistoryServiceTests : IDisposable
         h.Record(Movie, 700, 5000);
         h.AlsoKnownAs([(Movie, Linked)]);
 
-        Assert.True(h.Remove(Movie));
+        Assert.Equal(HistoryEditResult.Done, h.Remove(Movie));
         Assert.Null(h.Get(Movie));
     }
 }

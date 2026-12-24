@@ -29,28 +29,61 @@ public sealed class Playlist
     private readonly List<string> _items;  // files, natural-sorted (stable identity order)
     private List<int> _order;              // playback order: indices into _items (identity unless shuffled)
     private readonly Random _rng;
+    private readonly IEqualityComparer<string> _paths = MediaPathComparer.Instance;
     private bool _shuffle;
 
     /// <summary>Build a playlist from a set of paths, cursor on <paramref name="current"/>. <paramref name="sort"/>
     /// natural-sorts the items (the folder case); pass false to keep the given order (an .m3u's order matters).</summary>
     public Playlist(IEnumerable<string> items, string current, bool sort = true) : this(items, current, new Random(), sort) { }
 
-    // Seam for deterministic shuffle tests.
-    internal Playlist(IEnumerable<string> items, string current, Random rng, bool sort = true)
+    // Seam for deterministic shuffle tests, and for counting how often paths are compared.
+    internal Playlist(IEnumerable<string> items, string current, Random rng, bool sort = true,
+        IEqualityComparer<string>? paths = null)
     {
+        _paths = paths ?? _paths;
         _items = new List<string>(items);
         if (sort)
             _items.Sort(NaturalComparer.Instance);
         _rng = rng;
         CurrentIndex = IndexOf(current);
+        Origin = QueueOrigin.Among(_items);
         _order = new List<int>();
         RebuildOrder();
     }
+
+    // A list as it was left; see Restore.
+    private Playlist(List<string> items, int index, IReadOnlyList<int> shuffledOrder)
+    {
+        _items = items;
+        _rng = new Random();
+        CurrentIndex = index;
+        Origin = QueueOrigin.Among(items);
+        _shuffle = shuffledOrder.Count > 0;
+        _order = new List<int>();
+        if (_shuffle)
+            _order.AddRange(shuffledOrder);
+        else
+            RebuildOrder();
+    }
+
+    /// <summary>A list as an earlier start left it: the same entry even among duplicates, and the same play order
+    /// instead of a new shuffle.</summary>
+    /// <param name="shuffledOrder">What <see cref="ShuffledOrder"/> was.</param>
+    public static Playlist Restore(
+        IEnumerable<string> items, int index, IReadOnlyList<int> shuffledOrder, RepeatMode repeat) =>
+        new(new List<string>(items), index, shuffledOrder) { Repeat = repeat };
+
+    /// <summary>The indices of <see cref="Items"/> in the order they play in when shuffled, otherwise empty.</summary>
+    public IReadOnlyList<int> ShuffledOrder => _shuffle ? _order : Array.Empty<int>();
 
     public IReadOnlyList<string> Items => _items;
     public int Count => _items.Count;
     public int CurrentIndex { get; private set; } // index into _items, or -1
     public RepeatMode Repeat { get; set; } = RepeatMode.Off;
+
+    /// <summary>What the list was made of. Until somebody who knows says so, only whether one folder has all of
+    /// it.</summary>
+    public QueueOrigin Origin { get; set; }
 
     /// <summary>Shuffle the play order (current file stays first); turning it off restores natural order.</summary>
     public bool Shuffle
@@ -79,38 +112,70 @@ public sealed class Playlist
     /// entries selected for Play Next move to that slot; Append skips entries that are already queued.</summary>
     public int? QueueInsert(string current, IEnumerable<string> additions, QueueInsertMode mode)
     {
+        // Both lists can hold thousands of files, so they are compared through sets.
         var selected = new List<string>();
+        var known = new HashSet<string>(_paths);
         foreach (string addition in additions)
-        {
-            if (string.IsNullOrWhiteSpace(addition) || SamePath(addition, current) ||
-                selected.Exists(path => SamePath(path, addition)))
-                continue;
-            selected.Add(addition);
-        }
+            if (!string.IsNullOrWhiteSpace(addition) && !SamePath(addition, current) && known.Add(addition))
+                selected.Add(addition);
         if (selected.Count == 0)
             return null;
 
-        if (IndexOf(current) < 0)
+        bool hadCurrent = IndexOf(current) >= 0;
+        if (!hadCurrent)
             _items.Insert(0, current);
+        List<int>? order = null;
 
         if (mode == QueueInsertMode.Append)
         {
-            selected.RemoveAll(addition => _items.Exists(path => SamePath(path, addition)));
+            selected.RemoveAll(new HashSet<string>(_items, _paths).Contains);
             if (selected.Count == 0)
                 return null;
             _items.AddRange(selected);
+            Origin = Origin.With(selected, current);
         }
         else
         {
-            _items.RemoveAll(path => selected.Exists(addition => SamePath(path, addition)));
+            var queued = new HashSet<string>(_items, _paths);
+            Origin = Origin.With(selected.FindAll(path => !queued.Contains(path)), current);
+            if (_shuffle && hadCurrent)
+                order = OrderWithNext(IndexOf(current), known, selected.Count);
+            _items.RemoveAll(known.Contains);
             int currentIndex = IndexOf(current);
             _items.InsertRange(Math.Max(0, currentIndex) + 1, selected);
         }
 
         CurrentIndex = IndexOf(current);
-        RebuildOrder();
+        if (order is null)
+            RebuildOrder();
+        else
+            _order = order;
         return selected.Count;
     }
+
+    /// <summary>The shuffled order once <paramref name="count"/> entries stand after the current one: they play next,
+    /// and the rest goes on as it was shuffled. As <c>shuffled_after_insert</c> of the shared core.</summary>
+    /// <param name="current">The index of the current entry now, before the change.</param>
+    /// <param name="moved">The entries that leave their places.</param>
+    private List<int> OrderWithNext(int current, HashSet<string> moved, int count)
+    {
+        var places = new int[_items.Count]; // where each entry goes, or -1
+        int place = 0;
+        for (int i = 0; i < _items.Count; i++)
+            places[i] = moved.Contains(_items[i]) ? -1 : i > current ? count + place++ : place++;
+        var order = new List<int>(place + count);
+        foreach (int i in _order)
+        {
+            if (places[i] < 0)
+                continue;
+            order.Add(places[i]);
+            for (int added = 1; i == current && added <= count; added++)
+                order.Add(places[i] + added);
+        }
+        return order;
+    }
+
+    public bool Contains(string path) => IndexOf(path) >= 0;
 
     /// <summary>Move the item at <paramref name="from"/> so it sits at <paramref name="to"/> after removal,
     /// keeping the cursor on the same item.</summary>
@@ -154,6 +219,15 @@ public sealed class Playlist
             CurrentIndex--;
         RebuildOrder();
         return true;
+    }
+
+    /// <summary>Remove every entry of a file that is gone, except the playing one and the last remaining one.</summary>
+    public bool RemoveMedia(string path)
+    {
+        bool removed = false;
+        for (int index = _items.Count - 1; index >= 0; index--)
+            removed |= SamePath(_items[index], path) && Remove(index);
+        return removed;
     }
 
     /// <summary>Give an entry another address. It stays where it is, in the play order too. False when it is not in
@@ -255,6 +329,5 @@ public sealed class Playlist
 
     private int IndexOf(string path) => _items.FindIndex(p => SamePath(p, path));
 
-    private static bool SamePath(string left, string right) =>
-        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+    private bool SamePath(string left, string right) => _paths.Equals(left, right);
 }

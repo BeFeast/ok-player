@@ -7,7 +7,7 @@
 //!
 //! Uses Unix process groups (`setpgid(0, 0)`) so cancellation and session
 //! teardown terminate both `yt-dlp` and any `ffmpeg` child processes cleanly
-//! on both Linux and macOS.
+//! on both Linux and macOS. On Windows a job object does the same.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -36,6 +36,7 @@ use okp_core::youtube_access::{alternative_clients_args, youtube_video_id};
 use okp_core::youtube_open::is_youtube_url;
 use serde_json::Value;
 
+#[cfg(feature = "engine")]
 use crate::local_handoff::{LocalPreProbeError, probe_local_media_with_mpv_detailed};
 
 /// Called from a download worker whenever it has queued an event.
@@ -413,6 +414,7 @@ pub(crate) fn run_yt_dlp_download(
 /// Probe, download, structurally verify, and fingerprint a Replay Cache item
 /// off the session thread. When `cached_probe` is `Some`, reuses the saved
 /// probe and access steps without re-running `--dump-single-json`.
+#[cfg(feature = "engine")]
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_yt_dlp_replay_download(
@@ -440,6 +442,7 @@ pub(crate) fn run_yt_dlp_replay_download(
     )
 }
 
+#[cfg(feature = "engine")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_yt_dlp_replay_download_with_cookies(
     job_id: DownloadJobId,
@@ -1237,6 +1240,9 @@ fn base_yt_dlp_command(executable: &Path) -> Command {
         .arg("--no-warnings")
         .arg("--socket-timeout")
         .arg(SOCKET_TIMEOUT_SECONDS);
+    // On Windows yt-dlp writes to a pipe in the legacy code page of the system.
+    #[cfg(windows)]
+    command.args(["--encoding", "utf-8"]);
     command
 }
 
@@ -1261,12 +1267,12 @@ fn probe_source(
         .arg("--")
         .arg(&request.source_url);
 
-    let mut child = spawn_grouped(&mut command, control)?;
-    let stdout = child.stdout.take().ok_or(ProcessFailure::Io)?;
-    let stderr = child.stderr.take().ok_or(ProcessFailure::Io)?;
+    let mut tool = spawn_grouped(&mut command, control)?;
+    let stdout = tool.child.stdout.take().ok_or(ProcessFailure::Io)?;
+    let stderr = tool.child.stderr.take().ok_or(ProcessFailure::Io)?;
     let stdout_reader = thread::spawn(move || read_bounded(stdout, MAX_PROBE_OUTPUT_BYTES));
     let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_DIAGNOSTIC_BYTES));
-    let status = monitor_child(&mut child, control, None);
+    let status = monitor_child(&mut tool, control, None);
     let stdout = stdout_reader
         .join()
         .map_err(|_| ProcessFailure::Io)?
@@ -1563,11 +1569,14 @@ fn download_with_yt_dlp(
             .arg("--remux-video")
             .arg("mkv");
     }
+    if let Some(ffmpeg) = request.ffmpeg_location.as_deref() {
+        command.arg("--ffmpeg-location").arg(ffmpeg);
+    }
     command.args(access).arg("--").arg(&request.source_url);
 
-    let mut child = spawn_grouped(&mut command, control)?;
-    let stdout = child.stdout.take().ok_or(ProcessFailure::Io)?;
-    let stderr = child.stderr.take().ok_or(ProcessFailure::Io)?;
+    let mut tool = spawn_grouped(&mut command, control)?;
+    let stdout = tool.child.stdout.take().ok_or(ProcessFailure::Io)?;
+    let stderr = tool.child.stderr.take().ok_or(ProcessFailure::Io)?;
     let output_path = Arc::new(Mutex::new(None));
     let print_meta = Arc::new(Mutex::new(None));
     let track_spec = Arc::new(Mutex::new(None));
@@ -1593,10 +1602,13 @@ fn download_with_yt_dlp(
     } else {
         request.max_bytes
     };
+    // Windows refuses to look at a file that is just being removed, and the measurement would
+    // take that for a folder over its limit. Without a limit there is nothing to measure.
+    let unlimited = cfg!(windows) && staging_limit == u64::MAX;
     let status = monitor_child(
-        &mut child,
+        &mut tool,
         control,
-        Some((staging, request.max_bytes, staging_limit)),
+        (!unlimited).then_some((staging, request.max_bytes, staging_limit)),
     );
     let reader = stdout_reader
         .join()
@@ -1623,10 +1635,17 @@ fn download_with_yt_dlp(
     Ok((path, meta, tracks))
 }
 
+/// A started tool with everything it starts itself.
+struct ToolProcess {
+    child: Child,
+    #[cfg(windows)]
+    job: okp_core::windows_job::ToolJob,
+}
+
 fn spawn_grouped(
     command: &mut Command,
     control: &Arc<DownloadControl>,
-) -> Result<Child, ProcessFailure> {
+) -> Result<ToolProcess, ProcessFailure> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1650,6 +1669,9 @@ fn spawn_grouped(
             Ok(())
         });
     }
+    #[cfg(windows)]
+    let job =
+        okp_core::windows_job::ToolJob::prepare(command, true).map_err(|_| ProcessFailure::Io)?;
     let child = okp_core::process_spawn::spawn(command).map_err(|error| {
         if matches!(
             error.kind(),
@@ -1667,17 +1689,30 @@ fn spawn_grouped(
         let _ = child.wait();
         return Err(ProcessFailure::Io);
     }
-    // Without process groups `monitor_child` stops the child through its handle.
-    #[cfg(not(unix))]
-    let _ = control;
-    Ok(child)
+    #[cfg(windows)]
+    {
+        // `monitor_child` sees a cancellation and stops the job.
+        let _ = control;
+        if job.adopt(&child).is_err() {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ProcessFailure::Io);
+        }
+    }
+    Ok(ToolProcess {
+        child,
+        #[cfg(windows)]
+        job,
+    })
 }
 
 fn monitor_child(
-    child: &mut Child,
+    tool: &mut ToolProcess,
     control: &Arc<DownloadControl>,
     staged_limit: Option<(&Path, u64, u64)>,
 ) -> Result<ExitStatus, ProcessFailure> {
+    let child = &mut tool.child;
     #[cfg(unix)]
     let pid = child.id();
     let mut stopping_since = None;
@@ -1694,15 +1729,15 @@ fn monitor_child(
             let started = stopping_since.get_or_insert_with(|| {
                 #[cfg(unix)]
                 control.signal_process_group(libc::SIGTERM);
-                #[cfg(not(unix))]
-                let _ = child.kill();
+                #[cfg(windows)]
+                tool.job.stop();
                 Instant::now()
             });
             if started.elapsed() >= PROCESS_TERM_GRACE {
                 #[cfg(unix)]
                 control.signal_process_group(libc::SIGKILL);
-                #[cfg(not(unix))]
-                let _ = child.kill();
+                #[cfg(windows)]
+                tool.job.stop();
             }
         }
         match child.try_wait() {
@@ -1710,6 +1745,8 @@ fn monitor_child(
                 if control.is_cancelled() || limit_exceeded || !status.success() {
                     #[cfg(unix)]
                     control.signal_process_group(libc::SIGKILL);
+                    #[cfg(windows)]
+                    tool.job.stop();
                 }
                 #[cfg(unix)]
                 control.clear(pid);
@@ -1725,6 +1762,8 @@ fn monitor_child(
             Err(_) => {
                 #[cfg(unix)]
                 control.signal_process_group(libc::SIGKILL);
+                #[cfg(windows)]
+                tool.job.stop();
                 let _ = child.wait();
                 #[cfg(unix)]
                 control.clear(pid);
@@ -1773,24 +1812,27 @@ fn read_download_output(
     track_spec: &Mutex<Option<DownloadTrackSpec>>,
 ) -> io::Result<()> {
     let mut last_downloaded_bytes = 0;
-    for line in BufReader::new(stdout).lines() {
+    for line in BufReader::new(stdout).split(b'\n') {
+        // An odd byte in a line for information must not fail a finished download.
         let line = line?;
-        if let Some(mut progress) = parse_progress_line(job_id, &line) {
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end_matches('\r');
+        if let Some(mut progress) = parse_progress_line(job_id, line) {
             last_downloaded_bytes = last_downloaded_bytes.max(progress.downloaded_bytes);
             progress.downloaded_bytes = last_downloaded_bytes;
             push_event(events, notify, MediaDownloadEvent::Progress(progress));
-        } else if let Some(path) = parse_output_line(&line) {
+        } else if let Some(path) = parse_output_line(line) {
             *output_path
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
-        } else if let Some(meta) = parse_meta_line(&line) {
+        } else if let Some(meta) = parse_meta_line(line) {
             *print_meta
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(meta);
         } else if line.starts_with(TRACKS_PREFIX) {
             *track_spec
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = parse_tracks_line(&line);
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = parse_tracks_line(line);
         }
     }
     Ok(())
@@ -2161,6 +2203,37 @@ fn retain_only_paths(directory: &Path, keep: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
+/// What needs no shell script in place of yt-dlp, so that it runs on Windows too.
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_in_another_encoding_does_not_fail_a_finished_download() {
+        let notify: Notify = Arc::new(|| {});
+        let (output, meta) = (Mutex::new(None), Mutex::new(None));
+        // What yt-dlp says about "Фильм.mp4" in the Russian code page of Windows.
+        let mut said =
+            b"OKP-META\t\xd4\xe8\xeb\xfc\xec\t24.0\t1080\tavc1\tmp4a\t29.97\r\n".to_vec();
+        said.extend_from_slice(b"OKP-OUTPUT\t\"/stage/media.mkv\"\r\n");
+        read_download_output(
+            said.as_slice(),
+            DownloadJobId(7),
+            &Arc::new(Mutex::new(VecDeque::new())),
+            &notify,
+            &output,
+            &meta,
+            &Mutex::new(None),
+        )
+        .expect("the download is finished");
+        assert_eq!(
+            output.into_inner().unwrap().as_deref(),
+            Some(Path::new("/stage/media.mkv"))
+        );
+        assert_eq!(meta.into_inner().unwrap().unwrap().video_height, Some(1080));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2348,6 +2421,36 @@ printf 'OKP-OUTPUT\t"%s"\n' "$stage/media.mp4"
             2,
             "the probe and the download each get exactly one source"
         );
+    }
+
+    #[test]
+    fn a_shell_can_name_its_own_ffmpeg() {
+        let root = TempDir::new().expect("temp root");
+        let arguments = root.path().join("arguments.txt");
+        let program = executable(
+            root.path(),
+            &format!(
+                r#"
+case " $* " in
+  *" --dump-single-json "*) printf '%s\n' '{{"_type":"video","is_live":false}}'; exit 0 ;;
+esac
+printf '%s\n' "$@" > '{}'
+{STAGE_FROM_ARGS}
+printf 'mkv' > "$stage/media.mkv"
+printf 'OKP-OUTPUT\t"%s"\n' "$stage/media.mkv"
+"#,
+                arguments.display()
+            ),
+        );
+        let mut request = request(root.path(), DownloadContainer::Matroska, 1024);
+        request.ffmpeg_location = Some(PathBuf::from("/player/ffmpeg"));
+        let events = wait_for_terminal(&start(request, program));
+        assert!(matches!(
+            terminal_outcome(&events),
+            MediaDownloadOutcome::Completed(_)
+        ));
+        let arguments = fs::read_to_string(arguments).expect("recorded arguments");
+        assert!(arguments.contains("--ffmpeg-location\n/player/ffmpeg\n"));
     }
 
     #[test]

@@ -102,29 +102,6 @@ internal static partial class LiveMpvMethods
 
     [LibraryImport(NativeMethods.Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static unsafe partial LocalCatalogHandle okp_local_catalog_new(byte* configDir);
-
-    [LibraryImport(NativeMethods.Library)]
-    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void okp_local_catalog_set_private(
-        LocalCatalogHandle catalog, [MarshalAs(UnmanagedType.U1)] bool enabled);
-
-    [LibraryImport(NativeMethods.Library)]
-    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static unsafe partial OwnedUtf8Handle okp_local_catalog_request(
-        LocalCatalogHandle catalog, byte* request);
-
-    [LibraryImport(NativeMethods.Library)]
-    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void okp_local_catalog_free(nint catalog);
-
-    [LibraryImport(NativeMethods.Library)]
-    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static unsafe partial bool okp_is_episode_path(byte* path);
-
-    [LibraryImport(NativeMethods.Library)]
-    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     [return: MarshalAs(UnmanagedType.U1)]
     internal static unsafe partial bool okp_is_youtube_video_page(byte* url);
 

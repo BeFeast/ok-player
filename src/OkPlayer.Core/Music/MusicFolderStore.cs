@@ -158,7 +158,7 @@ public sealed class MusicFolderStore
         if (_broken)
         {
             // Keep what is there beside the new list instead of writing over it.
-            try { File.Copy(_path!, _path + ".unreadable", overwrite: true); }
+            try { ViewerFile.KeepCopy(_path!, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return MusicFolderEdit.NotSaved; }
             _broken = false;
         }

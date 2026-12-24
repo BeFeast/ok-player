@@ -198,6 +198,9 @@ struct State {
     /// Off-thread `yt-dlp` resolver for YouTube / extractor page URLs.
     url_resolver: SessionUrlResolver,
     url_posters: crate::url_poster::SessionUrlPosters,
+    /// The source generation whose own picture the engine shows. `FileLoaded` can
+    /// come before that and still leave the previous video's frame to capture.
+    presented_generation: Option<u64>,
     chapter_frames: crate::chapter_frames::ChapterFrames,
     /// A replay that was already public before the user entered Private.
     /// Never retained across a source change or used to open a guest item.
@@ -885,6 +888,7 @@ impl Session {
                 ),
                 url_resolver,
                 url_posters: crate::url_poster::SessionUrlPosters::new(cache_dir.clone()),
+                presented_generation: None,
                 public_chapter_replay: None,
                 chapter_frames: crate::chapter_frames::ChapterFrames::new(Arc::new(move || {
                     frames_signal.notify()
@@ -3190,6 +3194,7 @@ impl State {
             self.queue.push_once(Event::ChapterFramesChanged {});
         }
         self.poll_screenshots(engine);
+        self.poll_url_poster(engine, &observation);
         self.poll_clip_export();
         self.poll_save_video();
         self.status.observe(observation.buffering_percent);
@@ -3539,7 +3544,45 @@ impl State {
     }
 
     fn history_action(&mut self, action: &HistoryAction) -> HistoryActionResult {
-        self.history.act(action, &mut self.queue)
+        let result = self.history.act(action, &mut self.queue);
+        if !matches!(result, HistoryActionResult::Failed { .. }) {
+            match action {
+                HistoryAction::Remove { source } => self
+                    .url_posters
+                    .source_removed(&source.to_item(), self.history.store()),
+                HistoryAction::Clear {} => self.url_posters.history_cleared(),
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// Whether History keeps `url`, and so may its poster.
+    fn history_records(&self, url: &str) -> bool {
+        self.history
+            .store()
+            .records(&PlaylistItem::Url(url.to_owned()))
+    }
+
+    fn poll_url_poster(&mut self, engine: &dyn Engine, observation: &Observation) {
+        let playing = match self.machine.machine().snapshot().source.as_ref() {
+            Some(PlaylistItem::Url(url))
+                if self.presented_generation == Some(self.source_generation)
+                    && self.capture_eligibility().is_ok()
+                    && !self.history.awaiting_play()
+                    && self.history_records(url) =>
+            {
+                Some(crate::url_poster::PlayingUrl {
+                    url,
+                    source_generation: self.source_generation,
+                    position: observation.playback.time_pos,
+                    duration: observation.playback.duration,
+                })
+            }
+            _ => None,
+        };
+        self.url_posters
+            .poll_frame(playing, |id| engine.screenshot_raw(false, id));
     }
 
     fn dispatch_chapters(
@@ -4723,8 +4766,10 @@ impl State {
             if metadata.is_live {
                 meta.authenticated_or_isolated = true;
             }
-            self.url_posters
-                .fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
+            if self.history_records(&metadata.original_url) {
+                self.url_posters
+                    .fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
+            }
         }
         let Some(mut completion) = completion else {
             return;
@@ -4801,8 +4846,10 @@ impl State {
                     None,
                 ));
                 if !self.history.is_private() && !self.playlist.is_guest() {
-                    self.url_posters
-                        .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
+                    if self.history_records(&completion.original_url) {
+                        self.url_posters
+                            .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
+                    }
                     self.chapter_frames.reset(resolved.storyboard.clone());
                 }
                 if !okp_core::youtube_open::is_youtube_url(&completion.original_url)
@@ -9088,6 +9135,9 @@ impl State {
                 }));
             }
             MpvEvent::ScreenshotRawReply { request_id, frame } => {
+                let Some(frame) = self.url_posters.take_frame(request_id, frame) else {
+                    return false;
+                };
                 let current_context = self.capture_eligibility().ok().map(|(_, ctx)| ctx);
                 if let Some(Some(event)) =
                     self.screenshots
@@ -9098,6 +9148,9 @@ impl State {
                 return false;
             }
             MpvEvent::CommandReply { request_id, error } => {
+                if self.url_posters.fail_frame(request_id) {
+                    return false;
+                }
                 let current_context = self.capture_eligibility().ok().map(|(_, ctx)| ctx);
                 if let Some(maybe_event) =
                     self.screenshots
@@ -9156,6 +9209,9 @@ impl State {
             }
             MpvEvent::PlaybackRestart { .. } => {
                 okp_core::open_trace::mark("mpv playback-restart");
+                if self.is_current_load(entry) {
+                    self.presented_generation = Some(self.source_generation);
+                }
                 if self.last_seek_at.is_some() {
                     self.last_seek_completed_at = Some(Instant::now());
                 }
@@ -12959,6 +13015,91 @@ exit 1"#,
                 Some(image::ImageFormat::Jpeg)
             );
             assert_eq!((decoded.width(), decoded.height()), (320, 180));
+        }
+
+        /// Answer the capture the session asked for with a plain frame of `luma`.
+        fn answer_capture(engine: &FakeState, count: usize, luma: u8) {
+            assert!(wait_for(|| lock(&engine.screenshots).len() == count));
+            let (subtitles, request_id) = lock(&engine.screenshots)[count - 1];
+            assert!(!subtitles);
+            let frame = okp_mpv::RawScreenshot {
+                width: 32,
+                height: 18,
+                stride: 128,
+                bgr0: vec![luma; 128 * 18],
+            };
+            engine.publish(
+                |_| {},
+                vec![MpvEvent::ScreenshotRawReply { request_id, frame }],
+            );
+        }
+
+        #[test]
+        fn a_page_without_a_thumbnail_gets_a_lit_frame_and_loses_it_with_its_entry() {
+            let tmp = TestDir::new();
+            let fake = write_fake_yt_dlp(
+                tmp.path(),
+                r#"printf '{"title":"Clip","duration":4000,"url":"http://127.0.0.1:9007/v.mp4"}'"#,
+            );
+            let cache = tmp.path().join("cache");
+            let (session, engine) = session_with_cache(&cache);
+            engine.report_loads.store(true, Ordering::SeqCst);
+            configure_fake(&session, fake);
+            let original = "https://vimeo.com/123457";
+            let _ = session.dispatch(&open_url_cmd(original));
+            lock(&engine.observation).video = Some(okp_mpv::VideoDimensions {
+                width: 640,
+                height: 360,
+            });
+            play_resolved(&session, &engine, 1);
+            // The decoder may still hold the previous video: nothing is asked for yet.
+            for _ in 0..3 {
+                publish_and_settle(&engine, |_| {});
+            }
+            assert!(lock(&engine.screenshots).is_empty());
+            let restart = || MpvEvent::PlaybackRestart { path: None };
+            engine.publish_for_loads(|_| {}, vec![(restart(), Some(1))]);
+            let poll_at = |position: f64, count: usize| {
+                assert!(wait_for(|| {
+                    publish_and_settle(&engine, |obs| obs.playback.time_pos = Some(position));
+                    lock(&engine.screenshots).len() == count
+                }));
+            };
+            poll_at(130.0, 1);
+            answer_capture(&engine, 1, 0);
+            poll_at(134.0, 2);
+            let poster = okp_core::url_poster::url_poster_path(&cache, original);
+            assert!(!poster.exists(), "the first frame was black");
+            answer_capture(&engine, 2, 180);
+            assert!(wait_for(|| poster.is_file()));
+            // A capture is not a screenshot of the viewer.
+            assert!(
+                !session
+                    .drain_events()
+                    .iter()
+                    .any(|event| matches!(event, Event::Screenshot { .. } | Event::Error { .. }))
+            );
+
+            let source = MediaSource {
+                kind: SourceKind::Url,
+                location: original.to_owned(),
+                path_bytes: None,
+            };
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::Remove { source },
+            });
+            assert!(!poster.exists());
+            for position in [200.0, 300.0] {
+                publish_and_settle(&engine, |obs| obs.playback.time_pos = Some(position));
+            }
+            assert_eq!(lock(&engine.screenshots).len(), 2);
+
+            let other =
+                okp_core::url_poster::store_url_poster(&png_bytes(), &cache, "https://vimeo.com/7");
+            let _ = session.dispatch(&Command::History {
+                action: HistoryAction::Clear {},
+            });
+            assert!(!other.unwrap().exists());
         }
 
         #[test]

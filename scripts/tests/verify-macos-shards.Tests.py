@@ -3,19 +3,24 @@
 from contextlib import redirect_stdout
 import hashlib
 import http.client
+import http.server
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
+import shlex
 import shutil
 import runpy
 import stat
+import string
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 import zlib
@@ -990,7 +995,7 @@ class ExecutionAndAggregationTests(unittest.TestCase):
         output = self.root / "cancelled"
         destinations = []
 
-        def run(verifier, task, sha, archive, target):
+        def run(verifier, task, sha, archive, target, seconds=None):
             if destinations:
                 self.assertFalse(target.exists(), "a retry must start clean")
                 raise InterruptedError("job cancelled during retry")
@@ -1258,6 +1263,561 @@ class EarlierJobCauseTests(unittest.TestCase):
         self.assertNotIn("Cause:", (merged / "verify-summary.txt").read_text())
 
 
+TAKEOVER = ROOT / ".github/actions/verify-macos-part/action.yml"
+
+
+GHOST_SECONDS = shards_mod.GHOST_SECONDS
+
+
+class FakeRun:
+    """GitHub's side of one run: its jobs, and artifacts whose names exist only once."""
+
+    def __init__(self):
+        self.lock, self.names, self.contents, self.jobs = threading.Lock(), [], {}, []
+        self.taken = set()  # names an unfinished upload keeps: refused, and in no list
+        self.fault = lambda name: None  # "refused", "unfinished" or "answer lost"
+        run = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/zip/"):
+                    buffer = io.BytesIO()
+                    with zipfile.ZipFile(buffer, "w") as bundle:
+                        bundle.writestr("claim.json", run.contents[self.path.removeprefix("/zip/")])
+                    self.reply(buffer.getvalue())
+                    return
+                with run.lock:
+                    body = {"artifacts": [{"name": name, "expired": False, "archive_download_url": f"{run.url}/zip/{name}"}
+                                          for name in run.names]} \
+                        if "/artifacts" in self.path else {"jobs": run.jobs}
+                self.reply(json.dumps(body).encode())
+
+            def reply(self, data):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def upload(self, name, path):
+        with self.lock:
+            fault = self.fault(name)
+            if fault == "refused" or name in self.taken or name in self.names:
+                return "failure"  # 409 for a name that exists, 403 or a timeout otherwise
+            if fault == "unfinished":
+                self.taken.add(name)
+                return "failure"
+            self.names.append(name)
+            path = Path(path)
+            self.contents[name] = path.read_text() if path.is_file() else path
+            return "failure" if fault == "answer lost" else "success"
+
+
+class HostedMac:
+    """Runs the steps of .github/actions/verify-macos-part as GitHub's runner would."""
+
+    def __init__(self, test, worker, attempt=1):
+        import yaml
+        self.steps = yaml.safe_load(TAKEOVER.read_text())["runs"]["steps"]
+        self.test, self.hosted, self.worker, self.attempt = test, test.hosted, worker, attempt
+        self.temp = Path(tempfile.mkdtemp(dir=test.root, prefix=f"mac-{worker}-"))
+        shutil.copytree(test.build_dir, self.temp / "build-artifact")
+        self.job_env, self.before_claim, self.dies_in_part = {}, lambda: None, False
+
+    def value(self, expression, state):
+        def lookup(match):
+            step, kind, key = match["step"], match["kind"], match["key"]
+            found = state.get(step, {"outcome": "skipped", "outputs": {}})
+            return repr(found["outcome"] if kind == "outcome" else found["outputs"].get(key, ""))
+
+        text = re.sub(r"steps\.(?P<step>\w+)\.(?P<kind>outcome|outputs)(?:\.(?P<key>\w+))?", lookup, expression)
+        text = re.sub(r"inputs\.(\w+)", lambda m: repr(str(self.inputs[m[1]])), text)
+        text = text.replace("runner.temp", repr(str(self.temp))).replace("always()", "True")
+        return eval(text.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}})
+
+    def fill(self, text, state):
+        return re.sub(r"\$\{\{(.*?)\}\}", lambda m: str(self.value(m[1].strip(), state)), str(text))
+
+    def python(self, run, env):
+        """The step's command with the arguments it has in the action, in this process for speed."""
+        setup, command = run.split("python3 scripts/verify-macos-shards.py ")
+        self.test.assertEqual(setup.strip(), "set -Eeuo pipefail")
+        argv = [string.Template(word).substitute(env) for word in shlex.split(command.replace("\\\n", " "))]
+        argv += (["--root", str(self.test.repo)] if argv[0] == "run-shard" else
+                 ["--repo", "o/r", "--run-id", "7", "--attempt", str(self.attempt), "--api", self.hosted.url])
+        return shards_mod.main(argv)
+
+    def take_a_part(self):
+        """One use of the action; the part it ran, or None."""
+        self.inputs = {"total": self.test.total, "worker": self.worker, "token": "t"}
+        state = {}
+        for index, step in enumerate(self.steps):
+            sid = step.get("id", f"step-{index}")
+            if "if" in step and not self.value(step["if"], state):
+                continue
+            outputs = {}
+            if "uses" in step:
+                if sid.startswith("claim"):
+                    self.before_claim()
+                name = self.fill(step["with"]["name"], state)
+                self.test.assertTrue(name)
+                outcome = self.hosted.upload(name, self.fill(step["with"]["path"], state))
+            elif sid == "verify" and self.dies_in_part:
+                raise ConnectionAbortedError("the hosted runner lost communication with the server")
+            else:
+                output, job_env = self.temp / "output", self.temp / "env"
+                output.write_text("")
+                job_env.write_text("")
+                env = {**os.environ, **{k: self.fill(v, state) for k, v in step.get("env", {}).items()},
+                       "PATH": f"{self.test.root / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.temp), "GITHUB_OUTPUT": str(output), "GITHUB_ENV": str(job_env),
+                       "SOURCE_SHA": SHA, "GITHUB_REF_NAME": "mac-ci/pr-1", "GITHUB_REPOSITORY": "o/r",
+                       "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": str(self.attempt),
+                       "GITHUB_API_URL": self.hosted.url, "PYTHONDONTWRITEBYTECODE": "1"}
+                if "verify-macos-shards.py" in step["run"]:
+                    code = self.python(step["run"], env)
+                    done = subprocess.CompletedProcess([], code, "", "")
+                else:
+                    done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=self.test.repo, env=env,
+                                          capture_output=True, text=True)
+                outcome = "failure" if done.returncode else "success"
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.job_env.update(line.split("=", 1) for line in job_env.read_text().splitlines())
+                if done.returncode and not step.get("continue-on-error"):
+                    self.test.fail(done.stdout + done.stderr)
+            state[sid] = {"outcome": outcome, "outputs": outputs}
+        return state["own"]["outputs"].get("part") or None
+
+    def work(self, uses=4):
+        return [part for part in (self.take_a_part() for _ in range(uses)) if part]
+
+
+class TakeoverTests(unittest.TestCase):
+    """Any Mac can do the whole verification; several share it without doing a part twice."""
+
+    total = 3
+
+    def setUp(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        scratch = tempfile.TemporaryDirectory(prefix="okp-takeover-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.repo = make_fake_repo(self.root / "repo", ["alpha", "beta", "gamma"], {"alpha": "x", "beta": "y"})
+        for name, short in (("GHOST_SECONDS", 0.3), ("CLAIM_PAUSES", (0, 0.01, 0.01))):
+            wait = patch.object(shards_mod, name, short)
+            wait.start()
+            self.addCleanup(wait.stop)
+        quiet = redirect_stdout(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        (self.root / "bin").mkdir()
+        (self.root / "bin" / "sleep").write_text("#!/bin/sh\n")
+        (self.root / "bin" / "sleep").chmod(0o755)
+        self.verifier()
+        self.build_dir = self.root / "build"
+        self.archive = make_fake_build_dir(self.build_dir)[:12]
+        self.hosted = FakeRun()
+        self.addCleanup(self.hosted.close)
+
+    def verifier(self, failing="none"):
+        """scripts/verify as make_fake_verifier writes it, in shell: it runs dozens of times."""
+        path = self.repo / "scripts" / "verify"
+        path.write_text(f"""#!/bin/sh
+scenario=$1; shift; control=none
+while [ $# -gt 0 ]; do case $1 in --output) out=$2; shift;; --negative-control) control=stub;; esac; shift; done
+status=passed; code=0
+[ $control = none ] || {{ status=failed; code=1; }}
+[ $scenario != {failing} ] || {{ status=error; code=2; }}
+mkdir -p "$out"
+echo '{{"scenario": "'$scenario'", "source_sha": "{SHA}", "control": "'$control'", "status": "'$status'"}}' > "$out/result.json"
+exit $code
+""")
+        path.chmod(0o755)
+
+    def evidence(self):
+        return sorted(name for name in self.hosted.names if name.startswith("macos-verify-shard-"))
+
+    def aggregate(self, build_dir=None, archive=""):
+        shards = Path(tempfile.mkdtemp(dir=self.root))
+        for name in self.evidence():
+            shutil.copytree(self.hosted.contents[name], shards / name)
+        merged = Path(tempfile.mkdtemp(dir=self.root))
+        with redirect_stdout(io.StringIO()):
+            code = shards_mod.main([
+                "aggregate", "--root", str(self.repo), "--mode", "matrix", "--expected-shards", str(self.total),
+                "--source-sha", SHA, "--archive", archive, "--build-dir", str(build_dir or self.build_dir), "--shards-dir", str(shards),
+                "--output", str(merged)])
+        return code, (merged / "verify-summary.txt").read_text()
+
+    def wait(self, jobs, attempt=1, on_sleep=None):
+        """(return code, seconds waited) of the aggregate's wait for the other Macs."""
+        self.hosted.jobs = jobs
+        waited = []
+
+        def sleep(seconds):
+            waited.append(seconds)
+            if on_sleep:
+                on_sleep()
+
+        args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=attempt, total=self.total,
+                                     archive=self.archive, minutes=55))
+        with redirect_stdout(io.StringIO()):
+            return shards_mod.cmd_wait_for_evidence(args, sleep=sleep, clock=lambda: sum(waited)), sum(waited)
+
+    @staticmethod
+    def helper(status, number=1):
+        return {"name": f"{shards_mod.load_bridge().HELPER_JOB} ({number})", "status": status}
+
+    def test_the_build_mac_alone_does_every_part_when_no_helper_gets_a_mac(self):
+        self.assertEqual(HostedMac(self, 0).work(), ["1", "2", "3"])
+        self.assertEqual(self.wait([self.helper("queued", 1), self.helper("queued", 2)]), (0, 0),
+                         "nobody waits for a Mac that has nothing to do")
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_two_macs_that_claim_at_the_same_time_never_run_the_same_part(self):
+        # Both start at the same end, and neither uploads its claim before both have chosen.
+        barrier, macs = threading.Barrier(2), [HostedMac(self, 0), HostedMac(self, 0)]
+        taken = [[], []]
+
+        def work(index):
+            def meet():
+                macs[index].before_claim = lambda: None  # only the first claims have to collide
+                barrier.wait(timeout=10)
+
+            macs[index].before_claim = meet
+            taken[index] = macs[index].work()
+
+        threads = [threading.Thread(target=work, args=(index,)) for index in (0, 1)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(taken[0] + taken[1]), ["1", "2", "3"], taken)
+        self.assertEqual(len(self.evidence()), 3)
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_helpers_start_away_from_the_build_mac(self):
+        for total in (1, 3, 6):
+            orders = [shards_mod.part_order(total, worker) for worker in (0, 1, 2)]
+            self.assertTrue(all(sorted(order) == list(range(1, total + 1)) for order in orders))
+        self.assertEqual(len({order[0] for order in orders}), 3)
+
+    def test_a_late_mac_sees_that_everything_is_taken_and_does_nothing(self):
+        def left():
+            output = self.root / "open"
+            output.write_text("")
+            with redirect_stdout(io.StringIO()), patch.dict(os.environ, {"GITHUB_TOKEN": "t"}):
+                shards_mod.main(["open-parts", "--repo", "o/r", "--run-id", "7", "--attempt", "1",
+                                 "--api", self.hosted.url, "--total", "3",
+                                 "--zip", str(self.build_dir / "ok-player-macos-arm64.zip"),
+                                 "--github-output", str(output)])
+            return output.read_text()
+
+        self.assertEqual(left(), "open=true\n")
+        HostedMac(self, 0).work()
+        before = list(self.hosted.names)
+        self.assertEqual(left(), "open=false\n")
+        self.assertEqual(HostedMac(self, 1).work(), [])
+        self.assertEqual(self.hosted.names, before)
+
+    def test_a_failed_scenario_in_a_taken_part_fails_the_run_and_the_mac_works_on(self):
+        self.verifier("gamma")
+        helper = HostedMac(self, 1)
+        self.assertEqual(sorted(helper.work()), ["1", "2", "3"])
+        self.assertEqual(helper.job_env, {"OKP_SCENARIO_FAILED": "true"})
+        self.assertEqual(sum("-failed-" in name for name in self.evidence()), 1)
+        code, summary = self.aggregate()
+        self.assertEqual(code, 1)
+        self.assertIn("Task gamma", summary)
+
+    def test_a_mac_lost_in_the_middle_of_a_part_fails_the_run_without_a_wait(self):
+        lost = HostedMac(self, 1)
+        lost.dies_in_part = True
+        with self.assertRaises(ConnectionAbortedError):
+            lost.take_a_part()
+        self.assertEqual(HostedMac(self, 0).work(), ["1", "2"])
+        self.assertEqual(self.wait([self.helper("completed", 1), self.helper("queued", 2)]), (0, 0))
+        code, summary = self.aggregate()
+        self.assertEqual(code, 1)
+        self.assertIn("Missing shard manifest(s): 3", summary)
+
+    def test_the_aggregate_waits_for_a_part_a_helper_is_still_running(self):
+        helper = HostedMac(self, 1)
+        running, release = [], threading.Event()
+        name = shards_mod.claim_name(3, self.archive, 1, 1, f"{SHA}-7")
+        self.hosted.names.append(name)
+        self.assertEqual(HostedMac(self, 0).work(), ["1", "2"])
+
+        def finish():
+            running.append(1)
+            if len(running) == 3 and not release.is_set():
+                release.set()
+                self.hosted.names.remove(name)
+                self.assertEqual(helper.take_a_part(), "3")
+
+        code, waited = self.wait([self.helper("in_progress")], on_sleep=finish)
+        self.assertEqual((code, waited), (0, 3 * shards_mod.EVIDENCE_POLL_SECONDS))
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_a_part_nobody_claimed_waits_for_a_helper_that_can_still_come(self):
+        # The build Mac broke down, or only a helper runs again.
+        board = shards_mod.PartBoard([], 3, self.archive, 1)
+        bridge = shards_mod.load_bridge()
+        self.assertTrue(shards_mod.evidence_is_coming(bridge, [self.helper("queued")], board))
+        self.assertFalse(shards_mod.evidence_is_coming(bridge, [self.helper("completed")], board))
+
+    def test_a_second_attempt_repeats_only_what_did_not_pass(self):
+        self.verifier("gamma")
+        HostedMac(self, 0).work()
+        failed = next(name for name in self.evidence() if "-failed-" in name)
+        self.verifier()
+        again = HostedMac(self, 1, attempt=2).work()
+        self.assertEqual(again, [failed.split("-")[3]])
+        self.assertEqual(self.wait([], attempt=2), (0, 0))
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_a_rebuilt_app_needs_all_its_evidence_again(self):
+        HostedMac(self, 0).work()
+        rebuilt = self.root / "rebuilt"
+        shutil.copytree(self.build_dir, rebuilt)
+        archive = b"another build of the same commit"
+        (rebuilt / "ok-player-macos-arm64.zip").write_bytes(archive)
+        (rebuilt / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(archive).hexdigest()}  ok-player-macos-arm64.zip\n")
+        code, summary = self.aggregate(rebuilt)
+        self.assertEqual(code, 1)
+        self.assertIn("Missing shard manifest(s): 1, 2, 3", summary)
+        self.build_dir = rebuilt
+        self.assertEqual(HostedMac(self, 0, attempt=2).work(), ["1", "2", "3"])
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_a_part_with_two_results_is_not_decided_by_choosing_one(self):
+        HostedMac(self, 0).work()
+        first = self.evidence()[0]
+        second = first.replace("-g1-", "-g2-")
+        self.hosted.upload(second, self.hosted.contents[first])
+        self.assertEqual(self.aggregate()[0], 0, "two Macs agree that the part passed")
+        self.hosted.names.remove(second)
+        self.hosted.upload(second.replace("-passed-", "-failed-"), self.hosted.contents[first])
+        code, summary = self.aggregate()
+        self.assertEqual(code, 1)
+        self.assertIn("Duplicate shard manifest for shard 1", summary)
+
+    def test_a_claim_is_given_up_for_lost_only_after_the_client_would_have(self):
+        self.assertGreater(GHOST_SECONDS, 3 * 60)
+        real = patch.object(shards_mod, "GHOST_SECONDS", GHOST_SECONDS)
+        real.start()
+        self.addCleanup(real.stop)
+        suffix = f"{SHA}-7"
+        names = [f"{shards_mod.evidence_prefix(part, 'passed', self.archive, 1, 1)}-{suffix}" for part in (1, 2)]
+        clock = [0.0]
+
+        def choose(tried, appears_at=None):
+            def read():
+                late = appears_at is not None and clock[0] >= appears_at
+                return names + [shards_mod.claim_name(3, self.archive, 1, 1, suffix)] * late
+
+            def sleep(seconds):
+                clock[0] += seconds
+            clock[0] = 0.0
+            return shards_mod.next_part(read, 3, self.archive, 1, 0, tried, sleep=sleep, now=lambda: clock[0])
+
+        self.assertEqual((choose({}), clock[0]), ((3, 1), 0))
+        self.assertEqual((choose({3: [1, 0]}), clock[0]), ((3, 2), GHOST_SECONDS))
+        # The slow claim of another Mac shows up in the meantime and keeps its owner.
+        self.assertIsNone(choose({3: [1, 0]}, appears_at=170))
+
+    def test_a_mac_whose_claim_came_late_leaves_the_part_to_the_later_claim(self):
+        late = HostedMac(self, 1)
+
+        def meanwhile():  # its upload hangs, and the build Mac takes the part under the next claim
+            late.before_claim = lambda: None
+            self.hosted.names.append(shards_mod.claim_name(3, self.archive, 1, 2, f"{SHA}-7"))
+
+        late.before_claim = meanwhile
+        self.assertNotEqual(late.take_a_part(), "3")
+
+    def test_a_part_two_macs_took_is_not_done_while_a_helper_works(self):
+        HostedMac(self, 0).work()
+        claim = shards_mod.claim_name(3, self.archive, 1, 2, f"{SHA}-7")
+        self.hosted.names.append(claim)
+        passed = next(name for name in self.evidence() if "-shard-3-" in name)
+
+        def fail():
+            if len(self.evidence()) == 3:
+                self.hosted.upload(passed.replace("-passed-", "-failed-").replace("-g1-", "-g2-"),
+                                   self.hosted.contents[passed])
+
+        self.assertEqual(self.wait([self.helper("in_progress")], on_sleep=fail),
+                         (0, shards_mod.EVIDENCE_POLL_SECONDS))
+        self.assertEqual(self.aggregate()[0], 1)
+        # A Mac that is gone brings no second result.
+        self.hosted.names.pop()
+        self.assertEqual(self.wait([self.helper("completed")]), (0, 0))
+
+    def test_a_stored_claim_whose_answer_was_lost_still_belongs_to_its_mac(self):
+        self.hosted.fault = lambda name: "answer lost" if name.startswith("macos-claim-1-") else None
+        mac = HostedMac(self, 0)
+        self.assertEqual(mac.work(3), ["1", "2", "3"])
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_broken_claims_cost_no_step(self):
+        broken = []
+
+        def fault(name):
+            if name.startswith("macos-claim-") and len(broken) < 2:
+                broken.append(name)
+                return "unfinished"
+        self.hosted.fault = fault
+        # As many steps as parts: none is spent on a claim that broke.
+        self.assertEqual(sorted(HostedMac(self, 0).work(3)), ["1", "2", "3"])
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def open_parts_at_the_end(self):
+        with redirect_stdout(io.StringIO()):
+            return shards_mod.main(["open-parts", "--fail", "--repo", "o/r", "--run-id", "7", "--attempt", "1",
+                                    "--api", self.hosted.url, "--total", "3",
+                                    "--zip", str(self.build_dir / "ok-player-macos-arm64.zip")])
+
+    def test_a_mac_that_leaves_a_part_to_nobody_ends_red(self):
+        import yaml
+        self.hosted.fault = lambda name: "refused" if name.startswith("macos-claim-2-") else None
+        self.assertEqual(HostedMac(self, 0).work(3), ["1", "3"])
+        self.assertEqual(self.open_parts_at_the_end(), 1)
+        self.hosted.fault = lambda name: None
+        self.assertEqual(HostedMac(self, 0).work(1), ["2"])
+        self.assertEqual(self.open_parts_at_the_end(), 0)
+        jobs = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())["jobs"]
+        for job in ("build", "helpers"):
+            last = [step for step in jobs[job]["steps"] if "open-parts --fail" in step.get("run", "")]
+            self.assertEqual(len(last), 1)
+            self.assertNotIn("continue-on-error", last[0])
+
+    def test_an_evidence_upload_that_broke_off_does_not_block_its_repetition(self):
+        self.hosted.fault = lambda name: "unfinished" if "-shard-1-" in name and "-u" not in name else None
+        mac = HostedMac(self, 0)
+        self.assertEqual(mac.work(3), ["1", "2", "3"])
+        self.assertEqual(mac.job_env, {})
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_an_evidence_upload_that_arrived_twice_is_one_result(self):
+        for failing, code in (("none", 0), ("gamma", 1)):
+            with self.subTest(failing=failing):
+                self.verifier(failing)
+                self.hosted.names.clear()
+                self.hosted.fault = lambda name: "answer lost" if "-shard-" in name and "-u" not in name else None
+                HostedMac(self, 0).work(3)
+                self.assertEqual(len(self.evidence()), 6)
+                result, summary = self.aggregate()
+                self.assertEqual(result, code)
+                self.assertNotIn("Duplicate", summary)
+
+    def test_the_aggregate_refuses_an_app_this_attempt_did_not_build(self):
+        HostedMac(self, 0).work()
+        self.assertEqual(self.aggregate(archive=self.archive)[0], 0)
+        code, summary = self.aggregate(archive="0" * 12)
+        self.assertEqual(code, 1)
+        self.assertIn("this attempt built 000000000000", summary)
+
+    def test_the_wait_for_evidence_ends_when_github_does_not_answer(self):
+        bridge = shards_mod.load_bridge()
+        refuse = lambda *args: (_ for _ in ()).throw(bridge.BridgeError("answered 403"))  # noqa: E731
+        with patch.object(bridge.GitHub, "jobs", refuse), patch.object(shards_mod, "load_bridge", return_value=bridge):
+            code, waited = self.wait([])
+        self.assertEqual(code, 0)
+        self.assertLessEqual(waited, 4 * 60)
+        self.assertGreaterEqual(waited, 3 * 60)
+
+    def test_waiting_leaves_most_of_the_hourly_requests_of_the_repository(self):
+        # 1,000 an hour for all runs. Nine gates waited at once on 2026-12-21.
+        gates = 9 * 3600 / shards_mod.GATE_POLL_SECONDS
+        self.assertLess(gates + 2 * 2 * 3600 / shards_mod.EVIDENCE_POLL_SECONDS, 900)
+
+    def test_a_hung_scenario_leaves_time_for_its_evidence(self):
+        import yaml
+        verifier = self.repo / "scripts" / "verify"
+        verifier.write_text(verifier.read_text().replace(
+            "mkdir -p", '[ "$scenario" != beta ] || /bin/sleep 60\nmkdir -p', 1))
+        output = self.root / "hung"
+        with redirect_stdout(io.StringIO()):
+            code = shards_mod.main(["run-shard", "--root", str(self.repo), "--shard", "1", "--total", "1",
+                                    "--source-sha", SHA, "--zip", str(self.build_dir / "ok-player-macos-arm64.zip"),
+                                    "--output", str(output), "--minutes", "0.02"])
+        self.assertEqual(code, 1)
+        manifest = json.loads((output / "shard-meta/shard-1.json").read_text())
+        self.assertLess(manifest["elapsed_seconds"], 30)
+        self.assertEqual(len(manifest["tasks"]), 5, "what did not run is listed too")
+        self.assertIn("not_run", [task["verdict_status"] for task in manifest["tasks"]])
+        run = next(step["run"] for step in yaml.safe_load(TAKEOVER.read_text())["runs"]["steps"]
+                   if step.get("id") == "verify")
+        minutes = int(re.search(r"--minutes (\d+)", run)[1])
+        jobs = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())["jobs"]
+        limits = [step["timeout-minutes"] for job in ("build", "helpers") for step in jobs[job]["steps"]
+                  if step.get("uses") == "./.github/actions/verify-macos-part"]
+        # A lost claim can cost four minutes before the part, broken uploads two after it.
+        self.assertGreaterEqual(min(limits), minutes + 4 + 2)
+
+    def test_an_unreadable_list_leaves_the_decision_to_the_claim(self):
+        def unreadable():
+            raise OSError("502")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(shards_mod.next_part(unreadable, 3, self.archive, 1, 0, {1: [1, 0]}), (2, 1))
+            self.assertIsNone(shards_mod.next_part(unreadable, 3, self.archive, 1, 0, dict.fromkeys((1, 2, 3), [1, 0])))
+
+    def test_helpers_are_asked_for_only_once_the_app_is_stored(self):
+        bridge = shards_mod.load_bridge()
+
+        def build(status, *steps, attempt=2):
+            return [{"name": bridge.BUILD_JOB, "status": status, "run_attempt": attempt,
+                     "steps": [{"name": name, "conclusion": conclusion} for name, conclusion in steps]}]
+
+        handover = shards_mod.HANDOVER_STEP
+        args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=2))
+        for history, code in (
+                ([build("queued"), build("in_progress", ("Build app", None)),
+                  build("in_progress", ("Build app", "success"), (handover, "success"))], 0),
+                ([build("in_progress", ("Build app", "failure"), (handover, None))], 1),
+                ([build("completed")], 1),
+                # The list can still show the attempt before this one.
+                ([build("completed", attempt=1), build("completed", (handover, "success"))], 0)):
+            states, slept = iter(history), []
+            self.hosted.jobs = next(states)
+
+            def sleep(seconds):
+                slept.append(seconds)
+                self.hosted.jobs = next(states)
+
+            with self.subTest(history=history), redirect_stdout(io.StringIO()):
+                self.assertEqual(shards_mod.cmd_wait_for_build(args, sleep=sleep), code)
+                self.assertEqual(len(slept), len(history) - 1)
+
+    def test_a_helper_without_a_mac_is_no_cause_and_no_error(self):
+        HostedMac(self, 0).work()
+        bridge = shards_mod.load_bridge()
+        spare = {"id": 5, "name": f"{bridge.HELPER_JOB} (1)", "status": "completed", "conclusion": "cancelled",
+                 "runner_id": 0, "steps": []}
+        self.assertIsNone(shards_mod.classify_earlier_jobs(bridge, [spare], {}, SHA))
+        build = {"id": 1, "name": bridge.BUILD_JOB, "status": "completed", "conclusion": "failure",
+                 "runner_id": 3, "steps": [{"name": "Build app", "conclusion": "failure"}]}
+        gate = {"id": 2, "name": bridge.GATE_JOB, "status": "completed", "conclusion": "failure",
+                "runner_id": 4, "steps": [{"name": "Wait", "conclusion": "failure"}]}
+        causes = [line for line in shards_mod.classify_earlier_jobs(bridge, [build, gate, spare], {}, SHA).lines
+                  if line.startswith("Cause:")]
+        self.assertEqual(len(causes), 1, causes)
+        self.assertIn(bridge.BUILD_JOB, causes[0])
+
+
 class WorkflowContractTests(unittest.TestCase):
     def test_workflow_builds_once_shards_verify_and_publishes_one_final_player_artifact(self):
         try:
@@ -1266,10 +1826,33 @@ class WorkflowContractTests(unittest.TestCase):
             self.skipTest("PyYAML is not installed")
         workflow = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())
         jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), {"build", "verify", "aggregate"})
-        self.assertEqual(jobs["verify"]["needs"], "build")
-        self.assertFalse(jobs["verify"]["strategy"]["fail-fast"])
-        self.assertEqual(set(jobs["aggregate"]["needs"]), {"build", "verify"})
+        self.assertEqual(set(jobs), {"build", "gate", "helpers", "aggregate"})
+        # The verdict must not wait for a helper that GitHub gives no Mac.
+        self.assertEqual(jobs["aggregate"]["needs"], "build")
+        # A failed build job is red whatever helpers find, so nobody waits for them.
+        wait = next(step for step in jobs["aggregate"]["steps"] if "wait-for-evidence" in step.get("run", ""))
+        self.assertIn("needs.build.result == 'success'", wait["if"].split(" && "))
+        merge = next(step for step in jobs["aggregate"]["steps"] if "shards.py aggregate" in step.get("run", ""))
+        self.assertIn('--archive "${{ needs.build.outputs.archive }}"', merge["run"])
+        self.assertEqual(jobs["helpers"]["needs"], "gate")
+        self.assertNotIn("needs", jobs["gate"])
+        self.assertFalse(jobs["helpers"]["strategy"]["fail-fast"])
+        bridge = shards_mod.load_bridge()
+        self.assertEqual(jobs["gate"]["name"], bridge.GATE_JOB)
+        self.assertTrue(jobs["helpers"]["name"].startswith(bridge.HELPER_JOB))
+        for job_id in ("build", "gate", "helpers"):
+            self.assertEqual(jobs[job_id]["permissions"], {"contents": "read", "actions": "read"})
+        for job_id in ("build", "helpers"):
+            names = [step.get("name") for step in jobs[job_id]["steps"]]
+            takes = [step for step in jobs[job_id]["steps"]
+                     if step.get("uses") == "./.github/actions/verify-macos-part"]
+            # Each step settles who has one part, and one is spare for an upload that broke.
+            self.assertGreater(len(takes), shards_mod.DEFAULT_SHARD_COUNT)
+            self.assertGreater(names.index("Remove the temporary signing keychain"),
+                               max(jobs[job_id]["steps"].index(step) for step in takes))
+        build = [step.get("name") for step in jobs["build"]["steps"]]
+        self.assertLess(build.index("Upload build receipt for verification shards"),
+                        build.index(shards_mod.HANDOVER_STEP))
 
         uploaded = []
         for job_id, job in jobs.items():
@@ -1315,12 +1898,14 @@ class FeedbackReceiverTests(unittest.TestCase):
         cls.local = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.local)
 
-    def send(self, **meta):
+    def send(self, report_id=b"0d1c5b0e-8f52-4c1b-9d0a-6a4f1f2f7c33", **meta):
         meta = {"version": "0.11.0", "source": SHA, "os": "macOS", "os_version": "26", "arch": "aarch64",
                 "channel": "beta", **meta}
         fields = {"text": "OK Player verifier \u2014 light".encode(), "kind": b"bug",
                   "meta": json.dumps(meta).encode(), "install_id": b"5f0c7a52-3d0e-4c55-9a55-0f3f6d6f2a11",
                   "screenshot": b"\x89PNG\r\n\x1a\n", "log": b'{"playback":"paused"}'}
+        if report_id is not None:
+            fields["report_id"] = report_id
         body = b"".join(b'--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (name.encode(), value)
                         for name, value in fields.items()) + b"--b--\r\n"
         with tempfile.TemporaryDirectory() as folder:
@@ -1340,6 +1925,11 @@ class FeedbackReceiverTests(unittest.TestCase):
         self.assertEqual(self.send(build="2037.1001671", test_build="main 2037 (01234567) + #7"), (201, 1))
         self.assertEqual(self.send(build="2037.1001671"), (400, 0))
         self.assertEqual(self.send(build="2037.1001671", test_build=" "), (400, 0))
+
+    def test_a_report_names_itself_by_a_random_key(self):
+        self.assertEqual(self.send(build="2037.1671", report_id=None), (400, 0))
+        for key in (b"", b"not a key", b"6ba7b810-9dad-11d1-80b4-00c04fd430c8"):
+            self.assertEqual(self.send(build="2037.1671", report_id=key), (400, 0), key)
 
     def test_an_unknown_field_is_refused(self):
         self.assertEqual(self.send(build="2037.1671", file_name="holiday.mkv"), (400, 0))
