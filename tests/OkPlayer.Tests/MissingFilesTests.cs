@@ -291,9 +291,9 @@ public sealed class HistoryMissingTests : IDisposable
     }
 
     [Theory]
-    [InlineData(300, 20, true)]
+    [InlineData(300, 20.0, true)]
     [InlineData(300, null, true)]  // nothing was saved for the new place yet
-    [InlineData(100, 200, false)]  // the viewer is further already
+    [InlineData(100, 200.0, false)]  // the viewer is further already
     public async Task Relocate_OntoTheOpenFile_KeepsThePlaceThatCameBackForThePlayer(
         double oldPosition, double? newPosition, bool comesBack)
     {
