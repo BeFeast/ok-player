@@ -2294,6 +2294,12 @@ impl SessionReplayCache {
         })
     }
 
+    /// Whether a cancel of the viewer's still holds.
+    #[cfg(test)]
+    pub(crate) fn viewer_cancel_holds(&self) -> bool {
+        self.cancelled_by_viewer.is_some()
+    }
+
     /// The cancelled test download is gone, as after its worker reported.
     #[cfg(test)]
     pub(crate) fn finish_test_cancel(&mut self) {

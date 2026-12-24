@@ -16150,8 +16150,18 @@ exit 1
                 .finish_test_cancel();
             reach_the_boundary(&session, &handle, &growing);
             assert!(wait_for(|| network_open_at(&handle, url).is_some()));
+            {
+                let state = lock(&session.shared.state);
+                assert_eq!(state.replay_cache.armed_url(), None);
+                assert!(state.replay_cache.viewer_cancel_holds());
+            }
+            // The viewer opens the page again: that is a new viewing.
+            assert!(matches!(
+                session.dispatch(&open_url_cmd(url)),
+                DispatchResult::Accepted { .. }
+            ));
             let state = lock(&session.shared.state);
-            assert_eq!(state.replay_cache.armed_url(), None);
+            assert!(!state.replay_cache.viewer_cancel_holds());
         }
 
         #[cfg(unix)]
