@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# One build queue task of the Linux checks:
-#   ci-rust-queue-task.sh TASK [VARIABLE]
-#
-# TASK is a task of ci-rust-check.sh, or smokes-PART-of-PARTS for one part of ci-smokes.py.
+# One build queue task of the required Linux check:
+#   ci-rust-queue-task.sh clippy|tests [VARIABLE]
 #
 # VARIABLE names the environment variable that is 1 on a machine the queue deletes after
 # the task. Such a machine gets the packages and the toolchain first. Any other machine is
 # somebody's: nothing is installed there.
 #
 # scripts/ci-rust-queue.py starts it and reads the "okp-queue-task:" lines. The last one is
-# the only proof that a non-zero exit came from the checks and not from the queue.
+# the only proof that a non-zero exit came from Clippy or the tests and not from the queue.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-task="${1:?usage: ci-rust-queue-task.sh TASK [VARIABLE]}"
+task="${1:?usage: ci-rust-queue-task.sh clippy|tests}"
 
 # The queue's profile selects another toolchain through this variable.
 export RUSTUP_TOOLCHAIN=1.98.1
@@ -51,11 +49,7 @@ if ! ./scripts/ci-rust-requirements.sh workspace 2>&1; then
   exit 78
 fi
 echo "okp-queue-task: $task started"
-if [[ "$task" =~ ^smokes-([0-9]+)-of-([0-9]+)$ ]]; then
-  python3 -B scripts/ci-smokes.py run "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" 2>&1
-else
-  bash scripts/ci-rust-check.sh "$task" 2>&1
-fi
+bash scripts/ci-rust-check.sh "$task" 2>&1
 status=$?
 echo "okp-queue-task: $task finished exit=$status"
 exit "$status"

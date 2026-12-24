@@ -4,11 +4,7 @@
 The whole job is played: conditions are evaluated the way Forgejo's runner does, and the
 shell of each step runs for real in a scratch tree where every script, Cargo, curl and
 dotnet are stand-ins that note their call and fail on request. Only ci-check.sh is real.
-
-On a pull request the build queue's machines run the same steps in parts: scripts/ci-smokes.py
-is real there, and so is the workflow it reads.
 """
-import importlib.util
 import os
 from pathlib import Path
 import re
@@ -32,23 +28,17 @@ import os, sys
 call = " ".join([os.path.basename(sys.argv[0]), *sys.argv[1:]]).replace(os.environ["HOME"], ".")
 with open(os.environ["CALLS"], "a") as calls:
     calls.write(call + "\\n")
-if "CARGO_TARGET_DIR" in os.environ:
-    sys.exit("the smokes would not find the player")
 if call.startswith("ci-head-already-passed.py"):
     print("reused=" + os.environ["REUSED"])
 sys.exit(any(part in call for part in os.environ["FAIL"].splitlines()))
 """
-
-spec = importlib.util.spec_from_file_location("ci_smokes", ROOT / "scripts/ci-smokes.py")
-smokes = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(smokes)
 
 PACKAGES = "ci-linux-deps.sh"
 PLAYER = "cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk"
 HANDOFF = "cargo test --workspace --test real_mpv_local_handoff"
 
 
-def condition(step, failed, cancelled, reused, queue=""):
+def condition(step, failed, cancelled, reused):
     """Whether the runner starts the step.
 
     Without a status function in it, a condition is joined to success(). After a cancel
@@ -59,10 +49,7 @@ def condition(step, failed, cancelled, reused, queue=""):
         text = f"success() && ({text})"
     values = {"success()": not failed and not cancelled, "failure()": failed and not cancelled,
               "cancelled()": cancelled, "always()": True, "true": True,
-              "github.event_name": "push", "steps.source-evidence.outputs.reused": reused,
-              "env.RUST_QUEUE": "true" if queue else "false",
-              "steps.client.outputs.ready": "true" if queue in ("green", "no machine") else "",
-              "steps.queue.outputs.done": "true" if queue == "green" else ""}
+              "github.event_name": "push", "steps.source-evidence.outputs.reused": reused}
     words = re.findall(r"'[^']*'|&&|\|\||==|!=|!|\w+\(\)|[()]|[\w.-]+", text)
     operators = {"&&": "and", "||": "or", "!": "not", "==": "==", "!=": "!=", "(": "(", ")": ")"}
     return eval(" ".join(  # noqa: S307 - our own workflow
@@ -72,7 +59,7 @@ def condition(step, failed, cancelled, reused, queue=""):
 class Run:
     """One run of the job."""
 
-    def __init__(self, *fail, reused=False, cancel_during=None, queue=""):
+    def __init__(self, *fail, reused=False, cancel_during=None):
         self.red = False      # what the check on the commit says
         self.red_steps = []
         self.report = ""      # what the last step printed
@@ -94,7 +81,7 @@ class Run:
                 "GITHUB_OUTPUT": f"{root}/output", "GITHUB_PATH": f"{root}/path",
                 "CALLS": str(calls), "FAIL": "\n".join(fail), "REUSED": str(reused).lower()}
             for step in STEPS:
-                if not condition(step, self.red, cancelled, str(reused).lower(), queue):
+                if not condition(step, self.red, cancelled, str(reused).lower()):
                     continue
                 before = len(calls.read_text().splitlines())
                 output = ""
@@ -225,113 +212,6 @@ class LinuxSmokes(unittest.TestCase):
         self.assertEqual(run.calls, self.green.calls[:len(run.calls)])
         self.assertTrue(run.calls[-1].startswith("smoke-linux-recents-shelf.sh"))
         self.assertTrue(run.red)
-
-
-    def test_with_the_queue_the_container_only_waits_for_it(self):
-        def names(**state):
-            return [step["name"] for step in STEPS if "run" in step and condition(step, False, False, "", **state)]
-        reuse, client, ask = "Reuse source evidence for the same tree", "Build queue client", "Every check in the build queue"
-        self.assertEqual(names(queue="green"), [reuse, client, ask])
-        # A queue that does not answer, or has no machine, costs no check.
-        checks = [name for name in names() if name != reuse]
-        self.assertEqual(names(queue="no answer"), [reuse, client, *checks])
-        self.assertEqual(names(queue="no machine"), [reuse, client, ask, *checks])
-        self.assertGreater(len(names()), 40)
-        for step in STEPS:
-            if step.get("name") in (client, ask):
-                self.assertNotIn("continue-on-error", step)
-
-
-class Parts(unittest.TestCase):
-    """scripts/ci-smokes.py on machines of the build queue."""
-
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name) / "tree"
-        (self.root / "rust").mkdir(parents=True)
-        for name in {"scripts/ci-linux-deps.sh", *SCRIPT.findall(str(STEPS))}:
-            Run.stub(self.root / name)
-        for name in ("cargo", "curl", "dotnet"):
-            Run.stub(self.root / "bin" / name)
-        shutil.copy(ROOT / "scripts/ci-check.sh", self.root / "scripts")
-        shutil.copy(ROOT / "scripts/ci-smokes.py", self.root / "scripts")
-        self.workflow = self.root / smokes.WORKFLOW
-        self.workflow.parent.mkdir(parents=True)
-        # Steps put /usr/bin and the like in front of PATH. Here that is the folder of the
-        # stand-ins: the real curl would install a real toolchain.
-        text, folders = re.subn(r'echo "[^"]*" >> "\$GITHUB_PATH"', f'echo "{self.root}/bin" >> "$GITHUB_PATH"',
-                                (ROOT / smokes.WORKFLOW).read_text())
-        self.assertGreater(folders, 2)
-        self.workflow.write_text(text)
-        self.names = [step["name"] for step in STEPS if "ci-check.sh" in step.get("run", "")
-                      and "--report" not in step["run"]]
-
-    def run_part(self, part, parts, fail=""):
-        """(exit code, {step name: result}, the calls of the stand-ins, everything printed)."""
-        calls = self.root / f"calls-{part}"
-        calls.write_text("")
-        result = subprocess.run(
-            [sys.executable, "-B", self.root / "scripts/ci-smokes.py", "run", str(part), str(parts)],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env={"PATH": f"{self.root}/bin:/usr/bin:/bin", "HOME": str(self.root), "CALLS": str(calls),
-                 "FAIL": fail, "REUSED": "", "CARGO_TARGET_DIR": "/elsewhere", "PYTHONPATH": os.pathsep.join(sys.path)})
-        lines = {name: word for word, _, name in smokes.LINE.findall(result.stdout)}
-        return result.returncode, lines, calls.read_text().splitlines(), result.stdout
-
-    def test_the_parts_together_are_the_whole_job(self):
-        steps = smokes.checks()
-        self.assertEqual([step["name"] for step in steps], self.names)
-        for parts in (1, 2, 5, 9):
-            planned = smokes.plan(steps, parts)
-            self.assertEqual({step["name"] for part in planned for step in part}, set(self.names))
-            providers = {step["name"] for step in steps if step["provides"]}
-            ran = [step["name"] for part in planned for step in part if step["name"] not in providers]
-            self.assertEqual(sorted(ran), sorted(set(self.names) - providers), "each check once")
-            for part in planned:
-                for place, step in enumerate(part):
-                    if step["needs"]:
-                        self.assertIn(step["needs"], [other["provides"] for other in part[:place]])
-
-    def test_a_new_step_is_in_a_part_without_an_edit(self):
-        text = self.workflow.read_text()
-        last = "      - name: What failed, what did not run and how long each check took\n"
-        self.workflow.write_text(text.replace(last, "      - name: Brand new\n        run: "
-                                              "./scripts/ci-check.sh --needs player ./scripts/smoke-linux-new.sh\n\n" + last))
-        planned = smokes.plan(smokes.checks(self.root), 5)
-        part, = [part for part in planned if any(step["name"] == "Brand new" for step in part)]
-        self.assertIn("Build the player", [step["name"] for step in part])
-
-    def test_every_step_runs_as_the_job_runs_it(self):
-        green, calls = Run().calls, []
-        for part in (1, 2, 3):
-            code, lines, called, output = self.run_part(part, 3)
-            self.assertEqual((code, set(lines.values())), (0, {"passed"}), output)
-            calls += called
-        # Instead of actions/setup-dotnet, which no step of a shell can call.
-        dotnet = {call for call in calls if "dotnet-install.sh" in call or "--list-sdks" in call}
-        self.assertEqual(len(dotnet), 2)
-        self.assertEqual(set(calls) - dotnet, set(green))
-
-    def test_a_result_is_printed_before_the_next_step_starts(self):
-        # A failure must be known even when the machine is lost later.
-        _, _, _, output = self.run_part(1, 1, "smoke-linux-settings-about.sh")
-        printed = [line for line in output.splitlines() if line.startswith(("==> ", "okp-smoke: "))]
-        self.assertEqual([line.split("\t")[-1].removeprefix("==> ") for line in printed],
-                         [name for name in self.names for _ in range(2)])
-
-    def test_a_failure_is_named_and_hides_nothing(self):
-        code, lines, _, output = self.run_part(1, 1, "smoke-linux-settings-about.sh")
-        self.assertEqual(code, 1)
-        failed = [name for name, word in lines.items() if word == "failed"]
-        self.assertEqual(failed, ["Settings opens About whole and on one grid under a virtual display"])
-        self.assertEqual(list(lines), self.names, output)
-
-    def test_without_the_player_a_part_is_red_and_says_what_did_not_run(self):
-        code, lines, _, _ = self.run_part(1, 1, PLAYER)
-        self.assertEqual(code, 1)
-        self.assertEqual(lines["Build the player"], "failed")
-        self.assertEqual(lines["Volume thumb follows the pointer under a virtual display"], "not run")
 
 
 if __name__ == "__main__":

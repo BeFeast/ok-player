@@ -392,11 +392,6 @@ jobs:
       # The file dialog smoke defaults to this compiler and the others to none; a different
       # value makes Cargo rebuild ring and everything above it between two smokes.
       CC: /usr/bin/cc
-      # As in the job above, and for its reasons (#1577).
-      RUST_QUEUE: >-
-        ${{ github.event_name == 'pull_request'
-        && github.event.pull_request.head.repo.full_name == github.repository
-        && secrets.OKP_QUEUE_KEY != '' }}
     # Every check runs, whatever failed before it (#1577). Three things make that work:
     #   - `!cancelled()` in each `if:`. Without a status function a condition means
     #     "success() && ...", which skips the rest of the job after the first red step.
@@ -405,8 +400,7 @@ jobs:
     #   - No `continue-on-error` on a check: a red step keeps the job red by itself.
     #   - ci-check.sh records each result and time for the last step, and does not start a
     #     check whose precondition (--needs) failed: that one is "not run", not failed.
-    # A new check is one more step like its neighbours: the queue's machines read their list
-    # from these steps too (scripts/ci-smokes.py).
+    # A new check is one more step like its neighbours.
     steps:
       - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -425,115 +419,91 @@ jobs:
           "Rust / Linux smokes (pull_request)" >>"$GITHUB_OUTPUT"
           && cat "$GITHUB_OUTPUT"
 
-      # One after another the checks take half an hour. On a pull request from this
-      # repository three machines of the build queue run them side by side.
-      - name: Build queue client
-        id: client
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE == 'true'
-        env:
-          OKP_QUEUE_KEY: ${{ secrets.OKP_QUEUE_KEY }}
-          OKP_QUEUE_KNOWN_HOSTS: ${{ secrets.OKP_QUEUE_KNOWN_HOSTS }}
-          OKP_QUEUE_HOST: ${{ secrets.OKP_QUEUE_HOST }}
-          OKP_QUEUE_USER: ${{ secrets.OKP_QUEUE_USER }}
-        run: ./scripts/ci-rust-queue-client.sh
-
-      # Says `done=true` when the queue's machines gave an answer, green or red: green only
-      # when every check below passed in one of the parts. When the queue does not answer,
-      # or a part has no machine after five minutes, every step below runs in this
-      # container. Exit 75 and the word INFRASTRUCTURE: a part got its machine and lost it.
-      - name: Every check in the build queue
-        id: queue
-        if: steps.client.outputs.ready == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
-          /usr/bin/python3 -B scripts/ci-rust-queue.py smokes
-
       - name: Install Linux dependencies
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: |
           ./scripts/ci-check.sh --provides packages ./scripts/ci-linux-deps.sh
           # act images may put a separate Python before the distro interpreter.
           echo "/usr/bin" >> "$GITHUB_PATH"
 
       - name: Every check runs policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages /usr/bin/python3 -B scripts/tests/linux-smokes-workflow.Tests.py
 
       - name: AppImage publication and managed install policy
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         env:
           PYTHONDONTWRITEBYTECODE: 1
         run: ./scripts/ci-check.sh --needs packages python3 scripts/tests/linux-appimage.Tests.py
 
       - name: Candidate gate split tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-gate-split.Tests.sh
 
       - name: Narrow-width seam aiming tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/narrow-width-seam.Tests.sh
 
       - name: OSC contrast guard tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/osc-contrast-guard.Tests.sh
 
       - name: Night GUI QA driver policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/ok-player-night-gui-qa.Tests.sh
 
       - name: Linux window regression smoke runner policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/linux-window-regression-smokes.Tests.sh
 
       - name: Window-geometry compact verdict waits for a settled record
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/window-geometry-compact-settle.Tests.sh
 
       - name: Painted-window capture wait recovers only from a late first paint
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/x11-painted-window-wait.Tests.sh
 
       - name: Linux package version scheme tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/linux-package-version.Tests.sh
 
       - name: AppImage entry point runs under any PATH
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/appimage-apprun.Tests.sh
 
       - name: Debian APT provisioning tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/deb-apt-provisioning.Tests.sh
 
       # verify-apt-source-instructions.sh requires a nested container runtime.
       # It remains mandatory in the matching-head GitHub Rust workflow.
 
       - name: APT repository generator policy tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/apt-repo-generator.Tests.sh
 
       - name: Signed APT archive carry-over tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/mirror-apt-archive.Tests.sh
 
       - name: Candidate GTK binary resolution stays correct
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-gtk-binary.Tests.sh
 
       - name: Candidate packaging-mode boundary stays container+required
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/candidate-packaging-mode.Tests.sh
 
       # container-fixup-ownership.Tests.sh exercises real user namespaces;
       # it stays mandatory on the matching-head GitHub Rust runner too.
 
       - name: Bundled-runtime platform policy keeps host integration out
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/bundled-runtime-policy.Tests.sh
 
       - name: Wayland aiming harness delivers or refuses
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/wayland-aim-harness.Tests.sh
 
       # The packaging recipes are the only place the licence obligation is
@@ -542,42 +512,42 @@ jobs:
       # take one document away from one lane at a time and require the checker
       # to go red for it.
       - name: Every packaging lane ships the licence documents
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages python3 scripts/check-packaging-licenses.py --root .
 
       - name: The licence-document gate goes red when a lane drops one
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/packaging-licenses.Tests.sh
 
       # Named one by one rather than globbed: a suite CI never reaches looks exactly like
       # a suite with nothing to say (#720). It runs after the dependency step because it
       # resolves connection ownership on a real session bus rather than faking the answer.
       - name: GNOME/Wayland acceptance harness judges rows the way the contract says
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/tests/gnome-wayland-acceptance.Tests.sh
 
       - name: AppStream MetaInfo validation smoke
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages ./scripts/smoke-linux-appstream.sh
 
       - name: Playback timing probe verdicts
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/presentation-playback-probe.Tests.py
 
       - name: Click timing probe verdicts
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs packages python3 -B scripts/tests/measure-linux-video-click.Tests.py
 
       # pipefail: a failed download would otherwise count as an installed toolchain.
       - name: Install Rust toolchain
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: |
           ./scripts/ci-check.sh --provides toolchain --needs packages bash -eo pipefail -c '
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1'
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Restore Cargo dependencies and build outputs
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         # Without the cache Cargo builds everything: slower, but no check is lost.
         continue-on-error: true
         uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -590,59 +560,59 @@ jobs:
           restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Build the player
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: >-
           ./scripts/ci-check.sh --provides player --needs toolchain
           cargo build --manifest-path rust/Cargo.toml -p okp-linux-gtk
 
       - name: Build the signed updater
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: >-
           ./scripts/ci-check.sh --provides updater --needs toolchain
           cargo build --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
 
       - name: Signed updater unit tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: >-
           ./scripts/ci-check.sh --needs toolchain
           cargo test --locked --manifest-path rust/Cargo.toml -p okp-core --features signed-updates --bin okp-updater
 
       - name: Signed AppImage updater transaction tests
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: >-
           ./scripts/ci-check.sh --needs updater
           python3 -B scripts/tests/signed-updater.Tests.py rust/target/debug/okp-updater
 
       - uses: https://github.com/actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         # Without it the Velopack CLI below fails, and that one is on the list.
         continue-on-error: true
         with:
           dotnet-version: '9.0.x'
 
       - name: Install Velopack CLI
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: |
           ./scripts/ci-check.sh --provides velopack --needs toolchain dotnet tool install -g vpk --version 1.2.0
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
       - name: Velopack pack resolves the candidate channel artifacts
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         working-directory: rust
         env:
           OKP_RUN_VELOPACK_PACK_TEST: 1
         run: ../scripts/ci-check.sh --needs velopack cargo test -p okp-linux-gtk real_velopack_pack_resolves_candidate_channel_artifact_identities
 
       - name: Native file dialog result smoke
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-file-dialog.sh
 
       - name: Toast behaviour under a virtual display
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-toast-behaviour.sh
 
       - name: Window geometry diagnostic under a virtual display
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-window-geometry.sh
 
       # A single click on the video toggles play/pause at once, and a
@@ -650,130 +620,130 @@ jobs:
       # from the interaction log, the presentation log and X geometry, so no
       # image tooling is needed.
       - name: Video click play/pause latency and double-click under a virtual display
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-video-click.sh "$PWD/rust/target/debug/okp-linux-gtk"
 
       - name: Continue-watching shelf stays a grid under a virtual display
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-recents-shelf.sh
 
       - name: Settings opens About whole and on one grid under a virtual display
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-settings-about.sh
 
       - name: Idle canvas survives a narrow window and gives its geometry back
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-idle-narrow-canvas.sh
 
       - name: Playback OSC reflows instead of clipping at a narrow window
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-osc-narrow-bar.sh
 
       - name: Volume thumb follows the pointer under a virtual display
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-volume-pointer.sh "$PWD/rust/target/debug/okp-linux-gtk"
 
       - name: Chrome icons come out of the binary, not the host icon theme
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-chrome-icons.sh
 
       # Named on its own rather than folded into another playback smoke: a file watched
       # to the end reopening near the end (#766) shipped because nothing ever played a
       # file to its end and opened it again.
       - name: A file watched to the end reopens at the beginning
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-resume-after-eof.sh
 
       - name: Up Next comes back paused after the player is closed
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-queue-resume.sh
 
       # Linux plays Up Next through the session playlist (#895): three files of one folder,
       # opened from the command line, must play in natural order through the real engine and
       # return to idle after the last.
       - name: Auto-advance plays a folder in order and returns to idle
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-auto-advance.sh
 
       - name: Save playlist writes the current Up Next order as M3U
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-save-m3u-session.sh
 
       # The Chapters panel renders the session's chapters view (#993): a chaptered file lists
       # its chapters with cached frames, a chapterless one the Linux empty state and Detect
       # chapters, which resolves to the honest no-engine status.
       - name: Chapters panel renders the session view for real media
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-chapters-panel.sh
 
       - name: A–B loop cycles through the session engine action
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-ab-loop-session.sh
 
       # Lyrics come from the session's lyrics coordinator (#993): a synced sidecar renders and
       # its highlight walks the lines as the real engine plays; plain and missing sheets say so.
       - name: Lyrics render the session view for real audio
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-lyrics-session.sh
 
       # The online lyrics lookup (#993): against a loopback fake LRCLIB, the surface's own
       # Look up online / Try again / Cancel buttons fetch, cache, miss and cancel through the
       # session's lyrics coordinator, and nothing is fetched without a press.
       - name: Lyrics online lookup goes through the session against a fake LRCLIB
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-lyrics-lookup.sh
 
       # Screenshots go through the session's screenshot coordinator (#993): C saves the paused
       # frame twice without overwriting, Shift+C copies it and leaves no staging file behind.
       - name: Screenshots save and copy through the session coordinator
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-screenshots-session.sh
 
       # Media Information renders the session's sheet (#993): the real engine's streams,
       # counted track groups, grouped Stats and the Copy all text of a real file.
       - name: Media Information renders the session sheet for real media
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-media-info-session.sh
 
       # Open URL asks the session's URL resolver (#993): without yt-dlp the dialog says so and
       # a YouTube link gets the notice; with it the link is planned for resolution.
       - name: Open URL follows the session resolver's plan
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-open-url-session.sh
 
       - name: Integration links open media and queue through the session policy
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-integration-links.sh
 
       # The replay cache is the session's coordinator (#993): without yt-dlp Settings says so
       # and nothing is saved; with it a direct loopback video is saved while the engine plays.
       - name: Replay cache saves through the session coordinator
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-replay-cache-session.sh
 
       - name: Seek hover updates a stationary GTK card with a decoded session frame
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-seek-preview.sh "$PWD/rust/target/debug/okp-linux-gtk"
 
       # Export Clip goes through the session's clip export coordinator (#993): a typed range
       # of a real file is encoded by FFmpeg and verified; Escape cancels a running export and
       # its partial file is removed.
       - name: Export Clip encodes and cancels through the session coordinator
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-clip-export-session.sh
 
       # Save video downloads through the session's yt-dlp worker (#993): a loopback video
       # is fetched by a stand-in yt-dlp and copied under the suggested name; Escape on the
       # progress window cancels a hanging download and leaves nothing behind.
       - name: Save video downloads through the session worker
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-save-video-session.sh
 
       - name: Real playback hands off from the stream to the saved file
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         working-directory: rust
         run: ../scripts/ci-check.sh --needs toolchain cargo test --workspace --test real_mpv_local_handoff
 
       - name: What failed, what did not run and how long each check took
-        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.done != 'true' }}
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --report
