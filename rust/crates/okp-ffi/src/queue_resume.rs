@@ -349,9 +349,13 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         leave(profile.path());
         let shell = Shell::start(profile.path(), json!({}));
-        let reply = shell.ask(json!({"op": "take"}));
-        assert_eq!(reply["queue"], Value::Null);
-        assert_eq!(reply["reading"], true);
+        // Long enough for the queue to be read.
+        for _ in 0..50 {
+            let reply = shell.ask(json!({"op": "take"}));
+            assert_eq!(reply["queue"], Value::Null);
+            assert_eq!(reply["reading"], true);
+            thread::sleep(Duration::from_millis(4));
+        }
         assert_ne!(shell.taken()["queue"], Value::Null);
     }
 
