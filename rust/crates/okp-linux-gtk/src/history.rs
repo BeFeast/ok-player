@@ -235,6 +235,22 @@ pub(crate) fn report_history_events(events: Vec<HistoryEvent>) -> bool {
     changed
 }
 
+/// The folder of the history file, where the Jellyfin core keeps the places in films, one
+/// file per account. Test players keep none unless a test names a folder.
+pub(crate) fn viewing_directory() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        history_path()
+            .parent()
+            .filter(|dir| dir.is_absolute())
+            .map(PathBuf::from)
+    }
+}
+
 #[cfg(not(test))]
 fn history_path() -> PathBuf {
     history_path_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))

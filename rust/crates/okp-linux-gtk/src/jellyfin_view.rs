@@ -1,11 +1,13 @@
 //! OK Player III Library: the native Jellyfin browser (okp-core `jellyfin`).
 //!
 //! One `Jellyfin` client per window, driven through the same JSON envelope every shell
-//! uses. Requests run one at a time off the main thread; replies land back here. Direct
-//! Play streams (`okpjellyfin://…`) open in the lane that fits them: films and episodes
-//! in Video, songs in Music, so the two queues never mix.
+//! uses. Requests run one at a time off the main thread, in the order they were made;
+//! replies land back here. Direct Play streams (`okpjellyfin://…`) open in the lane that
+//! fits them: films and episodes in Video, songs in Music, so the two queues never mix.
+//! Where the viewer is in a film is kept by [`crate::jellyfin_viewing`].
 
 use super::*;
+use crate::jellyfin_viewing::{Playhead, RequestQueue, Viewing, ViewingPlace};
 use okp_core::jellyfin::Jellyfin;
 use okp_core::media_lanes::MediaLane;
 use serde_json::{Value, json};
@@ -207,7 +209,7 @@ fn is_music_collection(node: &Value) -> bool {
         .is_some_and(|c| c.eq_ignore_ascii_case("music"))
 }
 
-fn overview_request(action: &str) -> Value {
+pub(crate) fn overview_request(action: &str) -> Value {
     json!({"action": action, "browse": true})
 }
 
@@ -466,6 +468,14 @@ pub(crate) struct LibrarySurface {
     on_home_movies: RefCell<Option<HomeMoviesHandler>>,
     on_music_albums: RefCell<Option<MusicAlbumsHandler>>,
     status_toast: RefCell<Option<Rc<crate::StatusToast>>>,
+    /// Every request to the client, in the order it was made.
+    queue: Rc<RequestQueue>,
+    /// The place in the film or episode that plays (#1584).
+    viewing: Rc<Viewing>,
+    /// The core keeps places for the signed-in account.
+    viewing_writable: Cell<bool>,
+    /// The folder of the history, where the core keeps them. None keeps nothing.
+    viewing_directory: RefCell<Option<PathBuf>>,
     me: RefCell<Weak<LibrarySurface>>,
 }
 
@@ -661,6 +671,7 @@ impl LibrarySurface {
         content.add_named(&connecting, Some("connecting"));
         content.set_visible_child_name("signin");
 
+        let queue = Rc::new(RequestQueue::default());
         let surface = Rc::new(Self {
             page,
             state,
@@ -697,9 +708,19 @@ impl LibrarySurface {
             on_home_movies: RefCell::new(None),
             on_music_albums: RefCell::new(None),
             status_toast: RefCell::new(None),
+            queue: Rc::clone(&queue),
+            viewing: Viewing::new(queue),
+            viewing_writable: Cell::new(false),
+            viewing_directory: RefCell::new(crate::history::viewing_directory()),
             me: RefCell::new(Weak::new()),
         });
         *surface.me.borrow_mut() = Rc::downgrade(&surface);
+        let me = Rc::downgrade(&surface);
+        surface.viewing.set_notice(Rc::new(move |message: &str| {
+            if let Some(me) = me.upgrade() {
+                me.show_toast(message);
+            }
+        }));
 
         for button in [&open_music_button, &computer_music] {
             let me = Rc::downgrade(&surface);
@@ -1300,31 +1321,98 @@ impl LibrarySurface {
         self.me.borrow().upgrade()
     }
 
-    /// Run one request on a worker; `done` sees the reply on the main thread.
+    /// Queue one request; it runs on a worker after the ones before it, and `done` sees the
+    /// reply on the main thread.
     fn send(&self, request: Value, done: impl FnOnce(&Rc<Self>, Value) + 'static) {
         let Some(me) = self.me() else { return };
         let session = self.client.borrow().clone();
-        let client = Arc::clone(&session);
-        let bytes = request.to_string().into_bytes();
-        glib::spawn_future_local(async move {
-            let reply = gtk::gio::spawn_blocking(move || match client.lock() {
-                Ok(mut client) => client.request(&bytes),
-                Err(_) => json!({"error":"Jellyfin is unavailable."}),
-            })
-            .await
-            .unwrap_or_else(|_| json!({"error":"Jellyfin is unavailable."}));
-            // Navigation changes the page epoch, but album and artwork requests
-            // belong to the whole account. A retired client cannot publish replies.
-            if !Arc::ptr_eq(&session, &me.client.borrow()) {
-                return;
-            }
-            if reply["expired"] == true && me.model.borrow().user.is_some() {
-                me.sign_out();
-                me.set_notice(Some("Your Jellyfin sign-in has expired. Sign in again."));
-                return;
-            }
-            done(&me, reply);
-        });
+        self.queue.push(
+            Arc::clone(&session),
+            &request,
+            || true,
+            move |reply| {
+                // Navigation changes the page epoch, but album and artwork requests
+                // belong to the whole account. A retired client cannot publish replies.
+                if !Arc::ptr_eq(&session, &me.client.borrow()) {
+                    return;
+                }
+                if reply["expired"] == true && me.model.borrow().user.is_some() {
+                    me.sign_out();
+                    me.set_notice(Some("Your Jellyfin sign-in has expired. Sign in again."));
+                    return;
+                }
+                done(&me, reply);
+            },
+        );
+    }
+
+    /// Where the core keeps the places of the signed-in account, unless the session is private.
+    fn viewing_place(&self) -> Option<ViewingPlace> {
+        let state = self.state.borrow();
+        if state.private_session {
+            return None;
+        }
+        Some(ViewingPlace {
+            directory: self.viewing_directory.borrow().clone()?,
+            retention_days: crate::jellyfin_viewing::retention_days(
+                state.settings.history_retention().days(),
+            ),
+        })
+    }
+
+    /// One engine poll: the media open now, where its playhead is, and whether the session
+    /// is private. Takes no borrow of the player state.
+    pub(crate) fn follow_playback(
+        &self,
+        open: Option<&str>,
+        playhead: Option<Playhead>,
+        private: bool,
+    ) {
+        self.viewing.follow(open, playhead, private);
+    }
+
+    /// The engine played `stream` to its end.
+    pub(crate) fn reached_end(&self, stream: &str) {
+        self.viewing.reached_end(stream);
+    }
+
+    /// The player closes: the last place is saved on the thread returned.
+    pub(crate) fn finish_viewing(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.viewing.finish()
+    }
+
+    /// The viewer cleared the history: the places in films go too, on the server's account
+    /// here only, never on Jellyfin. Takes no borrow of the player state.
+    pub(crate) fn clear_viewing(&self) {
+        self.viewing.forget();
+        if self.model.borrow().user.is_some() && self.viewing_writable.get() {
+            self.send(json!({"action":"clearviewing"}), |me, reply| {
+                if let Some(error) = reply["error"].as_str() {
+                    me.show_toast(error);
+                }
+            });
+        } else if let Some(directory) = self.viewing_directory.borrow().clone() {
+            // Signed out the core opens no file: delete every account's here.
+            gtk::gio::spawn_blocking(move || {
+                crate::jellyfin_viewing::delete_viewing_files(&directory)
+            });
+        }
+    }
+
+    /// The setting for how long history is kept changed.
+    pub(crate) fn retain_viewing(&self, days: i64) {
+        if self.model.borrow().user.is_none() || !self.viewing_writable.get() {
+            return; // the next sign-in passes it with the policy
+        }
+        let days = crate::jellyfin_viewing::retention_days(days);
+        self.send(
+            json!({"action":"retainviewing","days":days}),
+            |me, reply| {
+                if let Some(error) = reply["error"].as_str() {
+                    me.show_toast(error);
+                }
+            },
+        );
     }
 
     fn set_notice(&self, text: Option<&str>) {
@@ -1467,12 +1555,21 @@ impl LibrarySurface {
 
     fn apply_visibility_mode(&self, user: String, remember: bool, quiet: bool) {
         let private = self.state.borrow().private_session;
-        let request = visibility_request(self.show_adult.get(), private);
+        // A new policy drops every playback grant: save the place first, it is queued ahead.
+        self.viewing.stop(false);
+        self.viewing_writable.set(false);
+        let request = visibility_request(
+            self.show_adult.get(),
+            private,
+            self.viewing_place().as_ref(),
+        );
         let epoch = self.epoch.get();
         self.send(request, move |me, reply| {
             if me.epoch.get() != epoch {
                 return;
             }
+            me.viewing_writable
+                .set(crate::jellyfin_viewing::keeps_places(&reply, private));
             if reply["error"].is_string() || reply["expired"] == true {
                 me.restored.set(false);
                 if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
@@ -1533,15 +1630,16 @@ impl LibrarySurface {
 
     fn sign_out(&self) {
         self.epoch.set(self.epoch.get() + 1);
+        // The place belongs to the account that opened the film: it is saved before the
+        // sign-out, which is queued after it.
+        self.viewing.stop(false);
+        self.viewing_writable.set(false);
         crate::music_lane::retire_jellyfin(&self.state);
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();
         let retired = self.client.take();
-        gtk::gio::spawn_blocking(move || {
-            if let Ok(mut client) = retired.lock() {
-                client.request(br#"{"action":"logout"}"#);
-            }
-        });
+        self.queue
+            .push(retired, &json!({"action":"logout"}), || true, |_| {});
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
         self.silent_restoring.set(false);
@@ -2798,20 +2896,16 @@ impl LibrarySurface {
                 me.open_video(id.clone(), Some(first.to_owned()), start, phone);
                 return;
             }
-            let pos = match start {
-                VideoStart::Beginning => 0.0,
-                VideoStart::Resume(resume_at) => reply["position"]
-                    .as_f64()
-                    .or_else(|| reply["resumeAt"].as_f64())
-                    .filter(|p| p.is_finite() && *p > 0.0)
-                    .unwrap_or(resume_at),
-            };
+            let private = me.state.borrow().private_session;
+            let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
             match reply["stream"].as_str() {
                 Some(stream) => {
                     if !me.start_at(MediaLane::Video, stream, pos) {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
+                    me.viewing
+                        .watch(me.client(), stream, private, me.viewing_writable.get());
                     me.note_playing(stream, &id);
                     if let Some(phone) = &phone {
                         phone.settled.set(true);
@@ -3763,7 +3857,11 @@ pub(crate) const LIBRARY_CSS: &str = "
         .okp-library-connecting { padding: 32px; }
 ";
 
-fn visibility_request(show_adult: bool, private: bool) -> Value {
+pub(crate) fn visibility_request(
+    show_adult: bool,
+    private: bool,
+    viewing: Option<&ViewingPlace>,
+) -> Value {
     let mut request = json!({
         "action": "visibility",
         "show_adult": show_adult,
@@ -3772,6 +3870,8 @@ fn visibility_request(show_adult: bool, private: bool) -> Value {
     });
     if private {
         request["private_session"] = Value::Bool(true);
+    } else if let Some(viewing) = viewing {
+        request["viewing"] = viewing.config();
     }
     request
 }
@@ -3973,14 +4073,27 @@ mod tests {
 
     #[test]
     fn visibility_request_carries_adult_and_private_flags() {
-        let default = visibility_request(false, false);
+        let default = visibility_request(false, false, None);
         assert_eq!(default["action"], "visibility");
         assert_eq!(default["show_adult"], false);
         assert_eq!(default["libraries"], true);
         assert!(default.get("private_session").is_none());
+        assert!(default.get("viewing").is_none());
 
-        let adult_private = visibility_request(true, true);
+        let place = ViewingPlace {
+            directory: PathBuf::from("/state/ok-player"),
+            retention_days: 30,
+        };
+        let kept = visibility_request(false, false, Some(&place));
+        assert_eq!(
+            kept["viewing"],
+            json!({"directory":"/state/ok-player","retention_days":30})
+        );
+
+        // A private session names no folder: the core opens no file for it.
+        let adult_private = visibility_request(true, true, Some(&place));
         assert_eq!(adult_private["show_adult"], true);
         assert_eq!(adult_private["private_session"], true);
+        assert!(adult_private.get("viewing").is_none());
     }
 }

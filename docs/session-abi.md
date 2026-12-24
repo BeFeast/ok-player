@@ -1528,8 +1528,8 @@ use the series ID instead. These local choices expire on a later view and
 never write to the server.
 
 Clearing history removes local records, including bookmarks and resume
-points. The Mac shell also clears local viewing marks for the connected
-Jellyfin profile when viewing is enabled. A refresh can import server views
+points. The Mac, Windows and Linux shells also clear local viewing marks for
+the connected Jellyfin profile when viewing is enabled. A refresh can import server views
 again. To avoid revealing previously hidden items, `clear` retains the
 profile-scoped dismissal keys and timestamps. They carry no titles, paths,
 devices or progress. A newer event becomes visible and the retention
