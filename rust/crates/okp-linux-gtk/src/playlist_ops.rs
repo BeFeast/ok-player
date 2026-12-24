@@ -386,10 +386,28 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         return true;
     }
     note_window_open(state);
-    let url = &split.url;
 
-    // The session's History reopen rule: only this open plays a saved copy, never in a
-    // private session or while caching is off.
+    if !load_saved_copy(state, &split, false) {
+        open_url_with_intent(
+            state,
+            split,
+            okp_core::history::HistoryOpenIntent::Explicit,
+            true,
+        );
+    }
+    true
+}
+
+/// Play the saved copy of a page, if there is a valid one. The page stays the source in
+/// every case. The session's History reopen rule: only that open and the video of the last
+/// start play a copy, never in a private session or while caching is off. With `keeps_queue`
+/// the page is the current row of Up Next, which stays.
+pub(crate) fn load_saved_copy(
+    state: &Rc<RefCell<PlayerState>>,
+    split: &UrlStart,
+    keeps_queue: bool,
+) -> bool {
+    let url = &split.url;
     let cached = {
         let mut state = state.borrow_mut();
         let selector = configured_url_load_options(&state.settings, url)
@@ -402,13 +420,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
             .history_replay(url, selector.as_deref(), enabled, private_session)
     };
     let Some(cached) = cached else {
-        open_url_with_intent(
-            state,
-            split,
-            okp_core::history::HistoryOpenIntent::Explicit,
-            true,
-        );
-        return true;
+        return false;
     };
 
     let source = PlaylistItem::Url(url.clone());
@@ -446,25 +458,18 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         Some(Err(_)) => {
             drop(cached);
             state.borrow_mut().replay_cache.reject(url);
-            open_url_with_intent(
-                state,
-                split,
-                okp_core::history::HistoryOpenIntent::Explicit,
-                true,
-            );
-            return true;
+            return false;
         }
         Some(Ok(entry)) => entry,
         None => None,
     };
 
-    remember_opened_url(
-        state,
-        url.clone(),
-        start,
-        split.start,
-        okp_core::history::HistoryOpenIntent::Explicit,
-    );
+    let intent = okp_core::history::HistoryOpenIntent::Explicit;
+    if keeps_queue {
+        remember_opened_url_source(state, url.clone(), start, split.start, intent);
+    } else {
+        remember_opened_url(state, url.clone(), start, split.start, intent);
+    }
     {
         let mut state = state.borrow_mut();
         state.current_engine_entry = entry;

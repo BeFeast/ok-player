@@ -230,7 +230,18 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64) {
             eprintln!("Could not end the pause: {error}");
         }
     }
-    let loads = load_playlist_item(state, row.clone(), true);
+    // As from Continue Watching: a saved copy plays without the network.
+    let copy = match &row {
+        PlaylistItem::Url(url) => {
+            let page = split_start_time(url);
+            crate::playlist_ops::load_saved_copy(state, &page, true)
+        }
+        PlaylistItem::Local(_) => false,
+    };
+    if copy {
+        note_window_open(state);
+    }
+    let loads = copy || load_playlist_item(state, row.clone(), true);
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
     state.lane_opening = false;

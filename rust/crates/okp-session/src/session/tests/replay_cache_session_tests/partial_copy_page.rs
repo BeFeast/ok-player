@@ -548,3 +548,122 @@ fn a_quit_while_a_network_stream_opens_again_saves_nothing_as_before() {
     assert_eq!(session.snapshot().status, Status::Opening);
     assert_eq!(quit(&session, &root), None);
 }
+
+/// The last launch was closed four seconds into [`PAGE`], with a file after it. This one shows it.
+fn waits_for_play(root: &TestDir) -> (Session, Arc<FakeState>) {
+    use okp_core::playlist::{Playlist, PlaylistItem};
+    use queue_resume::Slot;
+    let next = root.path().join("next.wav");
+    fs::write(&next, b"media").unwrap();
+    let rows = vec![
+        PlaylistItem::Url(PAGE.to_owned()),
+        PlaylistItem::Local(next),
+    ];
+    let list = Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+    let queue = ResumeQueue::capture(&list, 4.0).unwrap();
+    let prepared = queue_resume::prepare_in(root.path(), Slot::YouTube, &queue).unwrap();
+    prepared.commit().unwrap();
+
+    let (session, handle, _) = session_in(root);
+    assert_eq!(
+        session.dispatch(&Command::RestoreQueue {}),
+        DispatchResult::Applied {}
+    );
+    assert!(wait_for(|| lock(&session.shared.state)
+        .command_context()
+        .page_waits));
+    (session, handle)
+}
+
+/// The queue is still there, and no address was looked up.
+fn played_from_disk(session: &Session) {
+    let state = lock(&session.shared.state);
+    assert_eq!(state.playlist.list().len(), 2);
+    assert_eq!(state.playlist.list().current_index(), Some(0));
+    assert!(!state.url_resolver.is_resolving());
+}
+
+#[test]
+fn a_video_that_waited_for_play_starts_from_its_half_copy_like_any_open() {
+    let root = TestDir::new();
+    let (session, handle) = waits_for_play(&root);
+    let _copy = half_a_copy(&session, PAGE);
+    let result = session.dispatch(&Command::TogglePause {});
+    assert!(matches!(result, DispatchResult::Accepted { .. }));
+    assert_eq!(lock(&handle.partial_loads).len(), 1, "played from disk");
+    played_from_disk(&session);
+}
+
+#[test]
+fn a_video_that_waited_for_play_starts_from_its_saved_copy_like_any_open() {
+    use okp_core::media_download::{DownloadJobId, DownloadedMedia};
+    use okp_core::replay_handoff::{
+        CachedMediaMetadata, TrackDescriptor, compute_content_fingerprint,
+    };
+    let root = TestDir::new();
+    let (session, handle) = waits_for_play(&root);
+    {
+        let state = lock(&session.shared.state);
+        let selector = state.url_resolver.replay_format_for(PAGE);
+        let folder = root.path().join("cache/replay-cache");
+        let cache = okp_core::replay_cache::ReplayCache::open(folder, 1024 * 1024).unwrap();
+        let staging = cache
+            .begin_download_for_format(PAGE, DownloadJobId(1), selector.as_deref())
+            .unwrap();
+        let media = staging
+            .download_target()
+            .staging_directory
+            .join("media.wav");
+        // One second of silence, 8000 samples of 16 bits.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(16036u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        for word in [1u16, 1, 8000, 0, 16000, 0, 2, 16] {
+            wav.extend(word.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend(16000u32.to_le_bytes());
+        wav.resize(44 + 16000, 0);
+        fs::write(&media, &wav).unwrap();
+        let fingerprint = compute_content_fingerprint(&media).unwrap();
+        let metadata = CachedMediaMetadata {
+            video_id: Some("fixture0001".to_owned()),
+            duration_ms: Some(1000),
+            verified_duration_ms: Some(1000),
+            has_video: Some(false),
+            has_audio: Some(true),
+            container_verified: true,
+            audio_tracks: vec![TrackDescriptor {
+                id: 1,
+                ..TrackDescriptor::default()
+            }],
+            availability: Some("public".to_owned()),
+            ..CachedMediaMetadata::default()
+        };
+        let media = DownloadedMedia::new(media, wav.len() as u64).unwrap();
+        cache
+            .complete_download_with_metadata(staging, media, 1, Some(fingerprint), Some(metadata))
+            .unwrap();
+    }
+    let before = handle.loads.load(Ordering::SeqCst);
+    let result = session.dispatch(&Command::SetPaused { paused: false });
+    assert!(matches!(result, DispatchResult::Accepted { .. }));
+    // A copy that is refused after its check would be looked up instead, and nothing loads.
+    assert!(wait_for(|| handle.loads.load(Ordering::SeqCst) > before));
+    assert!(lock(&handle.partial_loads).is_empty());
+    played_from_disk(&session);
+}
+
+#[test]
+fn a_quit_while_a_half_copied_video_opens_its_page_again_keeps_its_place() {
+    let root = TestDir::new();
+    let (session, handle, _) = session_in(&root);
+    use_fake_extractor(&session, &root, PAGE_REPLY);
+    let copy = play_copy(&session, &handle, PAGE);
+    queue_a_file(&session, &root);
+    run_out(&session, &handle, &copy);
+    session.dispatch(&Command::CloseForQuit {});
+    let stored = queue_resume::waiting(root.path(), queue_resume::Slot::YouTube).unwrap();
+    assert_saved_at(stored.unwrap().read().unwrap(), 10.0);
+}

@@ -760,3 +760,56 @@ fn the_card_of_the_waiting_video_in_history_keeps_its_queue_and_a_cleared_histor
     assert_eq!(run.place(), Some(77.0));
     assert!(folder.page_document().exists());
 }
+
+#[test]
+fn the_waiting_video_plays_its_saved_copy_without_the_network_at_its_place() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let copy = {
+        use okp_core::media_download::{DownloadJobId, DownloadedMedia};
+        use okp_core::replay_cache::ReplayCache;
+        let mut state = run.state.borrow_mut();
+        state.settings.set_replay_cache_enabled(true);
+        let options = configured_url_load_options(&state.settings, PAGE);
+        let format = options.ytdl_format().map(str::to_owned);
+        let root = folder.root.path().join("cache");
+        let cache = ReplayCache::open(root.join("replay-cache"), 16 * 1024 * 1024).unwrap();
+        let staging = cache
+            .begin_download_for_format(PAGE, DownloadJobId(1), format.as_deref())
+            .unwrap();
+        let media = staging
+            .download_target()
+            .staging_directory
+            .join("media.wav");
+        tone(&media, 120);
+        let length = fs::metadata(&media).unwrap().len();
+        let media = DownloadedMedia::new(media, length).unwrap();
+        let copy = cache.complete_download(staging, media, 1).unwrap().path;
+        state.replay_cache = crate::replay_cache::ReplayCacheRuntime::without_tool_for_tests(root);
+        // Nothing here can reach YouTube.
+        let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+        state.url_resolver.configure(missing, None, None).unwrap();
+        copy
+    };
+    toggle_play_pause(&run.state);
+    assert_eq!(run.state.borrow().replay_engine_path.as_ref(), Some(&copy));
+    run.until_loaded();
+    try_pending_resume(&run.state, 120.0); // as the window does once it knows the length
+    run.until("it goes on where it was", |run| run.position() >= 77.0);
+    assert!(run.position() < 90.0);
+    assert_eq!(run.items().len(), 2);
+    assert_eq!(run.state.borrow().current_url.as_deref(), Some(PAGE));
+    run.until("its queue is one like any other", |_| {
+        !folder.page_document().exists()
+    });
+    let left = run.position();
+    run.stop();
+    let run = folder.start();
+    run.until_the_video_waits();
+    assert!(
+        run.place().unwrap() >= left,
+        "the place in the copy is kept"
+    );
+}
