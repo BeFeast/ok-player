@@ -1637,9 +1637,7 @@ impl LibrarySurface {
         crate::music_lane::retire_jellyfin(&self.state);
         forget_saved_session();
         *self.model.borrow_mut() = Model::default();
-        let retired = self.client.take();
-        self.queue
-            .push(retired, &json!({"action":"logout"}), || true, |_| {});
+        self.queue.sign_out(self.client.take());
         self.pending_collection.borrow_mut().take();
         self.restored.set(false);
         self.silent_restoring.set(false);

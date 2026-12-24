@@ -397,6 +397,67 @@ fn clearing_the_history_clears_the_places() {
     );
 }
 
+/// The old server hangs: its client stays locked, as in a request that gets no answer.
+#[test]
+fn a_new_sign_in_does_not_wait_for_the_server_of_the_account_that_was_left() {
+    let context = glib::MainContext::new();
+    let queue = Rc::new(RequestQueue::default());
+    let answered = Rc::new(Cell::new(false));
+    let old = Client::default();
+    let hangs = old.lock().unwrap();
+    context
+        .with_thread_default(|| {
+            queue.sign_out(Arc::clone(&old));
+            let done = Rc::clone(&answered);
+            queue.push(
+                Client::default(),
+                &overview_request("resume"),
+                || true,
+                move |_| done.set(true),
+            );
+            let deadline = Instant::now() + WAIT;
+            while !answered.get() {
+                context.iteration(false);
+                assert!(
+                    Instant::now() < deadline,
+                    "the new account waits for the old"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .unwrap();
+    drop(hangs);
+}
+
+#[test]
+fn leaving_an_account_saves_the_place_and_drops_what_it_only_wanted_to_read() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(Some(&stream), 401.25, true, false);
+        let read = Rc::new(Cell::new(false));
+        player.on_loop(|| {
+            let read = Rc::clone(&read);
+            player.queue.push(
+                Arc::clone(&player.client),
+                &overview_request("resume"),
+                || true,
+                move |_| read.set(true),
+            );
+            player.viewing.stop(false);
+            player.queue.sign_out(Arc::clone(&player.client));
+        });
+        player.settle();
+        assert!(!read.get(), "nobody is left to see that reply");
+    }
+    let again = Player::start(&server, folder.path(), false);
+    assert_eq!(again.play(false).1, 401.25);
+    no_report_reached_the_server(&server);
+}
+
 #[test]
 fn a_film_starts_where_the_core_says() {
     let listed = VideoStart::Resume(300.0);

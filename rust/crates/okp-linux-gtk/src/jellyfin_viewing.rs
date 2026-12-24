@@ -45,8 +45,11 @@ pub(crate) fn exchange(client: &Client, request: &[u8]) -> Value {
 struct Job {
     client: Client,
     request: Vec<u8>,
+    /// Changes what is kept on this computer, so it is sent even when its account is left.
+    saves: bool,
     wanted: Box<dyn Fn() -> bool>,
-    done: Box<dyn FnOnce(Value)>,
+    /// None for a sign-out: nobody waits for the server to answer it.
+    done: Option<Box<dyn FnOnce(Value)>>,
 }
 
 /// The client's requests, one after another in the order they were made, each on a worker
@@ -67,12 +70,36 @@ impl RequestQueue {
         wanted: impl Fn() -> bool + 'static,
         done: impl FnOnce(Value) + 'static,
     ) {
-        self.jobs.borrow_mut().push_back(Job {
+        self.start(Job {
             client,
             request: request.to_string().into_bytes(),
+            saves: matches!(
+                request["action"].as_str(),
+                Some("observe" | "clearviewing" | "retainviewing")
+            ),
             wanted: Box::new(wanted),
-            done: Box::new(done),
+            done: Some(Box::new(done)),
         });
+    }
+
+    /// The account of `client` is left. What it still has to save is saved, what it only
+    /// wanted to read is dropped, and it signs out in its turn. The next request, usually
+    /// another sign-in, does not wait for the old server to answer that.
+    pub(crate) fn sign_out(self: &Rc<Self>, client: Client) {
+        self.jobs
+            .borrow_mut()
+            .retain(|job| job.saves || !Arc::ptr_eq(&job.client, &client));
+        self.start(Job {
+            client,
+            request: json!({"action":"logout"}).to_string().into_bytes(),
+            saves: false,
+            wanted: Box::new(|| true),
+            done: None,
+        });
+    }
+
+    fn start(self: &Rc<Self>, job: Job) {
+        self.jobs.borrow_mut().push_back(job);
         if self.running.replace(true) {
             return;
         }
@@ -90,10 +117,9 @@ impl RequestQueue {
                     done,
                     ..
                 } = job;
-                let reply = gio::spawn_blocking(move || exchange(&client, &request))
-                    .await
-                    .unwrap_or_else(|_| unavailable());
-                done(reply);
+                let reply = gio::spawn_blocking(move || exchange(&client, &request));
+                let Some(done) = done else { continue };
+                done(reply.await.unwrap_or_else(|_| unavailable()));
             }
             queue.running.set(false);
         });
