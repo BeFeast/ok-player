@@ -9,6 +9,9 @@ use std::collections::HashSet;
 
 const PAGE: usize = 64;
 const MAX_ENTRIES: usize = 10_000;
+/// The label of a saved row without a title. Access to it may have been
+/// withdrawn, so it says nothing about what the row was.
+const UNTITLED: &str = "Jellyfin title";
 
 #[derive(Clone)]
 pub(super) struct Pin {
@@ -39,10 +42,12 @@ impl Pin {
         if !source.valid() {
             return Err(Failure::InvalidRequest);
         }
-        Ok(PlaylistEntry {
-            label: self.title.clone(),
-            source,
-        })
+        let label = if self.title.trim().is_empty() {
+            UNTITLED.to_owned()
+        } else {
+            self.title.clone()
+        };
+        Ok(PlaylistEntry { label, source })
     }
 }
 
@@ -110,8 +115,23 @@ fn versions(row: &Value) -> Result<&[Value], Failure> {
         .ok_or(Failure::NoDirectPlay)
 }
 
+/// The reference of a row brought back from the last start that nobody
+/// authorized yet. Another profile's row refuses the whole save: a playlist
+/// with it would be hidden from this viewer and could never be prepared.
+fn unauthorized(location: &str, profile: &str) -> Result<Pin, Failure> {
+    if !super::is_resume_placeholder(location) {
+        return Err(Failure::InvalidRequest);
+    }
+    let (owner, item, edition) = super::resume_pin(location).ok_or(Failure::InvalidRequest)?;
+    if owner != profile {
+        return Err(Failure::OtherProfile);
+    }
+    Ok(Pin::new(item, &edition, ""))
+}
+
 /// Resolve pins for the actual edited album order, or the session's existing
-/// Jellyfin rows followed by the server's separate Play Next tail.
+/// Jellyfin rows followed by the server's separate Play Next tail. A row that
+/// is unavailable now keeps its place and its exact reference.
 pub(in crate::jellyfin) fn capture(
     client: &Jellyfin,
     server: &Arc<Server>,
@@ -161,11 +181,13 @@ pub(in crate::jellyfin) fn capture(
                 .and_then(|active| active.1.clone())
                 .or_else(|| {
                     ticket(&location)
-                        .filter(|t| t.state != State::Unavailable)
                         .filter(|t| t.server.ptr_eq(&Arc::downgrade(server)))
                         .map(|t| t.pin)
-                })
-                .ok_or(Failure::InvalidRequest)?;
+                });
+            let pin = match pin {
+                Some(pin) => pin,
+                None => unauthorized(&location, profile)?,
+            };
             entries.push(pin.entry(profile)?);
         }
         for entry in client.queue.entries() {

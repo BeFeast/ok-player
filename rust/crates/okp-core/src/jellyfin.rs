@@ -386,6 +386,9 @@ impl Jellyfin {
                 if matches!(error, Failure::SavedServerChanged) {
                     reply["serverChanged"] = Value::Bool(true);
                 }
+                if matches!(error, Failure::OtherProfile) {
+                    reply["otherProfile"] = Value::Bool(true);
+                }
                 reply
             }
         }

@@ -76,6 +76,7 @@ struct JellyfinReply: Decodable {
     var error: String?
     var expired: Bool?
     var serverChanged: Bool?
+    var otherProfile: Bool?
     var code, user: String?
     var server, credential: String?
     var quickConnectURL: URL?
@@ -2352,6 +2353,7 @@ extension JellyfinLibrary {
         guard epoch == account, !privateSession, !applyingVisibility else { throw CancellationError() }
         if reply.expired == true { expireSignIn() }
         try Task.checkCancellation()
+        if reply.otherProfile == true { throw SavedPlaylistQueue.Failure.otherProfile }
         guard reply.error == nil, reply.expired != true, pendingQueueChanges == 0,
               !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
         return reply
