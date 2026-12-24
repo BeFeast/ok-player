@@ -133,6 +133,35 @@ public sealed class JellyfinServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task Whoever_asks_for_the_saved_sign_in_while_it_is_on_its_way_gets_its_outcome(bool works) => Ui.RunAsync(async () =>
+    {
+        using var release = new ManualResetEventSlim();
+        _app.Store.Saved = Saved;
+        Core["restore"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return works ? """{"user":"Ada"}""" : FakeJellyfin.Error("No.");
+        };
+
+        var asked = new[] { Service.RestoreAsync(), Service.RestoreAsync() };
+        release.Set();
+        foreach (var one in asked)
+        {
+            if (works)
+                Assert.True(await one);
+            else
+                Assert.StartsWith("No.", (await Fails(() => one)).Message);
+        }
+        Assert.Single(Core.Requests("restore"));
+
+        // The next one asks anew.
+        Core["restore"] = _ => """{"user":"Ada"}""";
+        Assert.Equal(!works, await Service.RestoreAsync());
+    });
+
+    [Theory]
     [InlineData("", JellyfinFailureKind.Failed)]
     [InlineData(""","serverChanged":true""", JellyfinFailureKind.ServerChanged)]
     public async Task A_failed_restore_keeps_the_saved_sign_in(string more, JellyfinFailureKind kind)

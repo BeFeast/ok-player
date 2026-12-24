@@ -35,6 +35,7 @@ public sealed partial class JellyfinService(
 
     private volatile Session? _session;
     private bool _ready;
+    private Task<bool>? _restoring;
 
     /// <summary>The account or its libraries changed: everything listed before is void.</summary>
     public event Action? Changed;
@@ -85,16 +86,28 @@ public sealed partial class JellyfinService(
             await RememberAsync(session, remember);
     }
 
-    private Task<bool>? _restoring;
-
-    /// <summary>Use the saved sign-in. False when there is none, or in a private session. Home and the Jellyfin window
-    /// may both ask, and get the same answer.</summary>
-    public Task<bool> RestoreAsync() =>
-        _restoring is { IsCompleted: false } running ? running : (_restoring = RestoreSavedAsync());
+    /// <summary>Use the saved sign-in. False when there is none, or in a private session. Whoever asks while it is on its
+    /// way gets the same outcome.</summary>
+    public async Task<bool> RestoreAsync()
+    {
+        if (isPrivate())
+            return false;
+        if (_restoring is { } running)
+            return await running;
+        var restoring = _restoring = RestoreSavedAsync();
+        try
+        {
+            return await restoring;
+        }
+        finally
+        {
+            _restoring = null;
+        }
+    }
 
     private async Task<bool> RestoreSavedAsync()
     {
-        if (isPrivate() || _session is not null)
+        if (_session is not null)
             return false;
         if (await Task.Run(store.Load) is not { } saved || isPrivate() || _session is not null)
             return false;

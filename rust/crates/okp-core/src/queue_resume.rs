@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 const STATE: &str = "queue-resume.json";
+const JELLYFIN_STATE: &str = "queue-resume-jellyfin.json";
 const LOCAL_VERSION: u32 = 1;
 const MIXED_VERSION: u32 = 2;
 const NETWORK_VERSION: u32 = 3;
@@ -27,6 +28,17 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 // Same start-time range as url_start.
 const MAX_SECONDS: f64 = 10_000_000.0;
+
+/// Which document of a profile a queue is kept in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Slot {
+    /// The one every version reads, and takes away as it reads.
+    Shared,
+    /// A queue that stops in a Jellyfin title, left by a shell with an engine of
+    /// its own. Such a shell from before #1476 would take it from the shared
+    /// document and then drop it, so it never sees this one.
+    Jellyfin,
+}
 
 /// The working order, including duplicates and Play Next insertions.
 #[derive(Clone, Debug, PartialEq)]
@@ -812,13 +824,22 @@ impl ResumeQueue {
 
     /// Never silently drop an unsupported row or change a duplicate's index.
     pub fn capture(list: &Playlist, position: f64) -> Option<Self> {
-        if list.len() > MAX_ENTRIES {
-            return None;
-        }
-        let current = list.current()?;
-        if let PlaylistItem::Url(url) = current
+        if let PlaylistItem::Url(url) = list.current()?
             && jellyfin::is_unavailable_playlist_stream(url)
         {
+            return None;
+        }
+        Self::capture_rows(list, position)
+    }
+
+    /// The queue around a Jellyfin title that did not open: it still waits for
+    /// its account or its server. `position` is where it starts then.
+    pub fn capture_waiting(list: &Playlist, position: f64) -> Option<Self> {
+        Self::capture_rows(list, position).filter(Self::current_is_jellyfin)
+    }
+
+    fn capture_rows(list: &Playlist, position: f64) -> Option<Self> {
+        if list.len() > MAX_ENTRIES {
             return None;
         }
         let index = list.current_index()?;
@@ -1046,17 +1067,20 @@ impl ResumeQueue {
     }
 }
 
-fn state_path(config_dir: &Path) -> io::Result<PathBuf> {
+fn state_path(config_dir: &Path, slot: Slot) -> io::Result<PathBuf> {
     if !config_dir.is_absolute() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    Ok(config_dir.join(STATE))
+    Ok(config_dir.join(match slot {
+        Slot::Shared => STATE,
+        Slot::Jellyfin => JELLYFIN_STATE,
+    }))
 }
 
 /// A startup hint only. The worker still claims and validates the actual
 /// handoff. On an I/O error prefer to skip speculative network work.
 pub fn may_have_pending_queue(config_dir: &Path) -> bool {
-    state_path(config_dir)
+    state_path(config_dir, Slot::Shared)
         .and_then(|path| path.try_exists())
         .unwrap_or(true)
 }
@@ -1119,7 +1143,12 @@ pub fn keep(config_dir: &Path, queue: &ResumeQueue) -> io::Result<()> {
 }
 
 pub fn prepare(config_dir: &Path, queue: &ResumeQueue) -> io::Result<PreparedSave> {
-    let path = state_path(config_dir)?;
+    prepare_in(config_dir, Slot::Shared, queue)
+}
+
+/// [`prepare`] for one of the two documents.
+pub fn prepare_in(config_dir: &Path, slot: Slot, queue: &ResumeQueue) -> io::Result<PreparedSave> {
+    let path = state_path(config_dir, slot)?;
     // Windows paths lose `..` before they reach a queue.
     let queue = if cfg!(windows) {
         Cow::Borrowed(queue)
@@ -1166,7 +1195,12 @@ pub fn take(config_dir: &Path) -> io::Result<Option<ResumeQueue>> {
 pub struct PendingQueue(tempfile::TempPath);
 
 pub fn claim(config_dir: &Path) -> io::Result<Option<PendingQueue>> {
-    let path = state_path(config_dir)?;
+    claim_in(config_dir, Slot::Shared)
+}
+
+/// [`claim`] for one of the two documents.
+pub fn claim_in(config_dir: &Path, slot: Slot) -> io::Result<Option<PendingQueue>> {
+    let path = state_path(config_dir, slot)?;
     let mut tries = 0;
     loop {
         match path.symlink_metadata() {
@@ -1237,7 +1271,12 @@ fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
 
 /// Discard the pending queue, if any, without opening it.
 pub fn clear(config_dir: &Path) -> io::Result<()> {
-    let (path, mut tries) = (state_path(config_dir)?, 0);
+    clear_in(config_dir, Slot::Shared)
+}
+
+/// [`clear`] for one of the two documents.
+pub fn clear_in(config_dir: &Path, slot: Slot) -> io::Result<()> {
+    let (path, mut tries) = (state_path(config_dir, slot)?, 0);
     loop {
         match fs::remove_file(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),

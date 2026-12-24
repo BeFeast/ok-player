@@ -27,13 +27,15 @@ fn is_library_stream(item: &PlaylistItem) -> bool {
     matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
 }
 
+/// A row of a queue that came back from the last start and still waits for its account. It
+/// opens nothing and names nothing, so it outlives a sign-out.
+fn waits_for_account(item: &PlaylistItem) -> bool {
+    matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_resume_placeholder(url))
+}
+
 fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
-    let remote = is_library_stream;
-    let playing = state
-        .borrow()
-        .current_url
-        .as_deref()
-        .is_some_and(okp_core::jellyfin::is_direct_play);
+    let remote = |item: &PlaylistItem| is_library_stream(item) && !waits_for_account(item);
+    let playing = current_history_source(&state.borrow()).is_some_and(|item| remote(&item));
     if playing {
         if let Some(mpv) = state.borrow().mpv.as_ref() {
             let _ = mpv.stop();
@@ -144,6 +146,11 @@ pub(crate) fn start_lane(
         state_mut.playlist = previous;
         if let Some(outgoing) = outgoing {
             state_mut.playlist = outgoing.queue;
+            let front = state_mut.playlist.list().current().cloned();
+            drop(state_mut);
+            if let Some(row) = front.filter(waits_for_account) {
+                crate::queue_resume::wait_for_account(state, row, outgoing.position);
+            }
         }
     }
     loaded
@@ -164,7 +171,12 @@ pub(crate) enum LaneReturn {
 pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
     let film = parked_library_film(&state.borrow());
     let library = state.borrow().library.upgrade();
-    if let (Some(stream), Some(library)) = (film, library) {
+    // A film of a restored queue opens again under its own address, or waits as it did.
+    let asks = |stream: &String| {
+        !okp_core::jellyfin::is_saved_playlist_stream(stream)
+            && !okp_core::jellyfin::is_resume_placeholder(stream)
+    };
+    if let (Some(stream), Some(library)) = (film.filter(asks), library) {
         library.return_film(&stream);
         return LaneReturn::Opening;
     }
@@ -370,6 +382,15 @@ pub(crate) fn music_queue(state: &PlayerState) -> (Vec<PlaylistItem>, Option<usi
 }
 
 fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
+    let current = state.borrow().playlist.list().current().cloned();
+    if let Some(row) = current.filter(waits_for_account) {
+        if let Some(mpv) = state.borrow().mpv.as_ref() {
+            let _ = mpv.stop();
+        }
+        crate::playlist_ops::retire_loaded_media(state);
+        crate::queue_resume::wait_for_account(state, row, start);
+        return true;
+    }
     let open = {
         let mut state = state.borrow_mut();
         let Some(index) = state.playlist.list().current_index() else {
@@ -400,11 +421,19 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
         return None;
     }
     let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
-    let position = playback
-        .and_then(|playback| playback.time_pos)
-        .filter(|position| position.is_finite())
-        .unwrap_or(0.0)
-        .max(0.0);
+    // A film that waits for its account has a place, and the engine has nothing of it.
+    let waits = current_history_source(state).filter(waits_for_account);
+    let set_aside = waits.is_some();
+    let position = match waits {
+        Some(row) => state.queue_resume.place_of(&row),
+        None => playback.and_then(|playback| playback.time_pos),
+    }
+    .filter(|position| position.is_finite())
+    .unwrap_or(0.0)
+    .max(0.0);
+    if set_aside {
+        state.queue_resume.set_aside();
+    }
     let paused = playback.is_some_and(|playback| playback.paused);
     let title = display_title(&crate::nfo_title::current_media_title(state));
     let lane = state.lanes.active();

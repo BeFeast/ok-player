@@ -51,8 +51,7 @@ public sealed partial class PlayerView
         new JellyfinHistoryPlace( // next to history.json
             AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
     {
-        PlaylistInUse = () => new[] { _playlist, _lanes.Parked?.Queue }
-            .Any(queue => _jellyfin is { } jellyfin && queue?.Items.Any(jellyfin.OpensAgain) == true),
+        PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
     };
 
     private static JellyfinSessionFile NewJellyfinSessionFile() =>
@@ -135,6 +134,13 @@ public sealed partial class PlayerView
     {
         if (_jellyfinQueue.Opening == location)
             return; // on its way
+        if (_queueReturn.Knows(location))
+        {
+            if (!keepPage)
+                Choose();
+            _queueReturn.Open(location, keepPage);
+            return;
+        }
         string title = UpNext.TitleOf(location);
         int chosen = keepPage ? _opens.Choice : Choose(), open = _openGeneration;
         if (_jellyfin?.OpensAgain(location) != true) // else there is nothing to wait for

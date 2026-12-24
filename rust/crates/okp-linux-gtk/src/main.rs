@@ -401,6 +401,8 @@ struct PlayerState {
     playlist: SessionPlaylist,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
+    /// Up Next as it was when a private session began over a queue that waits for its account.
+    waiting_before_private: Option<Vec<PlaylistItem>>,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
     /// it, as it would have had the link opened it. Direct media URLs never enter (#849).
     replay_on_reach: HashSet<String>,
@@ -1659,7 +1661,9 @@ impl MediaStateOverlay {
             let source = retry_state.borrow().retry_load_source.clone();
             match source {
                 Some(network_media::LoadFailureSource::Url(url)) => {
-                    load_media_url(&retry_state, url)
+                    if !queue_resume::retry(&retry_state, &url) {
+                        load_media_url(&retry_state, url)
+                    }
                 }
                 Some(network_media::LoadFailureSource::Local(path)) => {
                     load_media_path(&retry_state, path)

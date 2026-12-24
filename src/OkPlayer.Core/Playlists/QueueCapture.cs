@@ -43,11 +43,11 @@ internal static class QueueCapture
 
         var streams = queue.Items.Select(item => item.Path)
             .Where(path => JellyfinPlayback.IsStream(path) && !JellyfinPlayback.IsSong(path)).Distinct().ToList();
-        var titles = await JellyfinEntriesAsync(streams, jellyfin);
+        var (titles, problems) = await JellyfinEntriesAsync(streams, jellyfin);
         var entries = new List<PlaylistEntry?>();
         var reasons = new string[queue.Items.Count];
         for (int i = 0; i < queue.Items.Count; i++)
-            entries.Add(EntryOf(queue.Items[i], i, titles, out reasons[i]));
+            entries.Add(EntryOf(queue.Items[i], i, titles, problems, out reasons[i]));
 
         // One entry the core does not take would make it refuse all of them.
         await DropRefusedAsync(entries, reasons, library, i => entries[i]! with { Label = PlainLabel(entries[i]!, i) });
@@ -64,12 +64,13 @@ internal static class QueueCapture
     }
 
     private static PlaylistEntry? EntryOf(
-        QueuedItem item, int index, IReadOnlyDictionary<string, PlaylistEntry> titles, out string reason)
+        QueuedItem item, int index, IReadOnlyDictionary<string, PlaylistEntry> titles,
+        IReadOnlyDictionary<string, string> problems, out string reason)
     {
         reason = Refused;
         if (JellyfinPlayback.IsStream(item.Path))
         {
-            reason = JellyfinPlayback.IsSong(item.Path) ? JellyfinSong : JellyfinGone;
+            reason = JellyfinPlayback.IsSong(item.Path) ? JellyfinSong : problems.GetValueOrDefault(item.Path, JellyfinGone);
             return titles.GetValueOrDefault(item.Path);
         }
         if (YouTubeLink.Classify(item.Path, out var video) is YouTubeLinkKind.Video)
@@ -126,15 +127,17 @@ internal static class QueueCapture
         }
     }
 
-    private static async Task<IReadOnlyDictionary<string, PlaylistEntry>> JellyfinEntriesAsync(
-        IReadOnlyList<string> streams, JellyfinService jellyfin)
+    /// <returns>The entries, and for the others the reason when the core named one.</returns>
+    private static async Task<(Dictionary<string, PlaylistEntry> Found, Dictionary<string, string> Problems)>
+        JellyfinEntriesAsync(IReadOnlyList<string> streams, JellyfinService jellyfin)
     {
         var found = new Dictionary<string, PlaylistEntry>();
+        var problems = new Dictionary<string, string>();
         if (streams.Count == 0 || await AskAsync(streams) || streams.Count == 1)
-            return found;
+            return (found, problems);
         foreach (string stream in streams) // the core answers for all or for none
             await AskAsync([stream]);
-        return found;
+        return (found, problems);
 
         async Task<bool> AskAsync(IReadOnlyList<string> some)
         {
@@ -147,6 +150,9 @@ internal static class QueueCapture
             }
             catch (Exception e) when (e is JellyfinException or OperationCanceledException)
             {
+                if (some.Count == 1 && e is JellyfinException { Kind: JellyfinFailureKind.Failed }
+                    && e.Message != JellyfinRequests.Refused)
+                    problems[some[0]] = e.Message; // a title of another account, for one
                 return false;
             }
         }

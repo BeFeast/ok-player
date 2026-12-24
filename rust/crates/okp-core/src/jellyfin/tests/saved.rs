@@ -166,7 +166,8 @@ fn missing_row_keeps_its_place_and_retries_only_the_visible_pinned_edition() {
     settings["show_adult"] = false.into();
     let profile = request(&mut client, settings)["playlistProfile"].clone();
     let absent = json!({"kind":"jellyfin","profile":profile,"item":missing,"edition":"cut"});
-    let present = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"original"});
+    let item = Uuid::parse_str(ID).unwrap();
+    let present = json!({"kind":"jellyfin","profile":profile,"item":item,"edition":"original"});
     let batch = request(
         &mut client,
         json!({"action":"prepareplaylist","sources":[absent,present,absent]}),
@@ -205,9 +206,16 @@ fn missing_row_keeps_its_place_and_retries_only_the_visible_pinned_edition() {
     assert!(DirectStream::open(streams[1].as_str().unwrap()).is_some());
     let capture = request(
         &mut client,
-        json!({"action":"captureplaylist","streams":[retry]}),
+        json!({"action":"captureplaylist","streams":streams}),
     );
-    assert!(capture["error"].is_string() && capture["playlistEntries"].is_null());
+    assert_eq!(
+        capture["playlistEntries"],
+        json!([
+            {"label":"Jellyfin title","source":absent},
+            {"label":"A Night at Sea","source":present},
+            {"label":"Jellyfin title","source":absent},
+        ])
+    );
     for reason in [
         "absent",
         "hidden",
@@ -303,6 +311,111 @@ fn an_edition_removed_after_play_turns_into_a_retry_row_instead_of_a_dead_end() 
     }
     assert!(log[6].line.contains("PlaybackInfo"));
     assert!(log[7].line.contains("mediaSourceId=original"));
+}
+
+#[test]
+fn a_queue_with_unavailable_rows_is_saved_whole_and_plays_again_later() {
+    use crate::playlist_library::{PlaylistContent, PlaylistEntry, PlaylistLibrary};
+    let dir = tempfile::tempdir().unwrap();
+    let (address, calls) = serve_with_headers(vec![
+        (200, account(), ""),
+        (200, page("original"), ""),
+        (200, playback_info("remastered"), ""), // the edition is gone after Play
+        (200, page("original"), ""),            // the saved copy is played later
+        (200, playback_info("original"), ""),
+        (206, vec![3], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let waiting = Uuid::from_u128(42);
+    let item = Uuid::parse_str(ID).unwrap();
+    let withdrawn = json!({"kind":"jellyfin","profile":profile,"item":item,"edition":"original"});
+    let unauthorized = json!({"kind":"jellyfin","profile":profile,"item":waiting,"edition":"cut"});
+    let batch = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[withdrawn]}),
+    );
+    request(
+        &mut client,
+        json!({"action":"activateplaylist","batch":batch["playlistBatch"]}),
+    );
+    let stream = batch["playlistStreams"][0].as_str().unwrap();
+    assert!(DirectStream::open(stream).is_none());
+    // A row of the last start that nobody authorized yet.
+    let resumed = resume_placeholder(profile.as_str().unwrap(), waiting, "cut");
+    let capture = request(
+        &mut client,
+        json!({"action":"captureplaylist","streams":[resumed, stream, resumed]}),
+    );
+    let entries: Vec<PlaylistEntry> =
+        serde_json::from_value(capture["playlistEntries"].clone()).unwrap();
+    let library = PlaylistLibrary::new(&dir.path().join("library")).unwrap();
+    library.save_snapshot("Evening", &entries).unwrap();
+    let saved = library.list().unwrap();
+    let PlaylistContent::Snapshot { entries } = &saved[0].content else {
+        panic!("not a copy");
+    };
+    let sources: Vec<_> = entries.iter().map(|entry| &entry.source).collect();
+    assert_eq!(
+        json!(sources),
+        json!([unauthorized, withdrawn, unauthorized])
+    );
+    // The title may no longer be visible to the account, so it is not kept.
+    assert!(entries.iter().all(|entry| entry.label == "Jellyfin title"));
+    let file = std::fs::read_to_string(dir.path().join("library/playlists.json")).unwrap();
+    for private in [
+        "okpjellyfin:",
+        "private-token",
+        "secret-path",
+        address.as_str(),
+    ] {
+        assert!(!file.contains(private));
+    }
+    let later = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":sources}),
+    );
+    let streams = later["playlistStreams"].as_array().unwrap();
+    assert_eq!(streams.len(), 3);
+    assert!(is_unavailable_playlist_stream(streams[0].as_str().unwrap()));
+    let back = streams[1].as_str().unwrap();
+    assert_eq!(direct_play_title(back).as_deref(), Some("A Night at Sea"));
+    assert!(DirectStream::open(back).is_some());
+    assert_eq!(calls.join().unwrap().len(), 6);
+}
+
+#[test]
+fn a_row_of_another_profile_refuses_the_save_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, calls) = serve(vec![(200, account())]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let item = Uuid::from_u128(42);
+    let own = resume_placeholder(profile.as_str().unwrap(), item, "cut");
+    let foreign = resume_placeholder(&"f".repeat(64), item, "cut");
+    let refused = request(
+        &mut client,
+        json!({"action":"captureplaylist","streams":[own, foreign]}),
+    );
+    assert_eq!(refused["otherProfile"], true);
+    assert!(refused["playlistEntries"].is_null());
+    let reason = refused["error"].as_str().unwrap();
+    assert!(reason.contains("another Jellyfin account"));
+    // Without that row the same queue can be saved.
+    let kept = request(
+        &mut client,
+        json!({"action":"captureplaylist","streams":[own]}),
+    );
+    assert_eq!(kept["playlistEntries"][0]["source"]["profile"], profile);
+    // A row nobody knows is not blamed on another account.
+    let unknown = request(
+        &mut client,
+        json!({"action":"captureplaylist","streams":["okpjellyfin://fake/Unavailable"]}),
+    );
+    assert!(unknown["error"].is_string() && unknown["otherProfile"].is_null());
+    assert_eq!(calls.join().unwrap().len(), 1);
 }
 
 #[test]

@@ -876,7 +876,7 @@ fn load_media_url_source(
     playlist_request_id: Option<u64>,
 ) -> bool {
     let url = &split.url;
-    if !is_playable_playlist_url(url) {
+    if !is_playable_playlist_url(url) || crate::queue_resume::opens_later(state, url) {
         return false;
     }
     let source = PlaylistItem::Url(url.clone());
