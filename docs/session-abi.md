@@ -824,6 +824,8 @@ The call may come before or after `restore_queue`:
   stays for a later launch until something else plays.
 
 The bounded `queue-resume.json` document lives in the configuration directory.
+Local files are stored without `..`: the save names each one by the folder it
+really leads to, and a document that contains `..` is dropped when it is read.
 Local-only queues keep the v1 format. A v2 queue can also contain public
 YouTube video pages before or after the current **local file**. In the
 `paths` array, local paths stay strings and each video is a single
