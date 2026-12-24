@@ -133,6 +133,21 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AKeptPlace_GoesWhenTheViewerIsInTheFinalStretch()
+    {
+        Seed();
+        var h = New();
+        h.Opened(Film, byViewer: true);
+        h.KeepPlace();
+        h.Record(Film, 0, 6000); // back at the start, which is not the end
+        Assert.Equal(3000, h.KeptPlace);
+
+        h.Record(Film, 0, 6000, atEnd: true);
+        Assert.Null(h.KeptPlace);
+        Assert.Equal((0, false), (New().Get(Film)!.Position, New().Get(Film)!.Finished));
+    }
+
+    [Fact]
     public void AKeptPlace_StaysWhileTheFilmWaitsForTheMusic()
     {
         Seed();

@@ -1380,9 +1380,10 @@ public sealed partial class PlayerView : UserControl
             // Independently, parking the stored position at 0 once the playhead is in the final stretch keeps
             // resume/continue-watching clean. "Final stretch" = the last 30s, but never more than the final 5%.
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
-            double position = (_reachedEnd || Vm.Position >= completeAt) ? 0 : Vm.Position;
+            bool atEnd = _reachedEnd || Vm.Position >= completeAt;
+            double position = atEnd ? 0 : Vm.Position;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
-            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title);
+            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title, atEnd);
         }
     }
 

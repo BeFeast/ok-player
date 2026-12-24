@@ -438,8 +438,9 @@ public sealed class HistoryService
     /// a record made before a track was picked — never clears a previously remembered one). See
     /// <see cref="FileRecord.SubtitleId"/> for the value convention.</summary>
     /// <param name="title">The name of a YouTube video, when it is known. A file is named after itself.</param>
+    /// <param name="atEnd">The viewer is in the final stretch, so <paramref name="position"/> is the start again.</param>
     public void Record(string path, double position, double duration, bool finished = false,
-                       int? subtitleId = null, int? audioId = null, string? title = null)
+                       int? subtitleId = null, int? audioId = null, string? title = null, bool atEnd = false)
     {
         if (!Records(path))
             return;
@@ -447,7 +448,7 @@ public sealed class HistoryService
         {
             FileRecord r = GetOrCreate(path);
             string key = Key(path);
-            if (finished || position >= r.Position)
+            if (finished || atEnd || position >= r.Position)
                 _kept.Remove(key);
             if (!_kept.Contains(key) && !(_foundPlaying && MediaPathComparer.Instance.Equals(_playing, key)))
                 (r.Position, r.Finished) = (position, finished);
