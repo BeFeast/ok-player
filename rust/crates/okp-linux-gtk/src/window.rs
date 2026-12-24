@@ -4056,9 +4056,8 @@ pub(crate) fn build_empty_surface(
     {
         let url_parent = window.clone();
         let url_state = Rc::clone(&state);
-        let url_toast = Rc::clone(&status_toast);
         top_bar.more.open_url.connect_clicked(move |_| {
-            open_url_dialog(&url_parent, Rc::clone(&url_state), Rc::clone(&url_toast));
+            open_url_dialog(&url_parent, Rc::clone(&url_state));
         });
     }
     {
