@@ -105,6 +105,10 @@ jobs:
           - { name: history, scenarios: "'show-in-history', 'second-start', 'lyrics'" }
           - { name: filters, scenarios: "'history-filters', 'history-trash'" }
           - { name: engine, scenarios: "'no-engine', 'music-menu', 'stays-open'" }
+          - { name: playlists, scenarios: "'playlists-empty', 'playlists'" }
+          - { name: playlists-change, scenarios: "'playlists-change', 'playlists-link'" }
+          - { name: playlists-look, scenarios: "'playlists-look'" }
+          - { name: questions, scenarios: "'questions'" }
           - { name: accents, scenarios: "'accents'" }
           - { name: captions, scenarios: "'captions', 'jellyfin-form'" }
           - { name: contrast, scenarios: "'settings-contrast', 'high-contrast'" }

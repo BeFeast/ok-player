@@ -331,14 +331,20 @@ function Wait-Focus([string]$Name, [double]$Seconds = 5) {
   catch { $focus = Get-Focus; throw "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on '$Name'." }
 }
 
-$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23 }
-$Extended = 0x5D, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23
+$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23; F2 = 0x71; Del = 0x2E }
+$Extended = 0x5D, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23, 0x2E
 function Send-Key([string]$Chord) {
   $keys = @($Chord -split '\+' | ForEach-Object { $Codes.ContainsKey($_) ? $Codes[$_] : [int][char]$_.ToUpperInvariant() })
   foreach ($key in $keys) { [Desk]::Key($key, $false, $key -in $Extended) }
   [array]::Reverse($keys)
   foreach ($key in $keys) { [Desk]::Key($key, $true, $key -in $Extended) }
   Start-Sleep -Milliseconds 200
+}
+
+# Small letters, digits and spaces, as a viewer types them.
+function Send-Text([string]$Text) {
+  foreach ($letter in $Text.ToUpperInvariant().ToCharArray()) { [Desk]::Key([int]$letter, $false, $false); [Desk]::Key([int]$letter, $true, $false); Start-Sleep -Milliseconds 25 }
+  Start-Sleep -Milliseconds 500
 }
 
 function Open-ByRightClick($Element) {
@@ -540,8 +546,30 @@ function New-Media {
 
 function Get-FilmPath([string]$Name) { Join-Path $Media "Films\$Name.mkv" }
 
+$ListUrl = 'https://www.youtube.com/playlist?list=PLokplayertst0001'
+$LongName = 'Everything we wanted to watch together before the summer ends, in the order we agreed on'
+
+# Files with one that is gone, sources that are mixed, a YouTube page, a long name, and titles of a Jellyfin account that
+# is not signed in.
+function New-Playlists {
+  $file = { param($Name) @{ label = $Name; source = @{ kind = 'local'; path = (Get-FilmPath $Name) } } }
+  $video = @{ label = 'A walk by the sea'; source = @{ kind = 'youtube'; url = $OnlineUrl } }
+  $title = @{ label = 'A title of somebody else'; source = @{ kind = 'jellyfin'; profile = 'ab' * 32; item = [guid]::NewGuid().ToString(); edition = '0123456789abcdef0123456789abcdef' } }
+  $copy = { param($Name, $Entries) @{ id = [guid]::NewGuid().ToString(); label = $Name; content = @{ kind = 'snapshot'; entries = @($Entries) } } }
+  $saved = @(
+    & $copy 'Friday films' @((& $file $Films[4]), (& $file 'Moved Away'), (& $file $Films[5]))
+    & $copy 'Mixed evening' @((& $file $Films[6]), $video)
+    & $copy $LongName @($Films | ForEach-Object { & $file $_ })
+    @{ id = [guid]::NewGuid().ToString(); label = 'From the author'; content = @{ kind = 'original'; url = $ListUrl } }
+    & $copy 'Hidden from others' @($title)
+  )
+  @{ version = 1; playlists = $saved } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Profiles 'playlists.json')
+}
+
+function Read-Playlists { @((Get-Content (Join-Path $Profiles 'playlists.json') -Raw | ConvertFrom-Json).playlists | ForEach-Object { $_.label }) }
+
 # The newest is the first film; then the online video; then the other films. Its last entry is a file that is gone.
-function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '') {
+function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '', [switch]$Playlists) {
   Stop-Player
   foreach ($folder in $Profiles, $LocalData) { if (Test-Path $folder) { Remove-Item $folder -Recurse -Force } }
   $posters = New-Item -ItemType Directory -Force (Join-Path $Profiles 'posters')
@@ -549,6 +577,7 @@ function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keyb
   if ($Keybindings) { $settings.advanced = @{ keybindings = $Keybindings } }
   $settings | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'settings.json')
   @{ folders = @(Join-Path $Media 'Music') } | ConvertTo-Json | Set-Content (Join-Path $Profiles 'music-folders.json')
+  if ($Playlists) { New-Playlists }
   if ($NoHistory) { return }
 
   $history = [ordered]@{}
@@ -571,11 +600,32 @@ function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keyb
 
 function Read-History { Get-Content (Join-Path $Profiles 'history.json') -Raw | ConvertFrom-Json -AsHashtable }
 
+# --- the Playlists window ----------------------------------------------------------------------------------------
+function Open-Playlists {
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  Open-ByRightClick (Find 'Pick up where you left off*' 'Text' $MainWindow)
+  Press (Find 'Playlists…' 'MenuItem')
+  Wait-Window 'Playlists'
+}
+
+function Select-Playlist([string]$Name, [IntPtr]$Window) {
+  (Find "$Name, *" 'ListItem' $Window).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  Wait-For "the tracks of '$Name'" { Find-All 'Playlist options' 'Button' $Window | Select-Object -First 1 } 5 | Out-Null
+  Start-Sleep -Milliseconds 500
+}
+
+function Get-Rows([string]$List, [IntPtr]$Window) {
+  $condition = [System.Windows.Automation.PropertyCondition]::new($ByType, [System.Windows.Automation.ControlType]::ListItem)
+  @((Find-Id $List $Window).FindAll($Descendants, $condition) | ForEach-Object { $_.Current.Name })
+}
+
 # --- the run ---------------------------------------------------------------------------------------------------
 Write-Line "Windows $([Environment]::OSVersion.Version), app $((Get-Item $App).VersionInfo.ProductVersion)"
 Write-Line "Screen: $([Desk]::Resolution(1920, 1080)); now $([System.Windows.Forms.SystemInformation]::VirtualScreen)"
 # Nothing the player does here may reach a server.
-New-NetFirewallRule -DisplayName 'OK Player UI check' -Direction Outbound -Program $App -Action Block | Out-Null
+foreach ($program in 'OkPlayer.exe', 'yt-dlp.exe', 'deno.exe', 'ffmpeg.exe') {
+  New-NetFirewallRule -DisplayName "OK Player UI check, $program" -Direction Outbound -Program (Join-Path (Split-Path $App) $program) -Action Block | Out-Null
+}
 New-Media
 $FilmMenu = 'Resume', 'Play from start', 'Show in History', 'Remove from history'
 $OnlineMenu = 'Resume', 'Play from start', 'Save Video…', 'Show in History', 'Remove from history'
@@ -683,6 +733,33 @@ Scenario 'home-menu' {
     Assert-Menu $OnlineMenu
     Save-Picture 'online video by right-click'
     Close-Menu
+  }
+  Step 'Home and History have the same time left for a film' {
+    $left = {
+      param($Names)
+      $texts = @(Find-All '' 'Text' $MainWindow | ForEach-Object { $_.Current.Name })
+      foreach ($name in $Names) {
+        $at = [array]::IndexOf($texts, $name)
+        # History has the time after the name, a card of Home before it.
+        $found = $texts[[Math]::Max(0, $at - 1)..($at + 4)] | Where-Object { $_ -match ' left$' } | Select-Object -First 1
+        "$name $found"
+      }
+    }
+    $names = @($Films[0], 'A walk by the sea', $Films[1], $Films[2])
+    $onHome = @((& $left @($Films[0]))) + @(foreach ($name in $names | Select-Object -Skip 1) { (Find "$name, *" 'Button').Current.Name -replace ',' })
+    Press (Find 'History' 'Button')
+    Find "More, $($Films[0])" 'Button' | Out-Null
+    $list = @(foreach ($name in $names) {
+        $all = @(Find-All '' 'Text' $MainWindow | ForEach-Object { $_.Current.Name })
+        $at = [array]::IndexOf($all, $name)
+        "$name $($all[$at..($at + 4)] | Where-Object { $_ -match ' left$' } | Select-Object -First 1)"
+      })
+    Save-Picture 'the time left in History'
+    Press (Find 'Home' 'Button')
+    Find '+* more' 'Button' | Out-Null
+    Write-Line "  Home: $($onHome -join '; ')"
+    Write-Line "  History: $($list -join '; ')"
+    Assert (($onHome -join '|') -eq ($list -join '|')) "Home: $($onHome -join '; '). History: $($list -join '; ')."
   }
   Step 'the list behind "+N more" opens' {
     Press (Find '+* more' 'Button')
@@ -867,6 +944,21 @@ Scenario 'history-filters' {
     Save-Picture 'search by the path'
     Assert (-not (Test-Shown 'More, A walk by the sea' 'Button')) 'The online video is not in that folder.'
   }
+  Step 'the search has one cross, with the focus and without it' {
+    Set-Search 'film'
+    $box = Find-Id 'SearchBox' $MainWindow
+    $box.SetFocus()
+    Start-Sleep -Milliseconds 500
+    Save-Picture 'search with the focus'
+    Save-Tree 'search with the focus'
+    Assert (-not (Test-Shown 'Clear search' 'Button')) 'The button of the page stands beside the one of the text box.'
+    (Find 'Show all' 'Button').SetFocus()
+    Find 'Clear search' 'Button' -Seconds 3 | Out-Null
+    Save-Picture 'search without the focus'
+    Press (Find 'Clear search' 'Button')
+    Wait-For 'the search to be empty' { -not (Test-Shown 'Clear search' 'Button') } 3 | Out-Null
+    Find "More, $($Films[3])" 'Button' | Out-Null
+  }
   Step 'a search without results can be cleared, under a filter as well' {
     Press (Find 'Show finished' 'Button')
     Set-Search 'nothing like this'
@@ -949,12 +1041,40 @@ Scenario 'history-trash' {
     Find 'Moved to Trash and removed from history' 'Text' | Out-Null
     Save-Picture 'after Move to Trash'
     Wait-Gone "More, $name" 'Button'
-    $focus = Get-Focus
-    Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')' afterwards"
+    Wait-Focus "More, $($Films[2])"
     Assert (-not (Test-Path $film)) 'The film is still in its folder.'
     Assert (Test-Path $beside) 'The subtitles beside it are gone.'
     Wait-For 'the entry to leave history.json' { -not (Read-History).ContainsKey($film) } 5 | Out-Null
   }
+  foreach ($layout in 'list', 'grid') {
+    Step "Move to Trash and Remove from history give the focus to the next entry, as a $layout" {
+      Set-Size $MainWindow 1440 760
+      Press (Find "Show as $layout" 'Button')
+      Start-Sleep -Milliseconds 600
+      $first = $layout -eq 'list' ? 4 : 7
+      $name = $Films[$first] # the question asks about it
+      & $ask
+      Press (Find 'Move to Trash' 'Button')
+      Wait-Gone "More, $name" 'Button'
+      Save-Picture "the focus after Move to Trash as a $layout"
+      Wait-Focus "More, $($Films[$first + 1])"
+      Send-Key 'Enter'
+      Press (Find 'Remove from history' 'MenuItem')
+      Wait-Gone "More, $($Films[$first + 1])" 'Button'
+      Save-Picture "the focus after Remove as a $layout"
+      Wait-Focus "More, $($Films[$first + 2])"
+    }
+  }
+  Step 'the last entry goes: the one before it gets the focus' {
+    Press (Find 'Show as list' 'Button')
+    $rows = @(Find-All 'More, *' 'Button' $MainWindow)
+    $rows[-1].SetFocus()
+    $before = $rows[-2].Current.Name
+    Press $rows[-1]
+    Press (Find 'Remove from history' 'MenuItem')
+    Wait-Focus $before
+  }
+  $name = $Films[1]
   Step 'the film can be restored from the Recycle Bin' {
     $folder = Split-Path $film
     $item = (New-Object -ComObject Shell.Application).NameSpace(10).Items() | Where-Object {
@@ -1154,19 +1274,51 @@ Scenario 'music-menu' {
 
 # What the viewer sees on a machine where the engine cannot start.
 Scenario 'no-engine' {
-  New-Profile
+  New-Profile -Playlists
   Start-Player
   $engine = Get-Engine
   if ($engine -eq 'ready') { Skip 'a player without its engine' 'The engine has started here.'; return }
   Write-Line "  $engine"
   $notice = "This machine's graphics driver*"
+  $elsewhere = 'Nothing can play on this machine. The main window of OK Player says why.'
   $close = { # not the button of the window, which is above it
     if (-not (Test-Shown $notice 'Text')) { return }
     Press (Find-All 'Close' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
     Wait-Gone $notice 'Text'
   }
   Step 'Home says why nothing plays' { Find $notice 'Text' | Out-Null; Save-Picture 'the notice' }
-  Step 'the notice can be closed, and playing from Home brings it back' {
+  foreach ($width in 1440, 760) {
+    Step "the notice stands above Home and covers nothing, at a width of $width" {
+      Set-Size $MainWindow $width 760
+      Save-Picture "the notice $width"
+      $box = (Find-Id 'EngineNotice' $MainWindow).Current.BoundingRectangle
+      $top = (Find-All 'Home' 'Text' $MainWindow | Select-Object -First 1).Current.BoundingRectangle.Y
+      $text = (Find $notice 'Text').Current.BoundingRectangle
+      Write-Line "  the notice ends at $($box.Bottom), its text is $($text.Height) high, Home begins at $top"
+      Assert ($box.Bottom -le $top) 'It covers the title of Home.'
+      Assert ($text.Bottom -le $box.Bottom) 'Its text is cut off.'
+    }
+  }
+  Step 'a short message appears below the notice' {
+    Set-Size $MainWindow 760 760
+    Open-ByRightClick (Find "$($Films[1])*" 'Button')
+    Remove-ByMenu
+    $toast = Wait-For 'the message' { Find-All '*emoved*' 'Text' $MainWindow | Select-Object -First 1 } 4
+    $box = (Find-Id 'EngineNotice' $MainWindow).Current.BoundingRectangle
+    Save-Picture 'a message below the notice'
+    Assert ($toast.Current.BoundingRectangle.Y -ge $box.Bottom) "The message is at $($toast.Current.BoundingRectangle.Y) and the notice ends at $($box.Bottom)."
+  }
+  Step 'Home moves up when the notice is closed' {
+    Set-Size $MainWindow 1440 760
+    $before = (Find-All 'Home' 'Text' $MainWindow | Select-Object -First 1).Current.BoundingRectangle.Y
+    & $close
+    Start-Sleep -Milliseconds 500
+    Save-Picture 'Home without the notice'
+    $after = (Find-All 'Home' 'Text' $MainWindow | Select-Object -First 1).Current.BoundingRectangle.Y
+    Write-Line "  Home began at $before and begins at $after"
+    Assert ($after -lt $before - 40) 'An empty place is left.'
+  }
+  Step 'playing from Home brings the notice back' {
     & $close
     Press (Find "Resume, $($Films[0])" 'Button')
     Find $notice 'Text' -Seconds 5 | Out-Null
@@ -1190,9 +1342,21 @@ Scenario 'no-engine' {
     Press (Find 'Play First Light' 'Button' $music)
     Start-Sleep -Seconds 1
     Save-Picture 'Play in Music' -Screen
-    $said = Find-All '' 'Text' $music | Where-Object { $_.Current.Name -match 'play|engine' -and $_.Current.Name -notmatch '^Play' }
-    Close-Window $music
-    Assert $said 'The Music window says nothing.'
+    try { Find $elsewhere 'Text' $music -Seconds 3 | Out-Null } finally { Close-Window $music }
+  }
+  Step 'a playlist of the Playlists window says it too, by Play and by Enter' {
+    $lists = Open-Playlists
+    Select-Playlist 'Friday films' $lists
+    Press (Find 'Play this playlist' 'Button' $lists)
+    try {
+      Find $elsewhere 'Text' $lists -Seconds 3 | Out-Null
+      Save-Picture 'Play in Playlists' $lists
+      Start-Sleep -Seconds 5
+      Assert (-not (Test-Shown $elsewhere 'Text' $lists)) 'The message stays.'
+      (Find 'Friday films, *' 'ListItem' $lists).SetFocus()
+      Send-Key 'Enter'
+      Find $elsewhere 'Text' $lists -Seconds 3 | Out-Null
+    } finally { Close-Window $lists }
   }
   Step 'a film opened from Explorer says it too' {
     [Desk]::SetForegroundWindow($MainWindow) | Out-Null
@@ -1211,6 +1375,356 @@ Scenario 'no-engine' {
     Set-Size $MainWindow 760 700
     Save-Picture 'started by a film 760x700'
   }
+}
+
+$NoNote = '1 playlist with Jellyfin titles is hidden. Sign in to Jellyfin to see it.'
+
+Scenario 'playlists-empty' {
+  New-Profile
+  Start-Player
+  $window = Open-Playlists
+  Step 'an empty window says how to begin' {
+    Find 'No saved playlists' 'Text' $window | Out-Null
+    Find 'Save the current queue, or add a playlist from YouTube.' 'Text' $window | Out-Null
+    Assert (-not (Test-Shown 'Search playlists and tracks' '' $window)) 'There is a search with nothing to search.'
+    Save-Picture 'no playlists' $window
+    Save-Tree 'no playlists'
+    Write-Nameless 'Playlists, empty' $window
+  }
+  Step 'Save queue without a queue says why it cannot' {
+    Press (Find 'Save the current queue as a playlist' 'Button' $window)
+    Find 'Open something in the player, then try again.' 'Text' $window | Out-Null
+    Save-Picture 'Save queue without a queue' $window
+  }
+  Step 'the empty window in a narrow size' { Set-Size $window 760 700; Save-Picture 'no playlists 760x700' $window }
+  Step 'the menu opens the same window again' {
+    $again = Open-Playlists
+    Assert ($again -eq $window) 'It is another window.'
+  }
+  if ((Get-Engine) -ne 'ready') {
+    Skip 'Save queue asks for a name' 'There is a queue only when something plays.'
+    Skip 'Replace with current queue' 'There is a queue only when something plays.'
+    Skip 'Playlists in the menu of the control bar' 'The control bar is there only when something plays.'
+  }
+}
+
+Scenario 'playlists' {
+  New-Profile -Playlists
+  Start-Player
+  $window = Open-Playlists
+  Step 'the playlists are listed, and those of another account are not named' {
+    Find 'Friday films, *' 'ListItem' $window | Out-Null
+    Save-Picture 'the playlists' $window
+    Save-Tree 'the playlists'
+    Write-Line "  $((Get-Rows 'PlaylistList' $window) -join ' | ')"
+    Find $NoNote 'Text' $window | Out-Null
+    Assert (@(Get-Rows 'PlaylistList' $window).Count -eq 4) 'There are not four playlists.'
+    Assert (-not (Test-Shown '*Hidden from others*' '' $window)) 'It is named.'
+    Write-Nameless 'Playlists' $window
+  }
+  Step 'a playlist shows its tracks, and which file is gone' {
+    Select-Playlist 'Friday films' $window
+    Find 'File not found' 'Text' $window | Out-Null
+    $rows = Get-Rows 'EntryList' $window
+    Write-Line "  $($rows -join ' | ')"
+    Save-Picture 'a playlist' $window
+    Save-Tree 'a playlist'
+    Assert (($rows -join '|') -eq "$($Films[4]), This PC|Moved Away, This PC, File not found|$($Films[5]), This PC") "The tracks are called '$($rows -join '|')'."
+    Write-Nameless 'Playlists, a playlist' $window
+  }
+  Step 'playing the file that is gone says so' {
+    Press (Find 'Play from Moved Away' 'Button' $window)
+    Find '*Moved Away*cannot be opened*' 'Text' $window | Out-Null
+    Save-Picture 'a track that is gone' $window
+  }
+  Step 'Enter on a track plays from there' {
+    (Find "$($Films[5]), This PC" 'ListItem' $window).SetFocus()
+    Send-Key 'Enter'
+    # Without an engine the window answers with why nothing plays; with one the film is open.
+    if ((Get-Engine) -ne 'ready') { Find 'Nothing can play on this machine.*' 'Text' $window -Seconds 4 | Out-Null }
+    Save-Picture 'Enter on a track' $window
+  }
+  Step 'Enter on a track that is gone says so' {
+    (Find 'Moved Away, *' 'ListItem' $window).SetFocus()
+    Send-Key 'Enter'
+    Find '*Moved Away*cannot be opened*' 'Text' $window | Out-Null
+  }
+  Step 'the options of a playlist' {
+    Press (Find 'Playlist options' 'Button' $window)
+    Assert-Menu @('Replace with current queue…', 'Rename…', 'Remove…')
+    Save-Picture 'the options' $window
+    Close-Menu
+  }
+  Step 'the search finds a playlist by a track' {
+    (Find 'Mixed evening, *' 'ListItem' $window).SetFocus()
+    Send-Key 'Ctrl+F'
+    Send-Text 'walk by'
+    Wait-For 'one playlist' { @(Get-Rows 'PlaylistList' $window).Count -eq 1 } 5 | Out-Null
+    Save-Picture 'the search' $window
+    Find 'Mixed evening, *' 'ListItem' $window | Out-Null
+  }
+  Step 'a search without results says so, and an empty one lists all' {
+    Send-Text 'zzz'
+    Find 'No matching playlists' 'Text' $window | Out-Null
+    Save-Picture 'no matching playlists' $window
+    Send-Key 'Ctrl+A'
+    Send-Key 'Del'
+    Wait-For 'all four playlists' { @(Get-Rows 'PlaylistList' $window).Count -eq 4 } 5 | Out-Null
+  }
+  Step 'a playlist of YouTube that cannot be read says why' {
+    Select-Playlist 'From the author' $window
+    Save-Picture 'reading a YouTube playlist' $window
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $said = Wait-For 'the outcome' { Find-All 'Could not read this playlist*' 'Text' $window | Select-Object -First 1 } 90
+    Write-Line "  after $([int]$watch.Elapsed.TotalSeconds) s: $($said.Current.Name)"
+    Save-Picture 'a YouTube playlist without a network' $window
+    Save-Tree 'a YouTube playlist without a network'
+  }
+}
+
+Scenario 'playlists-change' {
+  New-Profile -Playlists
+  Start-Player
+  $window = Open-Playlists
+  $row = { param($Name) $item = Find "$Name, *" 'ListItem' $window; $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); $item.SetFocus() }
+  Step 'F2 asks for a name, and Enter saves it' {
+    & $row 'Friday films'
+    Send-Key 'F2'
+    Find 'Rename playlist' '' $window | Out-Null
+    Wait-Focus 'Playlist name'
+    Save-Picture 'Rename' $window
+    Save-Tree 'Rename'
+    Send-Text 'saturday films'
+    Send-Key 'Enter'
+    Find 'saturday films, *' 'ListItem' $window | Out-Null
+    Find 'Renamed' 'Text' $window | Out-Null
+    Save-Picture 'after Rename' $window
+    Assert ('saturday films' -in (Read-Playlists)) "The file has '$((Read-Playlists) -join ', ')'."
+    Wait-Focus 'saturday films, *'
+  }
+  Step 'a name cannot be empty' {
+    & $row 'saturday films'
+    Send-Key 'F2'
+    Wait-Focus 'Playlist name'
+    Send-Key 'Ctrl+A'; Send-Key 'Del'
+    Assert (-not (Find 'Rename' 'Button' $window).Current.IsEnabled) 'It can be saved.'
+    Save-Picture 'an empty name' $window
+    Send-Key 'Esc'
+    Wait-Gone 'Rename playlist' ''
+    Wait-Focus 'saturday films, *'
+  }
+  Step 'Del asks first, and Enter means Cancel' {
+    & $row 'saturday films'
+    Send-Key 'Del'
+    Find 'Remove playlist from your library?' '' $window | Out-Null
+    Wait-Focus 'Cancel'
+    Save-Picture 'Remove' $window
+    Send-Key 'Enter'
+    Wait-Gone 'Remove playlist from your library?' ''
+    Assert ('saturday films' -in (Read-Playlists)) 'It was removed.'
+  }
+  Step 'Remove takes the playlist away and leaves the films' {
+    & $row 'Mixed evening'
+    Send-Key 'Del'
+    Press (Find 'Remove' 'Button' $window)
+    Wait-Gone 'Mixed evening, *' 'ListItem'
+    Start-Sleep -Milliseconds 500
+    Save-Picture 'after Remove' $window
+    Assert ('Mixed evening' -notin (Read-Playlists)) 'It is still in the file.'
+    Assert ('Hidden from others' -in (Read-Playlists)) 'The hidden playlist is lost.'
+    Assert (Test-Path (Get-FilmPath $Films[6])) 'A film was deleted.'
+    $focus = Get-Focus
+    Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')' ($($focus ? $focus.Current.ControlType.ProgrammaticName : ''))"
+    Assert ($focus -and $focus.Current.Name -like "$LongName, *") "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on the next playlist."
+  }
+  Step 'Rename from the menu works as F2' {
+    Select-Playlist 'From the author' $window
+    Press (Find 'Playlist options' 'Button' $window)
+    Press (Find 'Rename…' 'MenuItem')
+    Wait-Focus 'Playlist name'
+    Send-Key 'Esc'
+    Wait-Gone 'Rename playlist' ''
+  }
+  Step 'a private session hides the playlists, and its end brings them back' {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    $private = { Open-ByRightClick (Find 'Pick up where you left off*' 'Text' $MainWindow); $item = Wait-For 'Private session' { Find-All 'Private session' '' | Select-Object -First 1 }
+      $item.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle(); Start-Sleep -Seconds 1 }
+    & $private
+    [Desk]::SetForegroundWindow($window) | Out-Null
+    Find 'Playlists are hidden' 'Text' $window | Out-Null
+    Save-Picture 'a private session' $window
+    Save-Tree 'a private session'
+    foreach ($name in 'saturday films*', "$LongName*", 'From the author*', $NoNote, 'Save the current queue as a playlist') { Assert (-not (Test-Shown $name '' $window)) "'$name' is shown." }
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    & $private
+    Find 'saturday films, *' 'ListItem' $window | Out-Null
+  }
+  Step 'a private session closes a question that names a playlist' {
+    [Desk]::SetForegroundWindow($window) | Out-Null
+    & $row 'saturday films'
+    Send-Key 'Del'
+    Find 'Remove playlist from your library?' '' $window | Out-Null
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    & $private
+    Assert (-not (Test-Shown '*saturday films*' '' $window)) 'The name is still on the screen.'
+    Save-Picture 'a question and a private session' $window
+  }
+}
+
+Scenario 'playlists-link' {
+  New-Profile -Playlists
+  Start-Player
+  $window = Open-Playlists
+  $address = { Wait-For 'the field for the link' { Find-All 'Link of the playlist' 'Edit' $window | Select-Object -First 1 } 5 }
+  $type = { param($Text) (& $address).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text); Start-Sleep -Milliseconds 300 }
+  Step 'Add YouTube playlist asks for a link' {
+    Press (Find 'Add YouTube playlist…' 'Button' $window)
+    & $address | Out-Null
+    Wait-Focus 'Link of the playlist'
+    Save-Picture 'Add YouTube playlist' $window
+    Save-Tree 'Add YouTube playlist'
+    foreach ($name in 'Show tracks', 'Save link', 'Save copy') { Assert (-not (Find $name 'Button' $window).Current.IsEnabled) "'$name' can be pressed." }
+  }
+  Step 'a link that is not of a playlist is refused' {
+    & $type 'https://www.youtube.com/watch?v=okplayertst'
+    Press (Find 'Show tracks' 'Button' $window)
+    Find 'This is not the link of a YouTube playlist*' 'Text' $window | Out-Null
+    Save-Picture 'not a playlist' $window
+  }
+  Step 'without a network it says why, and nothing can be saved' {
+    & $type $ListUrl
+    Press (Find 'Show tracks' 'Button' $window)
+    Find 'Stop' 'Button' $window -Seconds 3 | Out-Null
+    Save-Picture 'reading the playlist' $window
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $said = Wait-For 'the outcome' { Find-All 'Could not read*' 'Text' $window | Select-Object -First 1 } 90
+    Write-Line "  after $([int]$watch.Elapsed.TotalSeconds) s: $($said.Current.Name)"
+    Save-Picture 'no network' $window
+    Assert (-not (Find 'Save link' 'Button' $window).Current.IsEnabled) 'It can be saved.'
+    Assert ($said.Current.Name -match 'network|internet|connection') "The network is not named: '$($said.Current.Name)'"
+  }
+  Step 'Stop ends the lookup and its program' {
+    Press (Find 'Show tracks' 'Button' $window)
+    Press (Find 'Stop' 'Button' $window -Seconds 3)
+    Find 'Show tracks' 'Button' $window -Seconds 3 | Out-Null
+    Wait-For 'yt-dlp to end' { -not (Get-Process yt-dlp -ErrorAction Ignore) } 10 | Out-Null
+  }
+  Step 'Cancel during a lookup ends it too, and saves nothing' {
+    $before = (Read-Playlists) -join '|'
+    Press (Find 'Show tracks' 'Button' $window)
+    Find 'Stop' 'Button' $window -Seconds 3 | Out-Null
+    Press (Find 'Cancel' 'Button' $window)
+    Wait-Gone 'Link of the playlist' 'Edit'
+    Wait-For 'yt-dlp to end' { -not (Get-Process yt-dlp -ErrorAction Ignore) } 10 | Out-Null
+    Assert (((Read-Playlists) -join '|') -eq $before) 'The playlists have changed.'
+  }
+}
+
+Scenario 'playlists-look' {
+  $personal = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  $access = 'HKCU:\Software\Microsoft\Accessibility'
+  if (-not (Test-Path $access)) { New-Item $access | Out-Null }
+  foreach ($case in @('Light', 1, 100), @('Dark', 0, 100), @('Dark', 1, 100), @('Light', 1, 200)) {
+    $theme, $light, $size = $case
+    $how = "$theme on $($light ? 'light' : 'dark')$($size -eq 200 ? ', large text' : '')"
+    Set-ItemProperty $personal AppsUseLightTheme $light -Type DWord
+    Set-ItemProperty $access TextScaleFactor $size -Type DWord
+    New-Profile -Theme $theme -Playlists
+    Start-Player
+    $window = Open-Playlists
+    Step "${how}: the window, wide and narrow" {
+      Select-Playlist 'Friday films' $window
+      Save-Picture "$how" $window
+      Assert-Caption 'Playlists' $window
+      Select-Playlist $LongName $window
+      Save-Picture "$how, a long name" $window
+      Set-Size $window 760 700
+      Save-Picture "$how 760x700" $window
+      $frame = [Desk]::FrameOf($window)
+      foreach ($name in 'Add YouTube playlist…', 'Save the current queue as a playlist', 'Play this playlist', 'Playlist options') {
+        $box = (Find $name 'Button' $window).Current.BoundingRectangle
+        Assert (-not $box.IsEmpty -and $box.Right -le $frame.Right -and $box.X -ge $frame.Left) "'$name' is cut off: $box in $($frame.Left)-$($frame.Right)."
+      }
+      $title = Find-All 'Playlists' 'Text' $window | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1
+      Assert ($title.Current.BoundingRectangle.Right -le (Find 'Add YouTube playlist…' 'Button' $window).Current.BoundingRectangle.X) 'The title is under a button.'
+    }
+    Step "${how}: a question" {
+      Press (Find 'Playlist options' 'Button' $window)
+      Press (Find 'Remove…' 'MenuItem')
+      Find 'Remove playlist from your library?' '' $window | Out-Null
+      Save-Picture "$how, a question" $window
+      Send-Key 'Esc'
+    }
+    Step "${how}: Add YouTube playlist" {
+      Press (Find 'Add YouTube playlist…' 'Button' $window)
+      Find 'Show tracks' 'Button' $window | Out-Null
+      Save-Picture "$how, Add YouTube playlist" $window
+      Send-Key 'Esc'
+    }
+    Stop-Player
+  }
+  Remove-ItemProperty $access TextScaleFactor
+  Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord
+}
+
+# The questions of the player: the theme of the player, whatever Windows has, and the default button in its accent.
+Scenario 'questions' {
+  $personal = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  $accent = '2563eb' # of the palette the player starts with, in both themes
+  foreach ($pair in @('Dark', 1, 'light'), @('Light', 0, 'dark'), @('Light', 1, 'light')) {
+    $theme, $light, $windows = $pair
+    Set-ItemProperty $personal AppsUseLightTheme $light -Type DWord
+    New-Profile -Theme $theme -Playlists
+    Start-Player
+    $look = {
+      param([string]$What, [string]$Button, [IntPtr]$Window)
+      Start-Sleep -Milliseconds 700
+      Save-Picture "$theme on $windows, $What" $Window
+      $element = Find-Id $Button $Window
+      $color = (Get-Contrast $element 6).Ground.Name.Substring(2)
+      $box = $element.Current.BoundingRectangle
+      # Below the buttons there is nothing but the question itself.
+      $ground = (Get-Look ([System.Windows.Rect]::new($box.X, $box.Bottom + 8, 60, 8))).Strongest
+      $shade = Get-Luminance ([System.Drawing.ColorTranslator]::FromHtml("#$ground"))
+      Write-Line "  $theme on $windows, ${What}: the default button is $color, the question $ground"
+      Send-Key 'Esc'
+      Assert (($shade -lt 0.2) -eq ($theme -eq 'Dark')) "The question is not ${theme}: $ground."
+      Assert ($color -eq $accent) "The default button is $color and not $accent."
+    }
+    Step "$theme on ${windows}: Open URL" {
+      Press (Find 'Open URL' 'Button' $MainWindow)
+      (Find-All '' 'Edit' $MainWindow | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://example.invalid/film')
+      & $look 'Open URL' 'PrimaryButton' $MainWindow
+    }
+    Step "$theme on ${windows}: Move to Trash" {
+      Press (Find 'History' 'Button' $MainWindow)
+      $more = Find "More, $($Films[1])" 'Button'; $more.SetFocus(); Press $more
+      Press (Find 'Move to Trash…' 'MenuItem')
+      Wait-Focus 'Cancel'
+      $button = Get-Focus
+      & $look 'Move to Trash' 'CloseButton' $MainWindow
+    }
+    Step "$theme on ${windows}: Rename a playlist" {
+      Press (Find 'Home' 'Button' $MainWindow)
+      $window = Open-Playlists
+      Select-Playlist 'Friday films' $window
+      Press (Find 'Playlist options' 'Button' $window)
+      Press (Find 'Rename…' 'MenuItem')
+      Wait-Focus 'Playlist name'
+      try { & $look 'Rename' 'PrimaryButton' $window } finally { Close-Window $window }
+    }
+    Step "$theme on ${windows}: Clear watch history" {
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Press (Find 'Settings' 'Button' $MainWindow)
+      $window = Wait-Window 'Settings*'
+      Select-Page 'Integration' $window
+      Press (Wait-For 'the button to clear the history' { Find-All 'Clear*' 'Button' $window | Select-Object -First 1 })
+      Wait-Focus 'Cancel'
+      try { & $look 'Clear watch history' 'CloseButton' $window } finally { Close-Window $window }
+    }
+    Stop-Player
+  }
+  Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord
 }
 
 function Open-Other([string]$Name) {
@@ -1342,6 +1856,15 @@ Scenario 'high-contrast' {
     $system = [Desk]::GetSysColor(5)
     Write-Line ('  the window colour of Windows: {0:X2}{1:X2}{2:X2}' -f ($system -band 255), ($system -shr 8 -band 255), ($system -shr 16 -band 255))
     Test-Segments 'high contrast' $window
+    Step 'high contrast: the chosen segment has the colour Windows selects with' {
+      $color = [Desk]::GetSysColor(13)
+      $wanted = '{0:x2}{1:x2}{2:x2}' -f ($color -band 255), ($color -shr 8 -band 255), ($color -shr 16 -band 255)
+      Select-Page 'Playback' $window
+      $on = (Get-Contrast (Find-Id 'Speed100' $window)).Ground.Name.Substring(2)
+      $off = (Get-Contrast (Find-Id 'Speed200' $window)).Ground.Name.Substring(2)
+      Write-Line "  chosen $on, not chosen $off, Windows $wanted"
+      Assert ($on -eq $wanted -and $off -ne $on) "The chosen one is $on, the others are $off, Windows selects with $wanted."
+    }
   } finally {
     Stop-Player
     [Desk]::SetHighContrast($false) | Out-Null
@@ -1358,8 +1881,12 @@ Scenario 'accents' {
       Press (Find 'Settings' 'Button' $MainWindow)
       $window = Wait-Window 'Settings*'
       Select-Page 'Appearance' $window
-      Press (Find-Id 'AccentSystemBtn' $window)
+      $names = { @('AccentSystemBtn', 'AccentBrandBtn' | ForEach-Object { $b = (Find-Id $_ $window).Current; "$($b.Name) [$($b.ItemStatus)]" }) -join ', ' }
+      $first = & $names
+      Press (Find 'System accent' 'Button' $window)
       Start-Sleep -Milliseconds 700
+      Write-Line "  before: $first; after: $(& $names)"
+      Assert ($first -match '^System accent \[\], .+ \[Selected\]$' -and (& $names) -match '^System accent \[Selected\], .+ \[\]$') "The buttons are called '$first' and then '$(& $names)'."
       Save-Picture "$theme, Appearance with the accent of Windows" $window
       Close-Window $window
     }
