@@ -16145,7 +16145,7 @@ exit 1
                 title: Some(title.to_owned()),
                 lang: None,
                 codec: Some("opus".to_owned()),
-                audio_channels: Some(2),
+                audio_channels: None,
             };
             handle.publish(
                 |obs| {

@@ -3449,6 +3449,18 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         // The copy handed out before keeps the boundary it was opened with.
         assert_eq!(replay.boundary.engine_end(), Some(10.0));
 
+        // Every fragment is on disk but the downloader has not finished the file. The
+        // page said twenty seconds, so this is the whole video, and it still has an end.
+        std::fs::write(&growing, &video).unwrap();
+        let unfinished = cache
+            .open_partial_replay_with(reopened, selector, 15.0, &unix_rules())
+            .expect("the page's duration vouches for the index");
+        assert_eq!(unfinished.boundary.engine_end(), Some(20.0));
+        assert_eq!(
+            unfinished.boundary.ended(Some(20.0)),
+            PartialReplayStep::Finished
+        );
+
         // The video is whole: no limit is left and its end is the end.
         std::fs::rename(&growing, directory.join("media.f401.mp4")).unwrap();
         std::fs::write(directory.join("media.f401.mp4"), &video).unwrap();
