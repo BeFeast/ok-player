@@ -3,6 +3,8 @@
 
 Nothing here compiles Rust: build-slot, cargo and the system tools are small scripts.
 """
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import importlib.util
 import json
 import os
@@ -27,7 +29,7 @@ spec.loader.exec_module(rust_queue)
 CLIENT = f"""#!{sys.executable}
 import json, os, pathlib, signal, sys, time
 fake = pathlib.Path(os.environ["FAKE"])
-task = sys.argv[-1]
+task = sys.argv[sys.argv.index("scripts/ci-rust-queue-task.sh") + 1]
 plan = json.loads((fake / "plan.json").read_text())[task]
 (fake / (task + ".call")).write_text(json.dumps([sys.argv[1:], dict(os.environ)]))
 def withdraw(number, frame):
@@ -87,6 +89,7 @@ class Queue(Bench):
             [sys.executable, "-B", SCRIPTS / "ci-rust-queue.py"], text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env={**os.environ, "PATH": path, "FAKE": str(self.root), "GITHUB_RUN_ID": "42",
+                 rust_queue.DISPOSABLE: "1",
                  "FORGEJO_TOKEN": "hidden", "ACTIONS_RUNTIME_TOKEN": "hidden",
                  "CARGO_BUILD_JOBS": "4"})
         self.addCleanup(process.stdout.close)
@@ -150,7 +153,7 @@ class Queue(Bench):
 
     def test_exit_zero_without_a_usable_receipt_is_not_green(self):
         self.assertEqual(self.verdict(GOOD_TESTS)[0], "passed")
-        for receipt in ("", "[]", '{"exit": 1, "oom_kill": 0}', '{"oom_kill": 0}', '{"exit": 0}'):
+        for receipt in ("", "[]", '{"exit": 1, "oom_kill": 0}', '{"oom_kill": 0}'):
             state, reason = self.verdict({**GOOD_TESTS, "receipt": receipt})
             self.assertEqual(state, "infrastructure", receipt)
             self.assertIn("receipt", reason)
@@ -172,6 +175,35 @@ class Queue(Bench):
 
     def test_out_of_memory_is_infrastructure(self):
         self.assert_infrastructure("out of memory", clippy=played("clippy", 101, oom_kill=1))
+
+    def short(self, plan):
+        """The plan with the receipt of a machine that does not count out-of-memory kills."""
+        receipt = {"exit": plan["exit"], "deleted": True, "host": "vm", "ran_s": 9}
+        return {**plan, "receipt": json.dumps(receipt)}
+
+    def test_receipt_without_a_memory_count_leaves_the_verdict_to_the_task(self):
+        code, output = self.play(clippy=self.short(GOOD_CLIPPY), tests=self.short(GOOD_TESTS))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.verdict(self.short(played("tests", 101)))[0], "failed")
+
+    def test_killed_task_without_a_memory_count_is_not_green_and_not_a_test_failure(self):
+        for code in (0, 101, 137):
+            killed = self.short({"exit": code, "log": "okp-queue-task: tests started\n"
+                                 "test result: ok. 3 passed; 0 failed"})
+            self.assertEqual(self.verdict(killed)[0], "infrastructure", code)
+
+    def test_strange_memory_count_is_refused(self):
+        for value in (None, "0", True, -1, 0.0):
+            state, reason = self.verdict(
+                {**GOOD_TESTS, "receipt": json.dumps({"exit": 0, "oom_kill": value})})
+            self.assertEqual(state, "infrastructure", value)
+            self.assertIn("oom_kill", reason)
+
+    def test_the_reason_names_the_cause_and_not_the_memory(self):
+        for code, words in ((78, "lacks programs"), (69, "installing"), (124, "time limit")):
+            reason = self.verdict(self.short({"exit": code}))[1]
+            self.assertIn(words, reason)
+            self.assertNotIn("memory", reason)
 
     def test_missing_programs_are_listed_at_the_end(self):
         log = ("This machine cannot run the check. Missing:\n  - gio (libglib2.0-bin)\n"
@@ -201,7 +233,10 @@ class Queue(Bench):
             self.assertEqual(options["--project"], "ok-player")
             self.assertEqual(options["--source-rev"], HEAD)
             self.assertEqual(arguments[arguments.index("--"):],
-                             ["--", "bash", "scripts/ci-rust-queue-task.sh", task])
+                             ["--", "bash", "scripts/ci-rust-queue-task.sh", task,
+                              rust_queue.DISPOSABLE])
+            # Only the queue may say that, not the environment of the job.
+            self.assertNotIn(rust_queue.DISPOSABLE, environment)
             self.assertNotIn("hidden", environment.values())
             self.assertNotIn("CARGO_BUILD_JOBS", environment)
             labels.add(options["--label"])
@@ -235,15 +270,72 @@ class Queue(Bench):
 class Task(Bench):
     """ci-rust-queue-task.sh around stand-ins for the two scripts it calls."""
 
-    def run_task(self, requirements, check):
+    def run_task(self, requirements, check, disposable=None, **programs):
+        """disposable: the value of the queue's mark. Programs log to $HOME/installed."""
         scripts = self.root / "scripts"
         scripts.mkdir()
+        log = 'echo "$(basename "$0") $*" >>"$HOME/installed"\n'
+        for name in ("sudo", "rustup"):
+            self.program(name, f"#!/bin/sh\n{log}{programs.get(name, '')}\n")
+        self.program("ci-linux-deps.sh", f"#!/bin/sh\n{log}{programs.get('deps', '')}\n", scripts)
+        mark = {} if disposable is None else {rust_queue.DISPOSABLE: disposable}
         shutil.copy(SCRIPTS / "ci-rust-queue-task.sh", scripts)
         self.program("ci-rust-requirements.sh", f"#!/bin/sh\n{requirements}\n", scripts)
         self.program("ci-rust-check.sh", f"#!/bin/sh\n{check}\n", scripts)
         return subprocess.run(
-            ["bash", scripts / "ci-rust-queue-task.sh", "tests"], text=True, capture_output=True,
-            env={**os.environ, "RUSTUP_TOOLCHAIN": "1.96.1", "DISPLAY": ":0"})
+            ["bash", scripts / "ci-rust-queue-task.sh", "tests", rust_queue.DISPOSABLE],
+            text=True, capture_output=True,
+            env={**os.environ, "RUSTUP_TOOLCHAIN": "1.96.1", "DISPLAY": ":0", **mark,
+                 "HOME": str(self.root), "PATH": f"{self.bin}:{os.environ['PATH']}"})
+
+    def installed(self):
+        path = self.root / "installed"
+        return path.read_text().splitlines() if path.exists() else []
+
+    # Stands in for the list: two packages, and nothing missing.
+    LIST = 'if [ "$1" = packages ]; then printf "jq\\ngnupg\\n"; else echo checked "$1"; fi'
+
+    def test_disposable_machine_gets_everything_and_is_checked_all_the_same(self):
+        result = self.run_task(self.LIST, "echo compiled", disposable="1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.installed(), [
+            "ci-linux-deps.sh ", "sudo apt-get install -y jq gnupg",
+            "rustup toolchain install 1.98.1 --profile minimal -c clippy --no-self-update"])
+        self.assertIn("checked workspace\n", result.stdout)
+
+    def test_still_incomplete_disposable_machine_stops_before_cargo(self):
+        result = self.run_task('[ "$1" = packages ] || exit 78', "echo compiled", disposable="1")
+        self.assertEqual(result.returncode, 78)
+        self.assertTrue(self.installed())
+        self.assertNotIn("compiled", result.stdout)
+
+    def test_machine_without_the_exact_mark_is_left_alone(self):
+        for mark in (None, "", "0", "true"):
+            shutil.rmtree(self.root / "scripts", ignore_errors=True)
+            self.assertEqual(self.run_task(self.LIST, "true", disposable=mark).returncode, 0)
+            self.assertEqual(self.installed(), [], mark)
+
+    def test_failed_installation_is_neither_a_start_nor_a_test_failure(self):
+        for program in ("deps", "sudo", "rustup"):
+            shutil.rmtree(self.root / "scripts", ignore_errors=True)
+            result = self.run_task(self.LIST, "echo compiled", disposable="1",
+                                   **{program: "exit 101"})
+            self.assertEqual(result.returncode, 69, program)
+            self.assertNotIn("compiled", result.stdout)
+            self.assertNotIn("finished", result.stdout)
+
+    def test_two_tasks_on_one_machine_install_one_after_the_other(self):
+        lock = open(self.root / ".okp-queue-install.lock", "w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with ThreadPoolExecutor(1) as other:
+            waiting = other.submit(self.run_task, self.LIST, "true", "1")
+            time.sleep(0.5)
+            before = self.installed()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertEqual(waiting.result(timeout=20).returncode, 0)
+        self.assertEqual(before, [])
+        self.assertTrue(self.installed())
 
     def test_toolchain_of_the_job_replaces_the_one_of_the_queue(self):
         result = self.run_task("exit 0", 'echo "with $1 $RUSTUP_TOOLCHAIN [$DISPLAY] $OKP_MANAGED_TOOLS"')
@@ -324,6 +416,12 @@ class Requirements(Bench):
         installed = log.read_text().splitlines()[-1].split(" -y ")[1].split()
         self.assertGreater(len(installed), 20)
         self.assertEqual(set(installed) - {package for _, package in self.table()}, set())
+
+    def test_package_list_is_the_one_that_is_checked(self):
+        printed = self.check("packages")
+        self.assertEqual(printed.returncode, 0)
+        checked = {package for probe, package in self.table() if "toolchain" not in package}
+        self.assertEqual(set(printed.stdout.split()), checked)
 
     def test_runner_needs_the_client(self):
         self.assertIn("build-slot", [probe for probe, _ in self.table("runner")])

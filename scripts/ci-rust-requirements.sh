@@ -3,11 +3,11 @@
 #
 #   ci-rust-requirements.sh workspace   to run Clippy and the workspace tests
 #   ci-rust-requirements.sh runner      to run the other steps of the required job
+#   ci-rust-requirements.sh packages    prints the packages of the workspace list
 #
 # Several Rust tests pass without checking anything when a desktop tool is absent (gio,
-# xdg-mime, xdg-open, ffmpeg), so a missing line here is a stop, not a warning. Nothing is
-# installed: the machine is permanent and belongs to somebody. Prints everything that is
-# missing at once and exits 78.
+# xdg-mime, xdg-open, ffmpeg), so a missing line here is a stop, not a warning. This script
+# installs nothing. It prints everything that is missing at once and exits 78.
 set -uo pipefail
 
 TOOLCHAIN=1.98.1
@@ -82,7 +82,13 @@ run cargo,fmt,--version rustfmt@toolchain
 case "${1:-}" in
   workspace) table="$workspace" ;;
   runner) table="$runner" ;;
-  *) echo "usage: ci-rust-requirements.sh workspace|runner" >&2; exit 64 ;;
+  packages)
+    while read -r _ _ package; do
+      [[ -z "$package" || "$package" == *@toolchain ]] || echo "$package"
+    done <<<"$workspace"
+    exit 0
+    ;;
+  *) echo "usage: ci-rust-requirements.sh workspace|runner|packages" >&2; exit 64 ;;
 esac
 
 export RUSTUP_TOOLCHAIN="$TOOLCHAIN"

@@ -35,9 +35,13 @@ RUN_MINUTES = 30
 DEADLINE_SECONDS = (WAIT_MINUTES + RUN_MINUTES + 2) * 60
 GRACE = 15
 INFRASTRUCTURE = 75
+# The queue sets this to 1 on a machine it deletes after the task. Only there may a task
+# install packages. The name is written here and nowhere else.
+DISPOSABLE = "BUILD_SLOT_DISPOSABLE"
 SECRET = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|_KEY$", re.IGNORECASE)
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 REASONS = {
+    69: "installing packages or the toolchain on the disposable machine failed",
     75: "the queue had no free machine or gave no answer",
     78: "the machine lacks programs or libraries, see the list in the log",
     124: "the queue stopped the task at its time limit",
@@ -54,9 +58,10 @@ class Cancelled(Exception):
 
 def client_environment():
     """Without the job's secrets, which the client would show in a process list, and
-    without the container's settings, which the queue has its own for."""
+    without what only the queue may decide: its machine's settings and whether that
+    machine is disposable."""
     return {name: value for name, value in os.environ.items()
-            if not SECRET.search(name) and name not in ("CARGO_BUILD_JOBS", "RUSTUP_TOOLCHAIN")}
+            if not SECRET.search(name) and name not in ("CARGO_BUILD_JOBS", "RUSTUP_TOOLCHAIN", DISPOSABLE)}
 
 
 def start(task, sha, directory):
@@ -65,7 +70,7 @@ def start(task, sha, directory):
                "--source-git", ".", "--source-rev", sha,
                "--wait-minutes", str(WAIT_MINUTES), "--timeout-minutes", str(RUN_MINUTES),
                "--receipt", str(directory / f"{task}.json"),
-               "--", "bash", "scripts/ci-rust-queue-task.sh", task]
+               "--", "bash", "scripts/ci-rust-queue-task.sh", task, DISPOSABLE]
     with open(directory / f"{task}.log", "wb") as log:
         # Its own session, so that a runner killing this process group does not take the
         # client before it can withdraw the task.
@@ -97,8 +102,13 @@ def classify(task, code, log, receipt):
     if type(receipt.get("exit")) is not int or receipt["exit"] != code:
         return "infrastructure", (f"the receipt says exit {receipt.get('exit')}, "
                                   f"the client {code}")
-    if type(receipt.get("oom_kill")) is not int or receipt["oom_kill"]:
-        return "infrastructure", "out of memory, or the receipt does not say"
+    # Not every machine counts these. Without the field the task's own last line decides: a
+    # task that was killed never wrote it.
+    out_of_memory = receipt.get("oom_kill", 0)
+    if type(out_of_memory) is not int or out_of_memory < 0:
+        return "infrastructure", f"the receipt says oom_kill {out_of_memory!r}"
+    if out_of_memory:
+        return "infrastructure", "the machine ran out of memory"
     if finished != [str(code)]:
         return "infrastructure", REASONS.get(code, "the task did not run to its end")
     if code:

@@ -16,7 +16,9 @@ rollback. Pushes to `main`, forks and other authors always stay in the container
 choice is made by the workflow file, which a pull request can change, so it is routing and
 not protection: the runner itself must refuse work that is not allowed on that machine.
 The machine needs what `scripts/ci-rust-requirements.sh runner` lists, and the machines of
-the queue what `scripts/ci-rust-requirements.sh workspace` lists. A push to `main` reuses the green check of the pull request it merged when
+the queue what `scripts/ci-rust-requirements.sh workspace` lists. A task installs that list
+itself only where the queue marks the machine as disposable; elsewhere it stops and names
+what is missing. A push to `main` reuses the green check of the pull request it merged when
 both have the same git tree. A title or body edit never builds a head that another run has
 built or is building: it reuses the finished build, or fails at once and leaves the result
 to the building run, which reads the declaration again in its last step. Pull request declarations are read live from Forgejo so
