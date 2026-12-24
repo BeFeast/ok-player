@@ -76,48 +76,122 @@ public final class PlayerMemory {
     }
 }
 
-public protocol TokenStore: AnyObject {
-    func token(for player: String) -> String?
-    func save(_ token: String, for player: String) throws
-    func remove(_ player: String)
+/// What a version 2 pairing left on this phone: `K`, and the certificate it was made with.
+public struct PlayerKey: Sendable {
+    let key: SecretKey
+    let fingerprint: Fingerprint
+    /// When it was stored, to tell a pairing that is still under way from one that never happened.
+    let created: Date
+
+    // 2, pending, eight bytes of seconds, F, K. Text would leave copies of K that nobody can wipe.
+    private static let size = 10 + Fingerprint.size + SecretKey.size
+
+    func stored(pending: Bool) -> Data {
+        var bytes = Data(capacity: Self.size)
+        bytes.append(contentsOf: [2, pending ? 1 : 0])
+        withUnsafeBytes(of: Int64(created.timeIntervalSince1970).bigEndian) { bytes.append(contentsOf: $0) }
+        bytes.append(fingerprint.bytes)
+        key.read { bytes.append(contentsOf: $0) }
+        return bytes
+    }
 }
 
-/// Tokens stay on this phone: no iCloud Keychain, no restore to another device.
-public final class KeychainTokens: TokenStore {
-    public struct Failure: Error { public let status: OSStatus }
+extension PlayerKey {
+    init?(stored: Data) {
+        let bytes = Data(stored)
+        guard bytes.count == Self.size, bytes[0] == 2, let fingerprint = Fingerprint(bytes: bytes[10..<10 + Fingerprint.size]) else { return nil }
+        let seconds = bytes[2..<10].reduce(Int64(0)) { $0 << 8 | Int64($1) }
+        self.init(key: SecretKey { $0.copyBytes(from: bytes[(10 + Fingerprint.size)...]) }, fingerprint: fingerprint,
+                  created: Date(timeIntervalSince1970: TimeInterval(seconds)))
+    }
+}
+
+public enum SecretKind: String, CaseIterable, Sendable {
+    /// The token of a version 1 pairing.
+    case token = ""
+    case key = ".key"
+    /// Written before the player hears the last word of a pairing, next to what was there.
+    case pending = ".pending"
+}
+
+public protocol SecretItems: AnyObject {
+    func read(_ kind: SecretKind, _ player: String) -> Data?
+    func write(_ data: Data, _ kind: SecretKind, _ player: String) throws
+    func delete(_ kind: SecretKind, _ player: String)
+}
+
+public struct SecretStorageFailure: Error { public let status: OSStatus }
+
+/// Secrets stay on this phone: no iCloud Keychain, no restore to another device.
+public final class KeychainItems: SecretItems {
     private let service: String
 
     public init(service: String = "com.befeast.okplayer.remote") { self.service = service }
 
-    private func query(_ player: String) -> [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: player]
+    private func query(_ kind: SecretKind, _ player: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: service + kind.rawValue, kSecAttrAccount: player]
     }
 
-    public func token(for player: String) -> String? {
-        var query = query(player)
+    public func read(_ kind: SecretKind, _ player: String) -> Data? {
+        var query = query(kind, player)
         query[kSecReturnData] = true
         var found: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess, let data = found as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        return SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess ? found as? Data : nil
     }
 
-    public func save(_ token: String, for player: String) throws {
-        let values: [CFString: Any] = [kSecValueData: Data(token.utf8),
-                                       kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        var status = SecItemUpdate(query(player) as CFDictionary, values as CFDictionary)
+    public func write(_ data: Data, _ kind: SecretKind, _ player: String) throws {
+        let values: [CFString: Any] = [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        var status = SecItemUpdate(query(kind, player) as CFDictionary, values as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query(player).merging(values) { $1 } as CFDictionary, nil)
+            status = SecItemAdd(query(kind, player).merging(values) { $1 } as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw Failure(status: status) }
+        guard status == errSecSuccess else { throw SecretStorageFailure(status: status) }
     }
 
-    public func remove(_ player: String) { SecItemDelete(query(player) as CFDictionary) }
+    public func delete(_ kind: SecretKind, _ player: String) { SecItemDelete(query(kind, player) as CFDictionary) }
 }
 
-public final class MemoryTokens: TokenStore {
-    private var values: [String: String]
-    public init(_ values: [String: String] = [:]) { self.values = values }
-    public func token(for player: String) -> String? { values[player] }
-    public func save(_ token: String, for player: String) { values[player] = token }
-    public func remove(_ player: String) { values[player] = nil }
+/// How this phone proves itself to one player.
+public enum Credential: Sendable {
+    /// Version 1. Works over plain HTTP, and only there.
+    case token(String)
+    /// Version 2. Never leaves TLS with the certificate it names.
+    case key(PlayerKey)
+}
+
+public final class PlayerSecrets {
+    private let items: SecretItems
+
+    public init(_ items: SecretItems = KeychainItems()) { self.items = items }
+
+    /// A version 2 key wins. One that is not confirmed yet counts only when there is nothing else.
+    public func credential(for player: String) -> Credential? {
+        if let key = key(for: player) { return .key(key) }
+        if let token = token(for: player) { return .token(token) }
+        return pending(for: player).map(Credential.key)
+    }
+
+    func token(for player: String) -> String? { items.read(.token, player).flatMap { String(data: $0, encoding: .utf8) } }
+    func key(for player: String) -> PlayerKey? { items.read(.key, player).flatMap(PlayerKey.init(stored:)) }
+    func pending(for player: String) -> PlayerKey? { items.read(.pending, player).flatMap(PlayerKey.init(stored:)) }
+
+    func savePending(_ key: PlayerKey, for player: String) throws { try write(key, .pending, player) }
+
+    /// The player has confirmed the key. Only now does the older secret go.
+    func confirmPending(for player: String) throws {
+        guard let key = pending(for: player) else { return }
+        try write(key, .key, player)
+        items.delete(.token, player)
+        items.delete(.pending, player)
+    }
+
+    func dropPending(for player: String) { items.delete(.pending, player) }
+
+    public func remove(_ player: String) { SecretKind.allCases.forEach { items.delete($0, player) } }
+
+    private func write(_ key: PlayerKey, _ kind: SecretKind, _ player: String) throws {
+        var bytes = key.stored(pending: kind == .pending)
+        defer { bytes.withUnsafeMutableBytes(wipe) }
+        try items.write(bytes, kind, player)
+    }
 }

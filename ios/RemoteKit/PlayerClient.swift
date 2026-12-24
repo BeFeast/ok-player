@@ -1,35 +1,61 @@
 import Foundation
 
-/// The calls of protocol version 1 against one endpoint of one player.
+/// The calls of the protocol against one endpoint of one player.
 public struct PlayerClient: Sendable {
     static let jsonLimit = 4 * 1024 * 1024
     static let artworkLimit = 8 * 1024 * 1024
+    /// In a fixed order: a repeated command is then the same to the byte.
+    private static let encoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return encoder
+    }()
+
+    enum Channel: Equatable, Sendable {
+        /// Plain HTTP, version 1.
+        case open
+        /// TLS with this certificate, version 2.
+        case secure(Trust)
+    }
 
     public let endpoint: PlayerEndpoint
+    let channel: Channel
     /// Nil for the calls that need no pairing.
     let signer: Signer?
     let transport: Transport
 
-    public init(endpoint: PlayerEndpoint, transport: Transport = NetworkTransport()) {
-        self.init(endpoint: endpoint, signer: nil, transport: transport)
-    }
-
-    init(endpoint: PlayerEndpoint, signer: Signer?, transport: Transport) {
+    init(endpoint: PlayerEndpoint, channel: Channel = .open, signer: Signer? = nil, transport: Transport = NetworkTransport()) {
         self.endpoint = endpoint
+        self.channel = channel
         self.signer = signer
         self.transport = transport
     }
 
-    /// Finds a paired player and signs for it. `phone` is the id this phone paired with.
-    public static func paired(with player: RememberedPlayer, at endpoints: [PlayerEndpoint], token: String, phone: String,
+    /// Finds a paired player and signs for it. `phone` is the id this phone paired with. A version 2 key is never
+    /// used over plain HTTP; `PlayerRace.AllFailed` tells what each address did.
+    public static func paired(with player: RememberedPlayer, at endpoints: [PlayerEndpoint], credential: Credential, phone: String,
                               transport: Transport = NetworkTransport()) async throws -> PlayerClient {
-        let winner = try await PlayerRace.run(endpoints, expected: player.id, name: player.name, transport: transport)
-        return PlayerClient(endpoint: winner.endpoint, signer: try Signer(phone: phone, token: token, player: winner.info), transport: transport)
+        switch credential {
+        case .token(let token):
+            let winner = try await PlayerRace.run(endpoints, expected: player.id, name: player.name, transport: transport)
+            return PlayerClient(endpoint: winner.endpoint, signer: try Signer(phone: phone, token: token, player: winner.info), transport: transport)
+        case .key(let key):
+            let channel = Channel.secure(.only(key.fingerprint))
+            let winner = try await PlayerRace.all(endpoints, expected: player.id, channel: channel, transport: transport)
+            return PlayerClient(endpoint: winner.endpoint, channel: channel, signer: try Signer(phone: phone, key: key.key, player: winner.info), transport: transport)
+        }
     }
 
     public func info(timeout: TimeInterval = 4) async throws -> (info: PlayerInfo, peer: PlayerAddress?) {
         let reply = try await send(HTTPRequest(target: "/v1/info"), timeout: timeout)
-        return (try decode(reply.response.body), reply.peer)
+        let info: PlayerInfo = try decode(reply.response.body)
+        if case .secure = channel { try Self.check(info, on: reply.fingerprint) }
+        return (info, reply.peer)
+    }
+
+    /// Inside TLS the player has to name the certificate it was reached with.
+    private static func check(_ info: PlayerInfo, on fingerprint: Fingerprint?) throws {
+        guard info.protocolVersion == secureProtocol, let fingerprint, info.fingerprint == fingerprint.hex else { throw HTTPError.malformed }
     }
 
     public func state() async throws -> PlayerState { try await get("/v1/state", timeout: 5) }
@@ -56,24 +82,39 @@ public struct PlayerClient: Sendable {
         try await retryingLostReply { try await post("/v1/play", request, timeout: 15) }
     }
 
-    public func pair(clientID: String, clientName: String) async throws -> PairingOffer {
-        try await post("/v1/pair", ["client_id": clientID, "client_name": clientName, "method": "code"], timeout: 8)
+    // Pairing. The bodies of step 1 go into the exchange byte for byte, so they are returned as they were sent and received.
+
+    func startPairing(clientID: String, clientName: String) async throws -> (request: Data, response: Data, fingerprint: Fingerprint) {
+        let body = try Self.encoder.encode(["client_id": clientID, "client_name": clientName])
+        let reply = try await send(HTTPRequest(method: "POST", target: "/v2/pair", body: body), timeout: 8)
+        guard let fingerprint = reply.fingerprint else { throw ConnectionFailure.notSecure }
+        return (body, reply.response.body, fingerprint)
     }
 
-    public func confirm(pairingID: String, code: String) async throws -> PairingResult {
-        try await post("/v1/pair/confirm", ["pairing_id": pairingID, "code": code], timeout: 8)
+    func login(pairingID: String, ke1: Data) async throws -> Data {
+        let reply: LoginReply = try await post("/v2/pair/login", ["pairing_id": pairingID, "ke1": ke1.base64url], timeout: 8)
+        guard let ke2 = Data(base64url: reply.ke2) else { throw HTTPError.malformed }
+        return ke2
+    }
+
+    func finish(pairingID: String, ke3: Data) async throws -> PlayerInfo {
+        let request = HTTPRequest(method: "POST", target: "/v2/pair/finish", body: try Self.encoder.encode(["pairing_id": pairingID, "ke3": ke3.base64url]))
+        let reply = try await send(request, timeout: 8)
+        let info = try (decode(reply.response.body) as FinishReply).player
+        try Self.check(info, on: reply.fingerprint)
+        return info
     }
 
     /// Takes the code off the player's screen, so another phone can pair at once.
-    public func cancelPairing(_ pairingID: String) async throws {
-        try await tell("/v1/pair/cancel", ["pairing_id": pairingID])
+    func cancelPairing(_ pairingID: String) async throws {
+        try await tell("/v2/pair/cancel", ["pairing_id": pairingID])
     }
 
     /// Removes this phone from the player's list.
     public func unpair() async throws { try await tell("/v1/unpair", [String: String]()) }
 
     private func tell(_ path: String, _ body: [String: String]) async throws {
-        _ = try await send(HTTPRequest(method: "POST", target: path, body: try JSONEncoder().encode(body)), timeout: 5)
+        _ = try await send(HTTPRequest(method: "POST", target: path, body: try Self.encoder.encode(body)), timeout: 5)
     }
 
     /// The body carries an id the player remembers, so sending it again is safe.
@@ -89,21 +130,28 @@ public struct PlayerClient: Sendable {
     }
 
     private func post<Body: Encodable, T: Decodable>(_ path: String, _ body: Body, timeout: TimeInterval) async throws -> T {
-        let request = HTTPRequest(method: "POST", target: path, body: try JSONEncoder().encode(body))
+        let request = HTTPRequest(method: "POST", target: path, body: try Self.encoder.encode(body))
         return try decode(try await send(request, timeout: timeout).response.body)
     }
 
     private func send(_ request: HTTPRequest, timeout: TimeInterval, limit: Int = jsonLimit) async throws -> HTTPReply {
         guard let signer else { return try await exchange(request, timeout: timeout, limit: limit) }
-        do { return try await exchange(signer.sign(request), timeout: timeout, limit: limit) } catch let fault as PlayerFault where fault.isStale {
+        do { return try await exchange(request, timeout: timeout, limit: limit) } catch let fault as PlayerFault where fault.isStale {
             // The player started again or the clocks drifted apart. It did not run the request.
-            try signer.renew(from: try await PlayerClient(endpoint: endpoint, transport: transport).info().info)
-            return try await exchange(signer.sign(request), timeout: timeout, limit: limit)
+            try signer.renew(from: try await PlayerClient(endpoint: endpoint, channel: channel, transport: transport).info().info)
+            return try await exchange(request, timeout: timeout, limit: limit)
         }
     }
 
     private func exchange(_ request: HTTPRequest, timeout: TimeInterval, limit: Int) async throws -> HTTPReply {
-        let reply = try await transport.send(request, to: endpoint, timeout: timeout, bodyLimit: limit)
+        let reply: HTTPReply
+        switch channel {
+        case .open: reply = try await transport.send(signer?.sign(request) ?? request, to: endpoint, timeout: timeout, bodyLimit: limit)
+        case .secure(let trust):
+            reply = try await transport.sendSecurely(to: endpoint, trust: trust, timeout: timeout, bodyLimit: limit) { [signer] seen in
+                try signer?.sign(request, on: seen) ?? request
+            }
+        }
         guard (200..<300).contains(reply.response.status) else {
             throw PlayerFault(status: reply.response.status, body: reply.response.body)
         }
