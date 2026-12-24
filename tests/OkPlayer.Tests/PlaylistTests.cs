@@ -205,6 +205,45 @@ public class PlaylistTests
         Assert.Equal(1, p.CurrentIndex);
     }
 
+    /// <summary>Compares paths as the playlist does, until that is more work than allowed.</summary>
+    private sealed class Counted(int allowed) : IEqualityComparer<string>
+    {
+        private int _work;
+
+        private void Count() => Assert.True(++_work <= allowed, $"more than {allowed} looks at a path");
+
+        public bool Equals(string? a, string? b)
+        {
+            Count();
+            return System.StringComparer.OrdinalIgnoreCase.Equals(a, b);
+        }
+
+        public int GetHashCode(string path)
+        {
+            Count();
+            return System.StringComparer.OrdinalIgnoreCase.GetHashCode(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(QueueInsertMode.Append)]
+    [InlineData(QueueInsertMode.PlayNext)]
+    public void QueueInsert_LooksAtEachPathAFewTimes_HoweverLongTheLists(QueueInsertMode mode)
+    {
+        const int count = 20_000;
+        string[] queued = [.. Enumerable.Range(0, count).Select(i => $@"C:\music\{i:00000}.flac")];
+        string[] added = [.. Enumerable.Range(count / 2, count).Select(i => $@"C:\MUSIC\{i:00000}.flac")]; // half are queued
+        var p = new Playlist(queued, queued[0], new System.Random(1), sort: false, new Counted(12 * count));
+
+        Assert.Equal(mode == QueueInsertMode.Append ? count / 2 : count, p.QueueInsert(queued[0], added, mode));
+
+        string[] expected = mode == QueueInsertMode.Append
+            ? [.. queued, .. added[(count / 2)..]]
+            : [queued[0], .. added, .. queued[1..(count / 2)]];
+        Assert.Equal(expected, p.Items);
+        Assert.Equal(0, p.CurrentIndex);
+    }
+
     [Fact]
     public void QueueInsert_GrowsSingleUrlQueueAroundCurrent()
     {
