@@ -2039,6 +2039,90 @@ Scenario 'large-headers' {
   } finally { Remove-ItemProperty $access TextScaleFactor }
 }
 
+# The tabs, the search and the list of folders above the music, with the mouse left out.
+Scenario 'music-header' {
+  $access = 'HKCU:\Software\Microsoft\Accessibility'
+  if (-not (Test-Path $access)) { New-Item $access | Out-Null }
+  try {
+    foreach ($look in @{ Size = 200; Width = 760 }, @{ Size = 100; Width = 980 }) {
+      $where = "text $($look.Size) %, $($look.Width)"
+      Set-ItemProperty $access TextScaleFactor $look.Size -Type DWord
+      New-Profile
+      Start-Player
+      Press (Find 'Music' 'Button' $MainWindow)
+      $window = Wait-Window 'Music'
+      Set-Size $window $look.Width 700
+      Find 'Evening Tide*' 'ListItem' $window -Seconds 30 | Out-Null
+      $tab = { param($name) Find $name 'ListItem' $window }
+      $choose = { param($name) (& $tab $name).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 500 }
+
+      Step "${where}: nothing in the header covers anything" {
+        $frame = [Desk]::FrameOf($window)
+        $boxes = [ordered]@{}
+        foreach ($name in 'Albums', 'Artists', 'Folders') { $boxes[$name] = (& $tab $name).Current.BoundingRectangle }
+        $boxes['Search music'] = (Find 'Search music' '' $window).Current.BoundingRectangle
+        $boxes['Music folders'] = (Find 'Music folders' 'Button' $window).Current.BoundingRectangle
+        foreach ($name in $boxes.Keys) {
+          $box = $boxes[$name]
+          Write-Line "  ${name}: $($box.X), $($box.Y), $($box.Width) x $($box.Height)"
+          Assert ($box.X -ge $frame.Left -and $box.Right -le $frame.Right) "'$name' is cut off."
+          foreach ($other in $boxes.Keys) {
+            if ($other -eq $name) { continue }
+            $both = [System.Windows.Rect]::Intersect($box, $boxes[$other])
+            Assert ($both.IsEmpty -or $both.Width -le 1 -or $both.Height -le 1) "'$name' and '$other' cover each other."
+          }
+        }
+        $rows = $boxes['Music folders'].Y -ge $boxes['Search music'].Bottom ? 2 : 1
+        Assert ($rows -eq ($look.Size -eq 200 ? 2 : 1)) "The search and 'Music folders' are in $rows row(s)."
+      }
+      Step "${where}: each tab lists its own" {
+        foreach ($one in @('Artists', 'The Harbor Trio*'), @('Folders', 'Music\Evening Tide*'), @('Albums', 'Evening Tide*')) {
+          & $choose $one[0]
+          Find $one[1] 'ListItem' $window | Out-Null
+          Save-Picture "$where, $($one[0])" $window
+        }
+      }
+      Step "${where}: Tab goes from the tabs to the search, and on to Music folders" {
+        (& $tab 'Albums').SetFocus()
+        $order = @(foreach ($press in 1..3) { Send-Key 'Tab'; $focus = Get-Focus; $focus ? $focus.Current.Name : '-' })
+        Write-Line "  $($order -join ' > ')"
+        Assert ($order[0] -eq 'Search music') "After the tabs comes '$($order[0])'."
+        Assert ($order[1] -eq 'Music folders') "After the search comes '$($order[1])'."
+      }
+      Step "${where}: the search filters the list" {
+        & $choose 'Albums'
+        (& $tab 'Albums').SetFocus()
+        Send-Key 'Tab'
+        Send-Text 'zzz'
+        Wait-Gone 'Evening Tide*' 'ListItem'
+        Save-Picture "$where, nothing found" $window
+        1..3 | ForEach-Object { Send-Key 'Back' }
+        Send-Text 'slow'
+        Find 'Evening Tide*' 'ListItem' $window | Out-Null
+        Save-Picture "$where, found" $window
+        1..4 | ForEach-Object { Send-Key 'Back' }
+      }
+      Step "${where}: the list of folders opens at its button" {
+        $button = Find 'Music folders' 'Button' $window
+        $button.SetFocus()
+        Send-Key 'Enter'
+        $inside = (Find 'Scan again' 'Button').Current.BoundingRectangle
+        Start-Sleep -Milliseconds 400
+        Save-Picture "$where, Music folders" $window
+        $box = $button.Current.BoundingRectangle
+        Write-Line "  the button: $($box.X) to $($box.Right), down to $($box.Bottom); Scan again: $($inside.X) to $($inside.Right), from $($inside.Y)"
+        Assert ($inside.Y -ge $box.Bottom -and $inside.Y - $box.Bottom -lt 340) 'The list is not right below its button.'
+        Assert ($inside.X -lt $box.Right -and $inside.X -gt $box.Right - 380) 'The list is not at its button.'
+        Send-Key 'Esc'
+        Wait-Gone 'Scan again' 'Button'
+        Wait-Focus 'Music folders'
+      }
+      Close-Window $window
+      Stop-Player
+    }
+  } finally { Remove-ItemProperty $access TextScaleFactor }
+}
+
 Scenario 'library-many' {
   New-Library
   New-Profile -Folders $Many, $Mine

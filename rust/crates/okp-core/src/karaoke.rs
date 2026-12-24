@@ -250,6 +250,62 @@ impl KaraokeCache {
         })
     }
 
+    /// Whether a finished result is kept for `media` as the file is now.
+    #[must_use]
+    pub fn has(&self, media: &Path) -> bool {
+        cache_key(media).is_ok_and(|key| self.read(&key).is_some())
+    }
+
+    /// Remove every finished result except those in the directories `keep` (a song that
+    /// plays needs its stems), and what a crash left behind. Returns how many songs went.
+    pub fn clear(&self, keep: &[PathBuf]) -> io::Result<usize> {
+        self.remove_unfinished();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut removed = 0;
+        let mut failure = None;
+        for entry in entries {
+            let entry = entry?;
+            let dir = entry.path();
+            // A download that runs now is staged under a name with a dot.
+            if entry.file_name().to_string_lossy().starts_with('.')
+                || !entry.file_type()?.is_dir()
+                || keep.contains(&dir)
+            {
+                continue;
+            }
+            // Without its manifest an entry does not count, should the rest be in use.
+            let result = match fs::remove_file(dir.join(MANIFEST)) {
+                Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+                _ => fs::remove_dir_all(&dir),
+            };
+            match result {
+                Ok(()) => removed += 1,
+                Err(error) => failure = Some(error),
+            }
+        }
+        failure.map_or(Ok(removed), Err)
+    }
+
+    /// Remove downloads that a crash or a power cut interrupted. One that may still run, in
+    /// this or another copy of the player, is younger than [`JOB_DEADLINE`] and stays.
+    pub fn remove_unfinished(&self) {
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let stale = || {
+                let modified = entry.metadata().and_then(|metadata| metadata.modified());
+                modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > JOB_DEADLINE))
+            };
+            if name.starts_with('.') && name.ends_with(".part") && stale() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
     /// A fresh staging directory for one download.
     pub fn stage(&self, key: &str) -> io::Result<PathBuf> {
         fs::create_dir_all(&self.dir)?;
@@ -279,7 +335,7 @@ impl KaraokeCache {
         if target.exists() {
             fs::remove_dir_all(&target)?;
         }
-        fs::rename(staging, &target)?;
+        crate::managed_tools::rename_settled(staging, &target)?;
         self.read(key)
             .ok_or_else(|| io::Error::other("karaoke cache entry is incomplete"))
     }
@@ -714,7 +770,9 @@ impl KaraokeTransport for UreqKaraokeTransport {
         let response = request
             .send(ureq::SendBody::from_reader(&mut reader))
             .map_err(|error| map_ureq(&error, cancel))?;
-        Self::finish(response, cancel)
+        // The service has made a job by now. Read which one even after a cancel, or nobody
+        // could tell the service to stop it.
+        Self::finish(response, &AtomicBool::new(false))
     }
 
     fn request(
@@ -919,7 +977,7 @@ impl KaraokeFailure {
     pub fn detail(&self) -> Option<String> {
         match self {
             Self::NotConfigured => {
-                Some("Set karaoke_service_url in the lyrics section of settings.json".to_owned())
+                Some("Enter its address in Settings, under Karaoke Service".to_owned())
             }
             Self::Private => Some("Nothing is uploaded while the session is private".to_owned()),
             Self::Unsupported => Some(format!("Supported: {}", UPLOAD_EXTENSIONS.join(", "))),
@@ -1166,6 +1224,8 @@ pub struct KaraokeJobRequest<'a> {
     /// When false (Private Session) nothing is uploaded and nothing is cached; only an
     /// existing cache entry can be used.
     pub allow_network: bool,
+    /// The FFmpeg that makes a smaller copy of a large file; `None` looks for one on `PATH`.
+    pub ffmpeg: Option<&'a Path>,
 }
 
 /// Run one karaoke job to cached stems: cache hit, else upload, poll, download.
@@ -1193,7 +1253,7 @@ pub fn run_job(
     }
     let token = request.config.token.as_deref();
 
-    let uploaded = upload::send(request.media, cancel, progress, |file| {
+    let uploaded = upload::send(request.media, request.ffmpeg, cancel, progress, |file| {
         transport
             .upload(
                 &format!("{base}/jobs/upload"),
@@ -1268,6 +1328,8 @@ pub fn run_job(
             Ok(_) | Err(_) => {
                 failures += 1;
                 if failures >= MAX_STATUS_FAILURES {
+                    // Nobody will fetch the result. The service may be only too slow to answer.
+                    cancel_remote(base, token, job.id, transport);
                     return Err(KaraokeFailure::Unreachable(
                         "The service stopped answering while the job was running".to_owned(),
                     ));
@@ -1693,6 +1755,56 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_cache_spares_what_is_in_use_and_removes_what_a_crash_left() {
+        let (_dir, _media, cache, _key) = fixture();
+        assert_eq!(cache.clear(&[]).unwrap(), 0, "there is no cache yet");
+        for key in ["one", "two", "three"] {
+            let staging = cache.stage(key).unwrap();
+            fs::write(staging.join(INSTRUMENTAL_ARTIFACT), b"stem").unwrap();
+            cache.commit(key, &staging, None).unwrap();
+        }
+        let running = cache.stage("four").unwrap();
+        let crashed = cache.stage("five").unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * JOB_DEADLINE;
+        File::open(&crashed)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        assert_eq!(cache.clear(&[cache.entry_dir("two")]).unwrap(), 2);
+
+        assert!(cache.read("one").is_none() && cache.read("three").is_none());
+        assert!(cache.read("two").is_some());
+        assert!(running.exists() && !crashed.exists());
+    }
+
+    /// A virus scanner opens a file that was just written, and Windows then moves neither the
+    /// file nor its folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_finished_song_that_a_scanner_reads_for_a_moment_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, _media, cache, _key) = fixture();
+        let staging = cache.stage("one").unwrap();
+        fs::write(staging.join(INSTRUMENTAL_ARTIFACT), b"stem").unwrap();
+        let scanner = File::options()
+            .read(true)
+            .share_mode(7)
+            .open(staging.join(INSTRUMENTAL_ARTIFACT))
+            .unwrap();
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(scanner);
+        });
+
+        let kept = cache.commit("one", &staging, None);
+
+        scan.join().unwrap();
+        assert!(kept.is_ok(), "{kept:?}");
+        assert!(cache.read("one").is_some());
+    }
+
+    #[test]
     fn cache_key_changes_when_the_file_changes() {
         let (_dir, media, _cache, key) = fixture();
         assert_eq!(key.len(), 32);
@@ -1734,6 +1846,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let seen = Mutex::new(Vec::new());
         let cancel = AtomicBool::new(false);
@@ -1783,6 +1896,7 @@ mod tests {
         let offline = Stub::default();
         let private = KaraokeJobRequest {
             allow_network: false,
+            ffmpeg: None,
             ..request
         };
         let again = run_job(&private, &offline, &cancel, &|_| {}, &|_| {}).expect("cached");
@@ -1816,6 +1930,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let stems = run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap();
         let lyrics = stems.lyrics_document().expect("plain lyrics");
@@ -1844,6 +1959,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let error =
             run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap_err();
@@ -1872,6 +1988,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let error = run_job(&request, &stub, &CANCEL, &|_| {}, &|_| {}).unwrap_err();
         assert_eq!(error, KaraokeFailure::Cancelled);
@@ -1970,6 +2087,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let seen = Mutex::new(Vec::new());
         let stems = run_job(
@@ -2031,6 +2149,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let sleeps = Mutex::new(0);
         run_job(
@@ -2078,6 +2197,7 @@ mod tests {
                 cache: &cache,
                 cache_key: &key,
                 allow_network: true,
+                ffmpeg: None,
             };
             run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap();
             assert_eq!(status_polls(&stub), 1);
@@ -2101,6 +2221,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let error =
             run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}).unwrap_err();
@@ -2133,6 +2254,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let error = run_job(&request, &stub, &CANCEL, &|_| {}, &|_| {}).unwrap_err();
         assert_eq!(error, KaraokeFailure::Cancelled);
@@ -2156,6 +2278,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let none = Stub::default();
         let cancel = AtomicBool::new(false);
@@ -2226,11 +2349,17 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         assert!(matches!(
             run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}),
             Err(KaraokeFailure::Unreachable(_))
         ));
+        assert_eq!(
+            stub.log.lock().unwrap().last().unwrap(),
+            "POST http://127.0.0.1:9/jobs/7/cancel",
+            "nobody will fetch the result"
+        );
     }
 
     #[test]
@@ -2485,6 +2614,7 @@ mod tests {
             cache: &cache,
             cache_key: &key,
             allow_network: true,
+            ffmpeg: None,
         };
         let transport = Counting {
             polls: AtomicUsize::new(0),

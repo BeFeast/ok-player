@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Karaoke in the lyrics panel: what is being done, with Cancel; then the original or the instrumental, and the voice. -->
+<UserControl
+    x:Class="OkPlayer.App.Views.KaraokeStrip"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    RequestedTheme="Dark">
+
+    <StackPanel Spacing="8">
+        <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+            <StackPanel VerticalAlignment="Center" Spacing="2">
+                <TextBlock x:Name="TitleText" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap"
+                           Foreground="{StaticResource OkOverVideoTextBrush}" AutomationProperties.LiveSetting="Polite" />
+                <TextBlock x:Name="DetailText" FontSize="12" TextWrapping="Wrap"
+                           Foreground="{StaticResource OkOverVideoTextDimBrush}" />
+            </StackPanel>
+            <Button x:Name="SettingsButton" Grid.Column="1" Content="Open Settings" Click="OnSettings" AllowFocusOnInteraction="False" />
+            <Button x:Name="ActionButton" Grid.Column="2" Click="OnAction" AllowFocusOnInteraction="False" />
+            <StackPanel x:Name="ModeButtons" Grid.Column="3" Orientation="Horizontal" Spacing="4">
+                <ToggleButton x:Name="OriginalButton" Content="Original" Click="OnOriginal" AllowFocusOnInteraction="False" />
+                <ToggleButton x:Name="InstrumentalButton" Content="Karaoke" Click="OnInstrumental" AllowFocusOnInteraction="False" />
+            </StackPanel>
+        </Grid>
+        <ProgressBar x:Name="Meter" Maximum="1" AutomationProperties.Name="Karaoke progress" />
+        <Grid x:Name="VoiceRow" ColumnDefinitions="Auto,*,44" ColumnSpacing="12">
+            <TextBlock Text="Vocals" FontSize="12" VerticalAlignment="Center" Foreground="{StaticResource OkOverVideoTextDimBrush}" />
+            <Slider x:Name="VoiceSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="5" SmallChange="5"
+                    IsThumbToolTipEnabled="False" VerticalAlignment="Center" ValueChanged="OnVoiceChanged"
+                    AutomationProperties.Name="Vocals volume" />
+            <TextBlock x:Name="VoiceText" Grid.Column="2" FontSize="12" TextAlignment="Right" VerticalAlignment="Center"
+                       Foreground="{StaticResource OkOverVideoTextBrush}" />
+        </Grid>
+        <TextBlock x:Name="VoiceNote" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource OkOverVideoTextDimBrush}" />
+    </StackPanel>
+</UserControl>

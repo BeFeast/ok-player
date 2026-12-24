@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use okp_core::karaoke::{KaraokeCache, cache_key};
+use okp_core::karaoke::KaraokeCache;
 
 use super::wire::{HistoryEntry, HistoryQueryResult};
 use crate::protocol::SourceKind;
@@ -104,11 +104,6 @@ impl KaraokeBadges {
     }
 }
 
-/// Whether a ready karaoke result is cached for `path` as the file is now.
-pub(crate) fn has_cached_karaoke(cache: &KaraokeCache, path: &Path) -> bool {
-    cache_key(path).is_ok_and(|key| cache.read(&key).is_some())
-}
-
 fn run(
     cache: &KaraokeCache,
     inbox: &Receiver<Vec<String>>,
@@ -126,7 +121,7 @@ fn run(
         paths.dedup();
         let mut any = false;
         for path in paths {
-            let ready = has_cached_karaoke(cache, Path::new(&path));
+            let ready = cache.has(Path::new(&path));
             let previous = lock(known).insert(path, ready);
             any |= previous.unwrap_or(false) != ready;
         }
@@ -147,6 +142,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use std::fs;
     use std::time::{Duration, Instant, SystemTime};
+
+    use okp_core::karaoke::cache_key;
 
     use super::*;
     use crate::protocol::MediaSource;

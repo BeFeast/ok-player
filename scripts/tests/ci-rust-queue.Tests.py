@@ -610,7 +610,8 @@ class Commands(Bench):
 
     def test_clippy_denies_warnings(self):
         code, calls = self.run_check("clippy")
-        self.assertEqual((code, calls), (0, ["clippy --workspace --all-targets -- -D warnings"]))
+        self.assertEqual((code, calls), (0, ["clippy --workspace --all-targets -- -D warnings",
+                                             "check --locked -p okp-ffi"]))
 
     def test_tests_leave_out_only_the_playback_binary(self):
         code, calls = self.run_check("tests")

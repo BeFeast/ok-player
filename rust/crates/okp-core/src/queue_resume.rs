@@ -1076,7 +1076,7 @@ pub struct PreparedSave {
 
 /// Windows refuses to move or replace a file that another program has open, as a virus scanner does
 /// with a new one for a moment. Waits, and says whether to try again.
-fn refused_for_now(error: &io::Error, tries: &mut u32) -> bool {
+pub(crate) fn refused_for_now(error: &io::Error, tries: &mut u32) -> bool {
     const SHARING_VIOLATION: i32 = 32;
     let again = cfg!(windows)
         && *tries < 8

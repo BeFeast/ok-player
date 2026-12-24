@@ -110,6 +110,27 @@ try {
         -Existing 'an older release' -Content 'the released bytes'
     Test-Fetch -Label 'an outdated file does not survive a failed download' `
         -Existing 'an older release' -Tag 'latest' -Fails '404'
+
+    # -Verify looks at a file elsewhere: a space in the path, no network, and nothing is changed.
+    $elsewhere = Join-Path $work 'a published player'
+    New-Item -ItemType Directory -Path $elsewhere | Out-Null
+    $untouched = Join-Path $work 'untouched'
+    foreach ($case in @(
+            @{ Label = 'a published file with the pinned digest passes'; Name = 'good.exe'; Content = 'the released bytes'; Fails = '' },
+            @{ Label = 'another ffmpeg in a package is refused'; Name = 'other.exe'; Content = 'a working ffmpeg of another build'; Fails = "expected $exeSha" },
+            @{ Label = 'a package without the file is refused'; Name = 'missing.exe'; Content = ''; Fails = 'There is no file to verify' })) {
+        $file = Join-Path $elsewhere $case.Name
+        if ($case.Content) { [System.IO.File]::WriteAllText($file, $case.Content) }
+        $message = ''
+        try { & $fetch -Verify $file -Dest $untouched -Sha256 $exeSha -BaseUrl $offline 6>$null } catch { $message = $_.Exception.Message }
+        $kept = if (Test-Path -LiteralPath $file) { [System.IO.File]::ReadAllText($file) } else { '' }
+        $asExpected = if ($case.Fails) { $message -like "*$($case.Fails)*" } else { -not $message }
+        if ($asExpected -and $kept -ceq $case.Content -and -not (Test-Path -LiteralPath $untouched)) { Write-Host "ok: $($case.Label)" }
+        else {
+            Write-Host "FAIL: $($case.Label) - message '$message', the file holds '$kept'"
+            $failures++
+        }
+    }
 }
 finally {
     $listener.Stop()

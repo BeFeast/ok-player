@@ -59,6 +59,7 @@ public sealed partial class SettingsWindow : Window
             App.Settings.Changed -= ApplyTheme;
             App.MpvVersionChanged -= OnMpvVersionChanged;
             App.Updates.Changed -= OnUpdatesChanged;
+            KaraokeService.Close();
             _copyStatusTimer?.Stop(); // don't let a pending copy-status tick write to a torn-down element
             if (Content is FrameworkElement r)
                 r.ActualThemeChanged -= OnActualThemeChanged;

@@ -239,6 +239,16 @@ pub fn diagnose_mpv_runtime(
         .then(|| missing_codec_diagnostic(environment, None))
 }
 
+/// A log line saying a filter graph could not be built: FFmpeg's parser reports a filter the
+/// engine's FFmpeg lacks, and mpv reports the graph it gave up on.
+#[must_use]
+pub fn is_audio_graph_failure(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("no such filter")
+        || message.contains("parsing the filter graph failed")
+        || message.contains("lavfi-complex")
+}
+
 /// Lightweight semantic filter used by engine wrappers before they enqueue a
 /// runtime decoder-warning event. The user-facing diagnosis remains in this
 /// module so shells never parse libmpv log text.
@@ -655,5 +665,16 @@ mod tests {
                 fatal: 2,
             }
         );
+    }
+
+    #[test]
+    fn audio_graph_failures_are_recognised_from_the_engine_log() {
+        assert!(is_audio_graph_failure("ffmpeg: No such filter: 'amix'"));
+        assert!(is_audio_graph_failure(
+            "lavfi: parsing the filter graph failed"
+        ));
+        assert!(!is_audio_graph_failure(
+            "ffmpeg/audio: mp3float: Header missing"
+        ));
     }
 }

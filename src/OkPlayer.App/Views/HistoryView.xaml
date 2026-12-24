@@ -239,6 +239,11 @@
                                                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                                                            ToolTipService.ToolTip="{x:Bind Path}" />
                                                             </StackPanel>
+                                                            <!-- never beside Find: it is for a file that is there -->
+                                                            <FontIcon Grid.Column="1" Glyph="&#xE720;" FontSize="13" Margin="13,0,0,0" VerticalAlignment="Center"
+                                                                      Visibility="{x:Bind KaraokeVisibility, Mode=OneWay}"
+                                                                      Foreground="{ThemeResource OkAccentTextBrush}"
+                                                                      AutomationProperties.Name="Karaoke ready" ToolTipService.ToolTip="Karaoke ready" />
                                                             <Button Grid.Column="1" Content="Find&#x2026;" Tag="{x:Bind}" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
                                                                     Visibility="{x:Bind FindVisibility, Mode=OneWay}" Margin="13,0,0,0" Padding="10,4"
                                                                     FontSize="12" CornerRadius="7" VerticalAlignment="Center"
@@ -339,6 +344,12 @@
                                                                                Visibility="{x:Bind UnavailableVisibility, Mode=OneWay}"
                                                                                FontSize="10" FontWeight="SemiBold" Foreground="White" />
                                                                 </Grid>
+                                                            </Border>
+                                                            <Border Grid.Row="0" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6,6,0,0"
+                                                                    CornerRadius="5" Padding="6,3" Background="#99000000"
+                                                                    Visibility="{x:Bind KaraokeVisibility, Mode=OneWay}">
+                                                                <FontIcon Glyph="&#xE720;" FontSize="12" Foreground="White"
+                                                                          AutomationProperties.Name="Karaoke ready" ToolTipService.ToolTip="Karaoke ready" />
                                                             </Border>
                                                             <Button Grid.Row="0" Content="Find&#x2026;" Tag="{x:Bind}" Click="OnRowFindClick" Tapped="OnRowMenuButtonTapped"
                                                                     Visibility="{x:Bind FindVisibility, Mode=OneWay}" Margin="6,6,0,0" Padding="10,4"

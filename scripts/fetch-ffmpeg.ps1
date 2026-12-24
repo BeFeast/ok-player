@@ -11,13 +11,17 @@
   $Build, $ZipSha256 and $Sha256 together. Take the build of the last day of a
   month: upstream deletes the others after about two weeks, and its rolling
   "latest" is missing now and then. The digest of the zip is in the release's
-  checksums.sha256; that of ffmpeg.exe has to be computed.
+  checksums.sha256; that of ffmpeg.exe has to be computed. Change the build named in
+  THIRD-PARTY-NOTICES.md, "Obtaining the source", with them.
 
   A file that already has the pinned digest is kept without network access. Any
   other file is deleted first, so native\ffmpeg\ never holds an unverified or
   outdated executable, and a failed download or a wrong digest is an error.
   The archive is checked before it is opened. Both installer scripts call this
   one before they publish.
+
+  -Verify checks a file that is somewhere else already, in a publish folder or an
+  installed player, against the same digest. It downloads and changes nothing.
 #>
 param(
     [string]$Dest = (Join-Path $PSScriptRoot '..' 'native' 'ffmpeg'),
@@ -26,7 +30,8 @@ param(
     [string]$ZipSha256 = '9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14',
     [string]$Sha256 = '943fb4f3be0e00b59b266dcc29c9936334d8e562215a55019525e5ce42f1ae99',
     # Overridden only by scripts/tests/fetch-ffmpeg.Tests.ps1.
-    [string]$BaseUrl = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download'
+    [string]$BaseUrl = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download',
+    [string]$Verify
 )
 $ErrorActionPreference = 'Stop'
 
@@ -34,6 +39,13 @@ function Assert-Sha256 {
     param([string]$Path, [string]$Expected, [string]$Name)
     $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $Expected) { throw "$Name has SHA-256 $actual, expected $Expected" }
+}
+
+if ($PSBoundParameters.ContainsKey('Verify')) {
+    if (-not $Verify -or -not (Test-Path -LiteralPath $Verify -PathType Leaf)) { throw "There is no file to verify: '$Verify'" }
+    Assert-Sha256 -Path $Verify -Expected $Sha256 -Name $Verify
+    Write-Host "Verified: $Verify is ffmpeg.exe of $Build"
+    return
 }
 
 $exe = Join-Path $Dest 'ffmpeg.exe'
