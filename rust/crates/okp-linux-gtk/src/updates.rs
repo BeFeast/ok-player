@@ -63,6 +63,11 @@ pub(crate) fn settings_raw_mpv_section(
     status.set_max_width_chars(58);
     status.set_wrap(true);
     section.append(&status);
+    state.borrow_mut().mpv_conf_edit = Some(MpvConfEdit::new(
+        editor.buffer(),
+        status.clone(),
+        Rc::clone(&status_toast),
+    ));
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.add_css_class("okp-settings-action-row");
@@ -96,12 +101,13 @@ pub(crate) fn settings_raw_mpv_section(
     section
 }
 
+/// Returns whether the text is saved.
 pub(crate) fn apply_raw_mpv_config_setting(
     text: &str,
     status: &gtk::Label,
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
-) {
+) -> bool {
     use okp_session::advanced_settings::{LinuxMpvConfigEdit, edit_linux_mpv_config};
 
     let result = {
@@ -113,11 +119,13 @@ pub(crate) fn apply_raw_mpv_config_setting(
         LinuxMpvConfigEdit::Invalid(message) => {
             status.set_text(&message);
             status_toast.show("mpv.conf has an error");
+            return false;
         }
         LinuxMpvConfigEdit::SaveFailed(error) => {
             eprintln!("Failed to save custom mpv.conf setting: {error}");
             status.set_text("Could not save mpv.conf.");
             status_toast.show("Could not save mpv.conf");
+            return false;
         }
         LinuxMpvConfigEdit::Applied => {
             status.set_text("Saved and applied to the current mpv session.");
@@ -137,6 +145,7 @@ pub(crate) fn apply_raw_mpv_config_setting(
             status_toast.show("mpv.conf saved");
         }
     }
+    true
 }
 
 pub(crate) fn text_buffer_string(buffer: &gtk::TextBuffer) -> String {
@@ -1649,6 +1658,15 @@ pub(crate) fn take_primary_update_action(
     let presentation = state.borrow().linux_update.describe();
     if !presentation.actions_enabled {
         return;
+    }
+    // Before anything waits for this process to exit.
+    if presentation.action_closes_the_app {
+        let (again, toast) = (Rc::clone(&state), Rc::clone(&status_toast));
+        if asks_about_mpv_conf_edits(&state, move || {
+            take_primary_update_action(Rc::clone(&again), Rc::clone(&toast));
+        }) {
+            return;
+        }
     }
     // The button may be either surface's, and the offer banner shows the check
     // when that is the action, so the dispatch reads the projection's own

@@ -477,6 +477,11 @@ impl SettingsStore {
         self.data.advanced.mpv_conf.as_deref().unwrap_or("")
     }
 
+    /// Whether saving `text` would change the raw mpv config. Blank text is no config.
+    pub fn changes_raw_mpv_config(&self, text: &str) -> bool {
+        raw_mpv_config_setting(text) != raw_mpv_config_setting(self.raw_mpv_config())
+    }
+
     pub fn raw_keybindings_config(&self) -> &str {
         self.data.advanced.keybindings.as_deref().unwrap_or("")
     }
@@ -2849,6 +2854,18 @@ mod tests {
         settings.set_raw_mpv_config("scale=ewa_lanczossharp\nprofile=gpu-hq\n");
 
         assert!(!settings.dirty);
+    }
+
+    #[test]
+    fn raw_mpv_config_is_changed_by_other_text_only() {
+        let mut settings = store();
+        assert!(!settings.changes_raw_mpv_config(" \n"));
+        assert!(settings.changes_raw_mpv_config("profile=gpu-hq"));
+
+        settings.set_raw_mpv_config("profile=gpu-hq\n");
+        assert!(!settings.changes_raw_mpv_config("profile=gpu-hq\n"));
+        assert!(settings.changes_raw_mpv_config("profile=gpu-hq\n# later\n"));
+        assert!(settings.changes_raw_mpv_config(""));
     }
 
     #[test]

@@ -177,6 +177,17 @@ pub(crate) fn build_companion_window(
 
     let close_state = Rc::clone(state);
     window.connect_close_request(move |window| {
+        let shutting_down = close_state.borrow().companion_windows.shutting_down;
+        if kind == CompanionWindowKind::Settings && !shutting_down {
+            let settings = window.downgrade();
+            if asks_about_mpv_conf_edits(&close_state, move || {
+                if let Some(settings) = settings.upgrade() {
+                    settings.close();
+                }
+            }) {
+                return glib::Propagation::Stop;
+            }
+        }
         let width = window.width();
         let height = window.height();
         if env::var_os("OKP_DEBUG_INTERACTIONS").is_some() {
@@ -189,7 +200,6 @@ pub(crate) fn build_companion_window(
         }
         let retain = {
             let mut state = close_state.borrow_mut();
-            let shutting_down = state.companion_windows.shutting_down;
             let slot = state.companion_windows.slot_mut(kind);
             if width > 0 && height > 0 {
                 slot.restored_size = Some(window_fit::WindowSize { width, height });
