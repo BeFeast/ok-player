@@ -244,6 +244,22 @@ public sealed class YouTubeBrowserTests : IDisposable
     }
 
     [Fact]
+    public async Task A_page_that_does_not_answer_is_not_loading_for_ever()
+    {
+        bool broken = true;
+        using var browser = new YouTubeBrowser(
+            _ => broken ? throw new OkpCoreException(OkpCoreFailure.InvalidResponse, "x") : _core, isPrivate: false);
+        Assert.Equal("Loading videos\u2026", browser.Placeholder?.Title);
+        await browser.RefreshAsync();
+        Assert.False(browser.Waiting);
+        Assert.Equal("Could not load YouTube", browser.Placeholder?.Title);
+
+        broken = false;
+        await browser.RetryAsync();
+        Assert.Equal("Discover videos", browser.Placeholder?.Title);
+    }
+
+    [Fact]
     public async Task Closing_the_window_drops_a_running_search_and_frees_the_page()
     {
         var (started, go) = HoldFetch();

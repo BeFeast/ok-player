@@ -220,6 +220,9 @@
                 <MenuFlyoutItem Text="Jellyfin&#x2026;" Click="OnJellyfinClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8F1;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="YouTube&#x2026;" Click="OnYouTubeClick">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE714;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem x:Name="OpenFileLocationItem" Text="Open file location" Click="OnOpenFileLocationClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE838;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -567,6 +570,13 @@
                                 <TextBlock Text="Jellyfin" FontSize="12" FontWeight="Medium" />
                             </StackPanel>
                         </Button>
+                        <Button Click="OnYouTubeClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE714;" FontSize="13" />
+                                <TextBlock Text="YouTube" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
                         <Ellipse Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
@@ -858,6 +868,7 @@
                             <MenuFlyout MenuFlyoutPresenterStyle="{StaticResource OkMenuFlyoutPresenterStyle}">
                                 <MenuFlyoutItem Text="Open file&#x2026;" Click="OnOpenFromMenu" />
                                 <MenuFlyoutItem Text="Jellyfin&#x2026;" Click="OnJellyfinClick" />
+                                <MenuFlyoutItem Text="YouTube&#x2026;" Click="OnYouTubeClick" />
                                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
                                 <MenuFlyoutItem Text="Export clip/GIF&#x2026;" Click="OnExportClipClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />

@@ -68,6 +68,7 @@ public sealed partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            Player.CloseYouTubeWindow();
             Player.Shutdown(); // Closed may arrive without XAML Unloaded
             _systemMediaControls?.Dispose();
             _systemMediaControls = null;

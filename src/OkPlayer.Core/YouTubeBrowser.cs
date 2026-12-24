@@ -58,6 +58,9 @@ public sealed class YouTubeBrowser : IDisposable
     /// <summary>YouTube is being asked for the current feed.</summary>
     public bool Busy { get; private set; }
 
+    /// <summary>There is nothing to say about the current feed yet.</summary>
+    public bool Waiting => Busy || (Page is null && Error is null && CoreProblem is null);
+
     /// <summary>Why the current feed could not be read. <see cref="RetryAsync"/> asks again.</summary>
     public string? Error { get; private set; }
 
@@ -95,7 +98,7 @@ public sealed class YouTubeBrowser : IDisposable
         {
             if (CoreProblem is not null || Page is { Total: > 0 })
                 return null;
-            if (Busy || Page is null)
+            if (Waiting)
                 return ("Loading videos\u2026", "");
             if (Error is not null)
                 return (Error, "");
