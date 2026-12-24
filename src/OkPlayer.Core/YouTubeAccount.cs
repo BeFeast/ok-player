@@ -44,8 +44,10 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     internal YouTubeAccount(string directory, IDataProtector protector, Func<long> now)
     {
         (_directory, _protector, _now) = (directory, protector, now);
-        // Nothing runs yet, so whatever is there was left by a player that ended in the middle of a lookup.
+        // Nothing runs yet and no sign-in window is open, so whatever is there was left by a player that ended in
+        // the middle of a lookup, or before the browser of its sign-in window had let go of the profile.
         YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero);
+        RemoveProfile(attempts: 1);
     }
 
     /// <summary>The sign-in was made, changed or removed. Raised on the thread that did it.</summary>

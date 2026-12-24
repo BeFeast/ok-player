@@ -279,17 +279,22 @@ public class YouTubeAccountTests
     }
 
     [Fact]
-    public void Starting_removes_the_cookies_file_of_a_player_that_ended_in_a_lookup()
+    public void Starting_removes_what_a_player_that_ended_too_early_left()
     {
         string cookies = Path.Combine(_folder, "youtube-cookies");
         Directory.CreateDirectory(cookies);
         string left = Path.Combine(cookies, YouTubeCookieFile.Prefix + "left.txt");
         File.WriteAllText(left, "left");
+        string profile = Path.Combine(_folder, "youtube-signin-profile");
+        Directory.CreateDirectory(Path.Combine(profile, "EBWebView"));
+        File.WriteAllText(Path.Combine(profile, "EBWebView", "Cookies"), "profile");
 
         YouTubeAccount account = Open();
 
         Assert.Equal(cookies, account.CookieFolder);
-        Assert.False(File.Exists(left));
+        Assert.False(File.Exists(left)); // it ended in the middle of a lookup
+        Assert.Equal(profile, account.ProfileFolder);
+        Assert.False(Directory.Exists(profile)); // it ended before the sign-in window's browser let go
     }
 }
 
