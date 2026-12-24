@@ -1097,7 +1097,7 @@ configuration directory. It starts in private mode. Use
 `okp_local_catalog_set_private` on each privacy transition and discard replies
 from older sessions. Serialize blocking `okp_local_catalog_request` calls on
 a worker queue. Release replies with `okp_string_free` and the idle handle
-with `okp_local_catalog_free`. Request and response documents contain local
+with `okp_local_catalog_free`. These functions need no `live-mpv`. Request and response documents contain local
 paths and should stay out of logs.
 
 Each request has an `action`. After the user chooses a directory and answers

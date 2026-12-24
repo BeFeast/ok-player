@@ -14,6 +14,9 @@ public enum LinkProblem { Missing, Denied, NotConnected, OtherServer }
 /// <summary>A dropped item or a link that did not open.</summary>
 public sealed record SkippedLink(string Name, LinkProblem Problem);
 
+/// <summary>A place that did not open, by the path that leads to it through the links.</summary>
+public sealed record UnreadPlace(string ShownPath, LinkProblem Problem);
+
 /// <summary>A media file. <paramref name="Path"/> is where it really is, so it keeps one place in History however
 /// it was reached. <paramref name="ShownPath"/> leads through the links that were followed.</summary>
 public sealed record ScannedMedia(string Path, string ShownPath)
@@ -26,6 +29,9 @@ public sealed record ScannedMedia(string Path, string ShownPath)
 public sealed record FolderScanResult(
     IReadOnlyList<ScannedMedia> Media, IReadOnlyList<SkippedLink> Skipped, IReadOnlyList<string> Unread)
 {
+    /// <summary>Every place that did not open and why. A limit of the scan is only in <c>Unread</c>.</summary>
+    public IReadOnlyList<UnreadPlace> Places { get; init; } = [];
+
     /// <summary>False when a folder failed or the scan reached one of its limits.</summary>
     public bool Complete => Unread.Count == 0;
 
@@ -48,6 +54,11 @@ public sealed record FolderScanResult(
         return this with { Media = FolderScan.Sorted(media.Concat(kept)) };
     }
 }
+
+/// <summary>What a scan tells while it runs, on the thread that runs it.</summary>
+/// <param name="Answered">A chosen folder has answered. May be told more than once.</param>
+/// <param name="Found">A media file.</param>
+internal sealed record ScanProgress(Action Answered, Action<ScannedMedia> Found);
 
 /// <summary>Collects the media files under dropped files and folders so they can become a playlist, following
 /// linked folders: symbolic links, NTFS junctions and <c>.lnk</c> shortcuts. A folder is read once however many
@@ -74,6 +85,8 @@ public sealed class FolderScan
     /// a silent place does not count, or it would cost the others their time.</summary>
     internal TimeSpan LinkedBudget { get; init; } = TimeSpan.FromSeconds(30);
     internal int MaxLinks { get; init; } = 1000;
+    /// <summary>Names inside the folder that are passed over, with all that is in them.</summary>
+    internal Func<string, bool> Leave { get; init; } = _ => false;
     internal IFolderFiles Files { get; init; } = RealFolderFiles.Instance;
     internal Patience Patience { get; init; } = Patience.Shared;
 
@@ -81,7 +94,32 @@ public sealed class FolderScan
     /// <exception cref="OperationCanceledException">The scan was cancelled. There is no partial result, so
     /// nothing can replace a list that is already shown.</exception>
     public FolderScanResult Run(IEnumerable<string> roots, CancellationToken cancel = default) =>
-        new Walk(this, cancel).Run(roots);
+        Run(roots, [], null, cancel);
+
+    /// <param name="alsoChosen">Other places the user chose: a link may lead to their servers too.</param>
+    internal FolderScanResult Run(IEnumerable<string> roots, IEnumerable<string> alsoChosen, ScanProgress? progress,
+        CancellationToken cancel) =>
+        new Walk(this, progress, cancel).Run(roots, alsoChosen);
+
+    /// <summary>Look for one file again, just before it is opened. Blocks no longer than a disk may stay silent.</summary>
+    /// <param name="mayAsk">Whether a shortcut may lead to this server.</param>
+    /// <returns>Where the file really is, or why it cannot be opened.</returns>
+    internal (string? Path, LinkProblem Problem) Find(string path, Func<string, bool> mayAsk, CancellationToken cancel)
+    {
+        string place = Walk.Place(path, Files.Where(path));
+        LinkTarget? target = null;
+        LinkProblem? problem = null;
+        bool answered = !Patience.IsSilent(place) && Patience.Run<(LinkTarget? Target, LinkProblem? Problem)>(place, emit =>
+        {
+            try { emit((Files.Follow(path, mayAsk), null)); }
+            catch (Exception e) { emit((null, Walk.Reason(e))); }
+        }, answer => (target, problem) = answer, RootPatience, cancel);
+        if (!answered)
+            return (null, LinkProblem.NotConnected);
+        if (target is not { Kind: TargetKind.File } file)
+            return (null, problem ?? LinkProblem.Missing);
+        return (Walk.Playable(file.Path, path), default);
+    }
 
     internal static bool IsUnder(string path, string folder) =>
         Paths.Equals(path, folder) ||
@@ -96,7 +134,7 @@ public sealed class FolderScan
         media.OrderBy(item => item.ShownPath, NaturalComparer.Instance).ToList();
 
     /// <summary>The state of one run.</summary>
-    private sealed class Walk(FolderScan scan, CancellationToken cancel)
+    private sealed class Walk(FolderScan scan, ScanProgress? progress, CancellationToken cancel)
     {
         /// <param name="Shown">The path through the links.</param>
         /// <param name="Link">The name to report when this folder itself does not open; null for a plain subfolder.</param>
@@ -107,6 +145,7 @@ public sealed class FolderScan
         private readonly List<ScannedMedia> _media = [];
         private readonly List<SkippedLink> _skipped = [];
         private readonly List<string> _unread = [];
+        private readonly List<UnreadPlace> _places = [];
         private readonly HashSet<string> _seenFolders = new(Paths), _seenFiles = new(Paths);
         private readonly Queue<Folder> _folders = new();
         private List<Link> _links = [];
@@ -116,8 +155,10 @@ public sealed class FolderScan
         private TimeSpan _listingLinked;
         private int _linksFollowed;
 
-        public FolderScanResult Run(IEnumerable<string> roots)
+        public FolderScanResult Run(IEnumerable<string> roots, IEnumerable<string> alsoChosen)
         {
+            foreach (string path in alsoChosen)
+                Know(path);
             Follow(roots.Select(root => new Link(root, Shown(root), 0)).ToList(), isRoot: true);
             ListFolders(linked: false);
             // The real folders come first and the links behind them, level by level. So a link into the dropped
@@ -134,7 +175,7 @@ public sealed class FolderScan
                 Follow(links, isRoot: false);
                 ListFolders(linked: true);
             }
-            return new FolderScanResult(Sorted(_media), _skipped, _unread);
+            return new FolderScanResult(Sorted(_media), _skipped, _unread) { Places = _places };
         }
 
         private void ListFolders(bool linked)
@@ -181,12 +222,17 @@ public sealed class FolderScan
             }
             else if (fault is not null)
                 NotRead(folder.Shown, folder.Link, Reason(fault));
+            else
+                progress?.Answered();
             return answered;
         }
 
         private void Take(Folder folder, FolderEntry entry)
         {
             string name = Path.GetFileName(entry.Path);
+            progress?.Answered();
+            if (scan.Leave(name))
+                return;
             string shown = Path.Combine(folder.Shown, name), identity = Path.Combine(folder.Identity, name);
             if (entry.Kind == EntryKind.File)
                 AddFile(entry.Path, shown, identity);
@@ -286,9 +332,11 @@ public sealed class FolderScan
                         PatienceFor(scan.Files.Where(target.Path), isRoot)));
             }
             else if (target.Kind == TargetKind.File)
-                // A link may carry the only media name, as in a store that names files by their content.
-                AddFile(MediaFormats.IsMedia(target.Path) ? target.Path : link.Path, link.Shown, target.Identity);
+                AddFile(Playable(target.Path, link.Path), link.Shown, target.Identity);
         }
+
+        /// <summary>A link may carry the only media name, as in a store that names files by their content.</summary>
+        internal static string Playable(string target, string link) => MediaFormats.IsMedia(target) ? target : link;
 
         /// <summary>A linked video on a silent server stays in the list; playing it asks again.</summary>
         private void NoAnswer(Link link)
@@ -299,8 +347,11 @@ public sealed class FolderScan
 
         private void AddFile(string path, string shown, string identity, bool kept = false)
         {
-            if (MediaFormats.IsMedia(path) && _seenFiles.Add(identity))
-                _media.Add(new ScannedMedia(path, shown) { Kept = kept });
+            if (!MediaFormats.IsMedia(path) || !_seenFiles.Add(identity))
+                return;
+            var media = new ScannedMedia(path, shown) { Kept = kept };
+            _media.Add(media);
+            progress?.Found(media);
         }
 
         private void NotRead(string shown, string? link, LinkProblem problem)
@@ -309,15 +360,17 @@ public sealed class FolderScan
                 _skipped.Add(new SkippedLink(link, problem));
             if (problem != LinkProblem.Missing)
                 _unread.Add(shown);
+            if (link is not null || problem != LinkProblem.Missing) // a plain folder deleted meanwhile is just gone
+                _places.Add(new UnreadPlace(shown, problem));
         }
 
         /// <summary>A silent server is silent for all its folders; a silent local folder only for itself.</summary>
-        private static string Place(string path, Location at) => at.IsServer ? at.Root : path;
+        internal static string Place(string path, Location at) => at.IsServer ? at.Root : path;
 
         private static string Name(Link link) =>
             Path.GetFileName(Path.TrimEndingDirectorySeparator(link.Shown)) is { Length: > 0 } name ? name : link.Shown;
 
-        private static LinkProblem Reason(Exception fault) => fault switch
+        internal static LinkProblem Reason(Exception fault) => fault switch
         {
             ServerNotAskedException => LinkProblem.OtherServer,
             UnauthorizedAccessException => LinkProblem.Denied,

@@ -121,3 +121,15 @@ internal sealed class SaveVideoHandle : SafeHandleZeroOrMinusOneIsInvalid
         return true;
     }
 }
+
+/// <summary>Owns an <c>OkpLocalCatalog*</c>. A call in progress keeps it alive.</summary>
+internal sealed class LocalCatalogHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public LocalCatalogHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_local_catalog_free(handle);
+        return true;
+    }
+}

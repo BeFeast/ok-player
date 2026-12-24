@@ -278,6 +278,7 @@ public sealed partial class PlayerView : UserControl
         CloseMusicLibrary();
         _lyrics.Dispose();
         ClosePlaylists();
+        CloseLibrary();
         _clipDialog?.Stop();
         CloseSaveVideo();
         CloseInFocus();
@@ -1658,6 +1659,7 @@ public sealed partial class PlayerView : UserControl
         _youTubeWindow?.PrivateChanged(_history.Private);
         YouTubeSignInPrivateChanged();
         PlaylistsPrivateChanged();
+        _library?.SetPrivate(_history.Private);
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 

@@ -48,8 +48,8 @@ public static class OkpCore
         }
     }
 
-    /// <summary>Whether the core was built with the <c>live-mpv</c> feature: playback, music, the local
-    /// catalog, posters, subtitle services, scene and picture search, signed updates.</summary>
+    /// <summary>Whether the core was built with the <c>live-mpv</c> feature: playback, music, posters,
+    /// subtitle services, scene and picture search, signed updates.</summary>
     /// <exception cref="OkpCoreException">The core cannot be used at all.</exception>
     public static bool HasLiveMpv => ExportsLiveMpv(Library.Value);
 

@@ -19,7 +19,7 @@ public sealed class LocalCatalogTests : IDisposable
 
     private string Video(string name) => Path.Combine(_videos, name);
 
-    [LiveMpvFact]
+    [Fact]
     public void Folders_are_kept_and_scanned()
     {
         using (var catalog = new LocalCatalog(_media.File("profile")))
@@ -47,7 +47,7 @@ public sealed class LocalCatalogTests : IDisposable
         Assert.Empty(next.Scan().Items);
     }
 
-    [LiveMpvFact]
+    [Fact]
     public void A_private_session_changes_nothing()
     {
         using var catalog = new LocalCatalog(_media.File("profile"));
@@ -61,7 +61,33 @@ public sealed class LocalCatalogTests : IDisposable
         Assert.Single(catalog.Scan().Folders);
     }
 
-    [LiveMpvFact]
+    [Fact]
+    public void A_shell_that_reads_folders_itself_gets_only_the_list()
+    {
+        string profile = _media.File("profile"), settings = Path.Combine(profile, "library-folders.json");
+        using (var catalog = new LocalCatalog(profile))
+        {
+            Assert.Empty(catalog.Folders());
+            Assert.Contains("private", Assert.Throws<LocalCatalogException>(() => catalog.Choose(_videos)).Message);
+            catalog.SetPrivate(false);
+            Assert.Equal([new ChosenFolder(_videos, Online: false)], catalog.Choose(_videos));
+            string inside = Directory.CreateDirectory(Path.Combine(_videos, "2024")).FullName;
+            Assert.Contains("overlap", Assert.Throws<LocalCatalogException>(() => catalog.Choose(inside)).Message);
+        }
+
+        using var next = new LocalCatalog(profile);
+        next.SetPrivate(false);
+        Assert.Equal([new ChosenFolder(_videos, Online: false)], next.Folders());
+        Assert.Empty(next.Forget(_videos));
+        Assert.True(File.Exists(Video("Album.flac")));
+
+        File.WriteAllText(settings, "{");
+        Assert.Contains("not been changed", Assert.Throws<LocalCatalogException>(() => next.Folders()).Message);
+        Assert.Throws<LocalCatalogException>(() => next.Choose(_videos));
+        Assert.Equal("{", File.ReadAllText(settings));
+    }
+
+    [Fact]
     public void What_the_core_refuses_is_explained()
     {
         using var catalog = new LocalCatalog(_media.File("profile"));
@@ -77,7 +103,7 @@ public sealed class LocalCatalogTests : IDisposable
         Assert.Contains("not been changed", Assert.Throws<LocalCatalogException>(() => catalog.Scan()).Message);
     }
 
-    [LiveMpvFact]
+    [Fact]
     public void Text_that_would_change_on_the_way_is_refused()
     {
         using var catalog = new LocalCatalog(_media.File("profile"));
@@ -89,7 +115,7 @@ public sealed class LocalCatalogTests : IDisposable
         Assert.Throws<ArgumentException>("path", () => LocalCatalog.IsEpisode("S01E01\ud800"));
     }
 
-    [LiveMpvFact]
+    [Fact]
     public void An_episode_is_known_by_its_file_name()
     {
         Assert.True(LocalCatalog.IsEpisode("/Сериал/S01E01.mp4"));
@@ -111,7 +137,7 @@ public sealed class LocalCatalogTests : IDisposable
             LocalCatalogJson.Default.LocalDetailsReply).Details.Poster);
     }
 
-    [LiveMpvFact]
+    [Fact]
     public unsafe void Disposed_null_and_bad_utf8_are_refused()
     {
         var catalog = new LocalCatalog(_media.File("profile"));
@@ -121,19 +147,19 @@ public sealed class LocalCatalogTests : IDisposable
         Assert.Throws<ObjectDisposedException>(() => catalog.SetPrivate(true));
 
         using var none = new LocalCatalogHandle();
-        LiveMpvMethods.okp_local_catalog_set_private(none, true);
+        NativeMethods.okp_local_catalog_set_private(none, true);
         fixed (byte* bad = new byte[] { 0xFF, 0 }, root = Utf8Text.Encode(_media.Path, "root"), scan = "{\"action\":\"scan\"}\0"u8)
         {
-            using var forNull = LiveMpvMethods.okp_local_catalog_new(null);
-            using var forBad = LiveMpvMethods.okp_local_catalog_new(bad);
+            using var forNull = NativeMethods.okp_local_catalog_new(null);
+            using var forBad = NativeMethods.okp_local_catalog_new(bad);
             Assert.True(forNull.IsInvalid && forBad.IsInvalid);
-            using var live = LiveMpvMethods.okp_local_catalog_new(root);
-            using var fromNone = LiveMpvMethods.okp_local_catalog_request(none, scan);
-            using var ofNull = LiveMpvMethods.okp_local_catalog_request(live, null);
+            using var live = NativeMethods.okp_local_catalog_new(root);
+            using var fromNone = NativeMethods.okp_local_catalog_request(none, scan);
+            using var ofNull = NativeMethods.okp_local_catalog_request(live, null);
             Assert.True(fromNone.IsInvalid && ofNull.IsInvalid);
-            using var ofBad = LiveMpvMethods.okp_local_catalog_request(live, bad);
+            using var ofBad = NativeMethods.okp_local_catalog_request(live, bad);
             Assert.StartsWith("{\"error\":", ofBad.Read());
-            Assert.False(LiveMpvMethods.okp_is_episode_path(null) || LiveMpvMethods.okp_is_episode_path(bad));
+            Assert.False(NativeMethods.okp_is_episode_path(null) || NativeMethods.okp_is_episode_path(bad));
         }
     }
 }

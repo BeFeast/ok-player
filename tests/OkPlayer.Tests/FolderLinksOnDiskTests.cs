@@ -208,6 +208,16 @@ public class FolderLinksOnDiskTests : IDisposable
         Assert.Contains((uint)fault.HResult, new[] { 0x80070002, 0x80070003 });
     }
 
+    [WindowsFact]
+    public void AFolderOnADriveThatIsGone_IsNotADeletedFolder()
+    {
+        var used = DriveInfo.GetDrives().Select(drive => char.ToUpperInvariant(drive.Name[0])).ToHashSet();
+        char free = Enumerable.Range('D', 'Z' - 'D' + 1).Select(letter => (char)letter).First(letter => !used.Contains(letter));
+
+        Assert.Throws<DriveNotFoundException>(() => RealFolderFiles.Instance.List($@"{free}:\films").Count());
+        Assert.Throws<DirectoryNotFoundException>(() => RealFolderFiles.Instance.List(_disk["never"]).Count());
+    }
+
     /// <summary>Runs where links may be made and this computer's own share opens: for an administrator.</summary>
     [SymbolicLinkFact]
     public void ASymbolicLinkToAShare_KeepsItsSharePath()

@@ -454,3 +454,60 @@ fn a_subfolder_of_another_user_is_counted_without_a_warning() {
         "the chosen folder itself still warns"
     );
 }
+
+#[test]
+fn a_shell_that_reads_folders_itself_gets_the_choice_without_a_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("Films");
+    // Windows answers with a prefix that the list does not keep.
+    let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    fs::create_dir_all(root.join("2024")).unwrap();
+    fs::write(root.join("a.mkv"), []).unwrap();
+    let config = temp.path().join("config");
+    let catalog = LocalCatalog::new(&config).unwrap();
+    let choose = |path: &Path| send(&catalog, json!({"action":"choose","path":path}));
+    let folders = || send(&catalog, json!({"action":"folders"}));
+    assert_eq!(folders(), json!({"folders":[]}));
+    assert_eq!(choose(&root)["error"], PRIVATE);
+    assert!(!config.exists());
+
+    catalog.set_private(false);
+    let kept = choose(&root);
+    assert_eq!(kept, json!({"folders":[{"path":root,"online":false}]}));
+    for inside_or_same in [&root, &root.join("2024")] {
+        let refused = choose(inside_or_same)["error"].to_string();
+        assert!(refused.contains("overlap"), "{refused}");
+    }
+    assert!(choose(Path::new("Films"))["error"].is_string());
+
+    // Away or not, the choice stays and can be taken back.
+    fs::rename(&root, temp.path().join("away")).unwrap();
+    assert_eq!(folders(), kept);
+    let forget = json!({"action":"forget","path":root});
+    catalog.set_private(true);
+    assert_eq!(send(&catalog, forget.clone())["error"], PRIVATE);
+    assert_eq!(folders(), kept);
+    catalog.set_private(false);
+    assert_eq!(send(&catalog, forget), json!({"folders":[]}));
+    assert!(temp.path().join("away/a.mkv").exists());
+
+    fs::write(config.join(SETTINGS), b"broken").unwrap();
+    assert_eq!(folders()["error"], READ_FAILURE);
+    assert_eq!(choose(temp.path())["error"], READ_FAILURE);
+    assert_eq!(fs::read(config.join(SETTINGS)).unwrap(), b"broken");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_whole_drive_or_share_is_kept_without_asking_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = LocalCatalog::new(temp.path()).unwrap();
+    catalog.set_private(false);
+    let choose = |path: &str| send(&catalog, json!({"action":"choose","path":path}));
+    choose(r"q:\");
+    choose(r"\\server.invalid\share\");
+    assert!(choose(r"Q:\Films")["error"].is_string());
+    let kept = send(&catalog, json!({"action":"folders"}));
+    assert_eq!(kept["folders"][0]["path"], r"Q:\");
+    assert_eq!(kept["folders"][1]["path"], r"\\server.invalid\share");
+}
