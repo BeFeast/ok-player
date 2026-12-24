@@ -1080,6 +1080,20 @@ mod tests {
         ]
     }
 
+    /// Eight files, so that a shuffled order cannot be the natural one by luck.
+    fn season() -> Vec<PlaylistItem> {
+        (1..=8).map(|n| local(&format!("/v/ep{n}.mkv"))).collect()
+    }
+
+    /// The playing item and everything played after it.
+    fn play_to_the_end(playlist: &mut Playlist) -> Vec<PlaylistItem> {
+        let mut played = vec![playlist.current().cloned().expect("a playing item")];
+        while let Some(next) = playlist.next() {
+            played.push(next);
+        }
+        played
+    }
+
     fn folder_playlist(current: &str) -> Playlist {
         Playlist::from_items(folder(), Some(&local(current)), true)
     }
@@ -1185,29 +1199,33 @@ mod tests {
 
     #[test]
     fn shuffle_visits_every_file_once_starting_from_current() {
-        let mut playlist = folder_playlist(r"C:\v\ep2.mkv");
-        playlist.set_repeat(RepeatMode::All);
-        playlist.set_shuffle(true);
+        let season = season();
+        for current in &season {
+            let mut playlist = Playlist::from_items(season.clone(), Some(current), false);
+            playlist.set_shuffle(true);
 
-        let mut seen = vec![playlist.current().cloned().expect("current should be set")];
-        for _ in 0..playlist.len() - 1 {
-            playlist.next();
-            seen.push(playlist.current().cloned().expect("current should be set"));
+            // Repeat is off, so a file placed before the playing one would never be played.
+            let played = play_to_the_end(&mut playlist);
+
+            assert_eq!(&played[0], current); // the playing item stays first
+            assert_eq!(played.len(), season.len());
+            assert_eq!(played.iter().collect::<HashSet<_>>().len(), season.len());
+            let mut others = season.clone();
+            others.retain(|item| item != current);
+            assert_ne!(played[1..], others, "the others are shuffled");
         }
-
-        assert_eq!(seen[0], local(r"C:\v\ep2.mkv")); // the playing item stays first
-        let distinct = seen.iter().collect::<HashSet<_>>();
-        assert_eq!(distinct.len(), 3); // a full permutation, no repeats
     }
 
     #[test]
     fn shuffle_off_restores_natural_order() {
-        let mut playlist = folder_playlist(r"C:\v\ep1.mkv");
+        let season = season();
+        let mut playlist = Playlist::from_items(season.clone(), Some(&season[0]), false);
+
         playlist.set_shuffle(true);
+        assert_ne!(playlist.shuffled_order().unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
         playlist.set_shuffle(false);
 
-        // Back to natural ep1 → ep2 → ep10.
-        assert_eq!(playlist.peek_next(), Some(&local(r"C:\v\ep2.mkv")));
+        assert_eq!(play_to_the_end(&mut playlist), season);
     }
 
     #[test]
@@ -2071,13 +2089,15 @@ mod tests {
 
     #[test]
     fn reset_keeps_the_shuffle_cycle_for_same_folder_loads() {
-        let mut playlist = folder_playlist(r"C:\v\ep1.mkv");
-        playlist.set_repeat(RepeatMode::All);
+        let season = season();
+        let mut playlist = Playlist::from_items(season.clone(), Some(&season[0]), false);
         playlist.set_shuffle(true);
-
+        let order = playlist.shuffled_order().unwrap().to_vec();
         let next = playlist.peek_next().cloned().expect("shuffled next exists");
-        playlist.reset(playlist.items().to_vec(), &next); // sequential step: same items, next item
+
+        playlist.reset(season, &next); // sequential step: same items, next item
         assert_eq!(playlist.current(), Some(&next));
+        assert_eq!(playlist.shuffled_order().unwrap(), order);
 
         playlist.reset(vec![local("/media/x.mkv")], &local("/media/x.mkv"));
         assert_eq!(playlist.items(), [local("/media/x.mkv")]);

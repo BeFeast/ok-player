@@ -304,10 +304,16 @@ mod tests {
 
     #[test]
     fn title_trimmed_and_namespace_agnostic() {
-        let nfo = parse(Some("<movie><title>  Arrival  </title></movie>")).expect("usable nfo");
-        assert_eq!(nfo.title, "Arrival");
-        assert_eq!(nfo.year, None);
-        assert_eq!(nfo.plot, None);
+        for xml in [
+            "<movie><title>  Arrival  </title></movie>",
+            r#"<movie xmlns="urn:example"><title>Arrival</title></movie>"#,
+            r#"<x:movie xmlns:x="urn:example"><x:title>Arrival</x:title></x:movie>"#,
+        ] {
+            let nfo = parse(Some(xml)).expect("usable nfo");
+            assert_eq!(nfo.title, "Arrival");
+            assert_eq!(nfo.year, None);
+            assert_eq!(nfo.plot, None);
+        }
     }
 
     #[test]

@@ -690,6 +690,13 @@ mod tests {
         assert!(locked.width <= max.width, "width {}", locked.width);
         assert!(locked.height <= max.height, "height {}", locked.height);
         assert_eq!(locked, size(1200, 675));
+
+        // A straight edge is held to the workarea too.
+        for edge in [ResizeEdge::Right, ResizeEdge::Bottom] {
+            let locked =
+                lock_client_size(size(1280, 720), size(9000, 9000), edge, WIDE, NO_MIN, max);
+            assert_eq!(locked, size(1200, 675), "{edge:?}");
+        }
     }
 
     #[test]
@@ -704,42 +711,6 @@ mod tests {
             ResizeEdge::BottomRight,
             WIDE,
             min,
-            max,
-        );
-        assert!(locked.width <= max.width && locked.height <= max.height);
-    }
-
-    #[test]
-    fn lock_is_scale_invariant() {
-        // Proportions, not native pixels: the same proposed *logical* size locks
-        // to the same result no matter the fractional monitor scale, because the
-        // shell negotiates compute-size in logical pixels. Both a 1.0 and a 1.5
-        // scale reach compute-size with the same logical proposal.
-        let a = lock_client_size(
-            size(1280, 720),
-            size(1000, 137),
-            ResizeEdge::Right,
-            WIDE,
-            NO_MIN,
-            OPEN,
-        );
-        let b = lock_client_size(
-            size(1280, 720),
-            size(1000, 137),
-            ResizeEdge::Right,
-            WIDE,
-            NO_MIN,
-            OPEN,
-        );
-        assert_eq!(a, b);
-        // A fractional workarea floor still clamps predictably.
-        let max = size(1503, 987);
-        let locked = lock_client_size(
-            size(1280, 720),
-            size(9000, 9000),
-            ResizeEdge::Right,
-            WIDE,
-            NO_MIN,
             max,
         );
         assert!(locked.width <= max.width && locked.height <= max.height);

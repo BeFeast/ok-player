@@ -1511,25 +1511,6 @@ mod tests {
     }
 
     #[test]
-    fn request_snapshot_cannot_be_retargeted_by_later_source_state() {
-        let root = tempfile::tempdir().unwrap();
-        let first = root.path().join("first.webm");
-        let second = root.path().join("second.webm");
-        let target = root.path().join("saved.webm");
-        fs::write(&first, b"first snapshot").unwrap();
-        fs::write(&second, b"later playback").unwrap();
-        let current_url = String::from("https://example.test/first");
-        let request = SaveExportRequest::new(current_url.clone(), &first, &target);
-
-        let _later_player_source = (String::from("https://example.test/second"), second);
-        let saved =
-            export_saved_video(request, &SaveExportCancellation::default(), |_| {}).unwrap();
-
-        assert_eq!(saved.original_url, current_url);
-        assert_eq!(fs::read(target).unwrap(), b"first snapshot");
-    }
-
-    #[test]
     fn saved_index_rejects_unknown_versions() {
         assert!(SavedVideoIndex::load(r#"{"version":99,"videos":{}}"#).is_none());
     }
@@ -1726,6 +1707,17 @@ mod tests {
                 .record_completed(&saved, 1_700_000_003, false, false)
                 .unwrap()
         );
+        // The next save puts a new file in place and never writes into the old one, which
+        // a crash would leave half written.
+        let old = root.path().join("old.json");
+        fs::hard_link(&state_path, &old).unwrap();
+        let before = fs::read(&old).unwrap();
+        store
+            .record_completed(&saved, 1_700_000_004, false, false)
+            .unwrap();
+        assert_ne!(fs::read(&state_path).unwrap(), before);
+        assert_eq!(fs::read(&old).unwrap(), before);
+
         let reopened = SavedVideoStore::open_path(state_path);
         assert_eq!(reopened.saved_path(url), Some(saved.path.as_path()));
         assert_eq!(reopened.saved_path(saved.path.to_str().unwrap()), None);

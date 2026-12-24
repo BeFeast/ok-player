@@ -1651,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn scribe_response_errors_do_not_include_the_reply_body_or_follow_redirects() {
+    fn scribe_response_errors_do_not_include_the_reply_body() {
         let reply = |status: u16| {
             ureq::http::Response::builder()
                 .status(status)
@@ -1846,10 +1846,11 @@ mod youtube_transcription_tests {
 
         /// Reads a whole request, runs `received`, then answers.
         fn answering(
-            status: &'static str,
+            status: impl Into<String>,
             reply: &'static str,
             before_reply: impl Fn() + Send + 'static,
         ) -> Self {
+            let status = status.into();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let received = Arc::new(Mutex::new(Vec::new()));
@@ -1967,6 +1968,19 @@ mod youtube_transcription_tests {
         let other = FakeScribe::answering("200 OK", "<html>Another site</html>", || {});
         assert_eq!(ask(&other.origin), Err(BAD_REPLY));
         assert_eq!(ask_server(&scribe.origin, None), Err(SERVER), "HTTPS only");
+    }
+
+    #[test]
+    fn a_redirect_never_leads_to_another_server() {
+        let other = FakeScribe::start(r#"{"job_id":5,"status":"queued"}"#);
+        let moved = format!("302 Found\r\nLocation: {}/jobs/upload", other.origin);
+        let scribe = FakeScribe::answering(moved, "{}", || {});
+        let mut client = window(&Arc::default(), &Arc::default());
+        send(&mut client, prepare(&scribe.origin));
+        send(&mut client, json!({"action":"extract"}));
+
+        assert!(send(&mut client, upload(&scribe.origin))["error"].is_string());
+        assert_eq!((scribe.requests(), other.requests()), (1, 0));
     }
 
     #[test]
