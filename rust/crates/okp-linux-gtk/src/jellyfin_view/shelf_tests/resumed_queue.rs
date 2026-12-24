@@ -649,9 +649,15 @@ fn what_was_watched_in_a_private_session_is_no_place_after_it() {
         library.follow_playback(Some(&stream), playing(left + 50.0), false);
         assert_eq!(library.viewing.followed(), None);
 
-        // The viewer goes to the next one and back: a film like any other.
+        // The viewer goes to the next one, and the queue comes round to it: a film like any other,
+        // which starts at no private place.
         assert!(crate::playlist_ops::jump_playlist_index(&player.state, 1));
-        assert!(crate::playlist_ops::jump_playlist_index(&player.state, 0));
+        let repeat = okp_core::playlist::RepeatMode::All;
+        player.state.borrow_mut().playlist.set_repeat(repeat);
+        assert!(crate::playlist_ops::advance_playlist_on_eof(&player.state));
+        assert_eq!(player.stream(), stream);
+        let start = player.state.borrow().pending_resume;
+        assert!(start.is_none_or(|start| start.target.seconds < left + 1.0));
         library.follow_playback(Some(&stream), playing(left), false);
         assert_eq!(library.viewing.followed(), Some(stream));
         player.settle();
@@ -894,6 +900,16 @@ fn a_library_chosen_before_the_policy_was_answered_opens_after_it() {
         let model = player.library.model.borrow();
         let titles: Vec<_> = model.path.iter().map(|folder| &*folder.title).collect();
         assert_eq!(titles, ["Movies"]);
+        drop(model);
         assert!(!player.library.policy_owed.get());
+
+        // A later choice wins.
+        player.library.set_show_adult(false);
+        player.library.open_collection("movies");
+        player.library.open_root("");
+        player.settle();
+        player.library.shown();
+        player.settle();
+        assert!(player.library.model.borrow().path.is_empty());
     });
 }
