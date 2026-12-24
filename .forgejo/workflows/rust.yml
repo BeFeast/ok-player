@@ -654,6 +654,10 @@ jobs:
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-resume-after-eof.sh
 
+      - name: Up Next comes back paused after the player is closed
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-queue-resume.sh
+
       # Linux plays Up Next through the session playlist (#895): three files of one folder,
       # opened from the command line, must play in natural order through the real engine and
       # return to idle after the last.

@@ -377,6 +377,8 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   # With no media the welcome canvas owns the whole window and takes input, so it must be
   # reported: a drag target published underneath it would be unpressable.
+  # This start is about Home, not about the queue the last one left.
+  rm -f "$XDG_CONFIG_HOME/ok-player/queue-resume.json"
   timeout 40s env OKP_DEBUG_INTERACTIONS=1 "$BINARY" >"$OUT_DIR/idle-app.log" 2>&1 &
   app_pid=$!
   idle_window_id="$(wait_for_window)" || {

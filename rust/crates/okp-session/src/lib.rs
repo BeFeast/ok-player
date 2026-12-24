@@ -47,6 +47,7 @@ pub mod playlist;
 mod presentation;
 pub mod protocol;
 pub mod queue;
+pub mod queue_handoff;
 pub mod queue_prefetch;
 pub mod reconcile;
 pub mod replay_cache;

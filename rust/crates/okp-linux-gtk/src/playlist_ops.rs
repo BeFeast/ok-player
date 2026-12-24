@@ -571,6 +571,8 @@ fn follow_open(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem) {
     {
         let mut state = state.borrow_mut();
         state.playlist.followed_open(item, OpenOutcome::Opened);
+        let private = state.private_session;
+        state.playlist.new_queue_opened(private);
         let state = &mut *state;
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
     }
@@ -648,7 +650,9 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     // Only once the engine took the current source: a URL becomes the source as its resolve
     // starts, and a prefetch then would race that open. The resolver also waits for the
     // open's own `yt-dlp` to finish (`SessionUrlResolver::open_settled`).
+    // A queue brought back from the last start contacts no server before Play.
     let media_active = has_loaded_media_state(state)
+        && !state.history.awaiting_play()
         && state.media_load_state == network_media::MediaLoadState::Playing;
     let target = okp_session::queue_prefetch::queue_prefetch_target(
         media_active,
@@ -686,6 +690,8 @@ pub(crate) fn settle_playlist(state: &Rc<RefCell<PlayerState>>) -> Option<&'stat
 /// Carry out an open the session playlist planned: load its item the way the shell loads any
 /// source, then tell the playlist how it went so that the cursor moves only when it loaded.
 pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) -> bool {
+    let new_media = open.opens_new_queue();
+    let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
     let loaded = if open.replays_current() {
         restart_current_file(state)
     } else {
@@ -694,7 +700,6 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         load_playlist_item(state, open.item().clone(), !open.is_automatic())
     };
     let subtitles = open.subtitles().to_vec();
-    let new_media = open.opens_new_queue();
     {
         let mut state = state.borrow_mut();
         let outcome = if loaded {
@@ -703,6 +708,10 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
             OpenOutcome::Refused
         };
         state.playlist.opened(open, outcome);
+        if new_media && loaded {
+            let private = state.private_session || across_private;
+            state.playlist.new_queue_opened(private);
+        }
         let state = &mut *state;
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
     }
@@ -1666,6 +1675,25 @@ pub(crate) fn advance_playlist_on_eof(state: &Rc<RefCell<PlayerState>>) -> bool 
     poll_playlist(state).played
 }
 
+/// The engine played the current item to its end. Returns whether something follows it.
+pub(crate) fn current_item_ended(
+    state: &Rc<RefCell<PlayerState>>,
+    entry: Option<i64>,
+    path: Option<&str>,
+    duration: Option<f64>,
+) -> bool {
+    if state.borrow().playlist.list().repeat() != RepeatMode::One {
+        // Play and the end of a restored item can both come between two polls, and only a poll
+        // tells the history that it plays. One that ended while still paused, a song moved to
+        // its end, leaves the history alone.
+        if state.borrow().history.awaiting_play() {
+            refresh_history(state);
+        }
+        finish_current_progress(state, entry, path, duration);
+    }
+    advance_playlist_on_eof(state)
+}
+
 pub(crate) fn move_playlist_item(state: &Rc<RefCell<PlayerState>>, from: usize, to: usize) -> bool {
     state.borrow_mut().playlist.reorder(from, to)
 }
@@ -1809,6 +1837,8 @@ pub(crate) fn reset_storyboard_state(state: &mut PlayerState) {
 /// `resolving` names the page the resolver starts on next, whose Open URL dialog prefetch
 /// survives for that start to adopt (#1340); every other new source ends the prefetch.
 fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
+    // Whatever opens or closes wins over a queue that is still coming back.
+    state.queue_resume.cancel();
     state.resolved_playback.clear();
     match resolving {
         Some(url) => state.url_resolver.cancel_for_open(url),

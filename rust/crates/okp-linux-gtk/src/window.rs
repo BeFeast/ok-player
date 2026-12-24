@@ -19,6 +19,7 @@ pub(crate) fn parse_launch_args_from_cwd(
         .collect::<Vec<_>>();
     let parsed = launch_args::parse(&utf8_args);
     let mut launch = LaunchArgs {
+        explicit: !args.is_empty(),
         directives: LaunchDirectives {
             resume_seconds: parsed.resume_seconds,
             subtitle: parsed.sub,
@@ -73,9 +74,37 @@ pub(crate) fn launch_path_arg(arg: std::ffi::OsString, cwd: Option<&Path>) -> Pa
     if path.is_relative()
         && let Some(cwd) = cwd
     {
-        return cwd.join(path);
+        return without_parent_steps(cwd.join(path));
     }
-    path
+    without_parent_steps(path)
+}
+
+/// The same file named without `..`. A queue whose files are named with it is not kept for the
+/// next start, and its History entries are not those of the same files opened elsewhere.
+fn without_parent_steps(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let parts: Vec<_> = path.components().collect();
+    let Some(last) = parts.iter().rposition(|part| *part == Component::ParentDir) else {
+        return path;
+    };
+    let (steps, rest) = parts.split_at(last + 1);
+    let Ok(real) = steps.iter().collect::<PathBuf>().canonicalize() else {
+        return path;
+    };
+    let mut plain = PathBuf::new();
+    for part in steps {
+        if *part == Component::ParentDir {
+            plain.pop();
+        } else {
+            plain.push(part);
+        }
+    }
+    // After a symbolic link `..` leads elsewhere than the text says.
+    if !plain.canonicalize().is_ok_and(|plain| plain == real) {
+        plain = real;
+    }
+    plain.extend(rest);
+    plain
 }
 
 pub(crate) fn add_launch_path_arg(launch: &mut LaunchArgs, path: PathBuf) {
@@ -189,6 +218,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     if env::var_os("OKP_PRIVATE_SESSION_ON_STARTUP").is_some() {
         set_private_session(&mut state.borrow_mut(), true);
     }
+    let explicit_launch = match &launch {
+        CommandLineLaunch::Args(launch_args) => launch_args.explicit,
+        CommandLineLaunch::Link(_) => true,
+    };
+    crate::queue_resume::begin_queue_resume(&state, explicit_launch);
     apply_playback_settings_defaults(&state);
     let auto_check_updates = state.borrow().settings.auto_check_updates()
         && env::var_os("OKP_SKIP_UPDATE_CHECK").is_none();
@@ -1781,6 +1815,9 @@ pub(crate) fn deliver_launch_request(
     if let LaunchRequest::Link(link) = &mut request {
         link.arrive(&state.borrow());
     }
+    // Another program asked for something, so the queue of the last start stays away even if
+    // this request opens nothing in the end.
+    state.borrow_mut().queue_resume.cancel();
     let released = {
         let mut delivery = delivery.borrow_mut();
         // Closing the window detaches the engine before the process quits. A launch forwarded
@@ -1822,6 +1859,9 @@ fn apply_launch_request(
     match request {
         LaunchRequest::Args(launch_args) => {
             while_applying_launch(state, || apply_launch_args(state, &launch_args));
+            if !launch_args.explicit {
+                state.borrow_mut().queue_resume.player_ready();
+            }
             LaunchApply::Applied
         }
         LaunchRequest::Open(PlaylistItem::Local(path)) => {

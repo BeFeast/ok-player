@@ -595,6 +595,10 @@ pub(crate) fn connect_progress_persistence(
         close_state.borrow_mut().remote.shut_down();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
+        let queue_worker = crate::queue_resume::save_queue_for_next_start(
+            &close_state,
+            crate::save_video::SHUTDOWN_GRACE,
+        );
         // The last progress is on disk before the window goes (writer thread).
         let _ = history::report_history_events(close_state.borrow_mut().history.finish());
         shutdown_replay_cache(&close_state);
@@ -603,8 +607,8 @@ pub(crate) fn connect_progress_persistence(
         // The place in a Jellyfin film is saved within the same grace period (#1584).
         let library = close_state.borrow().library.upgrade();
         let viewing_worker = library.and_then(|library| library.finish_viewing());
-        // All three finish within the one grace period below.
-        let workers: Vec<_> = [save_worker, scribe_worker, viewing_worker]
+        // All of them finish within the one grace period below.
+        let workers: Vec<_> = [queue_worker, save_worker, scribe_worker, viewing_worker]
             .into_iter()
             .flatten()
             .collect();

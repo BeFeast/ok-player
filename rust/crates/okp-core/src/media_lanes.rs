@@ -7,8 +7,11 @@
 //! is a [`ParkedLane`] snapshot. The queue type is generic so the shell can
 //! park its own session playlist without this model knowing it.
 
+use serde::{Deserialize, Serialize};
+
 /// Which queue a loaded source belongs to.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MediaLane {
     #[default]
     Video,

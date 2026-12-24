@@ -28,6 +28,7 @@ use std::time::Instant;
 use okp_core::history::{HistoryOpenIntent, HistoryWriteResult, Preferences};
 use okp_core::player::PlaybackStatus;
 use okp_core::playlist::PlaylistItem;
+use okp_core::queue_resume::ResumeQueue;
 use okp_mpv::Mpv;
 
 use super::{
@@ -35,6 +36,7 @@ use super::{
     HistoryStore, SessionHistory, Writer,
 };
 use crate::coalesce::Coalescer;
+use crate::playlist::SessionPlaylist;
 use crate::protocol::Event;
 
 /// Apply remembered per-file choices for a shell driving libmpv directly.
@@ -153,6 +155,26 @@ impl ShellHistory {
         let _ = self.history.open_dispatched(source, loaded, intent);
     }
 
+    /// Fill `playlist` with the queue the last start left, after its current item
+    /// was loaded paused and reported with [`ShellHistory::dispatched`]. The item
+    /// counts as opened, and its progress is saved, only once it plays.
+    pub fn restored(
+        &mut self,
+        playlist: &mut SessionPlaylist,
+        queue: ResumeQueue,
+        jellyfin_rows: Vec<String>,
+    ) {
+        self.history.defer_restored_open();
+        playlist.restored(queue, jellyfin_rows, &self.history);
+    }
+
+    /// Whether the open media came back with the queue of the last start and
+    /// has not been played yet.
+    #[must_use]
+    pub fn awaiting_play(&self) -> bool {
+        self.history.awaiting_play()
+    }
+
     /// The choices to reapply for Repeat One. The shell replays from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<Preferences> {
         self.history
@@ -174,6 +196,9 @@ impl ShellHistory {
         let paused =
             self.status == PlaybackStatus::Playing && report.status == PlaybackStatus::Paused;
         self.status = report.status;
+        if report.status == PlaybackStatus::Playing {
+            self.history.play_restored(now);
+        }
         let followed = self.history.observe(report, &mut self.queue, now);
         if paused {
             self.history.save_progress(&mut self.queue, now);
@@ -214,13 +239,14 @@ impl ShellHistory {
     }
 
     /// Whether the media the history follows has loaded and is still playing
-    /// or paused, so progress and choices recorded for it count.
+    /// or paused, so progress and choices recorded for it count. A restored item
+    /// that still waits for Play does not.
     #[must_use]
     pub fn follows_loaded(&self) -> bool {
         self.history
             .current
             .as_ref()
-            .is_some_and(|current| current.loaded && !current.ended)
+            .is_some_and(|current| current.loaded && !current.ended && !current.awaiting_play)
     }
 
     /// The store, for reads.

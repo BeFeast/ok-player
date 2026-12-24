@@ -1062,6 +1062,13 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         view.set_private(enabled);
     }
     state.history.set_private(enabled);
+    state.playlist.private_session_changed(enabled);
+    if let Some(parked) = state.lanes.parked_mut() {
+        parked.queue.private_session_changed(enabled);
+    }
+    if enabled {
+        state.queue_resume.cancel();
+    }
     state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);
     if let Some(posters) = &state.url_posters {
@@ -1112,6 +1119,7 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
+    crate::queue_resume::forget_queues(state, |_| true);
     // The places in Jellyfin films are part of the history (#1584).
     if let Some(library) = state.library.upgrade() {
         library.clear_viewing();
