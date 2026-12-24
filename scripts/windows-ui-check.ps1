@@ -3370,10 +3370,12 @@ Scenario 'karaoke' {
 Scenario 'newer-settings' {
   $file = Join-Path $Profiles 'settings.json'
   $notice = 'Your settings are from a newer OK Player. They are kept; defaults are used'
+  $personal = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
   try {
     foreach ($look in $Looks) {
       $where = Get-LookName $look
       Set-TextSize $look.Size
+      Set-ItemProperty $personal AppsUseLightTheme ($look.Theme -eq 'Dark' ? 0 : 1) -Type DWord # the defaults follow Windows
       New-Profile
       '{"version":99,"appearance":{"theme":"Dark","mood":"calm"},"advanced":{"keybindings":"open-file=F7"},"tomorrow":[1,2,3]}' | Set-Content $file
       $before = Get-FileHash $file
@@ -3407,7 +3409,7 @@ Scenario 'newer-settings' {
       Stop-Player
       Step "${where}: the file is the same after the player has closed" { Assert ((Get-FileHash $file).Hash -eq $before.Hash) 'The file has changed.' }
     }
-  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord }
 }
 
 Scenario 'lyrics' {
