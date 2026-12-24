@@ -32,6 +32,10 @@ public class ResumePlaceTests
     [InlineData(300, 250, true, false, true)]  // the moved film was found, but films do not go on where they were left
     [InlineData(300, 250, true, true, false)]  // the player goes there
     [InlineData(300, 301, true, false, false)] // the viewer is further already
+    [InlineData(1800, 31, false, true, true)]    // History was read late, and the viewer is well into the film
+    [InlineData(1800, 30, false, true, false)]   // the player goes there
+    [InlineData(1800, 1801, false, true, false)] // the viewer is further already
+    [InlineData(1800, 31, false, false, false)]  // every film starts over
     public void A_place_that_comes_late_and_is_not_gone_to_stays_in_History(
         double place, double position, bool found, bool resume, bool stays) =>
         Assert.Equal(stays, ResumePlace.StaysInHistory(place, position, found, resume));

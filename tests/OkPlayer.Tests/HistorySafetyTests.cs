@@ -92,6 +92,31 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AFileReadWhenTheViewerIsWellIntoTheFilm_KeepsItsPlaceUntilTheViewerHasComeThatFar()
+    {
+        Seed();
+        HistoryService h;
+        using (Lock())
+        {
+            h = New();
+            h.Opened(Film, byViewer: true);
+            h.Record(Film, 31, 6000);
+        }
+        h.Record(Film, 41, 6000); // reads the file
+        double place = h.Get(Film)!.Position;
+        Assert.Equal(3000, place);
+        Assert.False(ResumePlace.GoesToLate(place, 41, found: false)); // the picture does not jump away
+
+        if (ResumePlace.StaysInHistory(place, 41, found: false, resume: true))
+            h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        Assert.Equal(3000, New().Get(Film)!.Position); // the next start goes there
+
+        h.Record(Film, 3010, 6000);
+        Assert.Equal(3010, New().Get(Film)!.Position);
+    }
+
+    [Fact]
     public void AnOldNameWithParentSteps_InAFileThatIsReadLate_IsStillTheSameFilm()
     {
         const string small = "https://www.youtube.com/watch?v=abcdefghijk", large = "https://www.youtube.com/watch?v=ABCDEFGHIJK";
