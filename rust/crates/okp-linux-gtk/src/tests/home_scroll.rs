@@ -98,6 +98,22 @@ impl PlayingHome {
         settle_main_loop(8);
     }
 
+    /// Another window of the player saves `position`, and Home shows it.
+    fn save_elsewhere(&self, name: &str, position: f64) {
+        self.save_position(name, position);
+        let started = Instant::now();
+        while self.listed_position(name) != position {
+            assert!(started.elapsed() < Duration::from_secs(5), "no refresh");
+            self.poll();
+        }
+        // A focus that was lost moves on in a later frame.
+        settle_main_loop(20);
+    }
+
+    fn focus(&self) -> Option<gtk::Widget> {
+        gtk::prelude::RootExt::focus(&self.window)
+    }
+
     fn listed_position(&self, name: &str) -> f64 {
         let path = self.path(name).to_string_lossy().into_owned();
         match self.surface.model.borrow().as_ref() {
@@ -254,6 +270,66 @@ fn a_changed_item_shows_its_new_state_on_the_same_button() {
             gtk::prelude::RootExt::focus(&home.window).as_ref(),
             Some(&card)
         );
+        home.window.destroy();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_focused_item_keeps_the_focus_when_it_changes_places() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let home = PlayingHome::open(&half_watched_history());
+        let third = home.card("okp-continue-card", "Third.mkv");
+        assert!(third.grab_focus());
+        settle_main_loop(5);
+        home.save_elsewhere("Third.mkv", 2400.0);
+        assert_eq!(home.card("okp-continue-card", "Third.mkv"), third);
+        assert_eq!(home.focus(), Some(third), "first on its shelf now");
+        home.window.destroy();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_focus_goes_with_an_item_to_the_other_shelf() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let home = PlayingHome::open(&half_watched_history());
+        let finished = home.card("okp-recent-tile", "Done B.mkv");
+        assert!(finished.grab_focus());
+        settle_main_loop(5);
+        home.save_elsewhere("Done B.mkv", 900.0);
+        let started_over = home.card("okp-continue-card", "Done B.mkv");
+        assert_eq!(home.focus(), Some(started_over));
+        home.window.destroy();
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_focus_stays_on_the_lead_when_the_next_film_starts() {
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let home = PlayingHome::open(&half_watched_history());
+        let lead = || {
+            let leads = descendants_with_class(home.surface.welcome_host.upcast_ref(), "okp-lead");
+            assert_eq!(leads.len(), 1);
+            leads[0].clone()
+        };
+        let first = lead();
+        assert!(first.child_focus(gtk::DirectionType::TabForward));
+        settle_main_loop(5);
+        assert!(home.focus().is_some_and(|focus| focus.is_ancestor(&first)));
+
+        home.state.borrow_mut().current_file = Some(home.path("Second.mkv"));
+        home.surface.mark_stale();
+        home.poll();
+        settle_main_loop(20);
+
+        let next = lead();
+        assert_ne!(next, first);
+        assert!(home.focus().is_some_and(|focus| focus.is_ancestor(&next)));
         home.window.destroy();
     });
 }

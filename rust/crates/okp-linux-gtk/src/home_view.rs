@@ -1138,9 +1138,9 @@ impl HomePage {
 
     /// Give the focus back when its widget was replaced or changed places.
     fn restore_focus(&self, widget: &gtk::Widget, place: &HomeFocus) {
-        if self.content.root().and_then(|root| root.focus()).as_ref() == Some(widget) {
-            return;
-        }
+        // The window still names a widget that was taken out as its focus, and moves the focus
+        // on in the next frame unless it is set again. So ask whether the widget is on the page,
+        // not whether it has the focus. For one that stayed this changes nothing.
         if widget.is_ancestor(&self.content) {
             widget.grab_focus();
             return;
