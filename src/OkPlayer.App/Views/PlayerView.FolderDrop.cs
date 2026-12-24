@@ -59,6 +59,8 @@ public sealed partial class PlayerView
         {
             _shuffle = false; // a folder defines a natural order — honor it rather than shuffle it away
             _playlist = new Playlist(result.Media.Select(item => item.Path), first.Path, sort: false) { Repeat = _repeat };
+            if (paths.Count == 1)
+                _playlist.Origin = QueueOrigin.Folder; // with the folders in it
             _queueResume.QueueOpened(_history.Private);
             RebuildUpNext();
         }
@@ -73,7 +75,7 @@ public sealed partial class PlayerView
     {
         UpNextSearch.Visibility = count > 1 ? Visibility.Visible : Visibility.Collapsed;
         if (!string.IsNullOrWhiteSpace(_upNextSearch.Text))
-            UpNextFolderHeader.Text = $"FOUND · {UpNext.Count} OF {count}";
+            ShowUpNextHeader(new QueueHeader("FOUND", $" · {UpNext.Count} OF {count}"));
     }
 
     private async void OnUpNextSearchChanged(object sender, TextChangedEventArgs e)

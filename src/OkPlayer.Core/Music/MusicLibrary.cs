@@ -29,6 +29,9 @@ public sealed record MusicSong(
 /// <summary>An album, an artist or a folder with its songs in playing order.</summary>
 public sealed record MusicGroup(string Id, string Title, string Detail, IReadOnlyList<MusicSong> Songs)
 {
+    /// <summary>What a queue of these songs is made of.</summary>
+    public QueueOrigin Origin { get; init; } = QueueOrigin.Mixed;
+
     /// <summary>"9 songs", with the length when it is known for all of them.</summary>
     public string Summary
     {
@@ -46,19 +49,25 @@ public sealed record MusicQueue(IReadOnlyList<string> Paths, int Start)
 {
     public string First => Paths[Start];
 
+    public QueueOrigin Origin { get; init; } = QueueOrigin.Mixed;
+
     /// <summary>A song starts at its beginning, as in the other players. An audiobook goes on from its saved place,
     /// which playing from the beginning would overwrite.</summary>
     public bool FromStart => !MediaFormats.IsAudiobook(First);
 
     /// <summary>The songs as listed, from <paramref name="start"/> or from the top. Songs before the chosen one stay
     /// in the queue, so Previous reaches them. Null when there is nothing to play or the chosen one is not listed.</summary>
-    public static MusicQueue? From(IReadOnlyList<MusicSong> songs, MusicSong? start = null)
+    /// <param name="origin">Where they were listed. Null for what a search found.</param>
+    public static MusicQueue? From(IReadOnlyList<MusicSong> songs, MusicSong? start = null, QueueOrigin? origin = null)
     {
         int index = start is null ? 0 : songs.ToList().FindIndex(song => song.Path == start.Path);
-        return index < 0 || songs.Count == 0 ? null : new MusicQueue(songs.Select(song => song.Path).ToList(), index);
+        return index < 0 || songs.Count == 0 ? null : new MusicQueue(songs.Select(song => song.Path).ToList(), index)
+        {
+            Origin = origin ?? QueueOrigin.Mixed,
+        };
     }
 
-    public Playlist ToPlaylist() => new(Paths, First, sort: false);
+    public Playlist ToPlaylist() => new(Paths, First, sort: false) { Origin = Origin };
 }
 
 /// <summary>The scanned songs by album, artist and folder. As in the shared core, an album is a folder and tags name it
@@ -87,7 +96,8 @@ public sealed class MusicLibrary
             [MusicView.Folders] = Sorted(songs
                 .GroupBy(song => Path.GetDirectoryName(song.Path) ?? song.Folder, MusicFolderStore.Paths)
                 .Select(folder => new MusicGroup(folder.Key, folder.First().Folder, "",
-                    [.. folder.OrderBy(song => song.Path, NaturalComparer.Instance).ThenBy(song => song.Path, StringComparer.Ordinal)]))),
+                    [.. folder.OrderBy(song => song.Path, NaturalComparer.Instance).ThenBy(song => song.Path, StringComparer.Ordinal)])
+                    { Origin = QueueOrigin.Folder })),
         };
     }
 
@@ -101,6 +111,10 @@ public sealed class MusicLibrary
             ? _views[view]
             : _views[view].Where(group => group.Songs.Any(song => song.Matches(words))).ToList();
     }
+
+    /// <summary>The album this file is in, or null when the library does not have it.</summary>
+    public MusicGroup? AlbumOf(string path) =>
+        _views[MusicView.Albums].FirstOrDefault(album => album.Songs.Any(song => MusicFolderStore.Paths.Equals(song.Path, path)));
 
     /// <summary>The songs that match the search, in the order of the view. None without a search.</summary>
     public IReadOnlyList<MusicSong> Find(MusicView view, string? search)
@@ -186,7 +200,10 @@ public sealed class MusicLibrary
 
         string? shownArtist = artist ?? (several ? VariousArtists : null);
         return new MusicGroup(source.Folder + "\n" + source.Tag, title,
-            string.Join(" \u00B7 ", new[] { shownArtist, year?.ToString() }.OfType<string>()), songs);
+            string.Join(" \u00B7 ", new[] { shownArtist, year?.ToString() }.OfType<string>()), songs)
+        {
+            Origin = QueueOrigin.Of(title),
+        };
     }
 
     /// <summary>The value all songs with one agree on.</summary>
@@ -223,7 +240,10 @@ public sealed class MusicLibrary
             .ThenBy(album => album.Min(song => song.Disc))
             .ThenBy(album => album.Key.Item1, StringComparer.Ordinal)
             .SelectMany(album => album).ToList();
-        return new MusicGroup(artist.Key.ToUpperInvariant(), artist.Key, albums == 1 ? "1 album" : $"{albums} albums", songs);
+        return new MusicGroup(artist.Key.ToUpperInvariant(), artist.Key, albums == 1 ? "1 album" : $"{albums} albums", songs)
+        {
+            Origin = artist.Key == UnknownArtist ? QueueOrigin.Mixed : QueueOrigin.Of(artist.Key),
+        };
     }
 
     // ---- names, as okp-core reads them ----

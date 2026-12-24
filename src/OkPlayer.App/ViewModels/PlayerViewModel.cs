@@ -223,6 +223,7 @@ public partial class PlayerViewModel : ObservableObject
         var (subOff, secondaryOff) = ReadTracks(subs, auds, secondarySubs);
         var chapters = ReadChapters();
         double? duration = _engine?.GetPropertyDouble("duration");
+        string? title = _engine?.GetPropertyString("media-title");
         _dispatcher?.TryEnqueue(() =>
         {
             if (Opens.EngineIsWaiting || open != Opens.Current)
@@ -230,6 +231,8 @@ public partial class PlayerViewModel : ObservableObject
             _awaitingSeek = false;
             if (duration is > 0)
                 Duration = duration.Value; // the engine does not repeat a value it has reported for the file before
+            if (!string.IsNullOrEmpty(title))
+                MediaTitle = _nfoTitle ?? title; // before anything shows it: the event for it can come after this one
             HasMedia = true;
             ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff);
             ApplyChapters(chapters);
