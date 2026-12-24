@@ -641,7 +641,7 @@ pub(crate) fn save_subtitle_settings(
     };
     match SettingsStore::edit_subtitles_at(store.path_for_edit(), patch) {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok(changed)
         }
         Err(error) => Err(format!("Could not save subtitle settings: {error}")),

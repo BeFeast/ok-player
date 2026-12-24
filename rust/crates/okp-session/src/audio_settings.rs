@@ -184,7 +184,7 @@ impl AudioState {
             );
         }
         match SettingsStore::edit_audio_at(store.path_for_edit(), edit.clone()) {
-            Ok(updated) => *store = updated,
+            Ok(updated) => store.adopt(updated),
             Err(error) => {
                 let _ = apply(&previous);
                 return rejected(

@@ -803,7 +803,11 @@ impl SavedVideoStore {
             }
         };
         for (url, record) in &self.pending {
-            document["videos"][url.as_str()] = record.clone();
+            let there = &mut document["videos"][url.as_str()];
+            // Another player may have saved the same video after this one.
+            if there["saved_at_unix"].as_i64() <= record["saved_at_unix"].as_i64() {
+                *there = record.clone();
+            }
         }
         self.write(&document)?;
         self.index = known_saved_videos(&document);
@@ -1780,7 +1784,9 @@ mod tests {
         fs::create_dir(&path).unwrap(); // no user can read a folder as a file
         let mut store = SavedVideoStore::open_path(path.clone());
         let (first, second) = (a_saved_video("first"), a_saved_video("second"));
+        let again = a_saved_video("again");
         assert!(store.record_completed(&first, 1, false, false).is_err());
+        assert!(store.record_completed(&again, 1, false, false).is_err());
         assert!(path.is_dir());
 
         fs::remove_dir(&path).unwrap();
@@ -1791,6 +1797,9 @@ mod tests {
                 "https://example.test/old":
                     { "path": "/videos/old.mkv", "saved_at_unix": 7, "size": 5 },
                 "https://example.test/odd": { "disc": 2 },
+                // Saved by another player since.
+                "https://example.test/again":
+                    { "path": "/elsewhere/again.mkv", "saved_at_unix": 9 },
             },
         });
         fs::write(&path, old.to_string()).unwrap();

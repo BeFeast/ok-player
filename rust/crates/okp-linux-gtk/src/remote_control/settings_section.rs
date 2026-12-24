@@ -104,9 +104,15 @@ pub(crate) fn settings_section(
     let save_name: Rc<dyn Fn(&gtk::Entry)> = {
         let state = Rc::clone(state);
         let status_toast = Rc::clone(status_toast);
+        // The saved name may have come after the entry was filled; only an edit replaces it.
+        let shown = RefCell::new(name.text().to_string());
         Rc::new(move |entry| {
+            let text = entry.text().to_string();
+            if shown.replace(text.clone()) == text {
+                return;
+            }
             let mut state = state.borrow_mut();
-            state.settings.set_remote_control_name(&entry.text());
+            state.settings.set_remote_control_name(&text);
             save_settings_or_toast(&mut state, &status_toast);
         })
     };

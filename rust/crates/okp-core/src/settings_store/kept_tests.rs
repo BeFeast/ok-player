@@ -284,3 +284,33 @@ fn the_notices_fit_a_toast() {
         assert!(notice.chars().count() <= 72, "{notice}");
     }
 }
+
+#[test]
+fn history_is_not_shortened_by_a_choice_that_was_not_saved() {
+    let profile = Profile::unreadable();
+    let mut store = profile.open();
+    store.set_history_retention(HistoryRetention::Days7);
+    assert!(store.save().is_err());
+    assert_eq!(store.history_retention(), HistoryRetention::Forever);
+
+    profile.becomes_readable(&viewers_own());
+    store.save().unwrap();
+    assert_eq!(store.history_retention(), HistoryRetention::Days7);
+    assert_eq!(profile.open().history_retention(), HistoryRetention::Days7);
+}
+
+#[test]
+fn a_form_filled_before_the_file_could_be_read_does_not_replace_what_is_in_it() {
+    let profile = Profile::unreadable();
+    let mut store = profile.open();
+    assert!(store.ensure_karaoke_service_seen().is_err());
+    profile.becomes_readable(&viewers_own());
+    let edited = SettingsStore::edit_appearance_at(store.path_for_edit(), AppearanceTheme::Dark);
+    store.adopt(edited.unwrap().0);
+    let again = SettingsStore::edit_appearance_at(store.path_for_edit(), AppearanceTheme::Light);
+    store.adopt(again.unwrap().0);
+    assert!(store.ensure_karaoke_service_seen().is_err());
+    // There is no mpv.conf in the file, so nothing is lost by a new one.
+    store.ensure_mpv_config_seen().unwrap();
+    profile.open().ensure_karaoke_service_seen().unwrap();
+}

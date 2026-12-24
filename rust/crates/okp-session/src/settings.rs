@@ -368,7 +368,7 @@ pub(crate) fn edit_shortcuts(
     }) {
         Ok((updated, changed)) => {
             commands.load_shortcuts(updated.raw_keybindings_config());
-            *store = updated;
+            store.adopt(updated);
             if changed {
                 DispatchResult::Applied {}
             } else {
@@ -398,7 +398,7 @@ pub(crate) fn save_theme(
     };
     match SettingsStore::edit_appearance_at(store.path_for_edit(), theme) {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             if changed {
                 DispatchResult::Applied {}
             } else {
@@ -421,7 +421,7 @@ pub(crate) fn save_history_retention(
     };
     match SettingsStore::edit_history_retention_at(store.path_for_edit(), retention) {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok(changed)
         }
         Err(error) => Err(format!("Could not save history retention: {error}")),
@@ -437,7 +437,7 @@ pub(crate) fn save_uri_scheme_handling(
     };
     match SettingsStore::edit_uri_scheme_handling_at(store.path_for_edit(), enabled) {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok(changed)
         }
         Err(error) => Err(format!(
@@ -456,7 +456,7 @@ pub(crate) fn save_replay_cache(
     };
     match SettingsStore::edit_replay_cache_at(store.path_for_edit(), enabled, max_bytes) {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok(changed)
         }
         Err(error) => Err(format!("Could not save replay cache setting: {error}")),
@@ -479,9 +479,12 @@ pub(crate) fn save_karaoke_service(
     let Some(store) = store else {
         return Ok(false);
     };
-    match SettingsStore::edit_karaoke_service_at(store.path_for_edit(), service_url, token) {
+    let saved = store.ensure_karaoke_service_seen().and_then(|()| {
+        SettingsStore::edit_karaoke_service_at(store.path_for_edit(), service_url, token)
+    });
+    match saved {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok(changed)
         }
         Err(error) => Err(DispatchResult::Rejected {
@@ -508,7 +511,7 @@ pub(crate) fn save_karaoke_vocal_level(
     };
     match SettingsStore::edit_karaoke_vocal_level_at(store.path_for_edit(), level) {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok(changed)
         }
         Err(error) => Err(DispatchResult::Rejected {
@@ -527,7 +530,7 @@ pub(crate) fn save_screenshots(
     };
     match SettingsStore::edit_screenshots_at(store.path_for_edit(), patch) {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok(changed)
         }
         Err(error) => Err(format!("Could not save screenshot settings: {error}")),
@@ -561,7 +564,7 @@ pub(crate) fn save_playback(
     match SettingsStore::edit_playback_at(store.path_for_edit(), patch, SESSION_GAPLESS_CAPABILITY)
     {
         Ok((updated, changed)) => {
-            *store = updated;
+            store.adopt(updated);
             Ok((PlaybackSettingsView::new(Some(store)), changed))
         }
         Err(error) => Err(DispatchResult::Rejected {
@@ -607,6 +610,23 @@ mod tests {
             SettingsStore::open_at(path).appearance_theme(),
             AppearanceTheme::Dark
         );
+    }
+
+    #[test]
+    fn a_karaoke_service_the_viewer_has_not_seen_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut store = SettingsStore::open_at(path.clone());
+        std::fs::remove_dir(&path).unwrap();
+        let own =
+            r#"{"version":2,"lyrics":{"karaoke_service_url":"https://karaoke.example.test"}}"#;
+        std::fs::write(&path, own).unwrap();
+        let keep = okp_core::karaoke::KaraokeTokenEdit::Keep {};
+        for _ in 0..2 {
+            assert!(save_karaoke_service(Some(&mut store), "", &keep).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        }
     }
 
     #[test]

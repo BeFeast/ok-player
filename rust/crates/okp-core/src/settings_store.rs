@@ -172,6 +172,8 @@ pub struct SettingsStore {
     /// Why `open_at` took the defaults although the file is there.
     problem: Option<FileProblem>,
     told: bool,
+    /// What the file had when it could be read at last. Forms were filled without it.
+    late: Option<Settings>,
 }
 
 impl SettingsStore {
@@ -200,6 +202,7 @@ impl SettingsStore {
             chosen: BTreeSet::new(),
             problem: None,
             told: false,
+            late: None,
         }
     }
 
@@ -561,7 +564,13 @@ impl SettingsStore {
         path.is_absolute().then_some(path)
     }
 
+    /// How long history is kept. For ever while a choice could not be saved: nothing may be
+    /// deleted for it.
     pub fn history_retention(&self) -> HistoryRetention {
+        let unsaved = ["privacy", "history_retention_days"];
+        if self.chosen.iter().any(|path| *path == unsaved) {
+            return HistoryRetention::Forever;
+        }
         HistoryRetention::from_days(self.data.privacy.history_retention_days)
     }
 
@@ -894,7 +903,7 @@ impl SettingsStore {
     }
 
     pub fn set_history_retention(&mut self, retention: HistoryRetention) {
-        if self.history_retention() != retention {
+        if HistoryRetention::from_days(self.data.privacy.history_retention_days) != retention {
             self.data.privacy.history_retention_days = Some(retention.days());
             self.dirty = true;
         }
@@ -1039,6 +1048,9 @@ impl SettingsStore {
                 return Ok(());
             }
         };
+        if matches!(self.problem, Some(FileProblem::Unread | FileProblem::Newer)) {
+            self.late = Some(known_settings(&document));
+        }
         for path in &self.chosen {
             let value = value_at(&self.seen, path);
             // Nobody takes a skipped version back; the shell does when it could not be saved.
@@ -1066,6 +1078,39 @@ impl SettingsStore {
     pub fn still_has(&mut self, text: fn(&Self) -> &str, shown: &str) -> io::Result<bool> {
         self.refresh()?;
         Ok(text(self) == shown)
+    }
+
+    /// Take the result of one of the `edit_*_at` functions.
+    pub fn adopt(&mut self, updated: Self) {
+        let late = match self.problem {
+            Some(FileProblem::Unread | FileProblem::Newer) => Some(updated.data.clone()),
+            _ => self.late.take(),
+        };
+        *self = Self { late, ..updated };
+    }
+
+    /// Before an mpv.conf from a form replaces the saved one: an error when there is one that
+    /// came too late for the form.
+    pub fn ensure_mpv_config_seen(&mut self) -> io::Result<()> {
+        self.ensure_seen(|late| late.advanced.mpv_conf.is_some())
+    }
+
+    /// [`Self::ensure_mpv_config_seen`] for the address and the token of the karaoke service.
+    pub fn ensure_karaoke_service_seen(&mut self) -> io::Result<()> {
+        self.ensure_seen(|late| {
+            late.lyrics.karaoke_service_url.is_some() || late.lyrics.karaoke_service_token.is_some()
+        })
+    }
+
+    fn ensure_seen(&mut self, had: fn(&Settings) -> bool) -> io::Result<()> {
+        self.refresh()?;
+        if self.late.as_ref().is_some_and(had) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the saved one could not be read at the start. Restart OK Player and try again",
+            ));
+        }
+        Ok(())
     }
 
     /// The path for one of the `edit_*_at` functions. They refuse a damaged file, so one that was

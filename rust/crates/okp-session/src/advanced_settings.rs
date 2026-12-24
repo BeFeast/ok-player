@@ -132,16 +132,8 @@ impl AdvancedConfig {
                 };
             }
         };
-        let shown = store.raw_mpv_config().to_owned();
-        match store.still_has(SettingsStore::raw_mpv_config, &shown) {
-            Ok(true) => {}
-            Ok(false) => {
-                return unavailable(
-                    "Could not save mpv.conf: the saved one is not the one shown. Open Settings again."
-                        .to_owned(),
-                );
-            }
-            Err(error) => return unavailable(format!("Could not save mpv.conf: {error}")),
+        if let Err(error) = store.ensure_mpv_config_seen() {
+            return unavailable(format!("Could not save mpv.conf: {error}"));
         }
         let previous = self.active_deband.as_deref();
         let wanted = deband(&options).or(self.baseline_deband.as_deref());
@@ -160,7 +152,7 @@ impl AdvancedConfig {
         }
         match SettingsStore::edit_raw_mpv_config_at(store.path_for_edit(), text) {
             Ok((updated, changed)) => {
-                *store = updated;
+                store.adopt(updated);
                 let applied_live = live_change.is_some();
                 if applied_live {
                     self.active_deband = engine.deband_option();
@@ -341,16 +333,25 @@ mod tests {
         let own = r#"{"version":2,"advanced":{"mpv_conf":"cache=yes"}}"#;
         std::fs::write(&path, own).unwrap();
 
-        let refused = session.dispatch(&Command::SetMpvConfig {
-            text: "deband=yes".to_owned(),
-        });
-        assert!(
-            matches!(&refused, DispatchResult::Rejected { message, .. }
-                if message.contains("not the one shown")),
-            "{refused:?}"
+        // Another edit reads the file, and the editor still shows nothing.
+        let theme = okp_core::settings::AppearanceTheme::Dark;
+        assert_eq!(
+            session.dispatch(&Command::SetAppearanceTheme { theme }),
+            DispatchResult::Applied {}
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
-        assert_eq!(view(&session).text, "cache=yes");
+        for _ in 0..2 {
+            let refused = session.dispatch(&Command::SetMpvConfig {
+                text: "deband=yes".to_owned(),
+            });
+            assert!(
+                matches!(&refused, DispatchResult::Rejected { message, .. }
+                    if message.contains("Restart OK Player")),
+                "{refused:?}"
+            );
+            assert_eq!(view(&session).text, "cache=yes");
+            let saved = SettingsStore::open_at(path.clone());
+            assert_eq!(saved.raw_mpv_config(), "cache=yes");
+        }
     }
 
     #[test]
