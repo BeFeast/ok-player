@@ -301,6 +301,13 @@ impl HistoryStore {
         self.recording_session.is_suppressed(source)
     }
 
+    /// Whether playing `source` in a public session leaves an entry: not one the user just
+    /// removed, nor a locator that only this process can play. Only such a source may leave
+    /// a poster, as it goes with the entry.
+    pub fn records(&self, source: &PlaylistItem) -> bool {
+        self.recording_session.write_mode(source, false) == HistoryWriteMode::Record
+    }
+
     /// Mark `source` watched to the end, clearing its resume position so the next
     /// open starts at zero. Returns the entry's stored duration when a record was
     /// actually changed.

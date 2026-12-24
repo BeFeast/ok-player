@@ -299,6 +299,7 @@ impl WatchRow {
             state_label: label,
             updated_at_unix: when,
             poster_path: None,
+            poster_modified: None,
         };
         Some(Self {
             item,

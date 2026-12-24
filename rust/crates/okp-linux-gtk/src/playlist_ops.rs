@@ -1136,7 +1136,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                     state.storyboard_timeline = resolved.storyboard_timeline;
                 }
                 let private = state.private_session;
-                if !left_history(&state, &url) {
+                if history_records(&state, &url) {
                     let posters = url_posters(&mut state);
                     posters.set_private(private);
                     posters.fetch(&url, resolved.thumbnail_url.as_deref());
@@ -1240,7 +1240,7 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
                 player.storyboard_timeline = metadata.storyboard_timeline;
             }
             let private = player.private_session;
-            if !left_history(&player, &metadata.original_url) {
+            if history_records(&player, &metadata.original_url) {
                 let posters = url_posters(&mut player);
                 posters.set_private(private);
                 posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
@@ -2344,12 +2344,11 @@ pub(crate) fn url_posters(
     })
 }
 
-/// Whether the user removed the playing `url` from History: it stays out, and so does its
-/// poster, until it is opened again.
-fn left_history(state: &PlayerState, url: &str) -> bool {
+/// Whether History keeps `url`, and so may its poster.
+fn history_records(state: &PlayerState, url: &str) -> bool {
     state
         .history
-        .is_source_suppressed(&PlaylistItem::Url(url.to_owned()))
+        .records(&PlaylistItem::Url(url.to_owned()))
 }
 
 /// Pass on what plays and send the capture the session asks for. True when a poster changed.
@@ -2397,7 +2396,7 @@ pub(crate) fn may_capture_url_poster(state: &PlayerState) -> bool {
         && state
             .current_url
             .as_deref()
-            .is_some_and(|url| !left_history(state, url))
+            .is_some_and(|url| history_records(state, url))
 }
 
 /// Record that the current file was watched to its end.

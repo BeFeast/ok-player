@@ -1094,7 +1094,8 @@ struct Controls {
     media_info_box: gtk::Box,
     media_thumb_overlay: gtk::Overlay,
     media_thumb_picture: gtk::Picture,
-    media_thumb_path: RefCell<Option<String>>,
+    /// The poster in the docked bar, and when its file was written.
+    media_thumb_path: RefCell<Option<(String, Option<std::time::SystemTime>)>>,
     media_title_label: gtk::Label,
     media_meta_label: gtk::Label,
     panel_divider: gtk::Box,

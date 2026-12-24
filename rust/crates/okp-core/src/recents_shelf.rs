@@ -23,6 +23,9 @@ pub struct HistoryItem {
     pub state_label: String,
     pub updated_at_unix: i64,
     pub poster_path: Option<String>,
+    /// When the file at `poster_path` was written, set by the shell that looks it up: a poster
+    /// can be replaced under the same name, and the item then shows another picture.
+    pub poster_modified: Option<std::time::SystemTime>,
 }
 
 impl HistoryItem {
@@ -237,6 +240,7 @@ pub(crate) fn presentation_item(path: &str, entry: &FileEntry) -> HistoryItem {
         },
         updated_at_unix: entry.updated_at_unix,
         poster_path: entry.poster_path.clone(),
+        poster_modified: None,
     }
 }
 
