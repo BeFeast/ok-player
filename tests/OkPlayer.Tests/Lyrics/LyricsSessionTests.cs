@@ -68,7 +68,7 @@ public sealed class LyricsSessionTests : IDisposable
         LyricsTrack song = Track();
         await _lyrics.ObserveAsync(song, isPrivate: true);
         _lyrics.SetKaraoke(song.Path, "[00:01.00]one\n[00:02.00]two");
-        LrcDocument sheet = _lyrics.View.Sheet;
+        var sheet = _lyrics.View.Sheet;
         int changed = 0;
         _lyrics.Changed += () => changed++;
 
