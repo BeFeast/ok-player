@@ -414,6 +414,8 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
         let rows = vec![row(FILM), row(OTHER)];
         let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[0]), false);
         player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        let video = MediaLane::Video;
+        player.state.borrow_mut().lanes.started(video, None);
         crate::queue_resume::wait_for_account(&player.state, rows[0].clone(), 50.0);
         player.settle();
         player.until("the first one is back", || player.paused_at(50.0));

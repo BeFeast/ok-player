@@ -312,7 +312,12 @@ public sealed class JellyfinQueueReturn(
         }
     }
 
-    private void Ask() => Asking = AskAsync();
+    private void Ask()
+    {
+        Task before = Asking, asking = AskAsync();
+        // The account may answer before this returns, and its event has asked again by then.
+        Asking = Asking == before ? asking : Task.WhenAll(Asking, asking);
+    }
 
     private async Task AskAsync()
     {
