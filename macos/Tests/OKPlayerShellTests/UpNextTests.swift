@@ -285,6 +285,32 @@ final class UpNextControllerTests: XCTestCase {
         XCTAssertLessThanOrEqual(scroll.documentVisibleRect.minY - 1, table.rect(ofRow: 40).minY)
     }
 
+    /// The Music window has room for the panel only while the panel is open: closed, it
+    /// is short enough for the compact layout with its lower rows.
+    func testThePanelOpensAtThePlayingItemInTheMusicWindow() throws {
+        window.setContentSize(MusicView.defaultSize)
+        let root = try XCTUnwrap(window.contentView)
+        let music = MusicView()
+        music.isHidden = false
+        music.frame = root.bounds
+        root.addSubview(music)
+        controller.useMusicLayout(music.queueHost)
+        controller.onVisibilityChange = { music.queueShown = $0 }
+        let playlist = upNextPlaylist((0..<60).map { "\($0).flac" }, current: 40)
+        session.view = upNextView(playlist)
+        controller.sessionChanged(playlist: playlist, snapshot: SessionSnapshot())
+        window.layoutIfNeeded()
+        XCTAssertLessThan(controller.panel.frame.height, 270)
+
+        controller.toggle(.upNext)
+        window.layoutIfNeeded()
+        XCTAssertGreaterThan(controller.panel.frame.height, 270)
+        let table = controller.panel.tableView
+        let seen = try XCTUnwrap(table.enclosingScrollView).documentVisibleRect
+        XCTAssertGreaterThanOrEqual(seen.maxY + 1, table.rect(ofRow: 40).maxY)
+        XCTAssertLessThanOrEqual(seen.minY - 1, table.rect(ofRow: 40).minY)
+    }
+
     func testHidingThePanelGivesTheListsKeyboardFocusBackToTheVideo() {
         let playlist = upNextPlaylist(["first.mkv", "second.mkv"], current: 0)
         session.view = upNextView(playlist)

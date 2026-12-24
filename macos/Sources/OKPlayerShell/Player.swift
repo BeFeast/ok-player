@@ -1286,8 +1286,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 ///    session's readout as a toast, and an added subtitle file becomes the selected
 ///    external track (checked at the end);
 /// 11. Up Next: the fixture plays from a folder holding two copies of it, and the
-///    menu bar's Up Next command opens the panel with both under the Now Playing
-///    card, the first marked current, before the snapshots;
+///    menu bar's Up Next command opens the panel with both, the first marked
+///    current, before the snapshots;
 /// 12. toast: a volume nudge shows the session's notice as a toast in the top half
 ///    of the window, clear of captions, and the snapshots show it;
 /// 13. closed while playing: teardown runs in order, the system offers no remote

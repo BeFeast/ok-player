@@ -130,7 +130,9 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     /// when the list opens and when another item starts, as on Linux.
     func revealCurrentRow() {
         guard selectedTab == .upNext, let row = list.currentIndex, row < tableView.numberOfRows else { return }
-        layoutSubtreeIfNeeded()
+        // The Music window gives the panel its height only while it is open, and the
+        // height decides how tall the rows are.
+        (window?.contentView ?? self).layoutSubtreeIfNeeded()
         tableView.scrollRowToVisible(row)
     }
 
