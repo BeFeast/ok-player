@@ -265,3 +265,41 @@ fn a_refused_track_is_not_loaded_twice_or_retried_on_user_pause() {
     ));
     assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
 }
+
+#[test]
+fn the_viewers_youtube_cookies_stay_out_of_a_private_session() {
+    for private in [false, true] {
+        let dir = TestDir::new();
+        // YouTube refuses everybody who is not signed in.
+        let fake = write_fake_yt_dlp(
+            dir.path(),
+            r#"case "$*" in
+  *--cookies*) printf '{"title":"Fixture","duration":60,"url":"http://127.0.0.1:9/source.mp4"}' ;;
+  *) echo "ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot." >&2; exit 1 ;;
+esac"#,
+        );
+        let (session, engine) = fake_session();
+        configure_fake(&session, fake);
+        let firefox = okp_core::youtube_access::ExternalCookies::Browser("firefox".to_owned());
+        lock(&session.shared.state)
+            .url_resolver
+            .set_external_cookies(Some(firefox));
+        session.dispatch(&Command::History {
+            action: HistoryAction::SetPrivate { enabled: private },
+        });
+
+        session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"));
+        let mut refused = false;
+        assert!(wait_for(|| {
+            refused |= session
+                .drain_events()
+                .iter()
+                .any(|event| matches!(event, Event::Error { .. }));
+            refused || !lock(&engine.resolved_opens).is_empty()
+        }));
+
+        let calls = fake_invocations(dir.path());
+        assert_eq!(calls.contains("--cookies"), !private, "{calls}");
+        assert_eq!(refused, private, "{calls}");
+    }
+}
