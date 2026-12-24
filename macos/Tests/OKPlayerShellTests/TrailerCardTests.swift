@@ -14,7 +14,7 @@ final class TrailerCardTests: XCTestCase {
         {"key":"page","cast":[],"crew":[],"links":[],"chapters":[],"trailers":[
           {"video":"abcdefghijk","url":"https://www.youtube.com/watch?v=abcdefghijk","name":"Teaser"}]}
         """.utf8))
-        let trailer = try XCTUnwrap(page.trailers.first)
+        let trailer = try XCTUnwrap(page.trailers?.first)
         let views = String(reflecting: type(of: TrailerCard(trailer: trailer).body))
         XCTAssertTrue(views.contains("Image"), "The play button is not named, so nothing else would be: \(views)")
         XCTAssertFalse(views.contains("AsyncImage"), views)
