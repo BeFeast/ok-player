@@ -1037,17 +1037,26 @@ fn a_film_of_a_saved_row_keeps_its_place_once_it_plays() {
     let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
     let stream = saved_film(&mut client, &profile);
 
-    // Shown paused, or stopped at once: nobody watched it, and nothing is asked.
-    let mut paused = observe(&stream, 600.0, false);
-    paused["playing"] = false.into();
-    assert!(request(&mut client, paused)["error"].is_string());
-    assert!(request(&mut client, observe(&stream, 600.0, true))["error"].is_string());
+    // Buffering at first, shown paused, or stopped at once: nobody watched it yet. That is
+    // no mistake, nothing is asked, and the shell may go on.
+    let mut still = observe(&stream, 600.0, false);
+    still["playing"] = false.into();
+    assert_eq!(
+        request(&mut client, still.clone()),
+        json!({"watching":true})
+    );
+    assert_eq!(
+        request(&mut client, observe(&stream, 600.0, true)),
+        json!({"watching":false})
+    );
 
     // The server is away for the first sample. The shell may go on.
     assert_eq!(
         request(&mut client, observe(&stream, 600.0, false))["watching"],
         true
     );
+    // It buffers, or the viewer pauses, before the server is back.
+    assert_eq!(request(&mut client, still), json!({"watching":true}));
     assert_eq!(
         request(&mut client, observe(&stream, 601.0, false))["saved"],
         true
@@ -1094,6 +1103,11 @@ fn a_film_that_was_open_when_the_places_were_cleared_is_not_followed_again() {
     assert!(later["saved"].is_null());
     // The core refuses it by itself. It did not ask a server that is gone by now.
     assert!(later["watching"].is_null());
+    let mut paused = observe(&stream, 700.0, false);
+    paused["playing"] = false.into();
+    let paused = request(&mut client, paused);
+    assert!(paused["error"].is_string(), "{paused}");
+    assert!(paused["watching"].is_null());
     calls.join().unwrap();
 }
 

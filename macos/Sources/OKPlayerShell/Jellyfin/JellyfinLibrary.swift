@@ -604,6 +604,10 @@ final class JellyfinLibrary {
     @ObservationIgnored private var clearedStream: String?
     @ObservationIgnored private var lastSample: ViewingSample?
     @ObservationIgnored private var lastSent: TimeInterval = 0
+    @ObservationIgnored private var checkpoints = 0
+    /// The checkpoint on its way. Until it is answered no other one goes out: a server that
+    /// is silent for seconds would collect one a second, with every library request behind them.
+    @ObservationIgnored private var checking: Int?
     @ObservationIgnored private var cancelPendingObservations: () -> Void = {}
     @ObservationIgnored private var pendingStops = 0
     @ObservationIgnored private var quitCallbacks: [() -> Void] = []
@@ -2051,6 +2055,7 @@ extension JellyfinLibrary {
         queued = []
         armed = nil
         lastSample = nil
+        checking = nil
         viewingAvailable = false
         playlistProfile = nil
         viewingWritable = false
@@ -2250,7 +2255,8 @@ extension JellyfinLibrary {
         } else {
             lastSample = sample
         }
-        if needsUpdate {
+        // A checkpoint that waits here is not lost: the next one says it all.
+        if needsUpdate, ended || checking == nil {
             lastSent = now
             sendSample(sample, stopped: ended, finished: ended && finished)
         }
@@ -2289,9 +2295,13 @@ extension JellyfinLibrary {
             "action": "observe", "stream": sample.stream, "position": sample.position, "duration": sample.duration,
             "playing": !stopped && sample.playing, "stopped": stopped, "finished": finished,
         ]
-        if stopped { pendingStops += 1 }
+        checkpoints += 1
+        let checkpoint = checkpoints
+        if stopped { pendingStops += 1 } else { checking = checkpoint }
         send(request) { [weak self, epoch = account] reply in
             guard let self else { return }
+            let answered = checking == checkpoint
+            if answered { checking = nil }
             defer { if stopped { self.stopCompleted() } }
             guard epoch == account, !privateSession else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
@@ -2310,6 +2320,12 @@ extension JellyfinLibrary {
                 // The movie can still be playing in the corner. Refresh only
                 // on a saved checkpoint, never on every playback clock tick.
                 revisitHome()
+            }
+            // Paused, resumed or replaced meanwhile: no later sample may say so.
+            if answered, checking == nil, let last = lastSample,
+               last.stream != sample.stream || last.playing != sample.playing {
+                lastSent = ProcessInfo.processInfo.systemUptime
+                sendSample(last, stopped: false, finished: false)
             }
         }
     }

@@ -732,17 +732,25 @@ impl Jellyfin {
                             return Ok(json!({}));
                         }
                         if self.viewing.may_follow(&sample)
-                            && let Err(error) =
-                                direct::saved::follow(server, &mut self.viewing, sample.stream())
+                            && direct::saved::can_follow(server, sample.stream())
                         {
-                            // The next sample asks again. An expired sign-in ends it.
-                            return if matches!(error, Failure::Unavailable) {
-                                Ok(
-                                    json!({"error":error.message(), "expired":false, "watching":true}),
-                                )
-                            } else {
-                                Err(error)
-                            };
+                            if !sample.plays() {
+                                // Nothing to keep yet, and no mistake: a film may begin with
+                                // buffering. It is followed from the first sample that plays.
+                                return Ok(json!({"watching": !sample.stopped()}));
+                            }
+                            if let Err(error) =
+                                direct::saved::follow(server, &mut self.viewing, sample.stream())
+                            {
+                                // The next sample asks again. An expired sign-in ends it.
+                                return if matches!(error, Failure::Unavailable) {
+                                    Ok(
+                                        json!({"error":error.message(), "expired":false, "watching":true}),
+                                    )
+                                } else {
+                                    Err(error)
+                                };
+                            }
                         }
                         return self.viewing.observe(server, sample);
                     }

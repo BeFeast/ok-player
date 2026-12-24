@@ -475,6 +475,20 @@ impl Ticket {
     }
 }
 
+/// The film of a saved row that `server` opened, or will open.
+fn film(server: &Arc<Server>, stream: &str) -> Option<Ticket> {
+    ticket(stream).filter(|entry| {
+        !entry.music
+            && entry.state != State::Unavailable
+            && entry.server.ptr_eq(&Arc::downgrade(server))
+    })
+}
+
+/// Whether [`follow`] would ask the server about `stream`.
+pub(in crate::jellyfin) fn can_follow(server: &Arc<Server>, stream: &str) -> bool {
+    film(server, stream).is_some()
+}
+
 /// A shell says where the playhead of `stream` is. A film of a saved row was opened by the
 /// decoder, which knows no account to keep places for: follow it from its first sample.
 pub(in crate::jellyfin) fn follow(
@@ -482,11 +496,7 @@ pub(in crate::jellyfin) fn follow(
     viewing: &mut crate::jellyfin::viewing::Viewing,
     stream: &str,
 ) -> Result<(), Failure> {
-    let Some(ticket) = ticket(stream).filter(|entry| {
-        !entry.music
-            && entry.state != State::Unavailable
-            && entry.server.ptr_eq(&Arc::downgrade(server))
-    }) else {
+    let Some(ticket) = film(server, stream) else {
         return Ok(());
     };
     let item = ticket.pin.item;

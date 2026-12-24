@@ -29,6 +29,15 @@ impl Sample {
     pub(in crate::jellyfin) fn stream(&self) -> &str {
         &self.stream
     }
+
+    /// The film moves. One that is paused, still buffering or stopped is not being watched.
+    pub(in crate::jellyfin) fn plays(&self) -> bool {
+        self.playing && !self.stopped
+    }
+
+    pub(in crate::jellyfin) fn stopped(&self) -> bool {
+        self.stopped
+    }
 }
 
 pub(super) struct CopyProof {
@@ -79,12 +88,9 @@ fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
 }
 
 impl Viewing {
-    /// Whether this sample is the first one of a stream that nobody follows yet. A stream
-    /// that only stopped or is shown paused was not watched.
+    /// Whether places are kept and nobody follows the stream of this sample yet.
     pub(in crate::jellyfin) fn may_follow(&self, sample: &Sample) -> bool {
-        sample.playing
-            && !sample.stopped
-            && self.writable()
+        self.writable()
             && !self.cleared.contains(&sample.stream)
             && self.active.iter().all(|open| open.stream != sample.stream)
     }
