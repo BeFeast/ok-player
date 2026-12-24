@@ -706,6 +706,28 @@ fn a_film_left_in_the_middle_here_is_listed_with_its_place_also_after_a_restart(
     });
 }
 
+/// A long history takes several requests: what is new must not wait for them.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn recently_added_is_asked_for_before_the_history() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        server.host.lines.lock().unwrap().clear();
+        player.library.show_overview();
+        player.settle();
+        let lines = server.host.lines.lock().unwrap();
+        let asked = |order: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains("/Items?") && line.contains(order))
+                .unwrap_or_else(|| panic!("no request by {order}: {lines:?}"))
+        };
+        assert!(asked("DateCreated") < asked("DatePlayed"), "{lines:?}");
+    });
+}
+
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_film_with_two_editions_keeps_its_place_on_the_shelves() {

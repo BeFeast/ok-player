@@ -2011,7 +2011,7 @@ impl LibrarySurface {
         let shelves: &[ShelfReply] = match (private, self.viewing_writable.get()) {
             (true, _) => &[ShelfReply::Recent],
             (false, false) => &[ShelfReply::Resume, ShelfReply::Recent],
-            (false, true) => &[ShelfReply::Resume, ShelfReply::History, ShelfReply::Recent],
+            (false, true) => &[ShelfReply::Resume, ShelfReply::Recent, ShelfReply::History],
         };
         for &shelf in shelves {
             self.send(shelf.request(), move |me, reply| {
