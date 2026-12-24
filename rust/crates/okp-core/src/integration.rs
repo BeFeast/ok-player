@@ -1,23 +1,11 @@
-//! Portable OS integration status, diagnostics, browser native-host inspection,
-//! and local reveal validation shared by desktop shells.
+//! Portable OS integration status and diagnostics shared by desktop shells.
 //!
 //! Platform adapters (AppKit/Launch Services/MediaPlayer on macOS, XDG/GTK/MPRIS on Linux)
 //! supply raw observations in [`IntegrationProbe`]; this module owns the capability rules,
 //! truthful wording (never claiming default file association from registration alone),
 //! privacy-aware companion status, and sanitized diagnostics formatting.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
 use serde::{Deserialize, Serialize};
-
-use crate::media_download::validate_public_http_url;
-use crate::ok_player_uri::{self, Reason};
-
-/// The Chromium native-messaging host identifier used by `browser-extension/`.
-pub const BROWSER_NATIVE_HOST_NAME: &str = "org.ok_player.browser";
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_CONFIG_BYTES: u64 = 16 * 1024;
 
 /// Severity / operational pill state for one integration capability row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,214 +133,6 @@ pub struct IntegrationStatusView {
     pub uri_scheme_handling_enabled: bool,
     pub rows: Vec<IntegrationStatusRow>,
     pub diagnostics_text: String,
-}
-
-/// Supported browser bridge handoff actions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrowserHandoffAction {
-    Open,
-    Queue,
-    Next,
-}
-
-/// Fixed, path-free rejection reasons for revealing a media file in Finder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileRevealRejection {
-    NoActiveMedia,
-    NotLocalFile,
-    InvalidPath,
-    MissingOnDisk,
-}
-
-impl FileRevealRejection {
-    pub const fn message(self) -> &'static str {
-        match self {
-            Self::NoActiveMedia => "No media is open to reveal",
-            Self::NotLocalFile => "Only local files can be revealed in Finder",
-            Self::InvalidPath => "The current media path cannot be revealed",
-            Self::MissingOnDisk => "File no longer exists on disk",
-        }
-    }
-}
-
-/// Validate a local path before handing it to `NSWorkspace` / Finder reveal.
-pub fn validate_local_reveal_path(raw: &str) -> Result<PathBuf, FileRevealRejection> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(FileRevealRejection::InvalidPath);
-    }
-    let path = PathBuf::from(raw);
-    if !path.is_absolute() {
-        return Err(FileRevealRejection::InvalidPath);
-    }
-    match path.try_exists() {
-        Ok(true) => Ok(path),
-        Ok(false) | Err(_) => Err(FileRevealRejection::MissingOnDisk),
-    }
-}
-
-/// Build a canonical v1 `ok-player://` link for a browser handoff after validating that
-/// `url` is a public, credential-free `http` or `https` URL.
-pub fn build_browser_link(action: BrowserHandoffAction, url: &str) -> Result<String, Reason> {
-    if url.is_empty() || url != url.trim() || url.starts_with('-') {
-        return Err(Reason::InvalidUrl);
-    }
-    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return Err(Reason::InvalidUrl);
-    }
-    validate_public_http_url(url).map_err(|_| Reason::InvalidUrl)?;
-    let verb = match action {
-        BrowserHandoffAction::Open => "open",
-        BrowserHandoffAction::Queue => "add",
-        BrowserHandoffAction::Next => "next",
-    };
-    let encoded = percent_encode_component(url);
-    let link = format!("{}://{verb}?url={encoded}", ok_player_uri::SCHEME);
-    if link.len() > ok_player_uri::MAX_LINK_BYTES {
-        return Err(Reason::TooLong);
-    }
-    Ok(link)
-}
-
-fn percent_encode_component(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len() * 3 / 2);
-    for byte in input.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-/// Inspect candidate browser `NativeMessagingHosts` directories for a valid
-/// `org.ok_player.browser.json` manifest, an executable helper script, and a valid
-/// `host-config.json` `player_path`.
-pub fn inspect_browser_bridge(
-    candidates: &[(String, PathBuf)],
-    expected_player: Option<&Path>,
-) -> BrowserBridgeProbe {
-    let mut probe = BrowserBridgeProbe::default();
-    let mut problems: Vec<String> = Vec::new();
-
-    for (browser_name, hosts_dir) in candidates {
-        let manifest_path = hosts_dir.join(format!("{BROWSER_NATIVE_HOST_NAME}.json"));
-        let Ok(meta) = fs::symlink_metadata(&manifest_path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BYTES {
-            probe.native_host_installed = true;
-            problems.push(format!(
-                "{browser_name}: manifest is not a valid small file"
-            ));
-            continue;
-        }
-        probe.native_host_installed = true;
-        let Ok(raw) = fs::read_to_string(&manifest_path) else {
-            problems.push(format!("{browser_name}: manifest could not be read"));
-            continue;
-        };
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            problems.push(format!("{browser_name}: manifest is not valid JSON"));
-            continue;
-        };
-        let name_ok = doc.get("name").and_then(|v| v.as_str()) == Some(BROWSER_NATIVE_HOST_NAME);
-        let type_ok = doc.get("type").and_then(|v| v.as_str()) == Some("stdio");
-        let Some(host_path_str) = doc.get("path").and_then(|v| v.as_str()) else {
-            problems.push(format!("{browser_name}: manifest has no host path"));
-            continue;
-        };
-        let host_path = Path::new(host_path_str);
-        if !name_ok || !type_ok || !host_path.is_absolute() {
-            problems.push(format!("{browser_name}: manifest fields are invalid"));
-            continue;
-        }
-        if !is_executable_file(host_path) {
-            problems.push(format!(
-                "{browser_name}: native host script is missing or not executable"
-            ));
-            continue;
-        }
-        probe.native_host_executable = true;
-
-        let config_path = host_path.with_file_name("host-config.json");
-        let Ok(cfg_meta) = fs::metadata(&config_path) else {
-            problems.push(format!("{browser_name}: host-config.json is missing"));
-            continue;
-        };
-        if !cfg_meta.is_file() || cfg_meta.len() > MAX_CONFIG_BYTES {
-            problems.push(format!("{browser_name}: host-config.json is invalid"));
-            continue;
-        }
-        let Ok(cfg_raw) = fs::read_to_string(&config_path) else {
-            problems.push(format!(
-                "{browser_name}: host-config.json could not be read"
-            ));
-            continue;
-        };
-        let Ok(cfg_doc) = serde_json::from_str::<serde_json::Value>(&cfg_raw) else {
-            problems.push(format!(
-                "{browser_name}: host-config.json is not valid JSON"
-            ));
-            continue;
-        };
-        let Some(player_str) = cfg_doc.get("player_path").and_then(|v| v.as_str()) else {
-            problems.push(format!(
-                "{browser_name}: host-config.json has no player_path"
-            ));
-            continue;
-        };
-        let player_path = Path::new(player_str);
-        if !player_path.is_absolute() || !is_executable_file(player_path) {
-            problems.push(format!(
-                "{browser_name}: configured player launcher is missing or not executable"
-            ));
-            continue;
-        }
-        if let Some(expected) = expected_player
-            && let (Ok(actual_canon), Ok(expected_canon)) =
-                (fs::canonicalize(player_path), fs::canonicalize(expected))
-            && actual_canon != expected_canon
-        {
-            problems.push(format!(
-                "{browser_name}: host points to a different OK Player copy"
-            ));
-            continue;
-        }
-
-        probe.player_path_valid = true;
-        if !probe.configured_browsers.contains(browser_name) {
-            probe.configured_browsers.push(browser_name.clone());
-        }
-    }
-
-    if !probe.player_path_valid && !problems.is_empty() {
-        probe.detail_note = Some(problems.join("; "));
-    }
-    probe
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// Evaluate raw platform + session probes into truthful Settings → Integration rows and
@@ -790,127 +570,20 @@ mod tests {
     }
 
     #[test]
-    fn build_browser_link_encodes_http_urls_and_rejects_hostile_input() {
-        let link = build_browser_link(
-            BrowserHandoffAction::Queue,
-            "https://media.example/clip.mp4?a=1&b=2",
-        )
-        .expect("valid browser url");
-        assert!(link.starts_with("ok-player://add?url=https%3A%2F%2F"));
-        let parsed = ok_player_uri::interpret(&link).expect("valid ok-player link");
-        assert!(matches!(parsed, ok_player_uri::Request::Action(_)));
-
-        for bad in [
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "--fullscreen",
-            "https://user:pass@example.com/a.mp4",
-            " https://example.com/a.mp4",
-        ] {
-            assert!(
-                build_browser_link(BrowserHandoffAction::Open, bad).is_err(),
-                "{bad}"
+    fn browser_bridge_row_tells_an_absent_host_from_a_broken_one() {
+        for (native_host_installed, value) in [(false, "Not configured"), (true, "Misconfigured")] {
+            let view = evaluate_integration_status(&IntegrationProbe {
+                browser_bridge: BrowserBridgeProbe {
+                    native_host_installed,
+                    native_host_executable: native_host_installed,
+                    ..BrowserBridgeProbe::default()
+                },
+                ..IntegrationProbe::default()
+            });
+            assert_eq!(
+                row(&view, IntegrationCapabilityId::BrowserBridge).value,
+                value
             );
         }
-    }
-
-    #[test]
-    fn inspect_browser_bridge_detects_valid_and_misconfigured_hosts() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let hosts_dir = dir.path().join("Chromium/NativeMessagingHosts");
-        fs::create_dir_all(&hosts_dir).unwrap();
-
-        let empty = inspect_browser_bridge(&[("Chromium".to_owned(), hosts_dir.clone())], None);
-        assert!(!empty.native_host_installed);
-        assert_eq!(
-            row(
-                &evaluate_integration_status(&IntegrationProbe {
-                    browser_bridge: empty,
-                    ..IntegrationProbe::default()
-                }),
-                IntegrationCapabilityId::BrowserBridge
-            )
-            .value,
-            "Not configured"
-        );
-
-        let host_script = dir.path().join("ok_player_browser_host.py");
-        let player_bin = dir.path().join("ok-player");
-        fs::write(&host_script, "#!/usr/bin/env python3\n").unwrap();
-        fs::write(&player_bin, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&host_script, fs::Permissions::from_mode(0o755)).unwrap();
-            fs::set_permissions(&player_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        fs::write(
-            dir.path().join("host-config.json"),
-            serde_json::json!({ "player_path": player_bin }).to_string(),
-        )
-        .unwrap();
-        fs::write(
-            hosts_dir.join(format!("{BROWSER_NATIVE_HOST_NAME}.json")),
-            serde_json::json!({
-                "name": BROWSER_NATIVE_HOST_NAME,
-                "type": "stdio",
-                "path": host_script,
-                "allowed_origins": ["chrome-extension://mckhcemmkmogggicmpfkmpgekeagegnl/"]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let ready = inspect_browser_bridge(
-            &[("Chromium".to_owned(), hosts_dir.clone())],
-            Some(&player_bin),
-        );
-        assert!(ready.native_host_installed);
-        assert!(ready.native_host_executable);
-        assert!(ready.player_path_valid);
-        assert_eq!(ready.configured_browsers, vec!["Chromium"]);
-
-        // Removing the player binary must report misconfigured, not operational.
-        fs::remove_file(&player_bin).unwrap();
-        let broken = inspect_browser_bridge(&[("Chromium".to_owned(), hosts_dir)], None);
-        assert!(broken.native_host_installed);
-        assert!(broken.native_host_executable);
-        assert!(!broken.player_path_valid);
-        assert_eq!(
-            row(
-                &evaluate_integration_status(&IntegrationProbe {
-                    browser_bridge: broken,
-                    ..IntegrationProbe::default()
-                }),
-                IntegrationCapabilityId::BrowserBridge
-            )
-            .value,
-            "Misconfigured"
-        );
-    }
-
-    #[test]
-    fn validate_local_reveal_path_rejects_relative_nul_and_missing_files() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let file = dir.path().join("clip.mp4");
-        fs::write(&file, b"ok").unwrap();
-
-        assert_eq!(
-            validate_local_reveal_path(file.to_str().unwrap()),
-            Ok(file.clone())
-        );
-        assert_eq!(
-            validate_local_reveal_path("relative/clip.mp4"),
-            Err(FileRevealRejection::InvalidPath)
-        );
-        assert_eq!(
-            validate_local_reveal_path("/tmp/\0bad.mp4"),
-            Err(FileRevealRejection::InvalidPath)
-        );
-        fs::remove_file(&file).unwrap();
-        assert_eq!(
-            validate_local_reveal_path(file.to_str().unwrap()),
-            Err(FileRevealRejection::MissingOnDisk)
-        );
     }
 }
