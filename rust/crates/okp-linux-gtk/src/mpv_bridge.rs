@@ -2242,8 +2242,11 @@ pub(crate) fn connect_state_poll(
                 },
             );
             docked_poster.clone_from(&poster);
-            if *controls.media_thumb_path.borrow() != poster {
-                *controls.media_thumb_path.borrow_mut() = poster.clone();
+            let shown = poster
+                .clone()
+                .map(|path| (path, playback_poster_cache.modified));
+            if *controls.media_thumb_path.borrow() != shown {
+                *controls.media_thumb_path.borrow_mut() = shown;
                 if let Some(path) = poster.as_deref().map(Path::new).filter(|p| p.is_file()) {
                     controls.media_thumb_picture.set_filename(Some(path));
                     controls.media_thumb_picture.set_visible(true);
@@ -2317,6 +2320,7 @@ pub(crate) fn connect_state_poll(
                 paused: playback.is_some_and(|playback| playback.paused),
                 audio: false,
                 poster: docked_poster.as_deref(),
+                poster_modified: playback_poster_cache.modified,
                 texture: None,
                 sleeve: None,
                 tooltip: "Return to video",
@@ -2515,6 +2519,8 @@ pub(crate) fn connect_state_poll(
 struct PlaybackPosterCache {
     key: Option<(u64, u64)>,
     poster: Option<String>,
+    /// When the file at `poster` was written.
+    modified: Option<std::time::SystemTime>,
 }
 
 impl PlaybackPosterCache {
@@ -2532,12 +2538,17 @@ impl PlaybackPosterCache {
         if !has_media {
             self.key = None;
             self.poster = None;
+            self.modified = None;
             return None;
         }
         let next_key = (source_generation, posters_finished);
         if poster_changed || self.key != Some(next_key) {
             self.key = Some(next_key);
             self.poster = lookup();
+            self.modified = self
+                .poster
+                .as_deref()
+                .and_then(|path| thumbnails::poster_modified(Path::new(path)));
         }
         self.poster.clone()
     }
@@ -3613,6 +3624,22 @@ mod native_engine_start_tests {
         });
         assert_eq!(idle, None);
         assert_eq!(lookups, 4);
+    }
+
+    #[test]
+    fn a_poster_replaced_during_playback_is_a_new_picture_for_the_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("url-poster.jpg");
+        fs::write(&path, b"dim frame").unwrap();
+        let mut cache = PlaybackPosterCache::default();
+        let lookup = || path.to_str().map(str::to_owned);
+        let before = (cache.resolve(true, 1, 0, false, lookup), cache.modified);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let after = (cache.resolve(true, 1, 0, true, lookup), cache.modified);
+        assert_eq!(before.0, after.0);
+        assert_ne!(before, after);
     }
 
     #[test]

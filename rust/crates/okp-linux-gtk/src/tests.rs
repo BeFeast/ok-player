@@ -10442,6 +10442,7 @@ pub(crate) fn recents_fixture_item(title: &str, location: &str) -> HistoryItem {
         state_label: "75m left".to_owned(),
         updated_at_unix: 1_700_000_000,
         poster_path: None,
+        poster_modified: None,
     }
 }
 
@@ -10521,6 +10522,24 @@ fn url_poster_waits_for_the_current_sources_first_presentable_frame() {
     assert!(!may_capture_url_poster(&state.borrow()));
     record_ready_url_poster(&state, Some(current));
     assert!(may_capture_url_poster(&state.borrow()));
+}
+
+#[test]
+fn a_direct_play_film_leaves_no_poster_as_it_leaves_no_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let film = "okpjellyfin://00000000-0000-4000-8000-000000000802";
+    for (url, kept) in [(film, false), ("https://example.com/film.mp4", true)] {
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: history::HistoryStore::open_test(root.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        remember_loaded_url(&state, url.to_owned());
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        history_media_loaded(&state);
+        record_ready_url_poster(&state, Some(url));
+        assert_eq!(state.borrow().history.search("").len(), usize::from(kept));
+        assert_eq!(may_capture_url_poster(&state.borrow()), kept, "{url}");
+    }
 }
 
 #[test]
@@ -11113,6 +11132,7 @@ fn the_browse_top_bar_fits_narrow_windows_without_overflow() {
             paused: false,
             audio: false,
             poster: None,
+            poster_modified: None,
             texture: None,
             sleeve: None,
             tooltip: "Playing",

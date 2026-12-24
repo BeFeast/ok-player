@@ -779,6 +779,7 @@ impl EmptySurface {
                 paused: album.paused,
                 audio: true,
                 poster: None,
+                poster_modified: None,
                 texture: album
                     .texture
                     .as_ref()
@@ -805,6 +806,7 @@ impl EmptySurface {
                 paused: true,
                 audio: false,
                 poster: None,
+                poster_modified: None,
                 texture: None,
                 sleeve: None,
                 tooltip: "Return to the video where it stopped",
@@ -1258,7 +1260,7 @@ pub(crate) fn history_models_match_visible(
         {
             return false;
         }
-        if idx < visible_limit && left.item.poster_path != right.item.poster_path {
+        if idx < visible_limit && !same_poster(&left.item, &right.item) {
             return false;
         }
     }
@@ -1334,6 +1336,7 @@ pub(crate) fn project_available_posters(rows: &mut [HistoryPageRow], private_ses
             }
         } else {
             row.item.poster_path = None;
+            row.item.poster_modified = None;
         }
     }
 }
@@ -1973,10 +1976,14 @@ impl HistoryCards {
     }
 }
 
+fn same_poster(a: &HistoryItem, b: &HistoryItem) -> bool {
+    a.poster_path == b.poster_path && a.poster_modified == b.poster_modified
+}
+
 /// Whether the thumbnail of `old` can show `new` with another time and progress.
 fn same_thumbnail(old: &HistoryPageRow, new: &HistoryPageRow) -> bool {
     old.available == new.available
-        && old.item.poster_path == new.item.poster_path
+        && same_poster(&old.item, &new.item)
         && old.item.state_kind == new.item.state_kind
         && shows_progress(old) == shows_progress(new)
 }
@@ -3314,6 +3321,57 @@ mod tests {
                 || surface.show_history(&window, Rc::clone(&state), Rc::clone(&toast)),
             );
 
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_poster_replaced_under_its_name_reaches_the_history_row_and_the_home_card() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("url-poster.png");
+            let write = |colour: [u8; 3], age: u64| {
+                image::RgbImage::from_pixel(64, 36, image::Rgb(colour))
+                    .save(&path)
+                    .unwrap();
+                let written = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + age);
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(written).unwrap();
+                let mut item = crate::tests::recents_fixture_item("Clip", "example.com");
+                item.path = "https://example.com/watch?id=802".to_owned();
+                item.poster_path = path.to_str().map(str::to_owned);
+                item.poster_modified = Some(written);
+                HistoryPageRow {
+                    item,
+                    available: true,
+                }
+            };
+            // The first pixel of the picture on screen.
+            let shown = |widget: &gtk::Widget| {
+                crate::tests::settle_main_loop(30);
+                let picture = crate::tests::find_descendant::<gtk::Picture>(widget).unwrap();
+                let texture = picture.paintable().and_downcast::<gdk::Texture>().unwrap();
+                let stride = texture.width() as usize * 4;
+                let mut pixels = vec![0; stride * texture.height() as usize];
+                texture.download(&mut pixels, stride);
+                [pixels[2], pixels[1], pixels[0]]
+            };
+
+            let window = gtk::ApplicationWindow::builder().default_width(960).build();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let toast = Rc::new(StatusToast::new());
+            let surface = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+            let dim = write([200, 0, 0], 0);
+            let row = history_row(&dim, surface.clone(), Rc::clone(&state), &window, toast);
+            let home = crate::home_view::shelf_card_for_test(&dim.item);
+            assert_eq!(shown(row.widget.upcast_ref()), [200, 0, 0]);
+            assert_eq!(shown(&home(&dim.item)), [200, 0, 0]);
+
+            let lit = write([0, 0, 200], 60);
+            (row.show)(&lit);
+            assert_eq!(shown(row.widget.upcast_ref()), [0, 0, 200]);
+            assert_eq!(shown(&home(&lit.item)), [0, 0, 200]);
             window.close();
         });
     }

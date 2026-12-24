@@ -533,3 +533,49 @@ fn seek_or_source_change_during_capture_cancels_stale_screenshot_without_publish
     );
     assert!(fs::read_dir(&captures).unwrap().next().is_none());
 }
+
+#[test]
+fn a_direct_play_film_is_asked_for_no_poster_frame() {
+    let root = unique_temp_dir("okp-session-direct-play-poster");
+    let (session, engine) = session_with_profile(root.path());
+    let film = "okpjellyfin://00000000-0000-4000-8000-000000000802";
+    let _ = session.dispatch(&Command::Open {
+        source: MediaSource::url(film),
+        resume_from: None,
+        audio_track: None,
+        subtitle_track: None,
+    });
+    let dimensions = VideoDimensions {
+        width: 640,
+        height: 360,
+    };
+    engine.publish(
+        |obs| {
+            obs.playback.duration = Some(4000.0);
+            obs.playback.time_pos = Some(0.0);
+            obs.video = Some(dimensions);
+        },
+        vec![
+            MpvEvent::FileLoaded {
+                video_dimensions: Some(dimensions),
+            },
+            MpvEvent::PlaybackRestart { path: None },
+        ],
+    );
+    assert!(wait_for(
+        || session.snapshot().status == Status::Playing && session.snapshot().video.is_some()
+    ));
+    // The cache check and the first capture each take a pass of the session.
+    for second in 1..8 {
+        publish_and_settle(&engine, |obs| {
+            obs.playback.time_pos = Some(f64::from(second) * 10.0);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(lock(&engine.screenshots).is_empty());
+    let posters = root
+        .path()
+        .join("cache")
+        .join(okp_core::url_poster::URL_POSTER_DIR);
+    assert!(!posters.exists());
+}

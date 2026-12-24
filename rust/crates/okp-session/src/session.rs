@@ -3557,12 +3557,11 @@ impl State {
         result
     }
 
-    /// Whether the user removed the playing `url` from History: it stays out, and so
-    /// does its poster, until it is opened again.
-    fn left_history(&self, url: &str) -> bool {
+    /// Whether History keeps `url`, and so may its poster.
+    fn history_records(&self, url: &str) -> bool {
         self.history
             .store()
-            .is_source_suppressed(&PlaylistItem::Url(url.to_owned()))
+            .records(&PlaylistItem::Url(url.to_owned()))
     }
 
     fn poll_url_poster(&mut self, engine: &dyn Engine, observation: &Observation) {
@@ -3571,7 +3570,7 @@ impl State {
                 if self.presented_generation == Some(self.source_generation)
                     && self.capture_eligibility().is_ok()
                     && !self.history.awaiting_play()
-                    && !self.left_history(url) =>
+                    && self.history_records(url) =>
             {
                 Some(crate::url_poster::PlayingUrl {
                     url,
@@ -4767,7 +4766,7 @@ impl State {
             if metadata.is_live {
                 meta.authenticated_or_isolated = true;
             }
-            if !self.left_history(&metadata.original_url) {
+            if self.history_records(&metadata.original_url) {
                 self.url_posters
                     .fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
             }
@@ -4847,7 +4846,7 @@ impl State {
                     None,
                 ));
                 if !self.history.is_private() && !self.playlist.is_guest() {
-                    if !self.left_history(&completion.original_url) {
+                    if self.history_records(&completion.original_url) {
                         self.url_posters
                             .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
                     }

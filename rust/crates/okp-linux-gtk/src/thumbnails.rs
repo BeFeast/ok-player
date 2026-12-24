@@ -457,6 +457,10 @@ impl PosterShelf {
     fn project(&self, items: &mut [HistoryItem], private_session: bool) {
         for item in items.iter_mut() {
             item.poster_path = self.resolve(item, !private_session);
+            item.poster_modified = item
+                .poster_path
+                .as_deref()
+                .and_then(|path| poster_modified(Path::new(path)));
         }
     }
 
@@ -834,6 +838,11 @@ fn poster_key_of(job: &PosterJob) -> String {
         .unwrap_or_default()
 }
 
+/// Which version of the poster at `path` is there: a URL poster is replaced under its name.
+pub(crate) fn poster_modified(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
 fn is_nonempty_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
@@ -1093,6 +1102,7 @@ mod tests {
             state_label: "20%".to_owned(),
             updated_at_unix: 0,
             poster_path: None,
+            poster_modified: None,
         }
     }
 
@@ -1220,6 +1230,30 @@ mod tests {
             Ok(media.clone())
         );
         assert_eq!(POSTER_SUFFIX, ".p1600");
+    }
+
+    #[test]
+    fn a_poster_replaced_under_its_name_is_another_item() {
+        let dir = unique_dir("replaced");
+        let url = "https://example.com/watch?id=802";
+        let poster = url_poster_path(&dir, url);
+        touch(&poster, b"dim frame");
+        let shelf = PosterShelf::with_processor(dir.clone(), |_, _| {});
+        let project = || {
+            let mut items = [video_item(url, 100.0)];
+            shelf.project(&mut items, false);
+            items
+        };
+        let dim = project();
+        assert_eq!(dim, project(), "an unchanged file changes nothing");
+        touch(&poster, b"lit frame");
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        let file = fs::File::options().write(true).open(&poster).unwrap();
+        file.set_modified(later).unwrap();
+        let lit = project();
+        assert_eq!(lit[0].poster_path, dim[0].poster_path);
+        assert_ne!(lit, dim);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
