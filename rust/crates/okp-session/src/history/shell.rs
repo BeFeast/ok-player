@@ -323,6 +323,11 @@ impl ShellHistory {
         let result =
             self.write_through(|store, write| store.remove_source_with(source, active, write));
         if matches!(result, Ok(true)) {
+            if let Some(current) = self.history.current.as_mut()
+                && current.source == *source
+            {
+                current.forget_remembered();
+            }
             self.changed();
         }
         result
@@ -346,6 +351,9 @@ impl ShellHistory {
         let result =
             self.write_through(|store, write| store.clear_counted_with(active_source, write));
         if matches!(result, Ok(removed) if removed > 0) {
+            if let Some(current) = self.history.current.as_mut() {
+                current.forget_remembered();
+            }
             self.changed();
         }
         result
@@ -764,6 +772,51 @@ mod tests {
         let _ = history.refresh(playing(90.0));
         history.save_progress();
         assert_eq!(history.store().entry_count(), 0);
+    }
+
+    /// What a film that is still loading gets once it has loaded, after `forget`.
+    fn applied_after(forget: impl FnOnce(&mut ShellHistory, &PlaylistItem)) -> (bool, bool) {
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        record(&mut history, &movie, 120.0);
+        record(&mut history, &local("/media/other.mkv"), 60.0);
+        let choices = Preferences {
+            speed: Some(1.5),
+            ..Preferences::default()
+        };
+        history
+            .store_mut()
+            .record_source_preferences(&movie, choices, false);
+        assert_eq!(history.prepare(&movie, None), Some(120.0));
+        history.dispatched(movie.clone(), true, HistoryOpenIntent::Explicit);
+
+        forget(&mut history, &movie);
+
+        let choices = history.refresh(loaded()).apply.is_some();
+        let resumed = |event: &HistoryEvent| matches!(event, HistoryEvent::Resumed { .. });
+        (choices, history.poll().iter().any(resumed))
+    }
+
+    #[test]
+    fn a_film_cleared_from_history_while_it_loads_gets_nothing_back() {
+        let after_clear = applied_after(|history, movie| {
+            assert_eq!(history.clear(Some(movie)).unwrap(), 2);
+        });
+        assert_eq!(after_clear, (false, false));
+    }
+
+    #[test]
+    fn a_film_removed_from_history_while_it_loads_gets_nothing_back() {
+        let after_remove = applied_after(|history, movie| {
+            assert!(history.remove_source(movie, true).unwrap());
+        });
+        assert_eq!(after_remove, (false, false));
+
+        let after_removing_another = applied_after(|history, _| {
+            let other = local("/media/other.mkv");
+            assert!(history.remove_source(&other, false).unwrap());
+        });
+        assert_eq!(after_removing_another, (true, true));
     }
 
     #[test]
