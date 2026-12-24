@@ -279,7 +279,7 @@ def with_a_copy_that_fails(phone, emulator, server, film):
     emulator.step("closeTheApp").done()
 
 
-def after_reboot(phone, emulator, film):
+def after_reboot(phone, emulator, server, film):
     emulator.reboot()
     check("allow" in emulator.run("shell", "appops", "get", APP, "SYSTEM_ALERT_WINDOW"), "the permission is still there")
     wait_until("after a reboot it answers without anybody opening it", lambda: listens(phone), 90)
@@ -331,7 +331,7 @@ def main():
             with_permission(phone, emulator, server, film)
             with_a_copy_that_fails(phone, emulator, server, film)
             if not args.shipped:
-                after_reboot(phone, emulator, film)
+                after_reboot(phone, emulator, server, film)
             emulator.step("turnOff").done()
             check(not listens(phone), "nothing listens once the switch is off")
             check("RemoteService" not in emulator.run("shell", "dumpsys", "activity", "services", APP),
