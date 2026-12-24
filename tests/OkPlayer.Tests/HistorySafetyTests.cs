@@ -117,6 +117,22 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AKeptPlace_IsWhereTheNextStartGoes()
+    {
+        Seed();
+        var h = New();
+        Assert.Null(h.KeptPlace);
+        h.Opened(Film, byViewer: true);
+        Assert.Null(h.KeptPlace);
+        h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        Assert.Equal(3000, h.KeptPlace);
+
+        h.Record(Film, 3010, 6000); // from here on the next start goes to where the viewer is
+        Assert.Null(h.KeptPlace);
+    }
+
+    [Fact]
     public void AKeptPlace_StaysWhileTheFilmWaitsForTheMusic()
     {
         Seed();
@@ -125,6 +141,7 @@ public sealed class HistorySafetyTests : IDisposable
         h.KeepPlace();
         h.Record(Film, 51, 6000);
         h.Opened(Other, byViewer: true); // the film is parked
+        Assert.Null(h.KeptPlace);
         h.Record(Other, 20, 6000);
         h.Opened(Film, byViewer: true, again: true); // and comes back
         h.Record(Film, 61, 6000);

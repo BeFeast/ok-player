@@ -311,6 +311,17 @@ public sealed class HistoryService
                 _kept.Add(_playing);
     }
 
+    /// <summary>The place <see cref="KeepPlace"/> holds on to for what plays, or null. The next start goes there, not
+    /// to where the viewer is.</summary>
+    public double? KeptPlace
+    {
+        get
+        {
+            lock (_lock)
+                return _playing is { } key && _kept.Contains(key) ? Find(key)?.Position : null;
+        }
+    }
+
     /// <summary>The viewer removed this while it played and has not opened it since: nothing is written down for
     /// it.</summary>
     public bool IsRemoved(string path)
