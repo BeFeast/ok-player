@@ -290,16 +290,39 @@ pub(crate) fn has_opened(state: &PlayerState) -> bool {
 /// The private session was switched. A queue that only waits was not played in it: it may come
 /// back in the next start, unless something was opened or queued meanwhile.
 pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
-    // The server may have answered that it does not offer the title now.
-    let waits = title_waits(state) && !state.playlist.is_opening();
-    let place = current_history_source(state).and_then(|row| state.queue_resume.place_of(&row));
-    let rows = (state.playlist.list().items().to_vec(), place);
+    let waiting = waiting_queue(state);
     if private {
-        let public = waits && !state.playlist.is_kept_from_next_start();
-        state.waiting_before_private = public.then_some(rows);
-    } else if state.waiting_before_private.take() == Some(rows) && waits {
-        state.playlist.new_queue_opened(false);
+        state.waiting_before_private = waiting.filter(|_| {
+            let queue = waiting_playlist(state);
+            queue.is_some_and(|queue| !queue.is_kept_from_next_start())
+        });
+    } else if let Some(before) = state.waiting_before_private.take()
+        && waiting == Some(before)
+        && let Some(queue) = waiting_playlist(state)
+    {
+        queue.new_queue_opened(false);
     }
+}
+
+/// The queue whose title has not opened: the one in front, or the one a song has parked.
+fn waiting_playlist(state: &mut PlayerState) -> Option<&mut SessionPlaylist> {
+    // The server may have answered that it does not offer the title now.
+    if title_waits(state) && !state.playlist.is_opening() {
+        Some(&mut state.playlist)
+    } else if parked_title_waits(state) {
+        state.lanes.parked_mut().map(|parked| &mut parked.queue)
+    } else {
+        None
+    }
+}
+
+fn waiting_queue(state: &mut PlayerState) -> Option<Waiting> {
+    let row = current_history_source(state);
+    let place = row.and_then(|row| state.queue_resume.place_of(&row));
+    let parked = state.lanes.parked().map(|parked| parked.position);
+    let front = title_waits(state);
+    let rows = waiting_playlist(state)?.list().items().to_vec();
+    Some((rows, if front { place } else { parked }))
 }
 
 /// Say on the card why the title in front waits. Nothing changes when none does.

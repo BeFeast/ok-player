@@ -878,6 +878,31 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     });
 
     [Fact]
+    public Task A_server_that_was_away_at_the_start_is_asked_again_when_the_file_ends() => Ui.RunAsync(async () =>
+    {
+        const string last = "/films/last.mkv";
+        SaveSignIn();
+        Server["restore"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        var queue = _core.Take([File, _film, _later, last], 0, 0);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
+        _return.CameBack(queue);
+        await SettledAsync();
+        Assert.Equal(_film, _player.Queue!.AutoAdvanceOver(_return.CannotOpen));
+
+        _player.Choice++;
+        _return.Open(_film, keepPage: true, automatic: true); // it is still away
+        await SettledAsync();
+        Assert.Equal([last], _player.WentOn);
+
+        Server["restore"] = _ => """{"user":"Ada"}""";
+        Assert.Equal(_film, _player.Queue.AutoAdvanceOver(_return.CannotOpen));
+        _player.Choice++;
+        _return.Open(_film, keepPage: true, automatic: true);
+        await SettledAsync();
+        Assert.Single(_player.Loads);
+    });
+
+    [Fact]
     public Task A_title_that_was_refused_at_the_start_is_not_asked_for_again_when_the_file_ends() => Ui.RunAsync(async () =>
     {
         const string last = "/films/last.mkv";

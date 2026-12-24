@@ -106,6 +106,7 @@ public sealed class JellyfinQueueReturn(
     private readonly HashSet<string> _played = [];            // of the opened ones, also when they were unavailable at first
     private readonly HashSet<string> _refused = [];           // that wait, and were refused when asked for alone
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
+    private bool _signInWaits; // it is saved, and the server did not answer
     private JellyfinService? _account;
     private Wish? _wish;
     private string _reason = SignIn;
@@ -141,7 +142,7 @@ public sealed class JellyfinQueueReturn(
     {
         if (!Waits(row))
             return NotOffered(row);
-        return isPrivate() || !canPlay() || _account?.User is null || _refused.Contains(row) || OfAnother(player.Queue, row);
+        return isPrivate() || !canPlay() || (_account?.User is null && !_signInWaits) || _refused.Contains(row) || OfAnother(player.Queue, row);
     }
 
     /// <summary>The server did not offer it, and no Retry has opened it since.</summary>
@@ -359,6 +360,7 @@ public sealed class JellyfinQueueReturn(
         if (account.User is null)
             _profiles.Clear();
         _refused.Clear();
+        _signInWaits = false;
         WaitAgain();
         if (!AnyWaits())
             return;
@@ -454,10 +456,16 @@ public sealed class JellyfinQueueReturn(
         }
         catch (JellyfinException e) when (turn == _turn)
         {
-            bool goesOn = WantedWish() is { Automatic: true } wish && _refused.Contains(wish.Row);
+            _signInWaits = _account?.User is null && e.Kind == JellyfinFailureKind.Failed;
+            bool goesOn = WantedWish() is { Automatic: true } wish && (_signInWaits || _refused.Contains(wish.Row));
             Say(e.Kind == JellyfinFailureKind.Expired ? SignIn : $"{e.Message} Your place is kept. Retry later.");
             if (goesOn)
+            {
+                // The server is away for the others too. The next end of a file asks it again.
+                (bool waits, _signInWaits) = (_signInWaits, false);
                 player.GoOn();
+                _signInWaits = waits;
+            }
         }
         catch (JellyfinException)
         {

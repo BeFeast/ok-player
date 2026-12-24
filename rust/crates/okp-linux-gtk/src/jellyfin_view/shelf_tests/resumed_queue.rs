@@ -700,25 +700,53 @@ fn retry_works_after_the_server_was_away_as_a_private_session_ended() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn a_policy_whose_answer_was_dropped_is_sent_again_by_retry() {
+fn a_policy_counts_also_when_the_viewer_went_to_another_page() {
+    on_gtk_thread(|| {
+        let server = server();
+        server.host.library.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let movies = "00000000000000000000000000000901";
+        for enabled in [true, false] {
+            player.library.set_show_adult(enabled);
+            player.library.open_root(movies); // before the answer
+            player.library.model.borrow_mut().home_movies = Vec::new();
+            player.settle();
+            assert!(player.library.viewing_writable.get(), "places are kept");
+            assert!(!player.library.policy_owed.get());
+            let model = player.library.model.borrow();
+            let titles: Vec<_> = model.path.iter().map(|folder| &*folder.title).collect();
+            assert_eq!(titles, ["Movies"], "the page is the viewer's");
+        }
+        player.open(FILM);
+        player.poll_at(61.0);
+        assert!(player.library.viewing.followed().is_some());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_queue_under_a_song_outlives_a_private_session() {
     on_gtk_thread(|| {
         let server = server();
         let folder = tempfile::tempdir().unwrap();
         let left = Player::watched(&server, folder.path());
         let player = Player::plain_start(folder.path());
-        let waiting = player.shows_the_film();
+        player.shows_the_film();
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll();
         player.set_private(true);
-        player.sign_in(&server);
-        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
-        player.library.resume_queue(None);
-        // The viewer goes to another page before the server has answered.
-        player.library.epoch.set(player.library.epoch.get() + 1);
-        player.settle();
-        assert!(player.library.playlist_profile.borrow().is_none());
+        player.set_private(false);
+        player.play_song("another.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.close();
 
-        crate::playlist_ops::load_media_url(&player.state, waiting);
-        player.settle();
-        player.until("Retry brings the film back", || player.paused_at(left));
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
     });
 }
 

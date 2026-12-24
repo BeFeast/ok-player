@@ -989,11 +989,11 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         crate::queue_resume::private_session_switched(state, true);
     }
     state.playlist.private_session_changed(enabled);
-    if !enabled {
-        crate::queue_resume::private_session_switched(state, false);
-    }
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
+    }
+    if !enabled {
+        crate::queue_resume::private_session_switched(state, false);
     }
     state.queue_resume.set_private(enabled);
     state.karaoke.set_private(enabled);

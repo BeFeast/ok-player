@@ -629,6 +629,8 @@ pub(crate) struct LibrarySurface {
     /// The last policy was sent and has not been answered, or did not get through, so the client
     /// opens nothing. Retry and opening the library send it again.
     policy_owed: Cell<bool>,
+    /// Bumps with every policy that is sent: the answer to an earlier one is void.
+    policy_turn: Cell<u64>,
     /// The client signed in and then got no policy: it takes no other sign-in.
     unusable_client: Cell<bool>,
     /// The films that were followed when the viewer cleared the history, by their item: a film
@@ -894,6 +896,7 @@ impl LibrarySurface {
             earlier_profiles: RefCell::default(),
             private_policy: Cell::new(false),
             policy_owed: Cell::new(false),
+            policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
             cleared_films: RefCell::default(),
             private_films: RefCell::default(),
@@ -1814,8 +1817,13 @@ impl LibrarySurface {
             self.viewing_place().as_ref(),
         );
         let epoch = self.epoch.get();
+        let turn = self.policy_turn.get() + 1;
+        self.policy_turn.set(turn);
         self.send(request, move |me, reply| {
-            if me.epoch.get() != epoch {
+            // The client applies this policy, wherever the viewer went meanwhile. Only the page
+            // is theirs then. Before the first policy there is nowhere to go but back.
+            let stays = me.epoch.get() != epoch;
+            if me.policy_turn.get() != turn || (stays && me.model.borrow().user.is_none()) {
                 return;
             }
             me.policy_owed.set(false);
@@ -1840,13 +1848,20 @@ impl LibrarySurface {
                 return;
             }
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
+            // Not in a library that this policy hides.
+            let stays = stays
+                && me.model.borrow().path.first().is_none_or(|folder| {
+                    folder.root.is_empty() || roots.iter().any(|root| root["id"] == *folder.root)
+                });
             me.accept_account(reply["preferenceProfile"].as_str());
             me.policy_applied(reply["playlistProfile"].as_str(), private);
             {
                 let mut model = me.model.borrow_mut();
                 model.user = Some(user.clone());
                 model.roots = roots;
-                model.path.clear();
+                if !stays {
+                    model.path.clear();
+                }
                 // The old shelves may list what this policy hides.
                 model.shelves = Shelves::default();
                 model.overview.clear();
@@ -1855,7 +1870,9 @@ impl LibrarySurface {
             me.notify_home_movies();
             me.set_notice(None);
             me.toolbar.set_account(&user);
-            me.content.set_visible_child_name("browse");
+            if !stays {
+                me.content.set_visible_child_name("browse");
+            }
             me.render_collections();
             me.resume_queue(None);
             me.fetch_music_albums_for_shell();
@@ -1863,6 +1880,8 @@ impl LibrarySurface {
             let pending = me.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
                 me.open_collection(&pending);
+                me.load_shelves();
+            } else if stays {
                 me.load_shelves();
             } else {
                 me.show_overview();
