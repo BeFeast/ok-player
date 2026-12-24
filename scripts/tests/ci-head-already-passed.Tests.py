@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """A run reuses source evidence only from a finished success on the same source."""
+import contextlib
 import importlib.util
+import io
+import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci-head-already-passed.py"
 spec = importlib.util.spec_from_file_location("head_passed", SCRIPT)
@@ -44,6 +49,120 @@ class HeadPassed(unittest.TestCase):
 
     def test_no_statuses_means_build(self):
         self.assertFalse(module.head_passed([], CTX))
+
+
+SHA = "a" * 40
+OWN = 100
+JOB = "Rust workspace (Linux)"
+
+
+def run(number, action, status, start=None, passed=None):
+    """One run as the API reports it, with the conclusions of the two steps that matter."""
+    steps = [{"name": "Read pull request declaration", "status": "success", "conclusion": ""}]
+    for name, state in ((module.SOURCE_START, start), (module.SOURCE_PASSED, passed)):
+        if state:
+            steps.append({"name": name, "status": state, "conclusion": ""})
+    return {"id": number, "status": status, "steps": steps,
+            "event_payload": json.dumps({"action": action})}
+
+
+class EditedRun(unittest.TestCase):
+    """What an edit run does, through main(), against the runs the API lists."""
+
+    def edit(self, *runs, checkout=SHA, fail=None):
+        """(exit code or message, stdout) of an edit run; its own run is listed too."""
+        listed = [run(OWN, "edited", "running"), *runs]
+        by_id = {item["id"]: item for item in listed}
+
+        def answer(request, timeout):
+            path = request.full_url.split("/repos/owner/player/")[1]
+            if fail and fail in path:
+                raise OSError("connection lost")
+            if path.startswith("actions/runs?"):
+                self.assertIn(f"head_sha={SHA}", path)
+                self.assertIn("workflow_id=rust.yml", path)
+                reply = {"workflow_runs": listed}
+            elif path.startswith("actions/runs/"):
+                number = int(path.split("/")[2])
+                reply = [{"id": number + 1000, "name": "Linux smokes"},
+                         {"id": number, "name": JOB}]
+            else:
+                item = by_id[int(path.split("/")[2])]
+                reply = {"name": JOB, "status": item["status"], "steps": item["steps"]}
+            return io.BytesIO(json.dumps(reply).encode())
+
+        output = io.StringIO()
+        environment = {"FORGEJO_API_URL": "https://forge.example/api/v1", "FORGEJO_TOKEN": "t",
+                       "GITHUB_REPOSITORY": "owner/player"}
+        head = subprocess.CompletedProcess([], 0, stdout=checkout + "\n")
+        with patch.dict(os.environ, environment), patch.object(module, "urlopen", answer), \
+                patch("sys.argv", ["x", "--edited", SHA, "rust.yml", JOB]), \
+                patch.object(module.subprocess, "run", return_value=head), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                module.main()
+            except SystemExit as stop:
+                return stop.code, output.getvalue()
+        return 0, output.getvalue()
+
+    def assert_builds(self, *runs):
+        self.assertEqual(self.edit(*runs), (0, "reused=false\n"))
+
+    def assert_reuses(self, *runs):
+        self.assertEqual(self.edit(*runs), (0, "reused=true\n"))
+
+    def assert_stops(self, words, *runs, **how):
+        code, output = self.edit(*runs, **how)
+        self.assertRegex(str(code), words)
+        self.assertEqual(output, "")
+
+    def test_running_or_queued_build_is_neither_repeated_nor_reported_green(self):
+        self.assert_stops("still building", run(1, "opened", "running", "success", "waiting"))
+        self.assert_stops("still building", run(1, "synchronize", "waiting"))
+        self.assert_stops("still building", run(1, "opened", "blocked"))
+
+    def test_running_rebuild_wins_over_an_older_success(self):
+        self.assert_stops("still building", run(2, "reopened", "running", "running"),
+                          run(1, "opened", "success", "success", "success"))
+
+    def test_finished_build_is_reused(self):
+        self.assert_reuses(run(1, "opened", "success", "success", "success"))
+
+    def test_text_that_failed_after_the_build_does_not_cost_another_build(self):
+        self.assert_reuses(run(1, "opened", "failure", "success", "success"))
+
+    def test_edit_runs_that_built_nothing_do_not_hide_the_build(self):
+        self.assert_reuses(run(3, "edited", "failure"), run(2, "edited", "success", "skipped",
+                           "skipped"), run(1, "opened", "success", "success", "success"))
+
+    def test_queued_edit_is_not_a_build(self):
+        self.assert_reuses(run(101, "edited", "waiting"),
+                           run(1, "opened", "success", "success", "success"))
+        self.assert_builds(run(101, "edited", "waiting"), run(1, "opened", "cancelled"))
+
+    def test_build_made_by_an_earlier_edit_is_reused(self):
+        self.assert_reuses(run(2, "edited", "success", "success", "success"),
+                           run(1, "opened", "cancelled", "success", "cancelled"))
+
+    def test_no_build_or_a_cancelled_one_starts_one(self):
+        self.assert_builds()
+        self.assert_builds(run(1, "opened", "cancelled"))
+        self.assert_builds(run(1, "opened", "cancelled", "success", "cancelled"))
+
+    def test_build_stopped_by_its_text_starts_one(self):
+        self.assert_builds(run(1, "opened", "failure", "skipped", "skipped"))
+
+    def test_newest_failed_build_wins_over_an_older_success(self):
+        self.assert_builds(run(2, "reopened", "failure", "success", "skipped"),
+                           run(1, "opened", "success", "success", "success"))
+
+    def test_api_problem_neither_builds_nor_passes(self):
+        done = run(1, "opened", "success", "success", "success")
+        for path in ("actions/runs?", "actions/runs/1", "actions/jobs/1"):
+            self.assert_stops("connection lost", done, fail=path)
+
+    def test_edit_that_checked_out_another_commit_does_not_build_it(self):
+        self.assert_stops("belongs to", checkout="b" * 40)
 
 
 class MergedHead(unittest.TestCase):
