@@ -97,7 +97,7 @@ jobs:
           - { name: filters, scenarios: "'history-filters', 'history-trash'" }
           - { name: engine, scenarios: "'no-engine', 'music-menu', 'stays-open'" }
           - { name: accents, scenarios: "'accents'" }
-          - { name: captions, scenarios: "'captions'" }
+          - { name: captions, scenarios: "'captions', 'jellyfin-form'" }
           - { name: light, scenarios: "'windows-light'" }
           - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
     steps:

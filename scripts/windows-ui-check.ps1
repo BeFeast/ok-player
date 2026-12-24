@@ -224,14 +224,11 @@ function Get-MainWindow {
   $script:MainWindow
 }
 
-function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media, [switch]$AsItIs) {
+function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media) {
   $start = [Diagnostics.ProcessStartInfo]::new($App)
   foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
   $start.WorkingDirectory = $Folder
   $start.UseShellExecute = $false
-  # Without OpenGL the player ends at its first garbage collection (the scenario 'stays-open'). Put that off, so that
-  # the rest can be looked at. Hexadecimal, in bytes.
-  if (-not $AsItIs) { $start.Environment['DOTNET_GCgen0size'] = '40000000' }
   $script:Player = [Diagnostics.Process]::Start($start)
   $script:MainWindow = Wait-For 'the window of the player' {
     if ($Player.HasExited) { throw "The player ended with code $($Player.ExitCode)." }
@@ -572,7 +569,7 @@ Scenario 'first-run' {
 # As a viewer starts it, on a machine that may have no OpenGL.
 Scenario 'stays-open' {
   New-Profile
-  Start-Player -AsItIs
+  Start-Player
   Step 'the player is still there after a minute of use, and says why nothing plays' {
     $until = [DateTime]::UtcNow.AddSeconds(65)
     while ([DateTime]::UtcNow -lt $until) {
@@ -1237,6 +1234,24 @@ Scenario 'accents' {
       Assert (-not $same) "Still in the old colour: $($same -join ', ')."
     }
     Stop-Player
+  }
+}
+
+# The sign-in form stands in the middle, whatever the width.
+Scenario 'jellyfin-form' {
+  New-Profile
+  Start-Player
+  $window = Open-Other 'Jellyfin'
+  foreach ($width in 900, 760) {
+    Step "the form is in the middle at a width of $width" {
+      Set-Size $window $width 700
+      Save-Picture "Jellyfin $width" $window
+      $panel = (Find-Id 'SignInPanel' $window).Current.BoundingRectangle
+      $field = (Find-Id 'ServerBox' $window).Current.BoundingRectangle
+      $left = $field.X - $panel.X; $right = $panel.Right - $field.Right
+      Write-Line "  the page is $($panel.Width) wide; the fields begin at $left and end $right before its right edge"
+      Assert ([Math]::Abs($left - $right) -le 2) "The form is off the middle: $left on the left, $right on the right."
+    }
   }
 }
 
