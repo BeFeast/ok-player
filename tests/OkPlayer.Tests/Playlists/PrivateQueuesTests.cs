@@ -45,6 +45,7 @@ public sealed class PrivateQueuesTests
         _private.Listed(folder);
         Assert.True(_private.Holds(folder));
 
+        _private.Keep(null); // another one, whose folder could not be read
         _private.Opened(); // the next file, chosen afterwards
         Assert.False(_private.Holds(null));
         var next = Queue();
