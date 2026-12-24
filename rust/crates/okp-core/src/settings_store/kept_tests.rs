@@ -343,4 +343,42 @@ fn what_the_viewer_saved_after_a_bad_start_can_be_changed_again() {
     let mut store = gone.open();
     fs::remove_dir(&gone.path).unwrap();
     save(&mut store);
+
+    let gone = Profile::unreadable();
+    let mut store = gone.open();
+    fs::remove_dir(&gone.path).unwrap();
+    let path = store.path_for_edit();
+    let edited = SettingsStore::edit_raw_mpv_config_at(path, "cache=yes").unwrap();
+    store.adopt(edited.0);
+    store.ensure_mpv_config_seen().unwrap();
+}
+
+#[test]
+fn an_edit_that_is_saved_is_not_written_again_over_a_later_one() {
+    let profile = Profile::with(&viewers_own().to_string());
+    let path = || profile.path.clone();
+    let brightness = |value| VideoSettingsEdit::SetPictureAdjustment {
+        adjustment: PictureAdjustment::Brightness,
+        value,
+    };
+    let edited = [
+        SettingsStore::edit_raw_mpv_config_at(path(), "cache=yes")
+            .unwrap()
+            .0,
+        SettingsStore::edit_audio_at(path(), AudioSettingsEdit::Device("one".into())).unwrap(),
+        SettingsStore::edit_video_at(path(), brightness(10.0))
+            .unwrap()
+            .0,
+    ];
+    SettingsStore::edit_raw_mpv_config_at(path(), "cache=no").unwrap();
+    SettingsStore::edit_audio_at(path(), AudioSettingsEdit::Device("two".into())).unwrap();
+    SettingsStore::edit_video_at(path(), brightness(20.0)).unwrap();
+    for mut store in edited {
+        store.set_volume(store.volume() + 1.0);
+        store.save().unwrap();
+        let saved = profile.open();
+        assert_eq!(saved.raw_mpv_config(), "cache=no");
+        assert_eq!(saved.audio_device(), "two");
+        assert_eq!(saved.brightness(), 20.0);
+    }
 }

@@ -1207,7 +1207,7 @@ impl SettingsStore {
             }
             store.dirty = false;
         }
-        Ok(store)
+        Ok(Self::new(store.path, store.data))
     }
 
     /// Edit only the on-disk theme and return a new, clean view of the profile.
@@ -1304,7 +1304,7 @@ impl SettingsStore {
             }
             store.dirty = false;
         }
-        Ok((store, changed))
+        Ok((Self::new(store.path, store.data), changed))
     }
 
     /// Edit one video preference against the latest document. Keep the screenshot
@@ -1353,7 +1353,7 @@ impl SettingsStore {
             }
             store.dirty = false;
         }
-        Ok((store, changed))
+        Ok((Self::new(store.path, store.data), changed))
     }
 
     /// Edit only the on-disk playback preferences and return a new, clean view
@@ -1518,7 +1518,7 @@ impl SettingsStore {
                 Self::write_document(&store.path, &store.data)?;
             }
         }
-        Ok((store, changed))
+        Ok((Self::new(store.path, store.data), changed))
     }
 
     /// Edit `online_video.replay_cache_enabled` and/or `online_video.replay_cache_max_bytes`

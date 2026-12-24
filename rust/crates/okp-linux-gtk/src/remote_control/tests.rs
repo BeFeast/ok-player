@@ -297,9 +297,9 @@ fn a_name_that_came_after_the_page_was_filled_is_not_erased_by_a_visit() {
         }
         entry.emit_activate();
         assert_eq!(name().as_deref(), Some("TV"));
-        entry.set_text("Desk");
+        entry.set_text("Studio");
         entry.emit_activate();
-        assert_eq!(name().as_deref(), Some("Desk"));
+        assert_eq!(name().as_deref(), Some("Studio"));
         player.window.destroy();
     });
 }
