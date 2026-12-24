@@ -3840,6 +3840,9 @@ Scenario 'youtube-up-next' {
         $loading = (Find-Id 'LoadingName' $MainWindow).Current.Name
         Assert ($loading -eq 'Fog over the harbour') "The video that loads is called '$loading'."
         Assert-Caption "$where, while it loads" $MainWindow
+        $box = (Find-Id 'MinimizeButton' $MainWindow).Current.BoundingRectangle
+        $under = $UIA::FromPoint([System.Windows.Point]::new($box.X + $box.Width / 2, $box.Y + $box.Height / 2)).Current.Name
+        Assert ($under -eq 'Minimize') "A click on Minimize goes to '$under'."
         $open = Open-UpNext
         if (-not $open) {
           Save-Picture "$where, the video is looked up" $MainWindow
