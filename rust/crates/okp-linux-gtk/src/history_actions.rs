@@ -474,7 +474,12 @@ mod tests {
             ..PlayerState::default()
         };
         assert!(forget_history_source(&mut state, &local).unwrap());
-        assert!(own.iter().all(|file| !file.exists()));
+        // A thread asks for the file, which may be on a volume that does not answer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while own.iter().any(|file| file.exists()) {
+            assert!(std::time::Instant::now() < deadline, "a poster stayed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(url_poster.is_file() && other.is_file());
         forget_history_source(&mut state, &online).unwrap();
         assert!(!url_poster.exists() && other.is_file());

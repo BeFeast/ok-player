@@ -745,12 +745,32 @@ pub(crate) fn suspend_poster_generation() {
 
 /// Delete the posters and the "no usable frame" marks of a local file that left History, as
 /// macOS does. A file that is gone or changed has no key any more: its poster stays until
-/// History is cleared.
+/// History is cleared. The file may be on a volume that does not answer, so a thread asks for it
+/// and the window does not wait.
 pub(crate) fn forget_local_poster(cache_dir: &Path, media_path: &Path) {
-    let Ok(metadata) = fs::metadata(media_path) else {
-        return;
-    };
-    let (seconds, nanos) = modified_parts(&metadata);
+    forget_local_poster_with(cache_dir, media_path, |path| fs::metadata(path));
+}
+
+fn forget_local_poster_with(
+    cache_dir: &Path,
+    media_path: &Path,
+    look: impl FnOnce(&Path) -> io::Result<fs::Metadata> + Send + 'static,
+) {
+    // Work under way must not write a poster after this; the next projection resumes.
+    suspend_poster_generation();
+    let (cache_dir, media_path) = (cache_dir.to_owned(), media_path.to_owned());
+    // Without a thread the poster stays until History is cleared.
+    let _ = thread::Builder::new()
+        .name("okp-forget-poster".to_owned())
+        .spawn(move || {
+            if let Ok(metadata) = look(&media_path) {
+                remove_posters_of(&cache_dir, &media_path, &metadata);
+            }
+        });
+}
+
+fn remove_posters_of(cache_dir: &Path, media_path: &Path, metadata: &fs::Metadata) {
+    let (seconds, nanos) = modified_parts(metadata);
     let history_path = PlaylistItem::Local(media_path.to_owned()).history_key();
     let video = poster_cache_key(&history_path, metadata.len(), seconds, nanos);
     let audio = media_path
@@ -764,6 +784,7 @@ pub(crate) fn forget_local_poster(cache_dir: &Path, media_path: &Path) {
 
 /// Delete the posters of all local files: History was cleared.
 pub(crate) fn clear_local_posters(cache_dir: &Path) {
+    suspend_poster_generation(); // as above
     remove_local_posters(cache_dir, |_| true);
 }
 
@@ -773,8 +794,6 @@ fn remove_local_posters(cache_dir: &Path, gone: impl Fn(&str) -> bool) {
         return;
     }
     if let Some(shelf) = POSTER_SHELF.get() {
-        // Work under way must not write a poster after this; the next projection resumes.
-        shelf.suspend();
         shelf.forget(&gone);
     }
     for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
@@ -1096,6 +1115,36 @@ mod tests {
             sender.send(job.media_path.clone()).unwrap();
         });
         (shelf, receiver)
+    }
+
+    #[test]
+    fn a_volume_that_does_not_answer_does_not_hold_up_a_removal() {
+        let cache = unique_dir("forget");
+        let film = cache.join("film.mkv");
+        fs::write(&film, b"fixture").unwrap();
+        let metadata = fs::metadata(&film).unwrap();
+        let (seconds, nanos) = modified_parts(&metadata);
+        let history_path = PlaylistItem::Local(film.clone()).history_key();
+        let key = poster_cache_key(&history_path, metadata.len(), seconds, nanos);
+        let posters = cache.join(okp_core::url_poster::URL_POSTER_DIR);
+        fs::create_dir(&posters).unwrap();
+        let poster = posters.join(format!("{key}{POSTER_SUFFIX}.jpg"));
+        fs::write(&poster, b"fixture").unwrap();
+
+        let (answer, answered) = mpsc::channel::<()>();
+        forget_local_poster_with(&cache, &film, move |path| {
+            let _ = answered.recv_timeout(Duration::from_secs(5));
+            fs::metadata(path)
+        });
+        assert!(poster.is_file(), "the volume has not answered yet");
+
+        answer.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while poster.exists() {
+            assert!(std::time::Instant::now() < deadline, "the poster stayed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
