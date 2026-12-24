@@ -20,6 +20,14 @@ public class ResumePlaceTests
         Assert.Null(_place.Take(loaded: true, Film, duration: 7201)); // once
     }
 
+    [Theory]
+    [InlineData(300, 20, false, true)]   // History was read late, near the start
+    [InlineData(300, 31, false, false)]  // and well into the film
+    [InlineData(300, 250, true, true)]   // the moved film was found: only the further place counts
+    [InlineData(300, 301, true, false)]
+    public void A_place_that_comes_late_is_gone_to(double place, double position, bool found, bool goes) =>
+        Assert.Equal(goes, ResumePlace.GoesToLate(place, position, found));
+
     [Fact]
     public void A_length_that_comes_after_the_file_is_waited_for()
     {

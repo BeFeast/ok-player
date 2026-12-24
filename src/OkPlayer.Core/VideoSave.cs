@@ -48,6 +48,7 @@ public sealed class VideoSave : IDisposable
 {
     private const string Busy = "A video save is already open";
     private const string Unusable = "Saving videos is not available in this installation.";
+    private const string Stopped = "Save canceled";
     private const string NoFfmpeg = "ffmpeg is required to save this video.";
 
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(100);
@@ -56,7 +57,8 @@ public sealed class VideoSave : IDisposable
     private readonly Func<SaveTools> _tools;
     private readonly Func<bool> _isPrivate;
     private readonly Action<string> _log;
-    private readonly Task<SaveVideoCore?> _core;
+    private readonly string _directory;
+    private Task<SaveVideoCore?> _core; // another one after Stop
     private ulong? _job; // set while a download runs
     private bool _open;
     private volatile bool _closed;
@@ -66,9 +68,9 @@ public sealed class VideoSave : IDisposable
     /// <param name="log">Told why the core cannot be used. May be called on any thread.</param>
     public VideoSave(string directory, Func<SaveTools> tools, Func<bool> isPrivate, Action<string> log)
     {
-        (_tools, _isPrivate, _log) = (tools, isPrivate, log);
+        (_directory, _tools, _isPrivate, _log) = (directory, tools, isPrivate, log);
         // At once: an interrupted save of an earlier start has left files to remove.
-        _core = Task.Run(() => Open(directory));
+        _core = Task.Run(() => Open(_directory));
     }
 
     /// <summary>Asks for a file: the suggested name and the extension it must have. Null when the viewer chose none.
@@ -98,14 +100,21 @@ public sealed class VideoSave : IDisposable
             return;
         }
         _open = true;
+        Task<SaveVideoCore?> core = _core;
         try
         {
-            await SaveAsync(video, pick);
+            await SaveAsync(core, video, pick);
         }
         catch (Exception e) when (e is OkpCoreException or ArgumentException or ObjectDisposedException)
         {
             if (_closed)
                 return;
+            if (core != _core)
+            {
+                Changed?.Invoke(null);
+                Notice?.Invoke(Stopped);
+                return;
+            }
             _log($"save video: {e.GetType().Name}"); // the message may name the file
             Fail("Something went wrong.");
         }
@@ -141,23 +150,41 @@ public sealed class VideoSave : IDisposable
         if (_closed)
             return;
         _closed = true;
-        // On another thread, because a sleeping network folder may hold the clean-up for long.
-        Task closing = Task.Run(async () =>
-        {
-            if (await _core.ConfigureAwait(false) is not { } core)
-                return;
-            core.Ask(new CloseSave());
-            core.Dispose();
-        });
+        Await(CloseAsync(_core));
+    }
+
+    /// <summary>The process is about to be replaced, for an update: stop a save as <see cref="Dispose"/> does. Another
+    /// one can be started afterwards, if the player stays after all.</summary>
+    public void Stop()
+    {
+        if (_closed || !_open)
+            return;
+        Task closing = CloseAsync(_core);
+        _core = closing.ContinueWith(
+            _ => Open(_directory), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        Await(closing);
+    }
+
+    // On another thread, because a sleeping network folder may hold the clean-up for long.
+    private static Task CloseAsync(Task<SaveVideoCore?> opened) => Task.Run(async () =>
+    {
+        if (await opened.ConfigureAwait(false) is not { } core)
+            return;
+        core.Ask(new CloseSave());
+        core.Dispose();
+    });
+
+    private void Await(Task closing)
+    {
         try { closing.Wait(CloseLimit); }
         catch (AggregateException e) { _log($"save video: {e.InnerException!.GetType().Name} while closing"); }
     }
 
-    private async Task SaveAsync(VideoToSave video, DestinationPicker pick)
+    private async Task SaveAsync(Task<SaveVideoCore?> opened, VideoToSave video, DestinationPicker pick)
     {
         // PATH may name a dead network share.
         SaveTools tools = await Task.Run(_tools);
-        if (await _core is not { } core || _closed)
+        if (await opened is not { } core || _closed)
         {
             if (!_closed)
                 Fail(Unusable);

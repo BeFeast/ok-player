@@ -143,6 +143,60 @@ public class SettingsServiceTests : IDisposable
     }
 
     [Fact]
+    public void ShortcutsAreNotSavedWhileTheViewersOwnAreNotKnown()
+    {
+        var saved = New();
+        saved.Current.Keybindings = "play-pause=P\nmute=N";
+        saved.Save();
+        string before = File.ReadAllText(_path);
+
+        SettingsService service;
+        string shown;
+        using (new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            service = New();
+            Assert.False(service.TryRead());
+            shown = service.Current.Keybindings; // the defaults
+            Assert.Equal(ShortcutSave.Unread, service.SaveKeybindings(shown, "fullscreen=G"));
+        }
+        // It can be read again, but the list on the screen is still the one of the defaults.
+        Assert.Equal(ShortcutSave.Outdated, service.SaveKeybindings(shown, "fullscreen=G"));
+        foreach (AppSettings now in new[] { service.Current, New().Current })
+            Assert.Equal("play-pause=P\nmute=N", now.Keybindings);
+
+        string all = service.Current.Keybindings + "\nfullscreen=G";
+        Assert.Equal(ShortcutSave.Saved, service.SaveKeybindings(service.Current.Keybindings, all));
+        Assert.Equal(all, New().Current.Keybindings);
+        Assert.NotEqual(before, File.ReadAllText(_path));
+    }
+
+    [Fact]
+    public void AFileThatCanBeReadAgain_ComesBackWithWhatWasChangedMeanwhile()
+    {
+        var saved = New();
+        saved.Current.Keybindings = "play-pause=P";
+        saved.Current.HistoryRetentionDays = 7;
+        saved.Save();
+        SettingsService service;
+        using (new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            service = New();
+            service.Current.DefaultVolume = 77;
+            service.Save();
+        }
+        int changed = 0;
+        service.Changed += () => changed++;
+
+        Assert.True(service.TryRead());
+        Assert.True(service.TryRead());
+
+        Assert.Equal(1, changed);
+        Assert.Equal(7, service.SavedRetentionDays);
+        foreach (AppSettings now in new[] { service.Current, New().Current })
+            Assert.Equal(("play-pause=P", 77), (now.Keybindings, now.DefaultVolume));
+    }
+
+    [Fact]
     public void AChoicePutBackToItsDefaultWhileTheFileIsInUse_IsStillAChoice()
     {
         var saved = New();

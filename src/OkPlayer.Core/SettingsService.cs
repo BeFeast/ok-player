@@ -84,6 +84,19 @@ public sealed class AppSettings
     }
 }
 
+/// <summary>What became of an edited list of shortcuts.</summary>
+public enum ShortcutSave
+{
+    Saved,
+    /// <summary>The settings file cannot be read, so the viewer's own shortcuts are not known. Nothing changed.</summary>
+    Unread,
+    /// <summary>The list was made from other shortcuts than the ones that hold now. Nothing changed; show them
+    /// again.</summary>
+    Outdated,
+    /// <summary>They hold until the player closes; the file could not be written.</summary>
+    NotWritten,
+}
+
 /// <summary>
 /// App settings persisted as the shared, human-readable canonical JSON document at
 /// %APPDATA%/OkPlayer/settings.json (no database). The public <see cref="AppSettings"/> facade keeps
@@ -205,6 +218,38 @@ public sealed class SettingsService
                 both.Remove(name); // null is not written down
         Current = both.Deserialize<AppSettings>(JsonOpts)!;
         return true;
+    }
+
+    /// <summary>Have what is in the file, if it was in use until now. What the viewer changed meanwhile is written down
+    /// with it.</summary>
+    /// <returns>False while it still cannot be read, and <see cref="Current"/> has defaults in place of what is in
+    /// it.</returns>
+    public bool TryRead()
+    {
+        if (_file is null)
+            return true;
+        lock (_lock)
+        {
+            if (!_file.Unread)
+                return true;
+            if (!CatchUp())
+                return false;
+        }
+        Save();
+        return true;
+    }
+
+    /// <summary>Save shortcuts as a whole, unless that would lose some the viewer has not seen.</summary>
+    /// <param name="shown">The <see cref="AppSettings.Keybindings"/> the edited list was made from.</param>
+    /// <param name="edited">The new ones.</param>
+    public ShortcutSave SaveKeybindings(string shown, string edited)
+    {
+        if (!TryRead())
+            return ShortcutSave.Unread;
+        if (Current.Keybindings != shown)
+            return ShortcutSave.Outdated;
+        Current.Keybindings = edited;
+        return Save() ? ShortcutSave.Saved : ShortcutSave.NotWritten;
     }
 
     private static JsonObject Flat(AppSettings settings) => JsonSerializer.SerializeToNode(settings, JsonOpts)!.AsObject();

@@ -24,6 +24,7 @@ public sealed partial class PlayerView
         _saveVideo.Notice += ShowToast;
         SaveVideoHost.CancelRequested += () => _ = _saveVideo.CancelAsync();
         HistorySurface.SaveVideoRequested += SaveVideoFromHistory;
+        App.Updates.Restarting += _saveVideo.Stop;
     }
 
     private void OnSaveVideoClick(object sender, RoutedEventArgs e)
@@ -49,5 +50,9 @@ public sealed partial class PlayerView
         suggestedName, $"{extension.ToUpperInvariant()} video", extension, offerReplace: false,
         title: problem ?? "Save Video");
 
-    private void CloseSaveVideo() => _saveVideo.Dispose();
+    private void CloseSaveVideo()
+    {
+        App.Updates.Restarting -= _saveVideo.Stop;
+        _saveVideo.Dispose();
+    }
 }

@@ -14,8 +14,7 @@ public sealed partial class MainWindow : Window
     private bool _fullscreen;
     private Services.SystemMediaControlsService? _systemMediaControls;
 
-    public MainWindow(string? initialFile = null, double? resumeSeconds = null, int? subTrack = null, int? audioTrack = null,
-        bool named = false)
+    public MainWindow(LaunchTarget launch)
     {
         InitializeComponent();
         Title = "OK Player";
@@ -84,9 +83,8 @@ public sealed partial class MainWindow : Window
         App.Settings.Changed += Player.ApplyChangedSubtitleDefaults; // subtitle size/position changes apply live
         App.Settings.Changed += Player.ApplyAudioDefaults;     // loudness normalization toggles apply live
         App.Settings.Changed += Player.ApplyVideoDefaults;     // picture adjustment sliders apply live
-        Player.BeginQueueResume(named);
-        if (!string.IsNullOrEmpty(initialFile))
-            Player.QueueInitialFile(initialFile, resumeSeconds, subTrack, audioTrack); // command-line / library launch
+        Player.BeginQueueResume(launch.Named);
+        Open(launch); // command-line / library launch
     }
 
     private void ApplyAppTheme()
@@ -95,12 +93,18 @@ public sealed partial class MainWindow : Window
             root.RequestedTheme = AccentManager.RequestedTheme;
     }
 
-    /// <summary>Open a file a second launch forwarded into this single instance (see <see cref="App"/>), then
-    /// bring the window forward. Engine is already up in a running instance, so open immediately. UI thread.</summary>
-    public void OpenFileFromRedirect(string path)
+    /// <summary>Open what a second launch forwarded into this single instance (see <see cref="App"/>), if anything, then
+    /// bring the window forward. UI thread.</summary>
+    public void OpenRedirected(LaunchTarget launch)
     {
-        Player.OpenMedia(path);
+        Open(launch);
         BringToForeground();
+    }
+
+    private void Open(LaunchTarget launch)
+    {
+        if (launch.File is { } file)
+            Player.QueueInitialFile(file, launch.Resume, launch.Sub, launch.Audio);
     }
 
     /// <summary>Surface this window: restore it if minimized, activate it, and force it to the foreground — a
