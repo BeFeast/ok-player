@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci-head-already-passed.py"
 spec = importlib.util.spec_from_file_location("head_passed", SCRIPT)
@@ -56,13 +57,13 @@ OWN = 100
 JOB = "Rust workspace (Linux)"
 
 
-def run(number, action, status, start=None, passed=None):
+def run(number, action, status, start=None, passed=None, event="pull_request"):
     """One run as the API reports it, with the conclusions of the two steps that matter."""
     steps = [{"name": "Read pull request declaration", "status": "success", "conclusion": ""}]
     for name, state in ((module.SOURCE_START, start), (module.SOURCE_PASSED, passed)):
         if state:
             steps.append({"name": name, "status": state, "conclusion": ""})
-    return {"id": number, "status": status, "steps": steps,
+    return {"id": number, "status": status, "steps": steps, "event": event,
             "event_payload": json.dumps({"action": action})}
 
 
@@ -81,7 +82,12 @@ class EditedRun(unittest.TestCase):
             if path.startswith("actions/runs?"):
                 self.assertIn(f"head_sha={SHA}", path)
                 self.assertIn("workflow_id=rust.yml", path)
-                reply = {"workflow_runs": listed}
+                # As Forgejo answers: asked for one event, it leaves out the runs of later
+                # pushes to the branch, which it files under another.
+                asked = "event" in parse_qs(urlsplit(path).query)
+                reply = {"workflow_runs": [
+                    item for item in listed if not asked
+                    or json.loads(item["event_payload"])["action"] != "synchronized"]}
             elif path.startswith("actions/runs/"):
                 number = int(path.split("/")[2])
                 reply = [{"id": number + 1000, "name": "Linux smokes"},
@@ -118,7 +124,7 @@ class EditedRun(unittest.TestCase):
 
     def test_running_or_queued_build_is_neither_repeated_nor_reported_green(self):
         self.assert_stops("still building", run(1, "opened", "running", "success", "waiting"))
-        self.assert_stops("still building", run(1, "synchronize", "waiting"))
+        self.assert_stops("still building", run(1, "synchronized", "waiting"))
         self.assert_stops("still building", run(1, "opened", "blocked"))
 
     def test_running_rebuild_wins_over_an_older_success(self):
@@ -127,6 +133,13 @@ class EditedRun(unittest.TestCase):
 
     def test_finished_build_is_reused(self):
         self.assert_reuses(run(1, "opened", "success", "success", "success"))
+
+    def test_build_of_a_later_push_to_the_branch_is_reused(self):
+        self.assert_reuses(run(1, "synchronized", "success", "success", "success"))
+
+    def test_run_of_another_event_on_the_same_commit_does_not_decide(self):
+        self.assert_reuses(run(2, None, "failure", "success", "skipped", event="push"),
+                           run(1, "opened", "success", "success", "success"))
 
     def test_text_that_failed_after_the_build_does_not_cost_another_build(self):
         self.assert_reuses(run(1, "opened", "failure", "success", "success"))
