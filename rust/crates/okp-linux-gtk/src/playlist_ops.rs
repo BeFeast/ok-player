@@ -312,6 +312,10 @@ pub(crate) fn current_history_source(state: &PlayerState) -> Option<PlaylistItem
 }
 
 pub(crate) fn load_media_url(state: &Rc<RefCell<PlayerState>>, url: String) {
+    let from = split_start_time(&url).start;
+    if crate::queue_resume::plays_waiting_page(state, &url, from) {
+        return;
+    }
     if is_media_url(&url) {
         note_window_open(state);
     }
@@ -1664,6 +1668,10 @@ pub(crate) fn navigate_playlist(state: &Rc<RefCell<PlayerState>>, direction: isi
 /// Play the Up Next item at `index`. The cursor is committed by index, so a repeated entry is
 /// reached where it was picked.
 pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
+    let current = state.borrow().playlist.list().current_index();
+    if current == Some(index) && crate::queue_resume::play_page(state, None) {
+        return true;
+    }
     let open = state.borrow().playlist.jump(index);
     let played = open.is_some_and(|open| play_planned(state, open));
     if played {

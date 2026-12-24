@@ -403,6 +403,15 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
         crate::queue_resume::wait_for_account(state, row, start);
         return true;
     }
+    let page = state.borrow().playlist.list().current().cloned();
+    if let Some(row) = page.filter(|row| state.borrow().queue_resume.waits_for_play(row)) {
+        if let Some(mpv) = state.borrow().mpv.as_ref() {
+            let _ = mpv.stop();
+        }
+        crate::playlist_ops::retire_loaded_media(state);
+        crate::queue_resume::wait_for_play(state, row, start);
+        return true;
+    }
     let open = {
         let mut state = state.borrow_mut();
         let Some(index) = state.playlist.list().current_index() else {

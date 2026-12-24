@@ -619,3 +619,113 @@ fn an_address_with_a_credential_never_reaches_the_disk() {
         assert!(!folder.document().exists(), "{secret}");
     }
 }
+
+const PAGE: &str = "https://www.youtube.com/watch?v=SameVideo01";
+
+impl Folder {
+    fn page_document(&self) -> PathBuf {
+        self.root.path().join("config/queue-resume-youtube.json")
+    }
+
+    /// The last start was closed `position` seconds into a YouTube video, with a track after it.
+    fn closed_in_a_video(&self, position: f64) {
+        let rows = vec![PlaylistItem::Url(PAGE.to_owned()), self.item(1)];
+        let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+        let queue = okp_core::queue_resume::ResumeQueue::capture(&list, position).unwrap();
+        okp_core::queue_resume::prepare_in(&self.root.path().join("config"), queue.slot(), &queue)
+            .unwrap()
+            .commit()
+            .unwrap();
+    }
+}
+
+impl Run {
+    /// The video of the last start is in front and nothing has opened it.
+    fn until_the_video_waits(&self) {
+        self.until("the queue is shown", |run| {
+            crate::queue_resume::page_waits(&run.state.borrow())
+        });
+        assert_eq!(self.items().len(), 2);
+        assert_eq!(self.index(), Some(0));
+    }
+
+    fn card(&self) -> String {
+        let state = self.state.borrow();
+        state.last_load_diagnostic.as_ref().unwrap().message.clone()
+    }
+
+    fn place(&self) -> Option<f64> {
+        let page = PlaylistItem::Url(PAGE.to_owned());
+        self.state.borrow().queue_resume.place_of(&page)
+    }
+}
+
+#[test]
+fn a_video_of_the_last_start_waits_for_play_and_a_failure_keeps_its_queue_and_place() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    // Nobody pressed Play in this start.
+    let run = folder.start();
+    run.until_the_video_waits();
+    assert!(run.card().contains("01:17"), "{}", run.card());
+    run.stop();
+    assert!(folder.page_document().exists());
+
+    let run = folder.start();
+    run.until_the_video_waits();
+    assert_eq!(run.place(), Some(77.0));
+    // Without yt-dlp the page cannot open.
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    toggle_play_pause(&run.state);
+    run.until("it was tried", |run| {
+        let state = run.state.borrow();
+        state.media_load_state != network_media::MediaLoadState::Loading
+            && !crate::queue_resume::page_waits(&state)
+    });
+    assert_eq!(run.items().len(), 2);
+    assert_eq!((run.index(), run.place()), (Some(0), Some(77.0)));
+    assert!(folder.page_document().exists());
+    run.stop();
+
+    let run = folder.start();
+    run.until_the_video_waits();
+    assert_eq!(run.place(), Some(77.0));
+    // The next row is the viewer's choice, and the queue is one like any other.
+    assert!(jump_playlist_index(&run.state, 1));
+    run.until_loaded();
+    assert_eq!(run.items().len(), 2);
+    assert!(!folder.page_document().exists());
+}
+
+#[test]
+fn a_song_over_the_waiting_video_and_a_cleared_history_do_what_they_do_for_a_film() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let song = vec![folder.item(3)];
+    assert!(crate::music_lane::start_lane(
+        &run.state,
+        MediaLane::Music,
+        song,
+        0,
+        0.0
+    ));
+    run.until_loaded();
+    assert!(folder.page_document().exists());
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    run.until_the_video_waits();
+    assert_eq!(run.place(), Some(77.0));
+
+    clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    assert!(!folder.page_document().exists());
+    assert_eq!(run.place(), Some(0.0));
+    run.stop();
+    assert!(!folder.page_document().exists());
+}
