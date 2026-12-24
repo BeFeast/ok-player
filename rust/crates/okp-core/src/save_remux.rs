@@ -13,6 +13,8 @@ const FFMETADATA_HEADER: &str = ";FFMETADATA1\n";
 /// How much the length may differ after the copy, in seconds. A container rounds, and a sound
 /// track that began before zero moves; a video that lost its end differs by more.
 const LENGTH_TOLERANCE: f64 = 1.0;
+/// ffmpeg calls a cover a video stream with this mark.
+const PICTURE: &str = "Picture: ";
 
 /// A kind of file that can carry chapters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +91,11 @@ impl MediaOutline {
                             .split([' ', ','])
                             .next()
                             .unwrap_or_default();
+                        let kind = if rest.ends_with("(attached pic)") {
+                            PICTURE
+                        } else {
+                            kind
+                        };
                         format!("{kind}{codec}")
                     })
             {
@@ -96,6 +103,11 @@ impl MediaOutline {
             }
         }
         outline
+    }
+
+    #[must_use]
+    pub fn has_picture(&self) -> bool {
+        self.count(PICTURE) > 0
     }
 
     fn count(&self, kind: &str) -> usize {
@@ -193,6 +205,11 @@ pub fn remux_args(
     } else {
         args.extend(words(&["-map", "0"]));
     }
+    // Without a disposition named here ffmpeg marks the first of several tracks as the default,
+    // and a player would begin to show subtitles nobody asked for.
+    if outline.count("Video: ") > 0 {
+        args.extend(words(&["-disposition:v:0", "default"]));
+    }
     args.extend(words(&[
         "-c",
         "copy",
@@ -263,6 +280,7 @@ mod tests {
       handler_name    : Audio: none
   Stream #0:1[0x2](eng): Audio: opus, 48000 Hz (default)
   Stream #0:2[0x4](eng): Data: bin_data (text / 0x74786574), 0 kb/s
+  Stream #0:3[0x0]: Video: mjpeg (Baseline), 64x64, 90k tbn (attached pic)
 At least one output file must be specified";
 
     #[test]
@@ -271,9 +289,14 @@ At least one output file must be specified";
             MediaOutline::parse(MP4),
             MediaOutline {
                 duration: Some(64.04),
-                streams: ["Video: h264", "Audio: opus", "Data: bin_data"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                streams: [
+                    "Video: h264",
+                    "Audio: opus",
+                    "Data: bin_data",
+                    "Picture: mjpeg"
+                ]
+                .map(str::to_owned)
+                .to_vec(),
                 chapters: 2,
             }
         );
@@ -293,7 +316,7 @@ At least one output file must be specified";
         let mut copy = source.clone();
         assert!(!source.is_kept_by(&copy), "without chapters");
         copy.chapters = 3;
-        copy.streams.push("Video: mjpeg".to_owned());
+        copy.streams.push("Picture: mjpeg".to_owned());
         copy.duration = Some(600.04);
         assert!(source.is_kept_by(&copy));
 

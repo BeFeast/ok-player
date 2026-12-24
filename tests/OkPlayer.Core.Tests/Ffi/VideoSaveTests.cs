@@ -68,10 +68,12 @@ public sealed class VideoSaveTests : IDisposable
     public async Task The_chapters_playback_has_read_reach_the_file_without_another_question()
     {
         string page = Path.Combine(_data, "page");
+        string seen = Path.Combine(_data, "seen"); // ffmpeg waits until the viewer was told
         string ffmpeg = WriteTool("ffmpeg", $$"""
             for out; do :; done
             case " $* " in *" -xerror "*)
               while [ $# -gt 0 ]; do case "$1" in file:*page.txt) cat "${1#file:}" > '{{page}}' ;; esac; shift; done
+              while [ ! -e '{{seen}}' ]; do sleep 0.01; done
               printf chaptered > "${out#file:}"; exit 0 ;; esac
             echo '  Duration: 00:01:00.00, start: 0.000000' >&2
             case "$out" in *.partial) echo '    Chapter #0:0: start 0.000000, end 60.000000' >&2 ;; esac
@@ -87,6 +89,11 @@ public sealed class VideoSaveTests : IDisposable
             Chapters = [new YouTubeChapter(0, "One"), new YouTubeChapter(30.5, null)],
         };
         using var save = Open(null, new SaveTools(WriteTool("yt-dlp", Film), null, ffmpeg));
+        save.Changed += state =>
+        {
+            if (state?.Text == "Saving with chapters…")
+                File.WriteAllText(seen, "");
+        };
 
         await save.RunAsync(new VideoToSave(url, "Film", Live: false, video), (_, _, _) => Target);
 
@@ -97,7 +104,6 @@ public sealed class VideoSaveTests : IDisposable
             + "[CHAPTER]\nTIMEBASE=1/1000\nSTART=30500\nEND=60000\n",
             File.ReadAllText(page));
         Assert.Equal([Target], Directory.GetFileSystemEntries(_videos));
-        Assert.Contains(_states, state => state?.Text == "Saving with chapters…");
     }
 
     [Fact]

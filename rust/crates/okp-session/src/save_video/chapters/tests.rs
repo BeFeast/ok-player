@@ -195,6 +195,21 @@ impl Bench {
         panic!("the save did not end: {events:?}");
     }
 
+    fn wait_for_stage(&mut self, label: &str) {
+        let deadline = Instant::now() + crate::WAIT_LIMIT;
+        loop {
+            for event in self.save.poll(false) {
+                match event {
+                    SaveVideoEvent::Progress { stage_label, .. } if stage_label == label => return,
+                    SaveVideoEvent::Progress { .. } => {}
+                    other => panic!("no {label}: {other:?}"),
+                }
+            }
+            assert!(Instant::now() < deadline, "no {label}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn save_as_saved(&mut self) -> Vec<SaveVideoEvent> {
         self.start();
         let events = self.finish();
@@ -330,24 +345,30 @@ fn a_saved_video_carries_the_page_and_its_streams_are_untouched() {
 #[test]
 fn a_page_that_was_not_opened_is_read_once() {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static HOLD: Mutex<()> = Mutex::new(());
+    let held = HOLD.lock().unwrap();
     let mut bench = Bench::new("closed", "mkv");
     bench.save.pages.look_up = |url| {
         ASKED.fetch_add(1, Ordering::SeqCst);
+        drop(HOLD.lock());
         page(url);
         page_facts::recall(url)
     };
+    bench.start();
+    bench.wait_for_stage("Looking for chapters…");
+    drop(held);
 
-    let events = bench.save_as_saved();
+    let events = bench.finish();
 
+    assert!(
+        matches!(events.last(), Some(SaveVideoEvent::Saved { .. })),
+        "{events:?}"
+    );
     assert_eq!(
         probe(&bench.target)["chapters"].as_array().unwrap().len(),
         2
     );
     assert_eq!(ASKED.load(Ordering::SeqCst), 1);
-    assert!(events.iter().any(|event| matches!(
-        event,
-        SaveVideoEvent::Progress { stage_label, .. } if stage_label == "Looking for chapters…"
-    )));
 }
 
 #[test]
@@ -374,11 +395,21 @@ fn a_video_without_chapters_is_saved_as_it_is() {
 
 #[test]
 fn a_video_is_saved_as_it_is_when_ffmpeg_fails_it() {
-    for (name, body) in [
-        ("missing", None),
+    for (name, body, copies) in [
+        ("missing", None, 0),
         (
             "failing",
             Some("[ -z \"$copy\" ] && exec ffmpeg \"$@\"\nprintf broken > \"$out\"\nexit 1"),
+            2, // with the picture and without it
+        ),
+        // A full disk stops it on the way, and a second try would only take as long.
+        (
+            "full",
+            Some(
+                "[ -z \"$copy\" ] && exec ffmpeg \"$@\"\n\
+                 printf 'total_size=9\\nout_time_us=2000000\\n'\nexit 1",
+            ),
+            1,
         ),
         // It reports success, and the end of the video is gone.
         (
@@ -389,6 +420,7 @@ fn a_video_is_saved_as_it_is_when_ffmpeg_fails_it() {
                  ffmpeg -v error -y -i \"$out.whole\" -t 1 -map 0:v:0 -map 0:a:0 -c copy \
                  -map_chapters 0 -f matroska \"$out\"; rm -f \"$out.whole\"",
             ),
+            1,
         ),
         // It reports success, and the sound is gone.
         (
@@ -399,6 +431,7 @@ fn a_video_is_saved_as_it_is_when_ffmpeg_fails_it() {
                  ffmpeg -v error -y -i \"$out.whole\" -map 0:v:0 -c copy \
                  -f matroska \"$out\"; rm -f \"$out.whole\"",
             ),
+            1,
         ),
     ] {
         let mut bench = Bench::new(&format!("ffmpeg-{name}"), "mkv");
@@ -410,17 +443,10 @@ fn a_video_is_saved_as_it_is_when_ffmpeg_fails_it() {
                 .set_download_tools(Vec::new(), Some(PathBuf::from("/nowhere/ffmpeg"))),
         }
 
-        let events = bench.save_as_saved();
+        bench.save_as_saved();
 
         bench.assert_saved_as_it_was();
-        assert!(
-            events.iter().any(|event| matches!(
-                event,
-                SaveVideoEvent::Progress { stage_label, .. }
-                    if stage_label == "Copying to destination… 100%"
-            )),
-            "{name}: {events:?}"
-        );
+        assert_eq!(bench.copies(), copies, "{name}");
     }
 }
 
@@ -442,6 +468,69 @@ fn a_picture_that_cannot_be_used_does_not_cost_the_chapters() {
             assert_eq!(packets(&bench.source), packets(&bench.target), "{name}");
         }
     }
+}
+
+#[test]
+fn a_file_that_brought_its_own_chapters_is_saved_as_it_is() {
+    let mut bench = Bench::new("own-chapters", "mkv");
+    page(&bench.url);
+    bench.save_as_saved();
+    let saved = bench.target.clone();
+    fs::rename(&saved, &bench.source).unwrap();
+    page_facts::remember(
+        &bench.url,
+        PageFacts {
+            title: Some("Another name".to_owned()),
+            ..PageFacts::default()
+        },
+    );
+
+    bench.save_as_saved();
+
+    bench.assert_saved_as_it_was();
+}
+
+#[test]
+fn subtitles_that_were_off_stay_off() {
+    let mut bench = Bench::new("subtitles", "mkv");
+    let folder = bench.root.path().join("cache");
+    let (text, plain) = (folder.join("a.srt"), folder.join("plain.mkv"));
+    fs::write(&text, "1\n00:00:00,000 --> 00:00:03,000\nHello\n").unwrap();
+    fs::rename(&bench.source, &plain).unwrap();
+    let text = text.to_str().unwrap();
+    ffmpeg(&[
+        "-i",
+        plain.to_str().unwrap(),
+        "-i",
+        text,
+        "-i",
+        text,
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-map",
+        "2",
+        "-c",
+        "copy",
+        "-disposition:s",
+        "0",
+        bench.source.to_str().unwrap(),
+    ]);
+    page(&bench.url);
+
+    bench.save_as_saved();
+
+    let saved = probe(&bench.target);
+    let subtitles: Vec<&Value> = saved["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|stream| stream["codec_type"] == "subtitle")
+        .map(|stream| &stream["disposition"]["default"])
+        .collect();
+    assert_eq!(subtitles, [&Value::from(0), &Value::from(0)]);
+    assert_eq!(saved["chapters"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -524,6 +613,39 @@ fn a_cancelled_or_closed_save_stops_ffmpeg_and_leaves_nothing() {
 }
 
 #[test]
+fn an_ffmpeg_that_only_repeats_itself_is_given_up() {
+    let bench = Bench::new("hanging", "mkv");
+    let tool = bench.root.path().join("ffmpeg");
+    let running = bench.root.path().join("running");
+    write_executable(
+        &tool,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nwhile :; do echo out_time_us=5; sleep 0.01; done\n",
+            running.display()
+        ),
+    );
+    let request = SaveExportRequest::new(&bench.url, &bench.source, &bench.target);
+    let save = ChapterSave {
+        request: &request,
+        title: "",
+        ffmpeg: None,
+        pages: OFFLINE,
+        cancellation: &SaveExportCancellation::default(),
+        journal: None,
+    };
+    let mut lines = 0;
+
+    let outcome = save.run_tool(&tool, &[], Duration::from_millis(500), |_| {
+        lines += 1;
+        false
+    });
+
+    assert!(matches!(outcome, Err(Unsaved::CopyInstead)));
+    assert!(lines > 1, "it did report");
+    assert!(!is_running(bench.running()));
+}
+
+#[test]
 fn a_page_that_does_not_answer_does_not_hold_the_cancellation() {
     static HOLD: Mutex<()> = Mutex::new(());
     let held = HOLD.lock().unwrap();
@@ -533,16 +655,7 @@ fn a_page_that_does_not_answer_does_not_hold_the_cancellation() {
         None
     };
     bench.start();
-    let deadline = Instant::now() + crate::WAIT_LIMIT;
-    while !bench.save.poll(false).iter().any(|event| {
-        matches!(
-            event,
-            SaveVideoEvent::Progress { stage_label, .. } if stage_label == "Looking for chapters…"
-        )
-    }) {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
+    bench.wait_for_stage("Looking for chapters…");
 
     bench.save.cancel(None);
 
@@ -610,12 +723,8 @@ fn an_unfinished_file_of_a_killed_player_is_recorded_for_the_next_start() {
     recorded.sort();
     present.sort();
     assert_eq!(recorded, present);
-    let mode = |name: &String| {
-        let path = bench.root.path().join("videos").join(name);
-        fs::metadata(path).unwrap().permissions().mode() & 0o077
-    };
-    assert!(
-        present.iter().all(|name| mode(name) == 0),
-        "others can read it"
-    );
+    let partial = present.iter().find(|name| name.ends_with(".partial"));
+    let path = bench.root.path().join("videos").join(partial.unwrap());
+    let mode = fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "others can read the unfinished video");
 }

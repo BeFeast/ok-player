@@ -26,7 +26,7 @@ use super::{RegisteredDownloadStaging, download_folder};
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// A description of a file takes milliseconds; a sleeping disk needs seconds.
 const OUTLINE_LIMIT: Duration = Duration::from_secs(60);
-/// ffmpeg reports twice a second while it copies. One that reports nothing for so long hangs.
+/// ffmpeg reports twice a second while it copies. One that gets no further for so long hangs.
 const SILENCE_LIMIT: Duration = Duration::from_secs(180);
 /// Room for the description and the chapters of a page, which ffmpeg prints before the streams.
 const MAX_TOOL_TEXT: usize = 1024 * 1024;
@@ -58,6 +58,14 @@ pub(super) struct ChapterSave<'a> {
     pub(super) cancellation: &'a SaveExportCancellation,
     /// `None` in a private session.
     pub(super) journal: Option<&'a Arc<SaveStagingJournal>>,
+}
+
+/// How a run of ffmpeg ended that was not cancelled.
+enum CopyEnd {
+    Finished,
+    /// It refused before it copied anything: the picture may be to blame.
+    NotBegun,
+    Broken,
 }
 
 /// Why the video was not saved with its chapters.
@@ -106,6 +114,10 @@ impl ChapterSave<'_> {
             .or_else(|| clip_export::discover_ffmpeg(&ClipExporterConfig::default()))
             .ok_or(Unsaved::CopyInstead)?;
         let outline = self.outline(&ffmpeg, container, source)?;
+        // A file that brought its own chapters or picture is complete already.
+        if outline.chapters > 0 || outline.has_picture() {
+            return Err(Unsaved::CopyInstead);
+        }
         let duration = outline.duration.ok_or(Unsaved::CopyInstead)?;
 
         let facts = match known.filter(|facts| facts.chapters_known) {
@@ -136,31 +148,30 @@ impl ChapterSave<'_> {
         fs::write(&metadata, document).map_err(|_| Unsaved::CopyInstead)?;
         let cover = cover.is_some_and(|jpeg| fs::write(&picture, jpeg).is_ok());
 
-        let files = |cover: bool| RemuxFiles {
-            source,
-            metadata: &metadata,
-            cover: cover.then_some(picture.as_path()),
-            output: staged.path(),
+        let mut copy = |cover: bool| {
+            let files = RemuxFiles {
+                source,
+                metadata: &metadata,
+                cover: cover.then_some(picture.as_path()),
+                output: staged.path(),
+            };
+            let args = remux_args(container, &outline, &files);
+            self.copy_streams(&ffmpeg, &args, duration, |fraction, bytes| {
+                let fraction = Some(fraction);
+                report(SaveProgressStage::AddingChapters { fraction }, bytes);
+            })
         };
-        let mut progress = |fraction, bytes| {
-            let fraction = Some(fraction);
-            report(SaveProgressStage::AddingChapters { fraction }, bytes);
-        };
-        let mut attempt = |cover| {
-            let args = remux_args(container, &outline, &files(cover));
-            self.copy_streams(&ffmpeg, &args, duration, &mut progress)?;
-            let copy = self.outline(&ffmpeg, container, staged.path())?;
-            if outline.is_kept_by(&copy) {
-                Ok(())
-            } else {
-                eprintln!("Save video: ffmpeg did not keep the whole video");
-                Err(Unsaved::CopyInstead)
-            }
-        };
-        match attempt(cover) {
+        let mut end = copy(cover)?;
+        if cover && matches!(end, CopyEnd::NotBegun) {
             // The picture is worth less than the chapters.
-            Err(Unsaved::CopyInstead) if cover => attempt(false)?,
-            outcome => outcome?,
+            end = copy(false)?;
+        }
+        if !matches!(end, CopyEnd::Finished) {
+            return Err(Unsaved::CopyInstead);
+        }
+        if !outline.is_kept_by(&self.outline(&ffmpeg, container, staged.path())?) {
+            eprintln!("Save video: ffmpeg did not keep the whole video");
+            return Err(Unsaved::CopyInstead);
         }
         drop(folder);
         Ok(staged.publish(self.cancellation)?)
@@ -177,7 +188,7 @@ impl ChapterSave<'_> {
             ffmpeg,
             &outline_args(container, file),
             OUTLINE_LIMIT,
-            |_| {},
+            |_| false,
         )?;
         Ok(MediaOutline::parse(&text))
     }
@@ -187,41 +198,50 @@ impl ChapterSave<'_> {
         ffmpeg: &Path,
         args: &[OsString],
         duration: f64,
-        report: &mut impl FnMut(f64, u64),
-    ) -> Result<(), Unsaved> {
+        mut report: impl FnMut(f64, u64),
+    ) -> Result<CopyEnd, Unsaved> {
         let mut bytes = 0;
+        let mut done = 0.0;
         let (status, text) = self.run_tool(ffmpeg, args, SILENCE_LIMIT, |line| {
             if let Some(size) = line.strip_prefix("total_size=") {
-                bytes = size.trim().parse().unwrap_or(bytes);
+                let written = size.trim().parse().unwrap_or(bytes);
+                std::mem::replace(&mut bytes, written) != written
             } else if let Some(fraction) = clip_export::parse_progress_line(line, duration)
                 .filter(|sample| !sample.ended)
                 .and_then(|sample| sample.fraction)
             {
                 report(fraction, bytes);
+                std::mem::replace(&mut done, fraction) != fraction
+            } else {
+                false
             }
         })?;
         if status.success() {
-            Ok(())
-        } else {
-            // Its message may name the file, so only the exit is told.
-            let reason = if text.contains("No space left") {
-                ", no space left"
-            } else {
-                ""
-            };
-            eprintln!("Save video: ffmpeg could not add the chapters ({status}{reason})");
-            Err(Unsaved::CopyInstead)
+            return Ok(CopyEnd::Finished);
         }
+        // Its message may name the file, so only the exit is told.
+        let reason = if text.contains("No space left") {
+            ", no space left"
+        } else {
+            ""
+        };
+        eprintln!("Save video: ffmpeg could not add the chapters ({status}{reason})");
+        Ok(if done > 0.0 {
+            CopyEnd::Broken
+        } else {
+            CopyEnd::NotBegun
+        })
     }
 
-    /// Run ffmpeg to its end and return what it wrote to standard error. A cancellation, or
-    /// `silence_limit` without a line on standard output, ends it at once.
+    /// Run ffmpeg to its end and return what it wrote to standard error. A cancellation ends
+    /// it at once, and so does `silence_limit` without a line on standard output that `on_line`
+    /// calls an advance: a hanging ffmpeg repeats its last report.
     fn run_tool(
         &self,
         ffmpeg: &Path,
         args: &[OsString],
         silence_limit: Duration,
-        mut on_line: impl FnMut(&str),
+        mut on_line: impl FnMut(&str) -> bool,
     ) -> Result<(ExitStatus, String), Unsaved> {
         if self.cancellation.is_cancelled() {
             return Err(Unsaved::Cancelled);
@@ -249,8 +269,9 @@ impl ChapterSave<'_> {
         let mut heard = Instant::now();
         let status = loop {
             for line in lines.try_iter() {
-                heard = Instant::now();
-                on_line(&line);
+                if on_line(&line) {
+                    heard = Instant::now();
+                }
             }
             if self.cancellation.is_cancelled() {
                 return Err(Unsaved::Cancelled);
