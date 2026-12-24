@@ -2,6 +2,8 @@
 """Run Clippy and the workspace tests of this commit as two parallel build queue tasks.
 
 Exit code:
+  3   no machine: a task was without one for NO_MACHINE_SECONDS or was refused, and nothing
+      has failed. The tasks are withdrawn, and the job runs the checks in its container
   0   both tasks passed: exit 0, a receipt that agrees, their own "finished" line and, for
       the tests, `test result:` lines
   1   Clippy or a test failed, by the task's own word
@@ -36,12 +38,20 @@ RUN_MINUTES = 50
 # Less than both together: some runners stop a job at 60 minutes, whatever it allows itself,
 # and the job needs a minute before and after this. Then the answer is ours, with its reason.
 DEADLINE_SECONDS = 55 * 60
+NO_MACHINE_SECONDS = 5 * 60
+# A task can lose its place and wait again. Later than this the container, which needs some
+# 25 minutes, would not end inside the same 60.
+LAST_CHANCE_SECONDS = 25 * 60
 GRACE = 15
 INFRASTRUCTURE = 75
+NO_MACHINE = 3
 # The queue sets this to 1 on a machine it deletes after the task. Only there may a task
 # install packages. The name is written here and nowhere else.
 DISPOSABLE = "BUILD_SLOT_DISPOSABLE"
 SECRET = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|_KEY$", re.IGNORECASE)
+# The last of these lines says whether a task has a machine now.
+PLACE = re.compile(r"^build-slot: (PLACED|SLOT=|QUEUED|REQUEUE|QUEUE_TIMEOUT|INFRA|STOP:)", re.MULTILINE)
+FAILED_TEST = re.compile(r"^test (.+) \.\.\. FAILED$", re.MULTILINE)
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 REASONS = {
     69: "installing packages or the toolchain on the disposable machine failed",
@@ -119,6 +129,8 @@ def classify(task, code, log, receipt):
     finished = re.findall(rf"^okp-queue-task: {task} finished exit=(\d+)$", log, re.MULTILINE)
     results = re.findall(r"^test result: (\w+)\. (\d+) passed", log, re.MULTILINE)
     if not isinstance(receipt, dict):
+        if FAILED_TEST.search(log):
+            return "failed", "a test failed before the task was cut off"
         return "infrastructure", REASONS.get(code, "the queue left no readable receipt")
     if type(receipt.get("exit")) is not int or receipt["exit"] != code:
         return "infrastructure", (f"the receipt says exit {receipt.get('exit')}, "
@@ -144,7 +156,7 @@ def classify(task, code, log, receipt):
 
 def failures(log):
     """The failed tests and the compiler errors of a log, each once, in order."""
-    found = re.findall(r"^test (.+) \.\.\. FAILED$", log, re.MULTILINE)
+    found = FAILED_TEST.findall(log)
     found += [" ".join(match.split()) for match in
               re.findall(r"^error(?:\[\w+\])?: .+(?:\n +--> .+)?", log, re.MULTILINE)]
     return list(dict.fromkeys(found))
@@ -157,27 +169,56 @@ def read_receipt(path):
         return None
 
 
-def wait(clients):
-    """Until every client ended, or the deadline. Says once a minute that it is alive."""
+def without_machine(clients, directory, since, now):
+    """The tasks that were refused, or had no machine for too long. Keeps `since` up to date."""
+    lost = []
+    for task, client in clients.items():
+        code = client.poll()
+        places = PLACE.findall(read_log(directory, task))
+        if places and places[-1] in ("PLACED", "SLOT="):
+            since[task] = now
+        elif code in (75, 255) or code is None and now - since[task] > NO_MACHINE_SECONDS:
+            lost.append(task)
+    return lost
+
+
+def wait(clients, directory):
+    """Until every client ended, or the deadline. Says once a minute that it is alive.
+
+    Ends earlier when a task has no machine and the container still has the time; returns
+    these tasks.
+    """
     started = time.monotonic()
     said = 0
-    while any(client.poll() is None for client in clients.values()):
+    since = dict.fromkeys(clients, 0)
+    while True:
+        # Before the look at the logs, so that the last look sees all a client has said.
+        working = any(client.poll() is None for client in clients.values())
         passed = time.monotonic() - started
+        lost = without_machine(clients, directory, since, passed)
+        if lost and passed <= LAST_CHANCE_SECONDS:
+            return lost
+        if not working:
+            return []
         if passed > DEADLINE_SECONDS:
             print("The queue did not answer in time; withdrawing the tasks.", flush=True)
             stop(clients.values())
-            return
+            return []
         if passed // 60 > said:
             said = passed // 60
             waiting = [task for task, client in clients.items() if client.poll() is None]
             print(f"{int(said)} min: waiting for {', '.join(waiting)}", flush=True)
-        time.sleep(0.2)
+        time.sleep(0.5)
+
+
+def read_log(directory, task):
+    return ANSI.sub("", (directory / task / "output.log").read_text("utf-8", errors="replace"))
 
 
 def report(clients, directory):
     outcome, summary = {}, []
     for task, client in clients.items():
-        log = ANSI.sub("", (directory / task / "output.log").read_text("utf-8", errors="replace"))
+        log = read_log(directory, task)
         receipt = read_receipt(directory / task / "receipt.json")
         outcome[task], reason = classify(task, client.returncode, log, receipt)
         numbers = {word: receipt[word] for word in RECEIPT_WORDS if word in receipt} \
@@ -218,7 +259,14 @@ def main():
             for task in TASKS:
                 clients[task] = start(task, sha, directory)
             print(f"{sha}: {' and '.join(TASKS)} are in the build queue.", flush=True)
-            wait(clients)
+            lost = wait(clients, directory)
+            if lost:
+                print(f"No machine for {' and '.join(lost)}; withdrawing the tasks.", flush=True)
+                stop(clients.values())
+                if not any(classify(task, client.returncode, read_log(directory, task),
+                                    read_receipt(directory / task / "receipt.json"))[0] == "failed"
+                           for task, client in clients.items()):
+                    return NO_MACHINE
         except Cancelled as cancelled:
             for number in signals:
                 signal.signal(number, signal.SIG_IGN)
