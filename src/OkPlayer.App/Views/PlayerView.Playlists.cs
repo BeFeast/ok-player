@@ -30,7 +30,8 @@ public sealed partial class PlayerView
             var playlists = _savedPlaylists = new SavedPlaylists(
                 new PlaylistLibrary(AppFolder(Environment.SpecialFolder.ApplicationData)), Jellyfin, // next to history.json
                 () => _history.Private, EngineOpensJellyfin,
-                (url, cancel) => PlaylistPreview.Read(AppFolder(Environment.SpecialFolder.LocalApplicationData), url, cancel));
+                (url, cancel) => PlaylistPreview.Read(AppFolder(Environment.SpecialFolder.LocalApplicationData), url, cancel),
+                whyNoJellyfin: JellyfinNotOpenedNotice);
             var window = new PlaylistsWindow(playlists, QueueToSave);
             window.PlayRequested += PlayPlaylist;
             window.Closed += (_, _) =>

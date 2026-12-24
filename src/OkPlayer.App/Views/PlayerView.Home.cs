@@ -50,15 +50,21 @@ public sealed partial class PlayerView
 
         ActiveVideoBar.Visibility = VisIf(canReturn);
         ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);
-        int bars = ShowParked(page is PlayerPage.Home or PlayerPage.History) + (canReturn ? 1 : 0);
-        double inset = HomeNavigation.InsetFor(bars); // the bars must not cover the end of the page
-        VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
-        HistorySurface.BottomInset = inset;
+        ShowParked(page is PlayerPage.Home or PlayerPage.History);
 
         // The button only works outside the drag region, so that one gives way while it is there.
         HomeButton.Visibility = VisIf(page == PlayerPage.Video);
         TitleDragRegion.Margin = new Thickness(page == PlayerPage.Video ? HomeButtonWidth : 0, 0, CaptionStripWidth, 0);
         return page;
+    }
+
+    /// <summary>The bars must not cover the end of the page. They grow with their number, their text, its size and a
+    /// narrow window.</summary>
+    private void OnReturnBarsSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        double inset = HomeNavigation.InsetFor(e.NewSize.Height);
+        VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
+        HistorySurface.BottomInset = inset;
     }
 
     private void OnHomeClick(object sender, RoutedEventArgs e)

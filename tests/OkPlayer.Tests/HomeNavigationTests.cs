@@ -123,13 +123,16 @@ public class HomeNavigationTests
         Assert.Equal(PlayerPage.Video, Page);
     }
 
+    [Theory]
+    [InlineData(48)]           // one bar
+    [InlineData(48 + 8 + 48)]  // two
+    [InlineData(235)]          // one with a long reason in large text
+    [InlineData(60 + 8 + 235)]
+    public void TheBarsThatLeadBack_HaveRoomBelowThePage(double height) =>
+        Assert.InRange(HomeNavigation.InsetFor(height), height + 8, height + 24); // they float a little above the footer
+
     [Fact]
-    public void EveryBarThatLeadsBack_HasRoomBelowThePage()
-    {
-        double[] insets = [.. Enumerable.Range(0, 4).Select(HomeNavigation.InsetFor)];
-        Assert.Equal(0, insets[0]);
-        Assert.All(insets.Skip(1).Zip(insets), pair => Assert.True(pair.First >= pair.Second + 50)); // the height of a bar
-    }
+    public void WithoutABar_ThePageGoesDownToTheFooter() => Assert.Equal(0, HomeNavigation.InsetFor(0));
 
     [Fact]
     public void ClosedOrFailedMedia_TakesTheWayBackAlong()
