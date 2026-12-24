@@ -117,7 +117,6 @@ class SessionTest {
         assertSame(shown, core.session.presentation)
         assertEquals(opens, core.session.opens)
         assertEquals(HostState.Status.OPENING, core.session.hostState().status)
-        core.replies["tvplay"] = { Reply(stream = "http://127.0.0.1:4811/test/master.m3u8") }
         assertNotNull(core.session.stream(shown))
         assertEquals(listOf("tvplay", "tvstop", "tvplay"), core.actions.takeLast(3))
         val asked = core.requests.filter { it.getString("action") == "tvplay" }
