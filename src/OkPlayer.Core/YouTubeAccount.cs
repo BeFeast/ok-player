@@ -745,7 +745,12 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
         bool any = Path.Exists(ListsPath); // no list was read with the sign-in otherwise
         bool lists = (ForgetFeed?.Invoke() ?? true) || !any;
         if (lists)
-            lists = Delete(ListsPath); // while it is there, something is left to remove
+        {
+            // While it is there, something is left to remove. A window that has just heard of this deletes it too, and
+            // Windows refuses the second of two at once.
+            lock (_gate)
+                lists = Delete(ListsPath);
+        }
         bool ended = Wait(stopping, wait ?? RunsEndWithin);
         bool files;
         lock (_gate)
