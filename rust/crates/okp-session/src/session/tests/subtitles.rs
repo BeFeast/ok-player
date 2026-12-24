@@ -650,8 +650,9 @@ fn subtitle_settings_persist_across_relaunch_and_keep_per_file_memory_distinct()
         Some(Command::SetSubtitleScale { scale: 0.8 })
     ));
     assert_eq!(sub_settings(&session).scale, 1.4);
-    assert!(
-        lock(&handle.secondary_subtitles)[secondary_before_return..].contains(&Some(2)),
+    assert_eq!(
+        lock(&handle.secondary_subtitles)[secondary_before_return..].last(),
+        Some(&Some(2)),
         "returning to file A must restore its secondary subtitle track"
     );
 
