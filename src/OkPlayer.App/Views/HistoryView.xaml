@@ -162,7 +162,9 @@
                                                           Background="Transparent" Padding="0" Margin="0,1">
                                                         <!-- hover background (fades in on pointer-over) -->
                                                         <Border CornerRadius="7" Background="{ThemeResource OkSubtleFillStrongBrush}"
-                                                                Opacity="{x:Bind Hovered, Mode=OneWay, Converter={StaticResource BoolToOpacity}}" />
+                                                                Opacity="{x:Bind Lit, Mode=OneWay, Converter={StaticResource BoolToOpacity}}" />
+                                                        <Border CornerRadius="7" BorderThickness="2" BorderBrush="{ThemeResource OkAccentBrush}"
+                                                                Visibility="{x:Bind RevealedVisibility, Mode=OneWay}" />
                                                         <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="13" Padding="10,9,12,9">
                                                             <!-- thumbnail 64x36 + progress fill -->
                                                             <Border Grid.Column="0" Width="64" Height="36" CornerRadius="6"
@@ -228,8 +230,8 @@
                                                                     Width="30" Height="30" Padding="0"
                                                                     VerticalAlignment="Center" CornerRadius="7" BorderThickness="0"
                                                                     Background="Transparent" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                                                    Opacity="{x:Bind Hovered, Mode=OneWay, Converter={StaticResource BoolToOpacity}}"
-                                                                    ToolTipService.ToolTip="More">
+                                                                    Opacity="{x:Bind Lit, Mode=OneWay, Converter={StaticResource BoolToOpacity}}"
+                                                                    AutomationProperties.Name="{x:Bind MenuName}" ToolTipService.ToolTip="More">
                                                                 <FontIcon Glyph="&#xE712;" FontSize="15" />
                                                             </Button>
                                                         </Grid>
@@ -261,7 +263,9 @@
                                                           PointerEntered="OnRowPointerEntered" PointerExited="OnRowPointerExited"
                                                           Background="Transparent" Height="158">
                                                         <Border CornerRadius="10" Background="{ThemeResource OkSubtleFillStrongBrush}"
-                                                                Opacity="{x:Bind Hovered, Mode=OneWay, Converter={StaticResource BoolToOpacity}}" />
+                                                                Opacity="{x:Bind Lit, Mode=OneWay, Converter={StaticResource BoolToOpacity}}" />
+                                                        <Border CornerRadius="10" BorderThickness="2" BorderBrush="{ThemeResource OkAccentBrush}"
+                                                                Visibility="{x:Bind RevealedVisibility, Mode=OneWay}" />
                                                         <Grid Margin="8" RowDefinitions="100,Auto,Auto" RowSpacing="4">
                                                             <Border Grid.Row="0" CornerRadius="8" Opacity="{x:Bind ThumbOpacity}">
                                                                 <Grid>
@@ -295,8 +299,8 @@
                                                             <Button Grid.Row="0" Tag="{x:Bind}" Click="OnRowMenuClick" Tapped="OnRowMenuButtonTapped" Width="28" Height="28"
                                                                     Padding="0" Margin="0,6,6,0" HorizontalAlignment="Right" VerticalAlignment="Top"
                                                                     CornerRadius="7" BorderThickness="0" Background="#99000000" Foreground="White"
-                                                                    Opacity="{x:Bind Hovered, Mode=OneWay, Converter={StaticResource BoolToOpacity}}"
-                                                                    AutomationProperties.Name="More" ToolTipService.ToolTip="More">
+                                                                    Opacity="{x:Bind Lit, Mode=OneWay, Converter={StaticResource BoolToOpacity}}"
+                                                                    AutomationProperties.Name="{x:Bind MenuName}" ToolTipService.ToolTip="More">
                                                                 <FontIcon Glyph="&#xE712;" FontSize="14" />
                                                             </Button>
                                                             <TextBlock Grid.Row="1" Text="{x:Bind Title}" FontSize="12.5" FontWeight="Medium" MaxLines="1"

@@ -375,7 +375,10 @@
                     </Border>
                     <TextBlock Text="Welcome to OK Player" FontSize="17" FontWeight="SemiBold"
                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" HorizontalAlignment="Center" />
-                    <Grid Width="280" HorizontalAlignment="Center" Background="Transparent" Tapped="OnWelcomeOpenTapped">
+                    <Button x:Name="FirstRunOpenButton" Click="OnWelcomeOpenClick" Width="280" HorizontalAlignment="Center" Padding="0"
+                            CornerRadius="10" Background="Transparent" BorderThickness="0" AutomationProperties.Name="Open file"
+                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                    <Grid>
                         <Rectangle RadiusX="10" RadiusY="10" StrokeThickness="1.5" StrokeDashArray="4,3"
                                    Stroke="{ThemeResource TextFillColorTertiaryBrush}" Fill="{ThemeResource CardBackgroundFillColorSecondaryBrush}" />
                         <StackPanel Padding="16" Spacing="4" HorizontalAlignment="Center">
@@ -385,8 +388,41 @@
                                        FontSize="11" HorizontalAlignment="Center" />
                         </StackPanel>
                     </Grid>
+                    </Button>
+                    <Grid Width="280" HorizontalAlignment="Center" ColumnDefinitions="*,*" RowDefinitions="Auto,Auto"
+                          ColumnSpacing="8" RowSpacing="8">
+                        <Button Grid.Row="0" Grid.Column="0" Click="OnOpenUrlClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="Open URL">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE71B;" FontSize="13" />
+                                <TextBlock Text="Open URL&#x2026;" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Row="0" Grid.Column="1" Click="OnMusicLibraryClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="Music">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE8D6;" FontSize="13" />
+                                <TextBlock Text="Music" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Row="1" Grid.Column="0" Click="OnJellyfinClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="Jellyfin">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE8F1;" FontSize="13" />
+                                <TextBlock Text="Jellyfin" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Grid.Row="1" Grid.Column="1" Click="OnYouTubeClick" HorizontalAlignment="Stretch" CornerRadius="7" Padding="12,8"
+                                AutomationProperties.Name="YouTube">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE714;" FontSize="13" />
+                                <TextBlock Text="YouTube" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
                     <!-- every remembered file may be gone from its place: History is where they are found again -->
                     <Button x:Name="FirstRunHistoryLink" Visibility="Collapsed" Click="OnHistoryClick" HorizontalAlignment="Center"
+                            AutomationProperties.Name="History"
                             Background="Transparent" BorderThickness="0" Padding="8,4"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
@@ -411,10 +447,11 @@
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
                         <!-- the latest item, whatever its source, with what its button does -->
-                        <ItemsControl ItemsSource="{x:Bind HomeLeads}" Margin="0,22,0,0">
+                        <ItemsControl x:Name="HomeLeadList" ItemsSource="{x:Bind HomeLeads}" Margin="0,22,0,0">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="vm:HomeLeadEntry">
-                                    <Border CornerRadius="12" Padding="14" Background="{ThemeResource OkSubtleFillStrongBrush}"
+                                    <Border Tag="{x:Bind Item.Path}" ContextRequested="OnHomeCardContextRequested"
+                                            CornerRadius="12" Padding="14" Background="{ThemeResource OkSubtleFillStrongBrush}"
                                             BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
                                         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="20">
                                             <Border Grid.Column="0" Width="288" Height="162" CornerRadius="8">
@@ -438,14 +475,21 @@
                                                 </StackPanel>
                                                 <ProgressBar Value="{x:Bind Item.Progress}" Maximum="1" Visibility="{x:Bind ProgressVisibility}"
                                                              Foreground="{ThemeResource OkAccentBrush}" Margin="0,4,0,0" />
-                                                <Button Click="OnHomeLeadClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
-                                                        CornerRadius="7" Padding="20,9" BorderThickness="0" Margin="0,8,0,0"
-                                                        AutomationProperties.Name="{x:Bind ButtonName}">
-                                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                                        <FontIcon Glyph="{x:Bind Glyph}" FontSize="14" />
-                                                        <TextBlock Text="{x:Bind Lead.Button}" FontSize="13" FontWeight="SemiBold" />
-                                                    </StackPanel>
-                                                </Button>
+                                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                                                    <Button Click="OnHomeLeadClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
+                                                            CornerRadius="7" Padding="20,9" BorderThickness="0"
+                                                            AutomationProperties.Name="{x:Bind ButtonName}">
+                                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                                            <FontIcon Glyph="{x:Bind Glyph}" FontSize="14" />
+                                                            <TextBlock Text="{x:Bind Lead.Button}" FontSize="13" FontWeight="SemiBold" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button Click="OnHomeCardMoreClick" Tag="{x:Bind Item.Path}" Width="36" Padding="0" CornerRadius="7"
+                                                            VerticalAlignment="Stretch" AutomationProperties.Name="{x:Bind MoreName}"
+                                                            ToolTipService.ToolTip="More actions">
+                                                        <FontIcon Glyph="&#xE712;" FontSize="15" />
+                                                    </Button>
+                                                </StackPanel>
                                             </StackPanel>
                                         </Grid>
                                     </Border>
@@ -460,13 +504,14 @@
                              visible count is recomputed from the viewport width in OnRecentsViewportSizeChanged
                              (not this row's own width, which is content-sized and can't grow back once shrunk). -->
                         <Grid x:Name="RecentsRow" Margin="0,12,0,0">
-                            <ItemsControl ItemsSource="{x:Bind VisibleRecents}">
+                            <ItemsControl x:Name="RecentsList" ItemsSource="{x:Bind VisibleRecents}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="14" /></ItemsPanelTemplate>
                                 </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="vm:RecentEntry">
                                         <Button Click="OnRecentClick" Tag="{x:Bind Path}" Width="194" Padding="0"
+                                                ContextRequested="OnHomeCardContextRequested" AutomationProperties.Name="{x:Bind CardName}"
                                                 Background="Transparent" BorderThickness="0" HorizontalContentAlignment="Stretch">
                                             <StackPanel Spacing="7">
                                                 <Border Height="110" CornerRadius="8">
@@ -496,6 +541,7 @@
                         <!-- recents that don't fit the row, opened in a flyout so every recent file stays
                              reachable without a horizontal scrollbar (a full History view is separate work) -->
                         <Button x:Name="MoreRecentsLink" Visibility="Collapsed" Margin="2,7,0,0" Padding="4,2"
+                                AutomationProperties.Name="{Binding Text, ElementName=MoreRecentsText}"
                                 Background="Transparent" BorderThickness="0">
                             <TextBlock x:Name="MoreRecentsText" FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                             <Button.Flyout>
@@ -504,10 +550,11 @@
                                         <TextBlock Text="MORE RECENT" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
                                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="6,2,6,6" />
                                         <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto">
-                                            <ItemsControl ItemsSource="{x:Bind OverflowRecents}">
+                                            <ItemsControl x:Name="OverflowRecentsList" ItemsSource="{x:Bind OverflowRecents}">
                                                 <ItemsControl.ItemTemplate>
                                                     <DataTemplate x:DataType="vm:RecentEntry">
                                                         <Button Click="OnRecentClick" Tag="{x:Bind Path}" Style="{StaticResource OkSwitcherRowStyle}"
+                                                                ContextRequested="OnHomeCardContextRequested" AutomationProperties.Name="{x:Bind CardName}"
                                                                 HorizontalContentAlignment="Stretch">
                                                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
                                                                 <TextBlock Grid.Column="0" Text="{x:Bind Title}" MaxLines="1" TextTrimming="CharacterEllipsis"
@@ -528,14 +575,14 @@
                         <!-- actions + drop zone -->
                         <Grid Margin="0,26,0,0" ColumnDefinitions="Auto,*" ColumnSpacing="14">
                             <StackPanel Grid.Column="0" Spacing="9" VerticalAlignment="Center">
-                                <Button Click="OnWelcomeOpenClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
+                                <Button Click="OnWelcomeOpenClick" AutomationProperties.Name="Open file" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
                                         CornerRadius="7" Padding="20,11" BorderThickness="0">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <FontIcon Glyph="&#xE8B7;" FontSize="15" />
                                         <TextBlock Text="Open file&#x2026;" FontSize="13" FontWeight="SemiBold" />
                                     </StackPanel>
                                 </Button>
-                                <Button Click="OnOpenUrlClick" Background="{ThemeResource OkSubtleFillStrongBrush}"
+                                <Button Click="OnOpenUrlClick" AutomationProperties.Name="Open URL" Background="{ThemeResource OkSubtleFillStrongBrush}"
                                         Foreground="{ThemeResource TextFillColorPrimaryBrush}" CornerRadius="7" Padding="18,10"
                                         BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" HorizontalContentAlignment="Center">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
@@ -562,21 +609,28 @@
                 <Grid Grid.Row="1" Height="42" Padding="24,0" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}"
                       ColumnDefinitions="Auto,*,Auto">
                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="14">
-                        <Button Click="OnHistoryClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                        <Button Click="OnHistoryClick" AutomationProperties.Name="History" Background="Transparent" BorderThickness="0" Padding="2,4"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE81C;" FontSize="13" />
                                 <TextBlock Text="History" FontSize="12" FontWeight="Medium" />
                             </StackPanel>
                         </Button>
-                        <Button Click="OnJellyfinClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                        <Button Click="OnMusicLibraryClick" AutomationProperties.Name="Music" Background="Transparent" BorderThickness="0" Padding="2,4"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE8D6;" FontSize="13" />
+                                <TextBlock Text="Music" FontSize="12" FontWeight="Medium" />
+                            </StackPanel>
+                        </Button>
+                        <Button Click="OnJellyfinClick" AutomationProperties.Name="Jellyfin" Background="Transparent" BorderThickness="0" Padding="2,4"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE8F1;" FontSize="13" />
                                 <TextBlock Text="Jellyfin" FontSize="12" FontWeight="Medium" />
                             </StackPanel>
                         </Button>
-                        <Button Click="OnYouTubeClick" Background="Transparent" BorderThickness="0" Padding="2,4"
+                        <Button Click="OnYouTubeClick" AutomationProperties.Name="YouTube" Background="Transparent" BorderThickness="0" Padding="2,4"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE714;" FontSize="13" />
@@ -588,7 +642,7 @@
                         <Ellipse x:Name="RecordingDot" Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
                         <TextBlock x:Name="RecordingText" Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                     </StackPanel>
-                    <Button Grid.Column="2" Click="OnSettingsClick" Background="Transparent" BorderThickness="0" Padding="6"
+                    <Button Grid.Column="2" Click="OnSettingsClick" AutomationProperties.Name="Settings" Background="Transparent" BorderThickness="0" Padding="6"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="Settings">
                         <FontIcon Glyph="&#xE713;" FontSize="15" />
                     </Button>

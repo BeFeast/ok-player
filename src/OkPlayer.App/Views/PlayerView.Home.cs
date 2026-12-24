@@ -43,6 +43,10 @@ public sealed partial class PlayerView
         VideoBackdrop.Visibility = VisIf(page == PlayerPage.Video);
         LoadingOverlay.Visibility = VisIf(page == PlayerPage.Loading);
 
+        BottomChrome.Visibility = VisIf(page == PlayerPage.Video); // unseen elsewhere, but Tab would still go through it
+        if (page != PlayerPage.Home)
+            MoreRecentsLink.Flyout.Hide(); // one of its rows led away
+
         ActiveVideoBar.Visibility = VisIf(canReturn);
         ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);
         bool parked = ShowParked(page is PlayerPage.Home or PlayerPage.History);
