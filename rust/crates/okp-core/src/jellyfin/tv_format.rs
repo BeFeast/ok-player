@@ -20,6 +20,10 @@ pub(super) struct Tv {
     /// What the screen shows.
     hdr10: bool,
     hlg: bool,
+    /// Copies come in fragmented MP4, the only way AVPlayer takes HEVC. ffmpeg gives its
+    /// first segment a time below zero, which Media3 refuses, so others get MPEG-TS.
+    #[serde(skip)]
+    fmp4: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -55,6 +59,7 @@ impl Tv {
             eac3: 8,
             hdr10: hdr,
             hlg: hdr,
+            fmp4: true,
         }
     }
 
@@ -89,10 +94,12 @@ pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
         };
     };
     // The first codec is what the server would encode to if it disagreed.
-    let mut query = "VideoCodec=h264,hevc&hevc-rangetype=SDR,HDR10,HDR10Plus,HLG\
-                     &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer=mp4&SegmentLength=6\
-                     &MinSegments=1&BreakOnNonKeyFrames=false&EnableAutoStreamCopy=true"
-        .to_owned();
+    let container = if tv.fmp4 { "mp4" } else { "ts" };
+    let mut query = format!(
+        "VideoCodec=h264,hevc&hevc-rangetype=SDR,HDR10,HDR10Plus,HLG\
+         &MaxVideoBitDepth=10&RequireAvc=true&SegmentContainer={container}&SegmentLength=6\
+         &MinSegments=1&BreakOnNonKeyFrames=false&EnableAutoStreamCopy=true"
+    );
     // With a limit the server refuses to copy a stream of unknown bitrate.
     if let Some(rate) = video["BitRate"].as_u64() {
         query.push_str(&format!("&VideoBitrate={rate}"));
@@ -356,6 +363,8 @@ mod tests {
             )
         };
         assert!(copied(json!({}), h264()));
+        let query = on(&a_box(json!({})), h264(), aac()).query;
+        assert!(query.contains("&SegmentContainer=ts&"), "{query}");
         assert!(copied(
             json!({}),
             with(hevc("HDR10"), json!({"RealFrameRate":59.94}))
@@ -368,8 +377,8 @@ mod tests {
         assert!(!on(&Tv::default(), h264(), aac()).copies_video);
         // Larger, of a higher level, or with more bits or pictures than the decoder takes.
         let limits = [
-            json!({"Width":3840,"Height":2160}),
-            json!({"Height":1200}),
+            json!({"Width":2560,"Height":720,"RealFrameRate":24}),
+            json!({"Width":1280,"Height":1200,"RealFrameRate":24}),
             json!({"Level":50}),
             json!({"BitRate":61_000_000}),
             json!({"RealFrameRate":120}),

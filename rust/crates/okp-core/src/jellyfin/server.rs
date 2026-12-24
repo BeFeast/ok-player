@@ -472,8 +472,6 @@ impl Server {
             .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
             .find_map(|s| super::direct::file_source_id(s).map(|id| (s, id)))
             .ok_or(Failure::Denied)?;
-        // Only AVPlayer reads ahead of the point where it opens.
-        let early = tv.is_none();
         let tv = tv.unwrap_or_else(|| super::tv_format::Tv::apple(hdr));
         let format = super::tv_format::choose(source, &tv, safe);
         let session = Uuid::new_v4().simple();
@@ -489,7 +487,7 @@ impl Server {
             self.origin(),
             item,
             &master,
-            super::tv_proxy::Start { at: start, early },
+            start,
             move |path, range| reader.tv_resource(path, range),
             move || {
                 // Scope cancellation to this player even when a new session

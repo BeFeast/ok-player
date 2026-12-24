@@ -59,7 +59,8 @@ them, which opens a film sooner. For each video `TvFormats.kt` asks Android and 
 | HDR10, HDR10+, HLG, the base layer of Dolby Vision 7 and 8 | the screen shows HDR10, or HLG for HLG |
 | AAC, AC-3, E-AC-3 | the TV decodes that many channels, or what is behind HDMI takes them |
 
-Other sound of a copied film becomes stereo AAC. Any other film becomes H.264 up to 1080p with
+A copy comes in MPEG-TS. ffmpeg's fragmented MP4, which Apple TV gets, starts a film slightly
+before zero, and Media3 refuses that. Other sound of a copied film becomes stereo AAC. Any other film becomes H.264 up to 1080p with
 stereo AAC. If a copied film fails, shows nothing for 20 seconds, or has a picture or sound that
 Media3 leaves out without an error, the app asks once for the encoded one at the same place.
 

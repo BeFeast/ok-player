@@ -1,4 +1,4 @@
-//! A per-playback loopback origin for a TV's player. Only the master supplied by
+//! A per-playback loopback origin for AVPlayer. Only the master supplied by
 //! PlaybackInfo and resources referenced by its playlists have local routes.
 //! The authenticated transport, query strings and upstream errors stay here.
 use super::Failure;
@@ -30,16 +30,6 @@ pub(super) struct Times {
     segment: Option<u64>,
 }
 
-/// Where the player opens the video.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Start {
-    /// Seconds from the start of the video.
-    pub(super) at: f64,
-    /// It reads from one target duration earlier, as AVPlayer does, seen with tvOS 27.
-    /// Media3 reads from the segment that holds the point.
-    pub(super) early: bool,
-}
-
 pub(super) struct Proxy {
     times: Arc<Mutex<Times>>,
     url: String,
@@ -52,7 +42,7 @@ impl Proxy {
         origin: &str,
         item: Uuid,
         master: &str,
-        start: Start,
+        start: f64,
         get: impl Fn(&str, Option<&str>) -> Result<Response<ureq::Body>, Failure>
         + Send
         + Sync
@@ -79,13 +69,10 @@ impl Proxy {
             routes: Mutex::new(routes),
             done: done.clone(),
             get: Box::new(get),
-            start: Start {
-                at: if start.at.is_finite() {
-                    start.at.max(0.0)
-                } else {
-                    0.0
-                },
-                ..start
+            start: if start.is_finite() {
+                start.max(0.0)
+            } else {
+                0.0
             },
             first: Mutex::default(),
             times: Arc::default(),
@@ -244,14 +231,14 @@ impl Routes {
         Ok(key)
     }
 
-    /// The local name and server path of the segment the player reads first to open at
-    /// `start`, unless that is the first one of the video.
-    fn first_read(&self, playlist: &str, start: Start) -> Option<(String, String)> {
+    /// The local name and server path of the segment AVPlayer reads first to open at
+    /// `start`, unless that is the first one of the video. It goes back by one target
+    /// duration, seen with tvOS 27.
+    fn first_read(&self, playlist: &str, start: f64) -> Option<(String, String)> {
         let target = playlist
             .lines()
             .find_map(|line| line.strip_prefix("#EXT-X-TARGETDURATION:"))?;
-        let target = target.parse::<f64>().ok()?;
-        let start = start.at - if start.early { target } else { 0.0 };
+        let start = start - target.parse::<f64>().ok()?;
         let (mut end, mut index) = (0.0, 0);
         for line in playlist.lines() {
             if let Some(length) = line.strip_prefix("#EXTINF:") {
@@ -339,7 +326,8 @@ enum First {
 }
 
 struct Session {
-    start: Start,
+    /// Seconds from the start of the video.
+    start: f64,
     first: Mutex<First>,
     times: Arc<Mutex<Times>>,
     routes: Mutex<Routes>,
@@ -479,13 +467,13 @@ impl Session {
                 drop(routes);
                 return reject(&mut stream, "502 Bad Gateway");
             };
-            if self.start.at > 0.0 {
+            if self.start > 0.0 {
                 if name.ends_with("/master.m3u8") {
                     // AVPlayer opens there. Seeking after it has opened makes the server
                     // begin twice.
                     let line = format!(
                         "#EXTM3U\n#EXT-X-START:TIME-OFFSET={:.3},PRECISE=YES",
-                        self.start.at
+                        self.start
                     );
                     data = data.replacen("#EXTM3U", &line, 1);
                 } else if data.contains("#EXT-X-MAP:")
@@ -571,7 +559,7 @@ mod tests {
         let (notify, stopped) = mpsc::channel();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let proxy = Proxy::start(ORIGIN, id, &master, Start::default(), move |path, range| {
+        let proxy = Proxy::start(ORIGIN, id, &master, 0.0, move |path, range| {
             seen.lock().unwrap().push((path.to_owned(), range.map(str::to_owned)));
             let reply = Response::builder().header("Set-Cookie", "secret");
             Ok(if path.contains("master.m3u8") {
@@ -649,7 +637,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            Start::default(),
+            0.0,
             move |path, _| {
                 sent.send(path.to_owned()).unwrap();
                 let data = if path.ends_with("master.m3u8") {
@@ -713,7 +701,7 @@ mod tests {
 
     type Asked = Arc<Mutex<Vec<String>>>;
 
-    fn play_film(at: f64, early: bool) -> (Proxy, Uri, Asked) {
+    fn play_film(start: f64) -> (Proxy, Uri, Asked) {
         let id = Uuid::new_v4();
         let asked = Asked::default();
         let seen = Arc::clone(&asked);
@@ -723,7 +711,6 @@ mod tests {
             seen.lock().unwrap().push(name.to_owned());
             Ok(Response::new(ureq::Body::builder().data(film(path))))
         };
-        let start = Start { at, early };
         let proxy = Proxy::start(ORIGIN, id, &master, start, get, || {}).unwrap();
         let url = proxy.url().parse().unwrap();
         (proxy, url, asked)
@@ -731,7 +718,7 @@ mod tests {
 
     #[test]
     fn an_hdr_copy_keeps_its_labels_and_loses_the_encoded_twin() {
-        let (_proxy, url, _) = play_film(0.0, true);
+        let (_proxy, url, _) = play_film(0.0);
         let master = load(&url, url.path(), "");
         let line = "#EXT-X-STREAM-INF:BANDWIDTH=20640000,AVERAGE-BANDWIDTH=20640000,VIDEO-RANGE=PQ,\
             CODECS=\"hvc1.2.4.L153.B0,ec-3\",RESOLUTION=3840x2160,FRAME-RATE=23.976";
@@ -743,7 +730,7 @@ mod tests {
 
     #[test]
     fn resuming_starts_the_server_once_at_the_right_segment() {
-        let (proxy, url, asked) = play_film(22.0, true);
+        let (proxy, url, asked) = play_film(22.0);
         let master = load(&url, url.path(), "");
         assert!(master.contains("#EXTM3U\n#EXT-X-START:TIME-OFFSET=22.000,PRECISE=YES\n"));
         let list = load(&url, master.lines().last().unwrap(), "");
@@ -769,7 +756,7 @@ mod tests {
         assert!(times.master.is_some() && times.playlist.is_some());
         assert!(times.init.is_some() && times.segment.is_some());
 
-        let (_proxy, url, asked) = play_film(0.0, true);
+        let (_proxy, url, asked) = play_film(0.0);
         let master = load(&url, url.path(), "");
         let list = load(&url, master.lines().last().unwrap(), "");
         let init = list
@@ -786,18 +773,6 @@ mod tests {
             3,
             "from the start nothing is asked ahead"
         );
-    }
-
-    #[test]
-    fn a_player_that_does_not_read_early_gets_the_segment_of_its_start() {
-        for (at, segment) in [(22.0, "2.mp4"), (16.5, "2.mp4"), (12.0, "1.mp4")] {
-            let (_proxy, url, asked) = play_film(at, false);
-            let master = load(&url, url.path(), "");
-            let list = load(&url, master.lines().last().unwrap(), "");
-            let (_, init) = list.split_once("URI=\"").unwrap();
-            load(&url, init.split_once('"').unwrap().0, "");
-            assert_eq!(asked.lock().unwrap()[2..], [segment, "-1.mp4"], "{at}");
-        }
     }
 
     #[test]
@@ -854,7 +829,7 @@ mod tests {
             ORIGIN,
             id,
             &format!("/Videos/{id}/master.m3u8"),
-            Start::default(),
+            0.0,
             |_, _| {
                 Ok(Response::builder()
                     .status(302)
