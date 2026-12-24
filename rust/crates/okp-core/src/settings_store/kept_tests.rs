@@ -481,24 +481,24 @@ fn settings_that_are_a_link_are_changed_where_the_link_leads() {
 }
 
 #[test]
-fn ten_copies_of_damaged_files_are_enough() {
-    let profile = Profile::empty();
+fn ten_copies_of_damaged_files_are_enough_and_the_largest_is_one_of_them() {
+    let profile = Profile::with("{ half");
     let copy = |name: &str| profile.dir.path().join(format!("settings.json.{name}"));
-    fs::write(copy("unreadable-9"), "9").unwrap();
-    for number in 0..10 {
-        fs::write(copy(&format!("unreadable-10-{number}")), number.to_string()).unwrap();
+    let whole = viewers_own().to_string();
+    fs::write(copy("unreadable-9"), &whole[..whole.len() - 1]).unwrap();
+    for number in 0..12 {
+        fs::write(copy(&format!("unreadable-10-{number}")), "{").unwrap();
     }
     fs::write(copy("unreadable-mine"), "of the viewer").unwrap();
-    fs::write(&profile.path, "{ half").unwrap();
     let mut store = profile.open();
     store.set_volume(50.0);
     store.save().unwrap();
 
     assert!(profile.copies().contains(&"{ half".to_owned()));
     assert_eq!(profile.copies().len(), 11, "ten, and one with another name");
-    assert!(!copy("unreadable-9").exists());
-    assert!(!copy("unreadable-10-0").exists());
-    assert!(copy("unreadable-10-1").exists());
+    assert!(copy("unreadable-9").exists(), "the viewer's whole file");
+    assert!(!copy("unreadable-10-3").exists());
+    assert!(copy("unreadable-10-4").exists());
     assert!(copy("unreadable-mine").exists());
 }
 

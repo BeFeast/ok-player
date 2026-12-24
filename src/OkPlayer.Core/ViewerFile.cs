@@ -111,7 +111,8 @@ public sealed class ViewerFile(string path)
         DropOldCopies(path, free);
     }
 
-    /// <summary>How many copies stay beside one file, as in the shared core. The oldest goes first.</summary>
+    /// <summary>How many copies stay beside one file, as in the shared core: the largest and the latest. A file that is
+    /// damaged at every start leaves small copies, and the first one had all of the viewer's.</summary>
     internal const int Copies = 10;
 
     /// <param name="made">The new copy. It stays: the clock may have been ahead when the others were made.</param>
@@ -127,7 +128,10 @@ public sealed class ViewerFile(string path)
                 .Where(copy => copy.age.Length <= 2 && copy.age.All(part => ulong.TryParse(part, out _)))
                 .OrderByDescending(copy => ulong.Parse(copy.age[0]))
                 .ThenByDescending(copy => copy.age.Length == 2 ? ulong.Parse(copy.age[1]) : 0);
-            foreach (var (copy, _) in copies.Skip(Copies - 1))
+            var old = copies.ToList();
+            // Of several of one size, the first that was made: it is the last here.
+            string? largest = old.Select(copy => copy.copy).Reverse().MaxBy(copy => new FileInfo(copy).Length);
+            foreach (var (copy, _) in old.Where(copy => copy.copy != largest).Skip(Copies - 2))
                 File.Delete(copy);
         }
         catch (Exception ex) when (IsRefusal(ex)) { /* the next copy tries again */ }

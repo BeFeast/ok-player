@@ -337,23 +337,27 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
-    public void TenCopiesOfDamagedFiles_AreEnough()
+    public void TenCopiesOfDamagedFiles_AreEnough_AndTheLargestIsOneOfThem()
     {
-        foreach (string name in Enumerable.Range(0, 10).Select(number => $"10-{number}").Append("9").Append("mine"))
+        const string whole = "all the films the viewer has seen, and the places in them";
+        foreach (string name in Enumerable.Range(0, 12).Select(number => $"10-{number}").Append("mine"))
             File.WriteAllText($"{JsonPath}.unreadable-{name}", name);
+        File.WriteAllText($"{JsonPath}.unreadable-9", whole);
         File.WriteAllText(JsonPath, "damaged");
         ViewerFile.KeepCopy(JsonPath, 11);
         string[] left = Copies().Select(File.ReadAllText).ToArray();
         Assert.Equal(11, left.Length); // ten, and one with a name of the viewer's own
         Assert.Contains("damaged", left);
         Assert.Contains("mine", left);
-        Assert.DoesNotContain("9", left);
-        Assert.DoesNotContain("10-0", left);
+        Assert.Contains(whole, left);
+        Assert.DoesNotContain("10-3", left);
+        Assert.Contains("10-4", left);
 
         // The clock was ahead when the others were made. The new copy still stays.
         File.WriteAllText(JsonPath, "damaged again");
         ViewerFile.KeepCopy(JsonPath, 1);
         Assert.Contains("damaged again", Copies().Select(File.ReadAllText));
+        Assert.Contains(whole, Copies().Select(File.ReadAllText));
         Assert.Equal(11, Copies().Length);
     }
 

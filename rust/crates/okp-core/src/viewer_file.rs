@@ -2,6 +2,7 @@
 //! What could not be read is never lost to such a replacement: a file that cannot be read now, or
 //! that a newer player wrote, is left alone, and a damaged one is copied beside itself first.
 
+use std::cmp::Reverse;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -55,7 +56,8 @@ pub(crate) fn written_by_a_newer_player() -> io::Error {
     )
 }
 
-/// How many copies of damaged files stay beside one file. The oldest goes first.
+/// How many copies of damaged files stay beside one file: the largest and the latest. A file that
+/// is damaged at every start leaves small copies, and the first one had all of the viewer's.
 const COPIES: usize = 10;
 
 /// Copy a damaged file to `name.unreadable-seconds`, the name History uses too. A copy with the
@@ -120,11 +122,23 @@ fn drop_old_copies(path: &Path, made: &Path, parent: &Path) {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| Some((age(entry.file_name().to_str()?)?, entry.path())))
-        .filter(|(_, copy)| copy != made)
+        .filter_map(|entry| {
+            let age = age(entry.file_name().to_str()?)?;
+            Some((age, entry.metadata().ok()?.len(), entry.path()))
+        })
+        .filter(|(_, _, copy)| copy != made)
         .collect();
     copies.sort();
-    for (_, old) in &copies[..copies.len().saturating_sub(COPIES - 1)] {
+    // Of several of one size, the first that was made.
+    let largest = copies
+        .iter()
+        .enumerate()
+        .max_by_key(|(place, (_, size, _))| (*size, Reverse(*place)))
+        .map(|(place, _)| place);
+    if let Some(largest) = largest {
+        copies.remove(largest);
+    }
+    for (_, _, old) in &copies[..copies.len().saturating_sub(COPIES - 2)] {
         let _ = fs::remove_file(old); // the next copy tries again
     }
 }
