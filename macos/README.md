@@ -240,9 +240,10 @@ openssl x509 -in cert.pem -noout -fingerprint -sha1   # the H"..." in the design
 **`macOS PR check / Apple Silicon app (GitHub-hosted) (pull_request)`**. It runs
 `scripts/mac-ci-bridge.py`:
 
-- `scope` diffs the pull request against its merge base. When nothing the Mac build
+- `scope` diffs the pull request against its merge base; a renamed file counts under both names. When nothing the Mac build
   reads changed (the bridge's `MACOS_PATHS`: `macos/`, the macOS scripts, `brand/`,
-  the Cargo manifest and lock file, okp-ffi, okp-session, okp-mpv, okp-core, both
+  the Cargo manifest and lock file, okp-ffi, okp-session, okp-mpv, okp-core and their test
+  fixtures, the synthetic Jellyfin, the public key the updater trusts, both
   workflow files and the actions that share out the work), the check passes at once.
 - Otherwise `run` pushes the head commit to `mac-ci/pr-<number>-from-<base>` on the GitHub
   mirror. The base is the commit of Forgejo's `main` it stands on; the build tells a commit
@@ -284,11 +285,11 @@ One-time setup: store a GitHub token that can push to `BeFeast/ok-player`, inclu
 workflow files, and read and cancel its Actions runs (a classic token with the `repo`
 and `workflow` scopes, or a fine-grained one with **Contents**, **Workflows** and
 **Actions** set to read and write) as the Forgejo repository Actions secret
-`MAC_CI_GITHUB_TOKEN`. Until it exists, the job builds nothing and passes with a
-warning that names the secret, so the check gates nothing yet and blocks no pull
-request. Once the secret is set, every failed, cancelled or timed-out Mac run is red;
-when the check is green on a macOS-relevant pull request, add its name above to the
-required checks of `main`.
+`MAC_CI_GITHUB_TOKEN`. Without it nothing is built, and the check of a macOS-relevant
+change is red and names the secret. A pull request from a fork gets no secrets, so its
+check is red as well: after a review, a maintainer pushes its commits to a branch of this
+repository, whose pull request is built. Every failed, cancelled or timed-out Mac run is
+red too.
 
 The bridge also runs by hand, for example before the secret exists, from a clone that
 has the pull request's head commit. With `--forgejo-status` it posts the result as the
