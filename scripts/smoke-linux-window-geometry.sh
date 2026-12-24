@@ -57,10 +57,12 @@ COMPACT_DEADLINE_POLLS="${COMPACT_DEADLINE_POLLS:-300}"
 wait_for_settled_compact() {
   local log="$1" window_id="${2:-}"
   local seq last_seq="" stable=0 seen=0 candidate
-  local play_w play_h record_w record_h server_w server_h
-  for _ in $(seq 1 "$COMPACT_DEADLINE_POLLS"); do
+  local play_w play_h record_w record_h server_w server_h poll
+  for poll in $(seq 1 "$COMPACT_DEADLINE_POLLS"); do
+    # The controls hide after 2.5 seconds without real travel (#1565), and the play plane
+    # leaves the record with them. A slow machine needs longer to settle.
     if [[ -n "$window_id" ]]; then
-      xdotool mousemove --window "$window_id" 40 40 >/dev/null 2>&1 || true
+      xdotool mousemove --window "$window_id" "$((40 + poll % 2 * 3))" 40 >/dev/null 2>&1 || true
     fi
     seq="$(newest_seq "$log")"
     if [[ -n "$seq" && "$seq" == "$last_seq" ]]; then
