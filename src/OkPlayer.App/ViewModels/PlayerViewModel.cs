@@ -164,7 +164,7 @@ public partial class PlayerViewModel : ObservableObject
             ("time-pos", MpvFormat.Double), ("duration", MpvFormat.Double), ("pause", MpvFormat.Flag),
             ("volume", MpvFormat.Double), ("mute", MpvFormat.Flag), ("speed", MpvFormat.Double),
             ("media-title", MpvFormat.String), ("sid", MpvFormat.String), ("aid", MpvFormat.String),
-            ("secondary-sid", MpvFormat.String), ("metadata", MpvFormat.None),
+            ("secondary-sid", MpvFormat.String), ("metadata", MpvFormat.None), ("lavfi-complex", MpvFormat.None),
             ("sub-delay", MpvFormat.Double), ("sub-scale", MpvFormat.Double), ("chapter", MpvFormat.Int64),
             ("dwidth", MpvFormat.Int64), ("dheight", MpvFormat.Int64),
             ("demuxer-cache-time", MpvFormat.Double), ("eof-reached", MpvFormat.Flag),
@@ -319,7 +319,7 @@ public partial class PlayerViewModel : ObservableObject
         if (d is null)
             return;
 
-        if (name is "sid" or "aid" or "secondary-sid")
+        if (name is "sid" or "aid" or "secondary-sid" or "lavfi-complex") // a graph takes tracks while "aid" stays "no"
         {
             // selection changed: re-read the track list off the UI thread, then apply on it.
             var subs = new List<TrackInfo>();

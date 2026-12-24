@@ -952,7 +952,7 @@
                         <TextBlock x:Name="YouTubeAccountNote" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left"
                                    FontSize="12" Foreground="{ThemeResource OkAccentTextBrush}" Margin="0,8,0,0" />
 
-                        <views:KaraokeServiceSection Margin="0,30,0,0" />
+                        <views:KaraokeServiceSection x:Name="KaraokeService" Margin="0,30,0,0" />
 
                         <TextBlock Text="PRIVACY" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />
