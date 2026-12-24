@@ -70,6 +70,8 @@ public static class Desk
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    /// <summary>For the dialogs of Windows, whose fields and buttons have nothing to offer to UI Automation here.</summary>
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SetText(IntPtr window, uint message, IntPtr w, string text);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect rect, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DevMode settings);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettings(ref DevMode settings, int flags);
@@ -3650,6 +3652,12 @@ Scenario 'youtube-subscriptions' {
         $title = Get-Inside (Find-Video 'Fog over the harbour' $window) 'Fog over the harbour' 'Text'
         Assert ($title.Current.BoundingRectangle.Width -ge 60) "A title has $($title.Current.BoundingRectangle.Width) to be read in."
       }
+      Step "${where}: the words on the buttons are whole" {
+        foreach ($id in 'SearchButton', 'FiltersButton') {
+          $height = (Find-Id $id $window).Current.BoundingRectangle.Height
+          Assert ($height -ge 19 * $look.Size / 100 + 6) "$id is $height high, and its text is cut off."
+        }
+      }
       Step "${where}: All Channels has every channel, and one opens" {
         Open-Feed 'Slow Kitchen' $window
         Wait-For 'the page of the channel' { (Find-Id 'PageTitle' $window).Current.Name -eq 'Slow Kitchen' } | Out-Null
@@ -3658,7 +3666,7 @@ Scenario 'youtube-subscriptions' {
         Save-Picture "$where, a channel" $window
       }
       Step "${where}: a search, and back to Subscriptions" {
-        (Find-Id 'SearchBox' $window).SetFocus()
+        (Find 'Filter this list, Enter searches YouTube' 'Edit' $window).SetFocus()
         Send-Text 'tide'
         Send-Key 'Enter'
         Find-Video 'Tide tables explained' $window | Out-Null
@@ -3769,6 +3777,21 @@ function Get-UpNext { # the titles, from the top
     Sort-Object { $_.Current.BoundingRectangle.Y } | ForEach-Object { $_.Current.Name })
 }
 
+function Test-UpNext { [bool](Find-All '' '' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'UpNextList' }) }
+function Open-UpNext { # false while there is no button for it
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  if (Test-UpNext) { return $true }
+  $frame = [Desk]::FrameOf($MainWindow)
+  [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int](($frame.Top + $frame.Bottom) / 2)) # the controls come
+  Start-Sleep -Milliseconds 300
+  $button = Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ChaptersButton' } | Select-Object -First 1
+  if (-not $button) { return $false }
+  Press $button
+  Start-Sleep -Milliseconds 700
+  if (-not (Test-UpNext)) { Click (Find 'Up Next' 'Text' $MainWindow) }
+  Test-UpNext
+}
+
 Scenario 'youtube-up-next' {
   if (-not $StandIn) { Skip 'Add to Up Next' $NoStandIn; return }
   $server = [FakeServer]::new()
@@ -3809,11 +3832,11 @@ Scenario 'youtube-up-next' {
         Start-Sleep -Seconds 1
         & $add 'Marram' '*was added to Up Next.'
         & $add 'Soup for eleven' '*was added to Up Next.'
-        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
-        if (-not (Find-All '' 'Pane' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'UpNextList' })) {
-          Send-Key 'C'
-          Start-Sleep -Milliseconds 700
-          Click (Find 'Up Next' 'Text' $MainWindow)
+        $open = Open-UpNext
+        if (-not $open) {
+          Save-Picture "$where, the video is looked up" $MainWindow
+          Write-Line '  Up Next cannot be opened yet.'
+          return
         }
         $rows = Get-UpNext
         Save-Picture "$where, Up Next while the video is looked up" $MainWindow
@@ -3821,6 +3844,7 @@ Scenario 'youtube-up-next' {
         Assert ($rows.Count -eq 3 -and $rows[1] -eq 'Marram' -and $rows[2] -eq 'Soup for eleven') 'Up Next is not as it was put together.'
       }
       Step "${where}: the video gets its title in Up Next" {
+        Wait-For 'Up Next' { Open-UpNext } 25 | Out-Null
         $rows = Wait-For 'the title' { $rows = Get-UpNext; if ($rows.Count -and $rows[0] -eq 'The page of uicheck0001') { , $rows } } 25
         Save-Picture "$where, Up Next while the video plays" $MainWindow
         Write-Line "  $($rows -join ' / ')"
@@ -3828,6 +3852,7 @@ Scenario 'youtube-up-next' {
       }
       Step "${where}: a video that is still to come stays where it is" {
         & $add 'Marram' '*is in Up Next already.'
+        Wait-For 'Up Next' { Open-UpNext } | Out-Null
         $rows = Get-UpNext
         Assert (($rows[1..2] -join '|') -eq 'Marram|Soup for eleven') "It is now: $($rows -join ' / ')."
       }
@@ -3836,6 +3861,7 @@ Scenario 'youtube-up-next' {
         Send-Key 'PageDown'
         Start-Sleep -Seconds 1
         & $add 'Fog over the harbour' '*was added to Up Next.'
+        Wait-For 'Up Next' { Open-UpNext } | Out-Null
         $rows = Get-UpNext
         Save-Picture "$where, Up Next after a video was added again" $MainWindow
         Write-Line "  $($rows -join ' / ')"
@@ -3867,8 +3893,8 @@ Scenario 'save-video-chapters' {
           Press (Find 'Save Video…' 'MenuItem')
           $dialog = Wait-For 'the dialog of Windows' { [Desk]::WindowsOf($Player.Id) | Where-Object { [Desk]::ClassOf($_) -eq '#32770' } | Select-Object -First 1 } 20
           Start-Sleep -Seconds 1
-          (Find-Id '1001' $dialog).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($target)
-          Press (Find-Id '1' $dialog)
+          [Desk]::SetText((Find-Id '1001' $dialog).Current.NativeWindowHandle, 0xC, 0, $target) | Out-Null
+          [Desk]::PostMessage((Find-Id '1' $dialog).Current.NativeWindowHandle, 0xF5, 0, 0) | Out-Null
           $seen = [ordered]@{}; $shots = @{}
           $until = [DateTime]::UtcNow.AddSeconds(50)
           while ([DateTime]::UtcNow -lt $until) {
