@@ -1310,3 +1310,34 @@ pub(crate) fn media_info_track_row(track: &TrackRow) -> gtk::Box {
     row.append(&body);
     row
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{descendants_with_class, on_gtk_thread, settle_main_loop, test_application};
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_media_information_badge_is_drawn_without_an_icon_theme() {
+        on_gtk_thread(|| {
+            let parent = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .build();
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let sheet = media_info_sheet(&media_info_preview_sample(), None);
+            show_media_info_window(&parent, &state, &sheet, Rc::new(StatusToast::new()));
+            settle_main_loop(20);
+            let window = existing_companion_window(&state, CompanionWindowKind::MediaInfo).unwrap();
+            let badges = descendants_with_class(window.upcast_ref(), "okp-media-info-identity");
+            assert_eq!(badges.len(), 1);
+            let badge = &badges[0];
+            assert!(badge.is::<gtk::DrawingArea>());
+            assert_eq!((badge.width(), badge.height()), (38, 38));
+            let picture = gtk::Snapshot::new();
+            badge.parent().unwrap().snapshot_child(badge, &picture);
+            assert!(picture.to_node().is_some(), "the badge is empty");
+            close_companion_windows(&state);
+            parent.destroy();
+        });
+    }
+}
