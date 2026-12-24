@@ -33,7 +33,7 @@ pub(super) fn phone(shared: &Shared, request: &Request) -> Result<Option<String>
         signature.matches(key, &player, request)
     });
     if phone.is_some() {
-        shared.session.accept(&signature, shared.now())?;
+        shared.session.accept(&signature, || shared.now())?;
     }
     Ok(phone)
 }

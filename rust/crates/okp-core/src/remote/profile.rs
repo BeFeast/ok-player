@@ -46,7 +46,17 @@ struct Document {
 pub struct RemoteProfile {
     path: PathBuf,
     document: Mutex<Document>,
-    _lock: File,
+    _lock: ProfileLock,
+}
+
+struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A process that the player starts just now holds a copy of this file until it
+        // runs its own program. Closing ours would leave the lock with that copy.
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Debug)]
@@ -88,6 +98,7 @@ impl RemoteProfile {
             Err(TryLockError::WouldBlock) => return Err(ProfileError::InUse),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
+        let lock = ProfileLock(lock);
         let path = directory.join(FILE);
         let stored = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Document>(&bytes) {
@@ -317,6 +328,16 @@ mod tests {
             Err(ProfileError::InUse)
         ));
         drop(first);
+        assert!(RemoteProfile::open(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_process_that_starts_meanwhile_does_not_keep_the_profile_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = RemoteProfile::open(root.path()).unwrap();
+        // What such a process inherits: another handle to the same open file.
+        let _inherited = profile._lock.0.try_clone().unwrap();
+        drop(profile);
         assert!(RemoteProfile::open(root.path()).is_ok());
     }
 
