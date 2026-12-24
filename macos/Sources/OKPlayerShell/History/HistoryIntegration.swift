@@ -165,6 +165,13 @@ final class HistoryIntegration: NSObject {
         welcome.dragActive = active
     }
 
+    /// Home names the video that waits for Play, on the shelf and on the first-run card.
+    func showWaiting(_ waiting: WaitingVideo?) {
+        guard welcome.waiting != waiting else { return }
+        welcome.waiting = waiting
+        firstRun.showWaiting(waiting) { [weak welcome] in welcome?.onPlayWaiting() }
+    }
+
     func refreshWelcome() {
         welcome.refresh()
         displayWelcome()

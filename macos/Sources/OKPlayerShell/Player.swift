@@ -1018,8 +1018,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if settings.window?.isVisible == true { settings.refreshVideoSettings() }
         }
         playlist.state = client.store.playlist
-        let waiting = client.store.privateSession ? nil : client.store.playlist.waiting
-        if history.welcome.waiting != waiting { history.welcome.waiting = waiting }
+        history.showWaiting(client.store.privateSession ? nil : client.store.playlist.waiting)
         if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
         system.privateSession = client.store.privateSession
         if shouldRunSystemIntegration {

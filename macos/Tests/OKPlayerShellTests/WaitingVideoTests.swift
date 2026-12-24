@@ -61,6 +61,44 @@ final class WaitingVideoTests: XCTestCase {
     }
 
     @MainActor
+    func testTheFirstRunCardShowsTheWaitingVideoAsWell() throws {
+        _ = NSApplication.shared
+        for size in [CGSize(width: 1280, height: 720), CGSize(width: 540, height: 310),
+                     CGSize(width: 440, height: 252)] {
+            let card = WelcomeFirstRun()
+            card.frame = CGRect(origin: .zero, size: size)
+            let window = NSWindow(contentRect: card.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = card
+            card.layoutSubtreeIfNeeded()
+            XCTAssertTrue(card.waitingBar.isHidden)
+            let before = card.convert(card.openButton.bounds, from: card.openButton)
+
+            var plays = 0
+            card.showWaiting(queue().waiting) { plays += 1 }
+            card.layoutSubtreeIfNeeded()
+            XCTAssertFalse(card.waitingBar.isHidden)
+            XCTAssertEqual(window.contentLayoutRect.size, size, "the bar does not make the window wider")
+            let bar = card.convert(card.waitingBar.bounds, from: card.waitingBar)
+            XCTAssertEqual(bar.width, min(640, size.width - 48), accuracy: 1)
+            XCTAssertTrue(card.bounds.contains(bar), "\(size)")
+            XCTAssertEqual(card.mark.isHidden, size.height < 300)
+            XCTAssertTrue(card.mark.isHidden || card.bounds.contains(card.convert(card.mark.bounds, from: card.mark)), "\(size)")
+            XCTAssertFalse(bar.intersects(card.convert(card.openButton.bounds, from: card.openButton)))
+            card.waitingBar.rootView?.play()
+            XCTAssertEqual(plays, 1)
+
+            card.showWaiting(nil) {}
+            card.layoutSubtreeIfNeeded()
+            XCTAssertTrue(card.waitingBar.isHidden)
+            XCTAssertFalse(card.mark.isHidden)
+            XCTAssertEqual(card.convert(card.openButton.bounds, from: card.openButton), before)
+            XCTAssertFalse(window.isVisible)
+        }
+    }
+
+    @MainActor
     func testUpNextOffersTheWaitingVideoItself() throws {
         for after in [0, 2] {
             let chrome = BrowserChrome()

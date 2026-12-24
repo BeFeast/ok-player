@@ -28,6 +28,37 @@ func historyStateText(_ entry: HistoryEntry) -> String {
     entry.state == .finished ? "✓ Finished" : entry.stateLabel
 }
 
+/// The YouTube video of the last launch, which waits for Play.
+struct WaitingBar: View {
+    static let height: CGFloat = 44
+    let waiting: WaitingVideo
+    let play: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "play.rectangle").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("You stopped in a YouTube video").font(.system(size: 13, weight: .medium))
+                Text(waiting.title).font(.caption).foregroundStyle(.secondary).help(waiting.title)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            Text(waiting.clock).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            HistoryButton("waiting-play", action: play) {
+                Label("Play", systemImage: "play.fill").font(.system(size: 13, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .accessibilityLabel("Play \(waiting.title) from \(waiting.clock)")
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: 640)
+        .frame(height: Self.height)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+        .historyBounds("waiting")
+    }
+}
+
 struct WelcomeView: View {
     let model: ContinueWatchingModel
     let posters: HistoryPosters
@@ -45,7 +76,6 @@ struct WelcomeView: View {
     private var paper: Color { azure ? PaletteRole.surface.swiftUI : Riviera.canvas }
 
     private static let compactThumbnail = CGSize(width: 128, height: 72)
-    private static let waitingHeight: CGFloat = 56
     var body: some View {
         GeometryReader { area in
             welcome(inlineFooter: themed && area.size.width >= 800
@@ -60,7 +90,7 @@ struct WelcomeView: View {
             GeometryReader { viewport in
                 let width = max(0, viewport.size.width - 48)
                 let narrow = width < 540
-                let height = viewport.size.height - BrowserToolbar.height - (model.waiting == nil ? 0 : Self.waitingHeight)
+                let height = viewport.size.height - BrowserToolbar.height - (model.waiting == nil ? 0 : WaitingBar.height + 12)
                 let compact = height < (narrow ? 390 : 350)
                 let hero = themed && !model.showAll && !compact && !model.entries.isEmpty
                 VStack(spacing: 0) {
@@ -78,7 +108,11 @@ struct WelcomeView: View {
                     } else if let latest = model.entries.first {
                         home(latest, size: CGSize(width: viewport.size.width, height: height))
                     }
-                    if let waiting = model.waiting { waitingBar(waiting) }
+                    if let waiting = model.waiting {
+                        WaitingBar(waiting: waiting, play: model.onPlayWaiting)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 6)
+                    }
                     if !inlineFooter {
                         actions(narrow: narrow, compact: compact)
                             .padding(.horizontal, 24)
@@ -704,32 +738,6 @@ struct WelcomeView: View {
             // The two SF Symbols have different optical bounds. Give them
             // identical content boxes so the native bezels share a baseline.
             .frame(width: 112, height: 18)
-    }
-
-    private func waitingBar(_ waiting: WaitingVideo) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "play.rectangle").foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("You stopped in a YouTube video").font(.system(size: 13, weight: .medium))
-                Text(waiting.title).font(.caption).foregroundStyle(.secondary).help(waiting.title)
-            }
-            .lineLimit(1)
-            Spacer(minLength: 8)
-            Text(waiting.clock).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            HistoryButton("waiting-play", action: model.onPlayWaiting) {
-                Label("Play", systemImage: "play.fill").font(.system(size: 13, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .accessibilityLabel("Play \(waiting.title) from \(waiting.clock)")
-        }
-        .padding(.horizontal, 12)
-        .frame(maxWidth: 640)
-        .frame(height: Self.waitingHeight - 12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
-        .historyBounds("waiting")
-        .padding(.horizontal, 24)
-        .padding(.vertical, 6)
     }
 
     private func actions(narrow: Bool, compact: Bool) -> some View {
