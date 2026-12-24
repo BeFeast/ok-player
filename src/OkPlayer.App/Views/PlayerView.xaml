@@ -703,7 +703,7 @@
                         <!-- actions + drop zone -->
                         <Grid Margin="0,26,0,0" ColumnDefinitions="Auto,*" ColumnSpacing="14">
                             <StackPanel Grid.Column="0" Spacing="9" VerticalAlignment="Center">
-                                <Button Click="OnWelcomeOpenClick" AutomationProperties.Name="Open file" Style="{StaticResource AccentButtonStyle}"
+                                <Button x:Name="HomeOpenButton" Click="OnWelcomeOpenClick" AutomationProperties.Name="Open file" Style="{StaticResource AccentButtonStyle}"
                                         CornerRadius="7" Padding="20,11" BorderThickness="0">
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <FontIcon Glyph="&#xE8B7;" FontSize="15" />

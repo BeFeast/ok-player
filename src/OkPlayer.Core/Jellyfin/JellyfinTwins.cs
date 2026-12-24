@@ -45,6 +45,8 @@ public static partial class JellyfinTwins
         if (film is { Series.Length: > 0, Season: { } season, Episode: { } episode })
         {
             int at = After(words, film.Series);
+            if (at == 0 && TrailingYear().Replace(film.Series, "") is { Length: > 0 } series) // "Doctor Who (2005)"
+                at = After(words, series);
             if (at > 0 && at < words.Count && IsYear(words[at]))
                 at++;
             return at > 0 && at < words.Count && Episode().Match(words[at]) is { Success: true } number
@@ -108,6 +110,9 @@ public static partial class JellyfinTwins
     private static char Plain(char letter) => PlainLetters.GetValueOrDefault(letter, letter);
 
     private static bool IsYear(string word) => word.Length == 4 && word.All(char.IsAsciiDigit) && word[..2] is "19" or "20";
+
+    [GeneratedRegex(@"\s*\((19|20)[0-9]{2}\)\s*$", RegexOptions.CultureInvariant)]
+    private static partial Regex TrailingYear();
 
     [GeneratedRegex(@"^s?([0-9]{1,4})[ex]([0-9]{1,4})$", RegexOptions.CultureInvariant)]
     private static partial Regex Episode();

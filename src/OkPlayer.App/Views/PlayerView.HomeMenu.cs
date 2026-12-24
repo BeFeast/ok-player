@@ -136,7 +136,7 @@ public sealed partial class PlayerView
         if (card is null)
         {
             WelcomeCard.UpdateLayout();
-            FirstRunOpenButton.Focus(FocusState.Programmatic);
+            (WelcomeVariationA.Visibility == Visibility.Visible ? HomeOpenButton : FirstRunOpenButton).Focus(FocusState.Programmatic);
         }
         else if (overflow && !MoreRecentsLink.Flyout.IsOpen)
             MoreRecentsLink.Focus(FocusState.Programmatic);

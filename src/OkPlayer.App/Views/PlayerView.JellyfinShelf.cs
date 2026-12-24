@@ -35,6 +35,7 @@ public sealed partial class PlayerView
         if (CurrentPage == PlayerPage.Home && !_homeOpen)
         {
             _homeOpen = true;
+            _jellyfinCardPosters?.Retry();
             _jellyfinShelf.Open(locals);
         }
         else

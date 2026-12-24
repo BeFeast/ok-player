@@ -21,6 +21,9 @@ public sealed record JellyfinPlayback(string Stream, string Title, double Start)
     /// it.</summary>
     public bool FromPlaylist { get; init; }
 
+    /// <summary>Which title of the server it is, when it comes from a saved playlist.</summary>
+    public Guid? SavedItem { get; init; }
+
     /// <summary>A song of the server. Its location opens again and again too.</summary>
     public bool Song => IsSong(Stream);
 

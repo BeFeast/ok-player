@@ -29,7 +29,7 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
     public void Remember(PlaylistToPlay playlist)
     {
         foreach (var item in playlist.Items.Where(item => JellyfinPlayback.IsStream(item.Path)))
-            Remember(new JellyfinPlayback(item.Path, item.Title, 0) { FromPlaylist = true });
+            Remember(new JellyfinPlayback(item.Path, item.Title, 0) { FromPlaylist = true, SavedItem = item.Jellyfin });
     }
 
     /// <summary>These songs are about to be in the music queue.</summary>
@@ -46,7 +46,9 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
 
     /// <summary>Whether this location is that film, whatever its edition.</summary>
     public bool Is(string? location, JellyfinVideo film) =>
-        location is not null && _titles.TryGetValue(location, out var playback) && playback.Video?.Id == film.Id;
+        location is not null && _titles.TryGetValue(location, out var playback)
+        && (playback.Video?.Id == film.Id
+            || (playback.SavedItem is { } item && Guid.TryParse(film.Id, out var id) && id == item));
 
     /// <summary>The film page of a location the player opened. Nothing is asked about any other location.</summary>
     public Task<FilmPage?> ReadAsync(string location, CancellationToken cancel) =>

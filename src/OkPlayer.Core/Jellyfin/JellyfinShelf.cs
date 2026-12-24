@@ -15,8 +15,7 @@ public sealed class JellyfinShelf : IDisposable
 
     private readonly JellyfinService _service;
     private readonly Func<bool> _saved, _isPrivate;
-    private IReadOnlyList<JellyfinVideo> _latest = []; // as the server listed them
-    private IReadOnlyList<JellyfinVideo> _films = [];  // as they are shown
+    private IReadOnlyList<JellyfinVideo> _films = []; // as the server listed them
     private IReadOnlyList<LocalFilm> _locals = [];
     private string _message = Asking;
     private bool _open;   // Home is in front
@@ -35,7 +34,8 @@ public sealed class JellyfinShelf : IDisposable
     /// <summary>The row has its place on Home.</summary>
     public bool Shown { get; private set; }
 
-    /// <summary>In the order of the server, without those that are there as a local card.</summary>
+    /// <summary>What the row shows: in the order of the server and without those that are there as a local card, as it
+    /// was when Home was opened.</summary>
     public IReadOnlyList<JellyfinVideo> Films { get; private set; } = [];
 
     /// <summary>What to say in place of the films, or null when there are some.</summary>
@@ -50,7 +50,7 @@ public sealed class JellyfinShelf : IDisposable
     public void Open(IReadOnlyList<LocalFilm> locals)
     {
         _open = true;
-        (_locals, _films) = (locals, _latest);
+        _locals = locals;
         Films = JellyfinTwins.Without(_films, _locals);
         bool mayHave = !_isPrivate() && (_service.User is not null || _saved());
         Shown = mayHave && (Films.Count > 0 || !(_empty || _films.Count > 0));
@@ -137,9 +137,8 @@ public sealed class JellyfinShelf : IDisposable
             var films = await ListAsync();
             if (turn != _turn)
                 return;
-            _latest = films;
             _empty = films.Count == 0;
-            Show(_open && Films.Count > 0 ? Keep(films) : films, Nothing);
+            Show(films, Nothing);
         }
         catch (OperationCanceledException)
         {
@@ -181,26 +180,25 @@ public sealed class JellyfinShelf : IDisposable
     }
 
     /// <summary>The viewer may be about to click: films that are shown stay where they are, with their new place in the
-    /// film, and new ones come after them. The next time Home is opened, the order is that of the server.</summary>
-    private IReadOnlyList<JellyfinVideo> Keep(IReadOnlyList<JellyfinVideo> films)
+    /// film, and new ones come after them. The next time Home is opened, the row is put in order.</summary>
+    private IReadOnlyList<JellyfinVideo> Keep(IReadOnlyList<JellyfinVideo> wanted)
     {
-        var fresh = films.ToDictionary(film => film.Id);
-        List<JellyfinVideo> kept = [.. _films.Select(film => fresh.GetValueOrDefault(film.Id, film))];
-        var known = kept.Select(film => film.Id).ToHashSet();
-        kept.AddRange(films.Where(film => !known.Contains(film.Id)));
-        return kept;
+        var fresh = _films.ToDictionary(film => film.Id);
+        var shown = Films.Select(film => film.Id).ToHashSet();
+        return [.. Films.Select(film => fresh.GetValueOrDefault(film.Id, film)), .. wanted.Where(film => !shown.Contains(film.Id))];
     }
 
     private void Empty(string message)
     {
-        _latest = [];
+        Films = [];
         Show([], message);
     }
 
     private void Show(IReadOnlyList<JellyfinVideo> films, string message)
     {
         (_films, _message) = (films, message);
-        Films = JellyfinTwins.Without(_films, _locals);
+        var wanted = JellyfinTwins.Without(_films, _locals);
+        Films = _open && Films.Count > 0 ? Keep(wanted) : wanted;
         Changed?.Invoke();
     }
 }

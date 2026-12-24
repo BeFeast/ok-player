@@ -43,6 +43,15 @@ public sealed class JellyfinTwinsTests
         Assert.Equal(same, JellyfinTwins.Same(Pilot, new LocalFilm(path, null, 1380)));
 
     [Fact]
+    public void A_show_that_was_made_again_has_its_year_in_the_name_only_on_the_server()
+    {
+        var episode = Pilot with { Series = "Doctor Who (2005)", Season = 5, Episode = 1 };
+        Assert.True(JellyfinTwins.Same(episode, new LocalFilm("/tv/Doctor.Who.S05E01.mkv", null, 1380)));
+        Assert.True(JellyfinTwins.Same(episode, new LocalFilm("/tv/Doctor.Who.2005.S05E01.mkv", null, 1380)));
+        Assert.False(JellyfinTwins.Same(episode, new LocalFilm("/tv/Doctor.Strange.S05E01.mkv", null, 1380)));
+    }
+
+    [Fact]
     public void Accents_and_apostrophes_do_not_make_two_films()
     {
         var amelie = new JellyfinVideo("d", "Am\u00E9lie", "Movie");

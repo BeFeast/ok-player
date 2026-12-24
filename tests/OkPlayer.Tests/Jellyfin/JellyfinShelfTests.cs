@@ -1,4 +1,5 @@
 using OkPlayer.Core.Jellyfin;
+using OkPlayer.Core.Playlists;
 using static OkPlayer.Tests.Jellyfin.FakeJellyfin;
 
 namespace OkPlayer.Tests.Jellyfin;
@@ -144,7 +145,11 @@ public sealed class JellyfinShelfTests : IDisposable
         await OpenAsync(twin);
         Assert.Equal(["b"], Ids);
         _shelf.LocalsChanged([Local]);
-        Assert.Equal(["a", "b"], Ids);
+        Assert.Equal(["b", "a"], Ids); // after the one that is shown
+        _shelf.LocalsChanged([twin]);
+        Assert.Equal(["b", "a"], Ids); // nothing goes from under the pointer
+        await OpenAsync(twin);
+        Assert.Equal(["b"], Ids);
 
         Resume("a");
         await OpenAsync(Local);
@@ -246,5 +251,10 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.True(titles.Is(FakeJellyfin.Stream, film with { Position = 0 }));
         Assert.False(titles.Is(FakeJellyfin.Stream, film with { Id = "other" }));
         Assert.False(titles.Is(null, film));
+
+        var item = Guid.NewGuid();
+        titles.Remember(new PlaylistToPlay("Evening", [new PlaylistItem("okpjellyfin://p1/Jellyfin.mkv", "Night", item)], 0, null, null));
+        Assert.True(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film with { Id = item.ToString("N") })); // as the core writes it
+        Assert.False(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film));
     }
 }
