@@ -65,7 +65,6 @@
 # grep-only test by habit, not a defence against an author who wants one merged.
 #
 # Format: <path relative to the repository root>::<test function name>
-rust/crates/okp-core/tests/isolated_xvfb_session.rs::main_window_fit_session_has_one_multiscreen_manager_and_two_supervisors
 rust/crates/okp-linux-gtk/src/tests.rs::renderer_environment_is_selected_before_gtk_initialization
 rust/crates/okp-linux-gtk/src/tests.rs::file_association_launches_present_before_media_delivery
 rust/crates/okp-linux-gtk/src/tests.rs::initial_fit_waits_for_the_current_monitor_but_not_optional_bounds
