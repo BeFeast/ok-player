@@ -74,18 +74,10 @@ public static partial class JellyfinTwins
     {
         var words = new List<string>();
         var word = new StringBuilder();
-        try
-        {
-            text = text.Normalize(NormalizationForm.FormD);
-        }
-        catch (ArgumentException)
-        {
-            // Windows allows file names that are not valid Unicode.
-        }
         foreach (char c in text)
         {
             if (char.IsLetterOrDigit(c))
-                word.Append(char.ToLowerInvariant(c));
+                word.Append(Plain(char.ToLowerInvariant(c)));
             else if (c is not ('\'' or '\u2019') && char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark)
                 End();
         }
@@ -99,6 +91,21 @@ public static partial class JellyfinTwins
             word.Clear();
         }
     }
+
+    // string.Normalize does nothing here: the app runs without the culture data (InvariantGlobalization).
+    private static readonly string[] Accented =
+    [
+        "a\u00E0\u00E1\u00E2\u00E3\u00E4\u00E5\u0101\u0103\u0105", "c\u00E7\u0107\u010D", "d\u010F\u0111",
+        "e\u00E8\u00E9\u00EA\u00EB\u0113\u0117\u0119\u011B", "g\u011F", "i\u00EC\u00ED\u00EE\u00EF\u012B\u0131",
+        "l\u0142", "n\u00F1\u0144\u0148", "o\u00F2\u00F3\u00F4\u00F5\u00F6\u00F8\u014D\u0151", "r\u0159",
+        "s\u015B\u015F\u0161", "t\u0165", "u\u00F9\u00FA\u00FB\u00FC\u016B\u016F\u0171", "y\u00FD\u00FF",
+        "z\u017A\u017C\u017E",
+    ];
+
+    private static readonly Dictionary<char, char> PlainLetters =
+        Accented.SelectMany(letters => letters[1..].Select(letter => (letter, letters[0]))).ToDictionary(pair => pair.letter, pair => pair.Item2);
+
+    private static char Plain(char letter) => PlainLetters.GetValueOrDefault(letter, letter);
 
     private static bool IsYear(string word) => word.Length == 4 && word.All(char.IsAsciiDigit) && word[..2] is "19" or "20";
 
