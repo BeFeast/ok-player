@@ -5,6 +5,7 @@ use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
 mod first_minutes;
+mod home_scroll;
 mod karaoke;
 mod resting_pointer;
 mod seek_hover_storyboard;

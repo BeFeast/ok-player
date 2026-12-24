@@ -253,6 +253,19 @@ impl EmptySurface {
         state: &Rc<RefCell<PlayerState>>,
         status_toast: Rc<StatusToast>,
     ) {
+        let on_screen = self.page.get() == IdlePage::Welcome && self.welcome_host.is_mapped();
+        self.refresh_pages(parent, state, status_toast, on_screen);
+    }
+
+    /// `hold_home` says that Home is being looked at: it changes in place. Otherwise a Home
+    /// with other content starts at its top.
+    pub(crate) fn refresh_pages(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: Rc<StatusToast>,
+        hold_home: bool,
+    ) {
         let mut welcome_model = {
             let state = state.borrow();
             state.history.welcome_shelf(WELCOME_ITEM_LIMIT)
@@ -270,16 +283,7 @@ impl EmptySurface {
         if lead_changed || self.model.borrow().as_ref() != Some(&welcome_model) {
             *self.lead_active.borrow_mut() = lead_active;
             *self.model.borrow_mut() = Some(welcome_model.clone());
-            let page = welcome_page(
-                self.clone(),
-                parent,
-                Rc::clone(state),
-                Rc::clone(&status_toast),
-                &welcome_model,
-            );
-            self.welcome_scrolled.set(false);
-            replace_box_child(&self.welcome_host, &page);
-            self.render_home_movies();
+            self.show_home_content(parent, state, &status_toast, &welcome_model, hold_home);
         }
         self.private_session.set(state.borrow().private_session);
         self.sync_shell_chrome();
@@ -303,6 +307,42 @@ impl EmptySurface {
         if self.page.get() == IdlePage::Youtube {
             self.youtube.refresh_if_changed();
         }
+    }
+
+    fn show_home_content(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+        model: &WelcomeShelf,
+        hold: bool,
+    ) {
+        let page = self.home_page.borrow().clone();
+        if let (WelcomeShelf::Items(items), Some(page)) =
+            (model, page.filter(|page| hold && page.fits(parent)))
+        {
+            page.update(self, parent, state, status_toast, items);
+            return;
+        }
+        let content = welcome_content(self, parent, state, status_toast, model);
+        // Between the start page and Home nothing is shared, but the view on screen still
+        // does not scroll by itself.
+        let viewport = self
+            .welcome_host
+            .first_child()
+            .filter(|_| hold)
+            .and_downcast::<gtk::ScrolledWindow>()
+            .and_then(|scroller| scroller.child())
+            .and_downcast::<gtk::Viewport>();
+        if let Some(viewport) = viewport {
+            viewport.set_child(Some(&content));
+        } else {
+            let scroller = welcome_scroller(self);
+            scroller.set_child(Some(&content));
+            self.welcome_scrolled.set(false);
+            replace_box_child(&self.welcome_host, &scroller);
+        }
+        self.render_home_movies();
     }
 
     pub(crate) fn show_history(
@@ -817,49 +857,46 @@ impl EmptySurface {
     }
 }
 
-fn welcome_page(
-    surface: EmptySurface,
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-    model: &WelcomeShelf,
-) -> gtk::ScrolledWindow {
+fn welcome_scroller(surface: &EmptySurface) -> gtk::ScrolledWindow {
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-idle-scroller");
     scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroller.set_hexpand(true);
     scroller.set_vexpand(true);
-    {
-        let surface = surface.clone();
-        scroller
-            .vadjustment()
-            .connect_value_changed(move |adjustment| {
-                surface.set_page_scrolled(IdlePage::Welcome, adjustment.value() > 0.5);
-            });
-    }
+    let surface = surface.clone();
+    scroller
+        .vadjustment()
+        .connect_value_changed(move |adjustment| {
+            surface.set_page_scrolled(IdlePage::Welcome, adjustment.value() > 0.5);
+        });
+    scroller
+}
 
+fn welcome_content(
+    surface: &EmptySurface,
+    parent: &gtk::ApplicationWindow,
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &Rc<StatusToast>,
+    model: &WelcomeShelf,
+) -> gtk::Box {
     *surface.home_movies_host.borrow_mut() = None;
     *surface.home_jellyfin_lead_host.borrow_mut() = None;
+    *surface.home_page.borrow_mut() = None;
     match model {
-        WelcomeShelf::Empty => {
-            scroller.set_child(Some(&crate::home_view::start_page(
-                surface.clone(),
-                parent,
-                Rc::clone(&state),
-                Rc::clone(&status_toast),
-            )));
-        }
+        WelcomeShelf::Empty => crate::home_view::start_page(
+            surface.clone(),
+            parent,
+            Rc::clone(state),
+            Rc::clone(status_toast),
+        ),
         WelcomeShelf::Items(items) => {
-            scroller.set_child(Some(&crate::home_view::home_page(
-                surface.clone(),
-                parent,
-                Rc::clone(&state),
-                Rc::clone(&status_toast),
-                items,
-            )));
+            let page = crate::home_view::HomePage::new(surface, parent, state, status_toast, items);
+            let content = page.widget().clone();
+            *surface.home_movies_host.borrow_mut() = Some(page.movies_host().clone());
+            *surface.home_page.borrow_mut() = Some(Rc::new(page));
+            content
         }
     }
-    scroller
 }
 
 pub(crate) fn home_hero_action_label(state_kind: HistoryStateKind) -> &'static str {
