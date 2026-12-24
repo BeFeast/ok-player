@@ -4,8 +4,6 @@
 //! The shells only measure the window and apply these numbers, so every platform shares
 //! the same proportions and the rules can be tested without a display.
 
-use std::ops::Range;
-
 /// Narrowest Chapters / Up Next drawer.
 pub const SIDE_PANEL_MIN_WIDTH: i32 = 316;
 
@@ -41,21 +39,6 @@ pub const MUSIC_CARD_MIN_WIDTH: i32 = 172;
 pub fn music_grid_columns(pane_width: i32, pad: i32, gap: i32) -> i32 {
     let usable = pane_width - 2 * pad + gap;
     (usable / (MUSIC_CARD_MIN_WIDTH + gap)).clamp(2, 4)
-}
-
-/// Columns for the four start tiles in `available` pixels: all four in a row when they fit
-/// at `min_tile` each, otherwise two rows of two. Three and an orphan reads as a mistake.
-pub fn start_tile_columns(available: i32, min_tile: i32, spacing: u32) -> u32 {
-    let four = 4 * min_tile + 3 * spacing as i32;
-    if available >= four { 4 } else { 2 }
-}
-
-/// Width of each large start tile: the row's share of `available`, kept between 200 and
-/// 300 pixels in a row of four and up to 380 in rows of two.
-pub fn start_tile_width(available: i32, columns: u32, spacing: u32) -> i32 {
-    let columns = columns.max(1) as i32;
-    let share = (available - (columns - 1) * spacing as i32) / columns;
-    share.clamp(200, if columns >= 4 { 300 } else { 380 })
 }
 
 /// How the Now Playing page arranges the artwork and the text.
@@ -95,11 +78,6 @@ pub fn now_playing_layout(content_width: i32, content_height: i32) -> NowPlaying
             .clamp(120, 420),
         upcoming_rows: 0,
     }
-}
-
-/// The history items the Home shelf shows below the hero, which already shows item 0.
-pub fn home_history_shelf(total: usize, limit: usize) -> Range<usize> {
-    1.min(total)..total.min(1 + limit)
 }
 
 /// Whether a GTK `gtk-decoration-layout` value asks the application to draw any of the
@@ -610,18 +588,6 @@ mod tests {
     }
 
     #[test]
-    fn start_tiles_never_leave_one_alone_on_a_row() {
-        for available in 0..3000 {
-            let columns = start_tile_columns(available, 220, 14);
-            assert!(columns == 4 || columns == 2, "{columns} at {available}");
-        }
-        assert_eq!(start_tile_columns(1604, 220, 14), 4);
-        assert_eq!(start_tile_columns(848, 220, 14), 2);
-        assert_eq!(start_tile_columns(921, 220, 14), 2);
-        assert_eq!(start_tile_columns(922, 220, 14), 4);
-    }
-
-    #[test]
     fn a_wide_still_is_read_from_its_upper_third_and_a_tall_one_is_not_stretched() {
         // 1232 x 380 band, 16:9 still: scaled 693 px tall, 313 px cropped away. A centred
         // crop would drop 156 px off the top; the focal crop drops a quarter of the excess.
@@ -672,23 +638,6 @@ mod tests {
         assert_eq!(sentence_case("YouTube"), "YouTube");
         assert_eq!(sentence_case("· 3"), "· 3");
         assert_eq!(sentence_case(""), "");
-    }
-
-    #[test]
-    fn start_tiles_take_their_share_of_a_wide_page_within_bounds() {
-        assert_eq!(start_tile_width(1604, 4, 14), 300);
-        assert_eq!(start_tile_width(1000, 4, 14), 239);
-        assert_eq!(start_tile_width(848, 2, 14), 380);
-        assert_eq!(start_tile_width(420, 2, 14), 203);
-        assert_eq!(start_tile_width(100, 2, 14), 200);
-    }
-
-    #[test]
-    fn the_home_shelf_never_repeats_the_hero() {
-        assert!(home_history_shelf(0, 6).is_empty());
-        assert!(home_history_shelf(1, 6).is_empty());
-        assert_eq!(home_history_shelf(2, 6), 1..2);
-        assert_eq!(home_history_shelf(40, 6), 1..7);
     }
 
     #[test]
