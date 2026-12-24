@@ -248,7 +248,10 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
         });
         state.lane_opening = true;
         state.queue_resume.page_opens(true);
-        if let Some(Err(error)) = state.mpv.as_ref().map(|mpv| mpv.set_paused(false)) {
+        // Play of the one that waits. Any other opens as media does: see `play_chosen_media`.
+        let waits = state.queue_resume.waits_for_play(&row);
+        let mpv = state.mpv.as_ref().filter(|_| waits);
+        if let Some(Err(error)) = mpv.map(|mpv| mpv.set_paused(false)) {
             eprintln!("Could not end the pause: {error}");
         }
     }
@@ -270,6 +273,10 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
         && let PlaylistItem::Url(url) = &row
     {
         arm_replay_cache_candidate(state, okp_core::url_start::url_identity(url));
+    }
+    let waited = state.borrow().queue_resume.waits_for_play(&row);
+    if loads && !waited {
+        play_chosen_media(state);
     }
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
@@ -672,9 +679,12 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
         let row = current_row(&state, &PlaylistItem::Url(url.to_owned()));
         row.and_then(|row| state.queue_resume.place_of(&row).map(|place| (row, place)))
     };
-    let Some((row, place)) = found else {
+    let Some((row, mut place)) = found else {
         return false;
     };
+    if chosen && is_video(&row) {
+        place = public_place(&mut state.borrow_mut(), &row).unwrap_or(place);
+    }
     // It has played and broke off. Its place reaches the engine only once the stream is found.
     if is_page(url) {
         open_page(state, row, place, chosen);
@@ -682,6 +692,59 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
     }
     load_restored(state, &row, place);
     true
+}
+
+/// The place Retry opens `row` at when History was not told of what played: from before the
+/// private session it was watched in, or none after it left History. `None`: the one it reached.
+fn public_place(state: &mut PlayerState, row: &PlaylistItem) -> Option<f64> {
+    let source = history_source(row);
+    if state.private_session || !state.history.is_source_suppressed(&source) {
+        return None;
+    }
+    // It is the viewer's own open now. A longer queue may hold more of the private session.
+    if state.playlist.list().len() == 1 {
+        state.playlist.new_queue_opened(false);
+    }
+    let resumes = state.settings.resume_enabled();
+    let place = state.history.restore_for_open(&source, false, resumes);
+    Some(place.resume_from.unwrap_or(0.0))
+}
+
+/// The source History knows a row by.
+fn history_source(row: &PlaylistItem) -> PlaylistItem {
+    match row {
+        PlaylistItem::Url(url) => PlaylistItem::Url(okp_core::url_start::url_identity(url)),
+        PlaylistItem::Local(_) => row.clone(),
+    }
+}
+
+/// The video under a song, or the one that is about to come back from there, when History is not
+/// told of it. Its return is no new open of the viewer's.
+pub(crate) fn kept_out_video(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
+    let row = queue.list().current().filter(|row| is_video(row))?;
+    Some(history_source(row)).filter(|source| state.history.is_source_suppressed(source))
+}
+
+/// What was removed from History, or all of it, held the video under a song: it stays out until
+/// the viewer opens it anew. `looked_up`: its place in History, where it still was to go.
+fn forget_parked_video(state: &mut PlayerState, looked_up: Option<f64>) {
+    let Some(parked) = state.lanes.parked_mut() else {
+        return;
+    };
+    let Some(row) = parked.queue.list().current().filter(|row| is_video(row)) else {
+        return;
+    };
+    state.history.suppress_source(&history_source(row));
+    if looked_up == Some(parked.position) {
+        parked.position = 0.0;
+    }
+}
+
+/// The place History has for the video under a song.
+pub(crate) fn parked_video_in_history(state: &PlayerState) -> Option<f64> {
+    let row = state.lanes.parked()?.queue.list().current()?;
+    let source = Some(history_source(row)).filter(is_video)?;
+    state.history.resume_position_for_source(&source)
 }
 
 /// The client gave `streams` for the rows it was `asked` for. The title that waited loads
@@ -787,8 +850,8 @@ pub(crate) fn save_queue_for_next_start(
     let position = if source.as_ref().is_some_and(is_video) {
         // Until the seek to its place is asked for, the engine is at the start.
         match state.pending_resume {
+            _ if plays_live_page(state) => Some(0.0),
             Some(pending) => Some(pending.target.seconds),
-            None if plays_live_page(state) => Some(0.0),
             None => position,
         }
     } else {
@@ -810,15 +873,35 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     forget_queues(state, |queue| {
         queue.is_reading() || okp_core::queue_resume::contains_source(queue.list(), source)
     });
-    if current_history_source(state).is_some_and(|front| same_row(&front, source)) {
+    if current_history_source(state).is_some_and(|front| same_video(&front, source)) {
         forget_place_to_open_at(state);
+        forget_waiting_front(state);
+    }
+    let parked = state.lanes.parked();
+    let parked = parked.and_then(|parked| parked.queue.list().current());
+    if parked.is_some_and(|row| is_video(row) && same_video(row, source)) {
+        forget_parked_video(state, None);
+        forget_waiting_parked(state);
     }
 }
 
 /// The history was cleared. A title that only waits starts at its beginning: its place was part
 /// of the history. One that is loaded stays where it is on screen.
-pub(crate) fn forget_places(state: &mut PlayerState) {
+/// `looked_up` is what [`parked_video_in_history`] said before.
+pub(crate) fn forget_places(state: &mut PlayerState, looked_up: Option<f64>) {
     forget_place_to_open_at(state);
+    forget_waiting_front(state);
+    forget_parked_video(state, looked_up);
+    forget_waiting_parked(state);
+}
+
+/// The same video, whichever address it was opened by.
+fn same_video(row: &PlaylistItem, source: &PlaylistItem) -> bool {
+    let alone = okp_core::playlist::Playlist::from_items(vec![row.clone()], None, false);
+    same_row(row, source) || okp_core::queue_resume::contains_source(&alone, source)
+}
+
+fn forget_waiting_front(state: &mut PlayerState) {
     if title_waits(state)
         && let Some(row) = current_history_source(state)
     {
@@ -828,6 +911,9 @@ pub(crate) fn forget_places(state: &mut PlayerState) {
             state.queue_resume.restoring(row, 0.0);
         }
     }
+}
+
+fn forget_waiting_parked(state: &mut PlayerState) {
     if parked_title_waits(state)
         && let Some(parked) = state.lanes.parked_mut()
     {

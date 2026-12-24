@@ -1400,7 +1400,8 @@ public sealed partial class PlayerView : UserControl
     /// media. Surfaced on the OSC overflow menu, the right-click menu, and the X key.</summary>
     private void CloseFile()
     {
-        bool waits = _queueReturn.Front is not null; // nothing is loaded, but its queue is there to be closed
+        // Nothing is loaded, but its queue is there to be closed. So is that of media that did not open or broke off.
+        bool waits = _queueReturn.Front is not null || (_currentPath is not null && !MediaActive);
         _queueReturn.Leave(parks: false);
         Choose(); // also when nothing is open yet: a playlist may still be on its way
         if (!Vm.HasMedia && !waits)

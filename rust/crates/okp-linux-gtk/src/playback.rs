@@ -1078,6 +1078,7 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
 /// opens it again, as on macOS (#1042).
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
     let playing = current_history_source(state);
+    let under_a_song = crate::queue_resume::parked_video_in_history(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
     let posters = url_posters(state);
     posters.history_cleared();
@@ -1085,7 +1086,7 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
         thumbnails::clear_local_posters(cache_dir);
     }
     crate::queue_resume::forget_queues(state, |_| true);
-    crate::queue_resume::forget_places(state);
+    crate::queue_resume::forget_places(state, under_a_song);
     // The places in Jellyfin films are part of the history (#1584).
     let films = crate::queue_resume::open_films(state);
     let library = state.library.upgrade();

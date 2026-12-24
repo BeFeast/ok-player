@@ -255,8 +255,13 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     };
     let (lane, position, paused) = (incoming.lane, incoming.position, incoming.paused);
     let title = incoming.title;
+    let kept_out = crate::queue_resume::kept_out_video(&state.borrow(), &incoming.queue);
     state.borrow_mut().playlist = incoming.queue;
-    if open_current(state, position) {
+    let opened = open_current(state, position);
+    if let Some(video) = kept_out {
+        state.borrow_mut().history.suppress_source(&video);
+    }
+    if opened {
         set_paused(state, paused);
         log_lane(state, "swap");
         return true;
