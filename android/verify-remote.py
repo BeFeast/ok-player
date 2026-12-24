@@ -150,11 +150,10 @@ class Emulator:
                  "-n", f"{APP}/.MainActivity")
 
     def player(self):
-        """The app's player and its decoders, by their threads and as Android counts them."""
+        """The threads of the app's player and of its decoders. They end with them, unlike the few
+        that Media3 and Android keep for the next one."""
         pid = self.run("shell", "pidof", APP).strip()
-        threads = re.findall(r"ExoPlayer:\S+|\S*[Cc]odec\S*", self.run("shell", "ps", "-T", "-p", pid))
-        counted = re.findall(rf"Pid: {pid}\b", self.run("shell", "dumpsys", "media.resource_manager"))
-        return sorted({*threads, *counted})
+        return sorted(set(re.findall(r"ExoPlayer:(?!Frame)\S+|MediaCodec_loop", self.run("shell", "ps", "-T", "-p", pid))))
 
     def why_awake(self):
         lines = (self.run("shell", "dumpsys", "power") + self.run("shell", "dumpsys", "window")).splitlines()
@@ -444,6 +443,13 @@ def with_a_copy_that_fails(phone, emulator, server, film):
           f"by one encoded film ({server.film.asked}, {server.film.encodes})")
     check(phone.ask("/v1/state")[1]["position"] < 60, "and not from another place")
     emulator.step("seeTheVideo", name="5-encoded-instead").done()
+    server.film.broken = True
+    phone.command("seek", 90)
+    phone.wait("an encoded film that the server lost ends with a message", lambda s: s["status"] == "error" and s["message"], 90)
+    server.film.broken = False
+    emulator.step("tryAgain").done()
+    state = phone.wait("Try again plays", lambda s: s["status"] == "playing" and s["position"] > 0, 60)
+    check(89 <= state["position"] < 105, f"from where it was going too (at {state['position']:.1f})")
     phone.command("stop")
     server.film = good
     emulator.step("closeTheApp").done()
