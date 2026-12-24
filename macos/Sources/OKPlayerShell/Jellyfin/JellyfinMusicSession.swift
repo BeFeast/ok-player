@@ -90,9 +90,6 @@ final class JellyfinMusicSession {
     var canReturn = false
     var level: Double = 100
     @ObservationIgnored var updateVolume: ((Double) -> Void)?
-    var codec: String?
-    var prepared: Int?
-    @ObservationIgnored var silent = false
     @ObservationIgnored var suspendPlayer: () -> MusicPrimaryPause = { .idle }
     @ObservationIgnored var schedulePauseTimeout: (@escaping () -> Void) -> Void = { timeout in
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { timeout() }
@@ -137,9 +134,7 @@ final class JellyfinMusicSession {
         root = nil
         error = nil
         requestedNext = nil
-        prepared = nil
         position = 0
-        codec = nil
         paused = false
         if hadPlayer {
             decoder.stop { [weak self, epoch = generation] in
@@ -199,18 +194,16 @@ final class JellyfinMusicSession {
                 // hide the transport or close Up Next between two songs.
                 generation &+= 1
                 requestedNext = nil
-                prepared = nil
                 editedQueue = nil
                 parkedTrack = nil
                 position = 0
                 paused = false
-                codec = nil
                 root = grid
                 playing = queue
                 awaitingPlayback = !library.privateSession
                 level = volume()
                 track = first
-                decoder.open(stream, index: index, count: queue.entries.count, silent: silent, volume: level)
+                decoder.open(stream, index: index, count: queue.entries.count, silent: false, volume: level)
                 poll(library)
                 library.albumAppeared(page.node)
             }
@@ -352,8 +345,6 @@ final class JellyfinMusicSession {
         }
         if let time = state.position, time.isFinite, time >= 0 { position = time }
         paused = state.paused
-        codec = state.codec
-        prepared = state.prepared
         return true
     }
 
@@ -417,12 +408,6 @@ extension JellyfinLibrary {
     var musicCanReturn: Bool { musicSession.canReturn }
     var musicLoading: Bool { musicSession.loading }
     var musicError: String? { musicSession.error }
-    var musicCodec: String? { musicSession.codec }
-    var musicPreparedIndex: Int? { musicSession.prepared }
-    var silentMusic: Bool {
-        get { musicSession.silent }
-        set { musicSession.silent = newValue }
-    }
 
     func finishAlbumPage(_ page: JellyfinDirectory) { musicSession.ready(page, library: self) }
 

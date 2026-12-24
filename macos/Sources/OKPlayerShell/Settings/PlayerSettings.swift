@@ -674,12 +674,4 @@ extension PlayerApp {
     @objc func showAudioSettings() {
         settings.show(page: .audio, rememberFrame: verification == nil && !smoke)
     }
-
-    func makeSettingsContextMenu(in menu: NSMenu = NSMenu()) -> NSMenu {
-        if menu.numberOfItems > 0 { menu.addItem(.separator()) }
-        let item = NSMenuItem.playerCommand("open-settings", title: "Settings…", keyEquivalent: nil)
-        item.target = self
-        menu.addItem(item)
-        return menu
-    }
 }

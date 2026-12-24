@@ -220,13 +220,6 @@ final class ChaptersPane: NSView {
         errorBanner.isHidden = errorMessage == nil
     }
 
-    func beginRename(at time: Double) {
-        editingBookmarkTime = time
-        if let row = bookmarkRows.first(where: { abs($0.row.time - time) < 0.01 }) {
-            row.beginEditing()
-        }
-    }
-
     func commitRename(at time: Double, title: String) {
         editingBookmarkTime = nil
         dispatch?(.chapters(action: .renameBookmark(time: time, title: title)))

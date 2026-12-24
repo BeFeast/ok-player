@@ -861,24 +861,6 @@ public partial class PlayerViewModel : ObservableObject
 
     public void SetSpeed(double speed) => Set("speed", speed);
 
-    public void CycleSpeed()
-    {
-        double[] steps = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 };
-        int i = System.Array.FindIndex(steps, s => s >= Speed - 0.001);
-        double next = i < 0 ? steps[^1] : steps[(i + 1) % steps.Length]; // above-table speed -> top step, not slowest
-        SetSpeed(next);
-        ToastRequested?.Invoke($"{next:0.00}{Glyph(0x00D7)}");
-    }
-
-    public void TakeScreenshot()
-    {
-        if (_engine is not { } e)
-            return;
-        // "video" mode grabs the decoded frame directly — no render dependency, so it can't stall.
-        try { e.CommandAsync("screenshot", "video"); } catch (MpvException) { return; }
-        ToastRequested?.Invoke("Screenshot saved");
-    }
-
     public void SetSubtitleOff() => Set("sid", "no");
     public void SelectSubtitle(TrackInfo track) => Set("sid", track.Id.ToString(CultureInfo.InvariantCulture));
 
