@@ -1199,8 +1199,13 @@ impl PendingQueue {
 }
 
 fn read_claim(claim: tempfile::TempPath) -> io::Result<Option<ResumeQueue>> {
-    let Some((file, meta)) = open_regular(&claim)? else {
-        return Ok(None);
+    let (file, meta) = match open_regular(&claim) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return Ok(None),
+        // On Windows a rename that is under way follows the file to its new name: another launch has
+        // taken the claim from this one.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
     if meta.len() > MAX_BYTES as u64 {
         return Ok(None);
