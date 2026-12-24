@@ -187,6 +187,7 @@ public sealed partial class PlayerView : UserControl
         Video.ScreenshotForClipboard += (_, ok) => DispatcherQueue.TryEnqueue(() => OnClipboardFrameReady(ok));
         Video.SubtitleAdded += (_, ok) => DispatcherQueue.TryEnqueue(() => OnSubtitleAdded(ok));
         HistorySurface.OpenRequested += OnHistoryOpenRequested;
+        HistorySurface.PlayNextRequested += row => QueueNext(row.Path, row.Title);
         HistorySurface.CloseRequested += (_, _) => CloseHistory();
         HistorySurface.SettingsRequested += (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.ToastRequested += (_, msg) => ShowToast(msg);

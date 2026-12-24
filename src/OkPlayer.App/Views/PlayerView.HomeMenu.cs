@@ -66,6 +66,9 @@ public sealed partial class PlayerView
             case HomeMenuAction.PlayFromStart:
                 OpenFromHome(card.Path, fromStart: true);
                 break;
+            case HomeMenuAction.PlayNext:
+                QueueNext(card.Path, card.Title);
+                break;
             case HomeMenuAction.SaveVideo:
                 SaveVideo(new VideoToSave(card.Path, card.Title, Live: false));
                 break;
@@ -77,6 +80,26 @@ public sealed partial class PlayerView
                 RemoveFromHome(card.Path);
                 break;
         }
+    }
+
+    /// <summary>"Play Next" on Home and in History: what plays goes on.</summary>
+    private void QueueNext(string path, string title)
+    {
+        Playlist? front = MediaActive && _currentPath is { } current
+            ? _playlist ?? new Playlist(new[] { current }, current, sort: false) { Repeat = _repeat, Shuffle = _shuffle } : null;
+        var insertion = NextInsertion.Insert(_lanes, front, path, title);
+        if (insertion.Outcome == NextInsertionOutcome.Queued)
+        {
+            if (IsYouTube(path))
+                _playlistTitles[path] = title; // Up Next has no other name for it
+            if (!insertion.Waits)
+            {
+                if (_playlist is null) // its folder was still being listed: the queue is what the viewer has chosen
+                    _privateQueues.Listed(_playlist = front!);
+                RebuildUpNext();
+            }
+        }
+        ShowToast(insertion.Message);
     }
 
     /// <summary>Forget it. The file stays, and when it plays, it plays on.</summary>
