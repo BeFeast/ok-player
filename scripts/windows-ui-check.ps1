@@ -2076,7 +2076,7 @@ Scenario 'music-header' {
         Assert ($rows -eq ($look.Size -eq 200 ? 2 : 1)) "The search and 'Music folders' are in $rows row(s)."
       }
       Step "${where}: each tab lists its own" {
-        foreach ($one in @('Artists', 'The Harbor Trio*'), @('Folders', 'Evening Tide*'), @('Albums', 'Evening Tide*')) {
+        foreach ($one in @('Artists', 'The Harbor Trio*'), @('Folders', 'Music\Evening Tide*'), @('Albums', 'Evening Tide*')) {
           & $choose $one[0]
           Find $one[1] 'ListItem' $window | Out-Null
           Save-Picture "$where, $($one[0])" $window
@@ -2090,6 +2090,7 @@ Scenario 'music-header' {
         Assert ($order[1] -eq 'Music folders') "After the search comes '$($order[1])'."
       }
       Step "${where}: the search filters the list" {
+        & $choose 'Albums'
         (& $tab 'Albums').SetFocus()
         Send-Key 'Tab'
         Send-Text 'zzz'
