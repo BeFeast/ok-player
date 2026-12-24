@@ -74,9 +74,37 @@ pub(crate) fn launch_path_arg(arg: std::ffi::OsString, cwd: Option<&Path>) -> Pa
     if path.is_relative()
         && let Some(cwd) = cwd
     {
-        return cwd.join(path);
+        return without_parent_steps(cwd.join(path));
     }
-    path
+    without_parent_steps(path)
+}
+
+/// The same file named without `..`. A queue whose files are named with it is not kept for the
+/// next start, and its History entries are not those of the same files opened elsewhere.
+fn without_parent_steps(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let parts: Vec<_> = path.components().collect();
+    let Some(last) = parts.iter().rposition(|part| *part == Component::ParentDir) else {
+        return path;
+    };
+    let (steps, rest) = parts.split_at(last + 1);
+    let Ok(real) = steps.iter().collect::<PathBuf>().canonicalize() else {
+        return path;
+    };
+    let mut plain = PathBuf::new();
+    for part in steps {
+        if *part == Component::ParentDir {
+            plain.pop();
+        } else {
+            plain.push(part);
+        }
+    }
+    // After a symbolic link `..` leads elsewhere than the text says.
+    if !plain.canonicalize().is_ok_and(|plain| plain == real) {
+        plain = real;
+    }
+    plain.extend(rest);
+    plain
 }
 
 pub(crate) fn add_launch_path_arg(launch: &mut LaunchArgs, path: PathBuf) {

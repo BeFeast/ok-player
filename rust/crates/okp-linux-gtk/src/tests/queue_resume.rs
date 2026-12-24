@@ -120,7 +120,7 @@ impl Run {
     /// What the window does when it closes, without the window.
     fn stop(self) {
         save_current_progress(&self.state);
-        if let Some(worker) = save_queue_for_next_start(&self.state) {
+        if let Some(worker) = save_queue_for_next_start(&self.state, LIMIT) {
             worker.join().unwrap();
         }
         let _ = self.state.borrow_mut().history.finish();
@@ -211,7 +211,8 @@ fn a_new_start_brings_back_the_edited_queue_paused_and_play_goes_on_from_there()
         assert!(run.playback().paused, "it played on its own");
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(run.position(), place);
+    // libmpv reports the place it was asked for until the sound is ready.
+    assert!((run.position() - place).abs() < 0.05);
     assert!(run.state.borrow().history.awaiting_play());
     assert!(!folder.document().exists(), "one quit, one start");
 
@@ -333,6 +334,111 @@ fn closed_private_and_forgotten_media_do_not_come_back() {
         assert!(!folder.document().exists(), "{way}");
         folder.start().stays_empty();
     }
+}
+
+/// The window handles the end of the item before it looks at the engine again.
+#[test]
+fn a_restored_item_that_ends_at_once_leads_to_the_next_one() {
+    for played in [true, false] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        run.until_loaded();
+        assert!(run.state.borrow().history.awaiting_play());
+        if played {
+            set_playback_paused(&run.state, false);
+            let deadline = Instant::now() + LIMIT;
+            while run.playback().paused {
+                assert!(Instant::now() < deadline, "Play never reached the engine");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(current_item_ended(&run.state, None, None, Some(120.0)));
+        assert_eq!(
+            run.state.borrow().current_file.as_deref(),
+            Some(folder.files[2].as_path())
+        );
+        assert_eq!(run.playback().paused, !played);
+        assert!(!run.state.borrow().history.awaiting_play());
+    }
+}
+
+#[test]
+fn a_queue_still_coming_back_goes_with_the_history() {
+    type Forget = fn(&Run, &Folder);
+    let ways: [Forget; 2] = [
+        |run, _| {
+            clear_history_state(&mut run.state.borrow_mut()).unwrap();
+        },
+        |run, folder| forget_source(&mut run.state.borrow_mut(), &folder.item(1)),
+    ];
+    for forget in ways {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        forget(&run, &folder);
+        run.stays_empty();
+        run.stop();
+        assert!(!folder.document().exists());
+    }
+}
+
+#[test]
+fn a_folder_opened_in_a_private_session_over_an_album_does_not_come_back() {
+    let folder = Folder::new();
+    let films = folder.root.path().join("films");
+    fs::create_dir(&films).unwrap();
+    tone(&films.join("private.wav"), 120);
+    let run = folder.start();
+    assert!(crate::music_lane::start_lane(
+        &run.state,
+        MediaLane::Music,
+        vec![folder.item(0)],
+        0,
+        0.0
+    ));
+    run.until_loaded();
+    set_private_session(&mut run.state.borrow_mut(), true);
+    assert!(open_selected_local_paths(
+        &run.state,
+        vec![films.clone()],
+        ""
+    ));
+    assert!(run.state.borrow().playlist.is_opening());
+    set_private_session(&mut run.state.borrow_mut(), false);
+    run.until("the folder opens", |run| {
+        run.state.borrow().current_file.as_deref() == Some(films.join("private.wav").as_path())
+    });
+    run.until_loaded();
+    assert!(!crate::music_lane::music_is_loaded(&run.state));
+    run.stop();
+    assert!(!folder.document().exists());
+}
+
+#[test]
+fn a_file_named_from_the_folder_above_comes_back() {
+    let folder = Folder::new();
+    let songs = folder.root.path().join("config");
+    let named = launch_path_arg("../media/track-1.wav".into(), Some(&songs));
+    assert_eq!(named, folder.files[1]);
+    let run = Run::start(folder.root.path(), &[&named]);
+    run.until_loaded();
+    run.stop();
+    assert!(folder.document().exists());
+}
+
+#[test]
+fn a_step_up_from_a_linked_folder_names_the_file_the_system_opens() {
+    let folder = Folder::new();
+    let root = folder.root.path();
+    fs::create_dir_all(root.join("disk/films")).unwrap();
+    fs::write(root.join("disk/film.mkv"), b"media").unwrap();
+    std::os::unix::fs::symlink(root.join("disk/films"), root.join("link")).unwrap();
+    let named = launch_path_arg("../film.mkv".into(), Some(&root.join("link")));
+    assert_eq!(named, root.canonicalize().unwrap().join("disk/film.mkv"));
+    // What cannot be resolved stays as it was typed.
+    let missing = launch_path_arg("gone/../film.mkv".into(), Some(root));
+    assert_eq!(missing, root.join("gone/../film.mkv"));
 }
 
 #[test]

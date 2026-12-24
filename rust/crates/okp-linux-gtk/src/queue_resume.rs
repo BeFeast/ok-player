@@ -83,9 +83,10 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
 }
 
 /// The window closes: hand the queue in front to a thread that writes it, or drop what an
-/// earlier start left.
+/// earlier start left. Nothing is written once `grace` has passed.
 pub(crate) fn save_queue_for_next_start(
     state: &Rc<RefCell<PlayerState>>,
+    grace: Duration,
 ) -> Option<std::thread::JoinHandle<()>> {
     let mut state = state.borrow_mut();
     let state = &mut *state;
@@ -105,9 +106,7 @@ pub(crate) fn save_queue_for_next_start(
         private_session: state.private_session,
         resume_enabled: state.settings.resume_enabled(),
     };
-    state
-        .queue_resume
-        .quit(&front, crate::save_video::SHUTDOWN_GRACE)
+    state.queue_resume.quit(&front, grace)
 }
 
 /// The viewer removed `source` from History: a queue that holds it is not kept.
@@ -117,8 +116,10 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     });
 }
 
-/// Keep the queues of both lanes that match away from the next start.
+/// Something was removed from History: keep the queues of both lanes that match away from the
+/// next start. What a queue that is still coming back holds is not known yet, so it is dropped.
 pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPlaylist) -> bool) {
+    state.queue_resume.discard_unread();
     if forgets(&state.playlist) {
         state.playlist.keep_from_next_start();
     }

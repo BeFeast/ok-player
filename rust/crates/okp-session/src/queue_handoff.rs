@@ -92,6 +92,12 @@ impl ShellQueueResume {
         self.opening_at = None;
     }
 
+    /// History was cleared or something was removed from it. A queue that is
+    /// still being read may hold it, so that queue does not come back.
+    pub fn discard_unread(&mut self) {
+        self.pending = None;
+    }
+
     /// The saved queue, once, when it was read and the player is ready. The
     /// caller loads its current item paused, or drops the queue.
     pub fn take(&mut self) -> Option<ResumeQueue> {
@@ -313,10 +319,14 @@ mod tests {
             .unwrap();
         assert!(profile.saved());
 
-        let mut shell = profile.started(false, false, true);
-        shell.cancel();
-        assert!(shell.quit(&idle, crate::WAIT_LIMIT).is_none());
-        assert!(!profile.saved());
+        for forget in [ShellQueueResume::cancel, ShellQueueResume::discard_unread] {
+            profile.quit(&profile.queue(), |_| {});
+            let mut shell = profile.started(false, false, true);
+            forget(&mut shell);
+            assert!(shell.take().is_none());
+            assert!(shell.quit(&idle, crate::WAIT_LIMIT).is_none());
+            assert!(!profile.saved());
+        }
     }
 
     #[test]

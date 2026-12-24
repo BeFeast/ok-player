@@ -557,9 +557,16 @@ impl SessionPlaylist {
         self.guest_open |= self.is_opening();
     }
 
+    /// Whether the private session was switched while the open that is about to
+    /// load was being read. The shell asks before it loads: the load can park
+    /// this playlist, and the new queue then starts in another one.
+    pub fn take_open_across_private(&mut self) -> bool {
+        std::mem::take(&mut self.guest_open)
+    }
+
     /// A shell that opens the media itself replaced the queue with a new one.
     pub fn new_queue_opened(&mut self, private: bool) {
-        let across = std::mem::take(&mut self.guest_open);
+        let across = self.take_open_across_private();
         self.set_guest(private || across);
     }
 

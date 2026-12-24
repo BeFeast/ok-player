@@ -690,6 +690,8 @@ pub(crate) fn settle_playlist(state: &Rc<RefCell<PlayerState>>) -> Option<&'stat
 /// Carry out an open the session playlist planned: load its item the way the shell loads any
 /// source, then tell the playlist how it went so that the cursor moves only when it loaded.
 pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) -> bool {
+    let new_media = open.opens_new_queue();
+    let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
     let loaded = if open.replays_current() {
         restart_current_file(state)
     } else {
@@ -698,7 +700,6 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         load_playlist_item(state, open.item().clone(), !open.is_automatic())
     };
     let subtitles = open.subtitles().to_vec();
-    let new_media = open.opens_new_queue();
     {
         let mut state = state.borrow_mut();
         let outcome = if loaded {
@@ -708,7 +709,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         };
         state.playlist.opened(open, outcome);
         if new_media && loaded {
-            let private = state.private_session;
+            let private = state.private_session || across_private;
             state.playlist.new_queue_opened(private);
         }
         let state = &mut *state;
@@ -1670,12 +1671,27 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
 /// or drop open, or the current file's folder, is being read, the decision waits for the read
 /// (#1031), and [`poll_playlist`] carries it out when it lands.
 pub(crate) fn advance_playlist_on_eof(state: &Rc<RefCell<PlayerState>>) -> bool {
-    // A restored item that ends before anyone pressed Play leads to nothing.
-    if state.borrow().history.awaiting_play() {
-        return false;
-    }
     state.borrow_mut().playlist.end_of_file();
     poll_playlist(state).played
+}
+
+/// The engine played the current item to its end. Returns whether something follows it.
+pub(crate) fn current_item_ended(
+    state: &Rc<RefCell<PlayerState>>,
+    entry: Option<i64>,
+    path: Option<&str>,
+    duration: Option<f64>,
+) -> bool {
+    if state.borrow().playlist.list().repeat() != RepeatMode::One {
+        // Play and the end of a restored item can both come between two polls, and only a poll
+        // tells the history that it plays. One that ended while still paused, a song moved to
+        // its end, leaves the history alone.
+        if state.borrow().history.awaiting_play() {
+            refresh_history(state);
+        }
+        finish_current_progress(state, entry, path, duration);
+    }
+    advance_playlist_on_eof(state)
 }
 
 pub(crate) fn move_playlist_item(state: &Rc<RefCell<PlayerState>>, from: usize, to: usize) -> bool {

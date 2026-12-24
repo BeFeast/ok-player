@@ -6,9 +6,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="$(realpath "${1:-$ROOT/rust/target/debug/okp-linux-gtk}")"
 WORK="$(mktemp -d)"
-trap 'rm -rf -- "$WORK"' EXIT
+# The player gives the write of the queue a second and a half. A busy disk of a build machine
+# can need longer for one flush, so the profile is in memory where that is possible.
+CONFIG="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"
+trap 'rm -rf -- "$WORK" "$CONFIG"' EXIT
 
-mkdir -p "$WORK/media" "$WORK/config/ok-player" "$WORK/state" "$WORK/cache"
+mkdir -p "$WORK/media" "$CONFIG/ok-player" "$WORK/state" "$WORK/cache"
 for name in a b c; do
   ffmpeg -hide_banner -loglevel error -f lavfi -i 'color=c=blue:s=320x180:r=24:d=120' \
     -c:v libx264 -preset ultrafast -pix_fmt yuv420p "$WORK/media/$name.mkv"
@@ -16,15 +19,16 @@ done
 
 if ! env LIBGL_ALWAYS_SOFTWARE=1 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   xvfb-run -a --server-args='-screen 0 1280x900x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$WORK" <<'SMOKE'
+  dbus-run-session -- bash -s -- "$BINARY" "$WORK" "$CONFIG" <<'SMOKE'
 set -euo pipefail
 BINARY="$1"
 WORK="$2"
+CONFIG="$3"
 export GDK_BACKEND=x11 GDK_DEBUG=no-portals GSK_RENDERER=cairo GTK_A11Y=none
 export OKP_SKIP_UPDATE_CHECK=1 OKP_SKIP_OPEN_INSTALLER=1 OKP_SKIP_DEB_SELF_INSTALL=1
 export OKP_DEBUG_PLAYLIST_SMOKE=1
-export XDG_CONFIG_HOME="$WORK/config" XDG_STATE_HOME="$WORK/state" XDG_CACHE_HOME="$WORK/cache"
-SAVED="$WORK/config/ok-player/queue-resume.json"
+export XDG_CONFIG_HOME="$CONFIG" XDG_STATE_HOME="$WORK/state" XDG_CACHE_HOME="$WORK/cache"
+SAVED="$CONFIG/ok-player/queue-resume.json"
 app_pid=""
 APP_LOG=""
 stop() {
