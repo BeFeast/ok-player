@@ -82,10 +82,12 @@ public sealed partial class PlayerView
         {
             if (_history.Private || _viewUnloaded)
                 return;
-            string poster = Path.Combine(folder, PosterHash(entry.Path) + ".jpg");
-            if (!await _youTubePosters.SaveAsync(entry.Path, poster) || _history.Get(entry.Path) is null)
-                continue; // no picture now, or the entry was removed meanwhile
+            string poster = Path.Combine(folder, PosterFiles.NameFor(entry.Path) + ".jpg");
+            if (!await _youTubePosters.SaveAsync(entry.Path, poster))
+                continue; // no picture now
             _history.SetPoster(entry.Path, poster);
+            if (_history.Get(entry.Path) is null)
+                continue; // the entry was removed meanwhile, and the picture with it
             // Home may have listed its items again while the picture came.
             DispatcherQueue.TryEnqueue(() =>
                 (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
@@ -102,6 +104,7 @@ public sealed partial class PlayerView
         _opens.CancelLookup();
         _navigation.Closed();
         _currentPath = null;
+        _history.Closed();
         _loading = false;
         ApplyMediaPresence();
     }

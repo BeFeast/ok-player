@@ -47,7 +47,7 @@ public sealed class JellyfinSessionFile : IJellyfinSessionStore
             var file = new FileInfo(_path);
             if (!file.Exists || file.LinkTarget is not null || file.Length > MaxBytes)
                 return null;
-            plain = _protector.Unprotect(File.ReadAllBytes(_path));
+            plain = _protector.Unprotect(ReadFile());
             var session = JsonSerializer.Deserialize(plain, JellyfinContract.Default.JellyfinSavedSession);
             return session is { IsValid: true } ? session : null;
         }
@@ -58,6 +58,19 @@ public sealed class JellyfinSessionFile : IJellyfinSessionStore
         finally
         {
             CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    /// <summary>A virus scanner may hold the file for a moment. That must not look like being signed out.</summary>
+    private byte[] ReadFile()
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return File.ReadAllBytes(_path); }
+            catch (Exception e) when (attempt < ViewerFile.Retries && e is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(30);
+            }
         }
     }
 

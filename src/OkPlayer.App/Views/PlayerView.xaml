@@ -582,8 +582,8 @@
                         </Button>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <Ellipse Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
-                        <TextBlock Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        <Ellipse x:Name="RecordingDot" Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
+                        <TextBlock x:Name="RecordingText" Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                     </StackPanel>
                     <Button Grid.Column="2" Click="OnSettingsClick" Background="Transparent" BorderThickness="0" Padding="6"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="Settings">

@@ -85,7 +85,7 @@ public class HistoryServiceTests : IDisposable
         Assert.Equal(800, h.Get("https://youtu.be/abcdefghijk")?.Position);
         Assert.Single(h.Recents(10));
         Assert.DoesNotContain("SECRET", File.ReadAllText(_path));
-        Assert.True(h.Remove("https://youtu.be/abcdefghijk"));
+        Assert.Equal(HistoryEditResult.Done, h.Remove("https://youtu.be/abcdefghijk"));
         Assert.Empty(New().All());
     }
 
@@ -404,14 +404,14 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void Remove_DropsRecord_ReturnsTrue_FiresChanged_AndPersists()
+    public void Remove_DropsRecord_SaysDone_FiresChanged_AndPersists()
     {
         var h = New();
         h.Record(Movie, 10, 100);
         int changed = 0;
         h.Changed += () => changed++;
 
-        Assert.True(h.Remove(Movie));
+        Assert.Equal(HistoryEditResult.Done, h.Remove(Movie));
         Assert.Null(h.Get(Movie));
         Assert.Equal(1, changed);
 
@@ -434,14 +434,14 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void Remove_AbsentOrEmptyPath_ReturnsFalse_AndDoesNotFireChanged()
+    public void Remove_AbsentOrEmptyPath_SaysUnchanged_AndDoesNotFireChanged()
     {
         var h = New();
         int changed = 0;
         h.Changed += () => changed++;
 
-        Assert.False(h.Remove(Movie)); // never recorded
-        Assert.False(h.Remove(""));
+        Assert.Equal(HistoryEditResult.Unchanged, h.Remove(Movie)); // never recorded
+        Assert.Equal(HistoryEditResult.Unchanged, h.Remove(""));
         Assert.Equal(0, changed);
     }
 
@@ -534,7 +534,7 @@ public class HistoryServiceTests : IDisposable
         h.Record(Movie, 700, 5000);
         h.AlsoKnownAs([(Movie, Linked)]);
 
-        Assert.True(h.Remove(Movie));
+        Assert.Equal(HistoryEditResult.Done, h.Remove(Movie));
         Assert.Null(h.Get(Movie));
     }
 }

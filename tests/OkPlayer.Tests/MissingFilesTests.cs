@@ -377,7 +377,7 @@ public sealed class HistoryMissingTests : IDisposable
         h.Record(Old, 10, 600);
         h.Record(second, 10, 600);
         SetMissing(Old, second);
-        Assert.True(h.Remove(Old));
+        Assert.Equal(HistoryEditResult.Done, h.Remove(Old));
         Assert.Equal(second, New().All().Single().Path);
     }
 

@@ -23,6 +23,22 @@ public readonly record struct HistoryRowState(HistoryStateKind Kind, double Perc
 /// the bucket table and the master "when" strings) exactly.</summary>
 public static class HistoryFormat
 {
+    /// <summary>How long history is kept, for "Everything you've opened · …" and "End of history · …". The words of
+    /// the shared core (<c>retention_summary</c>).</summary>
+    /// <param name="days">The setting; 0 keeps everything.</param>
+    public static string RetentionLabel(int days) => days <= 0 ? "kept forever" : $"keeping last {days} day{(days == 1 ? "" : "s")}";
+
+    /// <summary>Whether what plays is written down, for the foot of Home and History.</summary>
+    public static string RecordingLabel(bool isPrivate) => isPrivate ? "Private mode" : "Recording history";
+
+    /// <summary>Why a bookmark or a chapter was not added, in the words of the shared core.</summary>
+    /// <param name="mark">"bookmark" or "chapter".</param>
+    /// <returns>Null when there is no such reason, as for a stream or for a mark that is there already.</returns>
+    public static string? NotAddedLabel(bool isPrivate, bool removed, string mark) =>
+        isPrivate ? $"Private session — {mark} not saved"
+        : removed ? $"Removed from history — reopen the file to save {mark}s"
+        : null;
+
     /// <summary>Bucket a file by its last-opened day relative to <paramref name="nowLocal"/>:
     /// same day → Today, one day back → Yesterday, 2–6 days → EarlierThisWeek (a rolling week, not the
     /// calendar week), 7+ → Earlier. A future timestamp (clock skew) folds into Today.</summary>
