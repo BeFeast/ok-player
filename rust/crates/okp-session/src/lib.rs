@@ -12,7 +12,7 @@
 //! The session decides; a shell only renders what it reports.
 //!
 //! Without the default `engine` feature there is no session and no libmpv, only
-//! [`save_video`] and its downloader.
+//! [`save_video`] with its downloader, and [`karaoke`].
 
 // The fake yt-dlp and FFmpeg of the unit tests are shell scripts, so those tests are
 // `cfg(unix)` and leave some test-only helpers without a caller elsewhere.
@@ -30,6 +30,7 @@ pub(crate) const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_sec
 
 #[cfg(feature = "engine")]
 pub mod advanced_settings;
+pub mod answer;
 #[cfg(feature = "engine")]
 pub mod audio_settings;
 #[cfg(feature = "engine")]
@@ -50,7 +51,6 @@ mod engine;
 pub mod history;
 #[cfg(feature = "engine")]
 pub mod integration;
-#[cfg(feature = "engine")]
 pub mod karaoke;
 #[cfg(feature = "engine")]
 mod local_handoff;
@@ -110,7 +110,6 @@ pub mod url_resolve;
 pub mod video;
 #[cfg(feature = "engine")]
 pub mod window;
-#[cfg(feature = "engine")]
 pub mod wire_path;
 #[cfg(feature = "engine")]
 pub mod youtube_access;

@@ -666,7 +666,7 @@ fn drain_events(
                                 .collect(),
                         });
                     }
-                    if is_audio_graph_failure(&message) {
+                    if okp_core::playback_failure::is_audio_graph_failure(&message) {
                         lifecycle.push(MpvEvent::AudioGraphFailed {
                             message: message.clone(),
                         });
@@ -964,15 +964,6 @@ fn monotonic_absolute_ns() -> u64 {
         .unwrap_or_default()
         .saturating_mul(1_000_000_000)
         .saturating_add(u64::try_from(timestamp.tv_nsec).unwrap_or_default())
-}
-
-/// A log line saying a filter graph could not be built: FFmpeg's parser reports a filter the
-/// engine's FFmpeg lacks, and mpv reports the graph it gave up on.
-fn is_audio_graph_failure(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("no such filter")
-        || message.contains("parsing the filter graph failed")
-        || message.contains("lavfi-complex")
 }
 
 /// libmpv's `MPV_LOG_LEVEL_WARN`; larger numbers are less severe.
@@ -1488,17 +1479,6 @@ mod tests {
         diagnostics.core_idle = true;
         assert!(CacheTrace::new(&state, &diagnostics).changed(&filled));
         assert!(playing.changed(&refill));
-    }
-
-    #[test]
-    fn audio_graph_failures_are_recognised_from_the_engine_log() {
-        assert!(is_audio_graph_failure("ffmpeg: No such filter: 'amix'"));
-        assert!(is_audio_graph_failure(
-            "lavfi: parsing the filter graph failed"
-        ));
-        assert!(!is_audio_graph_failure(
-            "ffmpeg/audio: mp3float: Header missing"
-        ));
     }
 
     fn log_event(text: &CString) -> (ffi::mpv_event_log_message, ffi::mpv_event) {

@@ -32,6 +32,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), KaraokeFailure> {
 
 pub(super) fn send(
     media: &Path,
+    ffmpeg: Option<&Path>,
     cancel: &AtomicBool,
     progress: &dyn Fn(KaraokeProgress),
     post: impl Fn(&Path) -> Result<KaraokeResponse, KaraokeFailure>,
@@ -43,7 +44,9 @@ pub(super) fn send(
         _ => return post(media),
     };
     let size = media.metadata().map_err(|_| ENCODE_FAILED)?.len();
-    let encoder = discover_ffmpeg(&Default::default());
+    let encoder = ffmpeg
+        .map(Path::to_owned)
+        .or_else(|| discover_ffmpeg(&Default::default()));
     // Preserve native uploads on installations without FFmpeg. Only an explicit
     // 413 permits a second POST. A timeout may already have created a job.
     let retry = size < COMPACT_AT || encoder.is_none();

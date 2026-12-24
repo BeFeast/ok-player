@@ -60,11 +60,13 @@ public sealed partial class HistoryView : UserControl
         _history.Changed += OnHistoryChanged;
         _history.AvailabilityChanged += OnAvailabilityChanged;
         App.Settings.Changed += OnSettingsChanged; // how long history is kept
+        App.Karaoke.FinishedChanged += MarkKaraoke;
         Unloaded += (_, _) => // shared instance outlives the view
         {
             _history.Changed -= OnHistoryChanged;
             _history.AvailabilityChanged -= OnAvailabilityChanged;
             App.Settings.Changed -= OnSettingsChanged;
+            App.Karaoke.FinishedChanged -= MarkKaraoke;
         };
     }
 
@@ -190,6 +192,7 @@ public sealed partial class HistoryView : UserControl
             _sawItems = true;
         Rebuild();
         _history.CheckFiles();
+        MarkKaraoke();
     }
 
     /// <summary>Rebuild the visible groups/state for the current query without re-reading history.</summary>

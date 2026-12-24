@@ -131,7 +131,7 @@ public sealed partial class PlayerView : UserControl
     public event EventHandler<(int Width, int Height)>? FitToVideoRequested;
     /// <summary>Open the Settings window. The host owns the single SettingsWindow instance.</summary>
     public event EventHandler? SettingsRequested;
-    /// <summary>Open Settings where the Scribe server is set.</summary>
+    /// <summary>Open Settings where the Scribe server and the karaoke service are set.</summary>
     public event EventHandler? ScribeSettingsRequested;
     /// <summary>Custom caption buttons (the native min/max/close are hidden so they can auto-hide over video).
     /// The host owns the AppWindow/presenter that actually minimizes, maximizes/restores, and closes.</summary>
@@ -212,6 +212,7 @@ public sealed partial class PlayerView : UserControl
         };
         ApplyCaptionPalette(false); // start on the light welcome shell
         WireLyrics();
+        WireKaraoke();
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
         _history.Cleared += OnHistoryCleared;
@@ -279,6 +280,7 @@ public sealed partial class PlayerView : UserControl
         ClosePlaylists();
         _clipDialog?.Stop();
         CloseSaveVideo();
+        CloseKaraoke();
         CloseInFocus();
 
         FinishQueueSave();
@@ -1362,6 +1364,7 @@ public sealed partial class PlayerView : UserControl
         _jellyfinQueue.Cancel();
         _chosenOpens++;
         SaveProgress();          // persist the outgoing file's position before we unload it
+        App.Karaoke.Leave();     // before the engine is told
         _jellyfin?.StopWatching();
         if (_panelOpen)
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
@@ -1789,6 +1792,7 @@ public sealed partial class PlayerView : UserControl
         _history.Private = PrivateModeToggle.IsChecked;
         _queueResume.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
+        _ = App.Karaoke.SetPrivateAsync(_history.Private);
         _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
@@ -2154,7 +2158,7 @@ public sealed partial class PlayerView : UserControl
 
     private void OnAudioTrackClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { DataContext: TrackInfo track })
+        if (sender is FrameworkElement { DataContext: TrackInfo track } && !LeavesTrackToKaraoke())
             Vm.SelectAudio(track);
         AudioFlyout.Hide();
         RevealChrome();
@@ -2798,6 +2802,7 @@ public sealed partial class PlayerView : UserControl
         try
         {
             SaveProgress();        // persist the outgoing file's position before we replace it
+            App.Karaoke.Leave();   // before the engine is told
             _opens.Begin();        // from here on, events of the outgoing file that still wait are stale
             if (youTube is null)
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
@@ -2847,6 +2852,7 @@ public sealed partial class PlayerView : UserControl
                                                             // (so a manual speed change doesn't carry over)
             ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges.All); // default sub size/position (Settings -> Subtitles)
             ApplyAudioDefaults();    // loudness normalization (Settings -> Audio)
+            ForgetKaraokeTrack();
             ApplyRememberedTracks(); // reselect the remembered sub/audio track (mpv honours sid/aid as the file loads)
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
             LoadUserChapters();    // feed the file's user-added chapters in (merge with the file's own)

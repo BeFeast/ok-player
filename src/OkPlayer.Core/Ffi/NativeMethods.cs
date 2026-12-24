@@ -194,6 +194,18 @@ internal static partial class NativeMethods
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial void okp_save_video_free(nint save);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial KaraokeHandle okp_karaoke_new(byte* directory, byte* cacheDirectory, byte* ffmpeg);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_karaoke_request(KaraokeHandle karaoke, byte* request, byte* tracks);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_karaoke_free(nint karaoke);
 }
 
 internal enum OkpCommandKind

@@ -109,3 +109,15 @@ internal sealed class SaveVideoHandle : SafeHandleZeroOrMinusOneIsInvalid
         return true;
     }
 }
+
+/// <summary>Owns an <c>OkpKaraoke*</c>. A call in progress keeps it alive.</summary>
+internal sealed class KaraokeHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public KaraokeHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_karaoke_free(handle);
+        return true;
+    }
+}
