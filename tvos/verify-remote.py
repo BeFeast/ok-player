@@ -98,7 +98,7 @@ class Server:
         with self.lock:
             if key != self.key:
                 self.stop()
-                self.key = key
+                self.key, self.out = key, None
             path = lambda n: self.out / f"{n}.{ext}"
             if number < 0 and self.out and path(-1).exists():
                 return path(-1).read_bytes()
