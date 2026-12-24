@@ -330,6 +330,15 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(expected.Accent, brushes["AccentButtonBackground"]);
         Assert.Equal(expected.Accent, brushes["SelectorBarItemPillFill"]);
         Assert.Equal(expected.Accent, brushes["ListViewItemSelectionIndicatorBrush"]);
+        Assert.Equal(expected.Accent, brushes["ToggleButtonBackgroundChecked"]);
+        Assert.Equal(expected.Accent, brushes["SliderTrackValueFill"]);
+        Assert.Equal(expected.Accent, brushes["SliderThumbBackground"]);
+        Assert.Equal(expected.Accent, brushes["ProgressBarForeground"]);
+        Assert.Equal(expected.Accent, brushes["ProgressRingForegroundThemeBrush"]);
+        Assert.Equal(expected.Accent, brushes["ComboBoxItemPillFillBrush"]);
+        Assert.Equal(expected.Accent, brushes["TextControlSelectionHighlightColor"]);
+        Assert.Equal(expected.OnAccent, brushes["ToggleButtonForegroundChecked"]);
+        Assert.Equal(expected.Link, brushes["HyperlinkButtonForeground"]);
         Assert.Equal(expected.OnAccent, brushes["TextOnAccentFillColorPrimaryBrush"]);
         Assert.Equal(expected.OnAccent, brushes["ToggleSwitchKnobFillOn"]);
         Assert.Equal(expected.OnAccent, brushes["CheckBoxCheckGlyphForegroundChecked"]);

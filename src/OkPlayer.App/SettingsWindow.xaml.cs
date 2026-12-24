@@ -34,6 +34,7 @@ public sealed partial class SettingsWindow : Window
 
     // Reads the live Windows personalization accent so the "System accent" card can preview the real colour.
     private readonly Windows.UI.ViewManagement.UISettings _ui = new();
+    private Microsoft.UI.System.ThemeSettings? _themeSettings;
 
     /// <summary>Opens Settings on <paramref name="initialPanel"/> (by display name, e.g. "Subtitles"), or on
     /// About when null/unknown — About is the default landing page. The name argument is the deep-link seam:
@@ -849,7 +850,7 @@ public sealed partial class SettingsWindow : Window
     {
         ClearShortcutConflicts();
         Brush error = Res("OkErrorBrush", new SolidColorBrush(Color.FromArgb(0xFF, 0xB4, 0x23, 0x18)));
-        Brush tint = new SolidColorBrush((Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark
+        Brush tint = new SolidColorBrush(IsDark
             ? Color.FromArgb(0x18, 0xFF, 0x6B, 0x5E)
             : Color.FromArgb(0x0F, 0xB4, 0x23, 0x18));
         foreach (ShortcutEditorRow row in _shortcutRows.Where(row => row.Action == left || row.Action == right))
@@ -1477,7 +1478,7 @@ public sealed partial class SettingsWindow : Window
         // The selected "pill" must lift off the track in both themes: a light card on light Mica, a
         // translucent-white pill on dark (the system card fill is too faint there). Pair it with the
         // theme-aware accent text so the label stays readable (the light-theme accent text is too dark on dark).
-        bool dark = b.ActualTheme == ElementTheme.Dark;
+        bool dark = IsDark;
         b.Background = selected
             ? (dark ? new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
                     : Res("CardBackgroundFillColorDefaultBrush", new SolidColorBrush(Colors.White)))
@@ -1536,34 +1537,24 @@ public sealed partial class SettingsWindow : Window
     private static readonly SolidColorBrush AccentText = new(AccentManager.ToColor(AccentPalette.Brand.TextLight));
     private static readonly SolidColorBrush AccentTint = new(AccentManager.ToColor(AccentPalette.Brand.TintLight));
 
-    /// <summary>Resolve a brush from the merged resources for the window's CURRENT theme. System brushes (e.g.
-    /// CardBackgroundFillColorDefaultBrush) live flat and resolve directly; the design-system Ok* brushes live
-    /// ONLY inside <c>ResourceDictionary.ThemeDictionaries</c> (Light/Dark/HighContrast), which a flat
-    /// <c>TryGetValue</c> can't see — so for those we walk the merged dictionaries' theme dictionaries for the
-    /// active ActualTheme. Without this, code-set Ok* foregrounds fell back to the light-only color and were
-    /// near-black on dark (the "black text on black buttons" bug). The fallback is a last resort only.</summary>
+    /// <summary>The theme this window shows. The first page is built before the window is on the screen, and until then
+    /// its elements report the mode of Windows, whatever theme they were given.</summary>
+    private bool IsDark => AccentManager.RequestedTheme switch
+    {
+        ElementTheme.Dark => true,
+        ElementTheme.Light => false,
+        _ => (Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark,
+    };
+
+    /// <summary>The brush for the theme this window shows. The application's own lookup answers for the light or dark
+    /// mode of Windows: a dark player on a light Windows got the dark text of the light theme on its dark buttons. It is
+    /// right in high contrast, which only Windows turns on, and for a key that no theme has.</summary>
     private Brush Res(string key, Brush fallback)
     {
-        if (Application.Current.Resources.TryGetValue(key, out var v) && v is Brush flat)
-            return flat;
-        bool dark = (Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark;
-        return TryThemedBrush(Application.Current.Resources, key, dark ? "Dark" : "Light", out var themed)
-            ? themed
-            : fallback;
-    }
-
-    private static bool TryThemedBrush(ResourceDictionary dict, string key, string themeKey, out Brush brush)
-    {
-        brush = Transparent;
-        if (dict.ThemeDictionaries.TryGetValue(themeKey, out var themeObj) && themeObj is ResourceDictionary themed
-            && themed.TryGetValue(key, out var v) && v is Brush b)
-        {
-            brush = b;
-            return true;
-        }
-        foreach (var md in dict.MergedDictionaries)
-            if (TryThemedBrush(md, key, themeKey, out brush))
-                return true;
-        return false;
+        _themeSettings ??= Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id);
+        if (!_themeSettings.HighContrast
+            && AccentManager.ThemedBrush(key, IsDark ? ElementTheme.Dark : ElementTheme.Light) is { } themed)
+            return themed;
+        return Application.Current.Resources.TryGetValue(key, out var found) && found is Brush brush ? brush : fallback;
     }
 }
