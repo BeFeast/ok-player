@@ -371,7 +371,8 @@ def left_behind(phone, emulator, server, how, leave):
     wait_until(f"{how} gives the stream back to the server", lambda: server.stopped > stopped, 10)
     wait_until(f"{how} gives the decoder back", lambda: not emulator.player(), 10, lambda: str(emulator.player()))
     state = phone.ask("/v1/state")[1]
-    check((state["status"], state["item"]["title"]) == ("paused", "Last Local"), "the phone sees the film as paused")
+    check(state["item"] and (state["status"], state["item"]["title"]) == ("paused", "Last Local"),
+          f"the phone sees the film as paused ({state['status']})")
     time.sleep(3)
     check(phone.ask("/v1/state")[1]["position"] == state["position"], f"and it does not play on (at {state['position']:.1f})")
     return state["position"]
