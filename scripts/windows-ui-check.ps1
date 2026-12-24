@@ -398,6 +398,53 @@ function Get-Engine {
   $line -match 'render init: done' ? 'ready' : ($line -replace '^.*engine init failure handled: ', '').Trim()
 }
 
+# --- colours ------------------------------------------------------------------------------------------------------
+# What is on the screen in a rectangle: how many pixels have a colour of their own, the strongest of them, and how far
+# apart the darkest and the lightest are.
+function Get-Look([System.Windows.Rect]$Box) {
+  $area = [System.Drawing.Rectangle]::new([int]$Box.X, [int]$Box.Y, [Math]::Max(1, [int]$Box.Width), [Math]::Max(1, [int]$Box.Height))
+  $image = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+  $graphics = [System.Drawing.Graphics]::FromImage($image)
+  try {
+    $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+    $coloured = 0; $most = -1; $strongest = ''; $low = 255; $high = 0
+    for ($y = 0; $y -lt $area.Height; $y++) {
+      for ($x = 0; $x -lt $area.Width; $x++) {
+        $c = $image.GetPixel($x, $y)
+        $r = [int]$c.R; $g = [int]$c.G; $b = [int]$c.B
+        $span = [Math]::Max($r, [Math]::Max($g, $b)) - [Math]::Min($r, [Math]::Min($g, $b))
+        if ($span -gt 70) { $coloured++ }
+        if ($span -gt $most) { $most = $span; $strongest = '{0:X2}{1:X2}{2:X2}' -f $r, $g, $b }
+        $light = [int](0.3 * $r + 0.59 * $g + 0.11 * $b)
+        $low = [Math]::Min($low, $light); $high = [Math]::Max($high, $light)
+      }
+    }
+    [pscustomobject]@{ Coloured = $coloured; Strongest = $strongest; Contrast = $high - $low }
+  } finally { $graphics.Dispose(); $image.Dispose() }
+}
+
+function Find-Id([string]$Id, [IntPtr]$Window) {
+  $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)
+  Wait-For "the element $Id" { $UIA::FromHandle($Window).FindFirst($Descendants, $condition) }
+}
+
+function Get-Part($Element, [double]$Width) { # its left end
+  $box = $Element.Current.BoundingRectangle
+  [System.Windows.Rect]::new($box.X, $box.Y, [Math]::Min($Width, $box.Width), $box.Height)
+}
+
+function Assert-Caption([string]$Where, [IntPtr]$Window) {
+  [Desk]::SetForegroundWindow($Window) | Out-Null
+  [Desk]::SetCursorPos(5, 1000) | Out-Null
+  Start-Sleep -Milliseconds 600
+  foreach ($button in 'Minimize', 'Maximize', 'Close') {
+    $element = Find-All $button 'Button' $Window | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1
+    $look = Get-Look $element.Current.BoundingRectangle
+    Write-Line "  $Where, ${button}: contrast $($look.Contrast)"
+    Assert ($look.Contrast -gt 90) "The button $button of $Where can hardly be seen (contrast $($look.Contrast) of 255)."
+  }
+}
+
 # --- films, songs and the profile --------------------------------------------------------------------------------
 $Films = 'Harbor Lights', 'The Long Way North', 'Paper Boats', 'Salt and Cedar', 'Night Ferry', 'A Quiet Orchard',
   'Signal Hill', 'Glass Mountain', 'The Cartographer', 'Winter Garden', 'Blue Hour', 'Low Tide', 'Copper Sky', 'Old Bridge'
@@ -526,8 +573,9 @@ Scenario 'first-run' {
 Scenario 'stays-open' {
   New-Profile
   Start-Player -AsItIs
-  Step 'the player is still there after half a minute of use' {
-    foreach ($round in 1..6) {
+  Step 'the player is still there after a minute of use, and says why nothing plays' {
+    $until = [DateTime]::UtcNow.AddSeconds(65)
+    while ([DateTime]::UtcNow -lt $until) {
       Press (Find 'History' 'Button')
       Find 'Show as list' 'Button' | Out-Null
       Start-Sleep -Seconds 2
@@ -535,6 +583,8 @@ Scenario 'stays-open' {
       Find '+* more' 'Button' | Out-Null
       Start-Sleep -Seconds 2
     }
+    if ((Get-Engine) -ne 'ready') { Find "This machine's graphics driver*" 'Text' | Out-Null }
+    Save-Picture 'after a minute'
   }
 }
 
@@ -1112,6 +1162,118 @@ Scenario 'no-engine' {
     Set-Size $MainWindow 760 700
     Save-Picture 'started by a film 760x700'
   }
+}
+
+function Open-Other([string]$Name) {
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  Press (Find $Name 'Button' $MainWindow)
+  Wait-Window $Name
+}
+
+# What is drawn in the accent, one by one. The colours it found are given back.
+function Test-Accents([string]$How) {
+  $script:Found = [ordered]@{}
+  $see = {
+    param([string]$What, [System.Windows.Rect]$Box, [int]$AtLeast)
+    $look = Get-Look $Box
+    $script:Found[$What] = $look.Strongest
+    Write-Line "  $How, ${What}: $($look.Coloured) coloured pixels, $($look.Strongest)"
+    Assert ($look.Coloured -ge $AtLeast) "$What cannot be seen: $($look.Coloured) coloured pixels."
+  }
+  Step "${How}: +N more on Home" {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Start-Sleep -Milliseconds 400
+    Save-Picture "$How, Home"
+    & $see '+N more' (Find '+* more' 'Button').Current.BoundingRectangle 30
+  }
+  Step "${How}: the box of Stay signed in" {
+    $window = Open-Other 'Jellyfin'
+    Save-Picture "$How, Jellyfin" $window
+    & $see 'Stay signed in' (Get-Part (Find-Id 'RememberBox' $window) 22) 80
+    Close-Window $window
+  }
+  Step "${How}: the chosen feed of YouTube" {
+    $window = Open-Other 'YouTube'
+    Save-Picture "$How, YouTube" $window
+    & $see 'the chosen feed' (Get-Part (Find-All 'For Me' 'ListItem' $window | Select-Object -First 1) 10) 20
+    Close-Window $window
+  }
+  Step "${How}: the page, a switch and a field of Settings" {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Press (Find 'Settings' 'Button' $MainWindow)
+    $window = Wait-Window 'Settings*'
+    Select-Page 'Playback' $window
+    Save-Picture "$How, Settings Playback" $window
+    & $see 'the chosen page' (Get-Part ([System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent((Find 'Playback' 'Text' $window))) 10) 20
+    & $see 'a switch' (Get-Part (Find-Id 'ResumeToggle' $window) 48) 150
+    Select-Page 'Shortcuts' $window
+    $search = Find-Id 'ShortcutSearch' $window
+    $search.SetFocus()
+    Start-Sleep -Milliseconds 400
+    Save-Picture "$How, Settings Shortcuts" $window
+    & $see 'the field with the focus' $search.Current.BoundingRectangle 40
+    Close-Window $window
+  }
+}
+
+Scenario 'accents' {
+  foreach ($theme in 'Light', 'Dark') {
+    New-Profile -Theme $theme
+    Start-Player
+    Test-Accents $theme
+    $own = $Found
+    Step "${theme}: the accent of Windows takes effect at once" {
+      Press (Find 'Settings' 'Button' $MainWindow)
+      $window = Wait-Window 'Settings*'
+      Select-Page 'Appearance' $window
+      Press (Find-Id 'AccentSystemBtn' $window)
+      Start-Sleep -Milliseconds 700
+      Save-Picture "$theme, Appearance with the accent of Windows" $window
+      Close-Window $window
+    }
+    Test-Accents "$theme, accent of Windows"
+    Step "${theme}: every one of them has another colour now" {
+      $same = @($own.Keys | Where-Object { $Found[$_] -eq $own[$_] })
+      Assert (-not $same) "Still in the old colour: $($same -join ', ')."
+    }
+    Stop-Player
+  }
+}
+
+Scenario 'captions' {
+  $personal = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  if (-not (Test-Path $personal)) { New-Item $personal | Out-Null }
+  $others = 'YouTube', 'Jellyfin', 'Music', 'Settings'
+  foreach ($pair in @('Dark', 1, 'light'), @('Light', 0, 'dark')) {
+    $theme, $light, $windows = $pair
+    Set-ItemProperty $personal AppsUseLightTheme $light -Type DWord
+    New-Profile -Theme $theme
+    Start-Player
+    $open = @{}
+    foreach ($name in $others) {
+      Step "$theme player on a $windows Windows: $name" {
+        $open[$name] = Open-Other $name
+        Assert-Caption $name $open[$name]
+        Save-Picture "$theme on $windows, $name" $open[$name]
+      }
+    }
+    $other = $theme -eq 'Dark' ? 'Light' : 'Dark'
+    Step "the theme changes to $other while they are open" {
+      [Desk]::SetForegroundWindow($open['Settings']) | Out-Null
+      Select-Page 'Appearance' $open['Settings']
+      Press (Find $other 'Button' $open['Settings'])
+      Start-Sleep -Milliseconds 700
+    }
+    foreach ($name in $others) {
+      Step "$name after the change to $other on a $windows Windows" {
+        Assert-Caption $name $open[$name]
+        Save-Picture "$name changed to $other" $open[$name]
+      }
+    }
+    Skip "$theme player on a $windows Windows: Send to Scribe" 'It needs a file that plays.'
+    Stop-Player
+  }
+  Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord
 }
 
 Scenario 'lyrics' {
