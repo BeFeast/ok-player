@@ -105,7 +105,7 @@ public sealed partial class PlayerView
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
         {
             Choose(); // a playlist that is still being read does not replace it
-            _history.Opened(path, byViewer: true); // chosen again, also when it was removed from History meanwhile
+            _history.Opened(path, byViewer: true, again: true); // also when it was removed from History meanwhile
             ReturnToVideo();
         }
         else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))

@@ -581,6 +581,18 @@ pub(crate) fn connect_progress_persistence(
     let close_app = app.clone();
     let close_started = Rc::new(Cell::new(false));
     window.connect_close_request(move |window| {
+        // A logout or `kill` does not wait for an answer.
+        let terminated = TERMINATION_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) != 0;
+        if !close_started.get() && !terminated {
+            let player = window.downgrade();
+            if asks_about_mpv_conf_edits(&close_state, move || {
+                if let Some(player) = player.upgrade() {
+                    player.close();
+                }
+            }) {
+                return glib::Propagation::Stop;
+            }
+        }
         if close_started.replace(true) {
             return glib::Propagation::Stop;
         }
@@ -774,6 +786,52 @@ mod tests {
             shortcut_hint_in(&without_open, ShortcutAction::OpenUrl),
             "U"
         );
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn closing_the_player_asks_about_an_edited_mpv_conf() {
+        use crate::mpv_conf_edit::edited::{EDITED, Player, QUESTION, SAVED};
+        crate::tests::on_gtk_thread(|| {
+            let connected = || {
+                let player = Player::new();
+                connect_progress_persistence(
+                    &player.app,
+                    &player.window,
+                    Rc::clone(&player.state),
+                    Rc::default(),
+                );
+                player
+            };
+            let player = connected();
+            player.window.close();
+            assert!(player.window.is_visible(), "closed without a question");
+            player.answer("Cancel");
+            assert!(player.window.is_visible());
+            assert_eq!(
+                (player.text().as_str(), player.on_disk().as_str()),
+                (EDITED, SAVED)
+            );
+
+            // A desktop that quits the player closes both windows, in any order.
+            player.settings.close();
+            player.window.close();
+            player.settings.close();
+            player.answer("Save");
+            assert!(!player.window.is_visible());
+            assert_eq!(player.on_disk(), EDITED);
+            crate::tests::settle_main_loop(20); // the shutdown ends
+
+            // The end of the session does not wait for an answer.
+            let player = connected();
+            TERMINATION_SIGNAL.store(libc::SIGTERM, std::sync::atomic::Ordering::SeqCst);
+            player.window.close();
+            TERMINATION_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+            assert!(!player.window.is_visible());
+            assert!(open_question(QUESTION).is_none());
+            assert_eq!(player.on_disk(), SAVED);
+            crate::tests::settle_main_loop(20);
+        });
     }
 
     /// What GDK types for each key, plain and with Shift, in the US, Russian and Hebrew
