@@ -79,8 +79,12 @@ const CLIPS: [(&str, &str, u32); 12] = [
     ),
 ];
 
-pub(super) fn picture() -> Vec<u8> {
-    STANDARD.decode(PICTURE).expect("the picture is base64")
+/// The same one for every video there is.
+pub(super) fn picture(id: Option<&str>) -> Result<Vec<u8>, Refusal> {
+    if id.and_then(queue).is_none() {
+        return Err(Refusal::new(404, "not_found", "There is no picture."));
+    }
+    Ok(STANDARD.decode(PICTURE).expect("the picture is base64"))
 }
 
 fn video(id: String, title: String, subtitle: &str, seconds: u32, progress: f64) -> Value {
@@ -316,7 +320,7 @@ pub(super) struct Playback {
     /// Where it was at `since`. An opening item starts to play then.
     base: f64,
     since: Instant,
-    volume: f64,
+    volume: u8,
     muted: bool,
     fullscreen: bool,
     revision: u64,
@@ -331,7 +335,7 @@ impl Default for Playback {
             status: "idle",
             base: 0.0,
             since: Instant::now(),
-            volume: 80.0,
+            volume: 80,
             muted: false,
             fullscreen: false,
             revision: 1,
@@ -434,7 +438,7 @@ impl Playback {
         }
         let position = self.position();
         match action {
-            "volume" => self.volume = number()?.clamp(0.0, 100.0).round(),
+            "volume" => self.volume = number()?.clamp(0.0, 100.0).round() as u8,
             "mute" => self.muted = switch()?,
             "fullscreen" => self.fullscreen = switch()?,
             "seek" | "skip" => {

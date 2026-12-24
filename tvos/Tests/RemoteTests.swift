@@ -429,7 +429,9 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(store.saves, 0, "nothing to keep yet")
         let phones = root.appendingPathComponent("remote/phones.json")
         try FileManager.default.createDirectory(at: phones.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let identity = root.appendingPathComponent("remote/identity.json")
         try Data("list".utf8).write(to: phones)
+        try Data("certificate".utf8).write(to: identity)
         try Data("switch".utf8).write(to: root.appendingPathComponent("settings.json"))
         vault.keep()
         vault.keep()
@@ -437,10 +439,30 @@ final class RemoteTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
         vault = TVRemoteVault(directory: root, store: store)
         XCTAssertEqual(try Data(contentsOf: phones), Data("list".utf8))
+        XCTAssertEqual(try Data(contentsOf: identity), Data("certificate".utf8), "the phone sees the same Apple TV")
+        let mode = try FileManager.default.attributesOfItem(atPath: identity.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("settings.json")), Data("switch".utf8))
         // A list that is there is newer than the copy.
         try Data("newer".utf8).write(to: phones)
         _ = TVRemoteVault(directory: root, store: store)
         XCTAssertEqual(try Data(contentsOf: phones), Data("newer".utf8))
+    }
+    func testACopyFromBeforeTheIdentityLoadsAndGetsIt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MemoryVault()
+        store.data = try JSONEncoder().encode(["settings.json": Data("switch".utf8), "remote/phones.json": Data("list".utf8)])
+        var vault = TVRemoteVault(directory: root, store: store)
+        let identity = root.appendingPathComponent("remote/identity.json")
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("remote/phones.json")), Data("list".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: identity.path))
+        // The server makes one when it starts. Neither the phones nor the switch change.
+        try Data("certificate".utf8).write(to: identity)
+        vault.keep()
+        XCTAssertEqual(store.saves, 1)
+        try FileManager.default.removeItem(at: root)
+        vault = TVRemoteVault(directory: root, store: store)
+        XCTAssertEqual(try Data(contentsOf: identity), Data("certificate".utf8))
     }
 }

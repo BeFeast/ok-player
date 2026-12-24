@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Drive the app in a tvOS Simulator as a phone would, against a synthetic Jellyfin.
 
-Usage: verify-remote.py --app-port PORT --server-port PORT --code-file FILE [--ffmpeg PATH]
+Usage: verify-remote.py --phone PROGRAM --app-port PORT --server-port PORT --code-file FILE [--ffmpeg PATH]
                         [--film hevc|h264|hdr10] [--slow FACTOR]
 
 Everything stays on loopback. Build with `tvos/build.sh simulator`, install the app, then
 set its defaults `OKPTestServer` (http://127.0.0.1:SERVER_PORT) and `OKPTestPort`
 (PORT). Start this script, open the app and turn on Phone Remote. When it asks, write the
-six digits from the TV screen into FILE.
+six letters from the TV screen into FILE.
+
+PROGRAM is the test phone, rust/target/debug/okp-remote-check after
+`cargo build -p okp-remote-check` in rust/.
 
 The server copies or encodes with ffmpeg on demand, starts again after a jump, and hands
 out a segment once the next one has begun, as Jellyfin 12.4 does (DynamicHlsController).
@@ -16,24 +19,18 @@ A Simulator's player refuses HDR, so `hdr10` checks there that the TV asks for H
 computer.
 """
 import argparse
-import base64
-import hashlib
-import hmac
 import importlib.util
 import json
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import re
-import secrets
 import subprocess
 import sys
 import tempfile
 import threading
 from threading import Thread
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -237,42 +234,31 @@ class Jellyfin(fake.Fixture):
 
 
 class Phone:
-    def __init__(self, port):
-        self.base, self.token, self.client = f"http://127.0.0.1:{port}", "", str(uuid.uuid4())
-        self.player, self.ahead = None, 0
+    """`okp-remote-check phone`, which pairs and signs as docs/remote-protocol.md says."""
 
-    def ask(self, path, body=None, bearer=False):
-        """Signed once the phone is paired, as docs/remote-protocol.md says. `bearer` sends the token itself."""
-        data = None if body is None else json.dumps(body).encode()
-        if not self.token or bearer:
-            return self.send(path, data, f"Bearer {self.token}")
-        for _ in range(2):
-            if not self.player:
-                self.player = self.send("/v1/info", None, "")[1]
-                self.ahead = self.player["session"]["now"] - time.time()
-            status, reply = self.send(path, data, self.signature(path, data))
-            if status != 401 or reply["error"]["code"] != "stale":
-                break
-            self.player = None  # It has started again since.
-        return status, reply
+    def __init__(self, program, port, keep=None):
+        self.program, self.keep = program, keep
+        self.process = subprocess.Popen(
+            [program, "phone", "--port", str(port), *(["--keep", str(keep)] if keep else [])],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
-    def signature(self, path, data):
-        session, at, nonce = self.player["session"]["id"], str(int(time.time() + self.ahead)), secrets.token_urlsafe(24)
-        text = "\n".join(["okplayer-1", self.player["id"], session, at, nonce, "GET" if data is None else "POST", path,
-                          hashlib.sha256(data or b"").hexdigest()])
-        mac = hmac.digest(hashlib.sha256(self.token.encode()).digest(), text.encode(), "sha256")
-        return f"OKPlayer {self.client}.{session}.{at}.{nonce}.{base64.urlsafe_b64encode(mac).decode().rstrip('=')}"
+    def run(self, do, **what):
+        """One step. `ok` in the answer says whether it worked; see the program's --help."""
+        self.process.stdin.write(json.dumps({"do": do, **what}) + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            raise SystemExit("FAIL the test phone has stopped")
+        return json.loads(line)
 
-    def send(self, path, data, authorization):
-        headers = {"Host": "okplayer.local", "Authorization": authorization}
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(self.base + path, data, headers)
-        try:
-            with urllib.request.urlopen(request, timeout=20) as reply:
-                return reply.status, json.load(reply)
-        except urllib.error.HTTPError as error:
-            return error.code, json.load(error)
+    def ask(self, path, body=None, **how):
+        """Signed once the phone is paired. `how` breaks a rule, like signature="bearer"."""
+        if body is not None:
+            how["body"] = body
+        reply = self.run("request", target=path, **how)
+        if "status" not in reply:
+            raise OSError(f"{path}: {reply}")
+        return reply["status"], reply["body"]
 
     def command(self, action, value=None):
         body = {"id": str(uuid.uuid4()), "action": action}
@@ -317,18 +303,15 @@ def wait_for_app(phone):
 def pair(phone, code_file):
     for _ in range(3):
         code_file.unlink(missing_ok=True)
-        status, asked = phone.ask("/v1/pair", {"client_id": phone.client, "client_name": "Test iPhone"})
-        check(status == 202, "the TV shows a code")
-        print("write the six digits into the code file", flush=True)
+        check(phone.run("pair", name="Test iPhone").get("status") == 202, "the TV shows a code")
+        print("write the six letters into the code file", flush=True)
         end = time.monotonic() + 58
         while time.monotonic() < end and not code_file.exists():
             time.sleep(0.2)
         if code_file.exists():
             time.sleep(0.2)
-            code = re.sub(r"\D", "", code_file.read_text())
-            status, reply = phone.ask("/v1/pair/confirm", {"pairing_id": asked["pairing_id"], "code": code})
-            check(status == 200, "the code from the screen pairs the phone")
-            phone.token = reply["token"]
+            paired = phone.run("code", code=code_file.read_text())
+            check(paired["ok"], f"the code from the screen pairs the phone ({paired.get('error', 'yes')})")
             return
     raise SystemExit("FAIL nobody read the code")
 
@@ -338,7 +321,8 @@ def flow(phone, code_file, server):
     check(info["platform"] == "tvos", "the player is an Apple TV")
     check(info["capabilities"] == ["browse", "search", "play", "transport"], "it lists only what it can do")
     pair(phone, code_file)
-    check(phone.ask("/v1/state", bearer=True)[0] == 401, "a bare token is refused")
+    check(phone.ask("/v1/state", signature="bearer")[0] == 401, "a bare key is refused")
+    check(phone.ask("/v1/state", channel="plain")[0] == 401, "and so is its signature without TLS")
     top = phone.ask("/v1/browse")[1]["items"]
     check([item["role"] for item in top] == ["continue", "movies", "shows"], "no YouTube folder")
     check(phone.ask("/v1/search?source=youtube&q=x")[0] == 503, "no YouTube search")
@@ -395,6 +379,7 @@ def flow(phone, code_file, server):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--phone", required=True, help="the program okp-remote-check")
     parser.add_argument("--app-port", type=int, required=True)
     parser.add_argument("--server-port", type=int, required=True)
     parser.add_argument("--code-file", type=Path, required=True)
@@ -409,7 +394,7 @@ def main():
         server.fixture = (fake.movie(SECONDS), {}, b"", b"")
         server.stopped, server.sheets, server.subtitle_requests = 0, 0, []
         Thread(target=server.serve_forever, daemon=True).start()
-        flow(Phone(args.app_port), args.code_file, server)
+        flow(Phone(args.phone, args.app_port), args.code_file, server)
         print("PASSED", flush=True)
         server.film.stop()
         server.shutdown()

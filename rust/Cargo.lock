@@ -2591,6 +2591,7 @@ dependencies = [
  "cbindgen",
  "okp-core",
  "okp-mpv",
+ "okp-remote-check",
  "okp-session",
  "serde",
  "serde_json",
@@ -2609,6 +2610,7 @@ dependencies = [
  "libc",
  "okp-core",
  "okp-mpv",
+ "okp-remote-check",
  "okp-session",
  "okp-test-fixtures",
  "pkg-config",
@@ -2655,6 +2657,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "hmac 0.13.0",
+ "okp-core",
  "okp-pairing",
  "rcgen",
  "rustls",

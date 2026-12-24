@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Drive the app on an Android TV emulator as a phone would, against a synthetic Jellyfin.
 
-Usage: verify-remote.py --serial emulator-5554 --app APK --test APK [--pictures DIR]
+Usage: verify-remote.py --phone PROGRAM --serial emulator-5554 --app APK --test APK [--pictures DIR]
 
-Build both packages with `build.sh debug`. The steps in tvtest/ press the TV remote's buttons
+Build both packages with `build.sh debug`. PROGRAM is the test phone, rust/target/debug/okp-remote-check
+after `cargo build -p okp-remote-check` in rust/. The steps in tvtest/ press the TV remote's buttons
 and this script plays the phone. All connections stay on loopback, through adb. It installs the
 app afresh, gives it a permission and reboots the emulator, so it refuses a real TV.
 """
 import argparse
+import base64
 import importlib.util
 from http.server import ThreadingHTTPServer
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -223,24 +226,28 @@ def wait_until(what, done, seconds=30, why=lambda: ""):
 
 
 def ask_for_code(phone):
-    status, asked = phone.ask("/v1/pair", {"client_id": phone.client, "client_name": "Test iPhone"})
-    check(status == 202, "the TV is asked for a code")
-    return asked["pairing_id"]
+    check(phone.run("pair", name="Test iPhone").get("status") == 202, "the TV is asked for a code")
+
+
+def key_of(phone):
+    """What the phone signs with, in the ways a log could show it."""
+    key = json.loads(phone.keep.read_text())["record"]["key"]
+    raw = base64.urlsafe_b64decode(key + "=" * (-len(key) % 4))
+    return [("a phone's key", key), ("a phone's key as the TV stores it", raw.hex())]
 
 
 def pair(phone, emulator):
-    asked = ask_for_code(phone)
+    ask_for_code(phone)
     step = emulator.step("readTheCode")
     code = step.told("code")
     emulator.secrets += [("a pairing code", code), ("a pairing code as shown", f"{code[:3]} {code[3:]}")]
-    status, reply = phone.ask("/v1/pair/confirm", {"pairing_id": asked, "code": code})
-    check(status == 200, "the code from the screen pairs the phone")
-    phone.token = reply["token"]
-    emulator.secrets.append(("a phone's token", phone.token))
+    paired = phone.run("code", code=code)
+    check(paired["ok"], f"the code from the screen pairs the phone ({paired.get('error', 'yes')})")
+    emulator.secrets += key_of(phone)
     step.done()
     check(phone.ask("/v1/state")[0] == 200, "a signed request is accepted")
-    status, reply = phone.ask("/v1/state", bearer=True)
-    check((status, reply["error"]["code"]) == (401, "unpaired"), "the token alone is not")
+    status, reply = phone.ask("/v1/state", signature="bearer")
+    check((status, reply["error"]["code"]) == (401, "unpaired"), "the bare key is not")
 
 
 def plays(phone, what, film, start="beginning", reached=0.5):
@@ -271,10 +278,9 @@ def first_use(phone, emulator, server):
 
 
 def without_permission(phone, emulator):
-    asked = ask_for_code(phone)
+    ask_for_code(phone)
     time.sleep(1)
-    status, _ = phone.ask("/v1/pair/confirm", {"pairing_id": asked, "code": "000000"})
-    check(status == 410, "a closed app that may not open ends the pairing at once")
+    check(phone.run("code", code="BBBBBB").get("status") == 410, "a closed app that may not open ends the pairing at once")
     step = emulator.step("openTheApp")
     step.told("okp")
     step.done()
@@ -321,7 +327,7 @@ def with_permission(phone, emulator, server, film):
     emulator.step("leaveTheVideo").done()
     phone.wait("Back on the TV stops it for the phone too", lambda s: s["status"] == "idle", 3)
     emulator.step("closeTheApp").done()
-    second = tv.Phone(emulator.port)
+    second = tv.Phone(phone.program, emulator.port, phone.keep.with_name("second.json"))
     pair(second, emulator)
     emulator.step("closeTheApp").done()
 
@@ -472,6 +478,7 @@ def after_reboot(phone, emulator, server, film):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--phone", required=True, help="the program okp-remote-check")
     parser.add_argument("--serial", required=True)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--test", type=Path, required=True)
@@ -501,7 +508,7 @@ def main():
         emulator.settle()
         emulator.roomy_logs()
         emulator.connect()
-        phone = tv.Phone(emulator.port)
+        phone = tv.Phone(args.phone, emulator.port, Path(folder) / "phone.json")
         try:
             first_use(phone, emulator, server)
             emulator.look_for_secrets("after the sign-in")

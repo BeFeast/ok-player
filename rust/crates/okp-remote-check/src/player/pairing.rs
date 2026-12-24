@@ -243,7 +243,8 @@ impl World {
 
     fn active(&mut self, body: &Value) -> Result<&mut Active, Refusal> {
         self.end_expired_pairing();
-        let id = body["pairing_id"].as_str().unwrap_or_default();
+        let id = body["pairing_id"].as_str();
+        let id = id.ok_or_else(Refusal::bad_request)?;
         self.pairing
             .as_mut()
             .filter(|active| active.id == id || active.told.as_deref() == Some(id))
@@ -308,11 +309,14 @@ impl World {
         }
     }
 
-    pub(super) fn cancel(&mut self, body: &Value) -> Reply {
-        if self.active(body).is_ok() {
-            self.end_pairing();
+    pub(super) fn cancel(&mut self, body: &Value) -> Result<Reply, Refusal> {
+        match self.active(body) {
+            Ok(_) => self.end_pairing(),
+            Err(refusal) if refusal.status == 400 => return Err(refusal),
+            // Already gone, as the phone wants it.
+            Err(_) => {}
         }
-        Reply::json(200, &json!({}))
+        Ok(Reply::json(200, &json!({})))
     }
 
     pub(super) fn pair_old(&mut self, body: &Value) -> Result<Reply, Refusal> {

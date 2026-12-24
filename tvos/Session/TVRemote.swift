@@ -147,10 +147,11 @@ protocol TVRemoteStore {
     func save(_ data: Data)
 }
 
-/// Keeps a copy of the remote control's two small files. The list of phones holds what a
-/// phone signs with, so the copy belongs in the Keychain.
+/// Keeps a copy of the remote control's three small files. The list of phones holds what a
+/// phone signs with, and the identity is what a phone knows this Apple TV by: with another
+/// one it looks like a stranger. So the copy belongs in the Keychain.
 final class TVRemoteVault {
-    static let files = ["settings.json", "remote/phones.json"]
+    static let files = ["settings.json", "remote/phones.json", "remote/identity.json"]
     let directory: URL
     private let store: TVRemoteStore
     private var kept: [String: Data]

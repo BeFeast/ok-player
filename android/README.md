@@ -19,7 +19,7 @@ for phones are the same code. The model is the [Apple TV app](../tvos/README.md)
 
 The server and its announcement live in a foreground service, so they answer while the app is
 closed, and come back after a restart of the TV and after an update. Turning the switch off
-ends the service. Pairing shows a six-digit code over the whole screen.
+ends the service. Pairing shows six letters over the whole screen.
 
 A choice on a paired phone, or a phone that asks to pair, brings the closed app to the front.
 Android 10 and later allow that only with the permission **Display over other apps**, which the
@@ -108,7 +108,7 @@ keystore and a file with its password. An update must have the same key.
 from a closed app with and without the permission, a killed app, transport, a copied film with a
 text subtitle, one that fails and is tried again,
 one that is left with sleep and with Home, one whose sound the TV cannot play, a reboot,
-and the switch. After each part it looks for titles, addresses, codes and tokens in the log. Every request of its phone is signed. The
+and the switch. After each part it looks for titles, addresses, codes and keys in the log. Every request of its phone is signed. The
 steps on the TV are in `tvtest/`. The emulator's core is built with the feature
 `loopback-fixtures`, which keeps a sign-in at the synthetic server; a release has it not.
 With `--shipped` and a signed release it leaves the kill and the reboot out; that needs an image that runs
@@ -116,7 +116,9 @@ ARM code, such as Android TV 14 for x86.
 
 ```sh
 # needs ffmpeg with libx264 and libx265
-android/verify-remote.py --serial emulator-5554 --pictures "$pictures" \
+cargo build --manifest-path rust/Cargo.toml -p okp-remote-check   # the test phone
+android/verify-remote.py --phone rust/target/debug/okp-remote-check \
+    --serial emulator-5554 --pictures "$pictures" \
     --app android/app/build/outputs/apk/debug/app-debug.apk \
     --test android/tvtest/build/outputs/apk/debug/tvtest-debug.apk
 ```

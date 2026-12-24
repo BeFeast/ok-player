@@ -29,6 +29,7 @@ okp-core = { path = "../okp-core", features = ["faces"] }
 # Workspace tests and lints cover the same code on every system.
 [dev-dependencies]
 okp-core = { path = "../okp-core", features = ["faces"] }
+okp-remote-check = { path = "../okp-remote-check" }
 tempfile.workspace = true
 
 [build-dependencies]

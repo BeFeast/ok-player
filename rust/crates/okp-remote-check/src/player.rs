@@ -324,8 +324,11 @@ impl Player {
     ) -> Option<()> {
         let host = socket.stream.local_addr().ok()?.ip();
         if !report.tls {
-            let request = http::read_request(&mut socket, &mut report.bytes).ok()?;
-            let reply = self.answer(number, &request, None, host, settings)?;
+            let request = http::read_request(&mut socket, &mut report.bytes);
+            let reply = match &request {
+                Ok(request) => self.answer(number, request, None, host, settings)?,
+                Err(error) => unreadable(error)?.bytes(),
+            };
             socket.until = Instant::now() + REQUEST_LIMIT;
             socket.write_all(&reply).ok()?;
             socket.close();
@@ -342,9 +345,12 @@ impl Player {
         report.handshake = Some(true);
         report.resumed = connection.handshake_kind() == Some(HandshakeKind::Resumed);
         let mut stream = StreamOwned::new(connection, socket);
-        let request = http::read_request(&mut stream, &mut report.bytes).ok()?;
+        let request = http::read_request(&mut stream, &mut report.bytes);
         let seen = Some(identity.fingerprint);
-        let reply = self.answer(number, &request, seen, host, settings)?;
+        let reply = match &request {
+            Ok(request) => self.answer(number, request, seen, host, settings)?,
+            Err(error) => unreadable(error)?.bytes(),
+        };
         stream.sock.until = Instant::now() + REQUEST_LIMIT;
         stream.write_all(&reply).ok()?;
         stream.conn.send_close_notify();
@@ -400,6 +406,22 @@ impl Player {
         (world.emit)(event);
         reply.filter(|_| !lost)
     }
+}
+
+/// The refusal of a request that could not be read, or `None` when nobody waits
+/// for one.
+fn unreadable(error: &io::Error) -> Option<Reply> {
+    let refusal = match error.kind() {
+        io::ErrorKind::InvalidData => Refusal::bad_request(),
+        io::ErrorKind::FileTooLarge => Refusal::new(413, "too_large", "This request is too large."),
+        io::ErrorKind::Unsupported => Refusal::new(
+            411,
+            "length_required",
+            "This request has to say how long its body is.",
+        ),
+        _ => return None,
+    };
+    Some(refusal.into())
 }
 
 /// Hands a request to the real player in a connection of its own.
@@ -547,7 +569,9 @@ impl World {
             ));
         }
         let post = request.method() == "POST";
-        if post && request.header("content-type") != Some("application/json") {
+        let kind = request.header("content-type").unwrap_or_default();
+        let kind = kind.split(';').next().unwrap_or_default().trim();
+        if post && kind != "application/json" {
             return Err(Refusal::new(
                 415,
                 "content_type",
@@ -574,6 +598,27 @@ impl World {
         let unknown = || Refusal::new(404, "not_found", "This player does not know that request.");
         let ok = |value: Value| Ok(Reply::json(200, &value));
         let path = request.path();
+        let get = matches!(
+            path,
+            "/v1/info" | "/v1/state" | "/v1/browse" | "/v1/search" | "/v1/artwork"
+        );
+        let secure = seen.is_some() && self.settings.version >= 2;
+        let known =
+            get || matches!(
+                path,
+                "/v1/pair" | "/v1/pair/confirm" | "/v1/pair/cancel" | "/v1/unpair"
+            ) || matches!(path, "/v1/command" | "/v1/play")
+                || secure
+                    && matches!(
+                        path,
+                        "/v2/pair" | "/v2/pair/login" | "/v2/pair/finish" | "/v2/pair/cancel"
+                    );
+        // Before pairing a stranger learns only about the open paths.
+        let open = path == "/v1/info" || path.starts_with("/v1/pair") || path.starts_with("/v2/");
+        if known && (open || phone.is_some()) && post == get {
+            let text = "The player did not understand this request.";
+            return Err(Refusal::new(405, "method", text));
+        }
         match (request.method(), path, seen) {
             ("GET", "/v1/info", _) => return ok(self.info(phone.is_some(), seen, host)),
             ("POST", "/v1/pair" | "/v1/pair/confirm" | "/v1/pair/cancel", _)
@@ -594,7 +639,7 @@ impl World {
                 return ok(json!({"player":self.info(true, seen, host)}));
             }
             ("POST", "/v2/pair/cancel", Some(_)) | ("POST", "/v1/pair/cancel", _) => {
-                return Ok(self.cancel(&request.json()?));
+                return self.cancel(&request.json()?);
             }
             (_, path, _) if path.starts_with("/v2/") => return Err(unknown()),
             _ => {}
@@ -632,7 +677,7 @@ impl World {
             ("GET", "/v1/artwork") => Ok(Reply {
                 status: 200,
                 kind: "image/jpeg",
-                body: library::picture(),
+                body: library::picture(query("id").as_deref())?,
             }),
             ("POST", "/v1/unpair") => {
                 self.phones.retain(|known| known.client_id != phone);

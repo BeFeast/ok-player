@@ -143,8 +143,16 @@ fn decode(text: &str) -> Option<String> {
 }
 
 /// Reads one request. `arrived` counts every byte, also of one that never ends.
+/// `InvalidData` is a broken one, `FileTooLarge` one over the limit, and
+/// `Unsupported` one that does not say how long its body is.
 pub(crate) fn read_request(stream: &mut impl Read, arrived: &mut usize) -> io::Result<Message> {
-    read(stream, arrived, MAX_REQUEST)
+    let request = read(stream, arrived, MAX_REQUEST)?;
+    let whole = request.target().starts_with('/')
+        && ["HTTP/1.0", "HTTP/1.1"].contains(&request.first[2].as_str());
+    if !whole {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(request)
 }
 
 /// Reads one reply. A reply that ends before its `Content-Length` is an error.
@@ -179,10 +187,17 @@ fn read(stream: &mut impl Read, arrived: &mut usize, limit: usize) -> io::Result
         raw: Vec::new(),
     };
     let length: usize = match message.header("content-length") {
+        _ if message.header("transfer-encoding").is_some() => {
+            return Err(ErrorKind::Unsupported.into());
+        }
         Some(length) => length.parse().map_err(|_| broken())?,
+        None if message.method() == "POST" => return Err(ErrorKind::Unsupported.into()),
         None => 0,
     };
     let total = end.saturating_add(4).saturating_add(length);
+    if total > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
     while raw.len() < total {
         more(stream, &mut raw, arrived, limit)?;
     }
@@ -198,8 +213,8 @@ fn more(
     arrived: &mut usize,
     limit: usize,
 ) -> io::Result<()> {
-    if raw.len() > limit {
-        return Err(ErrorKind::InvalidData.into());
+    if raw.len() >= limit {
+        return Err(ErrorKind::FileTooLarge.into());
     }
     let mut chunk = [0; 8192];
     let count = stream.read(&mut chunk)?;

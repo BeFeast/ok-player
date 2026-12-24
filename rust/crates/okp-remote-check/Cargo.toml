@@ -21,4 +21,6 @@ sha2.workspace = true
 uuid = { version = "1.23.4", features = ["serde", "v4"] }
 
 [dev-dependencies]
+# The real player, which the test player has to be like.
+okp-core = { path = "../okp-core" }
 tempfile.workspace = true

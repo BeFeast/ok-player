@@ -48,7 +48,7 @@ fn a_test_in_any_language_can_drive_the_phone() {
     assert!(picture["bytes"].as_u64().unwrap() > 100);
     let body = json!({"id":"a","action":"volume","value":30});
     let request = json!({"do":"request","target":"/v1/command","body":body});
-    assert_eq!(phone.run(request)["body"]["volume"], 30.0);
+    assert_eq!(phone.run(request)["body"]["volume"], 30);
     let broken = phone.run(json!({"do":"request","taget":"/v1/state"}));
     assert_eq!(broken["error"], "bad_command");
     player.set(json!({"another_certificate":true}));
@@ -160,6 +160,14 @@ fn every_wrong_signature_gets_the_same_reply() {
             "version 1 inside TLS",
             Ask {
                 channel: tls,
+                signature: Some(Signature::Version1),
+                ..ask()
+            },
+        ),
+        (
+            "version 1 in the clear, with the key of version 2",
+            Ask {
+                channel: plain,
                 signature: Some(Signature::Version1),
                 ..ask()
             },
