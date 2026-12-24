@@ -182,7 +182,7 @@ struct YouTubePageView: View {
                 Picker("Sort by", selection: pref(\.sortMode)) {
                     ForEach(Self.sorts, id: \.0) { Text($0.1).tag($0.0) }
                 }.labelsHidden().pickerStyle(.inline)
-            }.fixedSize().historyBounds("youtube.sort")
+            }.fixedSize()
         }
         .disabled(model.page == nil)
         .padding(.horizontal, 18).padding(.bottom, 10)
