@@ -75,7 +75,6 @@ final class LyricsPanelView: PalettePanel {
     var stageRequested: Bool { stageButton.state == .on }
     var headerText: String { headerLabel.stringValue }
     var fallbackText: String { fallbackMessageLabel.stringValue }
-    var fallbackDetailText: String { fallbackDetailLabel.stringValue }
     var scrollOffsetY: CGFloat { scrollView.contentView.bounds.origin.y }
 
     override var isFlipped: Bool { true }
