@@ -130,12 +130,12 @@ class Clock:
         self.now += seconds
 
 
-def run_bridge(github, remote=None, timeout=3600, download_dir=None, **kwargs):
+def run_bridge(github, remote=None, timeout=3600, download_dir=None, ref=REF, **kwargs):
     clock, lines = Clock(), []
     remote = remote or FakeRemote()
     subject = bridge.Bridge(github, remote, out=lines.append, sleep=clock.sleep, clock=clock,
                             poll_seconds=30, start_timeout=300)
-    passed, report = subject.run(SHA, REF, timeout, download_dir, **kwargs)
+    passed, report = subject.run(SHA, ref, timeout, download_dir, **kwargs)
     return passed, report, lines, remote
 
 
@@ -257,15 +257,19 @@ class BridgeOutcomeTests(unittest.TestCase):
             self.downloaded.append(url)
             return super().download(url)
 
-    def collected(self, *args, **options):
+    def collected(self, *args, ref=REF, **options):
         github = self.ManyArtifacts(*args, **options)
         with tempfile.TemporaryDirectory() as scratch:
-            passed, report, _, _ = run_bridge(github, download_dir=scratch)
+            passed, report, _, _ = run_bridge(github, download_dir=scratch, ref=ref)
             self.assertTrue(Path(scratch, "ok-player-macos-arm64.zip").exists(), report)
         return passed, github.downloaded
 
     def test_a_run_that_passed_costs_only_its_newest_build_and_the_logs_of_the_unit_tests(self):
         self.assertEqual(self.collected(), (True, ["build", "units"]))
+
+    def test_a_single_scenario_that_passed_brings_its_verdict(self):
+        ref = f"mac-ci/verify/welcome-return/{'0' * 32}-from-{'c' * 40}"
+        self.assertEqual(self.collected(ref=ref), (True, ["evidence"]))
 
     def test_a_run_that_failed_brings_the_whole_evidence(self):
         self.assertEqual(self.collected("failure"), (False, ["evidence"]))
@@ -912,17 +916,20 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("MAC_CI_GITHUB_TOKEN is not set", result.stderr)
             self.assertIn("MAC_CI_GITHUB_TOKEN is not set", summary.read_text())
 
-    def test_missing_token_with_skip_builds_nothing_and_passes_with_a_warning(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            summary, mirror = Path(scratch, "summary.md"), Path(scratch, "mirror.git")
-            subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
-            result = self.run_script("run", "--sha", SHA, "--ref", REF, "--repo", scratch,
-                                     "--remote", str(mirror), "--summary", str(summary),
-                                     "--without-token", "skip")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("::warning::MAC_CI_GITHUB_TOKEN is not set", result.stdout)
-            self.assertIn("was not built", summary.read_text())
-            self.assertEqual(git(mirror, "for-each-ref"), "", "nothing may be pushed")
+    def test_a_pull_request_from_a_fork_which_gets_no_secret_is_red(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        workflow = yaml.safe_load((ROOT / ".forgejo/workflows/macos-pr-check.yml").read_text())
+        step, = [step for step in workflow["jobs"]["bridge"]["steps"] if "mac-ci-bridge.py run" in step.get("run", "")]
+        self.assertNotIn("continue-on-error", step)
+        env = {key: value for key, value in os.environ.items() if key != "GITHUB_STEP_SUMMARY"}
+        env.update(MAC_CI_GITHUB_TOKEN="", EVENT_NAME="pull_request", PR_NUMBER="7", BRANCH="main", HEAD_SHA=SHA,
+                   ACTIVE_MINUTES="1", MAX_WAIT_MINUTES="1", PYTHONDONTWRITEBYTECODE="1")
+        result = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=ROOT, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("was not built", result.stderr)
 
     def test_bridge_branch_outside_mac_ci_is_refused(self):
         result = self.run_script("run", "--sha", SHA, "--ref", "main",
@@ -971,6 +978,17 @@ class ScopeTests(unittest.TestCase):
 
     def test_shell_change_needs_a_mac_build(self):
         head = commit(self.repo, "macos/Sources/OKPlayerShell/Player.swift", "swift\n")
+        self.assertEqual(self.relevant(head), "relevant=true")
+
+    def test_a_file_moved_out_of_the_macos_build_needs_one(self):
+        before = commit(self.repo, "macos/Sources/Player.swift", "swift\n" * 50)
+        (self.repo / "docs").mkdir()
+        git(self.repo, "mv", "macos/Sources/Player.swift", "docs/Player.swift")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "move")
+        self.assertEqual(self.relevant(git(self.repo, "rev-parse", "HEAD"), base=before), "relevant=true")
+
+    def test_a_name_that_git_would_quote_is_still_found(self):
+        head = commit(self.repo, "macos/Sources/Плеер.swift", "swift\n")
         self.assertEqual(self.relevant(head), "relevant=true")
 
     def test_unknown_base_builds_to_be_safe(self):
@@ -1053,6 +1071,11 @@ class ScopeTests(unittest.TestCase):
             ".github/workflows/macos-player-preview.yml", ".forgejo/workflows/macos-pr-check.yml",
             ".github/actions/verify-macos-part/action.yml", ".github/actions/claim-macos-part/action.yml",
             ".github/actions/store-macos-evidence/action.yml", "scripts/macos-unit-tests.sh",
+            # Read by the verification, by the Swift and Rust tests and by okp-core's signed updates.
+            "scripts/verify-jellyfin-hover.py", "scripts/verify-jellyfin-history.py",
+            "scripts/tests/serve-fake-jellyfin.py", "rust/crates/okp-test-fixtures/src/lib.rs",
+            "rust/packaging/linux/ok-player-archive-keyring.asc",
+            "tests/OkPlayer.IntegrationTests/fixtures/subtest.srt",
         ]
         skips = [
             "docs/qa-records/x.md", "scripts/generate-chrome-icons.py", "rust/crates/okp-linux-gtk/src/main.rs",
