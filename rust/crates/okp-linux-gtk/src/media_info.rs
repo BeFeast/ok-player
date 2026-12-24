@@ -1336,6 +1336,20 @@ mod tests {
             let picture = gtk::Snapshot::new();
             badge.parent().unwrap().snapshot_child(badge, &picture);
             assert!(picture.to_node().is_some(), "the badge is empty");
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 38, 38).unwrap();
+            let cr = cairo::Context::new(&surface).unwrap();
+            draw_media_info_identity(badge.downcast_ref().unwrap(), &cr, 38, 38);
+            drop(cr);
+            let stride = surface.stride() as usize;
+            let pixels = surface.data().unwrap();
+            let inked: Vec<_> = (0..38)
+                .filter(|x| (0..38).any(|y| pixels[y * stride + x * 4 + 3] > 0))
+                .collect();
+            assert_eq!(
+                (inked[0], inked[inked.len() - 1]),
+                (10, 27),
+                "a ring 16 px wide in the middle of the badge"
+            );
             close_companion_windows(&state);
             parent.destroy();
         });

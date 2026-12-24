@@ -48,20 +48,58 @@ mod tests {
     use super::*;
     use crate::tests::{AppStylesheet, descendants_with_class, on_gtk_thread};
 
+    /// What a screen reader is told. GTK answers null when the value is the expected one.
+    fn is_announced(switch: &gtk::Widget, name: &std::ffi::CStr, on: bool) -> bool {
+        use glib::translate::ToGlibPtr;
+        use gtk::ffi;
+        let widget: *mut ffi::GtkWidget = switch.to_glib_none().0;
+        let checked = if on {
+            ffi::GTK_ACCESSIBLE_TRISTATE_TRUE
+        } else {
+            ffi::GTK_ACCESSIBLE_TRISTATE_FALSE
+        };
+        // SAFETY: the widget outlives both calls, and each value has the type GTK reads.
+        unsafe {
+            ffi::gtk_test_accessible_check_property(
+                widget.cast(),
+                ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+                name.as_ptr(),
+            )
+            .is_null()
+                && ffi::gtk_test_accessible_check_state(
+                    widget.cast(),
+                    ffi::GTK_ACCESSIBLE_STATE_CHECKED,
+                    checked,
+                )
+                .is_null()
+        }
+    }
+
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]
     fn hardware_decode_and_playback_rows_share_one_switch() {
         on_gtk_thread(|| {
             let _css = AppStylesheet::install();
             let root = tempfile::tempdir().unwrap();
+            let mut settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+            settings.set_hardware_decode_enabled(false);
+            settings.set_resume_enabled(false);
+            settings.set_auto_check_updates(false);
             let state = Rc::new(RefCell::new(PlayerState {
-                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                settings,
                 ..PlayerState::default()
             }));
             let toast = Rc::new(StatusToast::new());
-            for row in [
-                settings_hwdec_row(Rc::clone(&state), Rc::clone(&toast)),
-                settings_resume_row(state, toast),
+            for (row, name) in [
+                (
+                    settings_hwdec_row(Rc::clone(&state), Rc::clone(&toast)),
+                    c"Hardware decode",
+                ),
+                (
+                    settings_resume_row(Rc::clone(&state), Rc::clone(&toast)),
+                    c"Resume playback",
+                ),
+                (settings_updates_section(state, toast), c"Automatic checks"),
             ] {
                 let window = gtk::Window::new();
                 window.set_child(Some(&row));
@@ -76,9 +114,11 @@ mod tests {
                 assert_eq!(size(switch), [45, 28], "the track with its padding");
                 let knob = switch.first_child().expect("a knob");
                 assert_eq!(size(&knob), [16, 16]);
-                assert_eq!(knob.halign(), gtk::Align::End, "both are on by default");
+                assert!(is_announced(switch, name, false), "{name:?} is off");
+                assert_eq!(knob.halign(), gtk::Align::Start, "{name:?} is off");
                 switch.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
-                assert_eq!(knob.halign(), gtk::Align::Start, "a press turns it off");
+                assert!(is_announced(switch, name, true), "a press turns it on");
+                assert_eq!(knob.halign(), gtk::Align::End, "a press turns it on");
                 window.destroy();
             }
         });
