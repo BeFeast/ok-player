@@ -41,6 +41,12 @@ public sealed partial class JellyfinWindow : Window
     /// <summary>Something is ready to play.</summary>
     public event Action<JellyfinPlayback>? PlayRequested;
 
+    /// <summary>An album is ready to play, from the song that was clicked on.</summary>
+    public event Action<JellyfinMusic>? MusicRequested;
+
+    /// <summary>See <see cref="JellyfinBrowser.Choosing"/>.</summary>
+    public event Action? Choosing;
+
     public JellyfinWindow(JellyfinService service, Func<bool> canPlay)
     {
         _service = service;
@@ -57,6 +63,7 @@ public sealed partial class JellyfinWindow : Window
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;
         _browser.Changed += Sync;
+        _browser.Choosing += () => Choosing?.Invoke();
         _service.ViewingChanged += Sync;
         _posters.Loaded += OnPosterLoaded;
         Root.KeyDown += OnRootKeyDown;
@@ -325,6 +332,10 @@ public sealed partial class JellyfinWindow : Window
         else if (entry.Video is { } video)
         {
             await PlayAsync(video);
+        }
+        else if (entry.IsSong && await _browser.PlaySongAsync(entry) is { } music && !_closed)
+        {
+            MusicRequested?.Invoke(music);
         }
     }
 

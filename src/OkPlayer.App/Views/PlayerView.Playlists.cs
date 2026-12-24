@@ -31,8 +31,6 @@ public sealed partial class PlayerView
                 new PlaylistLibrary(AppFolder(Environment.SpecialFolder.ApplicationData)), Jellyfin, // next to history.json
                 () => _history.Private, EngineOpensJellyfin,
                 (url, cancel) => PlaylistPreview.Read(AppFolder(Environment.SpecialFolder.LocalApplicationData), url, cancel));
-            Jellyfin.PlaylistInUse ??= () => new[] { _playlist, _lanes.Parked?.Queue }
-                .Any(queue => queue?.Items.Any(JellyfinPlayback.IsStream) == true);
             var window = new PlaylistsWindow(playlists, QueueToSave);
             window.PlayRequested += PlayPlaylist;
             window.Closed += (_, _) =>
