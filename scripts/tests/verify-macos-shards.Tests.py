@@ -1868,7 +1868,7 @@ exit $code
                      "steps": [{"name": name, "conclusion": conclusion} for name, conclusion in steps]}]
 
         handover = shards_mod.HANDOVER_STEP
-        args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=2, once=False,
+        args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=2, once=False, mac=False,
                                      github_output=None))
         for history, code in (
                 ([build("queued"), build("in_progress", ("Build app", None)),
@@ -1887,6 +1887,22 @@ exit $code
             with self.subTest(history=history), redirect_stdout(io.StringIO()):
                 self.assertEqual(shards_mod.cmd_wait_for_build(args, sleep=sleep), code)
                 self.assertEqual(len(slept), len(history) - 1)
+
+    def test_helpers_are_asked_for_once_the_build_has_its_mac(self):
+        build = {"name": shards_mod.load_bridge().BUILD_JOB, "run_attempt": 1, "steps": []}
+        for history, code in ((("queued", "queued", "in_progress"), 0), (("queued", "completed"), 1)):
+            states, slept = iter(history), []
+
+            def step(seconds=None):
+                slept.append(seconds)
+                self.hosted.jobs = [{**build, "status": next(states)}]
+
+            step()
+            args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=1, once=False,
+                                         mac=True, github_output=None))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(shards_mod.cmd_wait_for_build(args, sleep=step), code)
+            self.assertEqual(len(slept), len(history))
 
     def test_a_helper_without_a_mac_is_no_cause_and_no_error(self):
         HostedMac(self, 0).work()
@@ -2042,6 +2058,7 @@ case "$(basename "$0") $*" in
   "swift build"*--target*) [ -z "$SHELL_FAILS" ] || { echo "error: broken shell"; exit 1; } ;;
   "swift build"*--show-bin-path*) echo "$BIN_PATH" ;;
   xcrun*) echo /sdk ;;
+  "ditto -x"*) mkdir -p "$4/OK Player.app/Contents/Frameworks"; : > "$4/OK Player.app/Contents/Frameworks/libokp_ffi.dylib" ;;
 esac
 """
 
@@ -2100,12 +2117,29 @@ esac
         shared = []
         for stages in UNIT_STAGES.values():
             for stage in stages:
-                if stage == "swift-inputs":
-                    continue  # needs a real archive
                 result, calls = self.calls("macos-unit-tests.sh", stage)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 shared += calls
         self.assertEqual(self.of_tests(shared), self.of_tests(whole))
+
+    def test_both_jobs_set_every_variable_the_stages_need(self):
+        import yaml
+        script = (ROOT / "scripts/macos-unit-tests.sh").read_text()
+        needed = set(re.findall(r"\$\{(OKP_\w+):\?", script)) | {"CARGO_TARGET_DIR"}
+        self.assertLessEqual({"OKP_MACOS_RECEIPT", "OKP_MACOS_WORK", "OKP_MPV_PREFIX"}, needed)
+        jobs = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())["jobs"]
+        inputs = re.findall(r'echo "(\w+)=', (ROOT / "scripts/macos-ci-inputs.sh").read_text())
+        for job in ("build", "helpers"):
+            steps = jobs[job]["steps"]
+            first = next(i for i, step in enumerate(steps) if "run-unit" in step.get("run", ""))
+            before = "\n".join(step.get("run", "") for step in steps[:first])
+            exported = dict(re.findall(r'echo "(\w+)=([^"]*)"', before))
+            self.assertLessEqual(needed, {*exported, *inputs}, job)
+            # Where the build leaves the app and a helper downloads it.
+            self.assertEqual(exported["OKP_MACOS_RECEIPT"], "$RUNNER_TEMP/build-artifact")
+            swift = next(step for step in steps if step.get("run", "").split("--source-sha")[0].strip().endswith("--stage swift"))
+            self.assertEqual(swift["env"]["OKP_MACOS_OUTPUT"], "${{ runner.temp }}/units/3/unit-tests")
+            self.assertIn('--output "$RUNNER_TEMP/units/3"', swift["run"])
 
     def test_the_app_alone_runs_no_test_and_builds_the_same(self):
         _, whole = self.calls("build-macos-preview.sh")
@@ -2193,7 +2227,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.skipTest("PyYAML is not installed")
         workflow = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())
         jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), {"build", "helpers", "aggregate"})
+        self.assertEqual(set(jobs), {"build", "gate", "helpers", "aggregate"})
         # The verdict must not wait for a helper that GitHub gives no Mac.
         self.assertEqual(jobs["aggregate"]["needs"], "build")
         # A failed build job is red whatever helpers find, so nobody waits for them.
@@ -2201,8 +2235,15 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.build.result == 'success'", wait["if"].split(" && "))
         merge = next(step for step in jobs["aggregate"]["steps"] if "shards.py aggregate" in step.get("run", ""))
         self.assertIn('--archive "${{ needs.build.outputs.archive }}"', merge["run"])
-        # Asked for together with the build Mac: the Rust tests need no app.
-        self.assertNotIn("needs", jobs["helpers"])
+        # Asked for when the build has its Mac, not when the app is built: the Rust tests need no app.
+        self.assertEqual(jobs["helpers"]["needs"], "gate")
+        self.assertNotIn("needs", jobs["gate"])
+        self.assertEqual(jobs["gate"]["runs-on"], "ubuntu-latest")
+        self.assertIn("wait-for-build --mac", jobs["gate"]["steps"][-1]["run"])
+        self.assertEqual(jobs["gate"]["name"], shards_mod.load_bridge().GATE_JOB)
+        # Ten repeats of the longest scenario take 25 minutes in one step.
+        first = next(step for step in jobs["build"]["steps"] if step.get("name") == "Verify a part (1)")
+        self.assertGreaterEqual(first["timeout-minutes"], 30)
         # A refused helper neither ends the others nor the asking: the next one takes its turn.
         strategy = jobs["helpers"]["strategy"]
         self.assertFalse(strategy["fail-fast"])

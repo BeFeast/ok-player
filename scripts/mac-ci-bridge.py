@@ -94,6 +94,8 @@ NO_COMMIT = "0" * 40
 BRIDGE_REF = re.compile(r"^mac-ci/[A-Za-z0-9._/-]+$")
 BUILD_JOB = "Build Apple Silicon app (GitHub-hosted)"
 AGGREGATE_JOB = "Aggregate macOS build and verification"
+# A job that only waits: helpers are asked for once the build has its Mac.
+GATE_JOB = "Wait until the build has its Mac"
 # The Macs that share the work with the build Mac, and the steps in which one asks for the app.
 HELPER_JOB = "Help verify the app at 2×"
 WAIT_STEPS = ("Is the app built already?", "Wait until the build has stored the app")
@@ -177,6 +179,8 @@ def spare_helper(job):
     It never got a Mac, or was cancelled with the run, or waited for an app that the build
     job never stored. A part it had taken is then missing, and the aggregate says so.
     """
+    if job.get("name") == GATE_JOB:
+        return True
     if not str(job.get("name", "")).startswith(HELPER_JOB):
         return False
     if job.get("conclusion") == "cancelled" or job.get("conclusion") == "failure" and not job.get("steps"):
@@ -548,7 +552,8 @@ def jobs_progress_fingerprint(jobs):
 
 def has_active_job(run, jobs):
     """True when at least one job is actively executing rather than waiting in queue."""
-    statuses = [job.get("status") for job in jobs if job.get("status") is not None]
+    statuses = [job.get("status") for job in jobs
+                if job.get("status") is not None and job.get("name") != GATE_JOB]
     if statuses:
         return any(status == "in_progress" for status in statuses)
     return run.get("status") not in QUEUED_STATUSES

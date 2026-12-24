@@ -640,6 +640,11 @@ class SpareHelperTests(unittest.TestCase):
         helper = {"id": 2, "name": f"{bridge.HELPER_JOB} (1)", "status": "queued", "conclusion": None}
         self.assertFalse(bridge.has_active_job({"status": "in_progress"}, [build, helper]))
         self.assertTrue(bridge.has_active_job({"status": "in_progress"}, [build, dict(helper, status="in_progress")]))
+        # The job that waits for the build's Mac is no work: the time in the queue is not counted.
+        gate = {"id": 3, "name": bridge.GATE_JOB, "status": "in_progress", "conclusion": None}
+        self.assertFalse(bridge.has_active_job({"status": "in_progress"}, [build, gate]))
+        self.assertTrue(bridge.spare_helper(dict(gate, status="completed", conclusion="failure",
+                                                 steps=[{"name": bridge.GATE_JOB, "conclusion": "failure"}])))
 
     def test_a_refused_build_is_still_run_again_whatever_became_of_the_helpers(self):
         recorded = RECORDED["allocation_with_capacity_annotation"]

@@ -862,7 +862,7 @@ def cmd_open_parts(args):
 
 
 def cmd_wait_for_build(args, sleep=time.sleep):
-    """Wait until the build job has stored the app; 1 when it never will."""
+    """Wait until the build job has stored the app, or with --mac until it runs; 1 when it never will."""
     bridge, github = run_github(args)
     while True:
         try:
@@ -873,6 +873,9 @@ def cmd_wait_for_build(args, sleep=time.sleep):
         build = next((job for job in jobs if job.get("name") == bridge.BUILD_JOB
                       and job.get("run_attempt", args.attempt) == args.attempt), None)
         if build:
+            if args.mac and build.get("status") == "in_progress":
+                print("The build has its Mac; helpers may ask for theirs.", flush=True)
+                return 0
             steps = {step.get("name"): step.get("conclusion") for step in build.get("steps") or []}
             if steps.get(HANDOVER_STEP) == "success":
                 print("The app is built.", flush=True)
@@ -1517,6 +1520,7 @@ def main(argv=None):
     open_parser = run_command("open-parts", cmd_open_parts, "is there a part nobody has claimed?", mac=True)
     open_parser.add_argument("--fail", action="store_true", help="exit 1 when there is")
     build_parser = run_command("wait-for-build", cmd_wait_for_build, "wait until the build job has stored the app")
+    build_parser.add_argument("--mac", action="store_true", help="wait only until GitHub gave the build job a Mac")
     build_parser.add_argument("--once", action="store_true", help="look once and exit 0 when it can still come")
     build_parser.add_argument("--github-output", type=Path, help="gets built=true once the app is stored")
     evidence_parser = run_command("wait-for-evidence", cmd_wait_for_evidence,
