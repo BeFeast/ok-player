@@ -160,6 +160,27 @@ final class UnsavedMpvConfigTests: XCTestCase {
         XCTAssertEqual(questions.count, 2, "the saved edit is not asked about again")
     }
 
+    /// Quit works while the question of another page is open. It asks nothing new, and
+    /// the answer then quits instead of turning the page.
+    @MainActor
+    func testQuitCountsWhileTheQuestionOfAnotherPageIsOpen() throws {
+        let pane = try openEditor()
+        pane.editor.string = "deband=no"
+        window.navigate(to: .playback)
+        var quits = 0
+        window.leaveEditor { quits += 1 }
+        XCTAssertEqual(questions.count, 1)
+        try XCTUnwrap(answer)(.alertThirdButtonReturn)
+        XCTAssertEqual(quits, 0)
+
+        window.navigate(to: .playback)
+        window.leaveEditor { quits += 1 }
+        try XCTUnwrap(answer)(.alertFirstButtonReturn)
+        XCTAssertEqual(applied, ["deband=no"])
+        XCTAssertEqual(quits, 1)
+        XCTAssertEqual(window.selectedPage, .advanced)
+    }
+
     @MainActor
     func testARefusedEditStaysAndDontSaveDropsIt() throws {
         let pane = try openEditor()

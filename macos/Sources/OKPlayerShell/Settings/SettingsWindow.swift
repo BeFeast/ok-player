@@ -41,6 +41,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate, NSWindowDelegate {
     var hasUnsavedEdit: Bool { advancedPane?.hasUnsavedEdit == true }
     /// The question about an unsaved edit, while it is open.
     private(set) var unsavedAlert: NSAlert?
+    /// What the viewer asked for last and gets after the question.
+    private var leaving: (() -> Void)?
     /// A test can answer the question in place of the sheet.
     var answerUnsaved: ((NSAlert, @escaping (NSApplication.ModalResponse) -> Void) -> Void)?
     private(set) var picturePane: PictureSettingsPane?
@@ -147,6 +149,8 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate, NSWindowDelegate {
         guard hasUnsavedEdit else { leave(); return }
         // The click on another page has already lit its button.
         showSelection()
+        // Quit works while the question of another page is open.
+        leaving = leave
         guard unsavedAlert == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Save changes to mpv.conf?"
@@ -155,13 +159,15 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Cancel")
         unsavedAlert = alert
         if let answerUnsaved {
-            answerUnsaved(alert) { [weak self] response in self?.finishLeaving(response, leave) }
+            answerUnsaved(alert) { [weak self] response in self?.finishLeaving(response) }
         } else {
-            alert.beginSheetModal(for: self) { [weak self] response in self?.finishLeaving(response, leave) }
+            alert.beginSheetModal(for: self) { [weak self] response in self?.finishLeaving(response) }
         }
     }
 
-    private func finishLeaving(_ response: NSApplication.ModalResponse, _ leave: () -> Void) {
+    private func finishLeaving(_ response: NSApplication.ModalResponse) {
+        let leave = leaving
+        leaving = nil
         unsavedAlert = nil
         switch response {
         case .alertFirstButtonReturn:
@@ -175,7 +181,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate, NSWindowDelegate {
         default:
             return
         }
-        leave()
+        leave?()
     }
 
     override func resignKey() {
