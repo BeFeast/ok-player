@@ -1081,7 +1081,7 @@ Scenario 'history-trash' {
   }
   Step 'the last entry goes: the one before it gets the focus' {
     Press (Find 'Show as list' 'Button')
-    $rows = @(Find-All 'More, *' 'Button' $MainWindow)
+    $rows = @(Wait-For 'the list' { $all = @(Find-All 'More, *' 'Button' $MainWindow); if ($all.Count -gt 5) { , $all } })
     $rows[-1].SetFocus()
     $before = $rows[-2].Current.Name
     Press $rows[-1]
@@ -1674,12 +1674,13 @@ Scenario 'playlists-look' {
     }
     if ($size -eq 200) {
       Step "${how}: the buttons above the list are shown whole" {
-        foreach ($name in 'Add YouTube playlist…', 'Save the current queue as a playlist') {
+        $faults = foreach ($name in 'Add YouTube playlist…', 'Save the current queue as a playlist') {
           $box = (Find $name 'Button' $window).Current.BoundingRectangle
           Write-Line "  ${name}: $($box.Width) x $($box.Height)"
-          Assert ($box.Width -gt 100) "'$name' is $($box.Width) wide: its text is cut off."
-          Assert ($box.Height -gt 36) "'$name' is $($box.Height) high, less than its text."
+          if ($box.Width -le 100) { "'$name' is $($box.Width) wide: its text is cut off." }
+          if ($box.Height -le 36) { "'$name' is $($box.Height) high, less than its text." }
         }
+        Assert (-not $faults) ($faults -join ' ')
       }
     }
     Step "${how}: a question" {
