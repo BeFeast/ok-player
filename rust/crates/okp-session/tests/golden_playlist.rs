@@ -45,6 +45,7 @@ const CHECKED: &[&str] = &[
     "playlist-query.json",
     "playlist-query-reply.json",
     "playlist-query-reply-empty.json",
+    "playlist-query-reply-waiting.json",
     "playlist-events.json",
     "playlist-enums.json",
 ];
@@ -219,6 +220,7 @@ fn the_playlist_query_and_its_replies_match_their_fixtures() {
                     repeat: RepeatMode::All,
                     shuffle: true,
                     scanning: false,
+                    waiting_at: None,
                 },
             },
         },
@@ -236,6 +238,36 @@ fn the_playlist_query_and_its_replies_match_their_fixtures() {
                     repeat: RepeatMode::Off,
                     shuffle: false,
                     scanning: false,
+                    waiting_at: None,
+                },
+            },
+        },
+    );
+}
+
+#[test]
+fn a_playlist_whose_video_waits_for_play_matches_its_fixture() {
+    golden(
+        "playlist-query-reply-waiting.json",
+        QueryReply {
+            schema_version: SCHEMA_VERSION,
+            result: QueryResult::Playlist {
+                playlist: PlaylistState {
+                    guest: false,
+                    original_url: None,
+                    items: vec![PlaylistEntry {
+                        source: MediaSource {
+                            kind: SourceKind::Url,
+                            location: "https://www.youtube.com/watch?v=fixture0001".to_owned(),
+                            path_bytes: None,
+                        },
+                        title: "Fixture YouTube".to_owned(),
+                    }],
+                    current_index: Some(0),
+                    repeat: RepeatMode::Off,
+                    shuffle: false,
+                    scanning: false,
+                    waiting_at: Some(77),
                 },
             },
         },
@@ -266,6 +298,7 @@ fn the_playlist_event_follows_the_snapshot_change_in_its_fixture() {
                         repeat: RepeatMode::Off,
                         shuffle: false,
                         scanning: true,
+                        waiting_at: None,
                     },
                 },
             ],

@@ -33,8 +33,22 @@ struct BrowserQueue: View {
                 }
             }
             Divider()
+            if let waiting = playlist.waiting {
+                Button(action: chrome.playWaiting) {
+                    HStack {
+                        Label(waiting.title, systemImage: "play.fill").lineLimit(1)
+                        Spacer()
+                        Text(waiting.clock).monospacedDigit().foregroundStyle(.secondary)
+                    }.frame(height: 26).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Play " + waiting.title).accessibilityLabel("Play " + waiting.title + " from " + waiting.clock)
+                .historyBounds("queue.waiting", action: chrome.playWaiting)
+            }
             if upcoming.isEmpty && library.queued.isEmpty {
-                Text("Choose Play Next on a cover to add a video.").foregroundStyle(.secondary)
+                if playlist.waiting == nil {
+                    Text("Choose Play Next on a cover to add a video.").foregroundStyle(.secondary)
+                }
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
@@ -49,7 +63,7 @@ struct BrowserQueue: View {
                         }
                     }
                 }.frame(height: min(236, CGFloat(upcoming.count + library.queued.count) * 38))
-                if !chrome.playing && !library.queued.isEmpty {
+                if !chrome.playing && !library.queued.isEmpty && playlist.waiting == nil {
                     Button("Play Queue", action: chrome.playQueued).buttonStyle(.borderedProminent)
                 }
             }

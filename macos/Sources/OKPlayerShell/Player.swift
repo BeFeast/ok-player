@@ -751,6 +751,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
     }
+    /// Start the YouTube video of the last launch where it was left, with its queue.
+    func playWaiting() {
+        guard let client, let waiting = client.store.playlist.waiting else { return }
+        let result = client.dispatch(.setPaused(paused: false))
+        statusLayer.opened(result)
+        if case .rejected = result { return }
+        showOpening(waiting.title)
+    }
     /// History's Open in Karaoke: the session opens `source` and starts karaoke for it once
     /// it has loaded, from the cache when the file's result is there.
     func playInKaraoke(_ source: MediaSource, resumeFrom: Double? = nil) {
@@ -1010,6 +1018,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if settings.window?.isVisible == true { settings.refreshVideoSettings() }
         }
         playlist.state = client.store.playlist
+        let waiting = client.store.privateSession ? nil : client.store.playlist.waiting
+        if history.welcome.waiting != waiting { history.welcome.waiting = waiting }
         if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
         system.privateSession = client.store.privateSession
         if shouldRunSystemIntegration {
@@ -1113,6 +1123,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let verification { verification.finish(status: "blocked_environment", error: message) }
         if smoke { shutdown(); exit(1) }
     }
+    /// A video that waits for Play is no part of an album or of the server's queue: it is kept whatever they do.
+    static func quitKeepsQueue(complete: Bool, playlist: PlaylistState) -> Bool {
+        complete || playlist.waitingAt != nil
+    }
+    /// Play Next starts at once only when it has nothing to follow, not even a video that waits.
+    static func playNextStarts(_ store: SessionStore) -> Bool {
+        store.snapshot.source == nil && store.playlist.waitingAt == nil
+    }
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
@@ -1122,7 +1140,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
         // The primary session owns this handoff. Never substitute a parked
         // movie for the active, independently decoded Music queue.
-        let resumePrimary = usesQueueResume && jellyfinLibrary.primaryQueueIsComplete
+        let resumePrimary = usesQueueResume && Self.quitKeepsQueue(
+            complete: jellyfinLibrary.primaryQueueIsComplete, playlist: client?.store.playlist ?? PlaylistState())
         if resumePrimary { client?.dispatch(.closeForQuit) }
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()

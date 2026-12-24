@@ -1419,13 +1419,25 @@ impl Session {
                         | PlaylistAction::Previous {}
                         | PlaylistAction::Jump { .. }
                 );
-                if opens {
+                // A folder is read first, and may hold nothing that plays. Until then the
+                // video of the last launch goes on waiting.
+                let may_read =
+                    state.relaunch.has_page() && matches!(action, PlaylistAction::Open { .. });
+                if opens && !may_read {
                     state.relaunch.supersede();
                 }
                 if opens || steps {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
                 }
                 let result = state.dispatch_playlist(engine, action);
+                if may_read
+                    && matches!(
+                        result,
+                        DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
+                    )
+                {
+                    state.relaunch.supersede();
+                }
                 if steps {
                     state.step_replaces_queue(&result);
                 }
@@ -1583,11 +1595,11 @@ impl Session {
                     DispatchResult::Applied {}
                 }
                 Command::HandleLink { uri, origin } => {
-                    state.relaunch.supersede();
+                    state.relaunch.link_arrives();
                     state.handle_link(engine, uri, *origin)
                 }
                 Command::HandleLaunchArgs { args, origin } => {
-                    state.relaunch.supersede();
+                    state.relaunch.link_arrives();
                     state.handle_launch_args(engine, args, *origin)
                 }
                 _ => rejected(RejectReason::Malformed),
@@ -1883,7 +1895,7 @@ impl Session {
                 })
             }
             Query::Playlist {} => QueryResult::Playlist {
-                playlist: lock(&self.shared.state).playlist.state(),
+                playlist: lock(&self.shared.state).playlist_state(),
             },
             Query::QueueView {} => {
                 self.with_refreshed_state(|state, snapshot| QueryResult::QueueView {
@@ -3220,6 +3232,8 @@ impl State {
                 self.relaunch.discard();
             } else if matches!(command, Command::Open { .. }) {
                 self.relaunch.supersede();
+            } else if self.history.is_private() {
+                self.relaunch.closed_in_private();
             } else {
                 self.relaunch.cancel();
             }
@@ -3279,8 +3293,8 @@ impl State {
         self.reconcile_observation(engine, &observation);
         self.poll_open_replay_verify(engine);
         self.poll_url_resolver(engine);
-        self.poll_link_dispatcher(engine);
         self.poll_relaunch(engine);
+        self.poll_link_dispatcher(engine);
         self.poll_replay_cache(engine, &observation);
         if self.chapter_frames.changed() {
             self.queue.push_once(Event::ChapterFramesChanged {});
@@ -4317,7 +4331,7 @@ impl State {
             .history
             .commit_trashed(&item, unload_current, &mut self.queue);
         if self.playlist.remove_unavailable_source(&item)
-            && let Some(playlist) = self.playlist.take_changed()
+            && let Some(playlist) = self.changed_playlist()
         {
             self.queue.set_playlist(playlist);
         }
@@ -7641,6 +7655,10 @@ impl State {
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
+        // The video that waits counts as open, but nothing can seek in it.
+        if let Some(PlaylistItem::Url(page)) = self.waiting_row() {
+            return PlaybackSummary::opening(ok_player_uri::Target::Url(page));
+        }
         integration::playback_summary(self.machine.machine(), self.end_failed)
     }
 
@@ -7742,6 +7760,10 @@ impl State {
                     audio_track,
                     subtitle_track,
                 };
+                if let Some(place) = self.page_to_play(&command) {
+                    return self.play_page(engine, place);
+                }
+                self.relaunch.supersede();
                 let result = self.forward(engine, &command);
                 if matches!(result, DispatchResult::Accepted { .. }) {
                     if parsed.audio == Some(TrackSelection::Off) {
@@ -7761,6 +7783,10 @@ impl State {
     }
 
     fn poll_link_dispatcher(&mut self, engine: &dyn Engine) {
+        // What a link means depends on the video of the last launch.
+        if self.relaunch.is_reading_page() {
+            return;
+        }
         let completed = self.link_dispatcher.poll();
         for evaluated in completed {
             if evaluated.user_open_serial < self.relaunch.privacy_serial {
@@ -7815,9 +7841,14 @@ impl State {
                         audio_track: None,
                         subtitle_track: None,
                     };
-                    let result = self.forward(engine, &command);
-                    self.playlist.follow(&command, &result);
-                    self.new_queue_open(&result);
+                    if let Some(place) = self.page_to_play(&command) {
+                        self.play_page(engine, place);
+                    } else {
+                        self.relaunch.supersede();
+                        let result = self.forward(engine, &command);
+                        self.playlist.follow(&command, &result);
+                        self.new_queue_open(&result);
+                    }
                     if validated.start_dropped() {
                         self.queue.push(Event::Notice {
                             text: integration::START_DROPPED_MESSAGE.to_owned(),
@@ -7856,7 +7887,8 @@ impl State {
                         LinkQueueMode::AfterCurrent => QueueMode::PlayNext,
                     };
                     let source = integration::target_to_media_source(&item);
-                    let current = self.machine.machine().snapshot().source.clone();
+                    let open = self.machine.machine().snapshot().source.clone();
+                    let current = open.or_else(|| self.waiting_row());
                     match self.playlist.dispatch(
                         &PlaylistAction::Queue {
                             sources: vec![source.clone()],
@@ -7865,7 +7897,7 @@ impl State {
                         current.as_ref(),
                     ) {
                         Step::Reply(DispatchResult::Applied {}) => {
-                            if let Some(playlist) = self.playlist.take_changed() {
+                            if let Some(playlist) = self.changed_playlist() {
                                 self.queue.set_playlist(playlist);
                             }
                             self.queue.push(Event::Notice {
@@ -8907,7 +8939,8 @@ impl State {
         } else {
             None
         };
-        let current = self.machine.machine().snapshot().source.clone();
+        let open = self.machine.machine().snapshot().source.clone();
+        let current = open.or_else(|| self.waiting_row());
         let mut saved_count = None;
         let result = match self.playlist.dispatch(action, current.as_ref()) {
             Step::Reply(result) => result,
@@ -9010,6 +9043,9 @@ impl State {
                     // A late folder read or automatic advance cannot release
                     // a Private or forget guard from a newer boundary.
                     let fresh = !open.is_automatic() && self.relaunch.public_scan;
+                    if self.relaunch.has_page() && open.opens_new_queue() {
+                        self.relaunch.supersede();
+                    }
                     let result = self.open_planned(engine, open, fresh);
                     if fresh {
                         self.new_queue_open(&result);
@@ -9029,7 +9065,7 @@ impl State {
                 }
             }
         }
-        if let Some(playlist) = self.playlist.take_changed() {
+        if let Some(playlist) = self.changed_playlist() {
             self.queue.set_playlist(playlist);
         }
     }

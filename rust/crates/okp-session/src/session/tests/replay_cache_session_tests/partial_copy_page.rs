@@ -587,7 +587,9 @@ fn played_from_disk(session: &Session) {
 fn a_video_that_waited_for_play_starts_from_its_half_copy_like_any_open() {
     let root = TestDir::new();
     let (session, handle) = waits_for_play(&root);
-    let _copy = half_a_copy(&session, PAGE);
+    let copy = half_a_copy(&session, PAGE);
+    // From the fourth second on, a copy plays only if it goes on for ten more.
+    fs::write(&copy.growing, &copy.video[..copy.video.len() - 500]).unwrap();
     let result = session.dispatch(&Command::TogglePause {});
     assert!(matches!(result, DispatchResult::Accepted { .. }));
     let loads = lock(&handle.partial_loads).clone();
