@@ -138,7 +138,9 @@ fn link_at(text: &str, start: usize) -> Option<Found> {
             return None;
         }
         let ending = host.rsplit('.').next()?;
-        let known = BARE_ENDINGS.iter().position(|known| *known == ending);
+        let known = BARE_ENDINGS
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(ending));
         let www = host.len() > 4 && host[..4].eq_ignore_ascii_case("www.");
         if !(www && host[4..].contains('.')
             || known.is_some_and(|index| index < 3 || after.starts_with('/')))
@@ -478,6 +480,7 @@ mod tests {
             ),
             ("Shop example.com.", "example.com", "https://example.com"),
             ("bit.ly/2x", "bit.ly/2x", "https://bit.ly/2x"),
+            ("GitHub.IO/name", "GitHub.IO/name", "https://GitHub.IO/name"),
         ] {
             let url = if url.is_empty() { shown } else { url };
             assert_eq!(
