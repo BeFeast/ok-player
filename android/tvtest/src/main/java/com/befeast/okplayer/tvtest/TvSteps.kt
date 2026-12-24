@@ -191,7 +191,8 @@ class TvSteps {
     fun readTheCode() {
         see("wants to control OK Player", 30)
         picture("4-code")
-        val code = find(By.text(Regex("[BCDFGHJKLMNPQRSTVWXZ]{3} [BCDFGHJKLMNPQRSTVWXZ]{3}").toPattern()))!!.text
+        // Six letters, or six digits from an app before pairing version 2. The script knows which.
+        val code = find(By.text(Regex("[A-Z]{3} [A-Z]{3}|[0-9]{3} [0-9]{3}").toPattern()))!!.text
         tell("code", code.replace(" ", ""))
         assertTrue("the code goes away", gone(By.textContains("wants to control"), 30_000))
     }
