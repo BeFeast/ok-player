@@ -311,10 +311,6 @@ pub(crate) fn current_history_source(state: &PlayerState) -> Option<PlaylistItem
         })
 }
 
-pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
-    load_media_path_internal(state, path, true);
-}
-
 pub(crate) fn load_media_url(state: &Rc<RefCell<PlayerState>>, url: String) {
     if is_media_url(&url) {
         note_window_open(state);
@@ -475,17 +471,11 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     true
 }
 
-pub(crate) fn load_media_path_internal(
-    state: &Rc<RefCell<PlayerState>>,
-    path: PathBuf,
-    save_previous: bool,
-) {
+pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
     if !is_media_path(&path) {
         return;
     }
-    if save_previous {
-        note_window_open(state);
-    }
+    note_window_open(state);
     let source = PlaylistItem::Local(path.clone());
     let start = prepare_history_open(state, &source);
 

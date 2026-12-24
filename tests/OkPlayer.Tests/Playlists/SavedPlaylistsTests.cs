@@ -361,6 +361,16 @@ public sealed class SavedPlaylistsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_private_session_that_begins_when_a_save_was_already_asked_for_counts()
+    {
+        await _playlists.ReloadAsync();
+        _playlists.Changed += () => _app.Private = true; // the save has begun, and nobody has told the window yet
+
+        Assert.False(await _playlists.SaveCopyAsync("Secret", [File("a")]));
+        Assert.Empty(_library.Saved);
+    }
+
+    [Fact]
     public async Task A_change_that_ends_in_a_private_session_does_not_name_the_playlist()
     {
         _library.SaveSnapshot("Secret", [File("a")]);

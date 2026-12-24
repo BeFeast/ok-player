@@ -349,10 +349,6 @@ impl PreviewScheduler {
         self.source.as_ref()
     }
 
-    pub fn active_key(&self) -> Option<&str> {
-        self.active_key.as_deref()
-    }
-
     pub fn is_cached(&self, key: &str) -> bool {
         self.cached_set.contains(key)
     }

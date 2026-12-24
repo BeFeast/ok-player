@@ -25,6 +25,7 @@ public class NetworkPathTests
     [Theory]
     [InlineData(DriveType.Network, true)]           // mapped network drive — bypasses File.Exists
     [InlineData(DriveType.Fixed, false)]            // local fixed disk
+    [InlineData(DriveType.Removable, false)]        // USB while plugged in
     [InlineData(DriveType.NoRootDirectory, false)]  // unplugged local drive — must NOT be treated as network
     public void IsNetwork_OnlyMappedNetworkDriveBypasses(DriveType type, bool expected)
         => Assert.Equal(expected, NetworkPath.IsNetwork(RootedMediaPath(), _ => type));

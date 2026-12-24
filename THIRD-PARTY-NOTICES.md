@@ -12,7 +12,8 @@ mirrors mpv.net and IINA.
 - **Components bundled:** `libmpv-2.dll` in Windows packages, a patched
   `libmpv.so.2` in the Linux `.deb` and AppImage packages, and a source-built
   `libmpv.so` in the Flatpak beta package.
-- **License:** GPL-2.0-or-later when built with GPL components (as bundled here); core mpv is
+- **License:** GPL-2.0-or-later when built with GPL components (as bundled here; `libmpv-2.dll` as a
+  whole is under GPL-3.0-or-later, because the FFmpeg inside it is, see below); core mpv is
   otherwise LGPL-2.1-or-later. Full text: <https://github.com/mpv-player/mpv/blob/master/LICENSE.GPL>
 - **Copyright:** © the mpv developers and the MPlayer/mplayer2 projects it descends from.
 
@@ -391,9 +392,9 @@ prost (0.14.6, by Dan Burkert, Lucio Franco, Casper Meijn and the Tokio contribu
   `ffmpeg.exe` — a GPL `win64-gpl` build from <https://github.com/FFmpeg-Builds/FFmpeg-Builds> — used by OK
   Player for media processing (subtitle-sync audio clips; cut/convert/remux). The build is pinned in
   `scripts/fetch-ffmpeg.ps1`.
-- **License:** GPL-2.0-or-later for these builds (FFmpeg is LGPL-2.1-or-later by default, but
-  GPL-only components are enabled in the builds bundled here).
-  Full text: <https://www.ffmpeg.org/legal.html>
+- **License:** GPL-3.0-or-later for both Windows builds: they are configured with `--enable-gpl
+  --enable-version3` (FFmpeg by itself is LGPL-2.1-or-later). The GPLv3 text is the player's own
+  `LICENSE.txt`. About FFmpeg's licenses: <https://www.ffmpeg.org/legal.html>
 - **Copyright:** © the FFmpeg developers.
 
 The Flatpak beta links libmpv against the GNOME/Freedesktop runtime FFmpeg
@@ -691,5 +692,9 @@ OK Player's source is at <https://github.com/BeFeast/ok-player>. The correspondi
 bundled GPL components (mpv, FFmpeg) is available from the upstream projects linked above; mpv's
 Windows builds and their build scripts are published at <https://github.com/zhongfly/mpv-winbuild>
 and <https://sourceforge.net/projects/mpv-player-windows/>, and the standalone `ffmpeg.exe` build
-and its build scripts at <https://github.com/FFmpeg-Builds/FFmpeg-Builds>. The source and build scripts of
+and its build scripts at <https://github.com/FFmpeg-Builds/FFmpeg-Builds>. The bundled one is the build
+`ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1`: FFmpeg at
+<https://github.com/FFmpeg/FFmpeg/tree/b19b76de5528db185d0887a931957afbb16d3194>, with the build scripts, which
+name the source of every library in it, at
+<https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/autobuild-2026-11-30-12-45>. The source and build scripts of
 `yt-dlp.exe` are at <https://github.com/yt-dlp/yt-dlp>.

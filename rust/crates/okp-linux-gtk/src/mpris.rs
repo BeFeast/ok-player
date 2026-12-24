@@ -650,6 +650,10 @@ pub(crate) fn mpris_title_uri_and_art(
     ("OK Player".to_owned(), None, None)
 }
 
+/// Percent-encoded `file://` URI for a local path.
+///
+/// Paths with spaces, non-ASCII characters, or non-UTF-8 bytes are routine on Linux, and the
+/// file managers and MPRIS clients that receive the location expect a URI.
 pub(crate) fn local_file_uri(path: &Path) -> String {
     gtk::gio::File::for_path(path).uri().to_string()
 }

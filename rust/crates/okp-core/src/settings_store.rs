@@ -837,20 +837,6 @@ impl SettingsStore {
         }
     }
 
-    pub fn set_replay_cache_max_bytes(&mut self, max_bytes: u64) -> bool {
-        if !(crate::replay_cache::MIN_REPLAY_CACHE_CAPACITY_BYTES
-            ..=crate::replay_cache::MAX_REPLAY_CACHE_CAPACITY_BYTES)
-            .contains(&max_bytes)
-        {
-            return false;
-        }
-        if self.replay_cache_max_bytes() != max_bytes {
-            self.data.online_video.replay_cache_max_bytes = Some(max_bytes);
-            self.dirty = true;
-        }
-        true
-    }
-
     pub fn set_youtube_cookies_source(&mut self, source: YoutubeCookiesSource) {
         if self.youtube_cookies_source() != source {
             // Keep `Off` absent so default settings files stay minimal.
@@ -903,13 +889,6 @@ impl SettingsStore {
         if self.restore_uri_scheme_default() != restore {
             // Absent rather than `false`, so a default document stays free of the section.
             self.data.integration.restore_uri_scheme_default = restore.then_some(true);
-            self.dirty = true;
-        }
-    }
-
-    pub fn set_uri_scheme_handling_enabled(&mut self, enabled: bool) {
-        if self.uri_scheme_handling_enabled() != enabled {
-            self.data.integration.handle_uri_scheme = Some(enabled);
             self.dirty = true;
         }
     }
@@ -1918,8 +1897,18 @@ impl SettingsStore {
         let json = serde_json::to_vec_pretty(data).map_err(io::Error::other)?;
         let mut staging = tempfile::NamedTempFile::new_in(parent)?;
         staging.write_all(&json)?;
-        staging.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        let mut tries = 0;
+        loop {
+            match staging.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(refusal)
+                    if crate::queue_resume::refused_for_now(&refusal.error, &mut tries) =>
+                {
+                    staging = refusal.file;
+                }
+                Err(refusal) => return Err(refusal.error),
+            }
+        }
     }
 }
 
@@ -2008,6 +1997,31 @@ mod tests {
             data: Settings::default(),
             dirty: false,
         }
+    }
+
+    /// A virus scanner opens a file that was just written, and Windows then does not replace it.
+    #[cfg(windows)]
+    #[test]
+    fn a_vocal_level_is_saved_although_a_scanner_reads_the_file_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("karaoke.json");
+        SettingsStore::edit_karaoke_vocal_level_at(path.clone(), 40).unwrap();
+        let scanner = fs::File::options()
+            .read(true)
+            .share_mode(1) // others may read it, not replace it
+            .open(&path)
+            .unwrap();
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(scanner);
+        });
+
+        let saved = SettingsStore::edit_karaoke_vocal_level_at(path.clone(), 60);
+
+        scan.join().unwrap();
+        assert!(saved.is_ok(), "{:?}", saved.err());
+        assert_eq!(SettingsStore::open_at(path).karaoke_vocal_level(), 60);
     }
 
     #[test]

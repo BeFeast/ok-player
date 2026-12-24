@@ -16,6 +16,7 @@ public sealed class LyricsSession : IDisposable
     private CancellationTokenSource _work = new();
     private LyricsTrack? _track;
     private LyricsResult? _result; // null while looking
+    private (string Path, LyricsResult Sheet)? _karaoke;
     private bool _searching;
     private bool _private;
     private bool _disposed;
@@ -62,6 +63,16 @@ public sealed class LyricsSession : IDisposable
         Supersede();
         _track = null;
         _result = null;
+        Show();
+    }
+
+    /// <summary>The lyrics that came with the karaoke of a song, or null when there are none. They are shown for that
+    /// song only, and never in place of the viewer's own .lrc file.</summary>
+    public void SetKaraoke(string? path, string? text)
+    {
+        if (_disposed || _karaoke is { } same && same.Path == path && same.Sheet.Text == text)
+            return; // the voice got louder, or something else that is not in the lyrics changed
+        _karaoke = path is not null && LyricsResult.FromText(text, LyricsOrigin.Karaoke) is { } sheet ? (path, sheet) : null;
         Show();
     }
 
@@ -156,6 +167,9 @@ public sealed class LyricsSession : IDisposable
 
     private LyricsView Project()
     {
+        bool ownFile = _result is { Origin: LyricsOrigin.File, State: LyricsState.Synced or LyricsState.Plain };
+        if (!ownFile && _karaoke is { } karaoke && karaoke.Path == _track?.Path)
+            return new LyricsView(karaoke.Sheet.State, LyricsOrigin.Karaoke, karaoke.Sheet.Sheet, null, null, LyricsAction.None);
         if (_searching)
             return Busy(LyricsState.Searching, "Searching LRCLIB for lyrics…", "Matching track metadata against LRCLIB.",
                 LyricsAction.Cancel);

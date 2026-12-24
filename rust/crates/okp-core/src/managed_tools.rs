@@ -702,7 +702,7 @@ fn discard_release(folder: &Path, entry: &str) {
 
 /// `fs::rename` for a folder that was just written. On Windows a virus scanner
 /// may hold one of its files for a moment, which refuses the rename.
-fn rename_settled(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_settled(from: &Path, to: &Path) -> io::Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         match fs::rename(from, to) {

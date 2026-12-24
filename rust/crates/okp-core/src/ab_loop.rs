@@ -17,15 +17,6 @@ pub struct AbLoopPoints {
     pub b: Option<f64>,
 }
 
-/// High-level phase of the A–B loop state machine.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AbLoopPhase {
-    Inactive,
-    StartOnly { a: f64 },
-    EndOnly { b: f64 },
-    Looping { a: f64, b: f64 },
-}
-
 /// Kind of A–B marker drawn on the scrubber track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,25 +66,6 @@ impl AbLoopPoints {
     pub fn is_looping(self) -> bool {
         let clean = self.sanitized();
         clean.a.is_some() && clean.b.is_some()
-    }
-
-    pub fn phase(self) -> AbLoopPhase {
-        let clean = self.sanitized();
-        match (clean.a, clean.b) {
-            (Some(a), Some(b)) => AbLoopPhase::Looping { a, b },
-            (Some(a), None) => AbLoopPhase::StartOnly { a },
-            (None, Some(b)) => AbLoopPhase::EndOnly { b },
-            (None, None) => AbLoopPhase::Inactive,
-        }
-    }
-
-    /// Ordered `(start, end)` pair in seconds when both endpoints are set.
-    pub fn ordered_range(self) -> Option<(f64, f64)> {
-        let clean = self.sanitized();
-        match (clean.a, clean.b) {
-            (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
-            _ => None,
-        }
     }
 }
 
@@ -239,7 +211,6 @@ mod tests {
     #[test]
     fn cycle_transitions_from_inactive_to_a_then_b_then_clear() {
         let start = AbLoopPoints::default();
-        assert_eq!(start.phase(), AbLoopPhase::Inactive);
         assert!(!start.is_active());
 
         let with_a = next_cycle_state(start, 2.5, Some(20.0));
@@ -255,7 +226,6 @@ mod tests {
         let with_ab = next_cycle_state(with_a, 8.2, Some(20.0));
         assert_eq!(with_ab, AbLoopPoints::new(Some(2.5), Some(8.2)));
         assert!(with_ab.is_looping());
-        assert_eq!(with_ab.ordered_range(), Some((2.5, 8.2)));
         assert_eq!(
             format_notice(with_ab, true).as_deref(),
             Some("A-B loop: 00:02 - 00:08")

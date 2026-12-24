@@ -39,7 +39,7 @@ pub(crate) struct ShellKaraoke {
 
 impl Default for ShellKaraoke {
     fn default() -> Self {
-        Self::new(Some(app_cache_dir()), None, None, 0)
+        Self::new(Some(thumbnails::cache_base()), None, None, 0)
     }
 }
 
@@ -64,7 +64,7 @@ impl ShellKaraoke {
 
     pub(crate) fn from_settings(settings: &settings::SettingsStore) -> Self {
         Self::new(
-            Some(app_cache_dir()),
+            Some(thumbnails::cache_base()),
             settings.karaoke_service_url(),
             settings.karaoke_service_token(),
             settings.karaoke_vocal_level(),

@@ -44,6 +44,55 @@ public sealed class LyricsSessionTests : IDisposable
     }
 
     [Fact]
+    public async Task Karaoke_brings_lyrics_for_its_own_song_only()
+    {
+        LyricsTrack song = Track();
+        await _lyrics.ObserveAsync(song, isPrivate: true);
+
+        _lyrics.SetKaraoke(song.Path, "[00:01.00]one\n[00:02.00]two");
+
+        Assert.Equal((LyricsState.Synced, "KARAOKE", LyricsAction.None),
+            (_lyrics.View.State, _lyrics.View.Badge, _lyrics.View.Action));
+        Assert.Equal(2, _lyrics.View.Sheet.Lines.Count);
+        await _lyrics.ObserveAsync(Track("next.flac"), isPrivate: true);
+        Assert.Equal(LyricsState.Missing, _lyrics.View.State);
+        await _lyrics.ObserveAsync(song, isPrivate: true);
+        _lyrics.SetKaraoke(null, null);
+        Assert.Equal(LyricsState.Missing, _lyrics.View.State);
+        Assert.Empty(_server.Requests);
+    }
+
+    [Fact]
+    public async Task The_same_lyrics_of_karaoke_again_leave_the_list_as_it_is()
+    {
+        LyricsTrack song = Track();
+        await _lyrics.ObserveAsync(song, isPrivate: true);
+        _lyrics.SetKaraoke(song.Path, "[00:01.00]one\n[00:02.00]two");
+        var sheet = _lyrics.View.Sheet;
+        int changed = 0;
+        _lyrics.Changed += () => changed++;
+
+        _lyrics.SetKaraoke(song.Path, "[00:01.00]one\n[00:02.00]two"); // the voice was made louder
+
+        Assert.Equal(0, changed);
+        Assert.Same(sheet, _lyrics.View.Sheet);
+        _lyrics.SetKaraoke(song.Path, "[00:01.00]other");
+        Assert.Equal("other", Assert.Single(_lyrics.View.Sheet.Lines).Text);
+    }
+
+    [Fact]
+    public async Task The_lyrics_file_of_the_viewer_comes_before_those_of_karaoke()
+    {
+        File.WriteAllText(Path.Combine(_folder, "song.lrc"), "[00:01.00]mine");
+        await _lyrics.ObserveAsync(Track(), isPrivate: false);
+
+        _lyrics.SetKaraoke(Track().Path, "[00:01.00]theirs");
+
+        Assert.Equal("mine", Assert.Single(_lyrics.View.Sheet.Lines).Text);
+        Assert.Null(_lyrics.View.Badge);
+    }
+
+    [Fact]
     public async Task The_next_song_and_late_tags_ask_nobody_either()
     {
         _server.Reply(Synced);

@@ -170,6 +170,15 @@ impl HistoryStore {
         Ok(true)
     }
 
+    /// Whether the row of `source` is hidden from History, when it has a row.
+    #[cfg(test)]
+    pub(super) fn hidden_from_history(&self, source: &PlaylistItem) -> Option<bool> {
+        self.data
+            .files
+            .get(&source.history_key())
+            .map(|entry| entry.view.hidden_from_history)
+    }
+
     /// Only a confirmed, recorded reopen cancels a dismissal. Periodic saves
     /// from the existing play must leave the user's choice intact.
     pub(super) fn confirmed_open(&mut self, source: &PlaylistItem, private: bool) {

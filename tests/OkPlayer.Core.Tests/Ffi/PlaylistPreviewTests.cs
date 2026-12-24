@@ -118,9 +118,20 @@ public sealed class PlaylistPreviewTests : IDisposable
 /// <summary>A test that needs a shell script as a program.</summary>
 internal sealed class UnixFactAttribute : FactAttribute
 {
+    public const string Reason = "Windows cannot start a shell script as a program.";
+
     public UnixFactAttribute()
     {
         if (OperatingSystem.IsWindows())
-            Skip = "Windows cannot start a shell script as a program.";
+            Skip = Reason;
+    }
+}
+
+internal sealed class UnixTheoryAttribute : TheoryAttribute
+{
+    public UnixTheoryAttribute()
+    {
+        if (OperatingSystem.IsWindows())
+            Skip = UnixFactAttribute.Reason;
     }
 }

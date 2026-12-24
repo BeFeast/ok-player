@@ -20,9 +20,6 @@ public static class Log
     private static StreamWriter? _writer;
     private static string? _path;
 
-    /// <summary>Absolute path of the current session's log file (null if the file couldn't be opened).</summary>
-    public static string? FilePath => _path;
-
     /// <summary>The directory logs are written to — surfaced so the UI can offer "open log folder".</summary>
     public static string Directory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OkPlayer", "logs");
@@ -30,7 +27,6 @@ public static class Log
     // The most recent breadcrumb, kept so the watchdog (and a crash) can name "what we were doing" even when
     // nothing threw — for a pure hang this is the single most useful field in the file.
     private static volatile string _lastStep = "(startup)";
-    public static string LastStep => _lastStep;
 
     /// <summary>Open the per-launch file and write the environment header. Call once, as early as possible
     /// (before anything else can fault). Safe to call before <see cref="App"/> is constructed.</summary>

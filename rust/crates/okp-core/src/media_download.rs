@@ -144,24 +144,6 @@ impl fmt::Display for DownloadRejection {
 
 impl std::error::Error for DownloadRejection {}
 
-/// Downloader admission failure when another request owns the single native worker.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DownloadBusy {
-    pub active_job_id: DownloadJobId,
-}
-
-impl fmt::Display for DownloadBusy {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "media download job {} is already active",
-            self.active_job_id.0
-        )
-    }
-}
-
-impl std::error::Error for DownloadBusy {}
-
 /// Monotonic byte progress for an accepted job.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MediaDownloadProgress {
@@ -237,69 +219,6 @@ pub enum MediaDownloadEvent {
         job_id: DownloadJobId,
         outcome: MediaDownloadOutcome,
     },
-}
-
-/// Pure one-job lifecycle helper used by adapters to suppress stale or duplicate events.
-#[derive(Clone, Debug, Default)]
-pub struct MediaDownloadLifecycle {
-    active: Option<ActiveDownload>,
-}
-
-#[derive(Clone, Debug)]
-struct ActiveDownload {
-    job_id: DownloadJobId,
-    downloaded_bytes: u64,
-}
-
-impl MediaDownloadLifecycle {
-    pub fn active_job_id(&self) -> Option<DownloadJobId> {
-        self.active.as_ref().map(|active| active.job_id)
-    }
-
-    pub fn begin(&mut self, job_id: DownloadJobId) -> Result<MediaDownloadEvent, DownloadBusy> {
-        if let Some(active) = &self.active {
-            return Err(DownloadBusy {
-                active_job_id: active.job_id,
-            });
-        }
-        self.active = Some(ActiveDownload {
-            job_id,
-            downloaded_bytes: 0,
-        });
-        Ok(MediaDownloadEvent::Started { job_id })
-    }
-
-    /// Record progress for the active job. Stale IDs are ignored and byte counts never regress.
-    pub fn progress(
-        &mut self,
-        job_id: DownloadJobId,
-        downloaded_bytes: u64,
-        total_bytes: Option<u64>,
-    ) -> Option<MediaDownloadEvent> {
-        let active = self
-            .active
-            .as_mut()
-            .filter(|active| active.job_id == job_id)?;
-        active.downloaded_bytes = active.downloaded_bytes.max(downloaded_bytes);
-        Some(MediaDownloadEvent::Progress(MediaDownloadProgress {
-            job_id,
-            downloaded_bytes: active.downloaded_bytes,
-            total_bytes,
-        }))
-    }
-
-    /// Finish the active job exactly once. Stale and duplicate terminals are ignored.
-    pub fn finish(
-        &mut self,
-        job_id: DownloadJobId,
-        outcome: MediaDownloadOutcome,
-    ) -> Option<MediaDownloadEvent> {
-        if self.active.as_ref().map(|active| active.job_id) != Some(job_id) {
-            return None;
-        }
-        self.active = None;
-        Some(MediaDownloadEvent::Terminal { job_id, outcome })
-    }
 }
 
 /// True for an `http(s)://` URL with a host and no embedded credentials: the sources a
@@ -440,55 +359,6 @@ mod tests {
             Err(DownloadRejection::UnsafeTarget)
         );
         assert!(DownloadedMedia::new("/tmp/job/media", 42).is_err());
-    }
-
-    #[test]
-    fn lifecycle_allows_one_job_monotonic_progress_and_one_terminal() {
-        let mut lifecycle = MediaDownloadLifecycle::default();
-        assert_eq!(
-            lifecycle.begin(DownloadJobId(7)),
-            Ok(MediaDownloadEvent::Started {
-                job_id: DownloadJobId(7)
-            })
-        );
-        assert_eq!(
-            lifecycle.begin(DownloadJobId(8)),
-            Err(DownloadBusy {
-                active_job_id: DownloadJobId(7)
-            })
-        );
-        assert!(
-            lifecycle
-                .progress(DownloadJobId(99), 10, Some(100))
-                .is_none()
-        );
-        assert_eq!(
-            lifecycle.progress(DownloadJobId(7), 60, Some(100)),
-            Some(MediaDownloadEvent::Progress(MediaDownloadProgress {
-                job_id: DownloadJobId(7),
-                downloaded_bytes: 60,
-                total_bytes: Some(100),
-            }))
-        );
-        assert_eq!(
-            lifecycle.progress(DownloadJobId(7), 20, Some(100)),
-            Some(MediaDownloadEvent::Progress(MediaDownloadProgress {
-                job_id: DownloadJobId(7),
-                downloaded_bytes: 60,
-                total_bytes: Some(100),
-            }))
-        );
-        let terminal = lifecycle.finish(DownloadJobId(7), MediaDownloadOutcome::Cancelled);
-        assert!(matches!(
-            terminal,
-            Some(MediaDownloadEvent::Terminal { .. })
-        ));
-        assert!(
-            lifecycle
-                .finish(DownloadJobId(7), MediaDownloadOutcome::Cancelled)
-                .is_none()
-        );
-        assert_eq!(lifecycle.active_job_id(), None);
     }
 
     #[test]

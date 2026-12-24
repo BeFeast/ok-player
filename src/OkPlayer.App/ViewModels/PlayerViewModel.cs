@@ -164,7 +164,7 @@ public partial class PlayerViewModel : ObservableObject
             ("time-pos", MpvFormat.Double), ("duration", MpvFormat.Double), ("pause", MpvFormat.Flag),
             ("volume", MpvFormat.Double), ("mute", MpvFormat.Flag), ("speed", MpvFormat.Double),
             ("media-title", MpvFormat.String), ("sid", MpvFormat.String), ("aid", MpvFormat.String),
-            ("secondary-sid", MpvFormat.String), ("metadata", MpvFormat.None),
+            ("secondary-sid", MpvFormat.String), ("metadata", MpvFormat.None), ("lavfi-complex", MpvFormat.None),
             ("sub-delay", MpvFormat.Double), ("sub-scale", MpvFormat.Double), ("chapter", MpvFormat.Int64),
             ("dwidth", MpvFormat.Int64), ("dheight", MpvFormat.Int64),
             ("demuxer-cache-time", MpvFormat.Double), ("eof-reached", MpvFormat.Flag),
@@ -220,7 +220,7 @@ public partial class PlayerViewModel : ObservableObject
         var subs = new List<TrackInfo>();
         var auds = new List<TrackInfo>();
         var secondarySubs = new List<TrackInfo>();
-        var (subOff, secondaryOff) = ReadTracks(subs, auds, secondarySubs);
+        var (subOff, secondaryOff, stemPlays) = ReadTracks(subs, auds, secondarySubs);
         var chapters = ReadChapters();
         double? duration = _engine?.GetPropertyDouble("duration");
         string? title = _engine?.GetPropertyString("media-title");
@@ -234,7 +234,7 @@ public partial class PlayerViewModel : ObservableObject
             if (!string.IsNullOrEmpty(title))
                 MediaTitle = _nfoTitle ?? title; // before anything shows it: the event for it can come after this one
             HasMedia = true;
-            ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff);
+            ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff, stemPlays);
             ApplyChapters(chapters);
             if (CurrentChapterIndex >= Chapters.Count)
                 CurrentChapterIndex = -1; // a shorter/empty new file must not keep the prior index
@@ -319,14 +319,14 @@ public partial class PlayerViewModel : ObservableObject
         if (d is null)
             return;
 
-        if (name is "sid" or "aid" or "secondary-sid")
+        if (name is "sid" or "aid" or "secondary-sid" or "lavfi-complex") // a graph takes tracks while "aid" stays "no"
         {
             // selection changed: re-read the track list off the UI thread, then apply on it.
             var subs = new List<TrackInfo>();
             var auds = new List<TrackInfo>();
             var secondarySubs = new List<TrackInfo>();
-            var (subOff, secondaryOff) = ReadTracks(subs, auds, secondarySubs);
-            d.TryEnqueue(() => ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff));
+            var (subOff, secondaryOff, stemPlays) = ReadTracks(subs, auds, secondarySubs);
+            d.TryEnqueue(() => ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff, stemPlays));
             return;
         }
 
@@ -363,16 +363,16 @@ public partial class PlayerViewModel : ObservableObject
 
     // ---- off-thread reads (libmpv's client API is thread-safe; we never touch the render context here) ----
 
-    private (bool SubOff, bool SecondaryOff) ReadTracks(List<TrackInfo> subs, List<TrackInfo> auds, List<TrackInfo> secondarySubs)
+    private (bool SubOff, bool SecondaryOff, bool StemPlays) ReadTracks(List<TrackInfo> subs, List<TrackInfo> auds, List<TrackInfo> secondarySubs)
     {
         if (_engine is not { } e)
-            return (true, true);
+            return (true, true, false);
         // The SECONDARY subtitle is matched by id against secondary-sid (it's set to a concrete id, never
         // "auto"). The PRIMARY uses track-list/selected — which also resolves an "auto"/default selection mpv
         // makes for us — minus the track that's the secondary (a secondary track also reports selected=yes,
         // and would otherwise show a stray checkmark in the primary list).
         string secondarySid = e.GetPropertyString("secondary-sid") ?? "no";
-        bool anyPrimary = false;
+        bool anyPrimary = false, stemPlays = false;
         long count = e.GetPropertyLong("track-list/count") ?? 0;
         for (long i = 0; i < count; i++)
         {
@@ -393,6 +393,10 @@ public partial class PlayerViewModel : ObservableObject
                 subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, Label = Check(isPrimary) + baseName + ext });
                 secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, Label = Check(isSecondary) + baseName + ext });
             }
+            else if (type == "audio" && KaraokeSession.IsStem(external, title))
+            {
+                stemPlays |= selected; // chosen with the karaoke buttons, not from the list of tracks
+            }
             else if (type == "audio")
             {
                 var parts = new List<string> { baseName };
@@ -403,7 +407,7 @@ public partial class PlayerViewModel : ObservableObject
                 auds.Add(new TrackInfo { Id = id, Selected = selected, External = external, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
             }
         }
-        return (!anyPrimary, secondarySid == "no");
+        return (!anyPrimary, secondarySid == "no", stemPlays);
     }
 
     private static string Check(bool on) => on ? Glyph(0x2713) + "  " : string.Empty;
@@ -526,7 +530,7 @@ public partial class PlayerViewModel : ObservableObject
     }
 
     private void ApplyTracks(List<TrackInfo> subs, List<TrackInfo> auds, bool subOff,
-                             List<TrackInfo> secondarySubs, bool secondaryOff)
+                             List<TrackInfo> secondarySubs, bool secondaryOff, bool stemPlays)
     {
         SubtitleTracks.Clear();
         foreach (var t in subs) SubtitleTracks.Add(t);
@@ -539,7 +543,9 @@ public partial class PlayerViewModel : ObservableObject
         // Cache the current primary-sub / audio selection for the save path (history remembers it per file).
         // -1 == off/none; otherwise the selected track's id. Read from the freshly-built lists, no mpv call.
         CurrentSubtitleId = subOff ? -1 : (int?)(subs.FirstOrDefault(t => t.Selected)?.Id) ?? -1;
-        CurrentAudioId = (int?)(auds.FirstOrDefault(t => t.Selected)?.Id) ?? -1;
+        // Karaoke is no choice among the tracks of the file: what was chosen before it stays.
+        if (!stemPlays)
+            CurrentAudioId = (int?)(auds.FirstOrDefault(t => t.Selected)?.Id) ?? -1;
         // A second simultaneous subtitle is only meaningful with at least two tracks (e.g. native + a
         // learning language); below that, hide the secondary picker to keep the flyout calm — UNLESS a
         // secondary is already active (mpv can carry secondary-sid into a 1-track file), so the user always
@@ -855,24 +861,6 @@ public partial class PlayerViewModel : ObservableObject
 
     public void SetSpeed(double speed) => Set("speed", speed);
 
-    public void CycleSpeed()
-    {
-        double[] steps = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 };
-        int i = System.Array.FindIndex(steps, s => s >= Speed - 0.001);
-        double next = i < 0 ? steps[^1] : steps[(i + 1) % steps.Length]; // above-table speed -> top step, not slowest
-        SetSpeed(next);
-        ToastRequested?.Invoke($"{next:0.00}{Glyph(0x00D7)}");
-    }
-
-    public void TakeScreenshot()
-    {
-        if (_engine is not { } e)
-            return;
-        // "video" mode grabs the decoded frame directly — no render dependency, so it can't stall.
-        try { e.CommandAsync("screenshot", "video"); } catch (MpvException) { return; }
-        ToastRequested?.Invoke("Screenshot saved");
-    }
-
     public void SetSubtitleOff() => Set("sid", "no");
     public void SelectSubtitle(TrackInfo track) => Set("sid", track.Id.ToString(CultureInfo.InvariantCulture));
 
@@ -885,6 +873,7 @@ public partial class PlayerViewModel : ObservableObject
     public void SelectSubtitleId(int id) => Set("sid", id.ToString(CultureInfo.InvariantCulture));
     public void SelectAudioId(int id) => Set("aid", id.ToString(CultureInfo.InvariantCulture));
     public void SetAudioOff() => Set("aid", "no");
+    public void SetAudioAuto() => Set("aid", "auto");
     public void SeekToChapter(ChapterInfo chapter)
     {
         if (Duration > 0)

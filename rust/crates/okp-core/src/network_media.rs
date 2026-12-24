@@ -132,7 +132,7 @@ pub fn history_progress_is_eligible(is_url: bool, load_confirmed: bool) -> bool 
 
 /// True when the duration is known (finite and positive). A live stream or a
 /// not-yet-resolved network file reports no duration, so the transport readout falls
-/// back to the `--:--` sentinel (see [`crate::time_code::format_duration`]) instead of
+/// back to the `--:--` sentinel (see [`format_duration_total`]) instead of
 /// broken timeline math.
 pub fn duration_is_known(duration: Option<f64>) -> bool {
     matches!(duration, Some(value) if value.is_finite() && value > 0.0)
@@ -170,23 +170,6 @@ pub fn format_remaining_total(is_url: bool, position: f64, duration: Option<f64>
         crate::time_code::format_remaining(position, duration)
     } else {
         "-00:00".to_owned()
-    }
-}
-
-/// Classify the transport-surface state for a source from what the shell has observed.
-/// `is_loaded` is whether a source is currently loaded (a file or URL was handed to the
-/// engine); `file_loaded` is whether the engine fired `FileLoaded`; `load_error` is a
-/// reported failure. A failure wins over every other signal so a source that errors
-/// mid-load reads as `Failed`, not `Loading`.
-pub fn classify_load_state(is_loaded: bool, file_loaded: bool, load_error: bool) -> MediaLoadState {
-    if load_error {
-        MediaLoadState::Failed
-    } else if !is_loaded {
-        MediaLoadState::Idle
-    } else if file_loaded {
-        MediaLoadState::Playing
-    } else {
-        MediaLoadState::Loading
     }
 }
 
@@ -545,38 +528,6 @@ mod tests {
         assert_eq!(format_remaining_total(false, 30.0, None), "-00:00");
         assert_eq!(format_remaining_total(false, 30.0, Some(90.0)), "-01:00");
         assert_eq!(format_remaining_total(true, 95.0, Some(90.0)), "-00:00");
-    }
-
-    #[test]
-    fn classify_load_state_priority() {
-        // A failure wins over every other signal.
-        assert_eq!(
-            classify_load_state(true, true, true),
-            MediaLoadState::Failed
-        );
-        assert_eq!(
-            classify_load_state(true, false, true),
-            MediaLoadState::Failed
-        );
-        // Nothing loaded -> Idle, even if a stale file_loaded flag lingers.
-        assert_eq!(
-            classify_load_state(false, true, false),
-            MediaLoadState::Idle
-        );
-        assert_eq!(
-            classify_load_state(false, false, false),
-            MediaLoadState::Idle
-        );
-        // Loaded but no frame yet -> Loading.
-        assert_eq!(
-            classify_load_state(true, false, false),
-            MediaLoadState::Loading
-        );
-        // Loaded and a frame is up -> Playing.
-        assert_eq!(
-            classify_load_state(true, true, false),
-            MediaLoadState::Playing
-        );
     }
 
     #[test]

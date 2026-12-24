@@ -123,14 +123,6 @@ impl LyricsMetadata {
         self.trimmed_title().is_some()
     }
 
-    /// Whether `/api/get` exact lookup has all required parameters (artist, track, duration).
-    #[must_use]
-    pub fn can_exact_lookup(&self) -> bool {
-        self.trimmed_artist().is_some()
-            && self.trimmed_title().is_some()
-            && self.rounded_duration().is_some()
-    }
-
     /// Stable SHA-256 hex cache key derived from normalized metadata, or `None` when
     /// the track has no usable title tag.
     #[must_use]

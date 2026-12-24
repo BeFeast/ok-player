@@ -1,11 +1,10 @@
-//! SHA256SUMS manifest parsing and payload verification.
+//! SHA256SUMS manifest parsing and payload digests.
 //!
 //! Linux releases publish a `SHA256SUMS` asset (GNU coreutils `sha256sum`
 //! output) covering the downloadable packages. The updater verifies a
 //! downloaded payload against that manifest before handing it to a
-//! privileged installer. Parsing is strict and verification fails closed:
-//! any malformed manifest line, conflicting duplicate entry, missing entry,
-//! or digest mismatch is an error, never a skip.
+//! privileged installer. Parsing is strict: any malformed manifest line or
+//! conflicting duplicate entry is an error, never a skip.
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -13,7 +12,7 @@ use std::io::{self, Read};
 
 use sha2::{Digest, Sha256};
 
-/// Why a payload failed SHA256SUMS verification.
+/// Why a SHA256SUMS manifest was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sha256SumsError {
     /// The manifest contained no entries at all.
@@ -22,14 +21,6 @@ pub enum Sha256SumsError {
     ManifestLineInvalid { line_number: usize },
     /// The manifest listed the same file twice with different digests.
     ConflictingEntries { file_name: String },
-    /// The manifest has no entry for the payload's file name.
-    FileNotListed { file_name: String },
-    /// The payload's digest differs from the published one.
-    DigestMismatch {
-        file_name: String,
-        expected: String,
-        actual: String,
-    },
 }
 
 impl fmt::Display for Sha256SumsError {
@@ -42,17 +33,6 @@ impl fmt::Display for Sha256SumsError {
             Self::ConflictingEntries { file_name } => write!(
                 formatter,
                 "SHA256SUMS lists conflicting digests for {file_name}"
-            ),
-            Self::FileNotListed { file_name } => {
-                write!(formatter, "SHA256SUMS has no entry for {file_name}")
-            }
-            Self::DigestMismatch {
-                file_name,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "sha256 mismatch for {file_name}: expected {expected}, got {actual}"
             ),
         }
     }
@@ -154,29 +134,6 @@ pub(crate) fn hash_reader(reader: &mut impl Read) -> io::Result<(String, u64)> {
     Ok((hex, size))
 }
 
-/// Verify `payload` named `file_name` against a raw `SHA256SUMS` manifest.
-pub fn verify_payload(
-    manifest: &str,
-    file_name: &str,
-    payload: &[u8],
-) -> Result<(), Sha256SumsError> {
-    let sums = Sha256Sums::parse(manifest)?;
-    let expected = sums
-        .expected_hex(file_name)
-        .ok_or_else(|| Sha256SumsError::FileNotListed {
-            file_name: file_name.to_owned(),
-        })?;
-    let actual = sha256_hex(payload);
-    if actual != expected {
-        return Err(Sha256SumsError::DigestMismatch {
-            file_name: file_name.to_owned(),
-            expected: expected.to_owned(),
-            actual,
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,50 +217,6 @@ mod tests {
             Sha256Sums::parse(&conflicting),
             Err(Sha256SumsError::ConflictingEntries {
                 file_name: "pkg.deb".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn verify_payload_accepts_matching_payload() {
-        let manifest = format!("{ABC_SHA256}  pkg.deb\n");
-
-        assert_eq!(verify_payload(&manifest, "pkg.deb", b"abc"), Ok(()));
-    }
-
-    #[test]
-    fn verify_payload_accepts_uppercase_manifest_digest() {
-        let manifest = format!("{}  pkg.deb\n", ABC_SHA256.to_ascii_uppercase());
-
-        assert_eq!(verify_payload(&manifest, "pkg.deb", b"abc"), Ok(()));
-    }
-
-    #[test]
-    fn verify_payload_rejects_single_flipped_byte() {
-        let payload = b"pretend this is a .deb archive".to_vec();
-        let manifest = format!("{}  pkg.deb\n", sha256_hex(&payload));
-        let mut tampered = payload.clone();
-        tampered[payload.len() / 2] ^= 0x01;
-
-        assert_eq!(verify_payload(&manifest, "pkg.deb", &payload), Ok(()));
-        assert_eq!(
-            verify_payload(&manifest, "pkg.deb", &tampered),
-            Err(Sha256SumsError::DigestMismatch {
-                file_name: "pkg.deb".to_owned(),
-                expected: sha256_hex(&payload),
-                actual: sha256_hex(&tampered),
-            })
-        );
-    }
-
-    #[test]
-    fn verify_payload_rejects_unlisted_file() {
-        let manifest = format!("{ABC_SHA256}  pkg.deb\n");
-
-        assert_eq!(
-            verify_payload(&manifest, "other.deb", b"abc"),
-            Err(Sha256SumsError::FileNotListed {
-                file_name: "other.deb".to_owned()
             })
         );
     }

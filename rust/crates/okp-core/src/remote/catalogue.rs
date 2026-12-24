@@ -137,7 +137,7 @@ impl RemoteCatalogue {
             )),
             Node::Continue => {
                 let page = self.jellyfin(host, |client| client.remote_continue())?;
-                Ok(self.videos("Continue watching", "list", page, true))
+                Ok(self.videos("Continue watching", "list", page))
             }
             Node::Movies(library) => {
                 let offset = offset(cursor)?;
@@ -145,7 +145,7 @@ impl RemoteCatalogue {
                     .and_then(|library| self.known(&movies_id(library)))
                     .map_or_else(|| "Movies".to_owned(), |known| known.title);
                 let page = self.jellyfin(host, |client| client.remote_movies(library, offset))?;
-                Ok(self.videos(&title, "posters", page, true))
+                Ok(self.videos(&title, "posters", page))
             }
             Node::Shows => self.shows(host, cursor),
             Node::Folder { root, parent } => {
@@ -340,11 +340,11 @@ impl RemoteCatalogue {
         json!({"title":title,"layout":layout,"next":next,"items":items})
     }
 
-    fn videos(&self, title: &str, layout: &str, page: RemotePage, name_series: bool) -> Value {
+    fn videos(&self, title: &str, layout: &str, page: RemotePage) -> Value {
         let items = page
             .rows
             .iter()
-            .filter_map(|row| video(row, name_series))
+            .filter_map(|row| video(row, true))
             .collect();
         self.page(title, layout, items, page.next.map(|next| next.to_string()))
     }

@@ -22,8 +22,7 @@ using Windows.UI;
 
 namespace OkPlayer.App;
 
-/// <summary>The Settings window — a left nav-rail + content pane over Mica (design band 9).
-/// Appearance is the fully-built panel; the others are reserved slots for now.</summary>
+/// <summary>The Settings window — a left nav-rail + content pane over Mica (design band 9).</summary>
 public sealed partial class SettingsWindow : Window
 {
     private static readonly string[] PanelNames =
@@ -59,6 +58,7 @@ public sealed partial class SettingsWindow : Window
             App.Settings.Changed -= ApplyTheme;
             App.MpvVersionChanged -= OnMpvVersionChanged;
             App.Updates.Changed -= OnUpdatesChanged;
+            KaraokeService.Close();
             _copyStatusTimer?.Stop(); // don't let a pending copy-status tick write to a torn-down element
             if (Content is FrameworkElement r)
                 r.ActualThemeChanged -= OnActualThemeChanged;

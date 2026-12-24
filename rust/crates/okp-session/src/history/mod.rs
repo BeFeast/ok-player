@@ -150,6 +150,12 @@ struct Current {
     last_saved: Instant,
     /// Its end has been recorded; nothing more is saved for it.
     ended: bool,
+    /// The open continues the page the viewer was already watching: it is not a
+    /// new open of it, and what the viewer hid stays hidden.
+    continues_page: bool,
+    /// The place and duration that open was asked to start at, when a seek asked
+    /// for it. It is the viewer's place even if the page never loads.
+    asked_place: Option<(f64, f64)>,
 }
 
 /// The title a progress write carries for the engine's `title`: the engine's
@@ -165,7 +171,7 @@ fn engine_title_update(source: &PlaylistItem, title: &str) -> HistoryTitleUpdate
 
 impl SessionHistory {
     /// The history kept in `data_dir`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn open(data_dir: &Path) -> Self {
         Self::open_with_retention(data_dir, HistoryRetention::default())
     }
@@ -429,8 +435,32 @@ impl SessionHistory {
             title: HistoryTitleUpdate::Preserve,
             last_saved: Instant::now(),
             ended: false,
+            continues_page: false,
+            asked_place: None,
         });
         remembered
+    }
+
+    /// The open just dispatched continues the page that was playing, as a copy that
+    /// ran out or a stream that failed does. `asked_place` is the position and the
+    /// duration when a seek of the viewer's asked for that place.
+    pub(crate) fn continues_same_page(&mut self, asked_place: Option<(f64, f64)>) {
+        if let Some(current) = self.current.as_mut() {
+            current.continues_page = true;
+            current.asked_place = asked_place;
+        }
+    }
+
+    /// The position History keeps for `source`.
+    #[cfg(test)]
+    pub(crate) fn saved_position(&self, source: &PlaylistItem) -> Option<f64> {
+        self.store.resume_position_for_source(source)
+    }
+
+    /// Whether the row of `source` is hidden from History.
+    #[cfg(test)]
+    pub(crate) fn hidden_from_history(&self, source: &PlaylistItem) -> Option<bool> {
+        self.store.hidden_from_history(source)
     }
 
     /// Record a choice the user made for the media the history follows (a
@@ -694,7 +724,11 @@ impl SessionHistory {
             if current.awaiting_play {
                 return followed;
             }
-            self.store.confirmed_open(&current.source, private_session);
+            // From here the reported positions are the viewer's place.
+            current.asked_place = None;
+            if !current.continues_page {
+                self.store.confirmed_open(&current.source, private_session);
+            }
             if let Some(position) = current.resumed_at.take() {
                 queue.push(Event::History {
                     event: HistoryEvent::Resumed { position },
@@ -804,6 +838,16 @@ impl SessionHistory {
                         );
                     }
                 }
+            } else if !current.loaded
+                && let Some(place) = current.asked_place.take()
+            {
+                // The page was still opening at the place a seek asked for.
+                self.store.record_sample(
+                    &current.source,
+                    Some(place),
+                    self.private_session,
+                    HistoryTitleUpdate::Preserve,
+                );
             }
         }
         self.flush(queue);

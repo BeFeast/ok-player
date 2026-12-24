@@ -495,12 +495,6 @@ impl XRayOverlay {
     }
 }
 
-fn clear_box(container: &gtk::Box) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

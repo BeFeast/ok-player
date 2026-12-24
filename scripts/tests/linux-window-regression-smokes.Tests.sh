@@ -128,10 +128,39 @@ OKP_WINDOW_REGRESSION_SOURCE_SHA=1111111111111111111111111111111111111111 \
 assert_contains "$pass_output/results.tsv" $'non_osc_window_drag\tPASS'
 assert_contains "$pass_output/results.tsv" $'single_monitor_window_fit\tPASS'
 assert_contains "$pass_output/summary.env" 'status=pass'
+assert_contains "$pass_output/summary.env" 'source_sha=1111111111111111111111111111111111111111'
 assert_contains "$pass_output/window-fit/series-evidence.txt" \
   'source_sha=1111111111111111111111111111111111111111'
 [[ -s "$pass_output/SHA256SUMS" ]] || fail 'runner did not bind its evidence files'
-assert_contains "$pass_output/SHA256SUMS" 'window-fit/run-3/fit-xvfb-evidence.txt'
+(
+  cd "$pass_output" && sha256sum --quiet --strict -c SHA256SUMS &&
+    diff <(sed 's/^[0-9a-f]*  //' SHA256SUMS | sort) \
+      <(find . -type f ! -name SHA256SUMS -printf '%P\n' | sort)
+) || fail 'SHA256SUMS does not bind every evidence file'
+
+# From their default places, and with every single line of evidence taken away in turn.
+cat >"$exported_root/scripts/smoke-linux-window-drag.sh" <<'EOF'
+#!/usr/bin/env bash
+cp -r "$PASS_OUTPUT/${2##*/}" "$2"
+[[ "$DROP_FILE" != "${2##*/}"/* ]] || sed -i "/^$DROP_LINE\$/d" "${2%/*}/$DROP_FILE"
+EOF
+chmod +x "$exported_root/scripts/smoke-linux-window-drag.sh"
+cp "$exported_root/scripts/smoke-linux-window-drag.sh" \
+  "$exported_root/scripts/run-linux-window-fit-series.sh"
+run_without() {
+  rm -rf "$TEST_ROOT/without"
+  PASS_OUTPUT="$pass_output" DROP_FILE="$1" DROP_LINE="$2" \
+    OKP_WINDOW_REGRESSION_SOURCE_SHA=1111111111111111111111111111111111111111 \
+    "$exported_root/scripts/run-linux-window-regression-smokes.sh" \
+    "$binary" "$TEST_ROOT/without" >/dev/null 2>&1
+}
+run_without none none || fail 'runner failed with complete evidence from the default smokes'
+while IFS=: read -r file line; do
+  # The runner reads the containment line of a fit run, not its own status.
+  [[ "$file:$line" != */fit-evidence.txt:status=pass ]] || continue
+  ! run_without "$file" "$line" || fail "runner passed without $line in $file"
+  assert_contains "$TEST_ROOT/without/results.tsv" "missing exact evidence=$line; file=$file"
+done < <(cd "$pass_output" && grep -H '' window-drag/*.txt window-fit/*.txt window-fit/run-*/*.txt)
 
 partial_session_fit="$TEST_ROOT/partial-session-fit"
 sed "/'session_bus_teardown=clean'/d" "$complete_fit_series" >"$partial_session_fit"

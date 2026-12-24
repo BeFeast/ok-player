@@ -7,6 +7,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../rust"
 case "${1:-}" in
   clippy)
     cargo clippy --workspace --all-targets -- -D warnings
+    # The library of the Windows app has no engine. The workspace is built with one, so code
+    # that needs it compiles above and is missing there.
+    cargo check --locked -p okp-ffi
     ;;
   tests)
     # Everything except real_mpv_local_handoff: that one binary plays real files for a

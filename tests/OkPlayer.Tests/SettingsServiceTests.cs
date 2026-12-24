@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using OkPlayer.App.Services;
 using OkPlayer.Core;
@@ -36,43 +37,52 @@ public class SettingsServiceTests : IDisposable
     }
 
     [Fact]
-    public void Save_ThenReload_PersistsChangedValues()
+    public void Save_ThenReload_PersistsEverySetting()
     {
         var a = New();
-        a.Current.Theme = "Light";
-        a.Current.DefaultVolume = 75;
-        a.Current.SubtitleScale = 1.4;
-        a.Current.AudioNormalization = true;
-        a.Current.AudioDevice = "wasapi/{headphones}";
-        a.Current.HistoryRetentionDays = 30;
-        a.Current.Keybindings = "play-pause=P\nplay-pause=Space";
-        a.Current.Brightness = 18;
-        a.Current.Contrast = -12;
-        a.Current.Saturation = 24;
-        a.Current.Gamma = -6;
-        a.Save();
+        var settings = typeof(AppSettings).GetProperties()
+            .Where(p => p.Name != nameof(AppSettings.SchemaVersion)).ToList();
+        foreach (var setting in settings) // something else than its default
+            setting.SetValue(a.Current, setting.GetValue(a.Current) switch
+            {
+                bool on => !on,
+                int number => number + 7,
+                double number => number - 0.6, // below zero for the picture
+                _ => $"play-pause=P\nof={setting.Name}",
+            });
+        var chosen = settings.ConvertAll(setting => (setting.Name, setting.GetValue(a.Current))); // as saving may change it
+        Assert.True(a.Save());
 
         var reloaded = New().Current; // a fresh service reads the same file
-        Assert.Equal("Light", reloaded.Theme);
-        Assert.Equal(75, reloaded.DefaultVolume);
-        Assert.Equal(1.4, reloaded.SubtitleScale);
-        Assert.True(reloaded.AudioNormalization);
-        Assert.Equal("wasapi/{headphones}", reloaded.AudioDevice);
-        Assert.Equal(30, reloaded.HistoryRetentionDays);
-        Assert.Equal("play-pause=P\nplay-pause=Space", reloaded.Keybindings);
-        Assert.Equal(18.0, reloaded.Brightness);
-        Assert.Equal(-12.0, reloaded.Contrast);
-        Assert.Equal(24.0, reloaded.Saturation);
-        Assert.Equal(-6.0, reloaded.Gamma);
+        Assert.Equal(chosen, settings.ConvertAll(setting => (setting.Name, setting.GetValue(reloaded))));
     }
 
+    /// <summary>The names in the files the viewers have. A setting under another name would be lost to them.</summary>
     [Fact]
-    public void Save_ThenReload_PersistsAccentSource()
+    public void EverySettingKeepsItsNameInTheFile()
     {
-        var a = New();
-        a.Current.AccentSource = "System";
-        a.Save();
-        Assert.Equal("System", New().Current.AccentSource); // must survive a restart, not revert to teal
+        const string stored = """
+        {
+          "version": 2,
+          "playback": { "volume": 42, "resume": false, "default_speed": 1.5, "skip_step_seconds": 9, "hide_controls_when_paused": false },
+          "audio": { "normalization": true, "device": "wasapi/{headphones}" },
+          "video": { "hwdec": "no", "brightness": 18, "contrast": -12, "saturation": 24, "gamma": -6 },
+          "subtitles": { "scale": 1.4, "position": 90, "style": "Boxed" },
+          "appearance": { "theme": "Light", "palette": "Auto", "light_palette": "Riviera", "dark_palette": "Scope",
+            "accent_source": "System", "history_layout": "Grid" },
+          "updates": { "auto_check": false, "channel": "public" },
+          "advanced": { "keybindings": "play-pause=P" },
+          "privacy": { "history_retention_days": 30 }
+        }
+        """;
+        File.WriteAllText(_path, stored);
+        var service = New();
+        var defaults = new AppSettings();
+        Assert.All(typeof(AppSettings).GetProperties().Where(p => p.Name != nameof(AppSettings.SchemaVersion)), setting =>
+            Assert.NotEqual((setting.Name, setting.GetValue(defaults)), (setting.Name, setting.GetValue(service.Current))));
+
+        Assert.True(service.Save());
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(stored), JsonNode.Parse(File.ReadAllText(_path))));
     }
 
     // Regression: %APPDATA% files take brief exclusive locks from Defender / the Search indexer. The save
@@ -88,7 +98,8 @@ public class SettingsServiceTests : IDisposable
 
         a.Current.DefaultVolume = 42;          // a change we expect to survive despite the lock
         var locker = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None);
-        Task release = BriefLock.Release(locker, 60); // free it within the retry budget
+        // Free it within the retry budget.
+        Task release = BriefLock.Release(locker, 60, OkPlayer.Core.ViewerFile.Staged(_path));
         a.Save();                              // retries until the lock clears instead of giving up
         release.Wait();
 

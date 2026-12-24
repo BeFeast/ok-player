@@ -424,18 +424,12 @@ public sealed class UpdateLifecycle
         return lifecycle;
     }
 
-    public InstallKind InstallKind => _installKind;
-
     public UpdateCapability Capability() => Capability(_installKind);
 
     private static UpdateCapability Capability(InstallKind kind) =>
         kind == InstallKind.WindowsVelopack ? UpdateCapability.SelfApply : UpdateCapability.Unmanaged;
 
     public UpdateState State => _state;
-
-    /// <summary>The version this process is executing — not the version an applied but unrestarted
-    /// update would run.</summary>
-    public ReportedVersion RunningVersion => _runningVersion;
 
     /// <summary>Begins a check. Allowed from every settled state; refused outright for an
     /// <see cref="UpdateCapability.Unmanaged"/> install, which has nothing to check.</summary>

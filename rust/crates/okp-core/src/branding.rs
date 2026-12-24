@@ -1,15 +1,5 @@
 //! Canonical OK Player identity geometry and icon-size hierarchy.
 
-pub const MARK_VIEWBOX_WIDTH: f64 = 176.0;
-pub const MARK_VIEWBOX_HEIGHT: f64 = 96.0;
-pub const MARK_O_CENTER: (f64, f64) = (46.0, 48.0);
-pub const MARK_O_RADIUS: f64 = 33.0;
-pub const MARK_STEM_Y: f64 = 12.0;
-pub const MARK_STEM_HEIGHT: f64 = 72.0;
-pub const MARK_STEM_RADIUS: f64 = 4.0;
-pub const MARK_TRIANGLE_X: f64 = 111.0;
-pub const MARK_TRIANGLE_APEX_Y: f64 = 48.0;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FullMarkGeometry {
     pub o_stroke: f64,
@@ -84,14 +74,6 @@ mod tests {
 
     #[test]
     fn canonical_mark_matches_the_branding_construction() {
-        assert_eq!((MARK_VIEWBOX_WIDTH, MARK_VIEWBOX_HEIGHT), (176.0, 96.0));
-        assert_eq!(MARK_O_CENTER, (46.0, 48.0));
-        assert_eq!(MARK_O_RADIUS, 33.0);
-        assert_eq!(MARK_STEM_Y, 12.0);
-        assert_eq!(MARK_STEM_HEIGHT, 72.0);
-        assert_eq!(MARK_STEM_RADIUS, 4.0);
-        assert_eq!(MARK_TRIANGLE_X, 111.0);
-        assert_eq!(MARK_TRIANGLE_APEX_Y, 48.0);
         assert_eq!(CANONICAL_FULL_MARK.o_stroke, 15.0);
         assert_eq!(CANONICAL_FULL_MARK.stem_x, 92.0);
         assert_eq!(CANONICAL_FULL_MARK.stem_width, 15.0);

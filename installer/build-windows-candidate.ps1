@@ -50,6 +50,7 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
 foreach ($name in @('okp_ffi.dll', 'ffmpeg.exe', 'yt-dlp.exe', 'deno.exe')) {
   if (-not (Test-Path (Join-Path $publishDir $name))) { throw "The publish output has no $name." }
 }
+& (Join-Path $PSScriptRoot '..\scripts\fetch-ffmpeg.ps1') -Verify (Join-Path $publishDir 'ffmpeg.exe')
 
 Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $publishDir 'LICENSE.txt') -Force
 Copy-Item (Join-Path $repo 'THIRD-PARTY-NOTICES.md') $publishDir -Force

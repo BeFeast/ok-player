@@ -1282,11 +1282,6 @@ impl YoutubeManager {
         Ok(())
     }
 
-    #[must_use]
-    pub fn is_private_session(&self) -> bool {
-        self.private_session
-    }
-
     /// Entering a private session drops the undo stack.
     pub fn set_private_session(&mut self, private_session: bool) {
         if private_session {

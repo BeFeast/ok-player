@@ -43,7 +43,8 @@ public sealed partial class HistoryRow : ObservableObject
     /// <summary>What the last look at the disk found; null (treated as present) until it has answered.</summary>
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(FinishedVisibility), nameof(ProgressVisibility), nameof(BarelyVisibility),
-        nameof(UnavailableVisibility), nameof(UnavailableLabel), nameof(FindVisibility), nameof(LeadOpacity))]
+        nameof(UnavailableVisibility), nameof(UnavailableLabel), nameof(FindVisibility), nameof(LeadOpacity),
+        nameof(KaraokeVisibility))]
     private FileAvailability? _availability;
 
     /// <summary>A video on YouTube: a link, not a file in a folder.</summary>
@@ -51,6 +52,13 @@ public sealed partial class HistoryRow : ObservableObject
 
     /// <summary>What the filters and the search go by.</summary>
     public HistoryEntry Entry => new(Path, Title, Folder, IsFinished, IsMissing);
+
+    /// <summary>Its karaoke is kept on this computer.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(KaraokeVisibility))]
+    private bool _hasKaraoke;
+
+    public Visibility KaraokeVisibility => Vis(HasKaraoke && IsAvailable);
 
     public bool IsMissing => Availability == FileAvailability.Missing;
     public bool IsAvailable => Availability is null or FileAvailability.Present;
