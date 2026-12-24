@@ -44,6 +44,10 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
         !JellyfinPlayback.IsStream(location) ? null
         : _titles.TryGetValue(location!, out var playback) ? playback.Title : "Jellyfin title";
 
+    /// <summary>Whether this location is that film, whatever its edition.</summary>
+    public bool Is(string? location, JellyfinVideo film) =>
+        location is not null && _titles.TryGetValue(location, out var playback) && playback.Video?.Id == film.Id;
+
     /// <summary>The film page of a location the player opened. Nothing is asked about any other location.</summary>
     public Task<FilmPage?> ReadAsync(string location, CancellationToken cancel) =>
         _titles.TryGetValue(location, out var playback) && service() is { } jellyfin

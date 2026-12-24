@@ -1,19 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media.Imaging;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core.Jellyfin;
-using Windows.Storage.Streams;
 using Windows.System;
 
 namespace OkPlayer.App;
@@ -421,19 +417,8 @@ public sealed partial class JellyfinWindow : Window
 
     private static async Task SetPosterAsync(JellyfinRow row, byte[] image)
     {
-        try
-        {
-            using var stream = new InMemoryRandomAccessStream();
-            await stream.WriteAsync(image.AsBuffer());
-            stream.Seek(0);
-            var bitmap = new BitmapImage { DecodePixelWidth = 96 };
-            await bitmap.SetSourceAsync(stream);
-            row.Poster = bitmap;
-        }
-        catch (Exception e) when (e is COMException or IOException or ArgumentException)
-        {
-            // Not an image Windows can read: the icon stays.
-        }
+        if (await PosterImage.DecodeAsync(image, 96) is { } poster)
+            row.Poster = poster; // else the icon stays
     }
 
     private void OnNoticeClosed(InfoBar sender, InfoBarClosedEventArgs args)

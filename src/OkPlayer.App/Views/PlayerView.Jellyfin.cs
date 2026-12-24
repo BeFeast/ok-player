@@ -46,7 +46,7 @@ public sealed partial class PlayerView
 
     private JellyfinService Jellyfin => _jellyfin ??= new JellyfinService(
         () => new CoreJellyfinTransport(),
-        new JellyfinSessionFile(AppFolder(Environment.SpecialFolder.LocalApplicationData)),
+        NewJellyfinSessionFile(),
         () => _history.Private, Log.Step,
         new JellyfinHistoryPlace( // next to history.json
             AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
@@ -54,6 +54,9 @@ public sealed partial class PlayerView
         PlaylistInUse = () => new[] { _playlist, _lanes.Parked?.Queue }
             .Any(queue => _jellyfin is { } jellyfin && queue?.Items.Any(jellyfin.OpensAgain) == true),
     };
+
+    private static JellyfinSessionFile NewJellyfinSessionFile() =>
+        new(AppFolder(Environment.SpecialFolder.LocalApplicationData));
 
     private static string AppFolder(Environment.SpecialFolder folder) =>
         Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");
@@ -168,6 +171,7 @@ public sealed partial class PlayerView
         _ = Jellyfin.ClearViewingAsync().ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);
+        _jellyfinShelf?.Clear();
     }
 
     /// <summary>Something for the account to do that nobody waits for. It keeps its own notice for the window.</summary>
@@ -191,6 +195,7 @@ public sealed partial class PlayerView
 
     private void CloseJellyfin()
     {
+        CloseJellyfinShelf();
         _jellyfinWindow?.Close();
         _jellyfin?.Shutdown(JellyfinCloseLimit);
         _jellyfin = null;

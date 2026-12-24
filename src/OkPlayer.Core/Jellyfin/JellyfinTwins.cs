@@ -1,0 +1,107 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace OkPlayer.Core.Jellyfin;
+
+/// <summary>A file of this computer that Home shows.</summary>
+/// <param name="Path">The history key. An address is never the twin of a film on the server.</param>
+/// <param name="Title">What History calls it, or null.</param>
+/// <param name="Duration">In seconds; 0 when it is not known.</param>
+public sealed record LocalFilm(string Path, string? Title, double Duration);
+
+/// <summary>Finds films of the server that are also there as a file, so that Home shows each once. A film too many is
+/// better than one that is missing: the name has to say the same, and the lengths must not differ.</summary>
+public static partial class JellyfinTwins
+{
+    /// <summary>What a release adds to the name of a film. Other words make it another film: "Rocky II".</summary>
+    private static readonly HashSet<string> ReleaseWords =
+    [
+        "480p", "576p", "720p", "1080p", "1080i", "2160p", "4k", "uhd", "hdr", "hdr10", "dv", "sdr", "bluray", "blu", "bdrip",
+        "brrip", "bdremux", "remux", "web", "webdl", "webrip", "hdtv", "hdrip", "dvd", "dvdrip", "x264", "x265", "h264", "h265",
+        "hevc", "av1", "proper", "repack",
+    ];
+
+    public static bool Same(JellyfinVideo film, LocalFilm local)
+    {
+        if (local.Path.Contains("://", StringComparison.Ordinal) || !SameLength(film.Duration, local.Duration))
+            return false;
+        string file = local.Path[(local.Path.LastIndexOfAny(['\\', '/']) + 1)..];
+        if (MediaFormats.IsMedia(file))
+            file = Path.GetFileNameWithoutExtension(file);
+        return Names(film, file) || (local.Title is { } title && Names(film, title));
+    }
+
+    /// <summary>The films no local one stands for.</summary>
+    public static IReadOnlyList<JellyfinVideo> Without(IReadOnlyList<JellyfinVideo> films, IReadOnlyList<LocalFilm> locals) =>
+        [.. films.Where(film => !locals.Any(local => Same(film, local)))];
+
+    /// <summary>An unknown length says nothing. Two copies of one film may differ by a logo or the credits.</summary>
+    private static bool SameLength(double one, double other) =>
+        !(one > 0) || !(other > 0) || Math.Abs(one - other) <= Math.Max(30, 0.01 * Math.Max(one, other));
+
+    private static bool Names(JellyfinVideo film, string name)
+    {
+        var words = Words(name);
+        if (film is { Series.Length: > 0, Season: { } season, Episode: { } episode })
+        {
+            int at = After(words, film.Series);
+            if (at > 0 && at < words.Count && IsYear(words[at]))
+                at++;
+            return at > 0 && at < words.Count && Episode().Match(words[at]) is { Success: true } number
+                && long.Parse(number.Groups[1].Value) == season && long.Parse(number.Groups[2].Value) == episode;
+        }
+        int rest = After(words, film.Title);
+        if (rest == 0)
+            return false;
+        if (rest == words.Count)
+            return true;
+        // A film made again has the same name and another year. Sources disagree by one.
+        return IsYear(words[rest])
+            ? film.Year is not { } year || Math.Abs(long.Parse(words[rest]) - year) <= 1
+            : ReleaseWords.Contains(words[rest]);
+    }
+
+    /// <summary>The place after the words of the title, or 0 when the name does not begin with them.</summary>
+    private static int After(List<string> words, string title)
+    {
+        var first = Words(title);
+        return first.Count > 0 && words.Count >= first.Count && words.Take(first.Count).SequenceEqual(first) ? first.Count : 0;
+    }
+
+    /// <summary>Letters and digits, without accents: "Am\u00E9lie (2001)" is "amelie", "2001". An apostrophe does not part a
+    /// word.</summary>
+    private static List<string> Words(string text)
+    {
+        var words = new List<string>();
+        var word = new StringBuilder();
+        try
+        {
+            text = text.Normalize(NormalizationForm.FormD);
+        }
+        catch (ArgumentException)
+        {
+            // Windows allows file names that are not valid Unicode.
+        }
+        foreach (char c in text)
+        {
+            if (char.IsLetterOrDigit(c))
+                word.Append(char.ToLowerInvariant(c));
+            else if (c is not ('\'' or '\u2019') && char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark)
+                End();
+        }
+        End();
+        return words;
+
+        void End()
+        {
+            if (word.Length > 0)
+                words.Add(word.ToString());
+            word.Clear();
+        }
+    }
+
+    private static bool IsYear(string word) => word.Length == 4 && word.All(char.IsAsciiDigit) && word[..2] is "19" or "20";
+
+    [GeneratedRegex(@"^s?([0-9]{1,4})[ex]([0-9]{1,4})$", RegexOptions.CultureInvariant)]
+    private static partial Regex Episode();
+}
