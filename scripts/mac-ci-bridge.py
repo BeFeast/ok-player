@@ -22,7 +22,8 @@ Environment:
   FORGEJO_TOKEN        Forgejo token, only for --forgejo-status
 
 The bridge never reports success unless the GitHub run concluded `success` and its
-artifact holds the app archive with a matching SHA-256. A failed, cancelled or
+build artifact holds the app archive with a matching SHA-256. Of a run that failed it
+downloads the whole evidence instead. A failed, cancelled or
 timed-out run, or a run that never starts, is a failure. Before it looks for the
 artifact, the bridge names why a run failed (see `diagnose`): GitHub gave a job no
 hosted runner, the bridge deadline passed, a job that ran failed a build, test or
@@ -80,6 +81,7 @@ WORKFLOW_PATH = ".github/workflows/macos-player-preview.yml"
 APP_ARCHIVE = "ok-player-macos-arm64.zip"
 CHECKSUMS = "SHA256SUMS.txt"
 ARTIFACT_PREFIX = "macos-player-"
+BUILD_PREFIX = "macos-build-"
 STATUS_CONTEXT = "macOS PR check / manual bridge"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 NO_COMMIT = "0" * 40
@@ -641,7 +643,7 @@ class Bridge:
                 finished = True
             if diagnosis and completed:
                 self._print_failure(jobs, diagnosis.quiet_jobs)
-            app_ok, lines = self._collect(run, download_dir, diagnosis, expected_sha=sha)
+            app_ok, lines = self._collect(run, download_dir, diagnosis, expected_sha=sha, passed=passed)
             report += lines
             if passed and not app_ok:
                 report.append("The run passed but its artifact has no verified app archive.")
@@ -824,18 +826,23 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not read the failed job log: {error}")
 
-    def _collect(self, run, download_dir, diagnosis=None, expected_sha=None):
+    def _collect(self, run, download_dir, diagnosis=None, expected_sha=None, passed=False):
         """Download the run's artifact; return (app archive verified, report lines)."""
         lines, verified = [], False
+        available = sorted((a for a in self.github.artifacts(run["id"]) if not a.get("expired")),
+                           key=lambda a: a.get("created_at") or "")
+        # The whole evidence is eight times the size of the build, and the check waits for
+        # it for minutes. A run that passed has judged it, so the build is enough: the app
+        # every shard verified, its checksum and the window snapshots. It may be older than
+        # the last attempt, which keeps a build that passed; the newest one is what ran.
+        build = [a for a in available if a.get("name", "").startswith(BUILD_PREFIX)][-1:] if passed else []
         # A rerun of failed jobs leaves the earlier attempt's artifact under the same name.
         # Only the time tells them apart: artifact ids do not grow with it. In GitHub run
         # 51423648583 the second attempt's artifact has the lower id.
-        published = sorted((a for a in self.github.artifacts(run["id"])
-                            if a.get("name", "").startswith(ARTIFACT_PREFIX) and not a.get("expired")),
-                           key=lambda a: a.get("created_at") or "")
+        published = [a for a in available if a.get("name", "").startswith(ARTIFACT_PREFIX)]
         started = run.get("run_started_at") or ""
         newest = {a["name"]: a for a in published if (a.get("created_at") or started) >= started}
-        artifacts = list(newest.values())
+        artifacts = build or list(newest.values())
         if published and not artifacts:
             return False, ["The run's last attempt published no macOS artifact; "
                            "the one of an earlier attempt does not count."]
