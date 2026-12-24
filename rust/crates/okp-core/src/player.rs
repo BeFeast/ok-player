@@ -65,6 +65,21 @@ pub enum TrackKind {
     Subtitle = 1,
 }
 
+/// One track as the engine lists it, stems and other external files included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineTrack {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub selected: bool,
+    pub external: bool,
+    pub external_filename: Option<String>,
+    pub default: bool,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub audio_channels: Option<String>,
+}
+
 /// Whether a seek target is absolute (from the start) or relative to the current
 /// position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

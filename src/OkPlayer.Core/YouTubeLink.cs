@@ -27,9 +27,15 @@ public sealed record YouTubeLink
     // carry it in parameters that are dropped anyway, and in the id itself it is refused.
     private const string UnsafeCharacters = "\"`<>|{}[]^\\";
 
-    private YouTubeLink(string videoId) => VideoId = videoId;
+    private YouTubeLink(string videoId, bool accountVideo) => (VideoId, AccountVideo) = (videoId, accountVideo);
 
     public string VideoId { get; }
+
+    /// <summary>Whether the address as the viewer gave it may be opened with their YouTube sign-in. The rule is
+    /// the shared core's (<c>okp_core::youtube_access::is_account_video</c>): an ordinary <c>https</c> link on
+    /// one of the five playback hosts. A privacy embed, a plain <c>http</c> link, another subdomain or a port
+    /// cannot, although the same video is played.</summary>
+    public bool AccountVideo { get; }
 
     public string WatchUrl => "https://www.youtube.com/watch?v=" + VideoId;
 
@@ -44,7 +50,7 @@ public sealed record YouTubeLink
         // Judge the text itself, not Uri's normalized copy, which already unescapes and folds separators.
         if (!IsSafeWebAddress(raw, uri) || VideoIdOf(raw, uri) is not { } id)
             return YouTubeLinkKind.Refused;
-        link = new YouTubeLink(id);
+        link = new YouTubeLink(id, IsAccountAddress(raw));
         return YouTubeLinkKind.Video;
     }
 
@@ -52,6 +58,24 @@ public sealed record YouTubeLink
     /// another parameter would then make a good YouTube link look unsafe.</summary>
     public static string DroppedAddress(Uri uri)
         => uri.IsAbsoluteUri && IsYouTubeHost(uri.Host) ? uri.AbsoluteUri : uri.ToString();
+
+    private static readonly string[] AccountHosts =
+        { "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be" };
+
+    // Judged on the text itself: Uri drops a default port and a trailing dot, and both rule an address out.
+    private static bool IsAccountAddress(string raw)
+    {
+        const string scheme = "https://";
+        if (!raw.StartsWith(scheme, StringComparison.OrdinalIgnoreCase) || raw.Contains('\\') || raw.Contains('\0'))
+            return false;
+        string rest = raw[scheme.Length..];
+        int end = rest.IndexOfAny(new[] { '/', '?', '#' });
+        string authority = end < 0 ? rest : rest[..end];
+        foreach (string host in AccountHosts)
+            if (authority.Equals(host, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
 
     private static bool IsYouTubeHost(string host)
     {

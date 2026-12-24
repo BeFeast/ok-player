@@ -1650,7 +1650,7 @@ fn download_with_yt_dlp(
 struct ToolProcess {
     child: Child,
     #[cfg(windows)]
-    job: crate::windows_job::ToolJob,
+    job: okp_core::windows_job::ToolJob,
 }
 
 fn spawn_grouped(
@@ -1681,7 +1681,8 @@ fn spawn_grouped(
         });
     }
     #[cfg(windows)]
-    let job = crate::windows_job::ToolJob::prepare(command).map_err(|_| ProcessFailure::Io)?;
+    let job =
+        okp_core::windows_job::ToolJob::prepare(command, true).map_err(|_| ProcessFailure::Io)?;
     let child = okp_core::process_spawn::spawn(command).map_err(|error| {
         if matches!(
             error.kind(),

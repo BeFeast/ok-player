@@ -351,6 +351,16 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AnEntryThroughALink_NamesTheRealPathToo()
+    {
+        var h = New();
+        h.Record(Linked, 100, 6000);
+        h.AlsoKnownAs([(Film, Linked)]);
+        Assert.Equal([Linked, Film], h.NamesOf(Linked));
+        Assert.Equal([Film], h.NamesOf(Film));
+    }
+
+    [Fact]
     public void WhatDidNotPlayWhenItWasRemoved_IsKeptWhenTheQueueComesToIt()
     {
         Seed();

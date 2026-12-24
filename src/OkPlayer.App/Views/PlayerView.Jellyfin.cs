@@ -88,12 +88,13 @@ public sealed partial class PlayerView
     /// says no, the queue stays and the viewer is told why.</summary>
     private async Task ReopenJellyfinAsync(string location, bool keepPage)
     {
+        if (_jellyfinQueue.Opening == location)
+            return; // on its way
         string title = UpNext.TitleOf(location);
-        int open = _openGeneration;
-        if (_jellyfinQueue.Opening != location)
-            ShowToast($"Opening \u201C{title}\u201D\u2026");
+        int chosen = keepPage ? _opens.Choice : Choose(), open = _openGeneration;
+        ShowToast($"Opening \u201C{title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.ReopenAsync(location, () => _playlist);
-        if (_viewUnloaded || open != _openGeneration)
+        if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
             return; // something else was opened meanwhile
         if (playback is not null)
             PlayJellyfin(playback, keepPage);
@@ -105,11 +106,11 @@ public sealed partial class PlayerView
     /// the server has answered.</summary>
     private async Task OpenJellyfinFilmAsync(JellyfinVideo film)
     {
-        int open = _openGeneration;
+        int chosen = Choose(), open = _openGeneration;
         ShowToast($"Opening \u201C{film.Title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.OpenAsync(
             film, versions => JellyfinVersionDialog.PickAsync(film.Title, versions, XamlRoot, ActualTheme));
-        if (_viewUnloaded || open != _openGeneration)
+        if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
             return; // something else was opened meanwhile
         if (playback is not null)
             PlayJellyfin(playback);

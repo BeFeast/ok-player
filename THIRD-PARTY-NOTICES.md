@@ -464,6 +464,11 @@ distributed and licensed independently by Freedesktop/Flathub.
   (<https://github.com/dotnet/runtime>). Bundled in self-contained builds.
 - **Windows App SDK / WinUI 3** — © Microsoft Corporation, MIT License
   (<https://github.com/microsoft/WindowsAppSDK>). Bundled in self-contained builds.
+- **Microsoft Edge WebView2 SDK** (`Microsoft.Web.WebView2`, a dependency of the Windows App SDK) — © Microsoft
+  Corporation, the BSD-style license in the package's `LICENSE.txt`
+  (<https://www.nuget.org/packages/Microsoft.Web.WebView2>). Its loader and projection libraries are bundled in
+  self-contained builds; the Windows shell uses them for the YouTube sign-in window. The WebView2 Runtime itself
+  is a Windows component and is not bundled.
 - **CommunityToolkit.Mvvm** — © .NET Foundation and contributors, MIT License
   (<https://github.com/CommunityToolkit/dotnet>).
 

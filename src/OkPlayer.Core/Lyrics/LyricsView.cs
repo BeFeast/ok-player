@@ -23,7 +23,7 @@ public enum LyricsState
 public enum LyricsAction { None, LookUp, TryAgain, Cancel }
 
 /// <summary>Where a sheet came from.</summary>
-public enum LyricsOrigin { None, File, Cache, LrcLib }
+public enum LyricsOrigin { None, File, Cache, LrcLib, Karaoke }
 
 /// <summary>What the lyrics panel shows. The words are those of <c>okp-core</c> (<c>lrclib.rs</c>, <c>lyrics.rs</c>),
 /// so the panel reads the same on every platform.</summary>
@@ -41,6 +41,7 @@ public sealed record LyricsView(
     {
         LyricsOrigin.Cache => "CACHED",
         LyricsOrigin.LrcLib => "LRCLIB",
+        LyricsOrigin.Karaoke => "KARAOKE",
         _ => null,
     } : null;
 

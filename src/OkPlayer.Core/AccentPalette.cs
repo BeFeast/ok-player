@@ -8,6 +8,50 @@ public readonly record struct AccentRgb(byte A, byte R, byte G, byte B)
 
     // Rec.601 luma; "light" accents need a dark glyph on top, dark ones a white glyph.
     public bool IsLight => 0.299 * R + 0.587 * G + 0.114 * B >= 140;
+
+    /// <summary>This colour, darkened as far as white text on it needs (WCAG 4.5:1).</summary>
+    public AccentRgb UnderWhiteText()
+    {
+        AccentRgb darker = this;
+        for (int percent = 99; darker.UnderWhite < 4.5; percent--)
+            darker = Darker(percent);
+        return darker;
+    }
+
+    /// <summary>This colour as a control under the pointer has it: a tenth of the window shows through. When the
+    /// window is white, that is darkened as far as white text on it needs (4.5:1, or what this colour gives at rest
+    /// when that is less).</summary>
+    public AccentRgb HoveredOnWhite()
+    {
+        double wanted = Math.Min(4.5, UnderWhite);
+        AccentRgb hovered = WithAlpha(0xE6);
+        for (int percent = 99; hovered.OnWhite().UnderWhite < wanted; percent--)
+            hovered = Darker(percent).WithAlpha(0xE6);
+        return hovered;
+    }
+
+    private AccentRgb Darker(int percent) =>
+        new(A, (byte)(R * percent / 100), (byte)(G * percent / 100), (byte)(B * percent / 100));
+
+    private AccentRgb OnWhite()
+    {
+        double part = A / 255.0;
+        byte Mix(byte channel) => (byte)Math.Round(channel * part + 255 * (1 - part));
+        return new(0xFF, Mix(R), Mix(G), Mix(B));
+    }
+
+    /// <summary>The contrast of white text on this colour (WCAG).</summary>
+    private double UnderWhite => 1.05 / (Luminance + 0.05);
+
+    private double Luminance
+    {
+        get
+        {
+            static double Linear(byte value) =>
+                value / 255.0 is var part && part <= 0.04045 ? part / 12.92 : Math.Pow((part + 0.055) / 1.055, 2.4);
+            return 0.2126 * Linear(R) + 0.7152 * Linear(G) + 0.0722 * Linear(B);
+        }
+    }
 }
 
 /// <summary>The full set of accent colours the app's brushes need, per theme — derived once here so the
@@ -40,18 +84,19 @@ public sealed record AccentPalette(
     public IEnumerable<(string Key, AccentRgb Color)> WinUiAccentBrushes(bool dark)
     {
         AccentRgb accent = dark ? AccentDark : AccentLight;
-        AccentRgb accentHover = accent.WithAlpha(0xE6);
         AccentRgb accentPressed = accent.WithAlpha(0xCC);
         AccentRgb text = dark ? TextDark : TextLight;
         AccentRgb secondaryText = dark ? SecondaryDark : SecondaryLight;
         AccentRgb onAccent = dark ? OnAccentDark : OnAccentLight;
+        AccentRgb accentHover = !dark && onAccent == White ? accent.HoveredOnWhite() : accent.WithAlpha(0xE6);
         AccentRgb onAccentPressed = onAccent.WithAlpha(0xB3);
+        AccentRgb selectedText = accent.UnderWhiteText(); // Windows writes selected text in white on any colour
 
         // Base Fluent v2 accent tokens
         yield return ("AccentFillColorDefaultBrush", accent);
         yield return ("AccentFillColorSecondaryBrush", accentHover);
         yield return ("AccentFillColorTertiaryBrush", accentPressed);
-        yield return ("AccentFillColorSelectedTextBackgroundBrush", accent);
+        yield return ("AccentFillColorSelectedTextBackgroundBrush", selectedText);
         yield return ("AccentTextFillColorPrimaryBrush", text);
         yield return ("AccentTextFillColorSecondaryBrush", secondaryText);
         yield return ("AccentTextFillColorTertiaryBrush", text.WithAlpha(0xCC));
@@ -61,8 +106,7 @@ public sealed record AccentPalette(
 
         // Control-specific WinUI 3 brushes (XamlControlsResources resolves their defaults via StaticResource
         // inside its own dictionary, so overriding only AccentFillColorDefaultBrush in a sibling dictionary
-        // leaves ToggleSwitch, CheckBox, RadioButton, ContentDialog primary button and SelectorBar on Windows'
-        // accent unless their own ThemeResource brush keys are overridden too).
+        // leaves every control on Windows' accent unless its own ThemeResource brush keys are overridden too).
         yield return ("ToggleSwitchFillOn", accent);
         yield return ("ToggleSwitchFillOnPointerOver", accentHover);
         yield return ("ToggleSwitchFillOnPressed", accentPressed);
@@ -96,6 +140,29 @@ public sealed record AccentPalette(
         yield return ("AccentButtonForeground", onAccent);
         yield return ("AccentButtonForegroundPointerOver", onAccent);
         yield return ("AccentButtonForegroundPressed", onAccentPressed);
+
+        yield return ("ToggleButtonBackgroundChecked", accent);
+        yield return ("ToggleButtonBackgroundCheckedPointerOver", accentHover);
+        yield return ("ToggleButtonBackgroundCheckedPressed", accentPressed);
+        yield return ("ToggleButtonForegroundChecked", onAccent);
+        yield return ("ToggleButtonForegroundCheckedPointerOver", onAccent);
+        yield return ("ToggleButtonForegroundCheckedPressed", onAccentPressed);
+
+        yield return ("SliderTrackValueFill", accent);
+        yield return ("SliderTrackValueFillPointerOver", accentHover);
+        yield return ("SliderTrackValueFillPressed", accentPressed);
+        yield return ("SliderThumbBackground", accent);
+        yield return ("SliderThumbBackgroundPointerOver", accentHover);
+        yield return ("SliderThumbBackgroundPressed", accentPressed);
+
+        yield return ("HyperlinkButtonForeground", text);
+        yield return ("HyperlinkButtonForegroundPointerOver", secondaryText);
+        yield return ("HyperlinkButtonForegroundPressed", text.WithAlpha(0xCC));
+
+        yield return ("ProgressBarForeground", accent);
+        yield return ("ProgressRingForegroundThemeBrush", accent);
+        yield return ("ComboBoxItemPillFillBrush", accent);
+        yield return ("TextControlSelectionHighlightColor", selectedText);
 
         yield return ("SelectorBarItemPillFill", accent);
         yield return ("ListViewItemSelectionIndicatorBrush", accent);

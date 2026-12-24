@@ -57,18 +57,6 @@ internal sealed class MusicHandle : SafeHandleZeroOrMinusOneIsInvalid
     }
 }
 
-/// <summary>Owns an <c>OkpLocalCatalog*</c>. A call in progress keeps it alive.</summary>
-internal sealed class LocalCatalogHandle : SafeHandleZeroOrMinusOneIsInvalid
-{
-    public LocalCatalogHandle() : base(ownsHandle: true) { }
-
-    protected override bool ReleaseHandle()
-    {
-        LiveMpvMethods.okp_local_catalog_free(handle);
-        return true;
-    }
-}
-
 /// <summary>Owns an <c>OkpSubtitleServices*</c>. A call in progress keeps it alive.</summary>
 internal sealed class SubtitleServicesHandle : SafeHandleZeroOrMinusOneIsInvalid
 {

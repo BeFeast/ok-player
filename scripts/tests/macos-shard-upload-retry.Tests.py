@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Shard evidence survives a transient artifact-upload failure (#1157).
 
-The verify job of macos-player-preview.yml is parsed, not grepped, and its steps
+The action that verifies a part of the app is parsed, not grepped, and its steps
 are executed by a small model of the GitHub Actions step runner: `if:` conditions
-(`always()`, `steps.<id>.outcome == '...'`, `&&`), `continue-on-error`, step
+(`always()`, `steps.<id>.outcome == '...'`, `steps.<id>.outputs.<name> != ''`, `&&`), `continue-on-error`, step
 outcomes and the job conclusion. Each upload-artifact step consumes the next
-scripted outcome, every other step succeeds.
+scripted outcome, every other step succeeds, the claim of the part included. The job
+fails at its end when the action has reported lost evidence.
 
 What has to hold:
-- a transient upload failure is retried under the same artifact name, and the job
-  succeeds once one attempt succeeds;
+- a transient upload failure is retried under a name of its own, because an upload that
+  broke off can keep its name taken, and the job succeeds once one attempt succeeds;
 - the verification shard itself runs exactly once whatever the uploads do;
 - an upload that keeps failing fails the job instead of passing silently;
 - a successful first upload makes no further attempts.
@@ -21,14 +22,23 @@ import unittest
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+ACTION = ROOT / ".github" / "actions" / "verify-macos-part" / "action.yml"
 WORKFLOW = ROOT / ".github" / "workflows" / "macos-player-preview.yml"
+LOST = "OKP_EVIDENCE_LOST=true"
 UPLOAD = "actions/upload-artifact@"
 SHARD_SCRIPT = "verify-macos-shards.py run-shard"
 
 
 def verify_steps():
-    workflow = yaml.safe_load(WORKFLOW.read_text())
-    return workflow["jobs"]["verify"]["steps"]
+    return yaml.safe_load(ACTION.read_text())["runs"]["steps"]
+
+
+def jobs_fail_on_lost_evidence():
+    """Both jobs that verify end with a step that fails once the action has set the flag."""
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    return all(any("OKP_EVIDENCE_LOST == 'true'" in str(step.get("if")) and "exit 1" in str(step.get("run"))
+                   and "always()" in str(step.get("if")) and not step.get("continue-on-error")
+                   for step in jobs[job]["steps"]) for job in ("build", "helpers"))
 
 
 def strip_expr(cond):
@@ -61,6 +71,16 @@ def evaluate(cond, outcomes, job_failed):
         if m:
             result = result and outcomes.get(m.group(1), "skipped") == m.group(2)
             continue
+        if re.fullmatch(r"steps\.own\.outputs\.part\s*!=\s*''", term):
+            continue  # the first claim got a part
+        if re.fullmatch(r"steps\.settle_\d\.outputs\.claim\s*!=\s*''", term):
+            return False
+        if re.fullmatch(r"steps\.choose\.outputs\.claim\s*!=\s*''", term):
+            continue
+        m = re.fullmatch(r"steps\.(\w+)\.outcome\s*!=\s*'skipped'", term)
+        if m:
+            result = result and outcomes.get(m.group(1), "skipped") != "skipped"
+            continue
         raise AssertionError(f"unsupported condition term: {term!r}")
     if not has_status_fn:
         result = result and not job_failed
@@ -79,7 +99,9 @@ def run_job(upload_results):
                 outcomes[sid] = "skipped"
             continue
         ran.append(step.get("name"))
-        if UPLOAD in str(step.get("uses", "")):
+        if LOST in str(step.get("run", "")):
+            job_failed = jobs_fail_on_lost_evidence()
+        if UPLOAD in str(step.get("uses", "")) and not str(sid).startswith("claim"):
             outcome = pending.pop(0) if pending else "success"
             uploads.append((dict(step.get("with") or {}), outcome))
         else:
@@ -117,17 +139,16 @@ class ShardUploadRetry(unittest.TestCase):
         self.assertFalse(result["failed"])
         self.assertEqual(len(result["uploads"]), 1)
 
-    def test_every_attempt_keeps_the_original_artifact_name_and_content(self):
+    def test_every_attempt_keeps_the_content_and_has_a_name_of_its_own(self):
         result = run_job(["failure", "failure", "success"])
         first, _ = result["uploads"][0]
-        self.assertIn("${{ github.run_id }}", first["name"])
-        self.assertIn("${{ env.SOURCE_SHA }}", first["name"])
+        self.assertIn("steps.own.outputs.passed", first["name"])
+        self.assertIn("steps.own.outputs.failed", first["name"])
+        self.assertEqual(len({params["name"] for params, _ in result["uploads"]}), 3)
         for params, _ in result["uploads"]:
-            self.assertEqual(params["name"], first["name"])
             self.assertEqual(params["path"], first["path"])
             self.assertEqual(params.get("retention-days"), first.get("retention-days"))
-        for params, _ in result["uploads"][1:]:
-            self.assertIs(params.get("overwrite"), True, "a retry must replace a partial artifact")
+            self.assertNotIn("overwrite", params)
 
     def test_verification_runs_once_whatever_the_upload_does(self):
         for script in (["success"], ["failure", "success"], ["failure"] * 10):

@@ -94,7 +94,13 @@ public sealed class HistoryService
     /// readable (resume from before still works), and deletions (<see cref="Clear"/>, removes) still
     /// apply. Session-scoped: defaults off every launch, opt-in per session.
     /// </summary>
-    public bool Private { get; set; }
+    public bool Private
+    {
+        get => _private;
+        set { lock (_lock) _private = value; } // after this, a picture under way does not come through
+    }
+
+    private volatile bool _private;
 
     /// <summary>Raised after records are removed or moved out-of-band (<see cref="Clear"/>,
     /// <see cref="PruneOlderThan"/>, <see cref="RelocateAsync"/>, …) so other windows — the player's continue-watching recents — can
@@ -472,6 +478,24 @@ public sealed class HistoryService
             Save();
     }
 
+    /// <summary>Put a picture that was just made in its place and name it, in one step: an entry that was removed
+    /// meanwhile gets none, and nor does any during a private session.</summary>
+    /// <param name="made">The new picture, on the same drive as <paramref name="poster"/>.</param>
+    /// <returns>False when nothing was put there; <paramref name="made"/> is left as it is then.</returns>
+    public bool AddPoster(string path, string made, string poster)
+    {
+        lock (_lock)
+        {
+            if (Private || Find(path) is null)
+                return false;
+            try { File.Move(made, poster, overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+            Own(path)!.PosterPath = poster;
+        }
+        Save();
+        return true;
+    }
+
     private void DeleteUnusedPosters()
     {
         if (_posters is null)
@@ -794,6 +818,13 @@ public sealed class HistoryService
             return HistoryEditResult.Unchanged;
         path = Key(path);
         return RemoveWhere((key, _) => MediaPathComparer.Instance.Equals(key, path), byViewer: true, out int _);
+    }
+
+    /// <summary>What a file may be open as when its entry is <paramref name="path"/>: see <see cref="AlsoKnownAs"/>.</summary>
+    public IReadOnlyList<string> NamesOf(string path)
+    {
+        lock (_lock)
+            return Names(Key(path));
     }
 
     /// <summary>The path of an entry, and the real paths of files that were reached through it.</summary>

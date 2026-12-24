@@ -27,7 +27,7 @@
                                    Text="Private session: this sign-in is not saved." />
                         <Button x:Name="SignInButton" Content="Sign in" Click="OnSignIn" HorizontalAlignment="Stretch"
                                 CornerRadius="7" Padding="18,8" FontWeight="SemiBold" BorderThickness="0"
-                                Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}" />
+                                Style="{StaticResource AccentButtonStyle}" />
                         <Button x:Name="RetryRestoreButton" Content="Try the saved sign-in again" Click="OnRetryRestore"
                                 HorizontalAlignment="Stretch" CornerRadius="7" Padding="18,8" Visibility="Collapsed" />
                     </StackPanel>

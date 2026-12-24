@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="OkPlayer.App.YouTubeSignInWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid x:Name="Root" Background="{ThemeResource OkSettingsWindowBrush}" RowDefinitions="42,Auto,Auto,*">
+        <Grid x:Name="DragRegion" Background="Transparent" Padding="16,0,0,0">
+            <TextBlock Text="Sign in to YouTube" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold"
+                       Foreground="{ThemeResource OkTextSecondaryBrush}" />
+        </Grid>
+
+        <!-- with large text it scrolls, so that the page below keeps most of the window -->
+        <ScrollViewer x:Name="About" Grid.Row="1" Margin="24,0,8,10" MaxHeight="152" UseSystemFocusVisuals="True"
+                      AutomationProperties.Name="About this sign-in">
+            <TextBlock Margin="0,0,16,0" TextWrapping="Wrap" FontSize="12.5" SizeChanged="OnAboutSizeChanged"
+                       Foreground="{ThemeResource OkTextSecondaryBrush}"
+                       Text="This window belongs to OK Player and shows only the sign-in pages of Google and YouTube; your browsers are not read. OK Player keeps the YouTube and Google cookies of this sign-in, encrypted for your Windows account. It uses them only when YouTube refuses a video without a sign-in, and hands them to its own copy of yt-dlp for that one lookup. Private sessions stay signed out. YouTube may restrict accounts used with third-party tools. Remove the sign-in any time in Settings &#x2192; Integration &#x2192; YouTube." />
+        </ScrollViewer>
+
+        <InfoBar x:Name="Notice" Grid.Row="2" Margin="24,0,24,8" IsOpen="False" IsClosable="True" Severity="Informational" />
+
+        <!-- the web view is made in code, and only when its runtime is installed -->
+        <Grid x:Name="WebHost" Grid.Row="3" />
+
+        <!-- covers the web view until its first page is asked for -->
+        <Grid x:Name="MessagePanel" Grid.Row="3" Background="{ThemeResource OkSettingsWindowBrush}">
+        <StackPanel MaxWidth="460" Spacing="12" Padding="24" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <ProgressRing x:Name="Busy" IsActive="True" HorizontalAlignment="Center" />
+            <TextBlock x:Name="MessageTitle" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap"
+                       HorizontalAlignment="Center" TextAlignment="Center" Visibility="Collapsed" />
+            <TextBlock x:Name="MessageText" TextWrapping="Wrap" TextAlignment="Center"
+                       Foreground="{ThemeResource OkTextSecondaryBrush}" Text="Opening the sign-in&#x2026;" />
+            <HyperlinkButton x:Name="RuntimeLink" Content="Get WebView2 Runtime from Microsoft" HorizontalAlignment="Center"
+                             NavigateUri="https://developer.microsoft.com/microsoft-edge/webview2/" Visibility="Collapsed" />
+            <Button x:Name="CloseButton" Content="Close" Click="OnCloseClick" HorizontalAlignment="Center" CornerRadius="7"
+                    Padding="18,8" Visibility="Collapsed" />
+        </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

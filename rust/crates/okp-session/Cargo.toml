@@ -8,8 +8,8 @@ rust-version.workspace = true
 
 [features]
 default = ["engine"]
-# The session itself, which plays through libmpv. Without it only Save Video and its
-# downloader are built, for a shell with an engine of its own (the Windows shell).
+# The session itself, which plays through libmpv. Without it only Save Video with its
+# downloader and karaoke are built, for a shell with an engine of its own (the Windows shell).
 engine = ["dep:image", "dep:okp-mpv", "dep:ureq", "dep:uuid"]
 loopback-fixtures = ["okp-core/loopback-fixtures"]
 
@@ -23,9 +23,6 @@ serde_json.workspace = true
 tempfile.workspace = true
 ureq = { workspace = true, optional = true }
 uuid = { version = "1.23.4", features = ["v4"], optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 okp-core = { path = "../okp-core", features = ["loopback-fixtures"] }

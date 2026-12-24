@@ -17,7 +17,7 @@ public class LiveMpvLibraryTests
                 .Select(method => method.Name).Where(name => name.StartsWith("okp_")).ToList();
             var expected = OkpCore.HasLiveMpv;
 
-            Assert.Equal(48, names.Count);
+            Assert.Equal(43, names.Count);
             Assert.All(names, name => Assert.True(NativeLibrary.TryGetExport(library, name, out _) == expected, name));
         }
         finally
@@ -37,8 +37,6 @@ public class LiveMpvLibraryTests
             OkpCore.EnsureLiveMpv,
             () => new Session(new SessionConfig(new SessionApp("a", SessionPlatform.Linux), root, root, root)),
             () => MusicPlayer.Open("a", 0, 1),
-            () => new LocalCatalog(root),
-            () => LocalCatalog.IsEpisode("a"),
             () => HistoryPosters.IsYouTubeVideoPage("a"),
             () => HistoryPosters.IsPublicVideoTitle("a"),
             () => HistoryPosters.Key("a"),

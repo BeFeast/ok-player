@@ -70,9 +70,9 @@ public sealed partial class PlayerView
     private async void PlayMusic(MusicQueue queue)
     {
         _queueResume.Cancel();
-        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches; // the latest choice wins
+        int chosen = Choose(), switches = _queueResume.PrivateSwitches; // the latest choice wins
         bool there = await Task.Run(() => File.Exists(queue.First)); // a drive or server that is away takes its time
-        if (_viewUnloaded || chosen != _chosenOpens)
+        if (_viewUnloaded || chosen != _opens.Choice)
             return; // something else was chosen meanwhile
         if (!there)
         {
@@ -81,13 +81,16 @@ public sealed partial class PlayerView
         }
         OpenMedia(queue.First, fromStart: queue.FromStart, MediaLane.Music); // a film waits with its queue
         if (_currentPath != queue.First)
-            return; // it did not open, and the user has been told
+        {
+            _musicWindow?.Notify(NotOpenedNotice);
+            return;
+        }
         // In place of the list of the file's folder that OpenMedia made. An album has an order, so it is not shuffled.
         _shuffle = false;
         _playlist = queue.ToPlaylist();
         _playlist.Repeat = _repeat;
         _queueResume.QueueOpened(_history.Private);
-        _queueResume.OpenedSince(switches);
+        OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
     }

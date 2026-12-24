@@ -12,7 +12,6 @@ mod c_text;
 #[cfg(feature = "live-mpv")]
 mod history_poster;
 mod jellyfin;
-#[cfg(feature = "live-mpv")]
 mod local_catalog;
 #[cfg(feature = "live-mpv")]
 mod music;
@@ -28,7 +27,6 @@ mod visual_search;
 #[cfg(feature = "live-mpv")]
 pub use history_poster::*;
 pub use jellyfin::*;
-#[cfg(feature = "live-mpv")]
 pub use local_catalog::*;
 #[cfg(feature = "live-mpv")]
 pub use music::*;
@@ -48,6 +46,8 @@ pub use volume_entry::*;
 
 mod youtube;
 pub use youtube::*;
+mod youtube_playlist;
+pub use youtube_playlist::*;
 mod youtube_tools;
 pub use youtube_tools::*;
 
@@ -58,10 +58,16 @@ pub use signed_updates::*;
 
 mod feedback;
 pub use feedback::*;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+mod karaoke;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+pub use karaoke::*;
 mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;
 pub use playlist_library::*;
+mod poster_rules;
+pub use poster_rules::*;
 mod queue_resume;
 pub use queue_resume::*;
 mod remote;
