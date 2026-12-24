@@ -335,7 +335,7 @@ impl KaraokeCache {
         if target.exists() {
             fs::remove_dir_all(&target)?;
         }
-        fs::rename(staging, &target)?;
+        crate::managed_tools::rename_settled(staging, &target)?;
         self.read(key)
             .ok_or_else(|| io::Error::other("karaoke cache entry is incomplete"))
     }
@@ -1776,6 +1776,32 @@ mod tests {
         assert!(cache.read("one").is_none() && cache.read("three").is_none());
         assert!(cache.read("two").is_some());
         assert!(running.exists() && !crashed.exists());
+    }
+
+    /// A virus scanner opens a file that was just written, and Windows then moves neither the
+    /// file nor its folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_finished_song_that_a_scanner_reads_for_a_moment_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, _media, cache, _key) = fixture();
+        let staging = cache.stage("one").unwrap();
+        fs::write(staging.join(INSTRUMENTAL_ARTIFACT), b"stem").unwrap();
+        let scanner = File::options()
+            .read(true)
+            .share_mode(7)
+            .open(staging.join(INSTRUMENTAL_ARTIFACT))
+            .unwrap();
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(scanner);
+        });
+
+        let kept = cache.commit("one", &staging, None);
+
+        scan.join().unwrap();
+        assert!(kept.is_ok(), "{kept:?}");
+        assert!(cache.read("one").is_some());
     }
 
     #[test]

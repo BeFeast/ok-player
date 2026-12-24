@@ -70,8 +70,8 @@ public sealed class LyricsSession : IDisposable
     /// song only, and never in place of the viewer's own .lrc file.</summary>
     public void SetKaraoke(string? path, string? text)
     {
-        if (_disposed)
-            return;
+        if (_disposed || _karaoke is { } same && same.Path == path && same.Sheet.Text == text)
+            return; // the voice got louder, or something else that is not in the lyrics changed
         _karaoke = path is not null && LyricsResult.FromText(text, LyricsOrigin.Karaoke) is { } sheet ? (path, sheet) : null;
         Show();
     }

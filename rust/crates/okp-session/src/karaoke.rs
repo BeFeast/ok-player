@@ -383,6 +383,16 @@ impl SessionKaraoke {
         ready.stems.instrumental.parent().map(Path::to_owned)
     }
 
+    /// The song whose karaoke is being made now. Its entry may be in the cache already,
+    /// before [`Self::poll`] has heard of it.
+    #[must_use]
+    pub fn song_in_work(&self) -> Option<PathBuf> {
+        match &self.phase {
+            Phase::Running(_) => self.source.as_ref().and_then(MediaSource::local_path),
+            _ => None,
+        }
+    }
+
     /// The lyrics file a ready job brought, for a shell that reads lyrics itself.
     #[must_use]
     pub fn lyrics_file(&self) -> Option<&Path> {

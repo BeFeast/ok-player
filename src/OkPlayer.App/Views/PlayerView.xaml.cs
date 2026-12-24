@@ -1788,6 +1788,8 @@ public sealed partial class PlayerView : UserControl
             string? lang = e.GetPropertyString($"track-list/{i}/lang");
             string? codec = e.GetPropertyString($"track-list/{i}/codec");
 
+            if (type == "audio" && KaraokeSession.IsStem(external, title))
+                continue; // added by the player, not in the song
             if (type == "audio")
             {
                 audN++;

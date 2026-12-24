@@ -4,7 +4,7 @@
 //! shell names the song that plays, passes on the engine's track list and shows the view. It
 //! needs no libmpv.
 
-use okp_core::karaoke::{KaraokeCache, KaraokeTokenEdit};
+use okp_core::karaoke::{KaraokeCache, KaraokeTokenEdit, cache_key};
 use okp_core::playback_failure::is_audio_graph_failure;
 use okp_core::player::{EngineTrack, TrackKind};
 use okp_core::settings_store::SettingsStore;
@@ -160,8 +160,14 @@ impl OkpKaraoke {
                     .collect();
             }
             Request::ClearCache => {
-                let in_use = self.lock().stems_in_use();
-                done = self.clear(in_use);
+                let (in_use, in_work) = {
+                    let mut karaoke = self.lock();
+                    karaoke.poll();
+                    (karaoke.stems_in_use(), karaoke.song_in_work())
+                };
+                // Its download may end while the others are being removed.
+                let in_work = in_work.and_then(|song| cache_key(&song).ok());
+                done = self.clear(in_use, in_work.map(|key| self.cache.entry_dir(&key)));
             }
             _ => {}
         }
@@ -258,11 +264,16 @@ impl OkpKaraoke {
         act(karaoke, &KaraokeAction::SaveService { service_url, token })
     }
 
-    fn clear(&self, in_use: Option<PathBuf>) -> Result<Option<String>, String> {
+    fn clear(
+        &self,
+        in_use: Option<PathBuf>,
+        in_work: Option<PathBuf>,
+    ) -> Result<Option<String>, String> {
         let kept = in_use.is_some();
+        let keep: Vec<_> = in_use.into_iter().chain(in_work).collect();
         let removed = self
             .cache
-            .clear(in_use.as_slice())
+            .clear(&keep)
             .map_err(|error| format!("Some karaoke tracks could not be removed: {error}"))?;
         let removed = match removed {
             0 => "No karaoke tracks to remove".to_owned(),

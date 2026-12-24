@@ -488,6 +488,24 @@ fn clearing_the_cache_keeps_the_song_that_plays() {
 }
 
 #[test]
+fn clearing_the_cache_keeps_a_song_that_was_finished_a_moment_ago() {
+    let service = Service::start(Job::Finishes);
+    let player = Player::with(&service, TOKEN);
+    player.ask(json!({"op": "start"}));
+    // The worker has put the song into the cache, and nobody has asked since.
+    let deadline = Instant::now() + WAIT;
+    while !player.kept().iter().any(|name| !name.starts_with('.')) {
+        assert!(Instant::now() < deadline, "nothing in the cache");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    player.ask(json!({"op": "clear_cache"}));
+
+    player.wait_for("ready");
+    assert_eq!(player.kept().len(), 1, "what is ready to play is there");
+}
+
+#[test]
 fn an_engine_that_cannot_mix_goes_back_to_the_bare_instrumental() {
     let service = Service::start(Job::Finishes);
     let player = Player::with(&service, TOKEN);
