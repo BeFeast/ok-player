@@ -148,7 +148,7 @@ impl HttpEntry {
 
 // Percent-decode until stable, so `api%5Fkey` and `api%255Fkey` read as
 // `api_key`. `None` when the text is still encoded after the bounded passes.
-fn fully_decoded(text: &str) -> Option<String> {
+pub(crate) fn fully_decoded(text: &str) -> Option<String> {
     let mut current = text.to_owned();
     for _ in 0..4 {
         let next = String::from_utf8_lossy(&crate::media_formats::percent_decode_lenient(&current))
@@ -161,7 +161,7 @@ fn fully_decoded(text: &str) -> Option<String> {
     None
 }
 
-fn contains_credential_marker(text: &str) -> bool {
+pub(crate) fn contains_credential_marker(text: &str) -> bool {
     let Some(decoded) = fully_decoded(text) else {
         return true;
     };
@@ -253,7 +253,7 @@ fn sanitize_smb(url: &str, strip_userinfo: bool) -> Option<String> {
     Some(normalized)
 }
 
-fn sensitive_query_key(key: &str) -> bool {
+pub(crate) fn sensitive_query_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     matches!(
         lower.as_str(),

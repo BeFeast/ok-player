@@ -178,6 +178,9 @@
                 <MenuFlyoutItem x:Name="ExportClipItem" Text="Export clip/GIF&#x2026;" Click="OnExportClipClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C6;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Save Video&#x2026;" Click="OnSaveVideoClick" IsEnabled="{x:Bind CanSaveVideo(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE896;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Add bookmark here" Click="OnAddBookmarkClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE840;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -872,6 +875,7 @@
                                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
                                 <MenuFlyoutItem Text="Export clip/GIF&#x2026;" Click="OnExportClipClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
+                                <MenuFlyoutItem Text="Save Video&#x2026;" Click="OnSaveVideoClick" IsEnabled="{x:Bind CanSaveVideo(Vm.HasMedia), Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Fit window to video" Click="OnFitToVideoClick" />
                                 <MenuFlyoutItem Text="Home" Click="OnHomeClick" />
                                 <MenuFlyoutItem Text="History" Click="OnHistoryClick" />
@@ -1175,6 +1179,10 @@
                            Foreground="{ThemeResource OkOverVideoTextFaintBrush}" TextTrimming="CharacterEllipsis" MaxWidth="440" />
             </StackPanel>
         </Grid>
+
+        <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. -->
+        <views:SaveVideoCard x:Name="SaveVideoHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top"
+                             MaxWidth="340" Margin="14,56,14,0" />
 
         <!-- ===== OSD toast (top-center, shared scrim style) ===== -->
         <Border x:Name="ToastHost" VerticalAlignment="Top" HorizontalAlignment="Center"

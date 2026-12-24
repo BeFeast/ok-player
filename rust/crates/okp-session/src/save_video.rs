@@ -289,6 +289,8 @@ pub struct SessionSaveVideo {
     next_job_id: u64,
     state: SaveJobState,
     closing: bool,
+    js_runtime: Vec<String>,
+    ffmpeg: Option<PathBuf>,
 }
 
 impl SessionSaveVideo {
@@ -325,6 +327,8 @@ impl SessionSaveVideo {
             next_job_id: 1,
             state: SaveJobState::Idle,
             closing: false,
+            js_runtime: Vec::new(),
+            ffmpeg: None,
         }
     }
 
@@ -332,6 +336,13 @@ impl SessionSaveVideo {
     /// during export can also persist a versioned quarantine tombstone directly.
     pub fn set_replay_cache(&mut self, cache: Option<ReplayCache>) {
         self.replay_cache = cache;
+    }
+
+    /// The player's own tools, which `yt-dlp` does not find by itself: the options that name
+    /// its JavaScript runtime, and its ffmpeg. They apply to the next download.
+    pub fn set_download_tools(&mut self, js_runtime: Vec<String>, ffmpeg: Option<PathBuf>) {
+        self.js_runtime = js_runtime;
+        self.ffmpeg = ffmpeg;
     }
 
     pub fn prepare(&mut self, input: PrepareInput) -> SaveVideoActionResult {
@@ -1198,12 +1209,14 @@ impl SessionSaveVideo {
         )
         .map_err(|error| format!("This video cannot be saved: {error}"))?;
         request.format_selector = prepared.snapshot.format_selector.clone();
+        request.ffmpeg_location = self.ffmpeg.clone();
 
         let job_id = prepared.job_id;
-        let download = MediaDownloadJob::start(
+        let download = MediaDownloadJob::start_with_js_runtime(
             DownloadJobId(job_id),
             request,
             executable,
+            self.js_runtime.clone(),
             Arc::clone(&self.notify),
         )
         .map_err(|error| format!("Could not start the video download worker: {error}"))?;

@@ -11,7 +11,12 @@ internal static class Win32SaveDialog
 {
     /// <summary>Show a Save-As dialog owned by <paramref name="ownerHwnd"/>; returns the chosen full path, or
     /// null if the user cancelled or anything failed. Must be called on the window's UI (STA) thread.</summary>
-    public static string? PickSavePath(IntPtr ownerHwnd, string suggestedName, string typeLabel, string ext)
+    /// <param name="offerReplace">Ask whether to replace a file that exists. False for a caller that never
+    /// replaces one and says so itself.</param>
+    /// <param name="title">Instead of the title Windows gives the dialog.</param>
+    public static string? PickSavePath(
+        IntPtr ownerHwnd, string suggestedName, string typeLabel, string ext, bool offerReplace = true,
+        string? title = null)
     {
         IFileSaveDialog? dlg = null;
         try
@@ -21,8 +26,10 @@ internal static class Win32SaveDialog
             dlg.SetFileTypeIndex(1);
             dlg.SetDefaultExtension(ext);
             dlg.SetFileName(suggestedName);
+            if (title is not null)
+                dlg.SetTitle(title);
             dlg.GetOptions(out uint opts);
-            dlg.SetOptions(opts | FOS_OVERWRITEPROMPT);
+            dlg.SetOptions(offerReplace ? opts | FOS_OVERWRITEPROMPT : opts & ~FOS_OVERWRITEPROMPT);
 
             int hr = dlg.Show(ownerHwnd);
             if (hr == ERROR_CANCELLED)

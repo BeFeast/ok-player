@@ -66,6 +66,10 @@ mod queue_resume;
 pub use queue_resume::*;
 mod remote;
 pub use remote::*;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+mod save_video;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+pub use save_video::*;
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
