@@ -103,13 +103,33 @@ public sealed record YouTubeSignOutResult(bool AccountGone, bool FilesGone, bool
     public bool Complete => AccountGone && FilesGone && ProfilesGone;
 }
 
+/// <summary>What Settings shows about the sign-in.</summary>
+public enum YouTubeAccountState
+{
+    NotSignedIn,
+    SignedIn,
+
+    /// <summary>No live sign-in, and files of an earlier one are still on disk.</summary>
+    LeftoverFiles,
+
+    /// <summary>A private session, with something saved. What it is was not read.</summary>
+    PrivateSaved,
+
+    /// <summary>A private session, with nothing saved.</summary>
+    PrivateNothing,
+
+    /// <summary>Another OK Player that runs already holds the sign-in. This one neither uses nor changes it.</summary>
+    OtherPlayer,
+}
+
 /// <summary>The YouTube sign-in the viewer made in the player's own window. Between starts it is one file that only
 /// this Windows account can decrypt. Every hand-out belongs to a version of it; signing in and signing out begin a
 /// new version, and a private session, a sign-out and the end of the player stop the yt-dlp runs that hold one.
 /// Safe to call from any thread.</summary>
-public sealed class YouTubeAccount : IYouTubeSignIn
+public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
 {
     internal const string FileName = "youtube-account.bin";
+    internal const string LockName = "youtube-account.lock";
     private const long MaxBytes = 1024 * 1024;
     private static readonly TimeSpan RunsEndWithin = TimeSpan.FromSeconds(15);
 
@@ -128,8 +148,10 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     private readonly Func<long> _now;
     private readonly Func<bool> _isPrivate;
     private readonly List<ActiveRun> _runs = new();
+    private readonly FileStream? _owner; // held for as long as this player runs; null when another player has it
     private YouTubeSignInAttempt? _attempt;
     private long _version;
+    private bool _hidden; // a sign-out could not delete the saved sign-in yet: until it ends there is none
 
     /// <param name="directory">The player's own folder of this Windows user.</param>
     /// <param name="isPrivate">Whether the session is private now. Asked every time the sign-in is touched.</param>
@@ -140,10 +162,69 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     internal YouTubeAccount(string directory, IDataProtector protector, Func<long> now, Func<bool>? isPrivate = null)
     {
         (_directory, _protector, _now, _isPrivate) = (directory, protector, now, isPrivate ?? (() => false));
+        _owner = TakeOwnership();
+        if (_owner is null)
+            return; // the files belong to the player that runs already: nothing of them is cleared here
         // Nothing runs yet and no sign-in window is open, so whatever is there was left by a player that ended in
-        // the middle of a lookup, or before the browser of its sign-in window had let go of the profile.
+        // the middle of a lookup, of a save, or before the browser of its sign-in window had let go of the profile.
         YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero);
+        RemoveStaged();
         RemoveFolder(ProfilesFolder, attempts: 1);
+    }
+
+    /// <summary>One player at a time has the sign-in: the one that holds this file open. A second one, after a
+    /// failed hand-over to the first or from another installed copy, would clear the first one's cookies file
+    /// and mix up what the two write.</summary>
+    private FileStream? TakeOwnership()
+    {
+        try
+        {
+            Directory.CreateDirectory(_directory);
+            return new FileStream(
+                Path.Combine(_directory, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (Exception e) when (IsStorageFailure(e))
+        {
+            return null;
+        }
+    }
+
+    /// <summary>This player has the sign-in. False when another OK Player that runs already holds it.</summary>
+    public bool Available => _owner is not null;
+
+    public void Dispose() => _owner?.Dispose();
+
+    private string[] Staged()
+    {
+        try
+        {
+            return Directory.Exists(_directory) ? Directory.GetFiles(_directory, FileName + ".*.tmp") : [];
+        }
+        catch (Exception e) when (IsStorageFailure(e))
+        {
+            return [];
+        }
+    }
+
+    // What a save left when the player ended in the middle of it. Encrypted, and still nobody's to keep.
+    private bool RemoveStaged()
+    {
+        bool gone = true;
+        foreach (string staged in Staged())
+            gone &= Delete(staged);
+        return gone;
+    }
+
+    /// <summary>What to show in Settings. A private session reads and decrypts nothing for it.</summary>
+    public YouTubeAccountState State()
+    {
+        if (!Available)
+            return YouTubeAccountState.OtherPlayer;
+        if (_isPrivate())
+            return HasData ? YouTubeAccountState.PrivateSaved : YouTubeAccountState.PrivateNothing;
+        if (SignedIn)
+            return YouTubeAccountState.SignedIn;
+        return HasData ? YouTubeAccountState.LeftoverFiles : YouTubeAccountState.NotSignedIn;
     }
 
     /// <summary>The sign-in was made, changed or removed. Raised on the thread that did it.</summary>
@@ -156,7 +237,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
 
     public string CookieFolder => Path.Combine(_directory, "youtube-cookies");
 
-    /// <summary>A live sign-in is saved. Says nothing about whether it may be used now.</summary>
+    /// <summary>A live sign-in is saved and may be read: always false in a private session, which reads none.</summary>
     public bool SignedIn
     {
         get
@@ -173,7 +254,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         {
             try
             {
-                return Path.Exists(FilePath) || YouTubeCookieFile.AnyLeft(CookieFolder)
+                return Path.Exists(FilePath) || Staged().Length > 0 || YouTubeCookieFile.AnyLeft(CookieFolder)
                     || (Directory.Exists(ProfilesFolder) && Directory.EnumerateFileSystemEntries(ProfilesFolder).Any());
             }
             catch (Exception e) when (IsStorageFailure(e))
@@ -187,7 +268,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     {
         lock (_gate)
         {
-            if (_isPrivate() || Load() is not { } cookies)
+            if (!Available || _isPrivate() || Load() is not { } cookies)
                 return null;
             long version = _version;
             var active = new ActiveRun();
@@ -199,7 +280,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
                     lock (_gate)
                         return version == _version && !active.Withdrawn && !_isPrivate();
                 },
-                rotated: changed => Rotated(version, changed),
+                rotated: changed => Rotated(active, version, changed),
                 ended: () =>
                 {
                     lock (_gate)
@@ -209,8 +290,11 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         }
     }
 
+    // Under the lock. A private session, and a sign-out that is under way, read nothing.
     private IReadOnlyList<YouTubeCookie>? Load()
     {
+        if (_hidden || _isPrivate())
+            return null;
         byte[]? plain = null;
         try
         {
@@ -253,7 +337,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         lock (_gate)
         {
             _attempt = null;
-            if (_isPrivate())
+            if (!Available || _isPrivate())
                 return null;
             return _attempt = new YouTubeSignInAttempt(this, Path.Combine(ProfilesFolder, Guid.NewGuid().ToString("N")));
         }
@@ -283,6 +367,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         {
             if (!ReferenceEquals(_attempt, attempt) || _isPrivate() || !Store(cookies))
                 return false;
+            _hidden = false; // a sign-out that is still under way finds a newer sign-in and leaves it alone
             _attempt = null;
             _version++; // another sign-in: what earlier runs bring back is not for it
             runs = Withdraw();
@@ -322,14 +407,15 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         }
     }
 
-    private void Rotated(long version, IReadOnlyList<YouTubeCookie> changed)
+    private void Rotated(ActiveRun run, long version, IReadOnlyList<YouTubeCookie> changed)
     {
         if (changed.Count == 0)
             return;
         lock (_gate)
         {
-            // Only for the sign-in they were handed out from, and never in a private session.
-            if (version != _version || _isPrivate())
+            // Only from a run that still has the sign-in, only for the sign-in it was handed, and never in a
+            // private session. A run that a private session stopped stays stopped when that session ends.
+            if (run.Withdrawn || version != _version || _isPrivate())
                 return;
             if (Load() is { } saved)
                 Store(YouTubeCookies.Merge(saved, changed));
@@ -385,37 +471,58 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         return YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero) && inTime;
     }
 
-    /// <summary>Remove the sign-in. First it is withdrawn from everything that holds it, then the yt-dlp runs
-    /// with it are stopped and waited for, and only then the files go: the saved cookies, the cookies files of
-    /// lookups and the profiles of sign-in windows. The sign-in window must be closed first. The profiles are
-    /// deleted outside the lock, because their browser may hold them for seconds, and only those that were there
-    /// when the sign-in was removed: a sign-in window opened meanwhile keeps its own.</summary>
+    /// <summary>Remove the sign-in. Under the first lock it is withdrawn from everything that holds it and the
+    /// saved cookies are deleted, so that nothing can take the old sign-in while the rest goes on. Then the yt-dlp
+    /// runs with it are stopped and waited for, and the cookies files of lookups and the profiles of sign-in
+    /// windows go. The profiles are deleted outside the lock, because their browser may hold them for seconds, and
+    /// only those that were there at the start: a sign-in window opened meanwhile keeps its own, and a sign-in it
+    /// saves meanwhile stays.</summary>
     /// <returns>What is off the disk. Calling again tries again.</returns>
     public YouTubeSignOutResult SignOut(TimeSpan? wait = null)
     {
+        if (!Available)
+            return new YouTubeSignOutResult(false, false, false); // the other player's to remove
         ActiveRun[] runs;
-        string[] profiles;
+        string[]? profiles;
+        bool account;
+        long mine;
         lock (_gate)
         {
-            _version++; // from here on no run may use or bring back the sign-in
+            mine = ++_version; // from here on no run may use or bring back the sign-in
             _attempt = null;
             runs = Withdraw();
             // Listed in the same breath: a sign-in window opened from now on is not this sign-out's to clear.
             profiles = ListProfiles();
+            account = Delete(FilePath) && !Path.Exists(FilePath);
+            _hidden = !account; // still on disk: until this sign-out ends, nobody is handed it
         }
-        Wait(Stop(runs), wait ?? RunsEndWithin);
-        bool account, files;
+        bool ended = Wait(Stop(runs), wait ?? RunsEndWithin);
+        bool files;
         lock (_gate)
         {
-            account = Delete(FilePath) && !Path.Exists(FilePath);
-            files = YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero) && !YouTubeCookieFile.AnyLeft(CookieFolder);
+            if (_version == mine)
+            {
+                // Nobody signed in meanwhile, so what is there is still what this sign-out removes.
+                if (!account)
+                    account = Delete(FilePath) && !Path.Exists(FilePath);
+                _hidden = false; // gone, or it could not be deleted and the viewer is told they are still signed in
+                RemoveStaged();
+            }
+            else
+            {
+                account = true; // the file there now is a newer sign-in, which replaced the old one
+            }
+            // A run that has not ended can still write its cookies file again.
+            files = ended && YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero)
+                && !YouTubeCookieFile.AnyLeft(CookieFolder);
         }
-        bool profilesGone = RemoveProfiles(profiles);
+        bool profilesGone = profiles is not null && RemoveProfiles(profiles);
         Changed?.Invoke();
         return new YouTubeSignOutResult(account, files, profilesGone);
     }
 
-    private string[] ListProfiles()
+    /// <returns>Null when the folder cannot be read: then nothing is deleted, and something may be left.</returns>
+    private string[]? ListProfiles()
     {
         try
         {
@@ -423,7 +530,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         }
         catch (Exception e) when (IsStorageFailure(e))
         {
-            return [ProfilesFolder]; // unreadable: say that something is left
+            return null;
         }
     }
 

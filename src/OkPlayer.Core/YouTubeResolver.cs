@@ -217,6 +217,10 @@ public sealed class YouTubeResolver
         using YouTubeSignInRun? run = access.SignIn.Begin();
         if (run is null)
             throw new YouTubeResolveException(refusal, Offer(used: false));
+        // Withdrawn between the hand-out and here: no cookies file is written for it.
+        if (access.Private() || !run.Allowed)
+            throw new YouTubeResolveException(
+                refusal, access.Private() ? YouTubeSignInOffer.PrivateSession : YouTubeSignInOffer.Unavailable);
 
         YouTubeCookieFile file;
         try
@@ -237,9 +241,13 @@ public sealed class YouTubeResolver
                 if (access.Private() || !run.Allowed)
                     throw new OperationCanceledException(run.Stopped);
                 // Like every signed-in lookup of the core, this one leaves nothing in yt-dlp's cache. The Deno is the
-                // player's own or none: a program from PATH never runs beside the cookies.
+                // player's own or none. Left to itself yt-dlp looks for one in PATH, so its list of runtimes is
+                // cleared first: a program from PATH never runs beside the cookies.
+                string[] runtime = tools.OwnDeno is null
+                    ? new[] { "--no-js-runtimes" }
+                    : new[] { "--no-js-runtimes", "--js-runtimes", "deno:" + tools.OwnDeno };
                 YouTubeVideo video = await ResolveOnceAsync(
-                    tools.YtDlp, Arguments(link, tools.OwnDeno, "--no-cache-dir", "--cookies", file.Path),
+                    tools.YtDlp, Arguments(link, null, runtime.Concat(new[] { "--no-cache-dir", "--cookies", file.Path }).ToArray()),
                     tools.OwnDeno is not null, link, stop.Token).ConfigureAwait(false);
                 ended = true;
                 if (access.Private() || !run.Allowed)
@@ -409,6 +417,7 @@ internal static class BoundedProcess
             start.ArgumentList.Add(argument); // never a command line built by hand
 
         using var process = new Process { StartInfo = start };
+        cancellation.ThrowIfCancellationRequested(); // a run that was called off does not start at all
         process.Start();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(timeout);
