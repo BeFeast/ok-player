@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use okp_core::playlist::PlaylistItem;
-use okp_core::{m3u, media_formats, natural_compare};
+use okp_core::{m3u, media_formats, natural_compare, parent_steps};
 
 /// The most directory entries one listing reads. A folder with more entries is
 /// left unlisted: the opened file stays alone in Up Next, and an opened folder
@@ -118,7 +118,10 @@ pub fn is_playlist_file(path: &Path) -> bool {
 }
 
 /// The playable entries of an M3U document, in document order, with relative
-/// entries resolved against the playlist file's directory.
+/// entries resolved against the playlist file's directory. A file named with `..`
+/// gets the name it has when it is opened by itself, so that History knows it as
+/// one file. Waits at most briefly for the folders of such entries; an entry whose
+/// folder cannot be reached stays as it is written.
 #[cfg(test)]
 pub(crate) fn m3u_items(text: &str, playlist_file: &Path) -> Vec<PlaylistItem> {
     m3u_titled_items(text, playlist_file).0
@@ -128,7 +131,7 @@ pub(crate) fn m3u_items(text: &str, playlist_file: &Path) -> Vec<PlaylistItem> {
 /// keyed by URL. Local entries keep their file names.
 pub(crate) fn m3u_titled_items(text: &str, playlist_file: &Path) -> (Vec<PlaylistItem>, Titles) {
     let mut titles = Titles::new();
-    let items = m3u::parse_titled(text, playlist_file.parent())
+    let mut items: Vec<PlaylistItem> = m3u::parse_titled(text, playlist_file.parent())
         .into_iter()
         .filter_map(|entry| {
             let item = PlaylistItem::from_m3u_entry(&entry.location)?;
@@ -138,6 +141,10 @@ pub(crate) fn m3u_titled_items(text: &str, playlist_file: &Path) -> (Vec<Playlis
             Some(item)
         })
         .collect();
+    parent_steps::drop_parent_steps(items.iter_mut().filter_map(|item| match item {
+        PlaylistItem::Local(path) => Some(path),
+        PlaylistItem::Url(_) => None,
+    }));
     (items, titles)
 }
 
@@ -620,6 +627,44 @@ mod tests {
                 &not_cancelled()
             ),
             Ok(Resolution::Nothing)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn playlist_entries_get_the_name_of_the_file_they_open() {
+        let dir = unique_temp_dir("okp-session-m3u-steps");
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("lists")).unwrap();
+        fs::create_dir_all(root.join("disk/films")).unwrap();
+        std::os::unix::fs::symlink(root.join("disk/films"), root.join("lists/link")).unwrap();
+        // The text of `link/../film.mkv` names this other file.
+        fs::write(root.join("lists/film.mkv"), b"another film").unwrap();
+        fs::write(root.join("disk/film.mkv"), b"media").unwrap();
+        let list = root.join("lists/queue.m3u");
+        let text = format!(
+            "../b.mkv\nlink/../film.mkv\ngone/../c.mkv\n{0}/lists/../a.mkv\n\
+             https://example.test/x/../v.mp4\n../b.mkv\nfilm.mkv\n",
+            root.display()
+        );
+        fs::write(&list, text).unwrap();
+
+        let file = |name: &str| PlaylistItem::Local(root.join(name));
+        assert_eq!(
+            resolve(
+                &HostFilesystem,
+                &[PlaylistItem::Local(list)],
+                &not_cancelled()
+            ),
+            Ok(Resolution::List(vec![
+                file("b.mkv"),
+                file("disk/film.mkv"),
+                file("lists/gone/../c.mkv"),
+                file("a.mkv"),
+                PlaylistItem::Url("https://example.test/x/../v.mp4".to_owned()),
+                file("b.mkv"),
+                file("lists/film.mkv"),
+            ]))
         );
     }
 

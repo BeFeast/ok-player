@@ -48,6 +48,8 @@ pub use volume_entry::*;
 
 mod youtube;
 pub use youtube::*;
+mod youtube_tools;
+pub use youtube_tools::*;
 
 #[cfg(feature = "live-mpv")]
 mod signed_updates;
@@ -60,6 +62,8 @@ mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;
 pub use playlist_library::*;
+mod queue_resume;
+pub use queue_resume::*;
 mod remote;
 pub use remote::*;
 

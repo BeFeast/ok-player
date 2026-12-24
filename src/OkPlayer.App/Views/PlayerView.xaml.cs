@@ -46,9 +46,8 @@ public sealed partial class PlayerView : UserControl
     private bool _autoAdvance = true;          // PRD: auto-advance defaults on
     private OkPlayer.Core.RepeatMode _repeat = OkPlayer.Core.RepeatMode.Off;
     private bool _shuffle;
-    private double _resumeTarget = -1; // pending resume position, applied on the first Duration after open
+    private readonly OkPlayer.Core.ResumePlace _resume = new(); // where the file being opened is to start
     private bool _reachedEnd; // latched when the current file plays through to a natural EOF; resets on open
-    private double? _explicitResume; // exact resume from a library launch (PRD §13.1): overrides history, skips the heuristic
     private int? _resumeSubId, _resumeAudioId; // remembered per-file track choice from history, applied right after open (a launch --sub/--audio still wins)
 
     /// <summary>The full resumable continue-watching pool (most-recent first).</summary>
@@ -152,6 +151,8 @@ public sealed partial class PlayerView : UserControl
 
     public PlayerView()
     {
+        _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools);
+        System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, _jellyfinQueue!.TitleOf(path)));
@@ -214,6 +215,7 @@ public sealed partial class PlayerView : UserControl
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
         _history.Cleared += OnHistoryCleared;
+        _history.Removed += OnHistoryRemoved;
         Vm.EndReached += OnEndReached; // auto-advance the folder playlist when a file plays out
         Vm.LoadFailed += OnLoadFailed; // tear down the loading spinner if an open fails (e.g. a dead URL)
         Vm.MetadataChanged += () =>
@@ -252,6 +254,7 @@ public sealed partial class PlayerView : UserControl
         _loadWatchdog.Stop();
         _history.Changed -= OnHistoryChanged;
         _history.Cleared -= OnHistoryCleared;
+        _history.Removed -= OnHistoryRemoved;
         App.Settings.Changed -= OnSettingsChanged;
         App.Updates.Changed -= OnUpdateStateChanged;
         Vm.PropertyChanged -= OnVmPropertyChanged;
@@ -260,6 +263,8 @@ public sealed partial class PlayerView : UserControl
         Vm.LoadFailed -= OnLoadFailed;
         try { SaveProgress(); }
         catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
+        _youTubeWatch.Finish(YouTubeWatchLimit);
+        SaveQueueForNextStart(); // before Jellyfin closes: its rows are named by the account
         _jellyfin?.StopWatching(); // saved while the engine stops; CloseJellyfin waits for it
 
         Vm.Detach();
@@ -273,6 +278,8 @@ public sealed partial class PlayerView : UserControl
         _lyricsCts = null;
         _clipDialog?.Stop();
         CloseInFocus();
+
+        FinishQueueSave();
 
         // The two independent decoders cancel their pending waits and drain off the UI thread.
         // Their gate holders use ConfigureAwait(false), so neither needs this dispatcher to exit.
@@ -718,12 +725,12 @@ public sealed partial class PlayerView : UserControl
         if (_pendingInitialPath is { } path)
         {
             _pendingInitialPath = null;
-            OpenMedia(path); // a command-line file queued before the engine was ready
-            _explicitResume = _pendingInitialResume; // after OpenMedia (it resets per-open state)
+            OpenMedia(path, startAt: _pendingInitialResume); // a command-line file queued before the engine was ready
             _pendingInitialResume = null;
             ApplyLaunchTracks(_pendingInitialSub, _pendingInitialAudio);
             _pendingInitialSub = _pendingInitialAudio = null;
         }
+        AwaitSavedQueue();
         RevealChrome();
     }
 
@@ -736,6 +743,7 @@ public sealed partial class PlayerView : UserControl
             else
                 ResetIdleTimer();   // playing: allow auto-hide
             _jellyfin?.SetPlaying(!Vm.IsPaused);
+            NoticePlay();
         }
         else if (e.PropertyName == nameof(PlayerViewModel.CurrentChapterIndex))
         {
@@ -747,7 +755,9 @@ public sealed partial class PlayerView : UserControl
         {
             if (!Vm.HasMedia)
                 CloseMediaInfo(); // the file closed — its media info is now stale
+            NoticePlay();
             ApplyMediaPresence();
+            TryResume(); // the duration may have come first
         }
         else if (e.PropertyName == nameof(PlayerViewModel.VideoWidth))
         {
@@ -1470,7 +1480,9 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Persist the current file's resume position. Safe to call any time (no-op without media).</summary>
     public void SaveProgress()
     {
-        if (_currentPath is { } path && Vm.HasMedia && Vm.Duration > 0)
+        if (_awaitingPlay && Vm.IsPaused)
+            return; // brought back from the last start and not played since: History stays as it was
+        if (_currentPath is { } path && Vm.HasMedia && Vm.Duration > 0 && KeepsPlace(path, out string? title))
         {
             // "Finished" latches only when the file played through to a natural EOF (_reachedEnd), never from a
             // sampled position — so seeking into the final stretch, or seeking back after the credits, can't flip
@@ -1480,7 +1492,7 @@ public sealed partial class PlayerView : UserControl
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
             double position = (_reachedEnd || Vm.Position >= completeAt) ? 0 : Vm.Position;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
-            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId);
+            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title);
         }
     }
 
@@ -1489,6 +1501,7 @@ public sealed partial class PlayerView : UserControl
     /// media. Surfaced on the OSC overflow menu, the right-click menu, and the X key.</summary>
     private void CloseFile()
     {
+        _queueResume.Cancel();
         if (!Vm.HasMedia)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
@@ -1503,8 +1516,7 @@ public sealed partial class PlayerView : UserControl
         Vm.CloseFile();          // stop mpv + clear title/tracks/chapters; flips HasMedia → ApplyMediaPresence → Welcome
         _currentPath = null;
         _reachedEnd = false;
-        _explicitResume = null;
-        _resumeTarget = -1;
+        _resume.Clear();
         _resumeSubId = _resumeAudioId = null;
         _opens.NextGeneration(); // invalidate any in-flight chapter/thumbnail warm for the closed file
         CloseLyrics();           // back to the welcome surface — drop the lyrics overlay…
@@ -1571,38 +1583,15 @@ public sealed partial class PlayerView : UserControl
         return cached ?? await _thumbs.GetThumbnailAsync(target).ConfigureAwait(false);
     }
 
+    /// <summary>Go to where the file should start, as soon as it is loaded and its duration is known; either can come
+    /// first. A place that was named, as by a companion library (PRD §13.1), is taken as it is; the one in History
+    /// not in the opening part or within 30s of the end (PRD §12.1).</summary>
     private void TryResume()
     {
-        if (Vm.Duration <= 0)
+        if (_resume.Take(Vm.HasMedia, _currentPath ?? string.Empty, Vm.Duration) is not { } place)
             return;
-        // A companion-library launch (PRD §13.1) carries an exact position: honour it verbatim — overriding any
-        // remembered position and bypassing the auto-resume heuristic, since the library, not the player, decides
-        // where to start. mpv can report a provisional (small) duration before the final one for progressive /
-        // network media, so wait until the known duration actually covers the target before seeking — otherwise
-        // we'd land at the wrong early spot and then skip the real seek. (A target of 0, "from the start", and a
-        // file genuinely shorter than the target both fall through gracefully: start from 0.) Seek by absolute
-        // seconds, clamped just shy of the end so a value at/over the end can't land on EOF and latch "finished".
-        if (_explicitResume is { } exact)
-        {
-            if (exact > Vm.Duration)
-                return; // keep _explicitResume queued; a later, larger Duration will apply it (or the next open clears it)
-            _explicitResume = null;
-            _resumeTarget = -1; // the explicit position wins; drop any history target queued for this open
-            double seekTo = Math.Min(exact, Math.Max(0, Vm.Duration - 0.5));
-            Vm.SeekToSeconds(seekTo);
-            ShowToast($"Resumed at {FormatPreviewTime(seekTo)}");
-            return;
-        }
-        if (_resumeTarget <= 0)
-            return;
-        double target = _resumeTarget;
-        _resumeTarget = -1; // apply once per open
-        // PRD §12.1: skip resume in the opening part or within 30s of the end.
-        if (OkPlayer.Core.HomeLead.IsResumable(_currentPath ?? string.Empty, target, Vm.Duration))
-        {
-            Vm.SeekToFraction(target / Vm.Duration);
-            ShowToast($"Resumed at {FormatPreviewTime(target)}");
-        }
+        Vm.SeekToSeconds(place);
+        ShowToast($"Resumed at {FormatPreviewTime(place)}");
     }
 
     private void LoadRecents()
@@ -1768,6 +1757,7 @@ public sealed partial class PlayerView : UserControl
                 DispatcherQueue.TryEnqueue(() =>
                     (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
             }
+            await FetchYouTubePostersAsync(dir);
         }
         catch { /* best effort */ }
         finally { _generatingPosters = false; }
@@ -1920,10 +1910,12 @@ public sealed partial class PlayerView : UserControl
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
+        _queueResume.PrivateChanged(_history.Private);
         if (_history.Private)
             _scribeWindow?.CancelSending();
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
+        _youTubeWindow?.PrivateChanged(_history.Private);
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
@@ -2822,8 +2814,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (Video.Engine is not null)
         {
-            OpenMedia(path);
-            _explicitResume = resumeSeconds; // set after OpenMedia, which resets per-open state; applied on first Duration
+            OpenMedia(path, startAt: resumeSeconds);
             ApplyLaunchTracks(subTrack, audioTrack);
         }
         else
@@ -2875,15 +2866,18 @@ public sealed partial class PlayerView : UserControl
 
     /// <summary>Load a local path or URL into the engine. Never throws to the caller — a failed open
     /// surfaces a toast (a genuine decode/format failure later arrives as an EndFile(Error) toast).</summary>
-    public void OpenMedia(string pathOrUrl, bool fromStart = false)
+    /// <param name="startAt">The second a launch names. It counts for the file, or for the first entry of a playlist.</param>
+    public void OpenMedia(string pathOrUrl, bool fromStart = false, double? startAt = null)
     {
         if (_viewUnloaded) return;
+        _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
         var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {
             ShowToast("This YouTube link is not a single video");
             return;
         }
+        double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
         _opens.CancelLookup();
@@ -2891,12 +2885,13 @@ public sealed partial class PlayerView : UserControl
             (pathOrUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ||
              pathOrUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)))
         {
-            OpenM3u(pathOrUrl); // a LOCAL .m3u playlist file (an HLS .m3u8 URL is a live stream — mpv plays it)
+            OpenM3u(pathOrUrl, startAt); // a LOCAL .m3u playlist file (an HLS .m3u8 URL is a live stream — mpv plays it)
             return;
         }
         try
         {
             SaveProgress();        // persist the outgoing file's position before we replace it
+            _opens.Begin();        // from here on, events of the outgoing file that still wait are stale
             if (youTube is null)
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
@@ -2905,6 +2900,11 @@ public sealed partial class PlayerView : UserControl
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
             _jellyfinQueue.Cancel();
+            if (_awaitingPlay)
+            {
+                _awaitingPlay = false;
+                Vm.Play();         // the pause was for the entry that came back, not for this file
+            }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
@@ -2917,16 +2917,16 @@ public sealed partial class PlayerView : UserControl
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
             ApplyMediaPresence();
             _reachedEnd = false;   // fresh file: not finished until it plays through to its own EOF
-            _explicitResume = null; // a launch resume belongs only to its launch file (the two launch paths set it
-                                    // again right after this call); clearing here drops a stale value if that file
-                                    // never reported a Duration, so the next normal open isn't force-seeked.
+            // The second a launch or a YouTube link names comes before the place in History. Nothing named: drop what an
+            // open that never loaded has left.
+            _resume.Exact = startAt ?? linkStart;
             _opens.NextGeneration(); // invalidate any in-flight chapter-warm pass for the previous file
             _panelTabUserChosen = false; // a new file re-defaults the panel tab (audio -> Up Next, video -> Chapters)
             ResetLyricsData();     // drop the prior file's lyrics; an open overlay reloads when the new tags arrive
             // resume only when the user keeps that on (Settings -> Playback) and didn't ask to start over
             // (History's "Play from start"); applied on the first Duration
             var record = _history.Get(pathOrUrl);
-            _resumeTarget = (!fromStart && App.Settings.Current.ResumePlayback ? record?.Position : null) ?? -1;
+            _resume.Remembered = !fromStart && App.Settings.Current.ResumePlayback ? record?.Position : null;
             // Remember the per-file subtitle/audio track choice from a previous viewing. Independent of the
             // resume position (and of ResumePlayback / "Play from start"): null = none recorded -> leave mpv's
             // default. Applied right after open, mirroring the launch preselect; a launch --sub/--audio override
@@ -3010,6 +3010,7 @@ public sealed partial class PlayerView : UserControl
         // playlist doesn't wipe the playlist.
         if (_playlist?.SetCurrent(key) == true)
             return;
+        _queueResume.QueueOpened(_history.Private);
         if (isUrl)
         {
             _playlist = new OkPlayer.Core.Playlist(new[] { key }, key, sort: false)
@@ -3163,7 +3164,7 @@ public sealed partial class PlayerView : UserControl
     /// UI thread: a playlist of network (NFS/SMB) paths would otherwise block the dispatcher on each stat and
     /// freeze the app — the exact hang reported when opening a saved .m3u of network files. While the entries
     /// are validated we show the loading spinner so the click gives feedback.</summary>
-    private async void OpenM3u(string m3uPath)
+    private async void OpenM3u(string m3uPath, double? startAt)
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
@@ -3173,6 +3174,7 @@ public sealed partial class PlayerView : UserControl
         _loadWatchdog.Start();
         ApplyMediaPresence();
         int gen = _opens.NextGeneration(); // a newer open (file/folder/another playlist) supersedes this load
+        int switches = _queueResume.PrivateSwitches;
 
         System.Collections.Generic.List<string> valid;
         try
@@ -3207,13 +3209,9 @@ public sealed partial class PlayerView : UserControl
 
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
         _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
-        // A playlist launch (OkPlayer.exe playlist.m3u --resume <s>) parks its exact resume in _explicitResume
-        // after the outer OpenMedia(m3u) returned — but that resume targets the playlist's FIRST entry, and the
-        // inner OpenMedia below resets per-open state (clearing _explicitResume). Capture it across the open so
-        // the first entry still honours the launch resume. Null in every non-launch open, so this is a no-op there.
-        double? launchResume = _explicitResume;
-        OpenMedia(valid[0]); // plays; UpdatePlaylist's SetCurrent keeps this list rather than the folder
-        _explicitResume = launchResume;
+        _queueResume.QueueOpened(_history.Private);
+        _queueResume.OpenedSince(switches);
+        OpenMedia(valid[0], startAt: startAt); // plays; UpdatePlaylist's SetCurrent keeps this list rather than the folder
         Vm.Play();
     }
 
@@ -3269,7 +3267,7 @@ public sealed partial class PlayerView : UserControl
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
-            !string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase))
+            !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath))
         {
             PlayFromPlaylist(path, keepPage: false);
         }
@@ -3467,7 +3465,7 @@ public sealed partial class PlayerView : UserControl
         }
         if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceTarget is string next)
         {
-            if (string.Equals(next, _currentPath, StringComparison.OrdinalIgnoreCase))
+            if (OkPlayer.Core.HomeLead.IsSameMedia(next, _currentPath))
             {
                 Vm.SeekToFraction(0); // Repeat One: restart the loaded file, not reload+resume into an EOF loop
                 Vm.Play();

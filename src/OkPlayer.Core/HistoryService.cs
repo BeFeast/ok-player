@@ -59,7 +59,8 @@ public enum HistoryEditResult
 /// <summary>
 /// Per-file watch history persisted as human-readable JSON under %APPDATA%/OkPlayer (no database,
 /// per the storage decision). Keyed by full path; drives resume-on-open, bookmarks and the
-/// continue-watching recents. Local files only — network streams/URLs are not tracked.
+/// continue-watching recents. Local files and YouTube videos only — other streams and URLs are not tracked.
+/// A YouTube video is known by its id: every address of it means the same entry, under its plain watch page.
 /// </summary>
 public sealed class HistoryService
 {
@@ -71,7 +72,7 @@ public sealed class HistoryService
 
     private readonly string? _path; // null when AppData is unavailable — persistence is disabled, not fatal
     private readonly object _lock = new();
-    private Dictionary<string, FileRecord> _records = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, FileRecord> _records = new(KeyComparer.Instance);
     private readonly MissingFiles _files; // which remembered files are gone, found out in the background
 
     // Other paths of files, through links, under which something may be saved. Not persisted.
@@ -94,6 +95,10 @@ public sealed class HistoryService
     /// <summary>The viewer deleted all history (<see cref="Clear"/>), also when this list was empty. For history
     /// that is kept elsewhere.</summary>
     public event Action? Cleared;
+
+    /// <summary>The viewer removed the entries of these files, given by every path they are known under. For what
+    /// else remembers them.</summary>
+    public event Action<IReadOnlyCollection<string>>? Removed;
 
     /// <summary>Raised on a background thread when a look at the disk changed an
     /// <see cref="Availability"/> answer.</summary>
@@ -133,7 +138,7 @@ public sealed class HistoryService
                 return;
             var data = JsonSerializer.Deserialize<Dictionary<string, FileRecord>>(File.ReadAllText(_path), JsonOpts);
             if (data is not null)
-                _records = new Dictionary<string, FileRecord>(data, StringComparer.OrdinalIgnoreCase);
+                _records = FromStored(data);
         }
         catch { /* corrupt/unreadable history is non-fatal — start fresh */ }
     }
@@ -145,7 +150,7 @@ public sealed class HistoryService
             return true; // persistence disabled this session
         string json;
         lock (_lock)
-            json = JsonSerializer.Serialize(_records, JsonOpts);
+            json = JsonSerializer.Serialize(ToStored(_records), JsonOpts);
         string tmp = _path + ".tmp";
         // Files under %APPDATA% take brief exclusive locks from Defender and the Search indexer, which scan
         // each newly written file. That made the atomic replace throw a sharing violation and — because the
@@ -178,6 +183,48 @@ public sealed class HistoryService
             return Find(path);
     }
 
+    private const string UntitledVideo = "YouTube video";
+
+    /// <summary>Addresses differ by case, as the ids of YouTube videos do. Windows paths don't.</summary>
+    private sealed class KeyComparer : IEqualityComparer<string>
+    {
+        public static readonly KeyComparer Instance = new();
+        public bool Equals(string? x, string? y) => x is null || y is null ? x == y : HomeLead.IsSameMedia(x, y);
+        public int GetHashCode(string key) => StringComparer.OrdinalIgnoreCase.GetHashCode(key);
+    }
+
+    /// <summary>What an entry is kept under: the plain watch page of a YouTube video, otherwise the path itself.</summary>
+    private static string Key(string path) => VideoAt(path)?.WatchUrl ?? path;
+
+    private static YouTubeLink? VideoAt(string path)
+        => path.Contains("://", StringComparison.Ordinal)
+            && YouTubeLink.Classify(path, out var link) == YouTubeLinkKind.Video ? link : null;
+
+    /// <summary>What to call an entry that nobody has named.</summary>
+    private static string NameOf(string path) => VideoAt(path) is null ? Path.GetFileNameWithoutExtension(path) : UntitledVideo;
+
+    /// <summary>Versions before this one ignore the case of every key and drop the whole file when two are then equal.
+    /// So the second of two such videos gets a number behind a <c>#</c>, which no version takes for a part of the id.</summary>
+    private static Dictionary<string, FileRecord> ToStored(Dictionary<string, FileRecord> records)
+    {
+        var stored = new Dictionary<string, FileRecord>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (path, record) in records)
+        {
+            string key = path;
+            for (int number = 2; !stored.TryAdd(key, record); number++)
+                key = $"{path}#{number}";
+        }
+        return stored;
+    }
+
+    private static Dictionary<string, FileRecord> FromStored(Dictionary<string, FileRecord> stored)
+    {
+        var records = new Dictionary<string, FileRecord>(KeyComparer.Instance);
+        foreach (var (key, record) in stored)
+            records.TryAdd(Key(key), record);
+        return records;
+    }
+
     /// <summary>Say that files were reached through links before (or from Explorer still are). What was saved under
     /// <c>Shown</c> then counts for <c>Path</c> too, unless <c>Path</c> was played later. The old entry stays.</summary>
     public void AlsoKnownAs(IEnumerable<(string Path, string Shown)> files)
@@ -190,6 +237,7 @@ public sealed class HistoryService
 
     private FileRecord? Find(string path)
     {
+        path = Key(path);
         _records.TryGetValue(path, out var own);
         return Other(path, own) ?? own;
     }
@@ -203,6 +251,7 @@ public sealed class HistoryService
     /// link is taken over first, with the marks of both.</summary>
     private FileRecord? Own(string path)
     {
+        path = Key(path);
         _records.TryGetValue(path, out var own);
         if (Other(path, own) is { } other)
         {
@@ -223,15 +272,16 @@ public sealed class HistoryService
         return own;
     }
 
-    /// <summary>Record the latest position/duration for a local file (creates the entry if needed).
+    /// <summary>Record the latest position/duration for a local file or a YouTube video (creates the entry if needed).
     /// <paramref name="finished"/> marks the file watched-to-end; it always overwrites the prior value,
     /// so re-watching a completed file from the start clears the flag. <paramref name="subtitleId"/> and
     /// <paramref name="audioId"/> remember the user's per-file track choice and are written ONLY when supplied
     /// (a <c>null</c> arg leaves the stored value untouched, so a caller that doesn't know the selection — or
     /// a record made before a track was picked — never clears a previously remembered one). See
     /// <see cref="FileRecord.SubtitleId"/> for the value convention.</summary>
+    /// <param name="title">The name of a YouTube video, when it is known. A file is named after itself.</param>
     public void Record(string path, double position, double duration, bool finished = false,
-                       int? subtitleId = null, int? audioId = null)
+                       int? subtitleId = null, int? audioId = null, string? title = null)
     {
         if (Private || !IsTrackable(path))
             return;
@@ -242,7 +292,7 @@ public sealed class HistoryService
             if (duration > 0)
                 r.Duration = duration;
             r.Finished = finished;
-            r.Title = Path.GetFileNameWithoutExtension(path);
+            r.Title = VideoAt(path) is null ? Path.GetFileNameWithoutExtension(path) : title ?? r.Title ?? UntitledVideo;
             r.LastOpenedUtc = DateTime.UtcNow.ToString("o");
             if (subtitleId.HasValue)
                 r.SubtitleId = subtitleId;
@@ -263,7 +313,7 @@ public sealed class HistoryService
             FileRecord r = GetOrCreate(path);
             // Keep a bookmark-first record complete so recents ordering/metadata stay correct.
             if (string.IsNullOrEmpty(r.Title))
-                r.Title = Path.GetFileNameWithoutExtension(path);
+                r.Title = NameOf(path);
             if (string.IsNullOrEmpty(r.LastOpenedUtc))
                 r.LastOpenedUtc = DateTime.UtcNow.ToString("o");
             if (!r.Bookmarks.Any(b => Math.Abs(b - time) < 0.5))
@@ -310,7 +360,7 @@ public sealed class HistoryService
         {
             FileRecord r = GetOrCreate(path);
             if (string.IsNullOrEmpty(r.Title))
-                r.Title = Path.GetFileNameWithoutExtension(path);
+                r.Title = NameOf(path);
             if (string.IsNullOrEmpty(r.LastOpenedUtc))
                 r.LastOpenedUtc = DateTime.UtcNow.ToString("o");
             if (!r.UserChapters.Any(c => Math.Abs(c.Time - time) < 0.5))
@@ -405,8 +455,10 @@ public sealed class HistoryService
         if (await _files.ConfirmAsync(paths) is not { } missing)
             return HistoryEditResult.NoAnswer;
         var removed = new Dictionary<string, FileRecord>();
+        List<string> names;
         lock (_lock)
         {
+            names = missing.SelectMany(name => Names(name)).ToList();
             foreach (string path in missing)
                 if (_records.Remove(path, out var record))
                     removed[path] = record;
@@ -420,6 +472,7 @@ public sealed class HistoryService
                     _records.TryAdd(path, record);
             return HistoryEditResult.NotSaved;
         }
+        Removed?.Invoke(names);
         Changed?.Invoke();
         return HistoryEditResult.Done;
     }
@@ -529,7 +582,7 @@ public sealed class HistoryService
             removed = _records.Count;
             if (removed == 0)
                 return 0;
-            _records = new Dictionary<string, FileRecord>(StringComparer.OrdinalIgnoreCase);
+            _records = new Dictionary<string, FileRecord>(KeyComparer.Instance);
         }
         Save();
         Changed?.Invoke();
@@ -543,19 +596,28 @@ public sealed class HistoryService
     {
         if (string.IsNullOrEmpty(path))
             return false;
+        path = Key(path);
         bool removed;
+        List<string> names;
         lock (_lock)
         {
+            names = Names(path);
             _alsoKnownAs.Remove(path);
             removed = _records.Remove(path);
         }
         if (removed)
         {
             Save();
+            Removed?.Invoke(names);
             Changed?.Invoke();
         }
         return removed;
     }
+
+    /// <summary>The path of an entry, and the real paths of files that were reached through it.</summary>
+    private List<string> Names(string path) =>
+        _alsoKnownAs.Where(other => string.Equals(other.Value, path, StringComparison.OrdinalIgnoreCase))
+            .Select(other => other.Key).Prepend(path).ToList();
 
     /// <summary>Retention: drop records last opened more than <paramref name="days"/> days ago.
     /// <paramref name="days"/> &lt;= 0 keeps everything (the default). Records with no/unparseable
@@ -591,11 +653,12 @@ public sealed class HistoryService
         if (Own(path) is not { } r)
         {
             r = new FileRecord();
-            _records[path] = r;
+            _records[Key(path)] = r;
         }
         return r;
     }
 
     private static bool IsTrackable(string path)
-        => !string.IsNullOrEmpty(path) && !path.Contains("://", StringComparison.Ordinal);
+        => !string.IsNullOrEmpty(path)
+            && (!path.Contains("://", StringComparison.Ordinal) || VideoAt(path) is not null);
 }

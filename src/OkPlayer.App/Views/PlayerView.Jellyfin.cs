@@ -79,7 +79,7 @@ public sealed partial class PlayerView
             return; // it did not open, and the viewer has been told
         Vm.ApplyNfoTitle(playback.Title);
         if (playback.Start > 0 && App.Settings.Current.ResumePlayback)
-            _explicitResume = playback.Start; // the core has decided: no second opinion near the start or the end
+            _resume.Exact = playback.Start; // the core has decided: no second opinion near the start or the end
         _jellyfin?.Watch(playback);
         Vm.Play(); // a pause, also the one at the end of the title before, carries over into the next one
     }
@@ -119,6 +119,7 @@ public sealed partial class PlayerView
 
     private void OnHistoryCleared() // on the UI thread: Settings asks for it
     {
+        _queueResume.HistoryCleared();
         _ = Jellyfin.ClearViewingAsync().ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);

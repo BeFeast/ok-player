@@ -1,0 +1,58 @@
+using OkPlayer.Core;
+
+namespace OkPlayer.Tests;
+
+public class ResumePlaceTests
+{
+    private const string Film = @"C:\media\b.mkv";
+    private readonly ResumePlace _place = new();
+
+    /// <summary>B is opened over A, whose length was still on its way (#1592).</summary>
+    [Theory]
+    [InlineData(null, 1200.0)]
+    [InlineData(30.0, null)]
+    public void The_length_of_the_file_before_does_not_use_up_the_place(double? exact, double? remembered)
+    {
+        (_place.Exact, _place.Remembered) = (exact, remembered);
+        Assert.Null(_place.Take(loaded: false, Film, duration: 5000)); // of A
+        Assert.Null(_place.Take(loaded: false, Film, duration: 7200)); // of B, before it is loaded
+        Assert.Equal(exact ?? remembered, _place.Take(loaded: true, Film, duration: 7200));
+        Assert.Null(_place.Take(loaded: true, Film, duration: 7201)); // once
+    }
+
+    [Fact]
+    public void A_length_that_comes_after_the_file_is_waited_for()
+    {
+        _place.Remembered = 1200;
+        Assert.Null(_place.Take(loaded: true, Film, duration: 0));
+        Assert.Equal(1200, _place.Take(loaded: true, Film, duration: 7200));
+    }
+
+    [Fact]
+    public void A_named_place_comes_first_and_waits_until_the_stream_is_long_enough()
+    {
+        (_place.Exact, _place.Remembered) = (90, 1200);
+        Assert.Null(_place.Take(loaded: true, Film, duration: 10));
+        Assert.Equal(90, _place.Take(loaded: true, Film, duration: 7200));
+        Assert.Null(_place.Take(loaded: true, Film, duration: 7200));
+    }
+
+    [Fact]
+    public void The_start_and_the_end_are_places_too_when_they_are_named()
+    {
+        _place.Exact = 0;
+        Assert.Equal(0, _place.Take(loaded: true, Film, duration: 100));
+        _place.Exact = 100;
+        Assert.Equal(99.5, _place.Take(loaded: true, Film, duration: 100));
+    }
+
+    [Theory]
+    [InlineData(100)]  // still the beginning
+    [InlineData(7190)] // the end
+    public void A_remembered_place_at_the_beginning_or_the_end_is_dropped(double place)
+    {
+        _place.Remembered = place;
+        Assert.Null(_place.Take(loaded: true, Film, duration: 7200));
+        Assert.Null(_place.Remembered);
+    }
+}

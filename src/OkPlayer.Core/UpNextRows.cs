@@ -113,7 +113,7 @@ public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf
             return new UpNextEntry(
                 index, title ?? Path.GetFileNameWithoutExtension(path), title ?? path,
                 IsCurrent: index == current,
-                IsNext: string.Equals(path, next, StringComparison.OrdinalIgnoreCase),
+                IsNext: HomeLead.IsSameMedia(path, next),
                 IsWatched: isWatched(path),
                 CanMoveUp: row > 0,
                 CanMoveDown: row < count - 1,

@@ -1,0 +1,4 @@
+{
+  "always": ["text", "kind", "meta", "install_id", "report_id"],
+  "when_given": ["reporter_name", "screenshot", "log"]
+}

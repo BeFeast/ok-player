@@ -15,6 +15,16 @@ public sealed class OpenTracker
     /// event still in the queue belongs to the previous file and must not touch the state of this open.</summary>
     public bool EngineIsWaiting { get; private set; }
 
+    /// <summary>The number of the newest open. An event of the engine takes it along when it is raised, on any thread.
+    /// When the UI thread gets to an event with an older number, it belongs to media that was replaced.</summary>
+    public int Current => Volatile.Read(ref _current);
+
+    private int _current;
+
+    /// <summary>An open begins. Call it before the engine is told, so that no event of the new media has the old
+    /// number.</summary>
+    public void Begin() => Interlocked.Increment(ref _current);
+
     public bool LookupInFlight => _lookup is not null;
 
     /// <summary>Make background passes for the current media stale. It does not end a lookup: a folder scan

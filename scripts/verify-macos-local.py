@@ -1903,6 +1903,9 @@ TEST_BUILD = 1_000_000
 
 @contextmanager
 def feedback_fixture(folder, appearance):
+    # The core's own tests hold its reports to the same list.
+    shared = ROOT / "rust/crates/okp-core/tests/fixtures/feedback_fields.json"
+    fields_of_a_report = set(json.loads(shared.read_text())["always"])
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -1921,7 +1924,7 @@ def feedback_fixture(folder, appearance):
                 )
                 parts = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
                          for part in mime.iter_parts()}
-                assert set(parts) == {"text", "kind", "meta", "install_id", "report_id", "screenshot", "log"}
+                assert set(parts) == fields_of_a_report | {"screenshot", "log"}
                 assert parts["text"].decode() == f"OK Player verifier — {appearance}"
                 assert parts["kind"] == b"bug" and UUID(parts["install_id"].decode()).version == 4
                 # The service knows a repeated report by it, and takes only random ones.

@@ -614,6 +614,36 @@ mod tests {
         body[offset..end - 2].to_vec()
     }
 
+    /// The issue tracker of the macOS check takes exactly these, so a new field shows
+    /// here first and not after an hour of that check.
+    #[test]
+    fn a_report_has_the_fields_of_the_shared_list() {
+        #[derive(Deserialize)]
+        struct Fields {
+            always: Vec<String>,
+            when_given: Vec<String>,
+        }
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/feedback_fields.json");
+        let json = fs::read_to_string(file).expect("the shared list");
+        let Fields { always, when_given } = serde_json::from_str(&json).expect("a readable list");
+        let sent = |report: &Report, extra: Option<&[u8]>| -> Vec<String> {
+            let (_, body) = multipart(report, b"{}", extra, extra, Uuid::nil(), Uuid::nil());
+            let body = String::from_utf8(body).unwrap();
+            let names = body.split("form-data; name=\"").skip(1);
+            names
+                .map(|part| part.split('"').next().unwrap().to_owned())
+                .collect()
+        };
+        let mut report = report();
+        assert_eq!(
+            sent(&report, Some(b"x")),
+            [&always[..], &when_given].concat()
+        );
+        report.reporter_name.clear();
+        assert_eq!(sent(&report, None), always);
+    }
+
     #[test]
     fn retries_only_on_request_and_keeps_private_data_out_of_metadata() {
         let (port, requests, worker) = fixture(vec![

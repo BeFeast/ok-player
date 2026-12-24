@@ -5,8 +5,8 @@
 .DESCRIPTION
   yt-dlp needs a JavaScript runtime to read many YouTube videos; without one
   YouTube can answer with a bot check. OkPlayer.App.csproj copies the file next
-  to OkPlayer.exe, beside yt-dlp.exe, as the bundled fallback used whenever
-  %LOCALAPPDATA%\OkPlayer\tools\deno.exe is not present.
+  to OkPlayer.exe, beside yt-dlp.exe, as the bundled fallback used until the
+  player has a newer release of its own in %LOCALAPPDATA%\OkPlayer\tools\deno.
 
   This is the only place the version is pinned. To update it, change $Version,
   $ZipSha256 and $Sha256 together; the digests are in the release's

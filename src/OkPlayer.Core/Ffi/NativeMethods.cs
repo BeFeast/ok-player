@@ -93,6 +93,22 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial QueueResumeHandle okp_queue_resume_new();
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_queue_resume_request(QueueResumeHandle handle, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_queue_resume_free(nint handle);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_youtube_tools_request(byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial JellyfinHandle okp_jellyfin_new();
 
     [LibraryImport(Library)]
@@ -137,6 +153,25 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial OwnedUtf8Handle okp_reference_scene_at(
         double seconds, [MarshalAs(UnmanagedType.U1)] bool originalAudio);
+
+    // The YouTube page. Every build of the core has it, also one without live-mpv.
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial YouTubePageHandle okp_youtube_new(
+        byte* directory, [MarshalAs(UnmanagedType.U1)] bool privateSession);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_youtube_request(YouTubePageHandle page, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_youtube_free(nint page);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static unsafe partial bool okp_url_start_time(byte* url, double* seconds);
 }
 
 internal enum OkpCommandKind

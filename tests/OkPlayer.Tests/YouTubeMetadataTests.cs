@@ -156,6 +156,7 @@ public class YouTubeMetadataTests
             { {{Combined}}, "id": "aaaaaaaaaaa", "title": "Trailer", "channel": "Studio", "description": "Other" }
             """);
         Assert.Equal("Trailer", video.Title);
+        Assert.False(video.CanResume);
         Assert.Null(video.Channel);
         Assert.Null(video.Description);
     }
@@ -186,6 +187,7 @@ public class YouTubeMetadataTests
             { {{Combined}}, "live_status": "is_live", "duration": 100, "chapters": [{"start_time": 0}] }
             """);
         Assert.True(video.IsLive);
+        Assert.False(video.CanResume);
         Assert.Null(video.Duration);
         Assert.Empty(video.Chapters);
     }

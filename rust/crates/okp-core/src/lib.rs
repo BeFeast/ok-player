@@ -74,6 +74,7 @@ pub mod presentation_evidence;
 pub mod process_spawn;
 pub mod progress_report;
 pub mod project_health;
+pub mod queue_handoff;
 pub mod queue_resume;
 pub mod raw_mpv_config;
 pub mod recents_shelf;
