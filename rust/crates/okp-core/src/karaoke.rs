@@ -2787,7 +2787,7 @@ mod tests {
 
     #[test]
     fn a_service_that_is_not_running_is_explained_in_plain_words() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let config = KaraokeServiceConfig {
