@@ -849,10 +849,17 @@ function Get-LookName($Look) { "$($Look.Theme), text $($Look.Size) %, $($Look.Wi
 
 function Get-Box([string]$Name, [string]$Type, [IntPtr]$Window) { (Find $Name $Type $Window).Current.BoundingRectangle }
 
-# The scroll bar of Home at its end.
-function Move-HomeToEnd {
+# The notice of a machine without an engine takes a third of a small window.
+function Close-Notice {
+  if (-not (Test-Shown "This machine's graphics driver*" 'Text' $MainWindow)) { return }
+  Press (Find-All 'Close' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
+  Wait-Gone "This machine's graphics driver*" 'Text'
+}
+
+# The scroll bar of Home, by default at its end. What is out of sight has no place for UI Automation.
+function Move-HomeToEnd([double]$Percent = 100) {
   $scroll = (Find-Id 'VariationAScroll' $MainWindow).GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
-  if ($scroll.Current.VerticallyScrollable) { $scroll.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100); Start-Sleep -Milliseconds 500 }
+  if ($scroll.Current.VerticallyScrollable) { $scroll.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $Percent); Start-Sleep -Milliseconds 500 }
 }
 
 function Assert-Apart([string]$What, [System.Windows.Rect]$One, [System.Windows.Rect]$Other) {
@@ -2612,7 +2619,7 @@ Scenario 'questions' {
       Press (Find 'Settings' 'Button' $MainWindow)
       $window = Wait-Window 'Settings*'
       Select-Page 'Integration' $window
-      Press (Wait-For 'the button to clear the history' { Find-All 'Clear*' 'Button' $window | Select-Object -First 1 })
+      Press (Wait-For 'the button to clear the history' { Find-All 'Clear watch history*' 'Button' $window | Select-Object -First 1 })
       Wait-Focus 'Cancel'
       try { & $look 'Clear watch history' 'CloseButton' $window } finally { Close-Window $window }
     }
@@ -2978,6 +2985,13 @@ function Save-WaitingQueue {
     ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'queue-resume-jellyfin.json')
 }
 
+# What is written in the bar, and its buttons. Its border is 6 wider.
+function Get-WaitingBar {
+  $bar = Get-Box 'Retry' 'Button' $MainWindow
+  foreach ($box in (Get-Box $Waits 'Text' $MainWindow), (Find-Id 'WaitingReason' $MainWindow).Current.BoundingRectangle) { $bar = [System.Windows.Rect]::Union($bar, $box) }
+  $bar
+}
+
 Scenario 'waiting-title' {
   $silent = [FakeServer]::new()
   $silent.Silent = $true
@@ -3027,8 +3041,7 @@ Scenario 'waiting-title' {
       Step "${where}: the bar does not cover the end of Home" {
         Move-HomeToEnd
         Save-Picture "$where, the end of Home" $MainWindow
-        $bar = Get-Box 'Retry' 'Button' $MainWindow
-        $bar = [System.Windows.Rect]::Union($bar, (Get-Box $Waits 'Text' $MainWindow))
+        $bar = Get-WaitingBar
         foreach ($name in 'Open file', 'Open URL') { Assert-Apart $name (Get-Box $name 'Button' $MainWindow) $bar }
       }
       Step "${where}: Play Next goes into the queue that waits" {
@@ -3045,7 +3058,8 @@ Scenario 'waiting-title' {
         $last = Wait-For 'the last row' { Find-All "More, $($Films[-1])" 'Button' $MainWindow | Select-Object -First 1 }
         Show-Element $last
         Save-Picture "$where, the end of History" $MainWindow
-        Assert-Apart 'The last row' $last.Current.BoundingRectangle (Get-Box 'Retry' 'Button' $MainWindow)
+        $row = $last.Current.BoundingRectangle; $bar = Get-WaitingBar
+        Assert ($row.Bottom -le $bar.Top) "The last row ends at $($row.Bottom), below the top of the bar at $($bar.Top)."
       }
       Stop-Player
       Step "${where}: the queue is kept for the next start" {
@@ -3069,6 +3083,8 @@ Scenario 'jellyfin-shelf' {
       Save-JellyfinSignIn $silent.Port
       Start-Player
       Set-Size $MainWindow $look.Width $look.Height
+      Close-Notice
+      Move-HomeToEnd
       $script:Asking = $null
       $places = {
         $rows = [ordered]@{}
@@ -3093,7 +3109,7 @@ Scenario 'jellyfin-shelf' {
         Write-Line "  '$($message.Name)', $($message.BoundingRectangle)"
         Save-Picture "$where, no answer" $MainWindow
         Assert ($message.Name -like 'Could not reach Jellyfin.*') "It says '$($message.Name)'."
-        foreach ($name in $now.Keys) { Assert ([Math]::Abs($now[$name].Y - $Asking[$name].Y) -lt 1) "'$name' went from $($Asking[$name].Y) to $($now[$name].Y)." }
+        foreach ($name in $now.Keys) { Assert (-not $now[$name].IsEmpty -and [Math]::Abs($now[$name].Y - $Asking[$name].Y) -lt 1) "'$name' went from $($Asking[$name].Y) to $($now[$name].Y)." }
         Assert-Apart 'The button below' $message.BoundingRectangle $now['Open file']
       }
       Step "${where}: the end of Home can be reached" {
@@ -3127,7 +3143,8 @@ Scenario 'jellyfin-server' {
         $script:JellyfinBrowser = Open-JellyfinSignedIn $server
         Set-Size $JellyfinBrowser ($look.Width -eq 760 ? 760 : 980) 700
         Find 'Records*' 'ListItem' $JellyfinBrowser | Out-Null
-        Wait-For 'the shelves' { Test-Shown 'Recently added' 'Text' $JellyfinBrowser } 15 | Out-Null
+        Find 'Northern Harbour*' 'ListItem' $JellyfinBrowser -Seconds 15 | Out-Null
+        Start-Sleep -Milliseconds 800 # the posters
         Save-Picture "$where, the libraries" $JellyfinBrowser
       }
       $window = $JellyfinBrowser
@@ -3166,14 +3183,16 @@ Scenario 'jellyfin-server' {
       Set-Size $MainWindow $look.Width $look.Height
       Step "${where}: the films are on Home, as many as fit" {
         Find 'Continue on Jellyfin' 'Text' $MainWindow | Out-Null
-        $cards = @(Wait-For 'the cards' { Find-All 'Northern Harbour*' 'Button' $MainWindow } 15)
+        Wait-For 'the cards' { Find-All 'Northern Harbour*' 'Button' $MainWindow } 15 | Out-Null
+        Close-Notice
+        Move-HomeToEnd
         Start-Sleep -Seconds 1
         Save-Picture "$where, films on Home" $MainWindow
         $frame = [Desk]::FrameOf($MainWindow)
         $shown = @(Find-All '*' 'Button' $MainWindow | Where-Object { $_.Current.Name -match '^(Northern Harbour|The Astonishingly|Pilot|Lanterns|Second Snow|The Orchard Wall|Cold Front|Marram|Slack Water)\b' })
         $shown | ForEach-Object { Write-Line "  '$($_.Current.Name)' $($_.Current.BoundingRectangle)" }
         Assert ($shown.Count -ge 3) "There are $($shown.Count) cards."
-        foreach ($card in $shown) { Assert ($card.Current.BoundingRectangle.Right -le $frame.Right - 16) "'$($card.Current.Name)' is cut off." }
+        foreach ($card in $shown) { Assert (-not $card.Current.BoundingRectangle.IsEmpty -and $card.Current.BoundingRectangle.Right -le $frame.Right - 16) "'$($card.Current.Name)' is cut off." }
       }
       Step "${where}: a card by keyboard, without an engine" {
         $card = Find 'Northern Harbour*' 'Button' $MainWindow
@@ -3181,16 +3200,23 @@ Scenario 'jellyfin-server' {
         Start-Sleep -Seconds 1
         Save-Picture "$where, a film without an engine" $MainWindow
         Assert (-not $Player.HasExited) 'The player is gone.'
+        if ((Get-Engine) -ne 'ready') { Find "Couldn't open *Northern Harbour*" 'Text' $MainWindow | Out-Null }
+        Send-Key 'Esc'
+        Wait-Gone "Couldn't open *Northern Harbour*" 'Text'
+        Wait-Focus 'Northern Harbour*'
       }
       Step "${where}: a private session hides the films, and the row keeps its place" {
+        Move-HomeToEnd
         $before = (Get-Box 'Open URL' 'Button' $MainWindow).Y
+        Move-HomeToEnd 0
         Switch-Private
+        Move-HomeToEnd
         Wait-For 'the films to be gone' { -not (Test-Shown 'Northern Harbour*' 'Button' $MainWindow) } 5 | Out-Null
         $message = (Find-Id 'JellyfinShelfMessage' $MainWindow).Current.Name
         Save-Picture "$where, a private session" $MainWindow
         Assert ($message -eq 'Not shown in a private session.') "It says '$message'."
         $after = (Get-Box 'Open URL' 'Button' $MainWindow).Y
-        Assert ([Math]::Abs($before - $after) -lt 1) "Open URL went from $before to $after."
+        Assert ([double]::IsFinite($before) -and [Math]::Abs($before - $after) -lt 1) "Open URL went from $before to $after."
       }
       Stop-Player
     }
@@ -3214,7 +3240,9 @@ Scenario 'play-next' {
           Press (Find 'Play Next' 'MenuItem')
           Find $none 'Text' $MainWindow | Out-Null
           Save-Picture "$where, $($case[0])" $MainWindow
-          Wait-Gone $none 'Text' 15
+          $box = Get-Box $none 'Text' $MainWindow; $frame = [Desk]::FrameOf($MainWindow)
+          Write-Line "  the message is $($box.Width) wide in a window of $($frame.Right - $frame.Left)"
+          try { Assert ($box.Width -lt $frame.Right - $frame.Left - 36) 'The message is cut off.' } finally { Start-Sleep -Seconds 4 } # until it has faded
         }
       }
       Step "${where}: Play Next of a row of History" {
@@ -3232,7 +3260,7 @@ Scenario 'play-next' {
         $film = Get-FilmPath $Films[1]
         Rename-Item $film "$film.away"
         try {
-          Wait-Gone $none 'Text' 15
+          Start-Sleep -Seconds 4
           Press (Find "More, $($Films[1])" 'Button' $MainWindow)
           Press (Find 'Play Next' 'MenuItem')
           Find "*$($Films[1])*cannot be opened. Its folder may be away, or the file was moved." 'Text' $MainWindow | Out-Null
@@ -3278,7 +3306,7 @@ Scenario 'karaoke' {
         foreach ($id in 'UrlBox', 'TokenBox', 'SaveButton', 'TestButton', 'RemoveTokenButton', 'ClearButton') {
           $box = (Find-Id $id $window).Current.BoundingRectangle
           Write-Line "  ${id}: $box"
-          Assert ($box.Right -le $frame.Right - 8) "$id is cut off."
+          Assert ($box.Right -le $frame.Right - 46) "$id is cut off." # the margin of the page
         }
       }
       Step "${where}: an address that is none is refused" { & $try 'example' '' 'SaveButton' 'Karaoke service URL must start with http*' 'not an address' }
