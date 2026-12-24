@@ -83,16 +83,6 @@ public sealed partial class PlayerView : UserControl
     private int _timelineWarmGen = -1; // the open generation a coarse seek-preview warm is already running for
     private System.Threading.Tasks.Task<bool>? _thumbReady; // resolves when the decode engine has the current file
 
-    // ---- synced lyrics (audio karaoke overlay) ----
-    private readonly ObservableCollection<LyricRow> _lyrics = new();
-    private System.Collections.Generic.IReadOnlyList<OkPlayer.Core.LrcLine> _lyricLines = System.Array.Empty<OkPlayer.Core.LrcLine>();
-    private int _lyricsGen;               // bumps per fetch / file change; a stale lyrics fetch bails on mismatch
-    private int _lyricsActiveIndex = -1;  // the currently highlighted line, or -1
-    private bool _lyricsTimed;            // the loaded sheet is synced (drives the highlight + click-to-seek)
-    private string? _lyricsForPath;       // the file the loaded/loading lyrics belong to (set at load start)
-    private bool _lyricsResolved;         // we have actual lyrics for _lyricsForPath (vs. a miss we may retry on tags)
-    private System.Threading.CancellationTokenSource? _lyricsCts; // aborts a superseded in-flight fetch
-
     public PlayerViewModel Vm { get; } = new();
 
     /// <summary>The window's title-bar drag region — the top bar minus the right caption strip, so the custom
@@ -219,7 +209,7 @@ public sealed partial class PlayerView : UserControl
             SetPanelTab(UpNextView.Visibility == Visibility.Visible);
         };
         ApplyCaptionPalette(false); // start on the light welcome shell
-        LyricsList.ItemsSource = _lyrics;
+        WireLyrics();
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
         _history.Cleared += OnHistoryCleared;
@@ -228,7 +218,7 @@ public sealed partial class PlayerView : UserControl
         Vm.LoadFailed += OnLoadFailed; // tear down the loading spinner if an open fails (e.g. a dead URL)
         Vm.MetadataChanged += () =>
         {
-            ReloadOpenLyricsIf(metadataChanged: true); // late tags may now resolve lyrics
+            ObserveLyrics(); // late tags may name the song
             MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty);
         };
         SetPanelTab(false);            // initial visual; RefreshPanelTabs picks the real default per file on open
@@ -281,9 +271,7 @@ public sealed partial class PlayerView : UserControl
         _mediaInfoWindow?.Close();
         _scribeWindow?.Shutdown();
         CloseMusicLibrary();
-        _lyricsCts?.Cancel();
-        _lyricsCts?.Dispose();
-        _lyricsCts = null;
+        _lyrics.Dispose();
         _clipDialog?.Stop();
         CloseSaveVideo();
         CloseInFocus();
@@ -386,11 +374,12 @@ public sealed partial class PlayerView : UserControl
                 ShowAudioArtFallback();             // music-note tile until the art (if any) lands
                 _ = LoadCoverArtAsync(_currentPath!);
             }
+            ShowLyrics(); // left open with the previous song, or before Home
         }
         else
         {
             _audioArtForPath = null; // next audio file re-resolves its art
-            CloseLyrics();           // lyrics are audio-only — hide the overlay when we switch to video/welcome
+            HideLyrics(hasPicture: has);
         }
     }
 
@@ -422,183 +411,6 @@ public sealed partial class PlayerView : UserControl
         var nfo = await OkPlayer.App.Services.NfoService.GetAsync(path);
         if (nfo is not null && _currentPath == path)
             Vm.ApplyNfoTitle(nfo.Title);
-    }
-
-    // ===== synced lyrics (audio karaoke overlay) =====
-
-    private void OnLyricsToggle(object sender, RoutedEventArgs e)
-    {
-        if (LyricsOverlay.Visibility == Visibility.Visible)
-            CloseLyrics();
-        else
-            OpenLyrics();
-    }
-
-    private void OnLyricsClose(object sender, RoutedEventArgs e) => CloseLyrics();
-
-    private void CloseLyrics() => LyricsOverlay.Visibility = Visibility.Collapsed;
-
-    /// <summary>Show the overlay; fetch lyrics for the current track if we don't already have them, else just
-    /// re-sync the highlight to the playhead.</summary>
-    private void OpenLyrics()
-    {
-        LyricsOverlay.Visibility = Visibility.Visible;
-        if (_lyricsForPath != _currentPath)
-            _ = LoadLyricsAsync(_currentPath);
-        else
-            UpdateLyricHighlight(force: true);
-    }
-
-    /// <summary>Resolve lyrics for <paramref name="path"/> (sidecar → cache → LRCLIB) off the UI thread, behind a
-    /// generation guard AND a per-load cancellation token so a track change supersedes — and actually aborts the
-    /// in-flight network request of — a slow fetch. In a private session, don't cache to disk.</summary>
-    private async System.Threading.Tasks.Task LoadLyricsAsync(string? path)
-    {
-        int gen = ++_lyricsGen;
-        _lyricsCts?.Cancel();   // abort any prior in-flight fetch before it can land on the overlay
-        _lyricsCts?.Dispose();
-        _lyricsCts = new System.Threading.CancellationTokenSource();
-        System.Threading.CancellationToken ct = _lyricsCts.Token;
-        _lyrics.Clear();
-        _lyricLines = System.Array.Empty<OkPlayer.Core.LrcLine>();
-        _lyricsActiveIndex = -1;
-        _lyricsTimed = false;
-        _lyricsForPath = path;
-        _lyricsResolved = false; // a miss stays retryable until the tags it needs actually arrive (MetadataChanged)
-        ShowLyricsStatus("Searching for lyrics…");
-        if (string.IsNullOrEmpty(path))
-        {
-            ShowLyricsStatus("No lyrics");
-            return;
-        }
-
-        try
-        {
-            TrackMetadata meta = await Vm.ReadMetadataAsync(ct);
-            if (gen != _lyricsGen)
-                return;
-            var (artist, track) = OkPlayer.Core.TrackTags.Resolve(
-                meta.Artist, meta.Title, Vm.MediaTitle, System.IO.Path.GetFileNameWithoutExtension(path));
-            bool privateSession = _history.Private;
-            var query = new OkPlayer.App.Services.LyricsQuery(
-                MediaPath: path, Artist: artist, Track: track, Album: meta.Album,
-                DurationSeconds: meta.DurationSeconds,
-                // A private session stays fully local — sidecar/cache only; no request (not even metadata) leaves.
-                AllowNetwork: !privateSession, AllowCacheWrite: !privateSession);
-
-            OkPlayer.Core.LrcDocument doc = await OkPlayer.App.Services.LyricsService.GetAsync(query, ct);
-            if (gen != _lyricsGen)
-                return; // a newer file / fetch superseded this one
-
-            if (doc.IsEmpty)
-            {
-                // A miss leaves _lyricsResolved false (set above), so a later MetadataChanged — late-arriving tags
-                // that may now resolve — re-attempts via ReloadOpenLyricsIf, even mid-fetch. A genuinely tag-less
-                // track fires no further metadata change, so it settles on "No lyrics found" without thrashing.
-                ShowLyricsStatus("No lyrics found for this track");
-                return;
-            }
-            _lyricLines = doc.Lines;
-            _lyricsTimed = doc.HasTimings;
-            _lyricsResolved = true; // we have lyrics for this track — later tag changes shouldn't re-fetch
-            // Untimed (plain) lyrics carry no per-line timestamps — tapping a line can't seek, so drop the click
-            // affordance and mark the sheet "not synced" so it reads as the track's lyrics, just unsynced, rather
-            // than looking broken when a tap does nothing.
-            LyricsList.IsItemClickEnabled = _lyricsTimed;
-            LyricsHeader.Text = _lyricsTimed ? "LYRICS" : "LYRICS · NOT SYNCED";
-            foreach (OkPlayer.Core.LrcLine line in doc.Lines)
-                _lyrics.Add(new LyricRow(line.Text, line.Time.TotalSeconds));
-            HideLyricsStatus();
-            UpdateLyricHighlight(force: true);
-        }
-        catch (System.OperationCanceledException)
-        {
-            // superseded by a newer load (or a file change) which cancelled this token — that load owns the overlay
-        }
-        catch when (gen != _lyricsGen)
-        {
-            // a newer load owns the overlay now — leave its state alone
-        }
-        catch
-        {
-            // fire-and-forget: a fault (e.g. a malformed sidecar, a network hiccup) must never strand the
-            // overlay on the "Searching…" spinner — fall back to the no-lyrics state for this track.
-            ShowLyricsStatus("No lyrics found for this track");
-        }
-    }
-
-    /// <summary>If the lyrics overlay is open, (re)resolve for the current file. A <b>track change</b> always reloads
-    /// (driven off media-title/duration — a playlist advance raises Duration even when two tracks share a title). A
-    /// <b>metadata change</b> reloads only while we're still showing a miss (<see cref="_lyricsResolved"/> is false):
-    /// that's the signal that the artist/title/album a lookup needs has arrived late — and it fires on mpv's tag
-    /// dictionary, not the display title, so a missing-artist-but-same-title fill-in still re-resolves even mid-fetch
-    /// (the generation guard + cancellation supersede the in-flight load). A genuinely tag-less track has no metadata
-    /// change after load, so it settles on "No lyrics found" instead of thrashing on every Duration tick.</summary>
-    private void ReloadOpenLyricsIf(bool metadataChanged)
-    {
-        if (LyricsOverlay.Visibility != Visibility.Visible)
-            return;
-        if (_lyricsForPath != _currentPath || (metadataChanged && !_lyricsResolved))
-            _ = LoadLyricsAsync(_currentPath);
-    }
-
-    private void ShowLyricsStatus(string text)
-    {
-        LyricsStatus.Text = text;
-        LyricsStatus.Visibility = Visibility.Visible;
-        LyricsList.Visibility = Visibility.Collapsed;
-    }
-
-    private void HideLyricsStatus()
-    {
-        LyricsStatus.Visibility = Visibility.Collapsed;
-        LyricsList.Visibility = Visibility.Visible;
-    }
-
-    /// <summary>Highlight the lyric line the playhead is on and scroll it into view. Cheap (a binary search and
-    /// at most two flag flips); only touches the UI when the active line actually changes.</summary>
-    private void UpdateLyricHighlight(bool force = false)
-    {
-        if (LyricsOverlay.Visibility != Visibility.Visible || !_lyricsTimed || _lyrics.Count == 0)
-            return;
-        int idx = OkPlayer.Core.LyricSync.ActiveIndex(_lyricLines, Vm.Position);
-        if (idx == _lyricsActiveIndex && !force)
-            return;
-        if (_lyricsActiveIndex >= 0 && _lyricsActiveIndex < _lyrics.Count)
-            _lyrics[_lyricsActiveIndex].IsActive = false;
-        _lyricsActiveIndex = idx;
-        if (idx >= 0 && idx < _lyrics.Count)
-        {
-            _lyrics[idx].IsActive = true;
-            LyricsList.ScrollIntoView(_lyrics[idx]);
-        }
-    }
-
-    private void OnLyricLineClick(object sender, Microsoft.UI.Xaml.Controls.ItemClickEventArgs e)
-    {
-        if (!_lyricsTimed || e.ClickedItem is not LyricRow row)
-            return; // plain (untimed) lyrics carry no per-line position to seek to
-        Vm.SeekToSeconds(row.Time);
-        RevealChrome();
-    }
-
-    /// <summary>Drop any loaded lyrics (the file is changing/closing) so the next open re-resolves. Leaves the
-    /// overlay's visibility alone — a playlist advance keeps it open and reloads when the new track's tags
-    /// arrive (via the MediaTitle handler).</summary>
-    private void ResetLyricsData()
-    {
-        _lyricsGen++; // supersede any in-flight fetch
-        _lyricsCts?.Cancel(); // and abort its in-flight network request rather than let it run to completion
-        _lyricsCts?.Dispose();
-        _lyricsCts = null;
-        _lyricsForPath = null;
-        _lyricsResolved = false;
-        _lyrics.Clear();
-        _lyricLines = System.Array.Empty<OkPlayer.Core.LrcLine>();
-        _lyricsActiveIndex = -1;
-        _lyricsTimed = false;
-        if (LyricsOverlay.Visibility == Visibility.Visible)
-            ShowLyricsStatus("Searching for lyrics…");
     }
 
     private void OnLoadFailed()
@@ -789,17 +601,16 @@ public sealed partial class PlayerView : UserControl
         {
             if (AudioNowPlaying.Visibility == Visibility.Visible)
                 ApplyAudioSurface(OnVideo); // the metadata title arrives after file-loaded — refresh the card
-            ReloadOpenLyricsIf(metadataChanged: false); // title change marks a track change for the open overlay
         }
         else if (e.PropertyName == nameof(PlayerViewModel.Duration))
         {
             TryResume(); // seek-bar chapter ticks update via the Vm.ChapterFractions binding
             WarmTimeline(); // preemptively warm a coarse grid of seek-preview frames for instant scrubbing
-            ReloadOpenLyricsIf(metadataChanged: false); // a fresh Duration marks a track change (same-title advances)
+            ObserveLyrics(); // the length is part of what a kept answer is found by
         }
         else if (e.PropertyName == nameof(PlayerViewModel.Position))
         {
-            UpdateLyricHighlight(); // advance the synced-lyrics highlight (no-op unless the overlay is open + timed)
+            FollowLyrics();
             if (Vm.HasMedia) // else it is the playhead of the previous file
                 _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
         }
@@ -1189,7 +1000,7 @@ public sealed partial class PlayerView : UserControl
     private void DismissOrExitFullscreen()
     {
         if (_mediaInfoWindow is not null) CloseMediaInfo();
-        else if (LyricsOverlay.Visibility == Visibility.Visible) CloseLyrics();
+        else if (StepOutOfLyrics()) { }
         else if (_panelOpen) TogglePanel();
         else if (_inFocus is not null) CloseInFocus();
         else ExitFullscreenRequested?.Invoke(this, EventArgs.Empty);
@@ -1555,8 +1366,8 @@ public sealed partial class PlayerView : UserControl
         _resume.Clear();
         _resumeSubId = _resumeAudioId = null;
         _opens.NextGeneration(); // invalidate any in-flight chapter/thumbnail warm for the closed file
-        CloseLyrics();           // back to the welcome surface — drop the lyrics overlay…
-        ResetLyricsData();       // …and the loaded sheet
+        CloseLyrics();
+        ForgetLyrics();
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
         _navigation.Closed();
@@ -1968,6 +1779,7 @@ public sealed partial class PlayerView : UserControl
     {
         _history.Private = PrivateModeToggle.IsChecked;
         _queueResume.PrivateChanged(_history.Private);
+        _lyrics.SetPrivate(_history.Private);
         _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
@@ -2998,7 +2810,7 @@ public sealed partial class PlayerView : UserControl
             _resume.Exact = startAt ?? linkStart;
             _opens.NextGeneration(); // invalidate any in-flight chapter-warm pass for the previous file
             _panelTabUserChosen = false; // a new file re-defaults the panel tab (audio -> Up Next, video -> Chapters)
-            ResetLyricsData();     // drop the prior file's lyrics; an open overlay reloads when the new tags arrive
+            ForgetLyrics();        // those of the previous song; an open panel looks again once this one is ready
             // resume only when the user keeps that on (Settings -> Playback) and didn't ask to start over
             // (History's "Play from start"); applied on the first Duration
             var record = _history.Get(pathOrUrl);

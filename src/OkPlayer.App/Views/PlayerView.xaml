@@ -297,7 +297,7 @@
                            TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
                 <TextBlock Text="Audio" HorizontalAlignment="Center" FontSize="12" CharacterSpacing="40"
                            Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
-                <!-- on-demand synced lyrics (karaoke) for the playing track -->
+                <!-- lyrics of the playing song -->
                 <Button x:Name="LyricsButton" HorizontalAlignment="Center" Click="OnLyricsToggle"
                         Background="#26FFFFFF" BorderThickness="0" CornerRadius="14" Padding="14,6" Margin="0,2,0,0"
                         Foreground="{ThemeResource OkOverVideoTextBrush}">
@@ -316,8 +316,12 @@
         <Grid x:Name="LyricsOverlay" Visibility="Collapsed" Background="#E6101014"
               Margin="0,40,0,84" RowDefinitions="Auto,*">
             <Grid Grid.Row="0" Padding="22,14,10,6" ColumnDefinitions="*,Auto">
-                <TextBlock x:Name="LyricsHeader" Text="LYRICS" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
-                           VerticalAlignment="Center" Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
+                <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <TextBlock x:Name="LyricsHeader" Text="LYRICS" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                               Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
+                    <TextBlock x:Name="LyricsBadge" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
+                               Foreground="{ThemeResource OkOverVideoTextDimBrush}" Visibility="Collapsed" />
+                </StackPanel>
                 <Button Grid.Column="1" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
                         Foreground="{ThemeResource OkOverVideoTextBrush}" Click="OnLyricsClose"
                         ToolTipService.ToolTip="Close lyrics" />
@@ -341,8 +345,22 @@
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
-            <TextBlock x:Name="LyricsStatus" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center"
-                       Foreground="{ThemeResource OkOverVideoTextFaintBrush}" FontSize="13" Visibility="Collapsed" />
+            <!-- while there are no lyrics: why, and the button that asks LRCLIB. Nothing is sent before it is pressed -->
+            <ScrollViewer x:Name="LyricsStatus" Grid.Row="1" RequestedTheme="Dark" Visibility="Collapsed"
+                          HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto" VerticalAlignment="Center">
+                <StackPanel HorizontalAlignment="Center" MaxWidth="380" Padding="24,8" Spacing="8">
+                    <ProgressRing x:Name="LyricsBusy" Width="28" Height="28" IsActive="False" Visibility="Collapsed" />
+                    <FontIcon x:Name="LyricsIcon" Glyph="&#xE8D6;" FontSize="28"
+                              Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
+                    <TextBlock x:Name="LyricsMessage" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"
+                               TextAlignment="Center" Foreground="{ThemeResource OkOverVideoTextBrush}"
+                               AutomationProperties.LiveSetting="Polite" />
+                    <TextBlock x:Name="LyricsDetail" FontSize="12.5" TextWrapping="Wrap" TextAlignment="Center"
+                               Foreground="{ThemeResource OkOverVideoTextDimBrush}" />
+                    <Button x:Name="LyricsActionButton" HorizontalAlignment="Center" Margin="0,6,0,0"
+                            Click="OnLyricsActionClick" />
+                </StackPanel>
+            </ScrollViewer>
         </Grid>
 
         <!-- light-first empty / welcome state (over Mica) — hero + continue-watching shelf (PRD 2.2).
