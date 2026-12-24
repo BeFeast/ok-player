@@ -283,9 +283,7 @@ mod tests {
             let mut front: Option<String> = None;
             for (index, step) in steps.into_iter().enumerate() {
                 let active = lanes.active();
-                let outgoing = front
-                    .as_deref()
-                    .map(|queue| park(active, queue, step.left));
+                let outgoing = front.as_deref().map(|queue| park(active, queue, step.left));
                 match step.r#do.as_str() {
                     "choose" => {
                         let lane = step.lane.expect("a lane");
