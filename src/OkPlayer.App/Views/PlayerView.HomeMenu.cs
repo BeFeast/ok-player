@@ -1,4 +1,7 @@
+using System;
+using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -83,8 +86,21 @@ public sealed partial class PlayerView
     }
 
     /// <summary>"Play Next" on Home and in History: what plays goes on.</summary>
-    private void QueueNext(string path, string title)
+    private async void QueueNext(string path, string title)
     {
+        if (!path.Contains("://", StringComparison.Ordinal))
+        {
+            bool there = await Task.Run(() => File.Exists(path)); // a drive that is away takes its time
+            if (_viewUnloaded)
+                return;
+            if (!there)
+            {
+                ShowToast($"\u201C{title}\u201D cannot be opened. Its folder may be away, or the file was moved.");
+                return;
+            }
+        }
+        ParkedLane? parked = _lanes.Parked;
+        bool privateFile = parked is { Queue: null, Withheld: true }; // its folder was still being listed
         Playlist? front = MediaActive && _currentPath is { } current
             ? _playlist ?? new Playlist(new[] { current }, current, sort: false) { Repeat = _repeat, Shuffle = _shuffle } : null;
         var insertion = NextInsertion.Insert(_lanes, front, path, title);
@@ -92,8 +108,15 @@ public sealed partial class PlayerView
         {
             if (IsYouTube(path))
                 _playlistTitles[path] = title; // Up Next has no other name for it
-            if (!insertion.Waits)
+            if (insertion.Waits)
             {
+                if (privateFile)
+                    _privateQueues.Keep(parked!.Queue);
+            }
+            else
+            {
+                if (_currentPath is { } plays && IsYouTube(plays) && QueueName(plays) is { } name)
+                    _playlistTitles[plays] = name; // so far it was alone, and Up Next did not show it
                 if (_playlist is null) // its folder was still being listed: the queue is what the viewer has chosen
                     _privateQueues.Listed(_playlist = front!);
                 RebuildUpNext();

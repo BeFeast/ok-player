@@ -57,6 +57,8 @@ public sealed class JellyfinTwinsTests
         var amelie = new JellyfinVideo("d", "Am\u00E9lie", "Movie");
         Assert.True(JellyfinTwins.Same(amelie, new LocalFilm("/films/Amelie.2001.mkv", null, 0)));
         Assert.True(JellyfinTwins.Same(amelie, new LocalFilm("/films/AME\u0301LIE.mkv", null, 0))); // as macOS writes it
+        var tree = new JellyfinVideo("f", "\u0401\u043B\u043A\u0438 \u0439", "Movie"); // Cyrillic, composed
+        Assert.True(JellyfinTwins.Same(tree, new LocalFilm("/films/\u0415\u0308\u043B\u043A\u0438 \u0438\u0306.mkv", null, 0)));
         var ocean = new JellyfinVideo("e", "Ocean\u2019s Eleven", "Movie", 2001);
         Assert.True(JellyfinTwins.Same(ocean, new LocalFilm("/films/Oceans.Eleven.2001.mkv", null, 0)));
         Assert.False(JellyfinTwins.Same(ocean, new LocalFilm("/films/\uD800.mkv", null, 0))); // not valid Unicode

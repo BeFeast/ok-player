@@ -23,8 +23,8 @@ public sealed record NextInsertion(NextInsertionOutcome Outcome, bool Waits, str
     public static NextInsertion Insert(MediaLanes lanes, Playlist? front, string path, string title)
     {
         bool song = MediaFormats.IsAudio(path);
-        bool waits = !Takes(lanes.Active, front);
-        Playlist? queue = !waits ? front : lanes.Parked is { } parked && Takes(parked.Lane, parked.Queue) ? parked.Queue : null;
+        bool waits = !Takes(lanes.Active, front?.Current);
+        Playlist? queue = !waits ? front : lanes.Parked is { } parked && Takes(parked.Lane, parked.Source) ? parked.MakeQueue() : null;
         if (queue?.Current is not { } current)
             return new(NextInsertionOutcome.NoQueue, false, song
                 ? "No music is playing. Play something first, then choose what comes next."
@@ -37,7 +37,7 @@ public sealed record NextInsertion(NextInsertionOutcome Outcome, bool Waits, str
             : lanes.Parked!.Lane == MediaLane.Music ? $"{what} plays next when you return to the music."
             : $"{what} plays next when you return to the video.");
 
-        bool Takes(MediaLane lane, Playlist? list) => list?.Current is { } plays
+        bool Takes(MediaLane lane, string? plays) => plays is not null
             && (song ? lane == MediaLane.Music || MediaFormats.IsAudio(plays) : lane == MediaLane.Video);
     }
 }

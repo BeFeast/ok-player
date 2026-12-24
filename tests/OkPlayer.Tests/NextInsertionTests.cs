@@ -81,6 +81,19 @@ public sealed class NextInsertionTests
     }
 
     [Fact]
+    public void A_film_that_waits_without_its_folder_gets_a_queue()
+    {
+        var lanes = new MediaLanes();
+        lanes.Open(MediaLane.Music, inQueue: false, new ParkedLane(MediaLane.Video, Film, null) { Repeat = RepeatMode.All });
+        Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(lanes, null, NewSong, "New").Outcome);
+        Assert.Null(lanes.Parked!.Queue);
+
+        Assert.True(NextInsertion.Insert(lanes, Songs(), New, "New") is { Outcome: NextInsertionOutcome.Queued, Waits: true });
+        Assert.Equal([Film, New], lanes.Parked.Queue!.Items);
+        Assert.Equal((Film, RepeatMode.All), (lanes.Parked.Source, lanes.Parked.Queue.Repeat));
+    }
+
+    [Fact]
     public void A_song_opened_from_a_folder_or_from_history_is_music_too()
     {
         Playlist songs = Songs(); // in the video lane, as everything that was not chosen in Music
