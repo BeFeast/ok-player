@@ -355,6 +355,86 @@ public sealed class SavedPlaylistsTests : IDisposable
     }
 
     [Fact]
+    public async Task A_change_that_ends_in_a_private_session_does_not_name_the_playlist()
+    {
+        _library.SaveSnapshot("Secret", [File("a")]);
+        await _playlists.ReloadAsync();
+        using var writing = new SemaphoreSlim(0);
+        using var release = new ManualResetEventSlim();
+        _library.Writing = () => { writing.Release(); release.Wait(TimeSpan.FromSeconds(30)); };
+        var removal = _playlists.RemoveAsync(Only);
+        await writing.WaitAsync();
+
+        _app.Private = true;
+        await _playlists.PrivateChangedAsync();
+        release.Set();
+
+        Assert.False(await removal);
+        Assert.Empty(_notes);
+        Assert.Empty(_library.Saved); // the viewer had asked for it before
+    }
+
+    [Fact]
+    public async Task Closing_the_window_does_not_stop_what_is_about_to_play()
+    {
+        _library.SaveSnapshot("Evening", [File("a")]);
+        _library.SaveSnapshot("Gone", [File("!b")]);
+        await _playlists.ReloadAsync();
+        var look = _look;
+        var disk = new TaskCompletionSource();
+        _look = async (entries, cancel) => { await disk.Task; return await look(entries, cancel); };
+
+        var play = _playlists.PrepareAsync(_playlists.Playlists[0]);
+        _playlists.Dispose();
+        disk.SetResult();
+        Assert.Equal("a", (await play)!.First.Title);
+        Assert.Null(await _playlists.PrepareAsync(_playlists.Playlists[1])); // nothing new begins
+    }
+
+    [Fact]
+    public async Task Why_it_does_not_play_is_known_after_the_window_closed_and_the_player_can_stop_it()
+    {
+        _library.SaveSnapshot("Gone", [File("!b")]);
+        await _playlists.ReloadAsync();
+        var disk = new TaskCompletionSource<IReadOnlyList<EntryState>>();
+        _look = (_, _) => disk.Task;
+        var play = _playlists.PrepareAsync(Only);
+        _playlists.Dispose();
+        disk.SetResult([EntryState.Missing]);
+        Assert.Null(await play);
+        Assert.Contains("Nothing in this playlist", _playlists.Problem);
+
+        using var other = new SavedPlaylists(_library, _app.Service, () => false, () => true, (_, _) => [],
+            (_, _) => new TaskCompletionSource<IReadOnlyList<EntryState>>().Task);
+        await other.ReloadAsync();
+        play = other.PrepareAsync(other.Playlists[0]);
+        other.CancelOpening();
+        Assert.Null(await play.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Null(other.Problem);
+    }
+
+    [Fact]
+    public async Task What_is_being_typed_is_cleared_only_when_the_search_really_ends()
+    {
+        int ended = 0;
+        _playlists.SearchEnded += () => ended++;
+        _library.SaveOriginal("Link", Page);
+        await _playlists.ReloadAsync();
+        _playlists.Select(Only);
+        await Until(() => _playlists.Entries is not null); // a lookup has finished
+        await _playlists.SaveCopyAsync("One", [File("a")]);
+        Assert.Equal(0, ended);
+
+        _playlists.Query = "one";
+        await _playlists.SaveCopyAsync("Two", [File("b")]);
+        Assert.Equal(1, ended);
+
+        _app.Private = true; // also for what was typed but not searched yet
+        await _playlists.PrivateChangedAsync();
+        Assert.Equal(2, ended);
+    }
+
+    [Fact]
     public async Task What_was_loading_when_the_private_session_began_does_not_come_back()
     {
         _library.SaveOriginal("Link", Page);

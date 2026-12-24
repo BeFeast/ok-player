@@ -44,7 +44,7 @@
 
         <Grid x:Name="BrowsePanel" Grid.Row="3" ColumnDefinitions="2*,3*" Visibility="Collapsed">
             <ListView x:Name="PlaylistList" Padding="16,0,8,16" SelectionMode="Single" SelectionChanged="OnPlaylistChosen"
-                      DoubleTapped="OnPlaylistDoubleTapped" KeyDown="OnPlaylistKeyDown" AutomationProperties.Name="Playlists">
+                      DoubleTapped="OnPlaylistDoubleTapped" PreviewKeyDown="OnPlaylistKeyDown" AutomationProperties.Name="Playlists">
                 <ListView.ItemContainerStyle>
                     <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -106,7 +106,7 @@
                     <TextBlock Text="Reading the playlist on YouTube&#x2026;" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
                 </StackPanel>
                 <ListView x:Name="EntryList" Grid.Row="2" Padding="8,0,16,16" SelectionMode="Single" DoubleTapped="OnEntryDoubleTapped"
-                          KeyDown="OnEntryKeyDown" ContainerContentChanging="OnEntryShown" AutomationProperties.Name="Tracks">
+                          PreviewKeyDown="OnEntryKeyDown" ContainerContentChanging="OnEntryShown" AutomationProperties.Name="Tracks">
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />

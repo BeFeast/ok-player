@@ -47,6 +47,10 @@ public sealed class SavedPlaylists : IDisposable
     /// <summary>Something was done; a short text for the viewer.</summary>
     public event Action<string>? Notified;
 
+    /// <summary>The search ended without the viewer, to show what was just saved or because of a private session: what is
+    /// in the search box goes too.</summary>
+    public event Action? SearchEnded;
+
     public bool IsPrivate => _isPrivate();
 
     /// <summary>The list was read at least once, so an empty one means that there is nothing.</summary>
@@ -115,6 +119,8 @@ public sealed class SavedPlaylists : IDisposable
     {
         _all = await Task.Run(_library.Load, cancel);
         cancel.ThrowIfCancellationRequested();
+        if (_disposed)
+            return; // nobody looks at it
         Loaded = true;
         ShowPermitted(fresh, select);
         if (!_askedAccount && _all.Count > Playlists.Count && _jellyfin.User is null)
@@ -151,8 +157,11 @@ public sealed class SavedPlaylists : IDisposable
         string? profile = _jellyfin.PlaylistProfile;
         Playlists = [.. _all.Where(playlist => playlist.Content is not PlaylistContent.Snapshot copy
             || copy.Entries.All(entry => entry.Source is not PlaylistSource.Jellyfin title || title.Profile == profile))];
-        if (select is not null)
+        if (select is not null && _query.Length > 0)
+        {
             _query = ""; // what was just saved is to be seen
+            SearchEnded?.Invoke();
+        }
         Guid? wanted = select ?? Selection?.Id;
         var selection = Playlists.FirstOrDefault(playlist => playlist.Id == wanted);
         bool same = !fresh && Entries is not null && selection?.Id == Selection?.Id && SameEntries(selection, Selection);
@@ -289,6 +298,7 @@ public sealed class SavedPlaylists : IDisposable
     private Task<bool> SaveAsync(Func<Guid> save) => EditAsync(async cancel =>
     {
         Guid id = await WriteAsync(save, cancel);
+        cancel.ThrowIfCancellationRequested();
         Notified?.Invoke("Saved to Playlists");
         await ReadAsync(cancel, select: id);
     });
@@ -316,6 +326,7 @@ public sealed class SavedPlaylists : IDisposable
             await ReadAsync(cancel); // another window has removed it
             throw;
         }
+        cancel.ThrowIfCancellationRequested(); // it may name the playlist
         Notified?.Invoke(done);
         await ReadAsync(cancel);
     });
@@ -441,6 +452,7 @@ public sealed class SavedPlaylists : IDisposable
         Stop();
         (_all, Playlists, Selection, Problem, _query, Loaded, _askedAccount) = ([], [], null, null, "", false, false);
         ShowEntries();
+        SearchEnded?.Invoke();
         Changed?.Invoke();
         return ReloadAsync();
     }
@@ -452,10 +464,15 @@ public sealed class SavedPlaylists : IDisposable
         (_edit, _details, _opening, Opening) = (null, null, null, null);
     }
 
+    /// <summary>The player closes: nothing is played any more.</summary>
+    public void CancelOpening() => _opening?.Cancel();
+
+    /// <summary>The window closed. What the viewer asked for before goes on: a change is saved, and a playlist that is
+    /// being prepared still plays.</summary>
     public void Dispose()
     {
         _disposed = true;
         _jellyfin.Changed -= OnAccountChanged;
-        Stop();
+        _details?.Cancel();
     }
 }

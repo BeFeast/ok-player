@@ -179,11 +179,10 @@ public sealed partial class PlayerView
     {
         // As a dropped folder: this wins over what was chosen before, and whatever is chosen meanwhile wins over it.
         _queueResume.Cancel();
-        _opens.NextGeneration();
-        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches;
+        int chosen = Choose(), switches = _queueResume.PrivateSwitches;
         _playlistTracks = default;
         Task<YouTubePlaylistAnswer?> reading = _youTubePlaylists.ReadAsync(
-            page, () => _viewUnloaded || chosen != _chosenOpens, () => _repeat);
+            page, () => _viewUnloaded || chosen != _opens.Choice, () => _repeat);
         ShowPlaylistBar();
         YouTubePlaylistAnswer? answer = await reading;
         if (_viewUnloaded)
@@ -204,7 +203,7 @@ public sealed partial class PlayerView
         _playlist = queue;
         _youTubePlaylists.Started(queue);
         _queueResume.QueueOpened(_history.Private);
-        _queueResume.OpenedSince(switches);
+        OpenedSince(switches);
         RebuildUpNext();
         ApplyLaunchTracks(_playlistTracks.Subtitle, _playlistTracks.Audio);
         Vm.Play();

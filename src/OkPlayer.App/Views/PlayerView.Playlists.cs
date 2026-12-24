@@ -2,7 +2,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using OkPlayer.App.Services;
@@ -20,8 +19,7 @@ public sealed partial class PlayerView
     private PlaylistsWindow? _playlistsWindow;
     private Task? _folderListing;            // of the folder the open file is in
     private readonly ConcurrentDictionary<string, string> _playlistTitles = new(); // of videos, by address
-    private readonly ConditionalWeakTable<Playlist, object> _privateQueues = new(); // seen in a private session
-    private string? _privatePath;            // the same for a file without a queue
+    private readonly PrivateQueues _privateQueues = new();
 
     private void OnPlaylistsClick(object sender, RoutedEventArgs e)
     {
@@ -39,7 +37,7 @@ public sealed partial class PlayerView
             window.PlayRequested += PlayPlaylist;
             window.Closed += (_, _) =>
             {
-                playlists.Dispose();
+                playlists.Dispose(); // what is about to play goes on
                 (_savedPlaylists, _playlistsWindow) = (null, null);
             };
             _playlistsWindow = window;
@@ -52,11 +50,11 @@ public sealed partial class PlayerView
     {
         if (_playlist is { } list)
             return new PlayerQueue([.. list.Items.Select(path => new QueuedItem(path, QueueName(path)))],
-                Private: _privateQueues.TryGetValue(list, out _));
+                Private: _privateQueues.Holds(list));
         if (!MediaActive || _currentPath is not { } path)
             return new PlayerQueue([]);
         return new PlayerQueue([new QueuedItem(path, QueueName(path))],
-            Loading: _folderListing is { IsCompleted: false }, Private: path == _privatePath);
+            Loading: _folderListing is { IsCompleted: false }, Private: _privateQueues.Holds(null));
     }
 
     private string? QueueName(string path) =>
@@ -71,10 +69,17 @@ public sealed partial class PlayerView
         if (_savedPlaylists is not { } playlists)
             return;
         _queueResume.Cancel();
-        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches; // the latest choice wins
+        int chosen = Choose(), switches = _queueResume.PrivateSwitches; // the latest choice wins
         PlaylistToPlay? play = await playlists.PrepareAsync(playlist, start);
-        if (play is null || _viewUnloaded || chosen != _chosenOpens || switches != _queueResume.PrivateSwitches)
-            return; // the window says why, or something else was chosen meanwhile
+        if (_viewUnloaded || chosen != _opens.Choice || switches != _queueResume.PrivateSwitches)
+            return; // something else was chosen meanwhile
+        bool windowClosed = _savedPlaylists != playlists;
+        if (play is null)
+        {
+            if (windowClosed && playlists.Problem is { } problem) // else the window says why
+                ShowToast(problem, TimeSpan.FromSeconds(7));
+            return;
+        }
         _jellyfinQueue.Remember(play); // before the queue shows them
         foreach (var item in play.Items.Where(item => IsYouTube(item.Path)))
             _playlistTitles[item.Path] = item.Title;
@@ -93,31 +98,31 @@ public sealed partial class PlayerView
         _queueResume.QueueOpened(_history.Private);
         RebuildUpNext();
         Vm.Play();
-        if (play.Notice is { } notice)
-            _playlistsWindow?.Notify(notice);
+        if (play.Notice is { } notice && windowClosed)
+            ShowToast(notice, TimeSpan.FromSeconds(7)); // more to read than usual
+        else if (play.Notice is { } shown)
+            _playlistsWindow?.Notify(shown);
     }
 
     /// <summary>The private session was switched. A queue that was there in one is never saved.</summary>
     private void PlaylistsPrivateChanged()
     {
-        if (!_history.Private)
-        {
-            foreach (var queue in new[] { _playlist, _lanes.Parked?.Queue }.OfType<Playlist>())
-                _privateQueues.AddOrUpdate(queue, queue);
-            _privatePath = _playlist is null ? _currentPath : null;
-            if (_playlist is null && _folderListing is { IsCompleted: false } listing)
-                _ = MarkPrivateAsync(listing);
-        }
+        _privateQueues.PrivateChanged(_history.Private, _playlist, _lanes.Parked?.Queue);
         _playlistsWindow?.PrivateChanged();
     }
 
-    /// <summary>The folder of a file opened in the private session is listed only now.</summary>
-    private async Task MarkPrivateAsync(Task listing)
+    /// <summary>The queue in front had to be read first. When the private session was switched meanwhile, it stays
+    /// private: the next start does not bring it back, and it cannot be saved.</summary>
+    /// <param name="switches"><see cref="QueueResume.PrivateSwitches"/> when it was chosen.</param>
+    private void OpenedSince(int switches)
     {
-        await listing;
-        if (_playlist is { } queue && _currentPath == _privatePath)
-            _privateQueues.AddOrUpdate(queue, queue);
+        _queueResume.OpenedSince(switches);
+        _privateQueues.OpenedSince(switches, _queueResume.PrivateSwitches, _playlist);
     }
 
-    private void ClosePlaylists() => _playlistsWindow?.Close();
+    private void ClosePlaylists()
+    {
+        _savedPlaylists?.CancelOpening();
+        _playlistsWindow?.Close();
+    }
 }

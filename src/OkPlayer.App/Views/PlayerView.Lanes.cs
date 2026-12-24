@@ -12,7 +12,6 @@ public sealed partial class PlayerView
 {
     private readonly MediaLanes _lanes = new();
     private ParkedLane? _returning; // OpenMedia is bringing it back
-    private int _chosenOpens;       // what somebody chose to open or close; the next item of a queue does not count
 
     /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end: the last
     /// entry, not just the one in front.</summary>
@@ -54,6 +53,17 @@ public sealed partial class PlayerView
         }
     }
 
+    /// <summary>Somebody chose something to open or close: it wins over whatever was chosen before and is still being
+    /// read.</summary>
+    /// <returns>To compare with <see cref="OpenTracker.Choice"/> once it has been read.</returns>
+    private int Choose()
+    {
+        _youTubePlaylists.Cancel();
+        _jellyfinQueue.Cancel();
+        EndPlaylistFile();
+        return _opens.Choose();
+    }
+
     private void OnReturnToParkedClick(object sender, RoutedEventArgs e) => _ = ReturnToParkedAsync();
 
     /// <summary>Bring back what is parked, where it was left. What plays now goes on until that can be opened, and when
@@ -65,8 +75,8 @@ public sealed partial class PlayerView
         string source = parked.Source;
         if (_jellyfinQueue.Opening == source)
             return; // on its way
-        int chosen = ++_chosenOpens;
-        bool Superseded() => _viewUnloaded || chosen != _chosenOpens || _lanes.Parked != parked;
+        int chosen = Choose();
+        bool Superseded() => _viewUnloaded || chosen != _opens.Choice || _lanes.Parked != parked;
 
         JellyfinPlayback? playback = null;
         if (JellyfinPlayback.IsStream(source))
@@ -113,6 +123,8 @@ public sealed partial class PlayerView
             return;
         }
         _queueResume.QueueReturned(parked.Withheld);
+        if (parked.Queue is null && parked.Withheld)
+            _privateQueues.Keep(_playlist); // its folder is listed again
         double? place = parked.Position ?? playback?.Start;
         if (place > 0)
             _resume.Exact = place;

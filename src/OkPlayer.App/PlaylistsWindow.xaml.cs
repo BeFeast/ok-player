@@ -49,6 +49,7 @@ public sealed partial class PlaylistsWindow : Window
         App.Settings.Changed += ApplyTheme;
         _playlists.Changed += Sync;
         _playlists.Notified += ShowToast;
+        _playlists.SearchEnded += ClearSearch;
         _typing.Tick += OnTyped;
         _toastTimer.Tick += OnToastOver;
         Root.KeyDown += OnRootKeyDown;
@@ -58,6 +59,7 @@ public sealed partial class PlaylistsWindow : Window
             App.Settings.Changed -= ApplyTheme;
             _playlists.Changed -= Sync;
             _playlists.Notified -= ShowToast;
+            _playlists.SearchEnded -= ClearSearch;
             _typing.Stop();
             _toastTimer.Stop();
         };
@@ -68,7 +70,9 @@ public sealed partial class PlaylistsWindow : Window
     /// <summary>The private session was switched on or off in the player.</summary>
     public void PrivateChanged()
     {
-        _dialog?.Hide(); // it may name what is in a playlist
+        _dialog?.Hide(); // it may name what is in a playlist, and so may the message
+        ToastText.Text = "";
+        OnToastOver(null, EventArgs.Empty);
         _ = _playlists.PrivateChangedAsync();
     }
 
@@ -88,8 +92,6 @@ public sealed partial class PlaylistsWindow : Window
 
         BusyRing.IsActive = busy;
         SearchBox.Visibility = Show(!isPrivate && _playlists.Playlists.Count > 0);
-        if (_playlists.Query.Length == 0 && !_typing.IsEnabled && !string.IsNullOrWhiteSpace(SearchBox.Text))
-            SearchBox.Text = ""; // cleared to show what was just saved
         LinkButton.Visibility = SaveButton.Visibility = Show(!isPrivate);
         LinkButton.IsEnabled = SaveButton.IsEnabled = MoreButton.IsEnabled = !busy;
 
@@ -186,6 +188,14 @@ public sealed partial class PlaylistsWindow : Window
             return;
         _typing.Stop();
         _typing.Start();
+    }
+
+    /// <summary>Not from <see cref="Sync"/>: the box reports what was typed only a moment later, and until then an empty
+    /// search says nothing about it.</summary>
+    private void ClearSearch()
+    {
+        _typing.Stop();
+        SearchBox.Text = "";
     }
 
     private void OnTyped(object? sender, object e)

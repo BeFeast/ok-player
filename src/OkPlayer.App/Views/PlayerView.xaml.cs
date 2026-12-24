@@ -1353,14 +1353,13 @@ public sealed partial class PlayerView : UserControl
     private void CloseFile()
     {
         _queueResume.Cancel();
+        Choose(); // also when nothing is open yet: a playlist may still be on its way
         if (!Vm.HasMedia)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
         }
         _opens.CancelLookup();
-        _jellyfinQueue.Cancel();
-        _chosenOpens++;
         SaveProgress();          // persist the outgoing file's position before we unload it
         _jellyfin?.StopWatching();
         if (_panelOpen)
@@ -2780,10 +2779,7 @@ public sealed partial class PlayerView : UserControl
             return;
         }
         if (!_keepPage)
-        {
-            _chosenOpens++;
-            _youTubePlaylists.Cancel();
-        }
+            Choose();
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
@@ -2922,6 +2918,7 @@ public sealed partial class PlayerView : UserControl
         if (_playlist?.SetCurrent(key) == true)
             return;
         _queueResume.QueueOpened(_history.Private);
+        _privateQueues.Opened();
         if (isUrl)
         {
             _playlist = new OkPlayer.Core.Playlist(new[] { key }, key, sort: false)
@@ -2962,6 +2959,7 @@ public sealed partial class PlayerView : UserControl
         if (gen != _openGeneration || siblings is null || _playlist is not null)
             return; // superseded by a newer open, unreadable, or another path already set the playlist
         _playlist = new OkPlayer.Core.Playlist(siblings, key) { Repeat = _repeat, Shuffle = _shuffle };
+        _privateQueues.Listed(_playlist);
         RebuildUpNext();
     }
 
@@ -2997,6 +2995,7 @@ public sealed partial class PlayerView : UserControl
             Repeat = _repeat,
             Shuffle = _shuffle,
         };
+        _privateQueues.Listed(_playlist); // it may be new
         int? count = _playlist.QueueInsert(current, paths, mode);
         if (count is null)
         {
@@ -3078,12 +3077,13 @@ public sealed partial class PlayerView : UserControl
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
+        _opens.BeginList(_loading);
         _loading = true;
         LoadingName.Text = DisplayNameFor(m3uPath);
         _loadWatchdog.Stop();
         _loadWatchdog.Start();
         ApplyMediaPresence();
-        int gen = _opens.NextGeneration(); // a newer open (file/folder/another playlist) supersedes this load
+        int chosen = _opens.Choice; // OpenMedia has just counted this one; whatever is chosen meanwhile wins over it
         int switches = _queueResume.PrivateSwitches;
 
         System.Collections.Generic.List<string> valid;
@@ -3103,13 +3103,12 @@ public sealed partial class PlayerView : UserControl
         }
         catch
         {
-            if (gen == _openGeneration) FailPlaylistOpen("Couldn't open this playlist");
+            if (!_viewUnloaded && chosen == _opens.Choice) FailPlaylistOpen("Couldn't open this playlist");
             return;
         }
 
-        if (gen != _openGeneration)
-            return; // superseded by a newer open/close while we were validating — that generation now owns the
-                    // loading state (OpenMedia re-armed it, CloseFile cleared it), so we must NOT touch it here
+        if (_viewUnloaded || chosen != _opens.Choice)
+            return; // something else was chosen while we were validating, and Choose has given the spinner back
 
         if (valid.Count == 0)
         {
@@ -3124,7 +3123,7 @@ public sealed partial class PlayerView : UserControl
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
         _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
         _queueResume.QueueOpened(_history.Private);
-        _queueResume.OpenedSince(switches);
+        OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
     }
@@ -3132,9 +3131,23 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Tear down the loading spinner and surface a toast when a playlist open can't proceed.</summary>
     private void FailPlaylistOpen(string message)
     {
+        EndPlaylistFile();
+        ShowToast(message);
+    }
+
+    /// <summary>The .m3u that is being read gives the loading spinner back, unless something was opened since. A file that
+    /// was loading before it goes on, and so does its spinner.</summary>
+    private void EndPlaylistFile()
+    {
+        if (_opens.EndList() is not { } fileLoads)
+            return;
+        if (fileLoads && _currentPath is { } path)
+        {
+            LoadingName.Text = DisplayNameFor(path);
+            return;
+        }
         _loading = false;
         _loadWatchdog.Stop();
-        ShowToast(message);
         ApplyMediaPresence();
     }
 

@@ -104,7 +104,7 @@
                             Foreground="{ThemeResource OkOnAccentBrush}" AutomationProperties.Name="Play all listed songs" />
                 </Grid>
                 <ListView x:Name="SongList" Grid.Row="1" Padding="8,0,16,16" SelectionMode="Single" DoubleTapped="OnSongDoubleTapped"
-                          KeyDown="OnSongKeyDown" ContextRequested="OnSongContextRequested" AutomationProperties.Name="Songs">
+                          PreviewKeyDown="OnSongKeyDown" ContextRequested="OnSongContextRequested" AutomationProperties.Name="Songs">
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
