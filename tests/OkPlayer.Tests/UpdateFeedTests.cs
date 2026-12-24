@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Reflection.Emit;
 using OkPlayer.Core;
 using Velopack;
 using Velopack.Locators;
@@ -22,17 +24,20 @@ namespace OkPlayer.Tests;
 ///     doubles as the compile pin for that API shape.</summary>
 public class UpdateFeedTests
 {
-    [Fact]
-    public void Validate_AcceptsCandidateLaneWithoutChangingStableDefaults()
+    [Fact] // Velopack resolves the index by appending to the base, so a missing slash would 404 the fleet.
+    public void Resolve_GivesACandidateItsOwnLane_AndAnyOtherBuildThePublicOne()
     {
-        UpdateFeedConfiguration candidate = UpdateFeed.Validate(
-            WindowsCandidateRelease.Channel,
-            "https://github.com/BeFeast/ok-player/releases/download/windows-candidate/");
+        const string candidate = "https://github.com/BeFeast/ok-player/releases/download/windows-candidate/";
+        ConstructorInfo metadata = typeof(AssemblyMetadataAttribute).GetConstructor([typeof(string), typeof(string)])!;
+        Assembly stamped = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("stamped"), AssemblyBuilderAccess.Run,
+        [
+            new CustomAttributeBuilder(metadata, [UpdateFeed.ChannelMetadataName, WindowsCandidateRelease.Channel]),
+            new CustomAttributeBuilder(metadata, [UpdateFeed.BaseUrlMetadataName, candidate]),
+        ]);
 
-        Assert.Equal("win", UpdateFeed.WinChannel);
-        Assert.Equal("https://befeast.github.io/ok-player/updates/win/", UpdateFeed.WinBaseUrl);
-        Assert.Equal("win-candidate", candidate.Channel);
-        Assert.EndsWith("/windows-candidate/", candidate.BaseUrl);
+        Assert.Equal(new UpdateFeedConfiguration(candidate, "win-candidate"), UpdateFeed.Resolve(stamped));
+        Assert.Equal(new UpdateFeedConfiguration("https://befeast.github.io/ok-player/updates/win/", "win"),
+            UpdateFeed.Resolve(typeof(UpdateFeedTests).Assembly));
     }
 
     [Theory]
@@ -41,14 +46,6 @@ public class UpdateFeedTests
     [InlineData("win-candidate", "https://example.com")]
     public void Validate_RejectsMalformedLaneMetadata(string channel, string baseUrl)
         => Assert.Throws<InvalidOperationException>(() => UpdateFeed.Validate(channel, baseUrl));
-
-    [Fact] // Velopack resolves the index by appending to the base, so a missing slash would 404 the fleet.
-    public void WinBaseUrl_IsHttpsAndSlashTerminated()
-    {
-        Assert.StartsWith("https://", UpdateFeed.WinBaseUrl);
-        Assert.EndsWith("/", UpdateFeed.WinBaseUrl);
-        Assert.True(Uri.TryCreate(UpdateFeed.WinBaseUrl, UriKind.Absolute, out _));
-    }
 
     [Fact]
     public async Task GetReleaseFeed_RequestsTheStaticWinManifest()

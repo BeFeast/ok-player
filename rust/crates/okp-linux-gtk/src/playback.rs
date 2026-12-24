@@ -133,9 +133,34 @@ pub(crate) fn toggle_volume_mute(state: &Rc<RefCell<PlayerState>>) {
 pub(crate) fn save_volume_setting(state: &Rc<RefCell<PlayerState>>, volume: f64) {
     let mut state = state.borrow_mut();
     state.settings.set_volume(volume);
-    if let Err(error) = state.settings.save() {
-        eprintln!("Failed to save settings: {error}");
+    save_settings_soon(&mut state, false);
+}
+
+/// Write the settings once no more steps of a slider or the wheel come: every write waits for
+/// the disk, and this is the thread of the window.
+pub(crate) fn save_settings_soon(state: &mut PlayerState, tell: bool) {
+    let due = Instant::now() + Duration::from_millis(400);
+    let tell = tell || state.settings_due.is_some_and(|(_, tell)| tell);
+    state.settings_due = Some((due, tell));
+}
+
+/// Write what [`save_settings_soon`] left, when it is due at `now`. False when the viewer has
+/// to be told that it failed.
+pub(crate) fn save_due_settings(state: &mut PlayerState, now: Instant) -> bool {
+    match state.settings_due {
+        Some((due, tell)) if due <= now => save_settings_now(state) || !tell,
+        _ => true,
     }
+}
+
+/// Write the settings before the player closes. Returns whether they are saved.
+pub(crate) fn save_settings_now(state: &mut PlayerState) -> bool {
+    state.settings_due = None;
+    state
+        .settings
+        .save()
+        .inspect_err(|error| eprintln!("Failed to save settings: {error}"))
+        .is_ok()
 }
 
 pub(crate) fn adjust_subtitle_delay(state: &Rc<RefCell<PlayerState>>, delta_seconds: f64) {
@@ -985,13 +1010,17 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         view.set_private(enabled);
     }
     state.history.set_private(enabled);
+    if enabled {
+        crate::queue_resume::private_session_switched(state, true);
+    }
     state.playlist.private_session_changed(enabled);
+    if !enabled {
+        crate::queue_resume::private_session_switched(state, false);
+    }
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
     }
-    if enabled {
-        state.queue_resume.cancel();
-    }
+    state.queue_resume.set_private(enabled);
     state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);
     if let Some(posters) = &state.url_posters {
@@ -1012,6 +1041,12 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
     };
 
     set_replay_cache_private_session(state, enabled);
+    if !enabled {
+        let library = state.borrow().library.upgrade();
+        if let Some(library) = library {
+            library.resume_queue(None);
+        }
+    }
 
     status_toast.show(if enabled {
         "Private session on — not saving history"

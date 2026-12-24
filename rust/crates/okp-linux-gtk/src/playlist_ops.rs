@@ -311,10 +311,6 @@ pub(crate) fn current_history_source(state: &PlayerState) -> Option<PlaylistItem
         })
 }
 
-pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
-    load_media_path_internal(state, path, true);
-}
-
 pub(crate) fn load_media_url(state: &Rc<RefCell<PlayerState>>, url: String) {
     if is_media_url(&url) {
         note_window_open(state);
@@ -475,17 +471,11 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     true
 }
 
-pub(crate) fn load_media_path_internal(
-    state: &Rc<RefCell<PlayerState>>,
-    path: PathBuf,
-    save_previous: bool,
-) {
+pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
     if !is_media_path(&path) {
         return;
     }
-    if save_previous {
-        note_window_open(state);
-    }
+    note_window_open(state);
     let source = PlaylistItem::Local(path.clone());
     let start = prepare_history_open(state, &source);
 
@@ -721,7 +711,22 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     if new_media {
         present_new_media(state);
     }
+    if loaded {
+        item_begins(state);
+    }
     loaded
+}
+
+/// This item of Up Next begins, chosen or in its turn, at its place in the history. A lane that
+/// comes back or a Retry goes on where it was, and is not planned.
+fn item_begins(state: &Rc<RefCell<PlayerState>>) {
+    let (library, url) = {
+        let state = state.borrow();
+        (state.library.upgrade(), state.current_url.clone())
+    };
+    if let (Some(library), Some(url)) = (library, url) {
+        library.item_begins(&url);
+    }
 }
 
 /// Load a local file the playlist chose; Up Next is the playlist's to update.
@@ -876,7 +881,7 @@ fn load_media_url_source(
     playlist_request_id: Option<u64>,
 ) -> bool {
     let url = &split.url;
-    if !is_playable_playlist_url(url) {
+    if !is_playable_playlist_url(url) || crate::queue_resume::opens_later(state, url) {
         return false;
     }
     let source = PlaylistItem::Url(url.clone());

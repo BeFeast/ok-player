@@ -1,9 +1,13 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Security;
 using System.Threading;
 
 namespace OkPlayer.Core;
+
+/// <summary>Thrown by a reader when a newer version of the player wrote the file.</summary>
+public sealed class NewerFileException() : Exception("The file was written by a newer version of the player.");
 
 /// <summary>A file with something of the viewer's, which is read once and then always replaced as a whole. What could
 /// not be read is never lost to such a replacement: while the file is in use nothing is written, and a damaged one is
@@ -19,15 +23,21 @@ public sealed class ViewerFile(string path)
     /// <see cref="Read"/> succeeds.</summary>
     public bool Unread { get; private set; }
 
+    /// <summary>A newer version of the player wrote the file. It is <see cref="Unread"/> too, and so never
+    /// replaced.</summary>
+    public bool Newer { get; private set; }
+
     /// <summary>The last text read made no sense.</summary>
     public bool Damaged { get; private set; }
 
     /// <summary>Read the file. A missing one counts as read.</summary>
-    /// <param name="parse">Takes the text. Whatever it throws means that the file is damaged.</param>
-    /// <returns>False when the file is in use or may not be read.</returns>
+    /// <param name="parse">Takes the text. A <see cref="NewerFileException"/> means that the file has to stay as it is;
+    /// whatever else it throws, that the file is damaged.</param>
+    /// <returns>False when the file is in use, may not be read or is of a newer player.</returns>
     public bool Read(Action<string> parse, int retries = Retries)
     {
         string text;
+        Newer = false;
         for (int attempt = 0; ; attempt++)
         {
             try
@@ -48,6 +58,7 @@ public sealed class ViewerFile(string path)
         }
         Unread = Damaged = false;
         try { parse(text); }
+        catch (NewerFileException) { return !(Unread = Newer = true); }
         catch (Exception) { Damaged = true; }
         return true;
     }
@@ -96,7 +107,34 @@ public sealed class ViewerFile(string path)
             free = $"{kept}-{number}";
         // Not asked first whether the file is there: File.Exists also says no when it may not look.
         try { File.Copy(path, free, overwrite: false); }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { /* nothing to keep */ }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return; /* nothing to keep */ }
+        DropOldCopies(path, free);
+    }
+
+    /// <summary>How many copies stay beside one file, as in the shared core: the largest and the latest. A file that is
+    /// damaged at every start leaves small copies, and the first one had all of the viewer's.</summary>
+    internal const int Copies = 10;
+
+    /// <param name="made">The new copy. It stays: the clock may have been ahead when the others were made.</param>
+    private static void DropOldCopies(string path, string made)
+    {
+        string prefix = Path.GetFileName(path) + ".unreadable-";
+        try
+        {
+            string folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+            var copies = Directory.GetFiles(folder, prefix + "*")
+                .Where(copy => Path.GetFileName(copy) != Path.GetFileName(made))
+                .Select(copy => (copy, age: Path.GetFileName(copy)[prefix.Length..].Split('-')))
+                .Where(copy => copy.age.Length <= 2 && copy.age.All(part => ulong.TryParse(part, out _)))
+                .OrderByDescending(copy => ulong.Parse(copy.age[0]))
+                .ThenByDescending(copy => copy.age.Length == 2 ? ulong.Parse(copy.age[1]) : 0);
+            var old = copies.ToList();
+            // Of several of one size, the first that was made: it is the last here.
+            string? largest = old.Select(copy => copy.copy).Reverse().MaxBy(copy => new FileInfo(copy).Length);
+            foreach (var (copy, _) in old.Where(copy => copy.copy != largest).Skip(Copies - 2))
+                File.Delete(copy);
+        }
+        catch (Exception ex) when (IsRefusal(ex)) { /* the next copy tries again */ }
     }
 
     private static bool IsRefusal(Exception ex) => ex is IOException or UnauthorizedAccessException or SecurityException;

@@ -369,10 +369,6 @@ impl PoTokenCache {
         self.entries.remove(video_id);
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()

@@ -52,6 +52,18 @@ impl ChapterFrames {
         self.board = board;
     }
 
+    /// Whether the page's plan for chapter previews is known.
+    pub(crate) fn has_plan(&self) -> bool {
+        self.board.is_some()
+    }
+
+    /// Move the plan, the images and the running worker out, for an open that goes on
+    /// with the same page.
+    pub(crate) fn take(&mut self) -> Self {
+        let empty = Self::new(Arc::clone(&self.notify));
+        std::mem::replace(self, empty)
+    }
+
     /// Detach all workers and drop their images on entry to Private Session.
     /// The public page's plan can be used again after privacy ends. Opening
     /// another source calls reset, which also replaces the plan.
@@ -87,6 +99,12 @@ impl ChapterFrames {
                     );
                 });
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_for_test(&mut self, frame: ChapterFrame) {
+        let fetch = self.fetch.get_mut().unwrap_or_else(|e| e.into_inner());
+        fetch.retained.push(frame);
     }
 
     fn images_with(

@@ -166,7 +166,7 @@ public sealed partial class PlayerView
     private async Task OpenYouTubePlaylistAsync(string page, double? startAt, (int? Subtitle, int? Audio) tracks)
     {
         // As a dropped folder: this wins over what was chosen before, and whatever is chosen meanwhile wins over it.
-        _queueResume.Cancel();
+        _queueReturn.Choosing();
         int chosen = Choose(), switches = _queueResume.PrivateSwitches;
         Task<YouTubePlaylistAnswer?> reading = _youTubePlaylists.ReadAsync(
             page, () => _viewUnloaded || chosen != _opens.Choice, () => _repeat);

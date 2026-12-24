@@ -151,9 +151,9 @@ impl DecoderPolicy {
         if let Err(message) = apply(requested) {
             return rejected(RejectReason::Unavailable, message, false);
         }
-        match SettingsStore::edit_video_at(store.path().to_owned(), edit) {
+        match SettingsStore::edit_video_at(store.path_for_edit(), edit) {
             Ok((saved, _)) => {
-                *store = saved;
+                store.adopt(saved);
                 VideoEditOutcome {
                     result: DispatchResult::Applied {},
                     refresh: true,

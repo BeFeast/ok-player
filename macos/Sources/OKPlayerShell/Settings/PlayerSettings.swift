@@ -10,6 +10,8 @@ final class PlayerSettings {
     var jellyfinLibrary: JellyfinLibrary?
     var remoteControl: RemoteControl?
     private var theme: AppearanceTheme = .auto
+    /// Why this launch runs with default settings although there is a settings file.
+    private(set) var fileNotice: String?
     private let appearanceDefaults: UserDefaults
     private(set) var privateSession = false
     private(set) var retention: HistoryRetention = .forever
@@ -42,6 +44,12 @@ final class PlayerSettings {
     var onClearHistory: (() -> Void)?
     var onAddSubtitleFile: (() -> Void)?
     var onOpenSubtitleServices: (() -> Void)?
+    /// Quit in the Dock and a logout reach the app while it is hidden or behind others,
+    /// where nobody would see the question of `stopsQuit`. A test can stand in for it.
+    var activateApp: () -> Void = {
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        NSApp.activate(ignoringOtherApps: true)
+    }
     /// The visible frame of the screen the player window is on: Settings and
     /// About open there (#1011).
     var playerScreenFrame: () -> CGRect? = { nil }
@@ -60,7 +68,10 @@ final class PlayerSettings {
 
     func connect(_ client: SessionClient) {
         self.client = client
-        if case .settings(let state)? = client.query(.settings) { theme = state.theme }
+        if case .settings(let state)? = client.query(.settings) {
+            theme = state.theme
+            fileNotice = state.notice
+        }
         if case .playbackSettings(let state)? = client.query(.playbackSettings) { playback = state }
         applyAppearance()
         window?.showTheme(theme, problem: nil)
@@ -322,6 +333,17 @@ final class PlayerSettings {
     func close() {
         window?.close()
         window = nil
+    }
+
+    /// Quitting closes Settings, so an unsaved mpv.conf edit stops it until the viewer
+    /// has decided; then `quit` runs. False when there is nothing to decide.
+    func stopsQuit(_ quit: @escaping () -> Void) -> Bool {
+        guard let window, window.hasUnsavedEdit else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        activateApp()
+        window.leaveEditor(quit)
+        return true
     }
 
     private func applyAppearance() {
@@ -673,13 +695,5 @@ extension PlayerApp {
 
     @objc func showAudioSettings() {
         settings.show(page: .audio, rememberFrame: verification == nil && !smoke)
-    }
-
-    func makeSettingsContextMenu(in menu: NSMenu = NSMenu()) -> NSMenu {
-        if menu.numberOfItems > 0 { menu.addItem(.separator()) }
-        let item = NSMenuItem.playerCommand("open-settings", title: "Settings…", keyEquivalent: nil)
-        item.target = self
-        menu.addItem(item)
-        return menu
     }
 }

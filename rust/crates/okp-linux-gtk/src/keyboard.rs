@@ -402,11 +402,7 @@ pub(crate) fn connect_keyboard(
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::OpenUrl) => {
-                open_url_dialog(
-                    &shortcut_window,
-                    Rc::clone(&state),
-                    Rc::clone(&status_toast),
-                );
+                open_url_dialog(&shortcut_window, Rc::clone(&state));
                 glib::Propagation::Stop
             }
             Some(ShortcutAction::CloseMedia) => {
@@ -585,6 +581,18 @@ pub(crate) fn connect_progress_persistence(
     let close_app = app.clone();
     let close_started = Rc::new(Cell::new(false));
     window.connect_close_request(move |window| {
+        // A logout or `kill` does not wait for an answer.
+        let terminated = TERMINATION_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) != 0;
+        if !close_started.get() && !terminated {
+            let player = window.downgrade();
+            if asks_about_mpv_conf_edits(&close_state, move || {
+                if let Some(player) = player.upgrade() {
+                    player.close();
+                }
+            }) {
+                return glib::Propagation::Stop;
+            }
+        }
         if close_started.replace(true) {
             return glib::Propagation::Stop;
         }
@@ -595,6 +603,7 @@ pub(crate) fn connect_progress_persistence(
         close_state.borrow_mut().remote.shut_down();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
+        save_settings_now(&mut close_state.borrow_mut());
         let queue_worker = crate::queue_resume::save_queue_for_next_start(
             &close_state,
             crate::save_video::SHUTDOWN_GRACE,
@@ -778,6 +787,55 @@ mod tests {
             shortcut_hint_in(&without_open, ShortcutAction::OpenUrl),
             "U"
         );
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn closing_the_player_asks_about_an_edited_mpv_conf() {
+        use crate::mpv_conf_edit::edited::{EDITED, Player, QUESTION, SAVED};
+        crate::tests::on_gtk_thread(|| {
+            let connected = || {
+                let player = Player::new();
+                connect_progress_persistence(
+                    &player.app,
+                    &player.window,
+                    Rc::clone(&player.state),
+                    Rc::default(),
+                );
+                player
+            };
+            let player = connected();
+            player.window.close();
+            assert!(player.window.is_visible(), "closed without a question");
+            player.answer("Cancel");
+            assert!(player.window.is_visible());
+            assert_eq!(
+                (player.text().as_str(), player.on_disk().as_str()),
+                (EDITED, SAVED)
+            );
+
+            // A desktop that quits the player closes both windows, in any order.
+            player.settings.close();
+            player.window.close();
+            player.settings.close();
+            player.answer("Save");
+            assert!(!player.window.is_visible());
+            assert_eq!(player.on_disk(), EDITED);
+            crate::tests::settle_main_loop(20); // the shutdown ends
+
+            // The end of the session does not wait for an answer.
+            let player = connected();
+            save_volume_setting(&player.state, 33.0); // and the volume has not rested yet
+            TERMINATION_SIGNAL.store(libc::SIGTERM, std::sync::atomic::Ordering::SeqCst);
+            player.window.close();
+            TERMINATION_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
+            assert!(!player.window.is_visible());
+            assert!(open_question(QUESTION).is_none());
+            assert_eq!(player.on_disk(), SAVED);
+            let path = player.state.borrow().settings.path().to_owned();
+            assert_eq!(settings::SettingsStore::open_at(path).volume(), 33.0);
+            crate::tests::settle_main_loop(20);
+        });
     }
 
     /// What GDK types for each key, plain and with Shift, in the US, Russian and Hebrew
@@ -1097,6 +1155,61 @@ mod tests {
             assert!(!focus_owns_text_input(&window));
 
             window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn space_in_a_settings_window_pauses_before_the_focused_button_sees_it() {
+        crate::tests::on_gtk_thread(|| {
+            use glib::translate::IntoGlib;
+            let state = Rc::new(RefCell::new(PlayerState {
+                mpv: Some(Mpv::new().expect("libmpv is required")),
+                ..PlayerState::default()
+            }));
+            let paused = || {
+                crate::tests::settle_main_loop(15);
+                let state = state.borrow();
+                state.mpv.as_ref().unwrap().playback_state().unwrap().paused
+            };
+            let window = gtk::Window::new();
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let button = gtk::Button::with_label("Check for updates");
+            let recorder = gtk::Button::with_label("Press a key");
+            recorder.add_css_class("is-capturing");
+            content.append(&button);
+            content.append(&recorder);
+            window.set_child(Some(&content));
+            let gtk_own = window.observe_controllers().n_items();
+            connect_companion_play_pause_space(&window, Rc::clone(&state));
+            let controllers = window.observe_controllers();
+            assert_eq!(controllers.n_items(), gtk_own + 1);
+            let keys = (0..controllers.n_items())
+                .filter_map(|index| controllers.item(index).and_downcast())
+                .find(|keys: &gtk::EventControllerKey| {
+                    keys.propagation_phase() == gtk::PropagationPhase::Capture
+                })
+                .expect("the window hears a key before its buttons do");
+            let none = gdk::ModifierType::empty();
+            let space = gdk::Key::space.into_glib();
+            let press = || keys.emit_by_name::<bool>("key-pressed", &[&space, &65_u32, &none]);
+            let release = || keys.emit_by_name::<()>("key-released", &[&space, &65_u32, &none]);
+            window.present();
+            let before = paused();
+
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&button));
+            assert!(press(), "the button must not be pressed as well");
+            assert!(press(), "nor by the repeats of a held key");
+            assert_eq!(paused(), !before, "a held Space pauses once");
+            release();
+            assert!(press());
+            assert_eq!(paused(), before, "the next press resumes");
+            release();
+
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&recorder));
+            assert!(!press(), "a field recording a shortcut takes the Space");
+            assert_eq!(paused(), before);
+            window.destroy();
         });
     }
 }

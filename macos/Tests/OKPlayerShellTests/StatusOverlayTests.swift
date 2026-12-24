@@ -524,4 +524,22 @@ final class StatusOverlayTests: XCTestCase {
         layer.show(toast: "Speed 1.25×")
         XCTAssertEqual(toast.label.stringValue, "Speed 1.25×")
     }
+
+    func testANoticeOfTheStartOutlivesTheFileThePlayerWasStartedWith() {
+        let notice = "Your settings file is damaged. It is kept; using defaults"
+        layer.show(startNotice: notice)
+        layer.opened(.accepted(requestId: 1))
+        XCTAssertEqual(layer.toast.text, notice)
+
+        // It has been up for its full time, so no later open brings it back.
+        timer.elapse()
+        XCTAssertNil(layer.toast.text)
+        layer.opened(.accepted(requestId: 2))
+        XCTAssertNil(layer.toast.text)
+
+        // Any other toast still goes when something opens.
+        layer.show(toast: "Speed 1.25×")
+        layer.opened(.accepted(requestId: 3))
+        XCTAssertNil(layer.toast.text)
+    }
 }

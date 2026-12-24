@@ -839,7 +839,7 @@ mod tests {
         let more = placement(&layout, VideoIIIKind::Core(OscControlId::Overflow));
         let volume = placement(&layout, VideoIIIKind::Core(OscControlId::Volume));
 
-        assert_eq!(seek.rect.y, PAD_VERTICAL);
+        assert_eq!(seek.rect.y, 7);
         assert!(play.visible && play.rect.y > seek.rect.y);
         assert_eq!(play.rect.x, (width - 40) / 2);
         assert!(
@@ -883,7 +883,7 @@ mod tests {
         // Nothing reaches below the two rows.
         for slot in &layout.placements {
             assert!(
-                !slot.visible || slot.rect.y + slot.rect.height <= height - PAD_VERTICAL,
+                !slot.visible || slot.rect.y + slot.rect.height <= height - 7,
                 "{slot:?}"
             );
         }
@@ -941,7 +941,7 @@ mod tests {
         let info = placement(&layout, VideoIIIKind::MediaInfoButton);
         let overflow = placement(&layout, VideoIIIKind::Core(OscControlId::Overflow));
         let play = placement(&layout, VideoIIIKind::Core(OscControlId::Play));
-        assert_eq!(speed.rect.x, PAD_HORIZONTAL);
+        assert_eq!(speed.rect.x, 14);
         assert_eq!(subtitles.rect.x, speed.rect.x + speed.rect.width + 6);
         assert!(info.visible);
         assert!(subtitles.rect.x < info.rect.x);

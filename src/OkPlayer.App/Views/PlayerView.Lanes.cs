@@ -18,6 +18,8 @@ public sealed partial class PlayerView
     /// <param name="evenAtTheEnd">Also when it has played to its end.</param>
     private ParkedLane? FrontLane(bool evenAtTheEnd = false)
     {
+        if (_queueReturn.Front is { } waiting)
+            return WaitingLane(waiting);
         if (!MediaActive || _currentPath is not { } path)
             return null;
         bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
@@ -41,7 +43,7 @@ public sealed partial class PlayerView
     /// lane. Call it while the state of the outgoing media is still there.</summary>
     private void EnterLane(string path, MediaLane? chosen)
     {
-        ParkedLane? front = FrontLane();
+        ParkedLane? front = FrontLane(), parked = _lanes.Parked;
         if (_returning is { } back)
         {
             if (_lanes.Parked == back) // else it was in front, and what is parked stays so
@@ -52,6 +54,7 @@ public sealed partial class PlayerView
         else if (_lanes.Open(chosen, _playlist?.Contains(path) == true, front))
         {
             _playlist = null; // it waits with what was parked, and this open makes its own
+            _queueReturn.Replaced(parked);
         }
     }
 
@@ -78,6 +81,11 @@ public sealed partial class PlayerView
         if (_jellyfinQueue.Opening == source)
             return; // on its way
         int chosen = Choose();
+        if (_queueReturn.Waits(source))
+        {
+            BringBackWaiting(parked, source);
+            return;
+        }
         bool Superseded() => _viewUnloaded || chosen != _opens.Choice || _lanes.Parked != parked;
 
         JellyfinPlayback? playback = null;
@@ -125,6 +133,7 @@ public sealed partial class PlayerView
                 Vm.Play(); // it did not open, and the viewer has been told
             return;
         }
+        _queueReturn.InFront(parked);
         _queueResume.QueueReturned(parked.Withheld);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
@@ -182,14 +191,15 @@ public sealed partial class PlayerView
     }
 
     /// <summary>The way back, on Home, in History and in both menus.</summary>
-    /// <returns>Whether the bar is shown.</returns>
-    private bool ShowParked(bool onPage)
+    /// <returns>How many bars are shown.</returns>
+    private int ShowParked(bool onPage)
     {
+        int waits = ShowWaitingBar(onPage) ? 1 : 0;
         ParkedLane? parked = _lanes.Parked;
         ReturnMenuItem.Visibility = ReturnMoreItem.Visibility = VisIf(parked is not null);
         ParkedBar.Visibility = VisIf(onPage && parked is not null);
         if (parked is null)
-            return false;
+            return waits;
         string label = MediaLanes.ReturnLabel(parked.Lane);
         ReturnMenuItem.Text = ReturnMoreItem.Text = ParkedButtonText.Text = label;
         ParkedTitle.Text = parked.Title;
@@ -197,6 +207,6 @@ public sealed partial class PlayerView
         ParkedIcon.Glyph = parked.Lane == MediaLane.Music ? "\uE8D6" : "\uE714";
         Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(ParkedButton, MediaLanes.ReturnHint(parked.Lane));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ParkedButton, $"{label}: {parked.Title}");
-        return onPage;
+        return onPage ? waits + 1 : waits;
     }
 }

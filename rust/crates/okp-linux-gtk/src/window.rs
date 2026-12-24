@@ -1957,9 +1957,10 @@ pub(crate) fn deliver_launch_request(
     if let LaunchRequest::Link(link) = &mut request {
         link.arrive(&state.borrow());
     }
-    // Another program asked for something, so the queue of the last start stays away even if
-    // this request opens nothing in the end.
-    state.borrow_mut().queue_resume.cancel();
+    // Another program asked for something, so a queue of the last start that is still being
+    // read stays away even if this request opens nothing in the end. One that is on screen and
+    // waits for its account goes only when something opens.
+    state.borrow_mut().queue_resume.leave_unread();
     let released = {
         let mut delivery = delivery.borrow_mut();
         // Closing the window detaches the engine before the process quits. A launch forwarded
@@ -2977,20 +2978,11 @@ pub(crate) fn player_window_control(kind: WindowControlKind, tooltip: &str) -> g
 
 pub(crate) fn sync_player_maximize_icon(button: &gtk::Button, window: &gtk::ApplicationWindow) {
     if window.is_maximized() {
-        set_player_window_control_kind(button, WindowControlKind::Restore);
+        set_settings_window_control_kind(button, WindowControlKind::Restore);
         button.set_tooltip_text(Some("Restore"));
     } else {
-        set_player_window_control_kind(button, WindowControlKind::Maximize);
+        set_settings_window_control_kind(button, WindowControlKind::Maximize);
         button.set_tooltip_text(Some("Maximize"));
-    }
-}
-
-pub(crate) fn set_player_window_control_kind(button: &gtk::Button, kind: WindowControlKind) {
-    if let Some(icon) = button.child().and_downcast::<gtk::DrawingArea>() {
-        icon.set_draw_func(move |area, cr, width, height| {
-            draw_window_control_icon(area, cr, width, height, kind);
-        });
-        icon.queue_draw();
     }
 }
 
@@ -3999,6 +3991,7 @@ pub(crate) fn build_empty_surface(
                 priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));
                 if !desired {
                     priv_surface.library.auto_restore_and_fetch_home_movies();
+                    priv_surface.library.resume_queue(None);
                 }
             }
         })
@@ -4055,9 +4048,8 @@ pub(crate) fn build_empty_surface(
     {
         let url_parent = window.clone();
         let url_state = Rc::clone(&state);
-        let url_toast = Rc::clone(&status_toast);
         top_bar.more.open_url.connect_clicked(move |_| {
-            open_url_dialog(&url_parent, Rc::clone(&url_state), Rc::clone(&url_toast));
+            open_url_dialog(&url_parent, Rc::clone(&url_state));
         });
     }
     {
@@ -4457,4 +4449,108 @@ pub(crate) fn app_icon_path() -> Option<PathBuf> {
             .join("../../packaging/linux/com.befeast.okplayer.svg"),
     );
     candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{on_gtk_thread, settle_main_loop, test_application};
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_fit_asked_for_too_early_waits_for_the_window_to_be_on_a_monitor() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let window = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .build();
+            let bounds = Rc::new(RefCell::new(None));
+            let dimensions = VideoDimensions {
+                width: 640,
+                height: 360,
+            };
+            remember_loaded_url(&state, "https://example.com/film.mp4".to_owned());
+            assert!(observe_initial_window_fit(&state, Some(dimensions)));
+            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_none());
+            window.present();
+            settle_main_loop(20);
+            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_some());
+            assert!(take_window_fit_when_placed(&window, &bounds, &state).is_none());
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_window_takes_the_shape_of_the_video_with_or_without_reported_bounds() {
+        on_gtk_thread(|| {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            // A fresh window for every fit, so no result comes from the one before it.
+            let fitted = |video: window_fit::WindowSize, bounds: Option<PlayerWindowBounds>| {
+                let window = gtk::ApplicationWindow::builder()
+                    .application(&test_application())
+                    .default_width(700)
+                    .default_height(500)
+                    .build();
+                let bounds = Rc::new(RefCell::new(bounds));
+                assert!(
+                    !player_window_fit_area_available(&window, &bounds),
+                    "a window that is on no monitor yet has to wait"
+                );
+                window.present();
+                settle_main_loop(20);
+                assert!(player_window_fit_area_available(&window, &bounds));
+                fit_player_window_to_video(
+                    &window,
+                    &state,
+                    &bounds,
+                    video,
+                    PlayerWindowFitRequest::Initial,
+                );
+                let size = window.default_size();
+                window.destroy();
+                settle_main_loop(5);
+                size
+            };
+            let small = window_fit::WindowSize {
+                width: 640,
+                height: 360,
+            };
+            assert_eq!(
+                fitted(small, None),
+                (640, 360),
+                "a desktop that has not reported its bounds yet still gets the fit"
+            );
+
+            let huge = window_fit::WindowSize {
+                width: 7680,
+                height: 4320,
+            };
+            let monitor = gdk::Display::default()
+                .and_then(|display| display.monitors().item(0).and_downcast::<gdk::Monitor>())
+                .expect("a monitor")
+                .geometry();
+            let (width, height) = fitted(huge, None);
+            assert!(
+                width <= monitor.width() && height <= monitor.height(),
+                "{width}x{height} does not fit the monitor"
+            );
+            let room = window_fit::WindowSize {
+                width: monitor.width() * 3 / 4,
+                height: monitor.height() * 3 / 4,
+            };
+            let (bounded, _) = fitted(
+                huge,
+                Some(PlayerWindowBounds {
+                    monitor: None,
+                    size: room,
+                }),
+            );
+            assert!(
+                bounded < width && bounded <= room.width,
+                "{bounded} ignores the room of {} the desktop reported",
+                room.width
+            );
+        });
+    }
 }

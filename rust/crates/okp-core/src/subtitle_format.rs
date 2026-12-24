@@ -112,17 +112,6 @@ pub fn is_image_subtitle(codec: Option<&str>) -> bool {
     subtitle_format(codec).is_image()
 }
 
-/// Whether the curated text *appearance* presets (colour, border, background
-/// box) can restyle a track. `false` for image subtitles, whose bitmaps mpv
-/// draws verbatim. Size and vertical position are a separate concern and still
-/// apply to image tracks, so this gate is only about the appearance preset.
-pub fn appearance_presets_apply(codec: Option<&str>) -> bool {
-    matches!(
-        preset_applicability(codec, None),
-        SubtitlePresetApplicability::Applies(_)
-    )
-}
-
 /// Classify the subtitle format for appearance-preset behavior. The external
 /// filename extension wins for `.ass`/`.ssa` because FFmpeg commonly reports
 /// both as codec `ass`; this preserves the actual user-visible format.
@@ -250,22 +239,6 @@ mod tests {
         assert!(is_image_subtitle(Some("HDMV_PGS_SUBTITLE")));
         assert!(is_image_subtitle(Some("  Dvd_Subtitle  ")));
         assert_eq!(image_format_name(Some("PGSSUB")), Some("PGS"));
-    }
-
-    #[test]
-    fn appearance_presets_apply_only_to_supported_plain_text_tracks() {
-        // Image tracks: the appearance preset cannot restyle a bitmap.
-        assert!(!appearance_presets_apply(Some("hdmv_pgs_subtitle")));
-        assert!(!appearance_presets_apply(Some("dvd_subtitle")));
-        // ASS/SSA owns authored styling, while unknown metadata cannot safely
-        // promise preset support.
-        assert!(!appearance_presets_apply(Some("ass")));
-        assert!(!appearance_presets_apply(Some("ssa")));
-        assert!(!appearance_presets_apply(None));
-        // Known plain-text tracks keep the presets available.
-        assert!(appearance_presets_apply(Some("subrip")));
-        assert!(appearance_presets_apply(Some("webvtt")));
-        assert!(appearance_presets_apply(Some("mov_text")));
     }
 
     #[test]

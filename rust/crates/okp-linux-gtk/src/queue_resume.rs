@@ -3,9 +3,12 @@
 //! What is kept, what is dropped and the file are `okp_core::queue_handoff`'s and
 //! `okp_core::queue_resume`'s. This module loads the queue that came back, paused, and says what
 //! is in front when the window closes. Of the two lanes only the one in front is kept.
+//!
+//! A queue that stopped in a Jellyfin title is shown at once, with a card that says what it
+//! waits for. The library page asks the server when it is signed in (`resumed_queue`).
 
 use super::*;
-use okp_session::queue_handoff::FrontQueue;
+use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
 
 /// The process started; `explicit` when its command line named anything at all.
 pub(crate) fn begin_queue_resume(state: &Rc<RefCell<PlayerState>>, explicit: bool) {
@@ -19,9 +22,70 @@ pub(crate) fn begin_queue_resume(state: &Rc<RefCell<PlayerState>>, explicit: boo
     );
 }
 
+/// Why the title in front does not open yet, for the viewer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Waits {
+    Connecting,
+    SignIn,
+    OtherAccount,
+    /// What the client said, which names no address and no account.
+    Refused(String),
+    Gone,
+    Ready,
+}
+
+impl Waits {
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Connecting => "Connecting to Jellyfin\u{2026}".to_owned(),
+            Self::SignIn => {
+                "Sign in to Jellyfin in the Library to go on where you stopped.".to_owned()
+            }
+            Self::OtherAccount => "This title was played with another Jellyfin account or other \
+                 library settings. Switch back to go on where you stopped."
+                .to_owned(),
+            Self::Refused(reason) => format!("{reason} Your place is kept. Retry later."),
+            Self::Gone => "Jellyfin does not offer this title now. Your place is kept.".to_owned(),
+            Self::Ready => "Jellyfin is connected. Retry to open this title.".to_owned(),
+        }
+    }
+}
+
+/// Up Next while its title waits, and where that starts.
+pub(crate) type Waiting = (Vec<PlaylistItem>, Option<f64>);
+
+/// A row the viewer asked for before its account was there.
+#[derive(Clone, Debug)]
+pub(crate) struct Chosen {
+    row: PlaylistItem,
+    /// `chosen_open_serial` then: whatever the viewer opens later wins.
+    serial: u64,
+}
+
+/// The restored item moves on, so Retry after a broken source does not go back to its start.
+fn follow_place(state: &mut PlayerState) {
+    if state.media_load_state != network_media::MediaLoadState::Playing {
+        return;
+    }
+    let Some(row) = current_history_source(state) else {
+        return;
+    };
+    let time = |mpv: &Mpv| mpv.observed_playback_state().time_pos;
+    let Some(position) = state.mpv.as_ref().and_then(time).filter(|at| *at > 0.0) else {
+        return;
+    };
+    if state.queue_resume.place_of(&row).is_some() {
+        state.queue_resume.plays(&row, position);
+    } else if has_opened(state) {
+        // A later title of the queue.
+        state.queue_resume.restoring(row, position);
+    }
+}
+
 /// Show the queue of the last start once it has been read, unless something else was opened
-/// meanwhile. Returns whether it is loading.
+/// meanwhile. Returns whether its current item is loading.
 pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
+    follow_place(&mut state.borrow_mut());
     let queue = {
         let mut state = state.borrow_mut();
         if state.mpv.is_none() {
@@ -39,11 +103,46 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
         }
         queue
     };
-    // Jellyfin rows stay in Up Next as unavailable: nothing authorizes them again yet (#1476).
     let jellyfin_rows = queue.unavailable_jellyfin_rows();
+    let position = queue.position;
+    if queue.current_is_jellyfin() {
+        if let Some(row) = show_queue(state, queue, jellyfin_rows) {
+            wait_for_account(state, row, position);
+        }
+        return false;
+    }
     let Some(current) = queue.current_source(&jellyfin_rows) else {
         return false;
     };
+    if !load_restored(state, &current, position) {
+        return false;
+    }
+    show_queue(state, queue, jellyfin_rows);
+    let library = state.borrow().library.upgrade();
+    if let Some(library) = library {
+        library.resume_queue(None);
+    }
+    true
+}
+
+/// Fill Up Next. Returns the current row.
+fn show_queue(
+    state: &Rc<RefCell<PlayerState>>,
+    queue: okp_core::queue_resume::ResumeQueue,
+    jellyfin_rows: Vec<String>,
+) -> Option<PlaylistItem> {
+    let lane = queue.lane();
+    let mut state = state.borrow_mut();
+    let state = &mut *state;
+    state
+        .history
+        .restored(&mut state.playlist, queue, jellyfin_rows);
+    state.lanes.started(lane, None);
+    state.playlist.list().current().cloned()
+}
+
+/// Load `current` paused at `position`.
+fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, position: f64) -> bool {
     // libmpv takes commands in order: the pause is in place before the file is.
     let paused = state
         .borrow()
@@ -53,7 +152,6 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
     if !paused {
         return false;
     }
-    let (position, lane) = (queue.position, queue.lane());
     {
         let mut state = state.borrow_mut();
         state.next_launch_directives = Some(LaunchDirectives {
@@ -63,23 +161,269 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
         state.lane_start = Some(position);
         state.lane_opening = true;
     }
-    let loaded = load_playlist_item(state, current, false);
+    let loaded = load_playlist_item(state, current.clone(), false);
     let mut state = state.borrow_mut();
-    let state = &mut *state;
     state.next_launch_directives = None;
     state.lane_start = None;
     state.lane_opening = false;
     // The load itself starts at the position.
     state.pending_resume = None;
-    if !loaded {
+    if loaded {
+        state.history.restored_item_loads();
+    }
+    // Also after a refusal: its place is not lost, and Retry opens it there.
+    state.queue_resume.restoring(current.clone(), position);
+    loaded
+}
+
+/// `row`, the current one, came back from the last start and its account is not there: the
+/// player shows it and says so. It opens `position` seconds in once the account is.
+pub(crate) fn wait_for_account(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, position: f64) {
+    let library = {
+        let mut state = state.borrow_mut();
+        let PlaylistItem::Url(url) = &row else {
+            return;
+        };
+        state.current_file = None;
+        state.current_url = Some(url.clone());
+        state.media_load_state = network_media::MediaLoadState::Failed;
+        state.retry_load_source = Some(network_media::LoadFailureSource::url(url.clone()));
+        state.queue_resume.wait(row, position);
+        state.library.upgrade()
+    };
+    say(state, &Waits::SignIn);
+    if let Some(library) = library {
+        library.queue_waits();
+    }
+}
+
+/// The addresses of restored Jellyfin rows are gone or, with `all`, go now: the rows wait for
+/// the account again, and the one in front keeps its place.
+pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
+    follow_place(&mut state.borrow_mut());
+    let (front, position) = {
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let current = current_history_source(state);
+        let position = current
+            .as_ref()
+            .and_then(|row| state.queue_resume.place_of(row));
+        let mut front = None;
+        for (row, waits) in state.queue_resume.wait_again(state.playlist.list(), all) {
+            if current.as_ref() == Some(&row) {
+                front = Some(waits.clone());
+            }
+            state.playlist.authorized_row(&row, waits);
+        }
+        if let Some(parked) = state.lanes.parked_mut() {
+            for (row, waits) in state.queue_resume.wait_again(parked.queue.list(), all) {
+                if parked.queue.list().current() == Some(&row) {
+                    // Whoever signs in next is not to read whose film it was.
+                    parked.title = "Jellyfin title".to_owned();
+                }
+                parked.queue.authorized_row(&row, waits);
+            }
+        }
+        (front, position.unwrap_or(0.0))
+    };
+    let Some(front) = front else {
+        return;
+    };
+    if let Some(mpv) = state.borrow().mpv.as_ref() {
+        let _ = mpv.stop();
+    }
+    crate::playlist_ops::retire_loaded_media(state);
+    wait_for_account(state, front, position);
+}
+
+/// Whether a Jellyfin title of the last start is in front and did not open, with its place kept.
+pub(crate) fn title_waits(state: &PlayerState) -> bool {
+    let Some(url) = &state.current_url else {
+        return false;
+    };
+    state.media_load_state == network_media::MediaLoadState::Failed
+        && okp_core::jellyfin::is_direct_play(url)
+        && state
+            .queue_resume
+            .place_of(&PlaylistItem::Url(url.clone()))
+            .is_some()
+}
+
+/// Whether the queue under a song stopped in a title that has not opened yet.
+fn parked_title_waits(state: &PlayerState) -> bool {
+    let Some(row @ PlaylistItem::Url(url)) = state
+        .lanes
+        .parked()
+        .and_then(|parked| parked.queue.list().current())
+    else {
+        return false;
+    };
+    okp_core::jellyfin::is_resume_placeholder(url) || state.queue_resume.is_parked(row)
+}
+
+/// The parked queue is about to be replaced. One that only waited is on disk still, and must
+/// not come back over what the viewer has chosen since.
+pub(crate) fn parked_queue_goes(state: &mut PlayerState) {
+    if !parked_title_waits(state) {
+        return;
+    }
+    let Some(parked) = state.lanes.parked() else {
+        return;
+    };
+    let position = parked.position;
+    let Some(row) = parked.queue.list().current().cloned() else {
+        return;
+    };
+    state.queue_resume.restoring(row, position);
+    state.queue_resume.cancel();
+}
+
+/// Whether the title in front is one that came back and plays or can play now. Asking the
+/// client for other rows would end it.
+pub(crate) fn has_opened(state: &PlayerState) -> bool {
+    state
+        .current_url
+        .as_deref()
+        .is_some_and(okp_core::jellyfin::is_saved_playlist_stream)
+}
+
+/// The private session was switched. A queue that only waits was not played in it: it may come
+/// back in the next start, unless something was opened or queued meanwhile.
+pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
+    // The server may have answered that it does not offer the title now.
+    let waits = title_waits(state) && !state.playlist.is_opening();
+    let place = current_history_source(state).and_then(|row| state.queue_resume.place_of(&row));
+    let rows = (state.playlist.list().items().to_vec(), place);
+    if private {
+        let public = waits && !state.playlist.is_kept_from_next_start();
+        state.waiting_before_private = public.then_some(rows);
+    } else if state.waiting_before_private.take() == Some(rows) && waits {
+        state.playlist.new_queue_opened(false);
+    }
+}
+
+/// Say on the card why the title in front waits. Nothing changes when none does.
+pub(crate) fn say(state: &Rc<RefCell<PlayerState>>, why: &Waits) {
+    let mut state = state.borrow_mut();
+    let waits = state
+        .current_url
+        .as_deref()
+        .is_some_and(okp_core::jellyfin::is_resume_placeholder);
+    if waits {
+        put_on_card(&mut state, why);
+    }
+}
+
+fn put_on_card(state: &mut PlayerState, why: &Waits) {
+    let text = why.text();
+    state.last_load_diagnostic = Some(okp_core::playback_failure::PlaybackFailureDiagnostic {
+        title: "You stopped in a Jellyfin title".to_owned(),
+        message: text.clone(),
+        ..okp_core::playback_failure::PlaybackFailureDiagnostic::application(text)
+    });
+}
+
+/// Whether `url` is a row that waits for its account. It cannot load, so what plays goes on
+/// and the library is asked for it.
+pub(crate) fn opens_later(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
+    if !okp_core::jellyfin::is_resume_placeholder(url) {
         return false;
     }
-    state
-        .history
-        .restored(&mut state.playlist, queue, jellyfin_rows);
-    state.lanes.started(lane, None);
-    state.queue_resume.restoring(position);
+    let (library, chosen) = {
+        let state = state.borrow();
+        let chosen = Chosen {
+            row: PlaylistItem::Url(url.to_owned()),
+            serial: state.chosen_open_serial,
+        };
+        (state.library.upgrade(), chosen)
+    };
+    if let Some(library) = library {
+        library.retry_queue(chosen);
+    }
     true
+}
+
+/// Retry for a restored title that did not load. An ordinary open would replace the queue and
+/// start it from the beginning.
+pub(crate) fn retry(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
+    let row = PlaylistItem::Url(url.to_owned());
+    let place = {
+        let state = state.borrow();
+        state
+            .queue_resume
+            .place_of(&row)
+            .filter(|_| state.playlist.list().current() == Some(&row))
+    };
+    let Some(place) = place.filter(|_| !okp_core::jellyfin::is_resume_placeholder(url)) else {
+        return false;
+    };
+    load_restored(state, &row, place);
+    true
+}
+
+/// The client gave `streams` for the rows it was `asked` for. The title that waited loads
+/// paused at its place, and a row the viewer has `chosen` plays, unless something else was
+/// opened since. Returns the address that loads.
+pub(crate) fn answered(
+    state: &Rc<RefCell<PlayerState>>,
+    asked: &JellyfinRows,
+    streams: Vec<String>,
+    chosen: Option<Chosen>,
+) -> Option<String> {
+    if state.borrow().private_session {
+        return None; // asked again when it ends
+    }
+    let (mut start, chosen) = {
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        let answered = state
+            .queue_resume
+            .answered(asked, streams, state.playlist.list())?;
+        let chosen = chosen.filter(|chosen| chosen.serial == state.chosen_open_serial);
+        let mut plays = None;
+        for (row, stream) in answered.rows {
+            let (PlaylistItem::Url(old), PlaylistItem::Url(new)) = (&row, &stream) else {
+                continue;
+            };
+            if state.current_url.as_ref() == Some(old) {
+                state.current_url = Some(new.clone());
+                state.retry_load_source = Some(network_media::LoadFailureSource::url(new.clone()));
+                let gone = okp_core::jellyfin::is_unavailable_playlist_stream(new);
+                put_on_card(state, if gone { &Waits::Gone } else { &Waits::Ready });
+            }
+            if chosen.as_ref().is_some_and(|chosen| chosen.row == row) {
+                plays = Some(stream.clone());
+            }
+            state.playlist.authorized_row(&row, stream);
+        }
+        (answered.start, plays)
+    };
+    // Rows of another account stay as they are.
+    say(state, &Waits::OtherAccount);
+    if chosen.is_some() && chosen.as_ref() != state.borrow().playlist.list().current() {
+        start = None; // the viewer asked for another one
+    }
+    if let Some(position) = start {
+        let current = state.borrow().playlist.list().current().cloned()?;
+        let loaded = load_restored(state, &current, position);
+        return loaded.then(|| address(current)).flatten();
+    }
+    let chosen = chosen?;
+    let index = {
+        let state = state.borrow();
+        let items = state.playlist.list().items();
+        items.iter().position(|item| *item == chosen)?
+    };
+    jump_playlist_index(state, index)
+        .then(|| address(chosen))
+        .flatten()
+}
+
+fn address(item: PlaylistItem) -> Option<String> {
+    match item {
+        PlaylistItem::Url(url) => Some(url),
+        PlaylistItem::Local(_) => None,
+    }
 }
 
 /// The window closes: hand the queue in front to a thread that writes it, or drop what an
@@ -90,6 +434,24 @@ pub(crate) fn save_queue_for_next_start(
 ) -> Option<std::thread::JoinHandle<()>> {
     let mut state = state.borrow_mut();
     let state = &mut *state;
+    // A song may play over a film that could not open yet. The film is the one that has not
+    // had its turn, so it comes back.
+    let waits = parked_title_waits(state);
+    if let Some(parked) = state.lanes.parked().filter(|_| waits)
+        && let Some(film) = parked.queue.list().current()
+        && let Some(list) = parked.queue.for_next_start()
+    {
+        state.queue_resume.wait(film.clone(), parked.position);
+        let front = FrontQueue {
+            playlist: Some(list),
+            lane: parked.lane,
+            source: None,
+            position: None,
+            private_session: state.private_session,
+            resume_enabled: state.settings.resume_enabled(),
+        };
+        return state.queue_resume.quit(&front, grace);
+    }
     let loaded = state.media_load_state == network_media::MediaLoadState::Playing;
     let source = (loaded || state.media_load_state == network_media::MediaLoadState::Loading)
         .then(|| current_history_source(state))
@@ -122,10 +484,15 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
     state.queue_resume.discard_unread();
     if forgets(&state.playlist) {
         state.playlist.keep_from_next_start();
+        state.queue_resume.discard_kept();
     }
+    let waits = parked_title_waits(state);
     if let Some(parked) = state.lanes.parked_mut()
         && forgets(&parked.queue)
     {
         parked.queue.keep_from_next_start();
+        if waits {
+            state.queue_resume.discard_kept();
+        }
     }
 }

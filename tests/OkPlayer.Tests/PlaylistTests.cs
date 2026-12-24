@@ -143,21 +143,57 @@ public class PlaylistTests
     }
 
     [Fact]
+    public void AutoAdvance_GoesOverWhatCannotOpen_AndEndsWhenNothingElseCan()
+    {
+        Playlist At(string current, RepeatMode repeat) => new(["a", "x", "y", "b"], current, sort: false) { Repeat = repeat };
+        bool Gone(string item) => item is "x" or "y";
+
+        Assert.Equal("b", At("a", RepeatMode.Off).AutoAdvanceOver(Gone));
+        Assert.Equal("x", At("a", RepeatMode.Off).PeekNext); // the viewer may still ask for it
+        Assert.Null(At("b", RepeatMode.Off).AutoAdvanceOver(Gone));
+        Assert.Null(At("a", RepeatMode.Off).AutoAdvanceOver(_ => true));
+        Assert.Equal("a", At("b", RepeatMode.All).AutoAdvanceOver(Gone));
+        Assert.Equal("a", At("a", RepeatMode.All).AutoAdvanceOver(_ => true));
+        Assert.Equal("x", At("x", RepeatMode.One).AutoAdvanceOver(Gone));
+    }
+
+    [Fact]
+    public void AutoAdvance_KeepsTheShuffledOrder_WhenItGoesOverSomething()
+    {
+        string[] items = [.. Enumerable.Range(0, 40).Select(i => $"{i}")];
+        int[] order = [.. Enumerable.Range(0, 40).Reverse()];
+        var p = Playlist.Restore(items, 39, order, RepeatMode.Off);
+        string next = p.AutoAdvanceOver(item => item is "38" or "37")!;
+        Assert.Equal("36", next);
+        Assert.True(p.SetCurrent(next));
+        Assert.Equal(order, p.ShuffledOrder); // else what has played would play again
+    }
+
+    [Fact]
     public void Shuffle_VisitsEveryFileOnce_StartingFromCurrent()
     {
-        var p = new Playlist(Folder, @"C:\v\ep2.mkv") { Repeat = RepeatMode.All, Shuffle = true };
+        var p = new Playlist(["1", "2", "3", "4", "5", "6"], "4", new System.Random(3)) { Shuffle = true };
         var seen = new List<string> { p.Current! };
-        for (int i = 0; i < Folder.Length - 1; i++) { p.Next(); seen.Add(p.Current!); }
-        Assert.Equal(@"C:\v\ep2.mkv", seen[0]);                       // the playing file stays first
-        Assert.Equal(Folder.Length, new HashSet<string>(seen).Count); // a full permutation, no repeats
+        while (p.Next() is { } next) seen.Add(next); // Repeat.Off: only what comes after the playing file
+        Assert.Equal("4", seen[0]);                      // the playing file stays first
+        Assert.Equal(p.Items, seen.Order());             // a full permutation, no repeats
+        Assert.NotEqual(["4", "1", "2", "3", "5", "6"], seen); // and not the order of the list
+
+        p.Repeat = RepeatMode.All;
+        string[] again = [.. p.Items.Select(_ => p.Next()!)];
+        Assert.Equal("4", again[0]);
+        Assert.Equal(p.Items, again.Order()); // each once more
     }
 
     [Fact]
     public void ShuffleOff_RestoresNaturalOrder()
     {
-        var p = new Playlist(Folder, @"C:\v\ep1.mkv") { Shuffle = true };
+        var p = new Playlist(["1", "2", "3", "4", "5", "6"], "1", new System.Random(3)) { Shuffle = true };
+        Assert.NotEqual("2", p.PeekNext);
         p.Shuffle = false;
-        Assert.Equal(@"C:\v\ep2.mkv", p.PeekNext); // back to natural ep1 → ep2 → ep10
+        var after = new List<string>();
+        while (p.Next() is { } next) after.Add(next);
+        Assert.Equal(["2", "3", "4", "5", "6"], after);
     }
 
     [Fact]

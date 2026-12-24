@@ -148,6 +148,8 @@ public sealed partial class PlayerView : UserControl
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
+        _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
+            () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         _posters = NewPosters();
@@ -656,6 +658,7 @@ public sealed partial class PlayerView : UserControl
             if (Vm.HasMedia) // else it is the playhead of the previous file
             {
                 _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
+                ObserveReturnedTitle();
                 if (_currentPath is { } path)
                     _posters.Observe(path, Vm.Position, Vm.Duration);
             }
@@ -1079,8 +1082,6 @@ public sealed partial class PlayerView : UserControl
     private void OnCloseFileClick(object sender, RoutedEventArgs e) => CloseFile();
     private void OnPrevClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(-1); RevealChrome(); }
     private void OnNextClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(1); RevealChrome(); }
-    private void OnVolumeClick(object sender, RoutedEventArgs e) { Vm.ToggleMute(); RevealChrome(); }
-    private void OnSpeedClick(object sender, RoutedEventArgs e) { Vm.CycleSpeed(); RevealChrome(); }
     private void OnScreenshotClick(object sender, RoutedEventArgs e) { DoScreenshot(); RevealChrome(); }
     private void OnScreenshotWithSubsClick(object sender, RoutedEventArgs e) { Video.Screenshot(includeSubtitles: true); RevealChrome(); }
     private void OnCopyFrameClick(object sender, RoutedEventArgs e) { DoCopyFrame(); RevealChrome(); }
@@ -1383,9 +1384,10 @@ public sealed partial class PlayerView : UserControl
             // Independently, parking the stored position at 0 once the playhead is in the final stretch keeps
             // resume/continue-watching clean. "Final stretch" = the last 30s, but never more than the final 5%.
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
-            double position = (_reachedEnd || Vm.Position >= completeAt) ? 0 : Vm.Position;
+            bool atEnd = _reachedEnd || Vm.Position >= completeAt;
+            double position = atEnd ? 0 : Vm.Position;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
-            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title);
+            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title, atEnd);
         }
     }
 
@@ -1394,14 +1396,17 @@ public sealed partial class PlayerView : UserControl
     /// media. Surfaced on the OSC overflow menu, the right-click menu, and the X key.</summary>
     private void CloseFile()
     {
-        _queueResume.Cancel();
+        bool waits = _queueReturn.Front is not null; // nothing is loaded, but its queue is there to be closed
+        _queueReturn.Leave(parks: false);
         Choose(); // also when nothing is open yet: a playlist may still be on its way
-        if (!Vm.HasMedia)
+        if (!Vm.HasMedia && !waits)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
         }
         Unload();
+        if (waits)
+            ApplyMediaPresence(); // nothing was loaded, so nothing else says that it is gone
     }
 
     /// <summary>The part of <see cref="CloseFile"/> after the viewer's choice. By itself it leaves a playlist that is
@@ -1622,18 +1627,23 @@ public sealed partial class PlayerView : UserControl
     private bool _openedBeforeHistory; // what is open was opened while History could not be read, so its place was not known
 
     /// <summary>History was in use at the start and is read now, or the viewer found the moved file that is open: go to
-    /// the place it has for that, unless the viewer is well into it already. Otherwise the next save would write the
-    /// present place over it.</summary>
+    /// the place it has for that, or have History keep it. Otherwise the next save would write the present place over
+    /// it.</summary>
     private void ResumeFromLateHistory()
     {
         bool found = _history.TakeFoundPlace();
         if ((!_openedBeforeHistory && !found) || _history.Unread)
             return;
         _openedBeforeHistory = false;
-        if (_currentPath is not { } path || _history.Get(path) is not { } record
-            || !OkPlayer.Core.ResumePlace.GoesToLate(record.Position, Vm.HasMedia ? Vm.Position : 0, found))
+        if (_currentPath is not { } path || _history.Get(path) is not { } record)
             return;
-        if (App.Settings.Current.ResumePlayback)
+        double position = Vm.HasMedia ? Vm.Position : 0;
+        bool resume = App.Settings.Current.ResumePlayback;
+        if (OkPlayer.Core.ResumePlace.StaysInHistory(record.Position, position, found, resume))
+            _history.KeepPlace();
+        if (!OkPlayer.Core.ResumePlace.GoesToLate(record.Position, position, found))
+            return;
+        if (resume)
             _resume.Remembered = record.Position;
         (_resumeSubId, _resumeAudioId) = (record.SubtitleId, record.AudioId);
         ApplyRememberedTracks();
@@ -1666,10 +1676,11 @@ public sealed partial class PlayerView : UserControl
     {
         _history.Private = PrivateModeToggle.IsChecked;
         _posters.PrivateChanged();
-        _queueResume.PrivateChanged(_history.Private);
+        _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
-        _lanes.Withhold();
+        if (!_queueReturn.Unplayed(_lanes.Parked)) // nothing of that one was played
+            _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
         if (_history.Private)
@@ -2646,7 +2657,7 @@ public sealed partial class PlayerView : UserControl
         (int? Subtitle, int? Audio) tracks = default)
     {
         if (_viewUnloaded) return;
-        _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
+        _queueReturn.Choosing(); // whatever is opened wins over a queue that is still coming back
         var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {
@@ -2679,6 +2690,7 @@ public sealed partial class PlayerView : UserControl
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            _queueReturn.Leave(parks: _returning is not null || (lane is { } chosen && chosen != _lanes.Active));
             EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
@@ -2694,7 +2706,8 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
-            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn); // after the outgoing file, maybe this very one, was saved
+            // After the outgoing file, maybe this very one, was saved.
+            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
@@ -3082,7 +3095,7 @@ public sealed partial class PlayerView : UserControl
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
-            !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath))
+            (_queueReturn.Front?.Row == path || !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath)))
         {
             PlayFromPlaylist(path, keepPage: false);
         }
@@ -3278,7 +3291,14 @@ public sealed partial class PlayerView : UserControl
             _reachedEnd = true;
             SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out
         }
-        if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceTarget is string next)
+        if (atRealEof)
+            MoveOn();
+    }
+
+    /// <summary>What is loaded has ended: play what follows it in the queue.</summary>
+    private void MoveOn()
+    {
+        if (_autoAdvance && _playlist?.AutoAdvanceOver(_queueReturn.CannotOpen) is string next)
         {
             if (OkPlayer.Core.HomeLead.IsSameMedia(next, _currentPath))
             {

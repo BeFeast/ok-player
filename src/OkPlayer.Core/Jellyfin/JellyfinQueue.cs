@@ -40,6 +40,9 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
             Remember(song);
     }
 
+    /// <summary>What is known of a location, or null.</summary>
+    public JellyfinPlayback? Find(string? location) => location is null ? null : _titles.GetValueOrDefault(location);
+
     /// <summary>The title behind a location. Null for everything that is not from Jellyfin.</summary>
     public string? TitleOf(string? location) =>
         !JellyfinPlayback.IsStream(location) ? null

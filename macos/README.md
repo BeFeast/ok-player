@@ -639,8 +639,9 @@ delay and size rows, each with the session's readout and a step down and up.
 
 The Up Next panel (`Sources/OKPlayerShell/UpNext/`) lists the session playlist
 (`SessionStore.playlist`, from `playlist_changed`) on the right of the video, between
-the title bar and the transport controls. The Now Playing summary gives way to
-the list in short windows. The current row stays marked in either layout. The
+the title bar and the transport controls. The list names the playing file once, by
+its marked row, and scrolls to that row when the panel opens and when another item
+starts. A file without a list has a Now Playing card and Add files instead. The
 Chapters tab shares the panel with Up Next. A row uses its available width for
 the title and timestamp until a real frame arrives. Long titles wrap to two
 lines and the full title remains available as a tooltip.
@@ -861,8 +862,8 @@ counters:
   goes on; and a generated SRT file added during playback is the selected external
   subtitle track;
 - the menu bar's Up Next command (`chapters-up-next` run through `PlayerCommands`)
-  opens the panel, which lists both copies of the fixture under the Now Playing card
-  with the first one current, so both window snapshots show it;
+  opens the panel, which lists both copies of the fixture with the first one current,
+  so both window snapshots show it;
 - before the fixture plays, opening a missing file shows the session's failure card
   with Retry and Open another and no alert sheet; Retry opens the file again and the
   card returns with the second load failure; the fixture then shows the loading

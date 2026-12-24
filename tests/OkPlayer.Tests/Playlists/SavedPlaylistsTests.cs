@@ -293,7 +293,7 @@ public sealed class SavedPlaylistsTests : IDisposable
     }
 
     [Fact]
-    public async Task Jellyfin_titles_play_from_new_locations_that_open_again_and_leave_no_place()
+    public async Task Jellyfin_titles_play_from_new_locations_that_open_again_and_keep_their_places()
     {
         SignsInAs(Profile);
         await _app.SignInAsync();
@@ -324,7 +324,9 @@ public sealed class SavedPlaylistsTests : IDisposable
             _app.Service.Observe(100, 5000, playing: true);
         }
         Assert.Empty(_app.Core.Requests("play"));
-        Assert.Empty(_app.Core.Requests("observe"));
+        await Until(() => _app.Core.Requests("observe").Count > 0);
+        Assert.All(_app.Core.Requests("observe"), told => Assert.Equal(play.Items[2].Path, told.GetProperty("stream").GetString()));
+        _app.Service.StopWatching();
 
         _app.Service.PlaylistInUse = () => true;
         await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync); // it would withdraw the queue
@@ -358,6 +360,16 @@ public sealed class SavedPlaylistsTests : IDisposable
         _app.Private = false;
         await _playlists.PrivateChangedAsync();
         Assert.Equal("Evening", Only.Label);
+    }
+
+    [Fact]
+    public async Task A_private_session_that_begins_when_a_save_was_already_asked_for_counts()
+    {
+        await _playlists.ReloadAsync();
+        _playlists.Changed += () => _app.Private = true; // the save has begun, and nobody has told the window yet
+
+        Assert.False(await _playlists.SaveCopyAsync("Secret", [File("a")]));
+        Assert.Empty(_library.Saved);
     }
 
     [Fact]

@@ -11,7 +11,6 @@ public sealed partial class RecentEntry : ObservableObject
     public string Meta { get; set; } = string.Empty;      // "2016 · 2h 16m" style
     public string TimeLeft { get; set; } = string.Empty;  // "16m left" badge
     public double Progress { get; set; }                   // 0..1, drives the progress bar
-    public double ProgressPercent => Progress * 100;       // for ProgressBar.Value
     public double ProgressFillWidth => Progress * 194;     // px fill against the 194px shelf-card width
     public string CardName => TimeLeft.Length > 0 ? $"{Title}, {TimeLeft}" : Title; // for screen readers
     public Brush? PlaceholderGradient { get; set; }        // shown until/without a poster

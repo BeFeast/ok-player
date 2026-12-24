@@ -41,9 +41,8 @@ pub(crate) fn settings_raw_mpv_section(
     editor.set_monospace(true);
     editor.set_wrap_mode(gtk::WrapMode::None);
     editor.set_accepts_tab(true);
-    editor
-        .buffer()
-        .set_text(state.borrow().settings.raw_mpv_config());
+    let saved = state.borrow().settings.raw_mpv_config().to_owned();
+    editor.buffer().set_text(&saved);
 
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-mpv-conf-scroller");
@@ -52,17 +51,19 @@ pub(crate) fn settings_raw_mpv_section(
     scroller.set_child(Some(&editor));
     section.append(&scroller);
 
-    let startup_problem = state.borrow().mpv_conf_startup_problem.clone();
-    let status =
-        gtk::Label::new(Some(startup_problem.as_deref().unwrap_or(
-            "Managed by OK Player: config, terminal, idle, force-window, vo.",
-        )));
+    let status = gtk::Label::new(Some(&saved_mpv_config_status(&state.borrow())));
     status.add_css_class("okp-update-status");
     status.set_xalign(0.0);
     status.set_width_chars(1);
     status.set_max_width_chars(58);
     status.set_wrap(true);
     section.append(&status);
+    state.borrow_mut().mpv_conf_edit = Some(MpvConfEdit::new(
+        editor.buffer(),
+        status.clone(),
+        Rc::clone(&status_toast),
+        saved,
+    ));
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.add_css_class("okp-settings-action-row");
@@ -96,28 +97,62 @@ pub(crate) fn settings_raw_mpv_section(
     section
 }
 
+/// What the line under the editor says about the saved text.
+pub(crate) fn saved_mpv_config_status(state: &PlayerState) -> String {
+    state.mpv_conf_startup_problem.clone().unwrap_or_else(|| {
+        "Managed by OK Player: config, terminal, idle, force-window, vo.".to_owned()
+    })
+}
+
+/// Returns whether the text is saved.
 pub(crate) fn apply_raw_mpv_config_setting(
     text: &str,
     status: &gtk::Label,
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
-) {
+) -> bool {
     use okp_session::advanced_settings::{LinuxMpvConfigEdit, edit_linux_mpv_config};
 
     let result = {
         let mut state = state.borrow_mut();
-        let PlayerState { mpv, settings, .. } = &mut *state;
-        edit_linux_mpv_config(settings, mpv.as_ref(), text)
+        let PlayerState {
+            mpv,
+            settings,
+            mpv_conf_edit,
+            ..
+        } = &mut *state;
+        let shown = mpv_conf_edit
+            .as_ref()
+            .map_or_else(|| settings.raw_mpv_config().to_owned(), |edit| edit.shown());
+        let result = edit_linux_mpv_config(settings, mpv.as_ref(), &shown, text);
+        if let Some(edit) = mpv_conf_edit
+            && !matches!(
+                result,
+                LinuxMpvConfigEdit::Invalid(_)
+                    | LinuxMpvConfigEdit::SaveFailed(_)
+                    | LinuxMpvConfigEdit::Outdated
+            )
+        {
+            edit.set_shown(settings.raw_mpv_config());
+        }
+        result
     };
     match result {
+        LinuxMpvConfigEdit::Outdated => {
+            status.set_text("Not saved: this is not your saved mpv.conf. Open Settings again.");
+            status_toast.show("Open Settings again to change mpv.conf");
+            return false;
+        }
         LinuxMpvConfigEdit::Invalid(message) => {
             status.set_text(&message);
             status_toast.show("mpv.conf has an error");
+            return false;
         }
         LinuxMpvConfigEdit::SaveFailed(error) => {
             eprintln!("Failed to save custom mpv.conf setting: {error}");
             status.set_text("Could not save mpv.conf.");
             status_toast.show("Could not save mpv.conf");
+            return false;
         }
         LinuxMpvConfigEdit::Applied => {
             status.set_text("Saved and applied to the current mpv session.");
@@ -137,6 +172,8 @@ pub(crate) fn apply_raw_mpv_config_setting(
             status_toast.show("mpv.conf saved");
         }
     }
+    state.borrow_mut().mpv_conf_startup_problem = None; // it was about the text before
+    true
 }
 
 pub(crate) fn text_buffer_string(buffer: &gtk::TextBuffer) -> String {
@@ -1649,6 +1686,15 @@ pub(crate) fn take_primary_update_action(
     let presentation = state.borrow().linux_update.describe();
     if !presentation.actions_enabled {
         return;
+    }
+    // Before anything waits for this process to exit.
+    if presentation.action_closes_the_app {
+        let (again, toast) = (Rc::clone(&state), Rc::clone(&status_toast));
+        if asks_about_mpv_conf_edits(&state, move || {
+            take_primary_update_action(Rc::clone(&again), Rc::clone(&toast));
+        }) {
+            return;
+        }
     }
     // The button may be either surface's, and the offer banner shows the check
     // when that is the action, so the dispatch reads the projection's own
@@ -3546,4 +3592,66 @@ fn set_appearance_theme(
         AppearanceTheme::Dark => "Dark theme selected",
         AppearanceTheme::Auto => "Automatic theme selected",
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::on_gtk_thread;
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn skipping_an_update_clears_it_from_the_player_and_keeps_it_in_settings() {
+        on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(path.clone()),
+                linux_update: build_linux_update_preview(InstallKind::AppImage, "available")
+                    .unwrap(),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let banner = persistent_update_surface(Rc::clone(&state), Rc::clone(&toast));
+            let page = build_update_action_surface(
+                LinuxUpdateViewKind::Settings,
+                Rc::clone(&state),
+                toast,
+                None,
+            );
+            let shown_buttons = |surface: &gtk::Box| -> Vec<gtk::Button> {
+                let actions = surface.last_child().expect("the row of actions");
+                std::iter::successors(actions.first_child(), gtk::Widget::next_sibling)
+                    .filter_map(|button| button.downcast::<gtk::Button>().ok())
+                    .filter(|button| button.get_visible())
+                    .collect()
+            };
+            let labels = |surface: &gtk::Box| -> Vec<String> {
+                shown_buttons(surface)
+                    .iter()
+                    .filter_map(|button| button.label().map(String::from))
+                    .collect()
+            };
+
+            assert!(banner.get_visible(), "an update is offered over the player");
+            assert_eq!(labels(&banner), ["Skip this version", "Update now"]);
+            assert_eq!(labels(&page), ["Skip this version", "Update now"]);
+
+            shown_buttons(&banner)[0].emit_clicked();
+
+            assert!(!banner.get_visible(), "a skipped update leaves the player");
+            assert!(page.get_visible());
+            assert_eq!(
+                labels(&page),
+                ["Install anyway"],
+                "Settings still offers the version that was skipped"
+            );
+            let channel = effective_update_channel(state.borrow().settings.update_channel());
+            assert_eq!(
+                settings::SettingsStore::open_at(path).skipped_update_version(channel),
+                Some(PREVIEW_UPDATE_VERSION),
+                "the next start does not offer it again"
+            );
+        });
+    }
 }

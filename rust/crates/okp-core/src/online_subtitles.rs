@@ -1,7 +1,3 @@
-use std::path::{Path, PathBuf};
-
-use crate::subtitle_import::ExternalSubtitleImport;
-
 /// Inputs that decide whether an online subtitle lookup may leave the machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OnlineSubtitleSearchContext {
@@ -93,75 +89,9 @@ impl OnlineSubtitleSearchState {
     }
 }
 
-/// Provider metadata retained while a future result is downloaded locally.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OnlineSubtitleResult {
-    provider: String,
-    result_id: String,
-    language: Option<String>,
-    release_name: Option<String>,
-}
-
-impl OnlineSubtitleResult {
-    #[must_use]
-    pub fn new(
-        provider: impl Into<String>,
-        result_id: impl Into<String>,
-        language: Option<String>,
-        release_name: Option<String>,
-    ) -> Self {
-        Self {
-            provider: provider.into(),
-            result_id: result_id.into(),
-            language,
-            release_name,
-        }
-    }
-
-    #[must_use]
-    pub fn language(&self) -> Option<&str> {
-        self.language.as_deref()
-    }
-
-    #[must_use]
-    pub fn release_name(&self) -> Option<&str> {
-        self.release_name.as_deref()
-    }
-
-    /// Convert a downloaded SRT into the same import type used by a local file.
-    /// This does not download, parse, or load anything by itself.
-    pub fn import_downloaded_srt(
-        &self,
-        path: impl Into<PathBuf>,
-    ) -> Result<ExternalSubtitleImport, OnlineSubtitleImportError> {
-        let path = path.into();
-        if !is_srt_path(&path) {
-            return Err(OnlineSubtitleImportError::NotSrt);
-        }
-
-        Ok(ExternalSubtitleImport::online_search(
-            path,
-            self.provider.clone(),
-            self.result_id.clone(),
-        ))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OnlineSubtitleImportError {
-    NotSrt,
-}
-
-fn is_srt_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("srt"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subtitle_import::ExternalSubtitleOrigin;
 
     fn context() -> OnlineSubtitleSearchContext {
         OnlineSubtitleSearchContext {
@@ -231,33 +161,5 @@ mod tests {
         assert_eq!(state, OnlineSubtitleSearchState::MediaUnavailable);
         assert_eq!(state.badge(), "NO MEDIA");
         assert!(!state.allows_network());
-    }
-
-    #[test]
-    fn downloaded_result_becomes_the_shared_external_subtitle_import() {
-        let result = OnlineSubtitleResult::new(
-            "example-provider",
-            "result-42",
-            Some("eng".to_owned()),
-            Some("Example release".to_owned()),
-        );
-        let import = result
-            .import_downloaded_srt("cache/Example.en.SRT")
-            .expect("downloaded SRT should become an external import");
-
-        assert_eq!(import.path(), Path::new("cache/Example.en.SRT"));
-        assert_eq!(result.language(), Some("eng"));
-        assert_eq!(result.release_name(), Some("Example release"));
-        assert_eq!(
-            import.origin(),
-            &ExternalSubtitleOrigin::OnlineSearch {
-                provider: "example-provider".to_owned(),
-                result_id: "result-42".to_owned(),
-            }
-        );
-        assert_eq!(
-            result.import_downloaded_srt("cache/Example.ass"),
-            Err(OnlineSubtitleImportError::NotSrt)
-        );
     }
 }

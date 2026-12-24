@@ -913,7 +913,12 @@ case "$action" in
     name="$(basename -- "$source")"
     clobber=false
     [[ " $* " == *" --clobber "* ]] && clobber=true
-    if [[ "${FAKE_GH_FAIL_UPLOAD:-}" == "$name" ]]; then exit 42; fi
+    # Like gh, --clobber deletes the old asset before it uploads; only the first try fails.
+    if [[ "${FAKE_GH_FAIL_UPLOAD:-}" == "$name" && ! -e "$FAKE_GH_MUTATIONS.failed" ]]; then
+      : >"$FAKE_GH_MUTATIONS.failed"
+      [[ "$clobber" == "true" ]] && rm -f -- "$FAKE_GH_ASSETS/$name"
+      exit 42
+    fi
     if [[ -e "$FAKE_GH_ASSETS/$name" && "$clobber" != "true" ]]; then exit 3; fi
     cp "$source" "$FAKE_GH_ASSETS/$name"
     record_mutation upload "$name" "$(sha256sum "$source" | awk '{print $1}')"

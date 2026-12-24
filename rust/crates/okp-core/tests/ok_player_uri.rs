@@ -114,6 +114,9 @@ struct PlanCase {
     #[serde(default)]
     fs: Option<Kind>,
     current: Option<TargetSpec>,
+    /// The current item is still opening and takes no seek yet.
+    #[serde(default)]
+    opening: bool,
     plan: PlanSpec,
     presents: bool,
 }
@@ -420,6 +423,7 @@ fn every_plan_case_yields_its_documented_plan() {
             .unwrap_or_else(|reason| panic!("{}: rejected with {reason:?}", case.name));
         let playback = PlaybackSummary {
             current: case.current.as_ref().map(target_from_spec),
+            seek_refused: case.opening,
         };
         let plan = ok_player_uri::plan(&validated, &playback);
         let actual = match &plan {

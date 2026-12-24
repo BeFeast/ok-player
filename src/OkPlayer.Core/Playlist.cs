@@ -31,6 +31,7 @@ public sealed class Playlist
     private readonly Random _rng;
     private readonly IEqualityComparer<string> _paths = MediaPathComparer.Instance;
     private bool _shuffle;
+    private int _steppedTo = -1; // where auto-advance goes over entries that cannot open
 
     /// <summary>Build a playlist from a set of paths, cursor on <paramref name="current"/>. <paramref name="sort"/>
     /// natural-sorts the items (the folder case); pass false to keep the given order (an .m3u's order matters).</summary>
@@ -103,6 +104,29 @@ public sealed class Playlist
 
     /// <summary>What to play when the current file ends: the same file when Repeat=One, otherwise PeekNext.</summary>
     public string? AutoAdvanceTarget => Repeat == RepeatMode.One ? Current : PeekNext;
+
+    /// <summary><see cref="AutoAdvanceTarget"/>, going over entries that cannot open. When a repeated list has no other, the
+    /// current one plays again.</summary>
+    public string? AutoAdvanceOver(Func<string, bool> cannotOpen)
+    {
+        _steppedTo = -1;
+        int from = _order.IndexOf(CurrentIndex);
+        if (Repeat == RepeatMode.One || from < 0)
+            return AutoAdvanceTarget;
+        for (int step = 1; step <= _order.Count; step++)
+        {
+            bool wraps = from + step >= _order.Count;
+            if (wraps && Repeat != RepeatMode.All)
+                return null;
+            int index = _order[(from + step) % _order.Count];
+            if (index != CurrentIndex && cannotOpen(_items[index]))
+                continue;
+            if (!wraps)
+                _steppedTo = index;
+            return _items[index];
+        }
+        return null;
+    }
 
     /// <summary>Advance the cursor to the next item and return it (null at the end). Equivalent to opening PeekNext.</summary>
     public string? Next() { var n = PeekNext; if (n is not null) SetCurrent(n); return n; }
@@ -274,13 +298,14 @@ public sealed class Playlist
     /// first) so a click never skips the files between, and a wrap reshuffles the next cycle.</summary>
     public bool SetCurrent(string path)
     {
-        int i = IndexOf(path);
+        int i = IndexOf(path), steppedTo = _steppedTo;
+        _steppedTo = -1;
         if (i < 0 || i == CurrentIndex)
             return i >= 0; // not found → false; already current → no-op
         if (_shuffle && CurrentIndex >= 0)
         {
             int oldPos = _order.IndexOf(CurrentIndex);
-            bool sequential = oldPos >= 0 &&
+            bool sequential = i == steppedTo || oldPos >= 0 &&
                 ((oldPos + 1 < _order.Count && _order[oldPos + 1] == i) ||
                  (oldPos - 1 >= 0 && _order[oldPos - 1] == i));
             CurrentIndex = i;

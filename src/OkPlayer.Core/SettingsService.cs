@@ -166,6 +166,7 @@ public sealed class SettingsService
     public string? TakeNotice()
     {
         string? notice = _damagedNotice ? "Your settings file is damaged. A copy is kept, and defaults are used"
+            : _busyNotice && _file is { Newer: true } ? "Your settings are from a newer OK Player. They are kept; defaults are used"
             : _busyNotice && _file is { Unread: true } ? "Your settings can't be read right now. They are kept; defaults are used for now"
             : null;
         _busyNotice = _damagedNotice = false;
@@ -179,8 +180,11 @@ public sealed class SettingsService
         var document = JsonNode.Parse(raw) as JsonObject ?? throw new JsonException();
         if (document.ContainsKey("version"))
         {
-            if ((ReadInt(document, "version") ?? 0) is < 1 or > SchemaVersion)
-                throw new JsonException(); // of a later version, maybe: the copy is worth keeping
+            int version = ReadInt(document, "version") ?? 0;
+            if (version > SchemaVersion)
+                throw new NewerFileException();
+            if (version < 1)
+                throw new JsonException();
             Current = ReadCanonical(document);
             _document = document;
         }

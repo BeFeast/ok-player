@@ -147,7 +147,15 @@ public sealed class ClipExportJobTests : IDisposable
         await Assert.ThrowsAsync<ClipExportException>(() => Run((args, _, _) =>
         {
             var held = new FileStream(args[^1], FileMode.Open, FileAccess.Read, FileShare.None);
-            _ = Task.Delay(300).ContinueWith(_ => held.Dispose(), TaskScheduler.Default);
+            if (!OperatingSystem.IsWindows()) // where an open file can be deleted, unless its folder may not be changed
+                File.SetUnixFileMode(_dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            _ = Task.Factory.StartNew(() => // on a thread of its own, as in BriefLock
+            {
+                Thread.Sleep(300);
+                held.Dispose();
+                if (!OperatingSystem.IsWindows())
+                    File.SetUnixFileMode(_dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             throw new FfmpegException("failed");
         }));
         AssertOnly("film.mkv");

@@ -6,9 +6,7 @@ using OkPlayer.App.ViewModels;
 
 namespace OkPlayer.App;
 
-/// <summary>A movable, self-contained inspector window for the Media-info card. The card used to be a fixed,
-/// centred over-video overlay that couldn't be repositioned (a tester complaint); hosting it in its own window
-/// makes it draggable and placeable anywhere, like the Settings window. Hosts the shared
+/// <summary>A movable, self-contained inspector window for the Media-info card. Hosts the shared
 /// <see cref="Views.MediaInfoCard"/>: the card's Close/Done close the window, and Copy is forwarded to the host
 /// via <see cref="CopyRequested"/> (the host owns the clipboard text + toast).</summary>
 public sealed partial class MediaInfoWindow : Window

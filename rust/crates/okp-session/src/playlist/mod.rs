@@ -238,11 +238,6 @@ impl PlannedOpen {
         &self.item
     }
 
-    /// Where to start playing, in seconds, when not where History would.
-    pub fn resume_from(&self) -> Option<f64> {
-        self.resume_from
-    }
-
     /// Whether the end of the previous item chose this open rather than the
     /// user (History records it as automatic).
     pub fn is_automatic(&self) -> bool {
@@ -658,10 +653,16 @@ impl SessionPlaylist {
         view
     }
 
-    /// Whether the current queue carries titles from a playlist lookup.
+    /// Whether a row of the current queue is named by something else than its file or
+    /// address: a title from a playlist lookup, or why it cannot open.
     #[must_use]
     pub fn has_entry_titles(&self) -> bool {
         !self.url_titles.is_empty()
+            || self
+                .list
+                .items()
+                .iter()
+                .any(|item| unavailable_reason(item).is_some())
     }
 
     pub fn set_url_title(&mut self, url: String, title: String) {
@@ -1241,7 +1242,7 @@ impl SessionPlaylist {
     }
 
     /// A restored row that was unavailable is authorized now.
-    pub(crate) fn authorized_row(&mut self, row: &PlaylistItem, stream: PlaylistItem) {
+    pub fn authorized_row(&mut self, row: &PlaylistItem, stream: PlaylistItem) {
         if self.list.replace_item(row, stream) {
             self.touch();
         }
@@ -1693,6 +1694,9 @@ fn canonicalize_playlist_page(item: &mut PlaylistItem) {
 
 fn unavailable_reason(item: &PlaylistItem) -> Option<&'static str> {
     match item {
+        PlaylistItem::Url(url) if okp_core::jellyfin::is_resume_placeholder(url) => {
+            Some("Jellyfin title: needs its sign-in and server")
+        }
         PlaylistItem::Url(url) if okp_core::jellyfin::is_unavailable_playlist_stream(url) => {
             Some("Jellyfin item unavailable")
         }

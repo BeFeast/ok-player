@@ -13,13 +13,6 @@ enum ClipExportFormat: String, Codable, CaseIterable, Equatable {
         case .animatedGif: "gif"
         }
     }
-
-    var displayLabel: String {
-        switch self {
-        case .videoClip: "Video Clip (MP4)"
-        case .animatedGif: "Animated GIF"
-        }
-    }
 }
 
 enum ClipExportAudio: String, Codable, Equatable {

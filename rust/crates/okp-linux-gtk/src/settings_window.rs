@@ -308,7 +308,9 @@ pub(crate) fn open_settings_window_at_page(
     }
     let cleanup_state = Rc::clone(&state);
     window.connect_destroy(move |_| {
-        cleanup_state.borrow_mut().settings_page_switcher = None;
+        let mut state = cleanup_state.borrow_mut();
+        state.settings_page_switcher = None;
+        state.mpv_conf_edit = None;
     });
     let (rail, search, nav_buttons) =
         settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));
@@ -1989,4 +1991,83 @@ pub(crate) fn settings_section(title: &str) -> gtk::Box {
     title.set_xalign(0.0);
     section.append(&title);
     section
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{descendants_with_class, on_gtk_thread, settle_main_loop, test_application};
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn settings_builds_a_page_when_it_is_visited_and_updates_live_on_one_of_them() {
+        on_gtk_thread(|| {
+            let parent = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .build();
+            let root = tempfile::tempdir().unwrap();
+            let mut settings = settings::SettingsStore::open_at(root.path().join("settings.json"));
+            settings.set_auto_check_updates(false);
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings,
+                ..PlayerState::default()
+            }));
+            let visit = |page| {
+                open_settings_window_at_page(
+                    &parent,
+                    Rc::clone(&state),
+                    Rc::new(StatusToast::new()),
+                    Some(page),
+                );
+                settle_main_loop(5);
+                let window =
+                    existing_companion_window(&state, CompanionWindowKind::Settings).unwrap();
+                descendants_with_class(window.upcast_ref(), "okp-settings-stack")[0]
+                    .clone()
+                    .downcast::<gtk::Stack>()
+                    .unwrap()
+            };
+            let built = |stack: &gtk::Stack| stack.pages().n_items();
+
+            let stack = visit(SettingsPage::About);
+            let window = existing_companion_window(&state, CompanionWindowKind::Settings).unwrap();
+            let controllers = window.observe_controllers();
+            let space_is_taken = (0..controllers.n_items())
+                .filter_map(|index| controllers.item(index).and_downcast())
+                .filter(|keys: &gtk::EventControllerKey| {
+                    keys.propagation_phase() == gtk::PropagationPhase::Capture
+                })
+                .any(|keys| {
+                    let space = glib::translate::IntoGlib::into_glib(gdk::Key::space);
+                    let none = gdk::ModifierType::empty();
+                    keys.emit_by_name::<bool>("key-pressed", &[&space, &65_u32, &none])
+                });
+            assert!(
+                space_is_taken,
+                "Space pauses instead of pressing a button here"
+            );
+            assert_eq!(
+                built(&stack),
+                1,
+                "only the page on screen delays the window"
+            );
+            visit(SettingsPage::Advanced);
+            visit(SettingsPage::Updates);
+            assert_eq!(
+                stack.visible_child_name().as_deref(),
+                Some(SettingsPage::Updates.id())
+            );
+            visit(SettingsPage::About);
+            assert_eq!(built(&stack), 3, "a page visited again is not built again");
+
+            let offers = |page: SettingsPage| {
+                let page = stack.child_by_name(page.id()).unwrap();
+                descendants_with_class(&page, "okp-update-action-surface").len()
+            };
+            assert_eq!(offers(SettingsPage::Updates), 1);
+            assert_eq!(offers(SettingsPage::Advanced), 0);
+            close_companion_windows(&state);
+            parent.destroy();
+        });
+    }
 }

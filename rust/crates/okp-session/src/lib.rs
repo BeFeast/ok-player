@@ -66,6 +66,8 @@ pub mod media_info;
 #[cfg(feature = "engine")]
 pub mod open_paths;
 #[cfg(feature = "engine")]
+mod page_details;
+#[cfg(feature = "engine")]
 pub mod playlist;
 #[cfg(feature = "engine")]
 mod presentation;

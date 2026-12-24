@@ -14,8 +14,6 @@ public sealed partial class PlayerView
 {
     private const double HomeButtonWidth = 46;
     private const double CaptionStripWidth = 138;
-    private const double ReturnBarInset = 62; // what a bar covers above the footer
-    private const double SecondBarInset = 56; // the other one above it
 
     private readonly HomeNavigation _navigation = new();
     private bool _keepPage; // the playlist, not the user, opens the next item
@@ -52,9 +50,8 @@ public sealed partial class PlayerView
 
         ActiveVideoBar.Visibility = VisIf(canReturn);
         ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);
-        bool parked = ShowParked(page is PlayerPage.Home or PlayerPage.History);
-        // The bars must not cover the end of the page.
-        double inset = canReturn && parked ? ReturnBarInset + SecondBarInset : canReturn || parked ? ReturnBarInset : 0;
+        int bars = ShowParked(page is PlayerPage.Home or PlayerPage.History) + (canReturn ? 1 : 0);
+        double inset = HomeNavigation.InsetFor(bars); // the bars must not cover the end of the page
         VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
         HistorySurface.BottomInset = inset;
 
@@ -105,7 +102,7 @@ public sealed partial class PlayerView
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
         {
             Choose(); // a playlist that is still being read does not replace it
-            _history.Opened(path, byViewer: true); // chosen again, also when it was removed from History meanwhile
+            _history.Opened(path, byViewer: true, again: true); // also when it was removed from History meanwhile
             ReturnToVideo();
         }
         else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))

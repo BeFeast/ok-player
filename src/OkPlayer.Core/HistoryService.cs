@@ -82,6 +82,8 @@ public sealed class HistoryService
 
     private string? _playing; // the key of what is open in the player, or null
     private bool _foundPlaying; // it got a further place from RelocateAsync, and the player has not taken it yet
+    // Entries with a place the player did not go to, while the viewer has not come that far.
+    private readonly HashSet<string> _kept = new(MediaPathComparer.Instance);
     // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
     private readonly HashSet<string> _removedWhilePlaying = new(MediaPathComparer.Instance);
     private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
@@ -263,12 +265,16 @@ public sealed class HistoryService
     /// <summary>The player opened <paramref name="path"/>.</summary>
     /// <param name="byViewer">The viewer chose it, so that it may be written down again after it was removed. False
     /// when the queue moved on by itself.</param>
-    public void Opened(string path, bool byViewer)
+    /// <param name="again">It goes on where it is: it was open already, or waited while something else played.</param>
+    public void Opened(string path, bool byViewer, bool again = false)
     {
         lock (_lock)
         {
-            _playing = Key(path);
-            _foundPlaying = false;
+            string key = Key(path);
+            _foundPlaying &= again && MediaPathComparer.Instance.Equals(key, _playing);
+            if (!again)
+                _kept.Remove(key);
+            _playing = key;
             if (byViewer)
                 _removedWhilePlaying.Remove(_playing);
         }
@@ -293,6 +299,26 @@ public sealed class HistoryService
             bool found = _foundPlaying;
             _foundPlaying = false;
             return found;
+        }
+    }
+
+    /// <summary>The player does not go to the place in the entry of what plays: nothing is written over it until the
+    /// viewer has come that far, or opens it once more.</summary>
+    public void KeepPlace()
+    {
+        lock (_lock)
+            if (_playing is not null)
+                _kept.Add(_playing);
+    }
+
+    /// <summary>The place <see cref="KeepPlace"/> holds on to for what plays, or null. The next start goes there, not
+    /// to where the viewer is.</summary>
+    public double? KeptPlace
+    {
+        get
+        {
+            lock (_lock)
+                return _playing is { } key && _kept.Contains(key) ? Find(key)?.Position : null;
         }
     }
 
@@ -412,15 +438,19 @@ public sealed class HistoryService
     /// a record made before a track was picked — never clears a previously remembered one). See
     /// <see cref="FileRecord.SubtitleId"/> for the value convention.</summary>
     /// <param name="title">The name of a YouTube video, when it is known. A file is named after itself.</param>
+    /// <param name="atEnd">The viewer is in the final stretch, so <paramref name="position"/> is the start again.</param>
     public void Record(string path, double position, double duration, bool finished = false,
-                       int? subtitleId = null, int? audioId = null, string? title = null)
+                       int? subtitleId = null, int? audioId = null, string? title = null, bool atEnd = false)
     {
         if (!Records(path))
             return;
         lock (_lock)
         {
             FileRecord r = GetOrCreate(path);
-            if (!_foundPlaying || !MediaPathComparer.Instance.Equals(_playing, Key(path)))
+            string key = Key(path);
+            if (finished || atEnd || position >= r.Position)
+                _kept.Remove(key);
+            if (!_kept.Contains(key) && !(_foundPlaying && MediaPathComparer.Instance.Equals(_playing, key)))
                 (r.Position, r.Finished) = (position, finished);
             if (duration > 0)
                 r.Duration = duration;
@@ -782,16 +812,7 @@ public sealed class HistoryService
     /// mapped network drive) is never hidden on a false Exists; only a genuinely local-and-missing file is
     /// dropped. Without this, an NFS file vanished from recents on any transient blip.</summary>
     private static bool IsListable(string path)
-        => path.Contains("://", StringComparison.Ordinal) || IsNetworkPath(path) || File.Exists(path);
-
-    /// <summary>True for a UNC path or a path on a mapped network drive — see <see cref="OkPlayer.Core.NetworkPath"/>.
-    /// Network paths are never hidden on a false <see cref="File.Exists"/> (a flaky share returns <c>false</c>
-    /// even when the file is there), so an NFS/SMB file doesn't vanish from recents on a transient blip.</summary>
-    public static bool IsNetworkPath(string path) => NetworkPath.IsNetwork(path);
-
-    /// <summary>Testable core (injected drive-type probe) — forwards to <see cref="OkPlayer.Core.NetworkPath"/>.</summary>
-    internal static bool IsNetworkPath(string path, Func<string, DriveType?> rootDriveType)
-        => NetworkPath.IsNetwork(path, rootDriveType);
+        => path.Contains("://", StringComparison.Ordinal) || NetworkPath.IsNetwork(path) || File.Exists(path);
 
     /// <summary>Wipe all watch history (resume positions, recents, bookmarks, user chapters) and its pictures. What
     /// plays goes on, and is not written down again until the viewer opens it again.</summary>

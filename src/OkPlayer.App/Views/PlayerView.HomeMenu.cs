@@ -108,7 +108,7 @@ public sealed partial class PlayerView
     {
         ParkedLane? parked = _lanes.Parked;
         bool privateFile = parked is { Queue: null, Withheld: true }; // its folder was still being listed
-        Playlist? front = MediaActive && _currentPath is { } current
+        Playlist? front = (MediaActive || _queueReturn.Front is not null) && _currentPath is { } current
             ? _playlist ?? new Playlist(new[] { current }, current, sort: false) { Repeat = _repeat, Shuffle = _shuffle } : null;
         var insertion = NextInsertion.Insert(_lanes, front, _currentPath, path, title, mode);
         if (insertion.Outcome == NextInsertionOutcome.Queued)

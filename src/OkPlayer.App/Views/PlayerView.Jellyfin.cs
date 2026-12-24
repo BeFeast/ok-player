@@ -51,8 +51,7 @@ public sealed partial class PlayerView
         new JellyfinHistoryPlace( // next to history.json
             AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
     {
-        PlaylistInUse = () => new[] { _playlist, _lanes.Parked?.Queue }
-            .Any(queue => _jellyfin is { } jellyfin && queue?.Items.Any(jellyfin.OpensAgain) == true),
+        PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
     };
 
     private static JellyfinSessionFile NewJellyfinSessionFile() =>
@@ -68,7 +67,7 @@ public sealed partial class PlayerView
             var window = new JellyfinWindow(Jellyfin, EngineOpensJellyfin);
             window.Choosing += () =>
             {
-                _queueResume.Cancel();
+                _queueReturn.Choosing();
                 (_jellyfinChoice, _jellyfinSwitches) = (Choose(), _queueResume.PrivateSwitches); // the latest choice wins
             };
             window.PlayRequested += playback =>
@@ -125,6 +124,7 @@ public sealed partial class PlayerView
         Vm.ApplyNfoTitle(playback.Title);
         if (playback.Start > 0 && App.Settings.Current.ResumePlayback)
             _resume.Exact = playback.Start; // the core has decided: no second opinion near the start or the end
+        _queueResume.OpenedFilm(playback.Stream);
         _jellyfin?.Watch(playback);
         Vm.Play(); // a pause, also the one at the end of the title before, carries over into the next one
     }
@@ -135,6 +135,13 @@ public sealed partial class PlayerView
     {
         if (_jellyfinQueue.Opening == location)
             return; // on its way
+        if (_queueReturn.Knows(location))
+        {
+            if (!keepPage)
+                Choose();
+            _queueReturn.Open(location, keepPage, automatic: _queueMovesOn);
+            return;
+        }
         string title = UpNext.TitleOf(location);
         int chosen = keepPage ? _opens.Choice : Choose(), open = _openGeneration;
         if (_jellyfin?.OpensAgain(location) != true) // else there is nothing to wait for
@@ -152,7 +159,7 @@ public sealed partial class PlayerView
     /// the server has answered.</summary>
     private async Task OpenJellyfinFilmAsync(JellyfinVideo film)
     {
-        _queueResume.Cancel(); // else the queue of the last session would come over it
+        _queueReturn.Choosing(); // else the queue of the last session would come over it
         int chosen = Choose(); // the next song of what plays is no later choice
         ShowToast($"Opening \u201C{film.Title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.OpenAsync(

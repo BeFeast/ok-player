@@ -754,7 +754,7 @@ pub(crate) fn home_is_narrow(width: i32) -> bool {
     width < okp_core::shell_layout::HOME_NARROW_WIDTH
 }
 
-fn section_heading(title: &str, link: Option<&gtk::Button>) -> gtk::Box {
+fn section_heading(title: &str) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.add_css_class("okp-home-section-heading");
     let heading = gtk::Label::new(Some(title));
@@ -762,12 +762,6 @@ fn section_heading(title: &str, link: Option<&gtk::Button>) -> gtk::Box {
     heading.set_xalign(0.0);
     heading.set_hexpand(true);
     row.append(&heading);
-    if let Some(link) = link {
-        link.add_css_class("okp-home-section-link");
-        link.set_has_frame(false);
-        link.set_valign(gtk::Align::Center);
-        row.append(link);
-    }
     row
 }
 
@@ -823,7 +817,7 @@ impl HomeShelf {
     fn new(title: &str, flow: gtk::FlowBox, pictures: bool) -> Self {
         let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
         section.add_css_class("okp-home-section");
-        let heading = section_heading(title, None);
+        let heading = section_heading(title);
         section.append(&heading);
         section.append(&flow);
         Self {
@@ -1939,9 +1933,8 @@ pub(crate) fn start_page(
     {
         let parent = parent.clone();
         let state = Rc::clone(&state);
-        let status_toast = Rc::clone(&status_toast);
         open_link.connect_clicked(move |_| {
-            open_url_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast));
+            open_url_dialog(&parent, Rc::clone(&state));
         });
     }
     buttons.append(&open_link);
@@ -1989,7 +1982,7 @@ pub(crate) fn start_page(
 
     let libraries = gtk::Box::new(gtk::Orientation::Vertical, 10);
     libraries.add_css_class("okp-home-section");
-    libraries.append(&section_heading("Libraries", None));
+    libraries.append(&section_heading("Libraries"));
     let rows = button_flow("okp-start-libraries", 1, 2, true);
     rows.set_column_spacing(10);
     rows.set_row_spacing(8);

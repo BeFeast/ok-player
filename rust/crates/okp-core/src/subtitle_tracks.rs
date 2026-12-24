@@ -84,11 +84,6 @@ pub fn is_primary_subtitle(track_id: i64, selected: bool, secondary_sid: Option<
     subtitle_track_role(track_id, selected, secondary_sid) == SubtitleTrackRole::Primary
 }
 
-/// Whether a track fills the secondary slot.
-pub fn is_secondary_subtitle(track_id: i64, secondary_sid: Option<i64>) -> bool {
-    secondary_sid == Some(track_id)
-}
-
 /// Whether any track fills the primary slot — the negation is the primary
 /// picker's "Off" state. An active secondary with no primary correctly reads as
 /// primary-off because the secondary is excluded. Each item is `(track_id,
@@ -202,13 +197,6 @@ mod tests {
         assert!(is_primary_subtitle(3, true, Some(4)));
         assert!(!is_primary_subtitle(4, true, Some(4)));
         assert!(!is_primary_subtitle(2, false, Some(4)));
-    }
-
-    #[test]
-    fn is_secondary_matches_only_the_secondary_id() {
-        assert!(is_secondary_subtitle(4, Some(4)));
-        assert!(!is_secondary_subtitle(3, Some(4)));
-        assert!(!is_secondary_subtitle(4, None));
     }
 
     #[test]

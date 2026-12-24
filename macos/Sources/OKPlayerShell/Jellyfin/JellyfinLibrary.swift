@@ -76,6 +76,7 @@ struct JellyfinReply: Decodable {
     var error: String?
     var expired: Bool?
     var serverChanged: Bool?
+    var otherProfile: Bool?
     var code, user: String?
     var server, credential: String?
     var quickConnectURL: URL?
@@ -101,7 +102,7 @@ struct JellyfinReply: Decodable {
     var scopeCounts, genreCounts: [String: Int]?
     var hint: String?
     var verifiedLAN: Bool?
-    var viewing, writable, sync, saved, reported, revokePending: Bool?
+    var viewing, writable, sync, saved, reported, revokePending, watching, unknown: Bool?
     var resumeAt, previewFrom: Double?
     var queued: [JellyfinTitle]?
     var playlistProfile: String?
@@ -599,8 +600,17 @@ final class JellyfinLibrary {
     }
 
     @ObservationIgnored private var armed: String?
+    /// What was open when the viewer cleared the places or switched the private session, or what the
+    /// core refused: it is not followed again until it is opened anew.
+    @ObservationIgnored private var clearedStream: String?
     @ObservationIgnored private var lastSample: ViewingSample?
     @ObservationIgnored private var lastSent: TimeInterval = 0
+    @ObservationIgnored private var checkpoints = 0
+    /// The checkpoints on their way. The clock waits for all of them, a pause for all but one: a server
+    /// that is silent for seconds would collect them, with every library request behind.
+    @ObservationIgnored private var checking: Set<Int> = []
+    /// The last checkpoint the core was told.
+    @ObservationIgnored private var told: ViewingSample?
     @ObservationIgnored private var cancelPendingObservations: () -> Void = {}
     @ObservationIgnored private var pendingStops = 0
     @ObservationIgnored private var quitCallbacks: [() -> Void] = []
@@ -2048,6 +2058,7 @@ extension JellyfinLibrary {
         queued = []
         armed = nil
         lastSample = nil
+        checking = []
         viewingAvailable = false
         playlistProfile = nil
         viewingWritable = false
@@ -2128,6 +2139,7 @@ extension JellyfinLibrary {
         episodeSource = nil
         skipNextEpisode()
         viewingRequest += 1
+        clearedStream = lastSample?.stream ?? armed ?? clearedStream
         lastSample = nil
         armed = nil
         viewingHistory = []
@@ -2173,8 +2185,12 @@ extension JellyfinLibrary {
     // The session owns the playback clock. Project only an actual Direct Play
     // reader from this login, never the selected card or an arbitrary URL.
     func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
+        // Closed, or opened anew: what was refused of it is over. Also while nothing is followed.
+        if clearedStream != snapshot.source?.location || snapshot.status == .opening { clearedStream = nil }
         if guest != privateSession {
             privateSession = guest
+            // The snapshot still has what plays. It is not followed on the other side.
+            clearedStream = snapshot.source?.location
             if let user, !previewing, sessionStore == nil {
                 genre = ""
                 scope = .all
@@ -2215,6 +2231,12 @@ extension JellyfinLibrary {
             lastSample = nil
             sendSample(previous, stopped: true, finished: finished)
         }
+        // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
+        // follows it from its first sample, also when Retry opened it. Songs are called "Music" there.
+        if armed == nil, snapshot.status == .playing, let stream, stream != clearedStream,
+           stream.hasPrefix("okpjellyfin://"), !stream.contains("/Music.") {
+            armed = stream
+        }
         guard let stream, armed == stream || lastSample?.stream == stream else { return }
         let ended = snapshot.status == .ended || snapshot.status == .idle
         if ended && failedEnd {
@@ -2232,7 +2254,8 @@ extension JellyfinLibrary {
               position.isFinite, duration.isFinite, position >= 0 else { return }
         let sample = ViewingSample(stream: stream, position: position, duration: duration, playing: playing)
         let now = ProcessInfo.processInfo.systemUptime
-        let needsUpdate = ended || lastSample?.playing != playing || now - lastSent >= 1
+        let turned = lastSample == nil || told?.playing != playing
+        let needsUpdate = ended || (turned && checking.count < 2) || (checking.isEmpty && now - lastSent >= 1)
         if ended {
             if verifiedFile?.token == stream { verifiedFile = nil }
             if armed == stream { armed = nil }
@@ -2279,13 +2302,22 @@ extension JellyfinLibrary {
             "action": "observe", "stream": sample.stream, "position": sample.position, "duration": sample.duration,
             "playing": !stopped && sample.playing, "stopped": stopped, "finished": finished,
         ]
-        if stopped { pendingStops += 1 }
+        checkpoints += 1
+        let checkpoint = checkpoints
+        if stopped { pendingStops += 1 } else { checking.insert(checkpoint); told = sample }
         send(request) { [weak self, epoch = account] reply in
             guard let self else { return }
+            checking.remove(checkpoint)
             defer { if stopped { self.stopCompleted() } }
             guard epoch == account, !privateSession else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
-            if let error = reply.error { viewingProblem = error }
+            if let error = reply.error, reply.unknown != true { viewingProblem = error }
+            if reply.error != nil, reply.watching != true, !stopped {
+                // The core does not follow this one. Asking again would only fail again.
+                clearedStream = sample.stream
+                if armed == sample.stream { armed = nil }
+                if lastSample?.stream == sample.stream { lastSample = nil }
+            }
             if reply.reported == false { problem = "The Jellyfin edition or progress changed. Your local position is saved." }
             if stopped && quitCallbacks.isEmpty && (reply.saved == true || reply.error != nil) {
                 refreshViewingHistory()
@@ -2294,6 +2326,12 @@ extension JellyfinLibrary {
                 // The movie can still be playing in the corner. Refresh only
                 // on a saved checkpoint, never on every playback clock tick.
                 revisitHome()
+            }
+            // Paused or resumed while two were on their way: no later sample may say so.
+            if !stopped, checking.count < 2, let last = lastSample,
+               last.stream != told?.stream || last.playing != told?.playing {
+                lastSent = ProcessInfo.processInfo.systemUptime
+                sendSample(last, stopped: false, finished: false)
             }
         }
     }
@@ -2352,6 +2390,7 @@ extension JellyfinLibrary {
         guard epoch == account, !privateSession, !applyingVisibility else { throw CancellationError() }
         if reply.expired == true { expireSignIn() }
         try Task.checkCancellation()
+        if reply.otherProfile == true { throw SavedPlaylistQueue.Failure.otherProfile }
         guard reply.error == nil, reply.expired != true, pendingQueueChanges == 0,
               !playingQueued else { throw SavedPlaylistQueue.Failure.jellyfin }
         return reply

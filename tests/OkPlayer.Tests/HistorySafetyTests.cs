@@ -92,6 +92,80 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AFileReadWhenTheViewerIsWellIntoTheFilm_KeepsItsPlaceUntilTheViewerHasComeThatFar()
+    {
+        Seed();
+        HistoryService h;
+        using (Lock())
+        {
+            h = New();
+            h.Opened(Film, byViewer: true);
+            h.Record(Film, 31, 6000);
+        }
+        h.Record(Film, 41, 6000); // reads the file
+        double place = h.Get(Film)!.Position;
+        Assert.Equal(3000, place);
+        Assert.False(ResumePlace.GoesToLate(place, 41, found: false)); // the picture does not jump away
+
+        if (ResumePlace.StaysInHistory(place, 41, found: false, resume: true))
+            h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        Assert.Equal(3000, New().Get(Film)!.Position); // the next start goes there
+
+        h.Record(Film, 3010, 6000);
+        Assert.Equal(3010, New().Get(Film)!.Position);
+    }
+
+    [Fact]
+    public void AKeptPlace_IsWhereTheNextStartGoes()
+    {
+        Seed();
+        var h = New();
+        Assert.Null(h.KeptPlace);
+        h.Opened(Film, byViewer: true);
+        Assert.Null(h.KeptPlace);
+        h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        Assert.Equal(3000, h.KeptPlace);
+
+        h.Record(Film, 3010, 6000); // from here on the next start goes to where the viewer is
+        Assert.Null(h.KeptPlace);
+    }
+
+    [Fact]
+    public void AKeptPlace_GoesWhenTheViewerIsInTheFinalStretch()
+    {
+        Seed();
+        var h = New();
+        h.Opened(Film, byViewer: true);
+        h.KeepPlace();
+        h.Record(Film, 0, 6000); // back at the start, which is not the end
+        Assert.Equal(3000, h.KeptPlace);
+
+        h.Record(Film, 0, 6000, atEnd: true);
+        Assert.Null(h.KeptPlace);
+        Assert.Equal((0, false), (New().Get(Film)!.Position, New().Get(Film)!.Finished));
+    }
+
+    [Fact]
+    public void AKeptPlace_StaysWhileTheFilmWaitsForTheMusic()
+    {
+        Seed();
+        var h = New();
+        h.Opened(Film, byViewer: true);
+        h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        h.Opened(Other, byViewer: true); // the film is parked
+        Assert.Null(h.KeptPlace);
+        h.Record(Other, 20, 6000);
+        h.Opened(Film, byViewer: true, again: true); // and comes back
+        h.Record(Film, 61, 6000);
+
+        var saved = New();
+        Assert.Equal((3000, 20), (saved.Get(Film)!.Position, saved.Get(Other)!.Position));
+    }
+
+    [Fact]
     public void AnOldNameWithParentSteps_InAFileThatIsReadLate_IsStillTheSameFilm()
     {
         const string small = "https://www.youtube.com/watch?v=abcdefghijk", large = "https://www.youtube.com/watch?v=ABCDEFGHIJK";
@@ -260,6 +334,31 @@ public sealed class HistorySafetyTests : IDisposable
         ViewerFile.KeepCopy(JsonPath, 5);
         Assert.Equal(new[] { "first", "second", "third" }, Copies().Select(File.ReadAllText));
         Assert.EndsWith(".unreadable-5-2", Copies()[2]);
+    }
+
+    [Fact]
+    public void TenCopiesOfDamagedFiles_AreEnough_AndTheLargestIsOneOfThem()
+    {
+        const string whole = "all the films the viewer has seen, and the places in them";
+        foreach (string name in Enumerable.Range(0, 12).Select(number => $"10-{number}").Append("mine"))
+            File.WriteAllText($"{JsonPath}.unreadable-{name}", name);
+        File.WriteAllText($"{JsonPath}.unreadable-9", whole);
+        File.WriteAllText(JsonPath, "damaged");
+        ViewerFile.KeepCopy(JsonPath, 11);
+        string[] left = Copies().Select(File.ReadAllText).ToArray();
+        Assert.Equal(11, left.Length); // ten, and one with a name of the viewer's own
+        Assert.Contains("damaged", left);
+        Assert.Contains("mine", left);
+        Assert.Contains(whole, left);
+        Assert.DoesNotContain("10-3", left);
+        Assert.Contains("10-4", left);
+
+        // The clock was ahead when the others were made. The new copy still stays.
+        File.WriteAllText(JsonPath, "damaged again");
+        ViewerFile.KeepCopy(JsonPath, 1);
+        Assert.Contains("damaged again", Copies().Select(File.ReadAllText));
+        Assert.Contains(whole, Copies().Select(File.ReadAllText));
+        Assert.Equal(11, Copies().Length);
     }
 
     [Fact]

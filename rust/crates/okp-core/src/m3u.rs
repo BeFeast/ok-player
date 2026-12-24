@@ -4,15 +4,6 @@ use std::path::{Path, PathBuf};
 
 use crate::playlist::PlaylistItem;
 
-pub fn write<'a>(paths: impl IntoIterator<Item = &'a str>) -> String {
-    let mut text = String::from("#EXTM3U\n");
-    for path in paths {
-        text.push_str(path);
-        text.push('\n');
-    }
-    text
-}
-
 pub fn parse(text: &str, base_dir: Option<&Path>) -> Vec<String> {
     text.split('\n')
         .filter_map(|raw| parse_line(raw, base_dir))
@@ -193,13 +184,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_emits_header_then_one_path_per_line() {
-        let text = write([r"C:\v\a.mkv", r"C:\v\b.mkv"]);
-
-        assert_eq!(text, "#EXTM3U\nC:\\v\\a.mkv\nC:\\v\\b.mkv\n");
-    }
-
-    #[test]
     fn parse_keeps_order_skips_directives_and_blanks() {
         let text = "#EXTM3U\n#EXTINF:123,Title\n\n  C:\\v\\b.mkv  \nC:\\v\\a.mkv\n";
         let entries = parse(text, None);
@@ -230,7 +214,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let paths = [r"C:\v\1.mkv", r"C:\v\2.mkv", r"C:\v\3.mkv"];
-        let back = parse(&write(paths), None);
+        let back = parse(&format!("#EXTM3U\n{}\n", paths.join("\n")), None);
 
         assert_eq!(back, paths);
     }

@@ -1502,11 +1502,6 @@ impl UpdateLifecycle {
         self.packaged_suite = suite;
     }
 
-    /// The channel this build was packaged for, when the shell could establish it.
-    pub fn packaged_suite(&self) -> Option<&str> {
-        self.packaged_suite.as_deref()
-    }
-
     pub const fn state(&self) -> &UpdateState {
         &self.state
     }

@@ -13,7 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use futures_lite::StreamExt;
-use gtk::prelude::FileExt;
+
+use crate::mpris::local_file_uri;
 
 /// The interface the exact reveal calls, and the bus name that owns it.
 const FILE_MANAGER: &str = "org.freedesktop.FileManager1";
@@ -204,14 +205,6 @@ impl DesktopFileRevealLauncher {
     }
 }
 
-/// Percent-encoded `file://` URI for a local path.
-///
-/// Paths with spaces, non-ASCII characters, or non-UTF-8 bytes are routine on Linux, and every
-/// launcher below hands the location to another process as a URI.
-pub(crate) fn file_uri(path: &Path) -> String {
-    gtk::gio::File::for_path(path).uri().to_string()
-}
-
 /// Opens `path` for the portal without ever blocking on a peer.
 ///
 /// The reveal target is whatever the user pointed the player at. A FIFO or a device node opened
@@ -319,7 +312,7 @@ async fn portal_open_directory(connection: &zbus::Connection, file: &File) -> Re
 
 impl FileRevealLauncher for DesktopFileRevealLauncher {
     fn reveal_exact(&self, path: &Path) -> Result<(), String> {
-        zbus::block_on(self.show_items(file_uri(path)))
+        zbus::block_on(self.show_items(local_file_uri(path)))
     }
 
     fn reveal_via_portal(&self, path: &Path) -> Result<(), String> {
@@ -334,7 +327,7 @@ impl FileRevealLauncher for DesktopFileRevealLauncher {
     }
 
     fn open_folder(&self, path: &Path) -> Result<(), String> {
-        let uri = file_uri(path);
+        let uri = local_file_uri(path);
         gtk::gio::AppInfo::launch_default_for_uri(uri.as_str(), None::<&gtk::gio::AppLaunchContext>)
             .map_err(|error| error.to_string())
     }
@@ -738,6 +731,7 @@ pub(crate) mod test_bus {
 mod tests {
     use super::test_bus::*;
     use super::*;
+    use gtk::prelude::FileExt;
     use std::cell::RefCell;
     use std::ffi::OsString;
     use std::fs;
@@ -1169,7 +1163,7 @@ mod tests {
 
     #[test]
     fn launcher_uris_percent_encode_spaces_and_non_ascii_paths() {
-        let uri = file_uri(Path::new("/screens/OK Player/кадр 01.png"));
+        let uri = local_file_uri(Path::new("/screens/OK Player/кадр 01.png"));
 
         assert!(
             uri.starts_with("file:///screens/OK%20Player/"),
@@ -1185,7 +1179,7 @@ mod tests {
 
     #[test]
     fn launcher_uris_escape_reserved_characters_in_file_names() {
-        let uri = file_uri(Path::new("/screens/a#b?c/frame&1.png"));
+        let uri = local_file_uri(Path::new("/screens/a#b?c/frame&1.png"));
 
         assert!(!uri.contains('#'), "unexpected fragment marker: {uri}");
         assert!(!uri.contains('?'), "unexpected query marker: {uri}");
