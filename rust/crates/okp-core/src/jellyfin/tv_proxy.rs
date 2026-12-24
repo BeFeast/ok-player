@@ -278,15 +278,25 @@ impl Routes {
                 // same bandwidth. A screen without HDR asks for that one from the start.
                 lines.next();
                 continue;
-            } else if let Some((before, rest)) = line.split_once(",SUPPLEMENTAL-CODECS=\"") {
+            } else if line.starts_with("#EXT-X-STREAM-INF:") {
                 // The base layer is played, so the Dolby Vision label has nothing to match.
-                let (_, after) = rest.split_once('"').ok_or(Failure::InvalidReply)?;
-                result.push_str(before);
-                result.push_str(after);
-            } else if !line.starts_with("#EXT") || line.starts_with("#EXT-X-IMAGE-STREAM-INF:") {
-                // Jellyfin advertises optional Trickplay thumbnails in the
-                // master. They have their own authenticated playlist outside
-                // the video routes. Omit it without granting access to it.
+                // The subtitles that the other label names are left out below.
+                let line = without(line, "SUPPLEMENTAL-CODECS")?;
+                let line = without(&line, "SUBTITLES")?;
+                if line.contains("URI=") {
+                    return Err(Failure::InvalidReply);
+                }
+                result.push_str(&line);
+            } else if !line.starts_with("#EXT")
+                || line.starts_with("#EXT-X-IMAGE-STREAM-INF:")
+                || line
+                    .strip_prefix("#EXT-X-MEDIA:")
+                    .is_some_and(|media| media.split(',').any(|part| part == "TYPE=SUBTITLES"))
+            {
+                // Jellyfin advertises optional Trickplay thumbnails and text
+                // subtitles in the master. They have their own authenticated
+                // playlists outside the video routes. Omit them without
+                // granting access to them.
                 continue;
             } else if let Some((before, attr)) = line.split_once("URI=\"") {
                 let (uri, after) = attr.split_once('"').ok_or(Failure::InvalidReply)?;
@@ -311,6 +321,24 @@ impl Routes {
         }
         Ok(result)
     }
+}
+
+/// The tag without one quoted attribute.
+fn without(line: &str, name: &str) -> Result<String, Failure> {
+    let label = format!("{name}=\"");
+    let Some((before, rest)) = line
+        .split_once(&format!(",{label}"))
+        .or_else(|| line.split_once(&format!(":{label}")))
+    else {
+        return Ok(line.to_owned());
+    };
+    let (_, after) = rest.split_once('"').ok_or(Failure::InvalidReply)?;
+    // The first attribute of the tag leaves its colon behind and takes its comma along.
+    Ok(if line[before.len()..].starts_with(':') {
+        format!("{before}:{}", after.strip_prefix(',').unwrap_or(after))
+    } else {
+        format!("{before}{after}")
+    })
 }
 
 /// The segment playback starts in, asked for ahead of AVPlayer.
@@ -672,6 +700,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_film_with_text_subtitles_plays_without_them() {
+        let id = Uuid::new_v4();
+        let (sent, received) = mpsc::channel();
+        let proxy = Proxy::start(
+            ORIGIN,
+            id,
+            &format!("/Videos/{id}/master.m3u8"),
+            0.0,
+            move |path, _| {
+                sent.send(path.to_owned()).unwrap();
+                let data = if path.ends_with("master.m3u8") {
+                    concat!(
+                        "#EXTM3U\n",
+                        "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",DEFAULT=YES,",
+                        "FORCED=NO,AUTOSELECT=YES,LANGUAGE=\"eng\",",
+                        "URI=\"film/Subtitles/2/subtitles.m3u8?SegmentLength=30&ApiKey=secret\"\n",
+                        "#EXT-X-STREAM-INF:BANDWIDTH=800000,SUPPLEMENTAL-CODECS=\"dvh1.08.06/db1p\",",
+                        "RESOLUTION=1920x800,SUBTITLES=\"subs\",FRAME-RATE=24\n",
+                        "main.m3u8?MediaSourceId=film\n",
+                        "#EXT-X-STREAM-INF:SUBTITLES=\"subs\",BANDWIDTH=400000\n",
+                        "main.m3u8?MediaSourceId=small\n",
+                    )
+                } else {
+                    "#EXTM3U\n#EXTINF:4,\nhls1/main/0.ts\n#EXT-X-ENDLIST\n"
+                };
+                Ok(Response::new(ureq::Body::builder().data(data)))
+            },
+            || {},
+        )
+        .unwrap();
+        let url = proxy.url().parse::<Uri>().unwrap();
+        let master = load(&url, url.path(), "");
+        assert!(master.starts_with("HTTP/1.1 200"), "{master}");
+        let tags: Vec<_> = master.lines().filter(|l| l.starts_with("#EXT-X")).collect();
+        assert_eq!(
+            tags,
+            [
+                "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1920x800,FRAME-RATE=24",
+                "#EXT-X-STREAM-INF:BANDWIDTH=400000",
+            ]
+        );
+        assert!(!master.contains("secret"));
+        assert!(load(&url, master.lines().last().unwrap(), "").contains(".ts\n#EXT-X-ENDLIST"));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [
+                format!("/Videos/{id}/master.m3u8"),
+                format!("/Videos/{id}/main.m3u8?MediaSourceId=small"),
+            ]
+        );
+    }
+
     /// What Jellyfin 12.4 answers for a copied HDR film.
     fn film(path: &str) -> &'static str {
         if path.contains("master.m3u8") {
@@ -813,6 +894,8 @@ mod tests {
                     .rewrite(&format!("#EXTM3U\n#EXT-X-MAP:URI=\"{path}\"\n"))
                     .is_err()
             );
+            let sound = format!("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"{path}\"\n");
+            assert!(routes.rewrite(&sound).is_err());
         }
         let other = Uuid::new_v4();
         assert!(
