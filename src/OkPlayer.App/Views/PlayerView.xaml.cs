@@ -147,6 +147,8 @@ public sealed partial class PlayerView : UserControl
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
+        _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
+            () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         _posters = NewPosters();
@@ -653,6 +655,7 @@ public sealed partial class PlayerView : UserControl
             if (Vm.HasMedia) // else it is the playhead of the previous file
             {
                 _jellyfin?.Observe(Vm.Position, Vm.Duration, !Vm.IsPaused);
+                ObserveReturnedTitle();
                 if (_currentPath is { } path)
                     _posters.Observe(path, Vm.Position, Vm.Duration);
             }
@@ -1391,14 +1394,17 @@ public sealed partial class PlayerView : UserControl
     /// media. Surfaced on the OSC overflow menu, the right-click menu, and the X key.</summary>
     private void CloseFile()
     {
+        bool waits = _queueReturn.Front is not null; // nothing is loaded, but its queue is there to be closed
         _queueResume.Cancel();
         Choose(); // also when nothing is open yet: a playlist may still be on its way
-        if (!Vm.HasMedia)
+        if (!Vm.HasMedia && !waits)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
         }
         Unload();
+        if (waits)
+            ApplyMediaPresence(); // nothing was loaded, so nothing else says that it is gone
     }
 
     /// <summary>The part of <see cref="CloseFile"/> after the viewer's choice. By itself it leaves a playlist that is
@@ -1652,10 +1658,11 @@ public sealed partial class PlayerView : UserControl
     {
         _history.Private = PrivateModeToggle.IsChecked;
         _posters.PrivateChanged();
-        _queueResume.PrivateChanged(_history.Private);
+        _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
-        _lanes.Withhold();
+        if (!_queueReturn.Waits(_lanes.Parked?.Source)) // nothing of that one was played
+            _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
         if (_history.Private)
@@ -3063,7 +3070,7 @@ public sealed partial class PlayerView : UserControl
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
-            !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath))
+            (_queueReturn.Front?.Row == path || !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath)))
         {
             PlayFromPlaylist(path, keepPage: false);
         }

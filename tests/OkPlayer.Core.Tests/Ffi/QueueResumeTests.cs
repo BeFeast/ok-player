@@ -245,6 +245,57 @@ public sealed class QueueResumeTests : IDisposable
         Assert.True(Saved);
     }
 
+    private string Waiting => Path.Combine(_profile, "queue-resume-jellyfin.json");
+
+    /// <summary>The player was closed in a Jellyfin title between two files.</summary>
+    private void LeaveInJellyfin() => File.WriteAllText(Waiting, $$$"""
+        {"version":3,"index":1,"position":77.5,"playback":{"repeat":"off","auto_advance":true,"order":[]},"paths":[
+          {{{System.Text.Json.JsonSerializer.Serialize(_files[0])}}},
+          {"jellyfin":{"profile":"{{{new string('a', 64)}}}","item":"6f9619ff-8b86-4011-b42d-00c04fc964ff","edition":"e1"}},
+          {{{System.Text.Json.JsonSerializer.Serialize(_files[2])}}}]}
+        """);
+
+    [Fact]
+    public void A_queue_that_stopped_in_a_Jellyfin_title_waits_and_starts_where_it_was()
+    {
+        LeaveInJellyfin();
+        using var player = Start();
+        var back = Taken(player)!;
+        Assert.Equal((true, 77.5, 1), (back.Waits, back.Position, back.Playlist.CurrentIndex));
+        string row = back.Playlist.Current!;
+        Assert.True(OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(row));
+
+        Assert.Empty(player.JellyfinRows(back.Playlist, new string('b', 64), []));
+        var asked = Assert.IsType<PlaylistSource.Jellyfin>(
+            Assert.Single(player.JellyfinRows(back.Playlist, new string('a', 64), [])));
+        Assert.Equal((new string('a', 64), Guid.Parse("6f9619ff-8b86-4011-b42d-00c04fc964ff"), "e1"),
+            (asked.Profile, asked.Item, asked.Edition));
+        const string stream = "okpjellyfin://1/Jellyfin.mkv";
+        var answer = player.Answered([stream], back.Playlist)!;
+        Assert.Equal(new QueueRowChange(row, stream), Assert.Single(answer.Rows));
+        Assert.Equal(77.5, answer.Start);
+    }
+
+    [Fact]
+    public void A_queue_that_still_waits_is_kept_again_also_over_a_private_session()
+    {
+        LeaveInJellyfin();
+        var player = Start();
+        var list = Taken(player)!.Playlist;
+        player.PrivateChanged(true, list);
+        Assert.True(File.Exists(Waiting));
+        player.PrivateChanged(false, list);
+        Quit(player, new FrontQueue(list, null, null, AutoAdvance: true));
+
+        player = Start();
+        var back = Taken(player)!;
+        Assert.Equal((true, 77.5), (back.Waits, back.Position));
+        player.HistoryRemoved([_files[0]], back.Playlist);
+        Assert.False(File.Exists(Waiting));
+        Quit(player, new FrontQueue(back.Playlist, null, null, AutoAdvance: true));
+        Assert.False(File.Exists(Waiting));
+    }
+
     [Fact]
     public void A_write_that_takes_longer_than_the_limit_leaves_nothing()
     {

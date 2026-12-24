@@ -759,6 +759,30 @@
                 </Button>
             </Grid>
         </Border>
+        <!-- the Jellyfin title the last start was closed in, until it opens -->
+        <Border x:Name="WaitingBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
+                BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="10" MinHeight="34">
+                <FontIcon Grid.Column="0" Glyph="&#xE714;" FontSize="15" Margin="9,0" VerticalAlignment="Center"
+                          Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Text="You stopped in a Jellyfin title" FontSize="13" FontWeight="Medium" MaxLines="1"
+                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    <TextBlock x:Name="WaitingReason" FontSize="12" TextWrapping="Wrap"
+                               AutomationProperties.LiveSetting="Polite"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+                <TextBlock x:Name="WaitingTime" Grid.Column="2" FontSize="12" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Button x:Name="WaitingUpNextButton" Grid.Column="3" Click="OnChaptersClick" CornerRadius="7" Padding="14,7">
+                    <TextBlock Text="Up Next" FontSize="12.5" FontWeight="SemiBold" />
+                </Button>
+                <Button Grid.Column="4" Click="OnWaitingRetryClick" CornerRadius="7" Padding="14,7">
+                    <TextBlock Text="Retry" FontSize="12.5" FontWeight="SemiBold" />
+                </Button>
+            </Grid>
+        </Border>
         <Border x:Name="ActiveVideoBar" Visibility="Collapsed" HorizontalAlignment="Center"
                 MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
                 BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" AutomationProperties.Name="Now playing">

@@ -18,6 +18,8 @@ public sealed partial class PlayerView
     /// <param name="evenAtTheEnd">Also when it has played to its end.</param>
     private ParkedLane? FrontLane(bool evenAtTheEnd = false)
     {
+        if (_queueReturn.Front is { } waiting)
+            return WaitingLane(waiting);
         if (!MediaActive || _currentPath is not { } path)
             return null;
         bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
@@ -78,6 +80,11 @@ public sealed partial class PlayerView
         if (_jellyfinQueue.Opening == source)
             return; // on its way
         int chosen = Choose();
+        if (_queueReturn.Waits(source))
+        {
+            BringBackWaiting(parked, source);
+            return;
+        }
         bool Superseded() => _viewUnloaded || chosen != _opens.Choice || _lanes.Parked != parked;
 
         JellyfinPlayback? playback = null;
@@ -181,14 +188,15 @@ public sealed partial class PlayerView
     }
 
     /// <summary>The way back, on Home, in History and in both menus.</summary>
-    /// <returns>Whether the bar is shown.</returns>
+    /// <returns>Whether a bar is shown.</returns>
     private bool ShowParked(bool onPage)
     {
+        bool waits = ShowWaitingBar(onPage);
         ParkedLane? parked = _lanes.Parked;
         ReturnMenuItem.Visibility = ReturnMoreItem.Visibility = VisIf(parked is not null);
         ParkedBar.Visibility = VisIf(onPage && parked is not null);
         if (parked is null)
-            return false;
+            return waits;
         string label = MediaLanes.ReturnLabel(parked.Lane);
         ReturnMenuItem.Text = ReturnMoreItem.Text = ParkedButtonText.Text = label;
         ParkedTitle.Text = parked.Title;

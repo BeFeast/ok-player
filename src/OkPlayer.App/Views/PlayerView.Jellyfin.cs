@@ -47,7 +47,10 @@ public sealed partial class PlayerView
         new JellyfinSessionFile(AppFolder(Environment.SpecialFolder.LocalApplicationData)),
         () => _history.Private, Log.Step,
         new JellyfinHistoryPlace( // next to history.json
-            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays));
+            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
+    {
+        PlaylistInUse = () => _queueReturn.InUse,
+    };
 
     private static string AppFolder(Environment.SpecialFolder folder) =>
         Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");
@@ -90,6 +93,13 @@ public sealed partial class PlayerView
     {
         if (_jellyfinQueue.Opening == location)
             return; // on its way
+        if (_queueReturn.Knows(location))
+        {
+            if (!keepPage)
+                Choose();
+            _queueReturn.Open(location, keepPage);
+            return;
+        }
         string title = UpNext.TitleOf(location);
         int chosen = keepPage ? _opens.Choice : Choose(), open = _openGeneration;
         ShowToast($"Opening \u201C{title}\u201D\u2026");
