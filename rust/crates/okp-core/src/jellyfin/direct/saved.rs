@@ -254,6 +254,13 @@ fn resolve<'a>(row: Option<&'a Value>, edition: &str) -> Result<Option<Match<'a>
     let mut selected = None;
     for source in versions {
         let id = field(source, "Id")?;
+        if is_disc(source) {
+            if id == edition {
+                return Err(Failure::DiscImage);
+            }
+            // A disc folder may come without a container.
+            continue;
+        }
         field(source, "Protocol")?;
         let container = field(source, "Container")?;
         if !valid_media_source_id(id) {
@@ -350,8 +357,17 @@ impl Playlists {
             streams: Vec::new(),
         };
         let mut artwork = HashMap::new();
+        let mut discs = 0;
         for (item, edition) in pins {
-            let (title, music, suffix, state) = match resolve(rows.get(&item), edition)? {
+            let found = match resolve(rows.get(&item), edition) {
+                // Automatic advance skips a disc; the other rows still play.
+                Err(Failure::DiscImage) => {
+                    discs += 1;
+                    None
+                }
+                other => other?,
+            };
+            let (title, music, suffix, state) = match found {
                 Some(m) => (m.title, m.music, m.suffix, State::Ready),
                 None => ("", false, "Unavailable".to_owned(), State::Unavailable),
             };
@@ -374,6 +390,9 @@ impl Playlists {
             };
             registry().insert(location.clone(), ticket);
             batch.streams.push(location);
+        }
+        if discs == sources.len() {
+            return Err(Failure::DiscImage);
         }
         let reply = json!({"playlistBatch":batch.id,"playlistStreams":batch.streams});
         self.staged = Some(batch);

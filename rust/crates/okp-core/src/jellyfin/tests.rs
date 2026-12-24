@@ -2,6 +2,7 @@ mod audio;
 mod block_cache;
 mod clip;
 mod credential;
+mod disc;
 mod discover;
 mod focus;
 mod identity;
