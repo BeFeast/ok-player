@@ -567,6 +567,23 @@ mod tests {
     }
 
     #[test]
+    fn an_album_that_waited_through_a_private_session_does_not_come_back() {
+        let (dir, mut state, _items) = state_with_album(&["A.wav", "B.wav"]);
+        let film = PlaylistItem::Local(dir.path().join("Film.mp4"));
+        note_external_open(&mut state, &film);
+        let comes_back = |state: &PlayerState| {
+            let parked = state.lanes.parked().expect("the album is parked");
+            parked.queue.for_next_start().is_some()
+        };
+        assert!(comes_back(&state));
+
+        crate::playback::set_private_session(&mut state, true);
+        assert!(!comes_back(&state));
+        crate::playback::set_private_session(&mut state, false);
+        assert!(!comes_back(&state));
+    }
+
+    #[test]
     fn sign_out_keeps_local_tail_of_a_parked_remote_album() {
         let (_dir, mut state, items) = state_with_album(&["A.wav", "B.wav"]);
         let remote = PlaylistItem::Url("okpjellyfin://example/Music.audio".into());

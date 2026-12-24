@@ -98,6 +98,49 @@ mod tests {
         }
     }
 
+    /// The answer to `action` for `folder`, as a shell gets it.
+    fn ask(catalog: *const OkpLocalCatalog, action: &str, folder: &Path) -> serde_json::Value {
+        let request = serde_json::json!({"action": action, "path": folder});
+        let request = CString::new(request.to_string()).unwrap();
+        unsafe {
+            let reply = okp_local_catalog_request(catalog, request.as_ptr());
+            let answer = serde_json::from_slice(CStr::from_ptr(reply).to_bytes()).unwrap();
+            crate::okp_string_free(reply);
+            answer
+        }
+    }
+
+    #[test]
+    fn folders_are_kept_outside_a_private_session_and_left_alone_in_one() {
+        let root = tempfile::tempdir().unwrap();
+        let [profile, films, secret] = ["profile", "films", "secret"].map(|name| {
+            let folder = root.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            folder.canonicalize().unwrap()
+        });
+        let profile = CString::new(profile.to_str().unwrap()).unwrap();
+        let kept = |answer: &serde_json::Value| answer["folders"].as_array().map(Vec::len);
+        unsafe {
+            let catalog = okp_local_catalog_new(profile.as_ptr());
+            assert!(ask(catalog, "choose", &films)["error"].is_string());
+            okp_local_catalog_set_private(catalog, false);
+            assert_eq!(kept(&ask(catalog, "choose", &films)), Some(1));
+
+            okp_local_catalog_set_private(catalog, true);
+            assert!(ask(catalog, "choose", &secret)["error"].is_string());
+            assert!(ask(catalog, "forget", &films)["error"].is_string());
+            okp_local_catalog_free(catalog);
+
+            // The next start.
+            let catalog = okp_local_catalog_new(profile.as_ptr());
+            okp_local_catalog_set_private(catalog, false);
+            let after = ask(catalog, "forget", &secret);
+            assert_eq!(kept(&after), Some(1), "{after}");
+            assert_eq!(after["folders"][0]["path"], serde_json::json!(films));
+            okp_local_catalog_free(catalog);
+        }
+    }
+
     #[test]
     fn folder_access_requires_an_explicit_profile_and_handle() {
         unsafe {
