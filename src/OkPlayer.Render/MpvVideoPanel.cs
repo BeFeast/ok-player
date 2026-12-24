@@ -300,9 +300,6 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
         if (!_disposed) _mpv?.Loadfile(pathOrUrl);
     }
 
-    public void Play() => _mpv?.SetProperty("pause", false);
-    public void Pause() => _mpv?.SetProperty("pause", true);
-
     /// <summary>Take a screenshot to the screenshot directory. <paramref name="includeSubtitles"/> uses mpv's
     /// "subtitles" mode (decoded frame + rendered subtitles) instead of the bare "video" frame. Fire-and-forget:
     /// the async command runs while the render loop keeps driving the pipeline (a paused/yielded render with
