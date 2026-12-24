@@ -520,6 +520,14 @@ fn build(
         .modal(false)
         .resizable(false)
         .build();
+    // Before 4.18, GTK leaves a window destroyed with its parent pointing at that parent. A
+    // running request keeps this window longer, and freeing it then reads the freed parent.
+    let orphan = window.downgrade();
+    parent.connect_destroy(move |_| {
+        if let Some(window) = orphan.upgrade() {
+            window.set_transient_for(gtk::Window::NONE);
+        }
+    });
     window_frame::command(&window);
     window.add_css_class("okp-clip-export-dialog");
 
@@ -1051,6 +1059,27 @@ mod tests {
             dialog.window.close();
             assert!(state.borrow().scribe_send.dialogs.is_empty());
             parent.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_window_kept_by_a_request_lets_go_of_the_closed_player() {
+        on_gtk_thread(|| {
+            let parent = gtk::ApplicationWindow::builder().build();
+            let state = playing("https://youtu.be/dQw4w9WgXcQ");
+            let dialog = open_window(&parent, &state, "", Box::new(|_, _, _| Err("unused")));
+            assert!(dialog.window.transient_for().is_some());
+
+            // Looked at while the parent is still valid: later the pointer may dangle.
+            let released = Rc::new(Cell::new(None));
+            let (seen, window) = (Rc::clone(&released), dialog.window.clone());
+            parent.connect_destroy(move |_| seen.set(Some(window.transient_for().is_none())));
+            let gone = parent.downgrade();
+            parent.destroy();
+            drop(parent);
+            assert!(gone.upgrade().is_none(), "the player window is freed");
+            assert_eq!(released.get(), Some(true));
         });
     }
 
