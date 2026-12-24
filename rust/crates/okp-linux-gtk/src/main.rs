@@ -2206,6 +2206,8 @@ struct StatusToast {
     reveal_path: Rc<RefCell<Option<PathBuf>>>,
     reveal_jobs: Rc<FileRevealJobs>,
     hide_source: Rc<RefCell<Option<glib::SourceId>>>,
+    /// The viewer moved the keyboard focus to the path.
+    reached_by_key: Rc<Cell<bool>>,
 }
 
 impl StatusToast {
@@ -2298,6 +2300,19 @@ impl StatusToast {
         });
         thumbnail.add_controller(thumbnail_click);
 
+        // GTK also moves the focus here by itself when the control that had it goes away, as
+        // the button that leaves the mini player does. Only the keyboard makes the focus
+        // visible, and GTK hides its ring again after a few seconds.
+        let reached_by_key = Rc::new(Cell::new(false));
+        let reached = Rc::clone(&reached_by_key);
+        path_button.connect_state_flags_changed(move |button, _| {
+            let state = button.state_flags();
+            reached.set(
+                state.contains(gtk::StateFlags::FOCUSED)
+                    && (reached.get() || state.contains(gtk::StateFlags::FOCUS_VISIBLE)),
+            );
+        });
+
         Self {
             revealer,
             thumbnail,
@@ -2307,6 +2322,7 @@ impl StatusToast {
             reveal_path,
             reveal_jobs,
             hide_source: Rc::new(RefCell::new(None)),
+            reached_by_key,
         }
     }
 
@@ -2405,6 +2421,7 @@ impl StatusToast {
         let reveal_path = Rc::clone(&self.reveal_path);
         let reveal_jobs = Rc::clone(&self.reveal_jobs);
         let hide_source = Rc::clone(&self.hide_source);
+        let reached_by_key = Rc::clone(&self.reached_by_key);
         let pointer_at_show = Self::pointer_position(&self.revealer);
         let mut leaves_at = Instant::now() + dwell;
         let check = if interactive { TOAST_HOLD_CHECK } else { dwell };
@@ -2418,7 +2435,7 @@ impl StatusToast {
             }
             if interactive {
                 let now = Instant::now();
-                if Self::is_held(&revealer, pointer_at_show) {
+                if reached_by_key.get() || Self::is_under_pointer(&revealer, pointer_at_show) {
                     leaves_at = leaves_at.max(now + TOAST_DWELL);
                 }
                 if now < leaves_at {
@@ -2436,13 +2453,11 @@ impl StatusToast {
         self.hide_source.borrow_mut().replace(source_id);
     }
 
-    /// Whether the viewer is at the toast: the keyboard focus is in it, or the pointer came to
-    /// it. A pointer that rests where the toast appeared must not keep it over the film.
-    fn is_held(revealer: &gtk::Revealer, pointer_at_show: Option<(f64, f64)>) -> bool {
-        let state = revealer.state_flags();
-        state.contains(gtk::StateFlags::FOCUS_WITHIN)
-            || (state.contains(gtk::StateFlags::PRELIGHT)
-                && Self::pointer_position(revealer) != pointer_at_show)
+    /// Whether the pointer came to the toast. One that rests where the toast appeared must not
+    /// keep it over the film.
+    fn is_under_pointer(revealer: &gtk::Revealer, pointer_at_show: Option<(f64, f64)>) -> bool {
+        revealer.state_flags().contains(gtk::StateFlags::PRELIGHT)
+            && Self::pointer_position(revealer) != pointer_at_show
     }
 
     fn pointer_position(revealer: &gtk::Revealer) -> Option<(f64, f64)> {
@@ -3167,6 +3182,8 @@ mod toast_hold_tests {
         on_gtk_thread(|| {
             let (window, elsewhere, toast) = saved_screenshot();
             assert!(toast.path_button.grab_focus());
+            // As GTK does once the key that moved the focus is let go.
+            window.set_focus_visible(true);
             wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
             assert!(
                 toast.revealer.reveals_child(),
@@ -3174,6 +3191,28 @@ mod toast_hold_tests {
             );
             assert!(elsewhere.grab_focus());
             leaves_a_moment_later(&toast);
+            window.destroy();
+        });
+    }
+
+    /// Leaving the mini player hides the button the viewer pressed, which had the focus.
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_focus_that_gtk_hands_to_the_toast_does_not_hold_it() {
+        on_gtk_thread(|| {
+            let (window, elsewhere, toast) = saved_screenshot();
+            assert!(elsewhere.grab_focus());
+            elsewhere.set_visible(false);
+            settle_main_loop(20);
+            assert!(
+                toast.path_button.has_focus(),
+                "nothing else takes the focus of a control that goes away"
+            );
+            wait(INTERACTIVE_TOAST_DWELL + Duration::from_secs(1));
+            assert!(
+                !toast.revealer.reveals_child(),
+                "the toast stayed over the film for a focus nobody moved to it"
+            );
             window.destroy();
         });
     }
