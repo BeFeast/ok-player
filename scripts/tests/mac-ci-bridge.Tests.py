@@ -614,6 +614,18 @@ class SpareHelperTests(unittest.TestCase):
         self.assertEqual(diagnosis.kind, "artifact_upload", diagnosis.lines)
         self.assertFalse(any(bridge.HELPER_JOB in line for line in diagnosis.lines))
 
+    def test_helpers_that_still_ask_for_a_mac_do_not_hold_back_the_result(self):
+        # Some were refused, one is asking, and the rest of the list has not had its turn.
+        jobs = settled_jobs("success", helper="cancelled")
+        for number, status in enumerate(("queued", "queued", "waiting", "pending"), start=2):
+            jobs.append({"id": 10 + number, "name": f"{bridge.HELPER_JOB} ({number})", "status": status,
+                         "conclusion": None, "runner_id": 0, "run_attempt": 1, "steps": []})
+        github = SettledGitHub(jobs)
+        passed, report, _, seconds = self.timed(github)
+        self.assertTrue(passed, report)
+        self.assertLessEqual(seconds, 60)
+        self.assertEqual(github.cancelled, [100], "nobody asks for a Mac any more")
+
     def test_a_red_build_job_is_never_green_whatever_the_aggregate_says(self):
         github = SettledGitHub(settled_jobs("success", build="failure"), "completed", "failure")
         self.assertFalse(self.timed(github)[0])
