@@ -24,9 +24,13 @@ public sealed class YouTubePictures : IDisposable
     private CancellationTokenSource _open = new();
     private int _running;
 
-    public YouTubePictures() : this((address, cancellation) => Http.Value.GetByteArrayAsync(address, cancellation)) { }
+    public YouTubePictures() : this(DownloadAsync) { }
 
     internal YouTubePictures(Func<Uri, CancellationToken, Task<byte[]>> download) => _download = download;
+
+    /// <summary>Fetch one file: without cookies, without following a redirect, and with a limit on its size.</summary>
+    internal static Task<byte[]> DownloadAsync(Uri address, CancellationToken cancellation) =>
+        Http.Value.GetByteArrayAsync(address, cancellation);
 
     /// <summary>A picture arrived: its address and the file.</summary>
     public event Action<string, byte[]>? Loaded;

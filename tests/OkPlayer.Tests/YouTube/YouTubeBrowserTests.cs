@@ -222,6 +222,24 @@ public sealed class YouTubeBrowserTests : IDisposable
     }
 
     [Fact]
+    public async Task What_the_player_watched_is_drawn_when_it_matters_and_never_in_private()
+    {
+        await _browser.RefreshAsync();
+        int views = _core.Asked.Count;
+        await _browser.WatchedAsync("a", 50, 100, false);
+        Assert.Equal(views + 1, _core.Asked.Count);
+        _core.OnChange = () => new YouTubeReply(Changed: true);
+        await _browser.WatchedAsync("a", 100, 100, true);
+        Assert.Equal(["progress a 50/100", "progress a 100/100 finished"], _core.Asked.Where(line => line.StartsWith("progress")));
+        Assert.StartsWith("view", _core.Asked.Last());
+        Assert.Empty(_said);
+
+        await _browser.SetPrivateAsync(true);
+        await _browser.WatchedAsync("b", 50, 100, false);
+        Assert.DoesNotContain(_core.Asked, line => line.StartsWith("progress b"));
+    }
+
+    [Fact]
     public async Task Only_a_search_can_become_a_topic()
     {
         await _browser.ToggleTopicAsync();

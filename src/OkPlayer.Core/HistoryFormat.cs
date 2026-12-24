@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Linq;
+using OkPlayer.Core;
 
 namespace OkPlayer.App.Services;
 
@@ -84,6 +85,8 @@ public static class HistoryFormat
     {
         if (string.IsNullOrEmpty(path))
             return string.Empty;
+        if (YouTubeLink.Classify(path, out _) == YouTubeLinkKind.Video)
+            return "YouTube";
         string[] parts = path.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length <= 1)
             return string.Empty; // just a bare filename — no folder to show

@@ -1,0 +1,37 @@
+namespace OkPlayer.Core;
+
+/// <summary>Where the media being opened is to start. It is held until that media is loaded and long enough to go
+/// there, and is given out once. Not thread-safe: the shell uses it on its UI thread only.</summary>
+public sealed class ResumePlace
+{
+    /// <summary>A place somebody named, such as a link or the command line. It is taken as it is and comes before
+    /// <see cref="Remembered"/>.</summary>
+    public double? Exact { get; set; }
+
+    /// <summary>The place in History. It counts only outside the beginning and the end
+    /// (<see cref="HomeLead.IsResumable"/>).</summary>
+    public double? Remembered { get; set; }
+
+    /// <summary>The media goes away, and its place with it.</summary>
+    public void Clear() => Exact = Remembered = null;
+
+    /// <summary>The second to go to now, or null. Ask again whenever an argument changes.</summary>
+    /// <param name="loaded">The media that was opened last is loaded. Before that, a duration can still be the one of
+    /// the media it replaced (#1592).</param>
+    /// <param name="duration">Seconds. A stream can report a smaller number first.</param>
+    public double? Take(bool loaded, string path, double duration)
+    {
+        if (!loaded || !(duration > 0))
+            return null;
+        if (Exact is { } exact)
+        {
+            if (exact > duration)
+                return null; // a later, larger duration may cover it
+            Clear();
+            return Math.Min(exact, Math.Max(0, duration - 0.5)); // not onto the end, which would count as watched
+        }
+        double? remembered = Remembered;
+        Remembered = null;
+        return remembered is { } place && HomeLead.IsResumable(path, place, duration) ? place : null;
+    }
+}

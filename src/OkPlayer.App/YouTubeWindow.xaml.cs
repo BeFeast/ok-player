@@ -60,6 +60,9 @@ public sealed partial class YouTubeWindow : Window
     /// <summary>The viewer picked a video.</summary>
     public event Action<YouTubeCard>? PlayRequested;
 
+    /// <summary>The lists it shows, for the player to say what was watched.</summary>
+    internal YouTubeBrowser Browser => _browser;
+
     /// <param name="directory">Where the viewer's lists are kept.</param>
     public YouTubeWindow(string directory, bool isPrivate)
     {

@@ -214,6 +214,16 @@ public sealed class YouTubeBrowser : IDisposable
         return ChangeAsync(core => core.SetPrefs(prefs));
     }
 
+    /// <summary>The player watched a video up to a place. A failure stays silent: nobody asked for this.</summary>
+    public async Task WatchedAsync(string url, double position, double duration, bool finished)
+    {
+        if (IsPrivate)
+            return;
+        var reply = await AskAsync(() => InOrder(core => core.Progress(url, position, duration, finished)));
+        if (!_disposed && reply is { Changed: true })
+            await RefreshAsync();
+    }
+
     /// <summary>The private session was switched on or off: start over, and let nothing asked before show up.</summary>
     public async Task SetPrivateAsync(bool isPrivate)
     {

@@ -127,6 +127,7 @@ public class HistoryFormatTests
     [InlineData(@"C:\film.mkv", "C:")] // drive-root file: fall back to the drive
     [InlineData("D:/a/b/c/clip.mp4", "b › c")] // forward slashes
     [InlineData("", "")]
+    [InlineData("https://www.youtube.com/watch?v=abcdefghijk", "YouTube")]
     public void FolderLabel_ShowsLastTwoSegments(string path, string expected)
         => Assert.Equal(expected, HistoryFormat.FolderLabel(path));
 }
