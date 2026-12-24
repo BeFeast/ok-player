@@ -3572,7 +3572,7 @@ function Assert-Message([string]$Where, [string]$Title, [string]$Hint, [string]$
 }
 
 $Later = '…'
-# As it is without an account. Nothing is asked for here.
+# As it is without an account. Nothing is asked for here, and the button is not pressed: its window goes to Google.
 Scenario 'youtube-signed-out' {
   $lock = $null
   try {
@@ -3605,15 +3605,6 @@ Scenario 'youtube-signed-out' {
             [Desk]::SetForegroundWindow($Tube) | Out-Null
             Open-Feed 'Subscriptions' $Tube
             Assert-Message $where 'Subscriptions are closed in a private session' 'A private session does not use*' '' $Tube
-          }
-          if ($look.Width -eq 1280) {
-            Step "${where}: Connect YouTube opens the sign-in window" {
-              Switch-Private
-              [Desk]::SetForegroundWindow($Tube) | Out-Null
-              Open-Feed 'Subscriptions' $Tube
-              Press (Find "Connect YouTube$Later" 'Button' $Tube)
-              Close-Window (Wait-Window 'Sign in to YouTube')
-            }
           }
         }
         Stop-Player
