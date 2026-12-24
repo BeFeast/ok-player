@@ -1363,7 +1363,7 @@ impl LibrarySurface {
 
     pub(crate) fn play_home_movie(&self, id: String, resume_at: f64) {
         self.show_toast("Opening from Jellyfin…");
-        self.play_video_with_resume(id, None, resume_at);
+        self.play_video_with_resume(id, resume_at);
     }
 
     /// The session client, which the server for phones browses as well.
@@ -2652,7 +2652,7 @@ impl LibrarySurface {
             let vid = id.clone();
             play_btn.connect_clicked(move |_| {
                 if let Some(me) = me_play.upgrade() {
-                    me.play_video_with_resume(vid.clone(), None, resume_at);
+                    me.play_video_with_resume(vid.clone(), resume_at);
                 }
             });
         }
@@ -2665,7 +2665,7 @@ impl LibrarySurface {
             let vid = id.clone();
             restart_btn.connect_clicked(move |_| {
                 if let Some(me) = me_restart.upgrade() {
-                    me.play_video_with_resume(vid.clone(), None, 0.0);
+                    me.play_video_with_resume(vid.clone(), 0.0);
                 }
             });
             actions.append(&restart_btn);
@@ -2839,7 +2839,7 @@ impl LibrarySurface {
                     let vid = vid_for_chapters.clone();
                     btn.connect_clicked(move |_| {
                         if let Some(me) = me_ch.upgrade() {
-                            me.play_video_with_resume(vid.clone(), None, start);
+                            me.play_video_with_resume(vid.clone(), start);
                         }
                     });
                     ch_box.append(&btn);
@@ -3036,8 +3036,8 @@ impl LibrarySurface {
         win.present();
     }
 
-    fn play_video_with_resume(&self, id: String, version: Option<String>, resume_at: f64) {
-        self.open_video(id, version, VideoStart::Resume(resume_at), None);
+    fn play_video_with_resume(&self, id: String, resume_at: f64) {
+        self.open_video(id, None, VideoStart::Resume(resume_at), None);
     }
 
     fn open_video(

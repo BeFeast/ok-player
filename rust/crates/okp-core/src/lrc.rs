@@ -9,6 +9,8 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::srt::normalize_spaces;
+
 pub mod practice;
 
 /// C# `TimeSpan` bounds. The port keeps times as `f64` seconds but honours the same range guards
@@ -575,10 +577,6 @@ fn match_word_tag(bytes: &[u8], start: usize) -> Option<usize> {
         return Some(seconds_end + 1);
     }
     None
-}
-
-fn normalize_spaces(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn none_if_empty(value: &str) -> Option<String> {

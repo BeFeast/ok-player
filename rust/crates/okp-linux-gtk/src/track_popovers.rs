@@ -1985,7 +1985,7 @@ fn show_subtitle_search_dialog(
         let state = Rc::clone(&state);
         let status_toast = Rc::clone(&status_toast);
         move |query: &str| {
-            clear_subtitle_search_results(&results);
+            clear_box(&results);
             let matches = index.search(query, 8);
             if query.trim().is_empty() {
                 status.set_text("Enter subtitle text");
@@ -2051,12 +2051,6 @@ pub(crate) fn open_subtitle_search_preview(
          2\n00:00:12,250 --> 00:00:14,000\nAnother matching cue",
     ));
     show_subtitle_search_dialog(parent, state, status_toast, index);
-}
-
-fn clear_subtitle_search_results(container: &gtk::Box) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
 }
 
 pub(crate) fn schedule_audio_device_restore(state: &Rc<RefCell<PlayerState>>) {

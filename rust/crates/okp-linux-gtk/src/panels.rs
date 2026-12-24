@@ -497,7 +497,7 @@ pub(crate) fn bookmark_row(
     label_box.append(&title);
     label_box.append(&marker);
 
-    let remove = playlist_action_button("okp-list-remove-symbolic", "Remove bookmark", true);
+    let remove = playlist_action_button("okp-list-remove-symbolic", "Remove bookmark");
     let time = bookmark.time;
     remove.connect_clicked(move |_| {
         remove_bookmark_at(&state, &status_toast, time);
@@ -1126,16 +1126,11 @@ pub(crate) fn playlist_drag_handle() -> gtk::Box {
     handle
 }
 
-pub(crate) fn playlist_action_button(
-    icon_name: &str,
-    tooltip: &str,
-    sensitive: bool,
-) -> gtk::Button {
+pub(crate) fn playlist_action_button(icon_name: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::from_icon_name(icon_name);
     button.add_css_class("okp-up-next-action-button");
     button.set_has_frame(false);
     button.set_tooltip_text(Some(tooltip));
-    button.set_sensitive(sensitive);
     button
 }
 

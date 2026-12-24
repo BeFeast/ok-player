@@ -2642,7 +2642,7 @@ fn replace_box_child(container: &gtk::Box, child: &impl IsA<gtk::Widget>) {
     container.append(child);
 }
 
-fn clear_box(container: &gtk::Box) {
+pub(crate) fn clear_box(container: &gtk::Box) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }

@@ -929,19 +929,8 @@ fn parse_iso8601_utc_seconds(text: &str) -> Option<i64> {
         .parse()
         .ok()?;
 
-    let days = days_from_civil(year, month, day);
+    let days = crate::history_format::days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3_600 + minute * 60 + seconds)
-}
-
-/// Days since 1970-01-01 for a civil date (Howard Hinnant's `days_from_civil`).
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let shifted_month = (i64::from(month) + 9) % 12;
-    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]
