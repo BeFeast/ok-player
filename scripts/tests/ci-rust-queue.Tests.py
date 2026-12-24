@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The build queue path of the required Linux check, run against a stand-in client.
+"""The build queue path of the Linux checks, run against a stand-in client.
 
 Nothing here compiles Rust: build-slot, cargo and the system tools are small scripts.
 """
@@ -33,6 +33,9 @@ fake = pathlib.Path(os.environ["FAKE"])
 task = sys.argv[sys.argv.index("scripts/ci-rust-queue-task.sh") + 1]
 plan = json.loads((fake / "plan.json").read_text())[task]
 (fake / (task + ".call")).write_text(json.dumps([sys.argv[1:], dict(os.environ)]))
+if plan.get("pause"):
+    print("build-slot: PLACED host=gamma slot=6 waited=1s", flush=True)
+    time.sleep(plan["pause"])
 def withdraw(number, frame):
     time.sleep(0.3)
     (fake / (task + ".withdrawn")).write_text("")
@@ -49,6 +52,9 @@ if plan.get("hang"):
     (fake / (task + ".hanging")).write_text("")
     time.sleep(60)
 print(plan.get("log", ""), flush=True)
+if plan.get("stuck"):
+    (fake / (task + ".hanging")).write_text("")
+    time.sleep(60)
 if plan.get("receipt") is not None:
     pathlib.Path(sys.argv[sys.argv.index("--receipt") + 1]).write_text(plan["receipt"])
 sys.exit(plan["exit"])
@@ -290,6 +296,89 @@ class Queue(Bench):
         self.wait_for("*.withdrawn")
 
 
+class Smokes(Bench):
+    """The client for "Linux smokes": three parts, and the container when a machine is missing."""
+
+    TASKS = rust_queue.SMOKES
+    CHECK = "Toast behaviour under a virtual display"
+
+    def setUp(self):
+        super().setUp()
+        self.program("build-slot", CLIENT)
+        smokes = rust_queue.load_smokes()
+        self.parts = {task: [step["name"] for step in part] for task, part in
+                      zip(self.TASKS, smokes.plan(smokes.checks(), len(self.TASKS)))}
+        self.owner, = [task for task, names in self.parts.items() if self.CHECK in names]
+        self.other = next(task for task in self.TASKS if task != self.owner)
+
+    def part(self, task, code=0, **results):
+        """A part that ran to its end; results: {check: word}, None for a check without a line."""
+        words = {name: results.get("results", {}).get(name, "passed") for name in self.parts[task]}
+        plan = played(task, code, "\n".join(f"okp-smoke: {word}\t1\t{name}"
+                                            for name, word in words.items() if word))
+        return {**plan, "log": "build-slot: PLACED host=gamma slot=6 waited=1s\n" + plan["log"]}
+
+    def play(self, wait=300, **changes):
+        """(exit code, whether the queue gave the answer, output); changes by "owner" or "other"."""
+        plan = {task: self.part(task) for task in self.TASKS}
+        plan.update({getattr(self, name): change for name, change in changes.items()})
+        (self.root / "plan.json").write_text(json.dumps(plan))
+        answer = self.root / "github-output"
+        answer.write_text("")
+        starter = self.root / "start.py"
+        starter.write_text(
+            "import importlib.util, sys\n"
+            f"spec = importlib.util.spec_from_file_location('q', {str(SCRIPTS / 'ci-rust-queue.py')!r})\n"
+            "queue = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(queue)\n"
+            f"queue.SMOKES_WAIT_SECONDS = {wait}\nsys.argv = ['q', 'smokes']\nsys.exit(queue.main())\n")
+        result = subprocess.run(
+            [sys.executable, "-B", starter], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=40, env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE": str(self.root),
+                             "GITHUB_OUTPUT": str(answer), "PYTHONPATH": os.pathsep.join(sys.path)})
+        return result.returncode, answer.read_text() == "done=true\n", result.stdout
+
+    def test_every_check_in_some_part_is_green(self):
+        code, answered, output = self.play()
+        self.assertEqual((code, answered), (0, True), output)
+        self.assertEqual(len(self.TASKS), 3)
+
+    def test_a_check_no_part_reports_as_passed_is_never_green(self):
+        for word in (None, "not run"):
+            code, answered, output = self.play(owner=self.part(self.owner, results={self.CHECK: word}))
+            self.assertEqual((code, answered), (75, True), output)
+            self.assertIn(self.CHECK, output.rsplit("::endgroup::", 1)[1])
+
+    def test_a_failed_check_is_red_and_named_whatever_became_of_the_machine(self):
+        ended = self.part(self.owner, 1, results={self.CHECK: "failed"})
+        for plan in (ended, {**ended, "exit": 255, "receipt": None}):
+            code, answered, output = self.play(owner=plan)
+            self.assertEqual((code, answered), (1, True), output)
+            self.assertIn(f"  {self.CHECK}", output.rsplit("::endgroup::", 1)[1])
+
+    def test_a_part_without_a_machine_leaves_the_checks_to_the_container(self):
+        waits = {"log": "build-slot: QUEUED queue=9 waited=15s", "stuck": True, "exit": 0}
+        for plan in (waits, {"exit": 75, "log": "build-slot: STOP"}):
+            running = {**self.part(self.other), "stuck": True}
+            code, answered, output = self.play(wait=1, owner=plan, other=running)
+            self.assertEqual((code, answered), (0, False), output)
+            self.assertIn("run in this container", output)
+        self.assertTrue((self.root / f"{self.other}.withdrawn").exists())
+
+    def test_a_missing_machine_does_not_hide_a_failure(self):
+        failed = self.part(self.other, 1, results={self.parts[self.other][-1]: "failed"})
+        code, answered, output = self.play(wait=1, owner={"exit": 75, "log": ""}, other=failed)
+        self.assertEqual((code, answered), (1, True), output)
+
+    def test_a_machine_that_was_lost_is_infrastructure(self):
+        lost = {"exit": 255, "log": "build-slot: PLACED host=gamma slot=6 waited=1s"}
+        code, answered, output = self.play(wait=1, owner=lost)
+        self.assertEqual((code, answered), (75, True), output)
+
+    def test_a_part_that_works_longer_than_the_wait_is_left_alone(self):
+        code, answered, output = self.play(wait=1, owner={**self.part(self.owner), "pause": 3})
+        self.assertEqual((code, answered), (0, True), output)
+
+
 class Background(Bench):
     """ci-rust-queue-background.sh around a stand-in for ci-rust-queue.py."""
 
@@ -352,7 +441,7 @@ class Background(Bench):
 class Task(Bench):
     """ci-rust-queue-task.sh around stand-ins for the two scripts it calls."""
 
-    def run_task(self, requirements, check, disposable=None, **programs):
+    def run_task(self, requirements, check, disposable=None, task="tests", **programs):
         """disposable: the value of the queue's mark. Programs log to $HOME/installed."""
         scripts = self.root / "scripts"
         scripts.mkdir()
@@ -364,8 +453,9 @@ class Task(Bench):
         shutil.copy(SCRIPTS / "ci-rust-queue-task.sh", scripts)
         self.program("ci-rust-requirements.sh", f"#!/bin/sh\n{requirements}\n", scripts)
         self.program("ci-rust-check.sh", f"#!/bin/sh\n{check}\n", scripts)
+        (scripts / "ci-smokes.py").write_text("import sys\nprint('smokes', sys.argv[1:])\nsys.exit(3)\n")
         return subprocess.run(
-            ["bash", scripts / "ci-rust-queue-task.sh", "tests", rust_queue.DISPOSABLE],
+            ["bash", scripts / "ci-rust-queue-task.sh", task, rust_queue.DISPOSABLE],
             text=True, capture_output=True,
             env={**os.environ, "RUSTUP_TOOLCHAIN": "1.96.1", "DISPLAY": ":0", **mark,
                  "HOME": str(self.root), "PATH": f"{self.bin}:{os.environ['PATH']}"})
@@ -424,6 +514,13 @@ class Task(Bench):
         self.assertEqual(result.returncode, 0)
         self.assertIn("with tests 1.98.1 [] off", result.stdout)
         self.assertTrue(result.stdout.endswith("okp-queue-task: tests finished exit=0\n"))
+
+    def test_a_part_of_the_smokes_goes_to_their_script(self):
+        result = self.run_task("exit 0", "echo compiled", task="smokes-2-of-3")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("smokes ['run', '2', '3']", result.stdout)
+        self.assertNotIn("compiled", result.stdout)
+        self.assertTrue(result.stdout.endswith("okp-queue-task: smokes-2-of-3 finished exit=3\n"))
 
     def test_exit_code_of_the_tests_survives(self):
         result = self.run_task("exit 0", "exit 101")

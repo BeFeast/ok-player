@@ -215,9 +215,12 @@ class Where(unittest.TestCase):
     def test_one_step_gets_the_secrets(self):
         holders = [item for item in STEPS if "secrets.OKP_QUEUE" in str(item)]
         self.assertEqual([item["name"] for item in holders], ["Build queue client"])
+        holders = [item for item in WORKFLOW["jobs"]["smokes"]["steps"] if "secrets.OKP_QUEUE" in str(item)]
+        self.assertEqual([item["name"] for item in holders], ["Build queue client"])
         everything = (ROOT / ".forgejo/workflows/rust.yml").read_text()
-        # Its four lines, and the comparison that says whether there is a key at all.
-        self.assertEqual(everything.count("secrets.OKP_QUEUE"), 5)
+        # Its four lines, and the comparison that says whether there is a key at all, twice.
+        self.assertEqual(everything.count("secrets.OKP_QUEUE"), 10)
+        self.assertEqual(WORKFLOW["jobs"]["smokes"]["env"]["RUST_QUEUE"], JOB["env"]["RUST_QUEUE"])
 
     def names(self, **context):
         return {item["name"] for item in STEPS
