@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{ResolveControl, UrlResolveError, diagnose_resolve_error};
+use super::{ResolveControl, UrlResolveError, diagnose_resolve_error, run_yt_dlp};
 use crate::playback_failure::PlaybackFailureDiagnostic;
 use crate::{media_download, youtube_access};
 
@@ -87,45 +87,9 @@ impl PlaylistPage {
             &self.0,
         ]
         .map(str::to_owned);
-        let raw = run(executable, &args, timeout, control)?;
+        let raw = run_yt_dlp(executable, &args, timeout, control, MAX_METADATA_BYTES)?;
         parse_entries(&raw)
     }
-}
-
-#[cfg(not(windows))]
-fn run(
-    executable: &Path,
-    args: &[String],
-    timeout: Duration,
-    control: &ResolveControl,
-) -> Result<String, UrlResolveError> {
-    super::run_yt_dlp(executable, args, timeout, control, MAX_METADATA_BYTES)
-}
-
-/// The single-file `yt-dlp.exe` unpacks itself into the temporary folder and cleans up
-/// only when it ends by itself. With a folder of its own, a stopped run leaves nothing.
-#[cfg(windows)]
-fn run(
-    executable: &Path,
-    args: &[String],
-    timeout: Duration,
-    control: &ResolveControl,
-) -> Result<String, UrlResolveError> {
-    let temp = tempfile::tempdir().map_err(|error| UrlResolveError::Failed {
-        detail: format!("yt-dlp could not be started: {error}"),
-    })?;
-    let folder = temp.path().as_os_str();
-    let env = [("TEMP", folder), ("TMP", folder)];
-    let result =
-        super::run_yt_dlp_with_env(executable, args, timeout, control, MAX_METADATA_BYTES, &env);
-    // Windows keeps the files of a stopped process until it is really gone.
-    for _ in 0..20 {
-        if std::fs::remove_dir_all(temp.path()).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    result
 }
 
 /// Avoid copying raw extractor errors (potentially including private URLs)
