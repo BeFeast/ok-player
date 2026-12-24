@@ -254,6 +254,19 @@ class Queue(Bench):
         self.assertEqual(labels, {"ci-42-clippy", "ci-42-tests"})
         self.assertEqual(len(folders), 2, "the client writes its own log next to the receipt")
 
+    def test_a_slow_machine_gets_its_time_and_the_answer_comes_before_the_runner_stops_the_job(self):
+        code, output = self.play()
+        self.assertEqual(code, 0, output)
+        for task in ("clippy", "tests"):
+            arguments, _ = json.loads((self.root / f"{task}.call").read_text())
+            minutes = int(arguments[arguments.index("--timeout-minutes") + 1])
+            # Stopped after 30:39 with every test passed and the doc tests still building.
+            self.assertGreaterEqual(minutes, 50)
+            # A task that got its machine at once is stopped by the queue, not by us.
+            self.assertGreater(rust_queue.DEADLINE_SECONDS, minutes * 60 + 120)
+        # One runner stops a job at 60 minutes; the job needs up to 75 s around the queue.
+        self.assertLess(rust_queue.DEADLINE_SECONDS + rust_queue.GRACE + 75, 60 * 60 - 120)
+
     def test_the_public_log_names_no_machine_and_no_other_project(self):
         said = ('build-slot: QUEUED project=ok-player label=ci-42-tests busy=3/15 queue=4 waited=15s '
                 'reason="alpha: reserved; beta: held for pinned other-project-job"\n'

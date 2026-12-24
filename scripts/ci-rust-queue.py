@@ -43,9 +43,11 @@ TASKS = ("clippy", "tests")
 SMOKES = tuple(f"smokes-{part}-of-3" for part in range(1, 4))
 SMOKES_WAIT_SECONDS = 300
 WAIT_MINUTES = 20
-RUN_MINUTES = 30
-# Both together, and still inside the 60 minutes after which some runners stop a job.
-DEADLINE_SECONDS = (WAIT_MINUTES + RUN_MINUTES + 2) * 60
+# A slow machine needed more than 30 minutes for tests that take 10 elsewhere.
+RUN_MINUTES = 50
+# Less than both together: some runners stop a job at 60 minutes, whatever it allows itself,
+# and the job needs a minute before and after this. Then the answer is ours, with its reason.
+DEADLINE_SECONDS = 55 * 60
 GRACE = 15
 INFRASTRUCTURE = 75
 # The queue sets this to 1 on a machine it deletes after the task. Only there may a task
