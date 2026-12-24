@@ -367,10 +367,7 @@ impl State {
         let (row, place) = self.relaunch.page.as_ref()?;
         let list = self.playlist.list();
         let status = self.machine.machine().status();
-        if status.is_active()
-            || status == PlaybackStatus::Opening
-            || list.current() != Some(row)
-        {
+        if status.is_active() || status == PlaybackStatus::Opening || list.current() != Some(row) {
             return None;
         }
         let is_page = |source: &MediaSource| {
