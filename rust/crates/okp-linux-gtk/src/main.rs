@@ -453,6 +453,7 @@ struct PlayerState {
     resolved_engine_url: Option<String>,
     resolved_url_title: Option<String>,
     resolved_youtube: Option<okp_core::youtube_access::YoutubeVideo>,
+    resolved_web_page: Option<okp_core::web_page::WebPage>,
     url_posters: Option<okp_session::url_poster::SessionUrlPosters>,
     /// What the desktop's media controls show beside the title.
     now_playing: now_playing::NowPlaying,

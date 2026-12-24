@@ -31,6 +31,12 @@ pub(crate) fn from_next_reply(
                     Some(names.to_owned())
                 })
             }),
+        channel_url: secondary
+            .pointer(
+                "/owner/videoOwnerRenderer/title/runs/0/navigationEndpoint/browseEndpoint/browseId",
+            )
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         published: primary
             .and_then(|primary| plain_text(primary.get("dateText")?))
             .and_then(|text| date(&text)),
@@ -187,7 +193,12 @@ mod tests {
                 ] }
             }),
             json!({
-                "owner": { "videoOwnerRenderer": { "title": { "runs": [{ "text": "Channel" }] } } },
+                "owner": { "videoOwnerRenderer": { "title": { "runs": [{
+                    "text": "Channel",
+                    "navigationEndpoint": { "browseEndpoint": {
+                        "browseId": "UCaaaaaaaaaaaaaaaaaaaaaa"
+                    } }
+                }] } } },
                 "attributedDescription": { "content": "Text" }
             }),
         );
@@ -195,6 +206,10 @@ mod tests {
         assert_eq!(video.page_url, PAGE);
         assert_eq!(video.description.as_deref(), Some("Text"));
         assert_eq!(video.details.channel.as_deref(), Some("Channel"));
+        assert_eq!(
+            video.details.channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa")
+        );
         assert_eq!(video.details.published.as_deref(), Some("2026-10-03"));
         assert_eq!(video.details.view_count, Some(2_323_066));
         assert_eq!(video.details.like_count, Some(19_625));

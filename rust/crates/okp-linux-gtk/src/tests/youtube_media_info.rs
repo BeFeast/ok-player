@@ -122,10 +122,12 @@ esac"#
     );
     assert_eq!(about.categories, vec!["Music"]);
     assert_eq!(about.tags, vec!["live", "encore"]);
-    assert_eq!(
-        about.description.as_deref(),
-        Some("Opening notes\n\nhttps://example.org/notes")
-    );
+    let links: Vec<_> = about
+        .description
+        .iter()
+        .filter_map(|part| part.url.as_deref())
+        .collect();
+    assert_eq!(links, ["https://example.org/notes"]);
 
     // Switching to another YouTube video with empty description must not retain prior facts.
     assert_eq!(route_open_url_text(&state, WATCH_SECOND.to_owned()), None);
@@ -144,7 +146,7 @@ esac"#
     assert!(second_yt.details.is_empty());
     let second_about = YoutubeAboutViewModel::from_sheet(&second)
         .expect("partial YouTube metadata still renders About cleanly");
-    assert_eq!(second_about.description, None);
+    assert!(second_about.description.is_empty());
     assert_eq!(
         second_about.facts,
         vec![("Duration".to_owned(), "10:25".to_owned())]
@@ -211,14 +213,17 @@ fn private_session_replay_does_not_leak_cached_youtube_details() {
 #[test]
 fn description_markup_linkifies_http_urls_and_rejects_unsafe_schemes() {
     let raw = "Watch at https://example.org/a?x=1&y=2, or http://example.com/path(1).\n\
+               1:20 Chorus, 20:00 later. <a href=\"okp-time:5\">x</a>\n\
                Ignore javascript:alert(1) and file:///etc/passwd and <script>tag</script>.";
-    let markup = description_to_pango_markup(raw);
+    let markup = description_to_pango_markup(&okp_core::description_text::parts(raw, Some(600.0)));
     assert!(markup.contains(
         r#"<a href="https://example.org/a?x=1&amp;y=2">https://example.org/a?x=1&amp;y=2</a>,"#
     ));
     assert!(
         markup.contains(r#"<a href="http://example.com/path(1)">http://example.com/path(1)</a>."#)
     );
+    assert!(markup.contains(r#"<a href="okp-time:80">1:20</a> Chorus, 20:00 later."#));
+    assert_eq!(markup.matches("<a href=").count(), 3, "{markup}");
     assert!(!markup.contains("href=\"javascript:"));
     assert!(!markup.contains("href=\"file:"));
     assert!(markup.contains("&lt;script&gt;tag&lt;/script&gt;"));
@@ -233,8 +238,36 @@ fn about_view_model_rejects_unverified_or_mismatched_youtube_page() {
         Some("Spoofed description"),
     );
     // sheet.path is a local file path, not matching youtube.page_url
-    assert_eq!(sheet.verified_youtube(), None);
+    assert_eq!(sheet.public_page(), None);
     assert_eq!(YoutubeAboutViewModel::from_sheet(&sheet), None);
+}
+
+#[test]
+fn an_instagram_video_shows_its_author_text_and_page() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player_with_fake_yt_dlp(
+        root.path(),
+        &format!(
+            r#"printf '%s\n' '{{"id":"Cx1","title":"Video by some.one","description":"Look https://example.org/a","channel":"some.one","upload_date":"20261220","url":"{SIGNED_STREAM}"}}'"#
+        ),
+    );
+    let reel = "https://www.instagram.com/reel/Cx1/?igsh=private";
+    assert_eq!(route_open_url_text(&state, reel.to_owned()), None);
+    settle(&state);
+    let mut sheet =
+        media_info_sheet_for_state(&state.borrow(), observed_stream_info(SIGNED_STREAM));
+    sheet.describe(Some(20.0));
+    let about = YoutubeAboutViewModel::from_sheet(&sheet).unwrap();
+    assert_eq!(about.site, "Instagram");
+    assert_eq!(about.page_url, "https://www.instagram.com/reel/Cx1");
+    assert_eq!(about.channel.as_deref(), Some("some.one"));
+    assert_eq!(
+        about.channel_url.as_deref(),
+        Some("https://www.instagram.com/some.one")
+    );
+    assert_eq!(about.facts[0].1, "December 20, 2026");
+    assert_eq!(about.description[1].text, "https://example.org/a");
+    assert!(!sheet.clipboard_text.contains("private"));
 }
 
 fn fetched_page(page_url: &str) -> Option<okp_core::youtube_access::YoutubeVideo> {
@@ -263,11 +296,11 @@ fn replay_from_disk_shows_the_page_the_window_fetched() {
         ))
         .unwrap()
     };
-    assert_eq!(about(&state).description.as_deref(), Some("Fetched text"));
+    assert_eq!(about(&state).description[0].text, "Fetched text");
     assert_eq!(about(&state).channel.as_deref(), Some("Fetched Channel"));
 
     state.resolved_youtube = fetched_page("https://www.youtube.com/watch?v=fixture1408");
-    assert_eq!(about(&state).description, None, "another video's page");
+    assert!(about(&state).description.is_empty(), "another video's page");
 }
 
 #[test]
@@ -333,5 +366,36 @@ fn open_window_shows_the_details_when_they_arrive() {
         let kept = state.borrow().resolved_youtube.clone().unwrap();
         assert_eq!(kept.details.categories, ["Music"]);
         assert_eq!(kept.details.channel.as_deref(), Some("Fetched Channel"));
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_click_on_a_time_code_seeks_and_opens_nothing() {
+    on_gtk_thread(|| {
+        let mut sheet = media_info_sheet(&media_info_preview_sample(), None);
+        sheet.path = Some(WATCH_CANONICAL.to_owned());
+        sheet.youtube = okp_core::youtube_access::YoutubeVideo::from_page(
+            WATCH_CANONICAL,
+            None,
+            Some("1:20 Chorus"),
+        );
+        sheet.describe(Some(600.0));
+        let sought = Rc::new(RefCell::new(Vec::new()));
+        let seek = Rc::clone(&sought);
+        let content = media_info_about_content(
+            &YoutubeAboutViewModel::from_sheet(&sheet).unwrap(),
+            None,
+            Rc::new(StatusToast::new()),
+            Rc::new(move |seconds| seek.borrow_mut().push(seconds)),
+        );
+        let label =
+            descendants_with_class(content.upcast_ref(), "okp-media-info-about-description")
+                .remove(0)
+                .downcast::<gtk::Label>()
+                .unwrap();
+        assert_eq!(label.text(), "1:20 Chorus");
+        assert!(label.emit_by_name::<bool>("activate-link", &[&"okp-time:80"]));
+        assert_eq!(*sought.borrow(), [80]);
     });
 }

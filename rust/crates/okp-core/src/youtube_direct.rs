@@ -391,6 +391,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             details.get("shortDescription").and_then(Value::as_str),
         )
         .map(|video| video.with_details(page_details_from_player_reply(reply))),
+        web_page: None,
         duration: details
             .get("lengthSeconds")
             .and_then(Value::as_str)
@@ -523,6 +524,10 @@ pub(crate) fn page_details_from_player_reply(
             .and_then(|d| d.get("author"))
             .and_then(Value::as_str)
             .map(str::to_owned),
+        channel_url: details
+            .and_then(|d| d.get("channelId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         published,
         view_count: details.and_then(|d| d.get("viewCount")).and_then(|count| {
             count
@@ -643,6 +648,7 @@ mod tests {
             "playabilityStatus": { "status": "OK" },
             "videoDetails": { "videoId": id, "title": "Fixture", "lengthSeconds": "60",
                               "shortDescription": "Guest description", "author": "Fixture Channel",
+                              "channelId": "UCaaaaaaaaaaaaaaaaaaaaaa",
                               "viewCount": "1234567", "keywords": ["first", "second"] },
             "streamingData": { "adaptiveFormats": [
                 { "mimeType": "video/mp4", "url": video, "height": 1080, "itag": 399 },
@@ -658,6 +664,10 @@ mod tests {
         let page = stream.youtube.unwrap();
         assert_eq!(page.description.as_deref(), Some("Guest description"));
         assert_eq!(page.details.channel.as_deref(), Some("Fixture Channel"));
+        assert_eq!(
+            page.details.channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa")
+        );
         assert_eq!(page.details.view_count, Some(1_234_567));
         assert_eq!(page.details.tags, ["first", "second"]);
         assert_eq!(page.details.published, None);

@@ -9,14 +9,21 @@
         "path": "https://www.youtube.com/watch?v=fixture0001",
         "youtube": {
           "page_url": "https://www.youtube.com/watch?v=fixture0001",
-          "description": "First line\n\n第二行",
+          "description": "First line\n\n第二行 1:20 https://example.org/a",
           "channel": "Fixture Channel",
+          "channel_url": "https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa",
           "published": "2026-12-20",
           "view_count": 1234567,
           "like_count": 890,
           "categories": ["Music"],
           "tags": ["live", "encore"]
         },
+        "description_parts": [
+          { "text": "First line\n\n第二行 " },
+          { "text": "1:20", "seconds": 80 },
+          { "text": " " },
+          { "text": "https://example.org/a", "url": "https://example.org/a" }
+        ],
         "streams": [
           { "title": "File", "rows": [
             { "label": "Container", "value": "MP4", "highlight": false }

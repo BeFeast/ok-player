@@ -1110,6 +1110,7 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                 state.resolved_engine_url = target;
                 state.resolved_url_title = resolved.title;
                 state.resolved_youtube = resolved.youtube;
+                state.resolved_web_page = resolved.web_page;
                 if let Some(storyboard) = resolved.storyboard {
                     state.storyboard = Some(storyboard);
                     state.storyboard_fetch_started = false;
@@ -1807,6 +1808,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.resolved_engine_url = None;
     state.resolved_url_title = None;
     state.resolved_youtube = None;
+    state.resolved_web_page = None;
     reset_storyboard_state(state);
     state.deferred_url_poster = false;
     state.replay_engine_path = None;

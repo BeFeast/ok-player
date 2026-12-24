@@ -899,6 +899,16 @@ impl SessionUrlResolver {
         self.streams.youtube_page(url, &format, unix_now())
     }
 
+    /// The same for a Facebook or Instagram video.
+    #[must_use]
+    pub fn replay_web_page(&self, url: &str) -> Option<&okp_core::web_page::WebPage> {
+        if self.private {
+            return None;
+        }
+        let format = self.replay_format_for(url)?;
+        self.streams.web_page(url, &format, unix_now())
+    }
+
     /// Wait for a running managed-copy update to finish (tests).
     pub fn wait_for_managed_update(&mut self) {
         if let Some(handle) = self.update_thread.take() {
@@ -5267,6 +5277,7 @@ printf '{"title":"Extractor","duration":50,"url":"http://127.0.0.1:9/full.mp4?ex
             audio_url: Some(format!("http://127.0.0.1:{port}/audio.m4a")),
             title: Some("Guest".to_owned()),
             youtube: None,
+            web_page: None,
             duration: Some(50.0),
             is_live: false,
             user_agent: None,
