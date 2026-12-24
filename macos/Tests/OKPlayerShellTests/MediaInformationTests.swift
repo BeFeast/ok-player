@@ -114,6 +114,44 @@ final class MediaInformationTests: XCTestCase {
         XCTAssertEqual(panel.selectedTab, .streams)
     }
 
+    /// Between two videos there is no page for a moment.
+    @MainActor
+    func testAboutComesBackWithTheNextVideoUnlessAnotherTabWasChosen() throws {
+        _ = NSApplication.shared
+        func video(_ id: String) -> MediaInfoSheet {
+            let page = "https://www.youtube.com/watch?v=\(id)"
+            return MediaInfoSheet(title: id, path: page, streams: [], trackGroups: [], streamsEmpty: nil,
+                                  stats: [], statsEmpty: nil, clipboardText: id,
+                                  youtube: .init(pageUrl: page, description: id))
+        }
+        var next = MediaInformationPresentation(generation: 1, status: .playing, information: video("fixture0001"))
+        let panel = MediaInformationPanel { next }
+        defer { panel.close() }
+        let select = try XCTUnwrap(panel.tabs.action)
+        func choose(_ tab: MediaInformationTab) {
+            panel.tabs.selectedSegment = tab.rawValue
+            XCTAssertTrue(NSApp.sendAction(select, to: panel.tabs.target, from: panel.tabs))
+        }
+        panel.refresh()
+        choose(.videoDescription)
+
+        next = .init(generation: 2, status: .opening, information: nil)
+        panel.refresh()
+        XCTAssertEqual(panel.selectedTab, .streams)
+        next = .init(generation: 2, status: .playing, information: video("fixture0002"))
+        panel.refresh()
+        XCTAssertEqual(panel.selectedTab, .videoDescription)
+        XCTAssertEqual(panel.tabs.selectedSegment, MediaInformationTab.videoDescription.rawValue)
+        XCTAssertEqual(panel.displayedDescription, "fixture0002")
+
+        next = .init(generation: 3, status: .opening, information: nil)
+        panel.refresh()
+        choose(.stats)
+        next = .init(generation: 3, status: .playing, information: video("fixture0003"))
+        panel.refresh()
+        XCTAssertEqual(panel.selectedTab, .stats)
+    }
+
     @MainActor
     func testAboutShowsTheWholeTitleDescriptionAndWatchPageFacts() throws {
         _ = NSApplication.shared
