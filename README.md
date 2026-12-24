@@ -38,7 +38,7 @@ Switch between built-in subtitle tracks or load a separate file. Pick a size, po
 
 ### Give the ocean the whole screen
 
-The next film is already in the queue. Slide the queue out of the picture and the controls follow. Playlists open and save as `.m3u`.
+The next film is already in the queue. Close the list and the film has the window to itself. Playlists open and save as `.m3u`.
 
 ![The Up Next queue open over a film](docs/images/up-next.webp)
 
