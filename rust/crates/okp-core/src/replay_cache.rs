@@ -2709,11 +2709,14 @@ mod tests {
         let a = complete(&cache, "https://example.com/a", 1, None);
         let pin = cache.acquire("https://example.com/a", 2).unwrap().unwrap();
         let b = complete(&cache, "https://example.com/b", 3, None);
+        // There is room for two: `b` goes, although `a` is older, because `a` is in use.
+        let c = complete(&cache, "https://example.com/c", 4, None);
+        assert!(a.exists() && !b.exists());
         let result = cache.clear_unpinned().unwrap();
         assert_eq!(result.removed, 1);
         assert_eq!(result.retained_pinned, 1);
         assert!(a.exists());
-        assert!(!b.exists());
+        assert!(!c.exists());
         drop(pin);
         assert_eq!(cache.clear_unpinned().unwrap().removed, 1);
         assert!(!a.exists());
@@ -2752,6 +2755,11 @@ mod tests {
         assert!(!a.exists());
         assert!(b.exists() && c.exists());
         assert!(cache.acquire("https://example.com/a", 4).unwrap().is_none());
+
+        // Watched again, `b` is the newer one, and the next to go is `c`.
+        drop(cache.acquire("https://example.com/b", 5).unwrap().unwrap());
+        complete(&cache, "https://example.com/d", 6, None);
+        assert!(b.exists() && !c.exists());
     }
 
     #[test]
@@ -4018,7 +4026,13 @@ mod tests {
         };
 
         // The second segment is on disk: the file goes on where the index ends.
-        for name in ["media.f1.mp4.part", "media.f1.mp4"] {
+        for (name, header) in [
+            ("media.f1.mp4.part", b"sidx"),
+            ("media.f1.mp4", b"sidx"),
+            ("media.f1.mp4", b"styp"),
+            ("media.f1.mp4", b"moof"),
+        ] {
+            video[one_segment + 4..one_segment + 8].copy_from_slice(header);
             let (_root, staging) = staged(&[(name, video.as_slice()), audio]);
             for start in [0.0, 2400.0] {
                 assert_eq!(
@@ -4061,6 +4075,19 @@ mod tests {
             Err(PartialCopyRefusal::IndexShorterThanVideo)
         );
         assert!(staging.partial_copy(0.0, &open_rules()).unwrap().complete);
+    }
+
+    #[test]
+    fn the_index_of_a_long_video_is_read_whole() {
+        // Two hours in fragments of two seconds: the index alone takes 43 KB.
+        let (video, first_fragment) = fragmented_track(b"vide", &[(10, 2000); 3600]);
+        let (_root, staging) = staged(&[
+            ("media.f1.mp4.part", &video[..first_fragment + 1000]),
+            ("media.f2.m4a", b"finished audio".as_slice()),
+        ]);
+        let copy = staging.partial_copy(0.0, &open_rules()).unwrap();
+        assert_eq!(copy.covered_seconds, 200.0);
+        assert_eq!(copy.duration_seconds, 7200.0);
     }
 
     #[test]
