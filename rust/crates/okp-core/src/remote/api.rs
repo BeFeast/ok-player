@@ -1,11 +1,15 @@
-//! The routes of protocol version 1 and the checks in front of them.
+//! The routes and the checks in front of them. The rules of version 2 apply to a
+//! request that came over TLS, those of version 1 to any other.
 use super::catalogue::{Known, Node, no_picture};
 use super::http::{ApiError, Reply, Request};
 use super::pairing::{ConfirmError, StartError, random_bytes};
 use super::player::{current_picture, wait_for};
 use super::server::Shared;
 use super::signed::Signature;
-use super::{Command, PROTOCOL_VERSION, PairingPrompt, PlayRequest, address_kind, net, pairing};
+use super::{
+    Command, PROTOCOL_VERSION, PairingPrompt, PlayRequest, SECURE_PROTOCOL_VERSION, address_kind,
+    net, pairing,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -20,7 +24,8 @@ const MAX_PICTURE_FILE: u64 = 16 * 1024 * 1024;
 const PICTURE_SIDE: u32 = 640;
 
 /// The paired phone that sent this, if any. An error means a phone the player
-/// knows, whose signature is not for now.
+/// knows, whose signature is not for now. Every other reason to refuse looks the
+/// same from outside, or anyone could ask which phones are paired.
 pub(super) fn phone(shared: &Shared, request: &Request) -> Result<Option<String>, ApiError> {
     let Some(header) = request.header("authorization") else {
         return Ok(None);
@@ -29,9 +34,12 @@ pub(super) fn phone(shared: &Shared, request: &Request) -> Result<Option<String>
         return Ok(None);
     };
     let player = shared.profile.player_id();
-    let phone = shared.profile.verify(signature.phone, |key| {
-        signature.matches(key, &player, request)
-    });
+    let certificate = &shared.profile.identity().fingerprint;
+    let phone = shared
+        .profile
+        .verify(signature.phone, request.secure, |key| {
+            signature.matches(key, &player, certificate, request)
+        });
     if phone.is_some() {
         shared.session.accept(&signature, || shared.now())?;
     }
@@ -69,7 +77,15 @@ pub(super) fn handle(
     match request.path.as_str() {
         "/v1/info" => {
             only(request, "GET")?;
-            return Ok(Reply::Json(200, info(shared, phone.is_some())));
+            return Ok(Reply::Json(200, info(shared, phone.is_some(), request.secure)));
+        }
+        "/v1/pair" | "/v1/pair/confirm" | "/v1/pair/cancel" if request.secure => {
+            only(request, "POST")?;
+            return Err(ApiError::new(
+                403,
+                "update_needed",
+                "Update OK Player Remote on this phone, then pair again.",
+            ));
         }
         "/v1/pair" => {
             only(request, "POST")?;
@@ -89,6 +105,7 @@ pub(super) fn handle(
             // Also for one that is already gone: the phone wanted it gone.
             return Ok(Reply::Json(200, json!({})));
         }
+        path if path.starts_with("/v2/") => return Err(unknown()),
         _ => {}
     }
     let phone =
@@ -144,12 +161,12 @@ pub(super) fn handle(
             only(request, "POST")?;
             play(shared, &phone, &body(request)?)
         }
-        _ => Err(ApiError::new(
-            404,
-            "not_found",
-            "This player does not know that request.",
-        )),
+        _ => Err(unknown()),
     }
+}
+
+fn unknown() -> ApiError {
+    ApiError::new(404, "not_found", "This player does not know that request.")
 }
 
 fn is_json(kind: Option<&str>) -> bool {
@@ -173,20 +190,28 @@ fn body<T: DeserializeOwned>(request: &Request) -> Result<T, ApiError> {
     serde_json::from_slice(&request.body).map_err(|_| ApiError::bad_request())
 }
 
-fn info(shared: &Shared, paired: bool) -> Value {
+fn info(shared: &Shared, paired: bool, secure: bool) -> Value {
     let player = shared.host.player();
     let mut info = json!({
-        "protocol": PROTOCOL_VERSION,
         "id": shared.profile.player_id(),
         "name": player.name,
         "platform": player.platform,
         "version": player.version,
-        "auth": ["code"],
-        "fingerprint": null,
         "paired": paired,
         "session": {"id":shared.session.id,"now":shared.now().as_secs()},
         "capabilities": shared.host.features().capabilities(),
     });
+    if secure {
+        info["protocol"] = SECURE_PROTOCOL_VERSION.into();
+        info["auth"] = json!(["opaque"]);
+        info["fingerprint"] = shared.profile.identity().fingerprint.as_str().into();
+    } else {
+        info["protocol"] = PROTOCOL_VERSION.into();
+        info["auth"] = json!(["code"]);
+        info["fingerprint"] = Value::Null;
+        // A hint. Whoever is in between can add it or take it away.
+        info["secure"] = json!([SECURE_PROTOCOL_VERSION]);
+    }
     if paired {
         info["addresses"] = shared
             .host
@@ -318,7 +343,7 @@ fn confirm(shared: &Shared, body: &ConfirmBody) -> Result<Reply, ApiError> {
         })?;
     Ok(Reply::Json(
         200,
-        json!({"token":token,"player":info(shared, true)}),
+        json!({"token":token,"player":info(shared, true, false)}),
     ))
 }
 
