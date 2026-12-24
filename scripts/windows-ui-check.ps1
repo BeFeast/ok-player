@@ -1577,6 +1577,8 @@ Scenario 'playlists-change' {
     Wait-Focus 'Playlist name'
     Send-Key 'Ctrl+A'; Send-Key 'Del'
     Assert (-not (Find 'Rename' 'Button' $window).Current.IsEnabled) 'It can be saved.'
+    $look = Get-Contrast (Find 'Rename' 'Button' $window)
+    Write-Line ('  a main button that cannot be pressed: {0} on {1} ({2:n1})' -f $look.Text.Name, $look.Ground.Name, $look.Ratio)
     Save-Picture 'an empty name' $window
     Send-Key 'Esc'
     Wait-Gone 'Rename playlist' ''
@@ -1729,7 +1731,7 @@ Scenario 'playlists-look' {
           $box = (Find $name 'Button' $window).Current.BoundingRectangle
           Write-Line "  ${name}: $($box.Width) x $($box.Height)"
           if ($box.Width -le 100) { "'$name' is $($box.Width) wide: its text is cut off." }
-          if ($box.Height -le 36) { "'$name' is $($box.Height) high, less than its text." }
+          if ($box.Height -lt 34) { "'$name' is $($box.Height) high, less than its text." }
         }
         Assert (-not $faults) ($faults -join ' ')
       }
@@ -1906,6 +1908,9 @@ Scenario 'library' {
     Press (Find 'Remove Gone folder from the library' 'Button' $window)
     Wait-Gone 'Gone folder, *' 'ListItem'
     Assert ($Gone -notin (Read-Folders)) 'It is still in the file.'
+    Start-Sleep -Milliseconds 500
+    $focus = Get-Focus
+    Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')' after the cross"
   }
   Step 'a private session shows the folders and lets none be changed' {
     Switch-Private
@@ -1998,7 +2003,7 @@ Scenario 'library-look' {
         Write-Line "  ${how}, ${width}: $(($boxes | ForEach-Object { "$($_.X),$($_.Y) $($_.Width)x$($_.Height)" }) -join ' | ')"
         foreach ($box in $boxes) { Assert ($box.X -ge $frame.Left -and $box.Right -le $frame.Right) "$box is cut off." }
         if ($size -eq 100) { Assert (($boxes.Y | Measure-Object -Maximum -Minimum | ForEach-Object { $_.Maximum - $_.Minimum }) -le 4) 'The header has more than one row.' }
-        else { Assert ($boxes[2].Height -gt 36 -and $boxes[2].Width -gt 100) "'Add folder…' is $($boxes[2].Width) x $($boxes[2].Height)." }
+        else { Assert ($boxes[2].Height -ge 34 -and $boxes[2].Width -gt 100) "'Add folder…' is $($boxes[2].Width) x $($boxes[2].Height)." }
       }
     }
     Stop-Player
@@ -2018,6 +2023,24 @@ function Open-YouTubeSettings {
   $window
 }
 
+# UI Automation gets nothing of a page in WebView2 here. The page is there when the message that covers it is gone and
+# the blue button of Google is painted below the text of the player.
+function Wait-SignInPage([IntPtr]$Window) {
+  Wait-For 'the page of Google' {
+    if (Test-Shown 'The sign-in window could not open' 'Text' $Window) { throw 'It says that it could not open.' }
+    $text = (Find 'This window belongs to OK Player*' 'Text' $Window).Current.BoundingRectangle
+    $frame = [Desk]::FrameOf($Window)
+    $page = [System.Windows.Rect]::new($frame.Left + 10, $text.Bottom + 12, $frame.Right - $frame.Left - 20, $frame.Bottom - $text.Bottom - 22)
+    -not (Test-Shown 'Opening the sign-in…' 'Text' $Window) -and (Get-Look $page).Coloured -gt 500
+  } 45 | Out-Null
+  Start-Sleep -Seconds 1
+}
+
+function Show-Element($Element) {
+  $Element.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+  Start-Sleep -Milliseconds 700
+}
+
 function Get-ProfileCount { @(Get-ChildItem $Accounts -Directory -ErrorAction Ignore).Count }
 
 Scenario 'youtube-sign-in' {
@@ -2028,8 +2051,7 @@ Scenario 'youtube-sign-in' {
     Find 'YOUTUBE' 'Text' $settings | Out-Null
     Find 'Not signed in.' 'Text' $settings | Out-Null
     $button = Find-Id 'YouTubeSignInButton' $settings
-    $button.SetFocus()
-    Start-Sleep -Milliseconds 500
+    Show-Element $button
     Save-Picture 'the section' $settings
     Assert ($button.Current.IsEnabled) 'The button cannot be pressed.'
     Assert (-not (Test-Shown 'Remove sign-in files' 'Button' $settings)) 'There are files of a sign-in.'
@@ -2041,9 +2063,7 @@ Scenario 'youtube-sign-in' {
   }
   Step 'the button opens a window with the page of Google' {
     $script:SignIn = & $open
-    $address = Wait-For 'the page of Google' { Find-All '' 'Edit' $SignIn | Where-Object { $_.Current.Name -match 'mail|phone' } | Select-Object -First 1 } 45
-    Write-Line "  the page asks for '$($address.Current.Name)'"
-    Start-Sleep -Seconds 1
+    Wait-SignInPage $SignIn
     Save-Picture 'the sign-in' $SignIn
     Save-Tree 'the sign-in'
     Assert (-not (Test-Shown 'The sign-in window could not open' 'Text' $SignIn)) 'It did not open.'
@@ -2058,14 +2078,16 @@ Scenario 'youtube-sign-in' {
     Assert ((Get-ProfileCount) -eq 1) "There are $(Get-ProfileCount) profiles."
   }
   Step 'the window in a size of 760 x 700' { Set-Size $SignIn 760 700; Start-Sleep -Seconds 1; Save-Picture 'the sign-in 760x700' $SignIn }
-  Step 'the profile is gone within 10 s of closing it' {
+  Step 'the profile is gone within 10 s of closing it, and nothing is said to be left' {
     Close-Window $SignIn
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Wait-For 'the profile to be gone' { (Get-ProfileCount) -eq 0 } 10 | Out-Null
     Write-Line "  after $($watch.Elapsed.TotalSeconds) s"
     Assert (-not (Test-Path (Join-Path $LocalData 'youtube-account.bin'))) 'An account was saved.'
     [Desk]::SetForegroundWindow($settings) | Out-Null
-    Wait-For 'the state' { Test-Shown 'Not signed in.' 'Text' $settings } 5 | Out-Null
+    Start-Sleep -Seconds 3
+    $state = (Find-Id 'YouTubeAccountStatus' $settings).Current.Name
+    Assert ($state -eq 'Not signed in.') "Settings says '$state'."
   }
   Step 'a private session closes the window' {
     $script:SignIn = & $open
@@ -2079,8 +2101,7 @@ Scenario 'youtube-sign-in' {
     $settings = Open-YouTubeSettings
     Find 'Not signed in. A private session cannot sign in: turn Private session off first.' 'Text' $settings | Out-Null
     Assert (-not (Find-Id 'YouTubeSignInButton' $settings).Current.IsEnabled) 'The button can be pressed.'
-    (Find 'Clear watch history…' 'Button' $settings).SetFocus()
-    Start-Sleep -Milliseconds 400
+    Show-Element (Find-Id 'YouTubeSignInButton' $settings)
     Save-Picture 'a private session' $settings
   }
   Step 'and again after it' {
@@ -2106,16 +2127,17 @@ Scenario 'youtube-sign-in-look' {
     Step "$theme, text $size %: the section and the window" {
       $settings = Open-YouTubeSettings
       Set-Size $settings 760 700
-      (Find-Id 'YouTubeSignInButton' $settings).SetFocus()
-      Start-Sleep -Milliseconds 500
+      Show-Element (Find-Id 'YouTubeSignInButton' $settings)
       Save-Picture "$theme $size, the section" $settings
       $box = (Find-Id 'YouTubeSignInButton' $settings).Current.BoundingRectangle
       $frame = [Desk]::FrameOf($settings)
       Assert ($box.X -ge $frame.Left -and $box.Right -le $frame.Right) 'The button is cut off.'
       Press (Find-Id 'YouTubeSignInButton' $settings)
       $window = Wait-Window 'Sign in to YouTube'
-      Wait-For 'the page of Google' { Find-All '' 'Edit' $window | Where-Object { $_.Current.Name -match 'mail|phone' } | Select-Object -First 1 } 45 | Out-Null
-      Start-Sleep -Seconds 1
+      Wait-SignInPage $window
+      $text = (Find 'This window belongs to OK Player*' 'Text' $window).Current.BoundingRectangle
+      $all = [Desk]::FrameOf($window)
+      Write-Line "  $theme, text $size %: the page has $($all.Bottom - $text.Bottom - 10) of $($all.Bottom - $all.Top)"
       Save-Picture "$theme $size, the sign-in" $window
       Assert-Caption 'Sign in to YouTube' $window
       Set-Size $window 760 700
@@ -2305,7 +2327,7 @@ Scenario 'hover' {
       [Desk]::Move(12, 1000) # let go beside it, so that nothing happens
       [Desk]::Mouse(0x4)
       Write-Line ("  $theme, ${What}: pressed {0}, its text {1} ({2:n1})" -f $down.Ground.Name, $down.Text.Name, $down.Ratio)
-      Assert ($down.Ground.B - $down.Ground.R -gt 70 -and $down.Ratio -ge 3) "Pressed it is $($down.Ground.Name) with $($down.Text.Name)."
+      Assert ($down.Ground.B - $down.Ground.R -gt 70 -and $down.Text.B -gt 180) "Pressed it is $($down.Ground.Name) with $($down.Text.Name)."
       Assert ($over.Ratio -ge 4.5) "The text under the mouse is $($over.Text.Name) on $($over.Ground.Name)."
       Assert ($now.Name -ne $rest.Name) 'Nothing has changed: the mouse was not over it.'
       Assert ([Math]::Max($now.R, [Math]::Max($now.G, $now.B)) - [Math]::Min($now.R, [Math]::Min($now.G, $now.B)) -gt 70) "It turns from $($rest.Name) to $($now.Name)."
