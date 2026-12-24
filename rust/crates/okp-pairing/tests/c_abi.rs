@@ -135,6 +135,26 @@ fn a_phone_and_a_player_pair_through_the_c_abi() {
     assert_eq!(finish(32, &mut key), OkpPairingStatus::OutOfOrder);
 }
 
+/// As in the product: the phone calls this interface and the player the Rust one.
+/// Between two callers of the same interface a mixed up argument would not show.
+#[test]
+fn a_phone_here_pairs_with_a_player_in_rust() {
+    let exchange = Exchange {
+        client_id: "phone",
+        player_id: "player",
+        certificate: Fingerprint::from_bytes(&FINGERPRINT),
+        request: b"{}",
+        response: b"{\"pairing_id\":\"one\"}",
+    };
+    let code = PairingCode::parse("KTWZBX").unwrap();
+    let mut player = PlayerPairing::start(&code, "one", &exchange).unwrap();
+    let (phone, ke1) = phone(b"KTWZBX");
+    let ke2 = player.respond(&ke1).unwrap();
+    let (status, ke3, key) = check(&phone, &ke2);
+    assert_eq!(status, OkpPairingStatus::Ok);
+    assert_eq!(player.finish(&ke3).unwrap().as_bytes(), &key);
+}
+
 #[test]
 fn a_wrong_code_gives_no_ke3_and_no_key() {
     let player = player(b"KTWZBX");

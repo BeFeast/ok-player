@@ -57,10 +57,9 @@ impl ServerCertVerifier for Seen {
         let known = &self.provider.signature_verification_algorithms;
         verify_tls13_signature(message, certificate, signature, known)
     }
+    /// Nothing but what the document promises: a phone's system may refuse the rest.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
     }
 }
 
@@ -389,6 +388,14 @@ fn a_version_2_signature_controls_the_player_once_and_only_over_tls() {
     assert_eq!(changed(|signed| signed.at = 469), stale);
     assert_eq!(changed(|signed| signed.at = 531), stale);
     assert_eq!(changed(|signed| signed.session = "another".into()), stale);
+    // Not "paired": false, or the phone would throw a good pairing away.
+    let late_info = |signed: &mut Signed<'_>| (signed.target, signed.at) = ("/v1/info", 469);
+    assert_eq!(changed(late_info), stale);
+    let info_after_a_restart = |signed: &mut Signed<'_>| {
+        signed.target = "/v1/info";
+        signed.session = "another".into();
+    };
+    assert_eq!(changed(info_after_a_restart), stale);
     // The certificate of a device in between, which passed the request on.
     let foreign = |signed: &mut Signed<'_>| signed.certificate = sha256_hex(b"another");
     assert_eq!(changed(foreign), unpaired);
@@ -521,20 +528,23 @@ fn handshake_and_request_together_have_eight_seconds() {
     let player = Player::start();
     let mut stream = connect(player.server.port());
     stream
-        .set_read_timeout(Some(Duration::from_millis(250)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let start = Instant::now();
     let mut phone = connection(&client(&rustls::version::TLS13).0);
     let mut hello = Vec::new();
     phone.write_tls(&mut hello).unwrap();
-    // The handshake takes three seconds, and then the request never ends.
+    // The handshake takes almost five seconds, and then the request never ends.
     for part in hello.chunks(hello.len().div_ceil(6)) {
         stream.write_all(part).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(800));
     }
     while phone.is_handshaking() {
         phone.complete_io(&mut stream).unwrap();
     }
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
     phone.writer().write_all(b"GET /").unwrap();
     while start.elapsed() < Duration::from_secs(20) {
         phone.writer().write_all(b"a").unwrap();
@@ -547,8 +557,9 @@ fn handshake_and_request_together_have_eight_seconds() {
             Ok(0) | Err(_) => break,
         }
     }
+    // Eight more seconds after the handshake would end later than at twelve.
     let taken = start.elapsed().as_secs_f64();
-    assert!((7.5..10.0).contains(&taken), "{taken}");
+    assert!((7.5..12.0).contains(&taken), "{taken}");
 }
 
 #[test]
@@ -686,6 +697,46 @@ impl Player {
 }
 
 #[test]
+fn asking_until_it_locks_leaves_no_code_on_the_screen() {
+    let player = Player::start();
+    let mut shown = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(player.ask(CLIENT).status, 202);
+        shown.push(player.prompt().pairing_id);
+    }
+    let fourth = player.ask(CLIENT);
+    assert_eq!(
+        (fourth.status, fourth.code()),
+        (429, "pairing_locked".into())
+    );
+    assert_eq!(player.hidden(), shown);
+}
+
+#[test]
+fn a_pairing_the_disk_refuses_leaves_the_phone_as_it_was() {
+    let player = Player::start();
+    player.know(CLIENT);
+    assert_eq!(player.ask(CLIENT).status, 202);
+    let prompt = player.prompt();
+    // Nobody can put a file in the place of a directory.
+    let list = player.directory.path().join("phones.json");
+    std::fs::remove_file(&list).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    let refused = player.confirm(&prompt.code);
+    assert_eq!(
+        (refused.status, refused.code()),
+        (503, "unavailable".into())
+    );
+    assert_eq!(player.hidden(), [prompt.pairing_id]);
+    assert!(player.takes_the_phone("nonce-nonce-0001"), "the older key");
+
+    std::fs::remove_dir(&list).unwrap();
+    assert_eq!(player.ask(CLIENT).status, 202);
+    assert_eq!(player.confirm(&player.prompt().code).status, 200);
+    assert!(!player.takes_the_phone("nonce-nonce-0002"));
+}
+
+#[test]
 fn six_letters_pair_a_phone_and_its_older_token_stops_working() {
     let player = Player::start();
     let token = player.pair(CLIENT);
@@ -748,7 +799,7 @@ fn six_letters_pair_a_phone_and_its_older_token_stops_working() {
     assert_eq!(player.send(true, &state).status, 200);
     assert_eq!(player.get("/v1/state", &token).code(), "unpaired");
     assert_eq!(player.get("/v1/state", &other).status, 200);
-    let list = std::fs::read_to_string(player._directory.path().join("phones.json")).unwrap();
+    let list = std::fs::read_to_string(player.directory.path().join("phones.json")).unwrap();
     assert!(list.contains(&format!("\"okplayer-2:{hex}\"")));
     assert_eq!(player.profile.phones().len(), 2);
     // The last message works once, and a removed phone is out at once.

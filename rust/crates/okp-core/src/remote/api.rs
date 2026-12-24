@@ -279,10 +279,13 @@ fn pair(shared: &Shared, request: &Request) -> Result<Reply, ApiError> {
         client_name: client_name.clone(),
         player,
     };
-    let replaced = shared
-        .pairing()
-        .start(offer, shared.now())
-        .map_err(not_now)?;
+    let (over, started) = shared.pairing().start(offer, shared.now());
+    if let Err(error) = started {
+        if let Some(over) = over {
+            shared.host.hide_pairing(&over);
+        }
+        return Err(not_now(error));
+    }
     let prompt = PairingPrompt {
         pairing_id: id.clone(),
         client_name,
@@ -290,8 +293,8 @@ fn pair(shared: &Shared, request: &Request) -> Result<Reply, ApiError> {
         expires_in,
     };
     or_cancel(shared, &id, || {
-        if let Some(old) = replaced {
-            shared.host.hide_pairing(&old);
+        if let Some(over) = over {
+            shared.host.hide_pairing(&over);
         }
         shared.host.show_pairing(prompt);
     });

@@ -19,7 +19,7 @@ for phones are the same code. The model is the [Apple TV app](../tvos/README.md)
 
 The server and its announcement live in a foreground service, so they answer while the app is
 closed, and come back after a restart of the TV and after an update. Turning the switch off
-ends the service. Pairing shows a six-digit code over the whole screen.
+ends the service. Pairing shows a code of six letters over the whole screen.
 
 A choice on a paired phone, or a phone that asks to pair, brings the closed app to the front.
 Android 10 and later allow that only with the permission **Display over other apps**, which the
@@ -41,7 +41,8 @@ normal shutdown, and a TV that loses its power before then forgets the permissio
   `capabilities`, and answers such a command with the unchanged state.
 - Only private and overlay (100.64/10) addresses are offered. A VPN tunnel with another
   address and a mobile operator's network are not.
-- The list of phones holds a digest of each token in the app's private, never backed up files.
+- The phones' signing keys and the key of the TV's certificate stay in the app's private,
+  never backed up files.
 - The app never turns a sleeping TV on.
 
 ## Playback

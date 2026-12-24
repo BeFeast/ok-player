@@ -285,7 +285,8 @@ In the profile's `remote` directory, which only the user can read:
 - `identity.json`: `{"cert":"<b64 DER>","key":"<b64 PKCS#8>"}`, written once before the
   port opens. If its contents cannot be used it becomes `identity.unreadable.json`, the
   player makes a new certificate, and every phone of version 2 has to pair again. If the
-  file cannot be read at all, Remote control does not start.
+  file cannot be read at all, or not be written the first time, Remote control does not
+  start.
 
 Whoever reads these files can act as the phones and as the player. To give a copy of
 a profile its own identity, delete its `remote` directory.

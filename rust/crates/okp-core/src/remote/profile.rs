@@ -99,7 +99,7 @@ impl std::fmt::Display for ProfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InUse => f.write_str("Another OK Player with the same settings is running."),
-            Self::Io(error) => write!(f, "Could not open the list of paired phones: {error}"),
+            Self::Io(error) => write!(f, "Could not open the files of Remote control: {error}"),
         }
     }
 }
