@@ -389,7 +389,7 @@ pub(crate) fn is_video(row: &PlaylistItem) -> bool {
 }
 
 /// A live broadcast of YouTube plays: the engine knows no length.
-fn plays_live_page(state: &PlayerState) -> bool {
+pub(crate) fn plays_live_page(state: &PlayerState) -> bool {
     let length = |mpv: &Mpv| mpv.observed_playback_state().duration;
     state.media_load_state == network_media::MediaLoadState::Playing
         && state.current_url.as_deref().is_some_and(is_page)

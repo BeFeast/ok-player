@@ -423,7 +423,12 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
         state.lane_opening = true;
         state.playlist.jump(index)
     };
-    let loaded = open.is_some_and(|open| crate::playlist_ops::play_planned(state, open));
+    // A video that is refused at once is in front all the same, with its card and its queue.
+    let loaded = open.is_some_and(|open| {
+        let row = open.item().clone();
+        crate::playlist_ops::play_planned(state, open)
+            || crate::queue_resume::video_failed(&state.borrow(), &row)
+    });
     if loaded && start <= 0.0 {
         crate::playlist_ops::item_begins(state); // nothing private or cleared is left in it
     }
@@ -464,16 +469,17 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
         return None;
     }
     let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
-    // A video that is still looked up has a place, and the engine shows the one before.
-    let looked_up = current_history_source(state).filter(|row| {
-        state.media_load_state == network_media::MediaLoadState::Loading
-            && crate::queue_resume::is_video(row)
-    });
+    // A video that has not come to its place yet, or failed, has one. The engine does not know it.
+    let not_there = state.media_load_state != network_media::MediaLoadState::Playing
+        || state.pending_resume.is_some();
+    let looked_up =
+        current_history_source(state).filter(|row| not_there && crate::queue_resume::is_video(row));
     // A film that did not open yet has a place, and the engine has nothing of it.
     let waits = current_history_source(state).filter(|_| crate::queue_resume::title_waits(state));
     let set_aside = waits.is_some();
     let position = match waits.or(looked_up) {
         Some(row) => state.queue_resume.place_of(&row),
+        None if crate::queue_resume::plays_live_page(state) => None, // it means nothing later
         None => playback.and_then(|playback| playback.time_pos),
     }
     .filter(|position| position.is_finite())

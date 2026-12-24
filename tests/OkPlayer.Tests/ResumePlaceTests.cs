@@ -90,6 +90,8 @@ public class ResumePlaceTests
     public void Media_is_left_where_it_is_or_where_it_has_still_to_go()
     {
         Assert.Equal(1800, _place.Left(loaded: true, 1800, 7200));
+        Assert.Equal(0, _place.Left(loaded: true, 1800, 7200, Video with { IsLive = true }));
+        Assert.Null(_place.Left(loaded: true, 1800, 7200, Video with { IsSubstitute = true })); // History knows the film's
         Assert.Equal(7200, _place.Left(loaded: true, 7200.3, 7200));
         Assert.Equal(0, _place.Left(loaded: false, 1800, 7200)); // the numbers of the media before
         _place.Remembered = 1200;

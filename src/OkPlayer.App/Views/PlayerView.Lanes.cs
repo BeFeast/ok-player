@@ -28,7 +28,7 @@ public sealed partial class PlayerView
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
         return new ParkedLane(_lanes.Active, path, _playlist)
         {
-            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration),
+            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration, _youTubeVideo),
             Paused = Vm.IsPaused,
             AwaitingPlay = _awaitingPlay,
             Ended = ended,

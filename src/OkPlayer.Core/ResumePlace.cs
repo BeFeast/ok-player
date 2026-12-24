@@ -32,8 +32,12 @@ public sealed class ResumePlace
 
     /// <summary>The second the media is left at. One it has still to go to comes first; null when that is the place in
     /// History.</summary>
-    public double? Left(bool loaded, double position, double duration) =>
-        Exact is > 0 ? Exact
+    /// <param name="video">What YouTube gave. A live broadcast has no place, and the one in a trailer is not that of its
+    /// film.</param>
+    public double? Left(bool loaded, double position, double duration, YouTubeVideo? video = null) =>
+        video is { IsLive: true } ? 0
+        : video is { IsSubstitute: true } ? null
+        : Exact is > 0 ? Exact
         : Remembered is not null ? null
         : !loaded ? 0
         : duration > 0 ? Math.Clamp(position, 0, duration) // libmpv can report a little past the end

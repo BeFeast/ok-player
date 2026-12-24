@@ -1066,6 +1066,7 @@ fn a_second_click_while_the_video_is_looked_up_costs_nothing() {
     assert_eq!(run.load_state(), network_media::MediaLoadState::Loading);
     let opened = run.state.borrow().source_generation;
     set_playback_paused(&run.state, true);
+    run.until("it is paused", |run| run.playback().paused);
     assert!(jump_playlist_index(&run.state, 0));
     run.until("it plays on", |run| !run.playback().paused);
     assert!(load_history_url(&run.state, PAGE.to_owned()));
@@ -1154,4 +1155,71 @@ fn a_video_watched_to_its_end_does_not_come_back() {
     assert!(!current_item_ended(&run.state, None, None, Some(120.0)));
     run.stop();
     assert!(!folder.page_document().exists());
+}
+
+#[test]
+fn a_video_that_failed_keeps_its_place_and_queue_under_a_song() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.state.borrow_mut().history.record_source_with_title(
+        &PlaylistItem::Url(PAGE.to_owned()),
+        1200.0,
+        3600.0,
+        false,
+        false,
+        okp_core::nfo_metadata::HistoryTitleUpdate::Set("A long video".into()),
+    );
+    run.answer_with(&folder, "exit 1");
+    run.choose_the_video_in_a_queue(&folder);
+    run.until_refused();
+    run.a_song_comes_and_goes(&folder);
+    assert_eq!((run.items().len(), run.place()), (3, Some(1200.0)));
+}
+
+#[test]
+fn a_video_that_cannot_come_back_from_under_a_song_keeps_its_queue() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let copy = run.save_a_copy(&folder); // and nothing can reach YouTube
+    toggle_play_pause(&run.state);
+    run.plays_the_copy(&copy);
+    run.a_song_comes_and_goes(&folder);
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Failed);
+    assert_eq!(run.items().len(), 2);
+    assert!(run.place().unwrap() >= 77.0);
+}
+
+#[test]
+fn a_new_queue_whose_first_video_is_refused_is_not_kept_out_for_the_one_before() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    run.state.borrow_mut().playlist.keep_from_next_start();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(4)];
+    let _ = play_list(&run.state, rows.clone());
+    assert_eq!(run.items(), rows);
+    assert!(!run.state.borrow().playlist.is_kept_from_next_start());
+}
+
+impl Run {
+    fn a_song_comes_and_goes(&self, folder: &Folder) {
+        let song = vec![folder.item(3)];
+        assert!(crate::music_lane::start_lane(
+            &self.state,
+            MediaLane::Music,
+            song,
+            0,
+            0.0
+        ));
+        self.until_loaded();
+        let _ = crate::music_lane::swap_lanes(&self.state);
+    }
 }

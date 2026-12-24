@@ -716,7 +716,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
             OpenOutcome::Refused
         };
         state.playlist.opened(open, outcome);
-        if new_media && loaded {
+        if new_media && outcome != OpenOutcome::Refused {
             let private = state.private_session || across_private;
             state.playlist.new_queue_opened(private);
         }
