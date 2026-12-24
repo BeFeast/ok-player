@@ -143,7 +143,14 @@ fn close_request_reaches_the_root_window_and_knows_a_gone_window() {
     let binary = root.path().join("close-request");
     let xlib = root.path().join("xlib.c");
     fs::write(&xlib, FAKE_XLIB).unwrap();
+    // As the smoke script does: the headers may be outside the compiler's own folders.
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "x11"])
+        .output()
+        .expect("pkg-config should run");
+    assert_success(&flags);
     let compiled = Command::new("cc")
+        .args(String::from_utf8_lossy(&flags.stdout).split_whitespace())
         .arg(repository().join("scripts/send-x11-close-request.c"))
         .arg(&xlib)
         .arg("-o")
