@@ -140,7 +140,7 @@ struct TVVideoScreen: View {
             return
         }
         let player = AVPlayer(url: url)
-        let transport = PlayerTransport(player, from: request.start)
+        let transport = PlayerTransport(player, from: session.place)
         controller.player = player
         session.attach(transport, for: request)
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
@@ -166,6 +166,7 @@ struct TVVideoScreen: View {
                 player.automaticallyWaitsToMinimizeStalling = true
                 if player.timeControlStatus == .paused, !transport.pausedByViewer { player.play() }
             }
+            session.rememberPlace(request)
             let playing = player.timeControlStatus == .playing
             let paused = player.timeControlStatus == .paused && visible
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
