@@ -7,7 +7,7 @@
   Clip and the subtitle auto-sync run it.
 
   This is the only place the build is pinned: the static GPL win64 build of an
-  FFmpeg release branch from BtbN/FFmpeg-Builds. To update it, change $Tag,
+  FFmpeg release branch from FFmpeg-Builds/FFmpeg-Builds. To update it, change $Tag,
   $Build, $ZipSha256 and $Sha256 together. Take the build of the last day of a
   month: upstream deletes the others after about two weeks, and its rolling
   "latest" is missing now and then. The digest of the zip is in the release's
@@ -26,7 +26,7 @@ param(
     [string]$ZipSha256 = '9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14',
     [string]$Sha256 = '943fb4f3be0e00b59b266dcc29c9936334d8e562215a55019525e5ce42f1ae99',
     # Overridden only by scripts/tests/fetch-ffmpeg.Tests.ps1.
-    [string]$BaseUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download'
+    [string]$BaseUrl = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download'
 )
 $ErrorActionPreference = 'Stop'
 
