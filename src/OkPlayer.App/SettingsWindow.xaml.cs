@@ -1187,8 +1187,9 @@ public sealed partial class SettingsWindow : Window
                 return;
         }
         catch { return; } // another dialog is already open — ignore the concurrent open
-        int removed = App.History.Clear();
-        HistoryStatus.Text = removed == 0 ? "History was already empty"
+        int? removed = App.History.Clear();
+        HistoryStatus.Text = removed is null ? "Nothing cleared: the history could not be saved. Try again"
+            : removed == 0 ? "History was already empty"
             : $"Cleared {removed} item{(removed == 1 ? "" : "s")}";
     }
 
@@ -1298,8 +1299,12 @@ public sealed partial class SettingsWindow : Window
         MpvOptions.Clear();
         try
         {
-            string path = OkPlayer.Render.MpvVideoPanel.UserConfigPath;
-            string text = File.Exists(path) ? File.ReadAllText(path) : string.Empty;
+            string text = string.Empty;
+            if (!_mpvConf.Read(read => text = read))
+            {
+                MpvConfStatus.Text = MpvConfBusy;
+                return;
+            }
             // Comments and blank lines are dropped — the editor is key/value only (acceptable for v1). An
             // empty/absent file yields no rows.
             foreach (MpvOption opt in MpvConfText.Parse(text))
@@ -1308,6 +1313,10 @@ public sealed partial class SettingsWindow : Window
         catch { /* unreadable file — start from an empty editor rather than throw */ }
         MpvConfStatus.Text = string.Empty;
     }
+
+    // Knows whether mpv.conf was read: the editor would otherwise save its empty list over the viewer's options.
+    private readonly ViewerFile _mpvConf = new(OkPlayer.Render.MpvVideoPanel.UserConfigPath);
+    private const string MpvConfBusy = "mpv.conf can't be read right now. Open this page again to edit it";
 
     private void OnAddOption(object sender, RoutedEventArgs e)
     {
@@ -1334,6 +1343,11 @@ public sealed partial class SettingsWindow : Window
 
     private void OnMpvConfSave(object sender, RoutedEventArgs e)
     {
+        if (_mpvConf.Unread)
+        {
+            MpvConfStatus.Text = MpvConfBusy;
+            return;
+        }
         try
         {
             string path = OkPlayer.Render.MpvVideoPanel.UserConfigPath;
@@ -1344,34 +1358,11 @@ public sealed partial class SettingsWindow : Window
                 MpvOptions.Where(r => !OkPlayer.Render.MpvVideoPanel.IsProtectedOption(r.Key))
                           .Select(r => new MpvOption(r.Key, r.Value)));
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            WriteConfigAtomic(path, text);
-            MpvConfStatus.Text = "Saved · restart to apply";
+            MpvConfStatus.Text = _mpvConf.Write(text) ? "Saved · restart to apply" : "Couldn't save";
         }
         catch
         {
             MpvConfStatus.Text = "Couldn't save";
-        }
-    }
-
-    // Write to a temp file then atomically replace, retrying across the brief shared locks Defender / the
-    // Search indexer take on a freshly written file under %APPDATA% — the same transient-lock fix as
-    // SettingsService.Save()/HistoryService.Save(), so a sharing violation can't truncate or drop the save.
-    // After the retries the exception propagates to OnMpvConfSave, which reports "Couldn't save".
-    private static void WriteConfigAtomic(string path, string text)
-    {
-        string tmp = path + ".tmp";
-        for (int attempt = 0; ; attempt++)
-        {
-            try
-            {
-                File.WriteAllText(tmp, text);
-                File.Move(tmp, path, overwrite: true); // replace in one step so a crash can't truncate the config
-                return;
-            }
-            catch (Exception ex) when (attempt < 8 && ex is IOException or UnauthorizedAccessException)
-            {
-                System.Threading.Thread.Sleep(30); // up to ~240ms; the scanner's lock clears well within this
-            }
         }
     }
 

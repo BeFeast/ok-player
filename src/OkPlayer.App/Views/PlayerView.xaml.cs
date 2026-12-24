@@ -165,7 +165,7 @@ public sealed partial class PlayerView : UserControl
         _idleTimer.Tick += (_, _) => HideChrome();
 
         _toastTimer = DispatcherQueue.CreateTimer();
-        _toastTimer.Interval = TimeSpan.FromMilliseconds(1700);
+        _toastTimer.Interval = ToastTime;
         _toastTimer.IsRepeating = false;
         _toastTimer.Tick += (_, _) => ToastHideSb.Begin();
 
@@ -294,6 +294,19 @@ public sealed partial class PlayerView : UserControl
         Focus(FocusState.Programmatic);
         SyncSubDelayBox(force: true);
         ApplyMediaPresence();
+        ShowFileNotices();
+    }
+
+    /// <summary>Say once that the viewer's history or settings could not be read.</summary>
+    private void ShowFileNotices()
+    {
+        string notice = string.Join(". ", new[] { _history.TakeNotice(), App.Settings.TakeNotice() }.OfType<string>());
+        if (notice.Length == 0)
+            return;
+        ShowToast(notice);
+        _toastTimer.Stop();
+        _toastTimer.Interval = TimeSpan.FromSeconds(7); // more to read than usual
+        _toastTimer.Start();
     }
 
     // Light-first shell: over Mica show the Welcome card with no video plane / no over-video chrome;
@@ -1394,6 +1407,15 @@ public sealed partial class PlayerView : UserControl
             ShowToast($"Bookmark added at {FormatPreviewTime(Vm.Position)}");
             LoadBookmarks();
         }
+        else if (Vm.HasMedia)
+            SayNotAdded("bookmark");
+    }
+
+    /// <summary>The viewer asked for a mark and History takes none now: say why, where there is a reason to give.</summary>
+    private void SayNotAdded(string mark)
+    {
+        if (_currentPath is { } path && HistoryFormat.NotAddedLabel(_history.Private, _history.IsRemoved(path), mark) is { } why)
+            ShowToast(why);
     }
 
     private void LoadBookmarks()
@@ -1416,7 +1438,8 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: BookmarkEntry b } && _currentPath is { } path)
         {
-            _history.RemoveBookmark(path, b.Time);
+            if (!_history.RemoveBookmark(path, b.Time))
+                ShowToast("Bookmark not removed: the history could not be saved");
             LoadBookmarks();
         }
     }
@@ -1431,6 +1454,8 @@ public sealed partial class PlayerView : UserControl
             ShowToast($"Chapter added at {FormatPreviewTime(Vm.Position)}");
             LoadUserChapters();
         }
+        else if (Vm.HasMedia)
+            SayNotAdded("chapter");
     }
 
     private void LoadUserChapters()
@@ -1446,7 +1471,8 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: ChapterInfo c } && _currentPath is { } path)
         {
-            _history.RemoveUserChapter(path, c.Time);
+            if (!_history.RemoveUserChapter(path, c.Time))
+                ShowToast("Chapter not removed: the history could not be saved");
             LoadUserChapters();
         }
     }
@@ -1514,6 +1540,7 @@ public sealed partial class PlayerView : UserControl
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
         Vm.CloseFile();          // stop mpv + clear title/tracks/chapters; flips HasMedia → ApplyMediaPresence → Welcome
         _currentPath = null;
+        _history.Closed();
         _reachedEnd = false;
         _resume.Clear();
         _resumeSubId = _resumeAudioId = null;
@@ -1620,6 +1647,7 @@ public sealed partial class PlayerView : UserControl
                 break;
         }
         RefreshHomeLead();
+        RefreshRecordingLabel();
         // Two welcome layouts: recents-forward Home when there is any history,
         // else the centred first-run hero.
         bool hasRecents = Recents.Count > 0;
@@ -1714,7 +1742,7 @@ public sealed partial class PlayerView : UserControl
                 if (!OkPlayer.Core.HomeLead.CanMakePicture(entry.Path, Vm.HasMedia ? _currentPath : null))
                     continue;
                 var rec = _history.Get(entry.Path);
-                string poster = System.IO.Path.Combine(dir, PosterHash(entry.Path) + ".png");
+                string poster = System.IO.Path.Combine(dir, OkPlayer.Core.PosterFiles.NameFor(entry.Path) + ".png");
                 if (IsYouTube(entry.Path))
                     continue; // a watch page is not a stream the poster engine can decode
                 if (OkPlayer.Core.MediaFormats.IsAudio(entry.Path))
@@ -1869,12 +1897,6 @@ public sealed partial class PlayerView : UserControl
         catch { return null; }
     }
 
-    private static string PosterHash(string path)
-    {
-        byte[] hash = System.Security.Cryptography.SHA1.HashData(System.Text.Encoding.UTF8.GetBytes(path));
-        return System.Convert.ToHexString(hash);
-    }
-
     // ---- media info (design band 13: Streams) ----
 
     private MediaInfoWindow? _mediaInfoWindow; // the open inspector window (single instance), or null
@@ -1896,6 +1918,7 @@ public sealed partial class PlayerView : UserControl
     /// welcome recents and, if a file is open, its now-stale bookmarks/user-chapters too.</summary>
     private void OnHistoryChanged() => DispatcherQueue.TryEnqueue(() =>
     {
+        ShowFileNotices(); // it may have been read only now, and be damaged
         LoadRecents();
         if (_currentPath is not null)
         {
@@ -1904,12 +1927,20 @@ public sealed partial class PlayerView : UserControl
         }
     });
 
+    private void RefreshRecordingLabel()
+    {
+        RecordingText.Text = HistoryFormat.RecordingLabel(_history.Private);
+        RecordingDot.Opacity = _history.Private ? 0.4 : 1.0;
+    }
+
     /// <summary>Toggle the incognito session: while on, nothing is written to history (no resume
     /// position, no recents). Session-scoped — resets off on restart. Existing recents stay visible.</summary>
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
         _queueResume.PrivateChanged(_history.Private);
+        RefreshRecordingLabel();
+        HistorySurface.PrivateChanged();
         if (_history.Private)
             _scribeWindow?.CancelSending();
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
@@ -2726,12 +2757,15 @@ public sealed partial class PlayerView : UserControl
 
     // ---- toasts ----
 
+    private static readonly TimeSpan ToastTime = TimeSpan.FromMilliseconds(1700);
+
     private void ShowToast(string message)
     {
         if (_viewUnloaded) return;
         ToastText.Text = message;
         ToastShowSb.Begin();
         _toastTimer.Stop();
+        _toastTimer.Interval = ToastTime;
         _toastTimer.Start();
     }
 
@@ -2906,6 +2940,7 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
+            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn); // after the outgoing file, maybe this very one, was saved
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
@@ -3479,7 +3514,9 @@ public sealed partial class PlayerView : UserControl
             else
             {
                 ShowToast("Up next… " + UpNext.TitleOf(next));
-                PlayFromPlaylist(next, keepPage: true);
+                _queueMovesOn = true;
+                try { PlayFromPlaylist(next, keepPage: true); }
+                finally { _queueMovesOn = false; }
             }
         }
     }

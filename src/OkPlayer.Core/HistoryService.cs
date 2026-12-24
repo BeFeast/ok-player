@@ -70,13 +70,21 @@ public sealed class HistoryService
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    private readonly string? _path; // null when AppData is unavailable — persistence is disabled, not fatal
+    private readonly ViewerFile? _file; // null when AppData is unavailable — persistence is disabled, not fatal
+    private readonly string? _posters;  // the folder of the pictures the player makes, or null when there is none
+    private readonly object _disk = new(); // held around every use of _file, and always taken before _lock
     private readonly object _lock = new();
     private Dictionary<string, FileRecord> _records = new(KeyComparer.Instance);
     private readonly MissingFiles _files; // which remembered files are gone, found out in the background
 
     // Other paths of files, through links, under which something may be saved. Not persisted.
     private readonly Dictionary<string, string> _alsoKnownAs = new(StringComparer.OrdinalIgnoreCase);
+
+    private string? _playing; // the key of what is open in the player, or null
+    // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
+    private readonly HashSet<string> _removedWhilePlaying = new(KeyComparer.Instance);
+    private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
+    private bool _busyNotice, _damagedNotice; // the viewer has yet to be told
 
     /// <summary>
     /// Private (incognito) session: when true, no new playback data is recorded — <see cref="Record"/>,
@@ -115,65 +123,156 @@ public sealed class HistoryService
         {
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OkPlayer");
             Directory.CreateDirectory(dir);
-            _path = Path.Combine(dir, "history.json");
+            _file = new ViewerFile(Path.Combine(dir, "history.json"));
+            _posters = Path.Combine(dir, "posters");
         }
-        catch { _path = null; } // can't reach AppData: run without persistence rather than failing to start
-        Load();
+        catch { _file = null; } // can't reach AppData: run without persistence rather than failing to start
+        if (!CatchUp(ViewerFile.Retries))
+            _ = CatchUpLaterAsync(TimeSpan.FromSeconds(1));
     }
 
     /// <summary>Test seam: persist to a caller-supplied path (or null for in-memory only) instead of %APPDATA%,
-    /// and optionally replace the look at the disk.</summary>
-    internal HistoryService(string? path, MissingFiles? files = null)
+    /// and optionally replace the look at the disk. A file in use is not tried again in the background.</summary>
+    internal HistoryService(string? path, MissingFiles? files = null, string? posters = null)
     {
         _files = files ?? new MissingFiles(FileCheck.Check);
-        _path = path;
-        Load();
+        _file = path is null ? null : new ViewerFile(path);
+        _posters = posters;
+        CatchUp(ViewerFile.Retries);
     }
 
-    private void Load()
+    /// <summary>What the viewer has to be told about the file, once each, or null.</summary>
+    public string? TakeNotice()
     {
-        try
+        lock (_disk)
         {
-            if (_path is null || !File.Exists(_path))
-                return;
-            var data = JsonSerializer.Deserialize<Dictionary<string, FileRecord>>(File.ReadAllText(_path), JsonOpts);
-            if (data is not null)
-                _records = FromStored(data);
+            string? notice = _damagedNotice ? "Your history file is damaged. A copy is kept, and a new history starts"
+                : _busyNotice && _file is { Unread: true } ? "Your history can't be read right now. It is kept, and comes back by itself"
+                : null;
+            _busyNotice = _damagedNotice = false;
+            return notice;
         }
-        catch { /* corrupt/unreadable history is non-fatal — start fresh */ }
     }
 
-    /// <summary>Best-effort write that never throws. False when the file could not be written.</summary>
+    /// <summary>Have what is in the file, unless it is here already. Whatever was recorded without it is put
+    /// together with it.</summary>
+    /// <returns>False while the file cannot be read. It must not be replaced then.</returns>
+    private bool CatchUp(int retries) => CatchUp(retries, out _);
+
+    /// <param name="unsaved">The file was read now, and there is more here than in it.</param>
+    private bool CatchUp(int retries, out bool unsaved)
+    {
+        unsaved = false;
+        bool late;
+        lock (_disk)
+        {
+            if (_file is null || (_caughtUp && !_file.Unread))
+                return true;
+            late = _caughtUp;
+            _caughtUp = true;
+            Dictionary<string, FileRecord>? stored = null;
+            if (!_file.Read(text => stored = FromStored(
+                    JsonSerializer.Deserialize<Dictionary<string, FileRecord>>(text, JsonOpts) ?? throw new JsonException()),
+                    retries))
+            {
+                _busyNotice |= !late;
+                return false;
+            }
+            _damagedNotice |= _file.Damaged;
+            lock (_lock)
+            {
+                unsaved = _records.Count > 0;
+                foreach (var (path, record) in stored ?? [])
+                    _records[path] = _records.TryGetValue(path, out var recorded) ? AfterReading(recorded, record) : record;
+                if (late)
+                    foreach (string path in Stale(_keepDays))
+                        unsaved |= _records.Remove(path);
+            }
+        }
+        if (late)
+            Changed?.Invoke();
+        return true;
+    }
+
+    private bool _caughtUp; // the file was looked at; whether it could be read is what ViewerFile.Unread says
+
+    /// <summary>Try a file in use again and again, less often as time goes by, until it can be read.</summary>
+    internal async Task CatchUpLaterAsync(TimeSpan pause)
+    {
+        bool unsaved;
+        do
+        {
+            await Task.Delay(pause).ConfigureAwait(false);
+            if (pause < TimeSpan.FromSeconds(30))
+                pause *= 2;
+        }
+        while (!CatchUp(0, out unsaved));
+        if (unsaved)
+            Save();
+    }
+
+    /// <summary>One record out of what was written down while the file could not be read, and what was in it. A film
+    /// that had been finished and was started again meanwhile is no longer finished; otherwise the furthest place
+    /// counts.</summary>
+    private static FileRecord AfterReading(FileRecord recorded, FileRecord stored)
+    {
+        FileRecord both = Merge(recorded, stored);
+        if (stored.Finished && recorded.Duration > 0)
+            (both.Position, both.Duration, both.Finished) = (recorded.Position, recorded.Duration, recorded.Finished);
+        if (recorded.Title == UntitledVideo)
+            both.Title = stored.Title ?? recorded.Title;
+        both.UserChapters = recorded.UserChapters
+            .Concat(stored.UserChapters.Where(c => !recorded.UserChapters.Any(r => Math.Abs(r.Time - c.Time) < 0.5)))
+            .OrderBy(c => c.Time).ToList();
+        return both;
+    }
+
+    /// <summary>Best-effort write that never throws. False when the file could not be written, which includes that it
+    /// could not be read yet.</summary>
     private bool Save()
     {
-        if (_path is null)
+        if (_file is null)
             return true; // persistence disabled this session
-        string json;
-        lock (_lock)
-            json = JsonSerializer.Serialize(ToStored(_records), JsonOpts);
-        string tmp = _path + ".tmp";
-        // Files under %APPDATA% take brief exclusive locks from Defender and the Search indexer, which scan
-        // each newly written file. That made the atomic replace throw a sharing violation and — because the
-        // failure was swallowed — silently drop the save, losing the resume position and the remembered track
-        // choice. Retry across the transient lock so the save actually lands (same fix as SettingsService.Save).
-        for (int attempt = 0; ; attempt++)
+        if (!CatchUp(ViewerFile.Retries))
+            return false;
+        lock (_disk)
         {
-            try
-            {
-                File.WriteAllText(tmp, json);
-                File.Move(tmp, _path, overwrite: true); // replace in one step so a crash can't truncate history
-                return true;
-            }
-            catch (Exception ex) when (attempt < 8 && ex is IOException or UnauthorizedAccessException)
-            {
-                System.Threading.Thread.Sleep(30); // up to ~240ms; the scanner's lock clears well within this
-            }
-            catch
-            {
-                return false; // give up after the retries (or an unexpected error) — Save stays best-effort, never throws
-            }
+            string json;
+            lock (_lock)
+                json = JsonSerializer.Serialize(ToStored(_records), JsonOpts);
+            return _file.Write(json);
         }
     }
+
+    /// <summary>The player opened <paramref name="path"/>.</summary>
+    /// <param name="byViewer">The viewer chose it, so that it may be written down again after it was removed. False
+    /// when the queue moved on by itself.</param>
+    public void Opened(string path, bool byViewer)
+    {
+        lock (_lock)
+        {
+            _playing = Key(path);
+            if (byViewer)
+                _removedWhilePlaying.Remove(_playing);
+        }
+    }
+
+    /// <summary>Nothing is open in the player any more.</summary>
+    public void Closed()
+    {
+        lock (_lock)
+            _playing = null;
+    }
+
+    /// <summary>The viewer removed this while it played and has not opened it since: nothing is written down for
+    /// it.</summary>
+    public bool IsRemoved(string path)
+    {
+        lock (_lock)
+            return _removedWhilePlaying.Contains(Key(path));
+    }
+
+    private bool Records(string path) => !Private && IsTrackable(path) && !IsRemoved(path);
 
     public FileRecord? Get(string path)
     {
@@ -221,7 +320,13 @@ public sealed class HistoryService
     {
         var records = new Dictionary<string, FileRecord>(KeyComparer.Instance);
         foreach (var (key, record) in stored)
+        {
+            if (record is null)
+                continue;
+            record.Bookmarks ??= new();
+            record.UserChapters ??= new();
             records.TryAdd(Key(key), record);
+        }
         return records;
     }
 
@@ -283,7 +388,7 @@ public sealed class HistoryService
     public void Record(string path, double position, double duration, bool finished = false,
                        int? subtitleId = null, int? audioId = null, string? title = null)
     {
-        if (Private || !IsTrackable(path))
+        if (!Records(path))
             return;
         lock (_lock)
         {
@@ -303,10 +408,11 @@ public sealed class HistoryService
     }
 
     /// <summary>Add a bookmark; returns false (no toast) for untrackable paths such as URLs, or while
-    /// a <see cref="Private"/> session is active (nothing is persisted in incognito).</summary>
+    /// a <see cref="Private"/> session is active (nothing is persisted in incognito), or after the file
+    /// was removed while it played (<see cref="IsRemoved"/>).</summary>
     public bool AddBookmark(string path, double time)
     {
-        if (Private || !IsTrackable(path))
+        if (!Records(path))
             return false;
         lock (_lock)
         {
@@ -326,13 +432,33 @@ public sealed class HistoryService
         return true;
     }
 
+    /// <summary>Name the picture of an entry. Never makes an entry: a picture takes a while, and the entry may have
+    /// been removed meanwhile. The picture is deleted then.</summary>
     public void SetPoster(string path, string posterPath)
     {
-        if (Private || !IsTrackable(path))
+        if (!IsTrackable(path))
             return;
+        bool known;
         lock (_lock)
-            GetOrCreate(path).PosterPath = posterPath;
-        Save();
+        {
+            known = Find(path) is not null;
+            if (known && !Private)
+                Own(path)!.PosterPath = posterPath;
+        }
+        if (!known)
+            DeleteUnusedPosters();
+        else if (!Private)
+            Save();
+    }
+
+    private void DeleteUnusedPosters()
+    {
+        if (_posters is null)
+            return;
+        List<(string, string?)> entries;
+        lock (_lock)
+            entries = _records.Select(kv => (kv.Key, kv.Value.PosterPath)).ToList();
+        PosterFiles.DeleteUnused(_posters, entries);
     }
 
     public IReadOnlyList<double> GetBookmarks(string path)
@@ -341,19 +467,34 @@ public sealed class HistoryService
             return Find(path) is { } r ? r.Bookmarks.ToList() : new List<double>();
     }
 
-    public void RemoveBookmark(string path, double time)
+    /// <summary>False when that could not be saved; the bookmark is still there then.</summary>
+    public bool RemoveBookmark(string path, double time) => RemoveMarks(path, r => r.Bookmarks, b => Math.Abs(b - time) < 0.01);
+
+    private bool RemoveMarks<T>(string path, Func<FileRecord, List<T>> marksOf, Predicate<T> goes)
     {
+        if (!CatchUp(ViewerFile.Retries))
+            return false;
+        List<T>? marks = null, before = null;
+        lock (_lock)
+            if (Own(path) is { } r)
+            {
+                marks = marksOf(r);
+                before = marks.ToList();
+                marks.RemoveAll(goes);
+            }
+        if (marks is null || Save())
+            return true;
         lock (_lock)
         {
-            if (Own(path) is { } r)
-                r.Bookmarks.RemoveAll(b => Math.Abs(b - time) < 0.01);
+            marks.Clear();
+            marks.AddRange(before!);
         }
-        Save();
+        return false;
     }
 
     public bool AddUserChapter(string path, double time, string title)
     {
-        if (Private || !IsTrackable(path))
+        if (!Records(path))
             return false;
         bool added = false;
         lock (_lock)
@@ -386,15 +527,9 @@ public sealed class HistoryService
         Save();
     }
 
-    public void RemoveUserChapter(string path, double time)
-    {
-        lock (_lock)
-        {
-            if (Own(path) is { } r)
-                r.UserChapters.RemoveAll(c => Math.Abs(c.Time - time) < 0.01);
-        }
-        Save();
-    }
+    /// <summary>False when that could not be saved; the chapter is still there then.</summary>
+    public bool RemoveUserChapter(string path, double time) =>
+        RemoveMarks(path, r => r.UserChapters, c => Math.Abs(c.Time - time) < 0.01);
 
     /// <summary>The user's own chapters for a file (copies, so callers can't mutate the stored list).</summary>
     public IReadOnlyList<ChapterMark> GetUserChapters(string path)
@@ -454,14 +589,26 @@ public sealed class HistoryService
             return HistoryEditResult.Unchanged;
         if (await _files.ConfirmAsync(paths) is not { } missing)
             return HistoryEditResult.NoAnswer;
-        var removed = new Dictionary<string, FileRecord>();
+        var gone = new HashSet<string>(missing, KeyComparer.Instance);
+        return RemoveWhere((path, _) => gone.Contains(path), byViewer: true, out int _);
+    }
+
+    /// <summary>Remove entries in one write, or none when it fails, and the pictures only they had.</summary>
+    /// <param name="byViewer">The viewer asked for exactly these: they are told to who else remembers them, and what
+    /// plays does not come back.</param>
+    private HistoryEditResult RemoveWhere(Func<string, FileRecord, bool> goes, bool byViewer, out int count)
+    {
+        count = 0;
+        if (!CatchUp(ViewerFile.Retries))
+            return HistoryEditResult.NotSaved;
+        List<KeyValuePair<string, FileRecord>> removed;
         List<string> names;
         lock (_lock)
         {
-            names = missing.SelectMany(name => Names(name)).ToList();
-            foreach (string path in missing)
-                if (_records.Remove(path, out var record))
-                    removed[path] = record;
+            removed = _records.Where(kv => goes(kv.Key, kv.Value)).ToList();
+            names = removed.SelectMany(kv => Names(kv.Key)).ToList();
+            foreach (var (path, _) in removed)
+                _records.Remove(path);
         }
         if (removed.Count == 0)
             return HistoryEditResult.Unchanged;
@@ -472,7 +619,17 @@ public sealed class HistoryService
                     _records.TryAdd(path, record);
             return HistoryEditResult.NotSaved;
         }
-        Removed?.Invoke(names);
+        count = removed.Count;
+        lock (_lock)
+        {
+            foreach (var (path, _) in removed)
+                _alsoKnownAs.Remove(path);
+            if (byViewer && _playing is not null && names.Contains(_playing, KeyComparer.Instance))
+                _removedWhilePlaying.UnionWith(names);
+        }
+        DeleteUnusedPosters();
+        if (byViewer)
+            Removed?.Invoke(names);
         Changed?.Invoke();
         return HistoryEditResult.Done;
     }
@@ -489,6 +646,8 @@ public sealed class HistoryService
             return HistoryEditResult.NotThere;
         if (!MediaFormats.IsMedia(to))
             return HistoryEditResult.NotMedia;
+        if (!CatchUp(ViewerFile.Retries))
+            return HistoryEditResult.NotSaved;
         FileRecord? old, other;
         lock (_lock)
         {
@@ -565,53 +724,31 @@ public sealed class HistoryService
     internal static bool IsNetworkPath(string path, Func<string, DriveType?> rootDriveType)
         => NetworkPath.IsNetwork(path, rootDriveType);
 
-    /// <summary>Wipe all watch history (resume positions, recents, bookmarks, user chapters). Returns
-    /// the number of file records removed. Persists the empty store so it survives restart.</summary>
-    public int Clear()
+    /// <summary>Wipe all watch history (resume positions, recents, bookmarks, user chapters) and its pictures. What
+    /// plays goes on, and is not written down again until the viewer opens it again.</summary>
+    /// <returns>The number of files forgotten, or null when that could not be saved; nothing changed then.</returns>
+    public int? Clear()
     {
-        int removed = ClearRecords();
+        if (RemoveWhere((_, _) => true, byViewer: false, out int removed) == HistoryEditResult.NotSaved)
+            return null;
+        lock (_lock)
+            if (_playing is not null)
+                _removedWhilePlaying.Add(_playing); // also when it had no entry yet
+        if (removed == 0)
+            DeleteUnusedPosters(); // some may be left from before
         Cleared?.Invoke();
         return removed;
     }
 
-    private int ClearRecords()
-    {
-        int removed;
-        lock (_lock)
-        {
-            removed = _records.Count;
-            if (removed == 0)
-                return 0;
-            _records = new Dictionary<string, FileRecord>(KeyComparer.Instance);
-        }
-        Save();
-        Changed?.Invoke();
-        return removed;
-    }
-
-    /// <summary>Remove a single file's entry (resume position, bookmarks, user chapters, poster).
-    /// Returns true if a record existed and was dropped. Persists and fires <see cref="Changed"/> so
-    /// open surfaces — the recents shelf and the History list — refresh instead of showing it again.</summary>
-    public bool Remove(string path)
+    /// <summary>Remove a single file's entry (resume position, bookmarks, user chapters, poster). Raises
+    /// <see cref="Changed"/> so open surfaces — the recents shelf and the History list — refresh instead of showing it
+    /// again. What plays goes on, and is not written down again until the viewer opens it again.</summary>
+    public HistoryEditResult Remove(string path)
     {
         if (string.IsNullOrEmpty(path))
-            return false;
+            return HistoryEditResult.Unchanged;
         path = Key(path);
-        bool removed;
-        List<string> names;
-        lock (_lock)
-        {
-            names = Names(path);
-            _alsoKnownAs.Remove(path);
-            removed = _records.Remove(path);
-        }
-        if (removed)
-        {
-            Save();
-            Removed?.Invoke(names);
-            Changed?.Invoke();
-        }
-        return removed;
+        return RemoveWhere((key, _) => KeyComparer.Instance.Equals(key, path), byViewer: true, out int _);
     }
 
     /// <summary>The path of an entry, and the real paths of files that were reached through it.</summary>
@@ -624,28 +761,29 @@ public sealed class HistoryService
     /// timestamp are kept. Returns the number pruned; persists only when something was removed.</summary>
     public int PruneOlderThan(int days)
     {
+        _keepDays = days;
         if (days <= 0)
             return 0;
-        DateTime cutoff = DateTime.UtcNow.AddDays(-days);
-        int removed;
+        HashSet<string> stale;
         lock (_lock)
-        {
-            var stale = _records
-                .Where(kv => DateTime.TryParse(
-                    kv.Value.LastOpenedUtc, null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var t) && t < cutoff)
-                .Select(kv => kv.Key)
-                .ToList();
-            foreach (string key in stale)
-                _records.Remove(key);
-            removed = stale.Count;
-        }
-        if (removed > 0)
-        {
-            Save();
-            Changed?.Invoke(); // a retention change can prune visible recents — let the player refresh
-        }
+            stale = Stale(days);
+        if (stale.Count == 0)
+            return 0;
+        RemoveWhere((path, _) => stale.Contains(path), byViewer: false, out int removed);
         return removed;
+    }
+
+    private HashSet<string> Stale(int days)
+    {
+        var stale = new HashSet<string>(KeyComparer.Instance);
+        if (days <= 0)
+            return stale;
+        DateTime cutoff = DateTime.UtcNow.AddDays(-days);
+        foreach (var (path, record) in _records)
+            if (DateTime.TryParse(record.LastOpenedUtc, null, System.Globalization.DateTimeStyles.RoundtripKind, out var t)
+                && t < cutoff)
+                stale.Add(path);
+        return stale;
     }
 
     private FileRecord GetOrCreate(string path)
