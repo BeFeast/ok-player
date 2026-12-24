@@ -1,6 +1,11 @@
 import Darwin
 import Foundation
+#if os(tvOS)
+import Network
+import UIKit
+#else
 import SystemConfiguration
+#endif
 
 /// The IPv4 addresses a phone could reach this Mac at. The core keeps only private and
 /// overlay ranges.
@@ -40,11 +45,40 @@ enum RemoteNetwork {
 
     /// The name in System Settings → General → Sharing.
     static var computerName: String {
+        #if os(tvOS)
+        // tvOS hands apps the model instead of the user's name; the name on the network
+        // comes from that one.
+        var host = [CChar](repeating: 0, count: 256)
+        gethostname(&host, host.count - 1)
+        return deviceName(UIDevice.current.name, host: String(cString: host))
+        #else
         let name = SCDynamicStoreCopyComputerName(nil, nil) as String?
         return name.flatMap { $0.isEmpty ? nil : $0 } ?? "OK Player"
+        #endif
+    }
+
+    /// `Living-Room.local` for a device that calls itself just "Apple TV".
+    static func deviceName(_ name: String, host: String) -> String {
+        if !name.isEmpty, name != "Apple TV" { return name }
+        let label = host.split(separator: ".").first.map(String.init) ?? ""
+        if label.isEmpty || label.lowercased() == "localhost" { return "Apple TV" }
+        return label.replacingOccurrences(of: "-", with: " ")
     }
 }
 
+#if os(tvOS)
+/// Tells when the network changes. `onChange` runs on the main queue.
+final class RemoteNetworkWatch {
+    private let monitor = NWPathMonitor()
+
+    init?(onChange: @escaping () -> Void) {
+        monitor.pathUpdateHandler = { _ in onChange() }
+        monitor.start(queue: .main)
+    }
+
+    deinit { monitor.cancel() }
+}
+#else
 /// Tells when an IPv4 address of this Mac comes or goes: another Wi-Fi, waking up, a
 /// tunnel. `onChange` runs on the main queue.
 final class RemoteNetworkWatch {
@@ -69,3 +103,4 @@ final class RemoteNetworkWatch {
     // Released on the main queue, where it is also called: nothing comes later.
     deinit { if let store { SCDynamicStoreSetDispatchQueue(store, nil) } }
 }
+#endif

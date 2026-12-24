@@ -25,6 +25,7 @@ pub(super) struct Shell {
     offered: Mutex<Vec<Ipv4Addr>>,
     jellyfin: Mutex<Option<Arc<Mutex<Jellyfin>>>>,
     youtube: Mutex<YoutubeAccount>,
+    features: Mutex<HostFeatures>,
 }
 
 impl RemoteHost for Shell {
@@ -74,6 +75,9 @@ impl RemoteHost for Shell {
     }
     fn youtube_account(&self) -> YoutubeAccount {
         self.youtube.lock().unwrap().clone()
+    }
+    fn features(&self) -> HostFeatures {
+        *self.features.lock().unwrap()
     }
 }
 
@@ -1391,4 +1395,63 @@ fn subscriptions_use_the_sign_in_and_search_never_does() {
         assert!(!search.headers.contains("authorization:"));
     }
     assert_eq!(requests[1].body["query"], "home lab");
+}
+
+#[test]
+fn a_player_without_youtube_volume_or_windows_says_so_and_refuses_nothing_loudly() {
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    let roles = |player: &Player| -> Vec<String> {
+        let top = player.get("/v1/browse", &token).json();
+        let items = top["items"].as_array().unwrap().clone();
+        items
+            .iter()
+            .map(|item| item["role"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let capabilities =
+        |player: &Player| player.get("/v1/info", &token).json()["capabilities"].clone();
+    let whole = json!([
+        "browse",
+        "search",
+        "play",
+        "transport",
+        "volume",
+        "fullscreen"
+    ]);
+    assert_eq!(capabilities(&player), whole);
+    assert!(roles(&player).contains(&"subscriptions".to_owned()));
+
+    *player.shell.features.lock().unwrap() = HostFeatures {
+        youtube: false,
+        volume: false,
+        fullscreen: false,
+    };
+    assert_eq!(
+        capabilities(&player),
+        json!(["browse", "search", "play", "transport"])
+    );
+    assert_eq!(roles(&player), ["continue", "movies", "shows"]);
+    let feed = player.get("/v1/browse?node=youtube.subscriptions", &token);
+    assert_eq!(feed.status, 404);
+    let search = player.get("/v1/search?source=youtube&q=space", &token);
+    assert_eq!((search.status, search.code()), (503, "unavailable".into()));
+    let video = json!({"id":"v","item":"youtube.video.dQw4w9WgXcQ"});
+    assert_eq!(player.post("/v1/play", &token, &video).status, 404);
+    assert!(player.shell.plays.lock().unwrap().is_empty());
+
+    // An app from before this still shows a slider: nothing moves, nothing fails.
+    let before = player.get("/v1/state", &token).json();
+    for (id, action, value) in [
+        ("a", "volume", json!(30)),
+        ("b", "mute", json!(true)),
+        ("c", "fullscreen", json!(true)),
+    ] {
+        let body = json!({"id":id,"action":action,"value":value});
+        let answer = player.post("/v1/command", &token, &body);
+        assert_eq!((answer.status, answer.json()), (200, before.clone()));
+    }
+    assert!(player.shell.commands.lock().unwrap().is_empty());
+    player.post("/v1/command", &token, &json!({"id":"d","action":"pause"}));
+    assert_eq!(*player.shell.commands.lock().unwrap(), [Command::Pause]);
 }

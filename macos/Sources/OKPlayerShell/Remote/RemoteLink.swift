@@ -1,4 +1,7 @@
+// The Apple TV app sees the same header through its bridging header.
+#if canImport(COKPCore)
 import COKPCore
+#endif
 import Foundation
 
 /// The shared remote-control server behind the `okp_remote_*` C ABI, used from the main
@@ -9,12 +12,13 @@ final class RemoteLink {
         /// This profile's identity and paired phones.
         var directory: String
         var name: String
-        var platform = Platform.macos
+        var platform = "macos"
         var version: String
         /// Every IPv4 interface. The server checks each peer's address.
         var address = "0.0.0.0"
         /// The core's default. A taken port makes the system pick a free one.
         var port: UInt16 = 44650
+        var features = RemoteFeatures()
     }
 
     /// Called on the main queue, in the order the phones asked.
@@ -23,7 +27,7 @@ final class RemoteLink {
     private let mailbox = Mailbox()
 
     init?(config: Config) {
-        guard let json = try? SessionClient.encode(config),
+        guard let json = RemoteJSON.encode(config),
               let created = json.withCString({ okp_remote_new($0) }) else { return nil }
         handle = created
         mailbox.link = self
@@ -33,10 +37,10 @@ final class RemoteLink {
     deinit { close() }
 
     /// Start listening, or say in one sentence why not.
-    func start() -> Result<Void, SessionClientError> {
+    func start() -> Result<Void, RemoteProblem> {
         var problem = [CChar](repeating: 0, count: 512)
         guard okp_remote_start(handle, &problem, numericCast(problem.count)) else {
-            return .failure(SessionClientError(description: String(cString: problem)))
+            return .failure(RemoteProblem(description: String(cString: problem)))
         }
         return .success(())
     }
@@ -54,13 +58,13 @@ final class RemoteLink {
     var status: RemoteStatusDocument { document(okp_remote_status(handle)) ?? RemoteStatusDocument() }
 
     func publish(_ state: RemoteHostState) {
-        guard let json = try? SessionClient.encode(state) else { return }
+        guard let json = RemoteJSON.encode(state) else { return }
         _ = json.withCString { okp_remote_publish(handle, $0) }
     }
 
     func setPresence(name: String, addresses: [String]) {
         struct Presence: Encodable { var name: String; var addresses: [String] }
-        guard let json = try? SessionClient.encode(Presence(name: name, addresses: addresses)) else { return }
+        guard let json = RemoteJSON.encode(Presence(name: name, addresses: addresses)) else { return }
         _ = json.withCString { okp_remote_set_presence(handle, $0) }
     }
 
@@ -68,12 +72,12 @@ final class RemoteLink {
     func setPrivate(_ privateSession: Bool) { okp_remote_set_private(handle, privateSession) }
 
     /// `nil` is a player without a sign-in.
-    func setYouTubeCookies(_ cookies: [WebCookie]?) {
-        guard let cookies, let json = try? SessionClient.encode(cookies) else {
+    func setYouTubeCookies(_ document: String?) {
+        guard let document else {
             okp_remote_set_youtube_cookies(handle, nil)
             return
         }
-        json.withCString { okp_remote_set_youtube_cookies(handle, $0) }
+        document.withCString { okp_remote_set_youtube_cookies(handle, $0) }
     }
 
     /// Hand the server to the library, which lets it use its own client.
@@ -89,15 +93,14 @@ final class RemoteLink {
     func removePhone(_ id: String) -> String? { text(id.withCString { okp_remote_remove_phone(handle, $0) }) }
 
     static func settings(at path: String) -> RemoteSettings {
-        guard let settings = try? SessionClient.decode(RemoteSettings.self, from: path.withCString({ okp_remote_settings($0) }))
-        else { return RemoteSettings() }
-        return settings
+        owned(path.withCString { okp_remote_settings($0) })
+            .flatMap { RemoteJSON.decode(RemoteSettings.self, from: $0) } ?? RemoteSettings()
     }
 
     /// Saves next to the session's own settings and returns what went wrong, or `nil`.
     static func save(enabled: Bool? = nil, name: String? = nil, at path: String) -> String? {
         struct Edit: Encodable { var enabled: Bool?; var name: String? }
-        guard let json = try? SessionClient.encode(Edit(enabled: enabled, name: name)) else { return nil }
+        guard let json = RemoteJSON.encode(Edit(enabled: enabled, name: name)) else { return nil }
         return owned(path.withCString { path in json.withCString { okp_remote_edit_settings(path, $0) } })
     }
 
@@ -108,7 +111,7 @@ final class RemoteLink {
     }
 
     private func document<Value: Decodable>(_ text: UnsafeMutablePointer<CChar>?) -> Value? {
-        try? SessionClient.decode(Value.self, from: text)
+        Self.owned(text).flatMap { RemoteJSON.decode(Value.self, from: $0) }
     }
 
     private func text(_ text: UnsafeMutablePointer<CChar>?) -> String? { Self.owned(text) }

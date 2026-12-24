@@ -209,8 +209,15 @@ impl Server {
     }
 
     fn client_header(device_id: Uuid) -> Result<HeaderValue, Failure> {
+        let device = if cfg!(target_os = "tvos") {
+            "Apple TV"
+        } else if cfg!(target_os = "android") {
+            "Android TV"
+        } else {
+            "Desktop"
+        };
         let auth = format!(
-            r#"MediaBrowser Client="OK Player", Device="Desktop", DeviceId="{device_id}", Version="{}""#,
+            r#"MediaBrowser Client="OK Player", Device="{device}", DeviceId="{device_id}", Version="{}""#,
             env!("CARGO_PKG_VERSION")
         );
         HeaderValue::from_str(&auth).map_err(|_| Failure::InvalidRequest)
@@ -447,6 +454,80 @@ impl Server {
             return Err(Failure::InvalidReply);
         }
         Ok(response.into_body().into_reader())
+    }
+
+    /// Request a finite HLS presentation, and tell whether the picture should
+    /// come as it is. The server has the last word and encodes if it must.
+    pub(super) fn tv_stream(
+        self: &Arc<Self>,
+        item: Uuid,
+        start: f64,
+        hdr: bool,
+        tv: Option<super::tv_format::Tv>,
+        safe: bool,
+    ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
+        let info = self.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+        let (source, id) = info["MediaSources"]
+            .as_array()
+            .ok_or(Failure::InvalidReply)?
+            .iter()
+            .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
+            .find_map(|s| super::direct::file_source_id(s).map(|id| (s, id)))
+            .ok_or(Failure::Denied)?;
+        let tv = tv.unwrap_or_else(|| super::tv_format::Tv::apple(hdr));
+        let format = super::tv_format::choose(source, &tv, safe);
+        let session = Uuid::new_v4().simple();
+        let device = self.device_id;
+        let master = format!(
+            "/Videos/{}/master.m3u8?MediaSourceId={id}&DeviceId={device}&PlaySessionId={session}&{}",
+            item.simple(),
+            format.query
+        );
+        let reader = Arc::clone(self);
+        let owner = Arc::clone(self);
+        super::tv_proxy::Proxy::start(
+            self.origin(),
+            item,
+            &master,
+            start,
+            move |path, range| reader.tv_resource(path, range),
+            move || {
+                // Scope cancellation to this player even when a new session
+                // on the same device has already started.
+                let _ = owner
+                    .agent
+                    .delete(format!("{}/Videos/ActiveEncodings", owner.base))
+                    .header("Authorization", owner.auth.clone())
+                    .query("deviceId", device.to_string())
+                    .query("playSessionId", session.to_string())
+                    .call();
+            },
+        )
+        .map(|stream| (stream, format.copies_video))
+    }
+
+    fn tv_resource(
+        &self,
+        path: &str,
+        range: Option<&str>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        if self.stopped() {
+            return Err(Failure::Expired);
+        }
+        let mut get = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .header("Accept-Encoding", "identity");
+        if let Some(value) = range {
+            get = get.header("Range", value);
+        }
+        let response = get
+            .config()
+            .timeout_global(Some(Duration::from_secs(42)))
+            .build()
+            .call();
+        Self::checked(path, response)
     }
 
     /// Fetch only one closed range of the original file from the signed-in origin.

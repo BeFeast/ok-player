@@ -1,0 +1,157 @@
+# OK Player for Apple TV
+
+This development alpha uses the desktop player's Rust Jellyfin client. It checks
+the saved server and account, lists visible libraries in server order and opens
+the first page. Browse folders with the Siri Remote. **Load More** requests
+another page. **Refresh** renews library access.
+
+## Play a video
+
+Starting with 0.1.0 (3), select a movie, episode, home video or music video
+with a play symbol to open the full-screen player. Use the remote to pause,
+resume or scrub. **Back** returns to the same folder. If the connection
+fails, choose **Try Again** or **Back to Library**. Opening a folder never
+starts playback.
+
+AVKit receives a temporary loopback HLS URL for the selected video. The core
+keeps the Jellyfin token and server URLs out of the player. The server needs to
+allow remuxing or transcoding for the account and be able to process the source.
+Closing the video retires the URL and requests cleanup for that play session.
+The player skips optional Jellyfin Trickplay thumbnail playlists when opening
+the video. This alpha does not report playback to Jellyfin History, save a resume point,
+download media for offline use or play audio-only albums.
+
+### Copied and encoded video
+
+Starting with 0.1.0 (6), the server copies what an Apple TV 4K decodes into
+fragmented MP4 instead of encoding it, which is what makes a film open quickly.
+`okp-core/src/jellyfin/tv_format.rs` chooses from the `MediaStreams` of `PlaybackInfo`.
+
+| Source | Request |
+| --- | --- |
+| 8-bit H.264 up to level 5.2, HEVC Main and Main 10 up to level 5.1, 4K | Copied |
+| HDR10, HDR10+, HLG and the base layer of Dolby Vision 7 and 8 | Copied if the TV and its screen show HDR |
+| AAC, AC-3 and E-AC-3 audio of a copied video | Copied |
+| Other audio of a copied video | Stereo AAC |
+| AV1, VC-1, MPEG-4, 10-bit H.264, interlaced or anamorphic video, Dolby Vision 5, HDR on an SDR screen | H.264 up to 1080p and stereo AAC, tone-mapped by the server |
+
+If a copied stream fails before its first picture, or shows none within 20 seconds, the
+app asks once for the encoded one. The stream opens at the resume point
+(`EXT-X-START`), and the loopback proxy asks for the segment there before the MP4 header,
+so the server starts ffmpeg once.
+
+## Phone Remote
+
+Starting with 0.1.0 (5), a paired iPhone with OK Player Remote chooses films and
+episodes and controls what plays here
+([docs/remote-protocol.md](../docs/remote-protocol.md)). Open **Phone Remote** at the
+top of the app and turn the switch on. It is off by default, and the server runs only
+while the app is on screen. Pairing shows a six-digit code over the whole screen.
+
+- A choice replaces what plays. **Resume** starts at the point the phone's list shows.
+- There is no YouTube here, and the TV keeps its own volume. The app reports that in
+  `capabilities`, and answers such a command with the unchanged state.
+- tvOS lets an app write files only to its caches, which it may empty. A copy of the
+  switch and the list of phones is therefore kept in the device-only Keychain.
+
+`Session/TVRemote.swift` maps the session to the phone's state and commands, and the
+host tests cover it. The server link, the controller, the announcement and the address
+list are the Mac app's files: `project.yml` compiles them from
+`macos/Sources/OKPlayerShell/Remote`, and `Session/RemoteProtocol.swift` is a link to
+the one that the host tests need.
+
+`tvos/build.sh simulator` builds for a tvOS Simulator, where the server stays on
+loopback and is not announced. `tvos/verify-remote.py` then acts as Jellyfin and as the
+phone. It makes an HEVC Main 10 or H.264 film and copies or encodes it with ffmpeg on
+demand, like the server. `UITests` turns the switch on with the Siri Remote's buttons.
+
+## Build
+
+Use Xcode with tvOS 17 or newer, XcodeGen, Python 3 and the workspace Rust
+toolchain. The app links a static build of okp-ffi with no live-mpv feature.
+The script also runs the host Swift tests and checks the compiled icon metadata.
+
+```sh
+rustup target add aarch64-apple-tvos
+tvos/build.sh unsigned
+```
+
+For development signing, set `OKP_TV_TEAM_ID` and run `tvos/build.sh`.
+Set `OKP_TV_UDID` to a hardware device ID if automatic development registration
+is needed. `XCODEGEN` can point to the XcodeGen executable. The optional
+`OKP_TV_SERVER_URL` only prefills an HTTPS address in the app, so leave it
+unset for shareable builds. It must never include credentials or a query string.
+The signed build and the unsigned check target physical Apple TV hardware.
+
+```sh
+xcrun devicectl device install app --device "$DEVICE" \
+    tvos/.build-xcode/Build/Products/Release-appletvos/OKPlayerTV.app
+```
+
+The app icon uses three parallax layers generated from the checked-in OK Player
+mark. Run `python3 tvos/generate-artwork.py` with librsvg and DejaVu Sans to
+regenerate the icons and the two Top Shelf variants.
+
+## Account setup
+
+Quick Connect is available for interactive setup. HTTPS connections can be
+remembered. A user can explicitly permit a private IPv4 address over HTTP for
+one session. The portable core rejects redirects and does not persist HTTP
+authorization.
+
+For unattended setup, provision a dedicated revocable Jellyfin device grant
+through an already trusted connection. Never use an admin API key or a grant
+copied from another installation. Prepare a restricted JSON file outside the
+checkout containing the following values.
+
+| Key | Value |
+| --- | --- |
+| OKP_TV_SERVER_URL | Exact HTTPS base, including any port and path |
+| OKP_TV_SERVER_ID | Server UUID returned by Jellyfin |
+| OKP_TV_USER_ID | Authenticated user's UUID |
+| OKP_TV_DEVICE_ID | Device UUID used to issue this specific grant |
+| OKP_TV_ACCESS_TOKEN | Access token for that device |
+| OKP_TV_PRIVATE_LIBRARIES | Optional array of library UUIDs to hide |
+| OKP_TV_ROUTE_IP | Optional private IPv4 socket for the same HTTPS origin |
+
+Use a paired device and install the signed app before transferring the file.
+Do not place the file inside the app bundle, source archive, logs or evidence.
+
+```sh
+xcrun devicectl device copy to --device "$DEVICE" --domain-type appDataContainer \
+    --domain-identifier com.befeast.okplayer.tv --source "$ENROLLMENT" \
+    --destination Library/Caches/OKPlayerEnrollment.json
+```
+
+On the next cold launch the app stores the grant in the device-only Keychain
+and removes the transferred file. The same fields can be supplied once via
+the launch environment, with the private library array encoded as a JSON string.
+Keep secrets out of shell history and process arguments. Remove the provisioning
+source after a verified sign-in. The optional LAN socket retains TLS validation
+for the original hostname and checks the server UUID. The core rechecks the
+public identity before sending the token to the server, validates the account
+with `/Users/Me` and reapplies library restrictions before browsing.
+
+**Sign Out** clears the local grant and requests a server logout. Revoke the
+device session on the server as well if the device was offline or misplaced.
+
+## Local connectivity check
+
+The alpha replaces `Library/Caches/OKPlayerConnectivity.json` on presentation
+state changes. Inspect `launchUTC`, `recordedUTC` and the current `state` via
+the paired device's app data container. On a successful cold launch, the
+initial `source` is `enrollment` or `environment`. On a subsequent launch it
+is `keychain`. Check that `authenticated` and `folderLoaded` are true and
+`busy` and `failed` are false, then inspect the visible library and entry
+counts. A request that returns no visible entries may still succeed. Sign-out
+clears the session state.
+
+The separate `playback` record contains the phase, approximate played seconds,
+video readiness and, on failure, the playback stage and available numeric
+error codes. The session records these changes during full-screen playback. A successful start should
+show `hasVideo` and increasing `playedSeconds`. Seeking does not count as time
+watched. `opening` tells how the video opened: `copied`, `retried` after a copy failed,
+milliseconds from the choice to the stream address (`url`), to a ready player (`ready`)
+and to the first picture (`picture`), and in `server` what the first `master`,
+`playlist`, `init` and `segment` answers took. This diagnostic contains no server addresses, user or media names,
+content identifiers, credentials or error messages.

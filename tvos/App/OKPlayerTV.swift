@@ -1,0 +1,306 @@
+import AVFoundation
+import SwiftUI
+
+private extension Color {
+    init(_ role: PaletteRole) {
+        let value = role.srgb.dark
+        self.init(.sRGB, red: Double(value >> 16) / 255,
+                  green: Double(value >> 8 & 255) / 255, blue: Double(value & 255) / 255)
+    }
+}
+
+@main
+@MainActor
+struct OKPlayerTV: App {
+    @State private var session: TVSession
+    @State private var confirmingSignOut = false
+    @State private var showingRemote = false
+    @State private var remote = TVRemoteModel()
+    @Environment(\.scenePhase) private var phase
+    private let connection: TVConnection
+
+    init() {
+        let connection = TVConnection()
+        self.connection = connection
+        let config = Bundle.main.url(forResource: "Server", withExtension: "plist")
+            .flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? PropertyListDecoder().decode([String: String].self, from: $0) }
+        _session = State(initialValue: TVSession(store: TVKeychain(), address: config?["Server"] ?? "",
+                                               recordPlayback: TVReceipt.record,
+                                               send: connection.send))
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            VStack(spacing: 34) {
+                header
+                if let warning = session.warning {
+                    Text(warning).font(.caption).foregroundStyle(Color(.warning))
+                }
+                if showingRemote {
+                    TVRemoteScreen(model: remote) { showingRemote = false }
+                } else if session.user != nil {
+                    LibraryScreen(session: session)
+                } else {
+                    SignInScreen(session: session)
+                }
+            }
+            .padding(.horizontal, 70)
+            .padding(.vertical, 38)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundStyle(Color(.text))
+            .background(Color(.canvas).ignoresSafeArea())
+            .preferredColorScheme(.dark)
+            .pairingCode(remote)
+            .task {
+                session.showsHDR = { AVPlayer.eligibleForHDRPlayback }
+                remote.connect(session, connection: connection)
+                #if targetEnvironment(simulator)
+                if let server = UserDefaults.standard.string(forKey: "OKPTestServer") {
+                    session.address = server
+                    session.allowHTTP = true
+                    await session.pair()
+                    return
+                }
+                #endif
+                await session.start()
+            }
+            .onChange(of: phase) { _, phase in remote.setAsleep(phase == .background) }
+            // A question left open would keep the video off the screen.
+            .onChange(of: session.opens) { confirmingSignOut = false }
+            .onChange(of: session.connectivity, initial: true) { _, snapshot in
+                TVReceipt.record(snapshot, playback: session.playback)
+            }
+            // One cover for all videos: one that replaces another swaps inside it.
+            .fullScreenCover(isPresented: Binding(get: { session.presentation != nil }, set: { shown in
+                if !shown, let current = session.presentation { session.closeVideo(current) }
+            })) {
+                if let request = session.presentation {
+                    TVVideoScreen(session: session, request: request)
+                        .id(request.id)
+                        .pairingCode(remote)
+                }
+            }
+            .alert("Sign out of Jellyfin?", isPresented: $confirmingSignOut) {
+                Button("Cancel", role: .cancel) {}
+                Button("Sign Out", role: .destructive) { Task { await session.signOut() } }
+            } message: {
+                Text("This removes the saved account from this Apple TV.")
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 24) {
+            Image("PlayerMark").resizable().frame(width: 105, height: 63)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 13))
+                .accessibilityHidden(true)
+            Text("OK Player").font(.headline)
+            Text("Jellyfin").foregroundStyle(Color(.textMuted))
+            Spacer()
+            // The page has its own way out, and its switch must get the focus.
+            if !showingRemote { Button("Phone Remote") { showingRemote = true } }
+            if !showingRemote, let user = session.user {
+                Label(user, systemImage: "person.crop.circle")
+                    .lineLimit(1).font(.callout)
+                Button("Refresh") { Task { await session.refresh() } }
+                    .disabled(session.status != nil)
+                Button("Sign Out") { confirmingSignOut = true }
+            }
+        }
+    }
+}
+
+private struct SignInScreen: View {
+    @Bindable var session: TVSession
+
+    var body: some View {
+        VStack(spacing: 34) {
+            if let code = session.code {
+                Text("Quick Connect").font(.title)
+                Text(code).font(.system(size: 110, weight: .semibold, design: .monospaced))
+                    .tracking(16).foregroundStyle(Color(.focus))
+                Text("In Jellyfin, open your profile and enter this code under Quick Connect.")
+                Button("Cancel") { Task { await session.signOut() } }
+            } else if let status = session.status {
+                ProgressView()
+                Text(status).font(.title3)
+            } else {
+                Text("Connect to Jellyfin").font(.title)
+                if let message = session.error {
+                    Text(message).foregroundStyle(Color(.warning))
+                        .multilineTextAlignment(.center)
+                }
+                if session.saved || session.error != nil {
+                    Button("Try Again") { Task { await session.retry() } }
+                }
+                if session.saved {
+                    Button("Forget This Account") { Task { await session.signOut() } }
+                } else {
+                    TextField("Server address", text: $session.address)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if session.address.lowercased().hasPrefix("http://") {
+                        Toggle("Allow unencrypted Quick Connect on this LAN for this session",
+                               isOn: $session.allowHTTP)
+                    }
+                    Button("Quick Connect") { Task { await session.pair() } }
+                        .disabled(session.address.isEmpty)
+                }
+            }
+        }
+        .frame(maxWidth: 1160, maxHeight: .infinity)
+    }
+}
+
+private struct LibraryScreen: View {
+    let session: TVSession
+    @FocusState private var focusedEntry: String?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 52) {
+            VStack(alignment: .leading, spacing: 22) {
+                Text("Libraries · \(session.libraries.count)").font(.headline)
+                ScrollView {
+                    LazyVStack(spacing: 20) {
+                        ForEach(session.libraries) { library in
+                            Button {
+                                Task { await session.open([library]) }
+                            } label: {
+                                HStack {
+                                    Image(systemName: symbol(library))
+                                        .frame(width: 46)
+                                    Text(library.title).lineLimit(1)
+                                    Spacer()
+                                    if library.id == session.path.first?.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                                .font(.callout)
+                                .padding(.horizontal, 16)
+                                .frame(maxWidth: .infinity, minHeight: 72)
+                                .background(Color(library.id == session.path.first?.id ? .accent : .surfaceRaised))
+                            }
+                            .buttonStyle(.card)
+                        }
+                    }
+                    .padding(12)
+                }
+                Label(session.verifiedLAN ? "Verified LAN · HTTPS" :
+                        (session.address.lowercased().hasPrefix("http://") ? "Connected · HTTP" : "Connected · HTTPS"),
+                      systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(Color(.success)).font(.caption)
+            }
+            .frame(width: 475)
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    if session.path.count > 1 {
+                        Button("Back") { back() }
+                    }
+                    Text(session.path.last?.title ?? "Jellyfin").font(.title2).lineLimit(1)
+                    Spacer()
+                    if session.status == nil, session.error == nil, !session.path.isEmpty {
+                        Text("\(session.entries.count) loaded").foregroundStyle(Color(.textMuted))
+                    }
+                }
+                if let error = session.error {
+                    Text(error).foregroundStyle(Color(.warning))
+                    Button("Try Again") { Task { await session.refresh() } }
+                } else if let status = session.status {
+                    HStack { ProgressView(); Text(status) }
+                } else if session.entries.isEmpty {
+                    Text(session.libraries.isEmpty ? "No visible libraries for this account." :
+                            (session.nextOffset == nil ? "No visible items here." : "No visible items on this page."))
+                }
+                contents
+                if session.entries.contains(where: { $0.video != nil }) {
+                    Label("Select a video to play", systemImage: "play.circle")
+                        .font(.caption).foregroundStyle(Color(.textMuted))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .modifier(FolderExit(enabled: session.path.count > 1 && session.presentation == nil, back: back))
+        .onChange(of: session.presentation?.id) { old, current in
+            if old != nil, current == nil { focusedEntry = lastPlayed }
+        }
+    }
+
+    @State private var lastPlayed: String?
+
+    private var contents: some View {
+        ScrollView {
+            LazyVStack(spacing: 18) {
+                ForEach(session.entries) { item in
+                    Button {
+                        if item.folder {
+                            Task { await session.open(session.path + [item]) }
+                        } else {
+                            lastPlayed = item.id
+                            session.play(item)
+                        }
+                    } label: {
+                        HStack(spacing: 24) {
+                            Image(systemName: symbol(item)).frame(width: 48).foregroundStyle(Color(.focus))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title).lineLimit(1)
+                                if let video = item.video, let series = video.series {
+                                    Text(episodeLabel(series, video))
+                                        .font(.caption).foregroundStyle(Color(.textMuted)).lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            if let year = item.video?.year {
+                                Text(String(year)).font(.caption).foregroundStyle(Color(.textMuted))
+                            }
+                            Text(item.kind).font(.caption).foregroundStyle(Color(.textMuted))
+                            if item.folder { Image(systemName: "chevron.right") }
+                            else if item.video != nil { Image(systemName: "play.fill") }
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(maxWidth: .infinity, minHeight: 80)
+                        .background(Color(.surface))
+                    }
+                    .buttonStyle(.card)
+                    .disabled(!item.folder && item.video == nil)
+                    .focused($focusedEntry, equals: item.id)
+                }
+                if let offset = session.nextOffset {
+                    Button("Load More") { Task { await session.open(session.path, offset: offset) } }
+                }
+            }
+            .padding(18)
+        }
+        .id(session.path.last?.id)
+        .focusSection()
+    }
+
+    private func episodeLabel(_ series: String, _ video: TVVideo) -> String {
+        guard let season = video.season, let episode = video.episode else { return series }
+        return "\(series) · S\(season) E\(episode)"
+    }
+
+    private func back() {
+        Task { await session.open(Array(session.path.dropLast())) }
+    }
+
+    private func symbol(_ item: TVItem) -> String {
+        switch (item.collection ?? item.kind).lowercased() {
+        case "movies", "movie": "film"
+        case "tvshows", "series", "episode": "tv"
+        case "music", "audio", "musicalbum": "music.note"
+        case "photos", "photo": "photo"
+        default: item.folder ? "folder" : "play.rectangle"
+        }
+    }
+}
+
+private struct FolderExit: ViewModifier {
+    let enabled: Bool
+    let back: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled { content.onExitCommand(perform: back) }
+        else { content }
+    }
+}

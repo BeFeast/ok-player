@@ -3,13 +3,6 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// The picture the player already shows for what plays. `id` tells one from the next
-/// without comparing pixels.
-struct RemoteArtworkImage {
-    var id: ObjectIdentifier
-    var image: () -> CGImage?
-}
-
 /// The server reads pictures from files. This keeps the current one in the app's cache,
 /// under a new name each time so that a phone does not keep showing the previous one.
 final class RemoteArtworkFile {

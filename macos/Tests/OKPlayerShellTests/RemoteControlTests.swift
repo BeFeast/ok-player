@@ -36,7 +36,7 @@ private final class FakeRemotePlayer: RemotePlayer {
     }
 
     func shareLibrary(with server: OpaquePointer) {}
-    func remoteCookies(_ completion: @escaping ([WebCookie]?) -> Void) { cookieRequests += 1; completion(nil) }
+    func remoteCookies(_ completion: @escaping (String?) -> Void) { cookieRequests += 1; completion(nil) }
 }
 
 private final class FakePairing: RemotePairingPresenting {
@@ -195,6 +195,23 @@ final class RemoteControlTests: XCTestCase {
         remote = makeRemote()
         XCTAssertTrue(remote.running, "on again at the next launch")
         XCTAssertEqual(remote.phones.count, 1)
+    }
+
+    func testAnAppThatLeavesTheScreenStopsTheServerAndKeepsTheSetting() throws {
+        remote.setEnabled(true)
+        remote.setAsleep(true)
+        XCTAssertFalse(remote.running)
+        remote.tick()
+        XCTAssertFalse(remote.running)
+        XCTAssertTrue(remote.settings.enabled)
+        remote.setAsleep(false)
+        XCTAssertTrue(remote.running)
+    }
+
+    func testADeviceThatHidesItsNameGetsTheOneOnTheNetwork() {
+        XCTAssertEqual(RemoteNetwork.deviceName("Den", host: "Other.local"), "Den")
+        XCTAssertEqual(RemoteNetwork.deviceName("Apple TV", host: "Upper-Den.local"), "Upper Den")
+        XCTAssertEqual(RemoteNetwork.deviceName("Apple TV", host: "localhost"), "Apple TV")
     }
 
     func testCancelOnThePlayerEndsThePairingAndStoppingClosesTheCode() async throws {

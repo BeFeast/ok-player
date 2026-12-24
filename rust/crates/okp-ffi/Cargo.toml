@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
+# For the Android TV emulator check only: a sign-in at a synthetic loopback server is kept.
+loopback-fixtures = ["okp-core/loopback-fixtures"]
 live-mpv = ["dep:okp-session", "dep:okp-mpv"]
 
 [dependencies]
