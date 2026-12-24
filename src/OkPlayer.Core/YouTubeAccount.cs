@@ -394,20 +394,21 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     public YouTubeSignOutResult SignOut(TimeSpan? wait = null)
     {
         ActiveRun[] runs;
+        string[] profiles;
         lock (_gate)
         {
             _version++; // from here on no run may use or bring back the sign-in
             _attempt = null;
             runs = Withdraw();
+            // Listed in the same breath: a sign-in window opened from now on is not this sign-out's to clear.
+            profiles = ListProfiles();
         }
         Wait(Stop(runs), wait ?? RunsEndWithin);
         bool account, files;
-        string[] profiles;
         lock (_gate)
         {
             account = Delete(FilePath) && !Path.Exists(FilePath);
             files = YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero) && !YouTubeCookieFile.AnyLeft(CookieFolder);
-            profiles = ListProfiles();
         }
         bool profilesGone = RemoveProfiles(profiles);
         Changed?.Invoke();

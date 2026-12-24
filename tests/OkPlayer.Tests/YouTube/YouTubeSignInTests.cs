@@ -479,51 +479,80 @@ public class YouTubeAccountTests
         Assert.True(Directory.Exists(second.ProfileFolder));
     }
 
+    /// <summary>Keeps a folder from being deleted, as the browser of a sign-in window does for a moment after it
+    /// closes: on Windows with a file held open, elsewhere with a folder that may not be written.</summary>
+    private sealed class HeldProfile : IDisposable
+    {
+        private readonly FileStream? _open;
+        private readonly string? _locked;
+
+        public HeldProfile(string profile)
+        {
+            string inside = Path.Combine(profile, "EBWebView");
+            Directory.CreateDirectory(inside);
+            string file = Path.Combine(inside, "Cookies");
+            File.WriteAllText(file, "profile");
+            if (OperatingSystem.IsWindows())
+                _open = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            else
+                File.SetUnixFileMode(_locked = inside, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+
+        public void Dispose()
+        {
+            _open?.Dispose();
+            if (_locked is not null && !OperatingSystem.IsWindows())
+                File.SetUnixFileMode(_locked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     [Fact]
     public async Task A_profile_that_its_browser_still_holds_does_not_hold_up_the_player_or_a_new_sign_in()
     {
-        if (OperatingSystem.IsWindows() || Environment.UserName == "root")
-            return; // the stand-in for a browser that holds its profile is a folder that may not be written
+        if (!OperatingSystem.IsWindows() && Environment.UserName == "root")
+            return; // root may write where nobody may
         YouTubeAccount account = Open();
         Assert.True(account.Save(SignInSamples.SignedIn()));
         string held = account.BeginSignIn()!.ProfileFolder;
-        string inside = Path.Combine(held, "EBWebView");
-        Directory.CreateDirectory(inside);
-        File.WriteAllText(Path.Combine(inside, "Cookies"), "profile");
-        File.SetUnixFileMode(inside, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        YouTubeSignInRun run = account.Begin()!; // a yt-dlp that still runs with the sign-in
         Task<YouTubeSignOutResult> signOut;
-        YouTubeSignInAttempt later;
-        try
+        string early, later;
+        using (new HeldProfile(held))
         {
             signOut = Task.Run(() => account.SignOut());
+            for (int waited = 0; !run.Stopped.IsCancellationRequested && waited < 200; waited++)
+                await Task.Delay(25);
+            Assert.True(run.Stopped.IsCancellationRequested);
+
+            // A sign-in window opened while the sign-out still waits for that run has a profile of its own.
+            early = account.BeginSignIn()!.ProfileFolder;
+            Directory.CreateDirectory(Path.Combine(early, "EBWebView"));
+            run.Dispose();
             for (int waited = 0; File.Exists(Saved) && waited < 200; waited++)
                 await Task.Delay(25);
             Assert.False(File.Exists(Saved)); // the sign-in itself is gone at once
-            await Task.Delay(300);            // by now the sign-out is busy with the profile
+            await Task.Delay(300);            // by now the sign-out is busy with the held profile
 
             // What the window of the player needs meanwhile answers at once.
             var clock = System.Diagnostics.Stopwatch.StartNew();
             account.PrivateBegan();
-            later = account.BeginSignIn()!;
-            Assert.True(later.Live);
+            YouTubeSignInAttempt next = account.BeginSignIn()!;
+            Assert.True(next.Live);
             Assert.False(account.SignedIn);
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), "the lock was held while the profile was deleted");
             Assert.False(signOut.IsCompleted);
 
-            // A sign-in window opened meanwhile has its own profile.
-            Directory.CreateDirectory(Path.Combine(later.ProfileFolder, "EBWebView"));
-        }
-        finally
-        {
-            File.SetUnixFileMode(inside, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            // So has one opened while the held profile is being deleted.
+            later = next.ProfileFolder;
+            Directory.CreateDirectory(Path.Combine(later, "EBWebView"));
         }
 
         YouTubeSignOutResult result = await signOut.WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.True(result.Complete);
         Assert.False(Directory.Exists(held));
-        Assert.True(Directory.Exists(Path.Combine(later.ProfileFolder, "EBWebView"))); // not the sign-out's to remove
-        Assert.True(later.Live);
+        Assert.True(Directory.Exists(Path.Combine(early, "EBWebView"))); // not the sign-out's to remove
+        Assert.True(Directory.Exists(Path.Combine(later, "EBWebView")));
     }
 
     [Fact]
