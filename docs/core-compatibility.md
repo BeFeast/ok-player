@@ -5,7 +5,7 @@ Records every intentional behavior divergence found while porting C# Core module
 spec; each Rust module carries golden tests mirroring every C# case. Anything not listed here
 behaves identically on both sides.
 
-## SrtDocument → `okp_core::srt` / Lrc + LyricSync → `okp_core::lrc`
+## Lrc + LyricSync → `okp_core::lrc`
 
 - **Time representation.** C# stores times as `TimeSpan` (100 ns ticks; `TimeSpan.FromSeconds`
   truncates at tick precision). The Rust port keeps `f64` seconds end to end. Differences are
@@ -84,27 +84,6 @@ behaves identically on both sides.
   being re-found by equality, and the index-returning peeks (`peek_wrapping_index`,
   `auto_advance_target_index`) let a shell load an item first and commit the cursor by position
   only after the player accepts it.
-
-## SubtitleSyncAligner → `okp_core::subtitle_sync`
-
-- **Null/absent sentinels.** C# `Align` returns `null` (and accepts `null` inputs) for the
-  no-result cases; `okp_core::subtitle_sync::align` returns `Option<SubtitleSyncResult>` and takes
-  slices, which cannot be null — the empty-slice guard covers the same cases. `Votes` is C# `int`;
-  the Rust `votes` is `usize`. Purely representational.
-- **Optional parameters.** The C# tuning knobs are optional parameters with defaults
-  (`minCueWords = 2`, `minMatch = 0.6`, `binSeconds = 0.25`, `maxOffsetSeconds = 120`); Rust has
-  no default arguments, so they live in an `AlignOptions` struct whose `Default` carries the same
-  values.
-- **Tokenizer Unicode classification.** C# classifies UTF-16 code units with
-  `char.IsLetterOrDigit` (letter categories + `Nd`); Rust classifies scalar values with
-  `char::is_alphanumeric` (Alphabetic + `Nd`/`Nl`/`No`). They differ only on exotica: astral-plane
-  letters (e.g. mathematical alphanumerics) are surrogate pairs in C# and split tokens there but
-  are kept in Rust, and number-letter/other-number characters (Roman numerals, `½`) are separators
-  in C# but token characters in Rust. Likewise C# lowercases with the simple per-`char`
-  `ToLowerInvariant` while Rust applies full Unicode lowercasing (multi-char expansions like
-  `İ` → `i̇`). Both sides run the one tokenizer over both the ASR words and the cue text, so
-  matching stays self-consistent; only cross-implementation offsets on such scripts could differ,
-  and no supported ASR source emits them.
 
 ## HistoryFormat → `okp_core::history_format`
 

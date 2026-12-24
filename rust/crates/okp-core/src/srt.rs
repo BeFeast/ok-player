@@ -1,5 +1,4 @@
-//! Tolerant SubRip (`.srt`) parser — port of `src/OkPlayer.Core/SrtDocument.cs`; the C# suite in
-//! `tests/OkPlayer.Tests` is the executable spec. Handles CRLF/LF/CR, a leading BOM, comma or dot
+//! Tolerant SubRip (`.srt`) parser. Handles CRLF/LF/CR, a leading BOM, comma or dot
 //! millisecond separators, 1–2 digit hours, an optional missing index line, and multi-line cues;
 //! skips malformed or empty blocks rather than failing.
 
