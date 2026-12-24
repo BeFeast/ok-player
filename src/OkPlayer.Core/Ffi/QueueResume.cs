@@ -91,6 +91,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// waits for its Jellyfin account stays on disk until something opens.</summary>
     public void LeaveUnread() => Ask(new LeaveUnreadQueue());
 
+    /// <summary>This Jellyfin film was opened from the library. The next start can bring it back also when its address was
+    /// withdrawn while it played on.</summary>
+    public void OpenedFilm(string stream) => Ask(new FilmOpened(stream));
+
     /// <summary>The queue in front only waits for its Jellyfin account and is parked, before <see cref="Cancel"/>: it stays
     /// on disk until <see cref="Restoring"/> shows it again.</summary>
     public void SetAside() => Ask(new SetQueueAside());
@@ -289,6 +293,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(CancelQueueResume), "cancel")]
 [JsonDerivedType(typeof(DiscardUnreadQueue), "discardUnread")]
 [JsonDerivedType(typeof(LeaveUnreadQueue), "leaveUnread")]
+[JsonDerivedType(typeof(FilmOpened), "openedFilm")]
 [JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
 [JsonDerivedType(typeof(SetQueueAside), "setAside")]
 [JsonDerivedType(typeof(SetQueuePrivate), "setPrivate")]
@@ -310,6 +315,8 @@ internal sealed record CancelQueueResume : QueueResumeRequest;
 internal sealed record DiscardUnreadQueue : QueueResumeRequest;
 
 internal sealed record LeaveUnreadQueue : QueueResumeRequest;
+
+internal sealed record FilmOpened(string Stream) : QueueResumeRequest;
 
 internal sealed record DiscardKeptQueue : QueueResumeRequest;
 
