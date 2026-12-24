@@ -74,15 +74,23 @@ fn half_a_copy(session: &Session, url: &str) -> HalfCopy {
     HalfCopy { growing, video }
 }
 
+/// The fixture's page, as if `url` were its address. Only a YouTube address gets a
+/// storyboard, so it is parsed as one.
+fn page_at(url: &str, reply: &str) -> okp_core::url_resolver::ResolvedUrlStream {
+    let mut page = parse_yt_dlp_json(reply, PAGE).unwrap();
+    page.original_url = url.to_owned();
+    page
+}
+
 /// The page of `url` was read earlier in this run.
 fn page_was_read(session: &Session, url: &str) {
-    let page = parse_yt_dlp_json(PAGE_REPLY, url).unwrap();
+    let page = page_at(url, PAGE_REPLY);
     lock(&session.shared.state).page_details.record(url, &page);
 }
 
 /// The full reply of the page arrives while its stream plays.
 fn page_reply_arrives(session: &Session, handle: &FakeState, url: &str) {
-    let page = parse_yt_dlp_json(PAGE_REPLY, url).unwrap();
+    let page = page_at(url, PAGE_REPLY);
     let applied = lock(&handle.applied_chapters).len();
     lock(&session.shared.state)
         .url_resolver
@@ -107,6 +115,7 @@ fn load(session: &Session, handle: &FakeState, position: f64) {
             obs.playback.duration = Some(20.0);
             obs.playback.time_pos = Some(position);
             obs.playback.paused = false;
+            obs.playback.speed = Some(1.0);
             obs.chapters.clear();
         },
         vec![(
@@ -316,6 +325,35 @@ fn chapters_stay_when_a_partial_copy_goes_on_from_disk() {
 }
 
 #[test]
+fn chapters_read_while_a_page_continues_show_when_it_goes_back_to_disk() {
+    let root = TestDir::new();
+    let (session, handle, _) = session_in(&root);
+    let mut page = page_at(DIRECT, PAGE_REPLY);
+    page.chapters.clear();
+    lock(&session.shared.state)
+        .page_details
+        .record(DIRECT, &page);
+    let copy = play_copy(&session, &handle, DIRECT);
+    assert!(chapters(&session).is_empty());
+    assert!(wait_for(|| hover(&session).thumbnail_ready));
+    run_out(&session, &handle, &copy);
+
+    // The page is read again and names its chapters. Before it loads, the viewer seeks
+    // and the copy is whole by then.
+    page_was_read(&session, DIRECT);
+    fs::write(&copy.growing, &copy.video).unwrap();
+    fs::rename(&copy.growing, copy.growing.with_file_name("media.f401.mp4")).unwrap();
+    session.dispatch(&Command::Seek {
+        seconds: 12.0,
+        mode: SeekMode::Absolute,
+        precision: SeekPrecision::Exact,
+    });
+    assert_eq!(lock(&handle.partial_loads).len(), 2);
+    load(&session, &handle, 12.0);
+    assert_eq!(chapters(&session), page_chapters());
+}
+
+#[test]
 fn chapters_of_a_continued_page_end_with_the_next_open() {
     let root = TestDir::new();
     let (session, handle, _) = session_in(&root);
@@ -455,6 +493,11 @@ fn a_continued_page_that_is_opened_once_more_still_keeps_up_next() {
         let copy = play_copy(&session, &handle, DIRECT);
         queue_a_file(&session, &root);
         run_out(&session, &handle, &copy);
+        // The engine's report of the plain speed is taken in while the page opens.
+        assert!(wait_for(|| {
+            let _ = session.snapshot();
+            lock(&session.shared.state).pending_speed.is_none()
+        }));
         {
             let engine = &*session.shared.engine;
             let mut state = lock(&session.shared.state);

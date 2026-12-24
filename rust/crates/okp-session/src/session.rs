@@ -7487,6 +7487,11 @@ impl State {
         resume_from: Option<f64>,
     ) {
         let mut preserved = self.cached_playback_state.take();
+        // A finished copy that was to continue a partial one and never loaded: the
+        // viewer's place and choices still wait in the state kept for that open.
+        if preserved.is_none() && self.partial_continuation.is_some() {
+            preserved.clone_from(&self.pending_rollback_restore);
+        }
         if let Some(ref mut pres) = preserved
             && let Some(pos) = resume_from
         {
@@ -8612,7 +8617,8 @@ impl State {
                 okp_core::open_trace::mark("partial replay from disk");
                 self.replay_engine_path = Some(partial.video.clone());
                 self.partial_replay = Some(partial);
-                if self.kept_chapters.is_none()
+                // A page without chapters may have been read again since, with them.
+                if self.kept_chapters.as_ref().is_none_or(Vec::is_empty)
                     && let Command::Open { source, .. } = &*command
                 {
                     self.restore_page_details(&source.location);
