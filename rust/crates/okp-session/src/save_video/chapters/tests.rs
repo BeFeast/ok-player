@@ -488,10 +488,12 @@ fn a_file_that_brought_its_own_chapters_or_picture_is_saved_as_it_is() {
         args.push(bench.source.to_str().unwrap());
         ffmpeg(&args);
         fs::remove_file(&bench.target).unwrap();
+        bench.tool("exec ffmpeg \"$@\"");
 
         bench.save_as_saved();
 
         bench.assert_saved_as_it_was();
+        assert_eq!(bench.copies(), 0, "{name}");
     }
 }
 
