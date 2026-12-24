@@ -315,6 +315,20 @@ public sealed class HistoryMissingTests : IDisposable
         Assert.Equal(310, h.Get(moved)!.Position);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Relocate_OntoTheOpenFile_IsNotTakenForWhatComesBackAfterIt(bool same)
+    {
+        var h = New();
+        string moved = Media("film.mkv");
+        h.Record(Old, 300, 600);
+        h.Opened(moved, byViewer: true);
+        await h.RelocateAsync(Old, moved);
+        h.Opened(same ? moved : Media("other.mkv"), byViewer: true, again: true);
+        Assert.Equal(same, h.TakeFoundPlace());
+    }
+
     [Fact]
     public async Task Relocate_OntoTheOpenFile_WithResumeOff_KeepsThePlaceUntilTheViewerHasComeThatFar()
     {

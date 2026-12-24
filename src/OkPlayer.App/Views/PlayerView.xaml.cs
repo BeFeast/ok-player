@@ -2681,7 +2681,8 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
-            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn); // after the outgoing file, maybe this very one, was saved
+            // After the outgoing file, maybe this very one, was saved.
+            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.

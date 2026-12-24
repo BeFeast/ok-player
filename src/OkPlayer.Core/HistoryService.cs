@@ -82,7 +82,8 @@ public sealed class HistoryService
 
     private string? _playing; // the key of what is open in the player, or null
     private bool _foundPlaying; // it got a further place from RelocateAsync, and the player has not taken it yet
-    private bool _keepsPlace; // its entry has a place the player does not go to, and the viewer has not come that far
+    // Entries with a place the player did not go to, while the viewer has not come that far.
+    private readonly HashSet<string> _kept = new(MediaPathComparer.Instance);
     // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
     private readonly HashSet<string> _removedWhilePlaying = new(MediaPathComparer.Instance);
     private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
@@ -264,14 +265,16 @@ public sealed class HistoryService
     /// <summary>The player opened <paramref name="path"/>.</summary>
     /// <param name="byViewer">The viewer chose it, so that it may be written down again after it was removed. False
     /// when the queue moved on by itself.</param>
-    /// <param name="again">It was open already and goes on where it is.</param>
+    /// <param name="again">It goes on where it is: it was open already, or waited while something else played.</param>
     public void Opened(string path, bool byViewer, bool again = false)
     {
         lock (_lock)
         {
-            _playing = Key(path);
+            string key = Key(path);
+            _foundPlaying &= again && MediaPathComparer.Instance.Equals(key, _playing);
             if (!again)
-                _foundPlaying = _keepsPlace = false;
+                _kept.Remove(key);
+            _playing = key;
             if (byViewer)
                 _removedWhilePlaying.Remove(_playing);
         }
@@ -283,7 +286,7 @@ public sealed class HistoryService
         lock (_lock)
         {
             _playing = null;
-            _foundPlaying = _keepsPlace = false;
+            _foundPlaying = false;
         }
     }
 
@@ -304,7 +307,8 @@ public sealed class HistoryService
     public void KeepPlace()
     {
         lock (_lock)
-            _keepsPlace = _playing is not null;
+            if (_playing is not null)
+                _kept.Add(_playing);
     }
 
     /// <summary>The viewer removed this while it played and has not opened it since: nothing is written down for
@@ -431,10 +435,10 @@ public sealed class HistoryService
         lock (_lock)
         {
             FileRecord r = GetOrCreate(path);
-            bool playing = MediaPathComparer.Instance.Equals(_playing, Key(path));
-            if (playing && (finished || position >= r.Position))
-                _keepsPlace = false;
-            if (!playing || !(_foundPlaying || _keepsPlace))
+            string key = Key(path);
+            if (finished || position >= r.Position)
+                _kept.Remove(key);
+            if (!_kept.Contains(key) && !(_foundPlaying && MediaPathComparer.Instance.Equals(_playing, key)))
                 (r.Position, r.Finished) = (position, finished);
             if (duration > 0)
                 r.Duration = duration;

@@ -117,6 +117,23 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AKeptPlace_StaysWhileTheFilmWaitsForTheMusic()
+    {
+        Seed();
+        var h = New();
+        h.Opened(Film, byViewer: true);
+        h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        h.Opened(Other, byViewer: true); // the film is parked
+        h.Record(Other, 20, 6000);
+        h.Opened(Film, byViewer: true, again: true); // and comes back
+        h.Record(Film, 61, 6000);
+
+        var saved = New();
+        Assert.Equal((3000, 20), (saved.Get(Film)!.Position, saved.Get(Other)!.Position));
+    }
+
+    [Fact]
     public void AnOldNameWithParentSteps_InAFileThatIsReadLate_IsStillTheSameFilm()
     {
         const string small = "https://www.youtube.com/watch?v=abcdefghijk", large = "https://www.youtube.com/watch?v=ABCDEFGHIJK";
