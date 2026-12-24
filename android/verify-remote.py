@@ -117,6 +117,9 @@ class Emulator:
             time.sleep(3)
         print(f"     the emulator's load is {load}", flush=True)
 
+    def sdk(self):
+        return int(self.run("shell", "getprop", "ro.build.version.sdk"))
+
     def roomy_logs(self):
         """Large enough for one part of the flow."""
         self.run("logcat", "-G", "16M")
@@ -138,12 +141,16 @@ class Emulator:
         """Whether a window keeps the TV from going to sleep."""
         return bool(re.search(r"SCREEN_BRIGHT_WAKE_LOCK\s+'WindowManager", self.run("shell", "dumpsys", "power")))
 
+    def why_awake(self):
+        lines = (self.run("shell", "dumpsys", "power") + self.run("shell", "dumpsys", "window")).splitlines()
+        return "\n".join(line for line in lines if re.search("WAKE_LOCK|mWakefulness=|mHoldScreen|KEEP_SCREEN_ON|mCurrentFocus", line))
+
     def reboot(self):
         before = self.run("shell", "cat", "/proc/sys/kernel/random/boot_id")
         # A normal shutdown, as a person restarts a TV. `adb reboot` skips it, and Android 14
         # then forgets a permission given in the last half hour. The image of Android 10 does
         # not start again after a normal one. Both end the connection, an error for adb.
-        modern = int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34
+        modern = self.sdk() >= 34
         subprocess.run([*self.adb, *(["shell", "svc", "power", "reboot"] if modern else ["reboot"])], capture_output=True)
         end = time.monotonic() + 240
         while time.monotonic() < end:
@@ -192,11 +199,11 @@ def listens(phone):
         return False
 
 
-def wait_until(what, done, seconds=30):
+def wait_until(what, done, seconds=30, why=lambda: ""):
     end = time.monotonic() + seconds
     while not done():
         if time.monotonic() > end:
-            raise SystemExit(f"FAIL {what}")
+            raise SystemExit(f"FAIL {what}\n{why()}")
         time.sleep(0.3)
     print(f"ok   {what}", flush=True)
 
@@ -306,7 +313,9 @@ def with_permission(phone, emulator, server, film):
 
 
 def after_a_kill(phone, emulator):
-    """Android starts the service of a killed app again and may refuse it the foreground."""
+    """Android starts the service of a killed app again, and from Android 12 may refuse it the foreground."""
+    if emulator.sdk() < 31:
+        return
     time.sleep(12)  # An app that was on the screen a moment ago has more rights.
     emulator.run("shell", "run-as", APP, "kill", "-9", emulator.run("shell", "pidof", APP).strip())
     time.sleep(15)
@@ -323,11 +332,11 @@ def after_a_kill(phone, emulator):
 
 def after_a_failure(phone, emulator, server, film):
     plays(phone, "a film plays before the server loses it", film)
-    wait_until("the TV stays on while it plays", emulator.stays_on, 5)
+    wait_until("the TV stays on while it plays", emulator.stays_on, 5, emulator.why_awake)
     phone.command("pause")
-    wait_until("and may sleep while it is paused", lambda: not emulator.stays_on(), 5)
+    wait_until("and may sleep while it is paused", lambda: not emulator.stays_on(), 5, emulator.why_awake)
     phone.command("play")
-    wait_until("and stays on again", emulator.stays_on, 5)
+    wait_until("and stays on again", emulator.stays_on, 5, emulator.why_awake)
     server.film.broken = True
     phone.command("seek", 100)
     phone.wait("a film that the server lost ends with a message", lambda s: s["status"] == "error" and s["message"], 90)
