@@ -15,8 +15,8 @@
 param(
   [Parameter(Mandatory)] [string]$App,
   [Parameter(Mandatory)] [string]$Out,
-  # Only the scenarios whose name matches this wildcard.
-  [string]$Only = '*',
+  # Only the scenarios with these names (wildcards allowed).
+  [string[]]$Only = @('*'),
   [switch]$ThrowAwayProfile
 )
 $ErrorActionPreference = 'Stop'
@@ -31,7 +31,7 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 $Profiles = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'OkPlayer'
 $LocalData = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'OkPlayer'
-$Media = Join-Path ([IO.Path]::GetTempPath()) 'ok-player-ui-check'
+$Media = Join-Path $env:PUBLIC 'Videos\UI check'
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @'
@@ -124,7 +124,9 @@ $Descendants = [System.Windows.Automation.TreeScope]::Descendants
 $Journal = [System.Collections.Generic.List[object]]::new()
 $Scenario = ''
 $Pictures = 0
+$LastPicture = ''
 $Player = $null
+$MainWindow = [IntPtr]::Zero
 
 function Write-Line([string]$Text) {
   $line = '{0:HH:mm:ss} {1}' -f [DateTime]::UtcNow, $Text
@@ -135,13 +137,20 @@ function Write-Line([string]$Text) {
 function Step([string]$What, [scriptblock]$Do) {
   $watch = [Diagnostics.Stopwatch]::StartNew()
   $why = ''
-  try { . $Do | Out-Null } catch { $why = $_.Exception.Message -replace '\s+', ' '; $at = $_.InvocationInfo.ScriptLineNumber }
+  $script:LastPicture = ''
+  try { & $Do | Out-Null } catch { $why = $_.Exception.Message -replace '\s+', ' '; $at = $_.InvocationInfo.ScriptLineNumber }
   if ($why) {
     $why = "$why (line $at)"
     try { Save-Picture "FAILED $What" -Screen; Save-Tree "FAILED $What" } catch { Write-Line "  no picture: $($_.Exception.Message)" }
   }
-  $Journal.Add([pscustomobject]@{ Scenario = $Scenario; Step = $What; Passed = -not $why; Why = $why; Picture = $script:LastPicture })
+  $Journal.Add([pscustomobject]@{ Scenario = $Scenario; Step = $What; Result = ($why ? 'failed' : 'passed'); Why = $why; Picture = $LastPicture })
   Write-Line ('{0} {1} | {2} ({3:n1} s){4}' -f ($why ? 'FAIL' : 'ok  '), $Scenario, $What, $watch.Elapsed.TotalSeconds, ($why ? ": $why" : ''))
+}
+
+# What this machine cannot show. Neither passed nor failed, and said so in the summary.
+function Skip([string]$What, [string]$Why) {
+  $Journal.Add([pscustomobject]@{ Scenario = $Scenario; Step = $What; Result = 'not checked'; Why = $Why; Picture = '' })
+  Write-Line "SKIP $Scenario | ${What}: $Why"
 }
 
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
@@ -164,7 +173,7 @@ function Get-PictureName([string]$What, [string]$Extension) {
 }
 
 function Save-Picture([string]$What, [IntPtr]$Window = [IntPtr]::Zero, [switch]$Screen) {
-  Start-Sleep -Milliseconds 400 # let an animation end
+  Start-Sleep -Milliseconds 500 # let an animation end
   $all = [System.Windows.Forms.SystemInformation]::VirtualScreen
   $area = $all
   if (-not $Screen) {
@@ -238,11 +247,11 @@ function Stop-Player {
 }
 
 function Scenario([string]$Name, [scriptblock]$Do) {
-  if ($Name -notlike $Only) { return }
+  if (-not ($Only | Where-Object { $Name -like $_ })) { return }
   $script:Scenario = $Name
   Write-Line "---- $Name"
-  try { . $Do } catch {
-    $Journal.Add([pscustomobject]@{ Scenario = $Name; Step = '(the scenario itself)'; Passed = $false; Why = $_.Exception.Message; Picture = '' })
+  try { & $Do } catch {
+    $Journal.Add([pscustomobject]@{ Scenario = $Name; Step = '(the scenario itself)'; Result = 'failed'; Why = $_.Exception.Message; Picture = '' })
     Write-Line "FAIL $Name | (the scenario itself): $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
     try { Save-Picture 'FAILED scenario' -Screen } catch { }
   } finally {
@@ -255,28 +264,605 @@ function Scenario([string]$Name, [scriptblock]$Do) {
   }
 }
 
-function Reset-Profile {
-  foreach ($folder in $Profiles, $LocalData) {
-    if (Test-Path $folder) { Remove-Item $folder -Recurse -Force }
+# --- finding and using elements ----------------------------------------------------------------------------------
+$ByName = [System.Windows.Automation.AutomationElement]::NameProperty
+$ByType = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
+
+# Every element that is on show, in one window or in all of the player's (a menu may have a window of its own).
+function Find-All([string]$Name, [string]$Type, [IntPtr]$Window = [IntPtr]::Zero) {
+  $conditions = @()
+  if ($Type) { $conditions += [System.Windows.Automation.PropertyCondition]::new($ByType, [System.Windows.Automation.ControlType]::$Type) }
+  if ($Name -and $Name -notmatch '\*') { $conditions += [System.Windows.Automation.PropertyCondition]::new($ByName, $Name) }
+  $condition = switch ($conditions.Count) {
+    0 { [System.Windows.Automation.Condition]::TrueCondition }
+    1 { $conditions[0] }
+    default { [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]$conditions) }
   }
-  New-Item -ItemType Directory -Force $Profiles | Out-Null
+  $seen = @{}
+  foreach ($handle in ($Window -eq [IntPtr]::Zero ? [Desk]::WindowsOf($Player.Id) : @($Window))) {
+    try { $found = $UIA::FromHandle($handle).FindAll($Descendants, $condition) } catch { continue }
+    foreach ($element in $found) {
+      try {
+        if ($Name -and $element.Current.Name -notlike $Name) { continue }
+        $id = $element.GetRuntimeId() -join '.'
+        if ($seen[$id]) { continue }
+        $seen[$id] = $true
+        $element
+      } catch [System.Windows.Automation.ElementNotAvailableException] { }
+    }
+  }
 }
 
-# --- the run -----------------------------------------------------------------------------------------------------
+function Find([string]$Name, [string]$Type, [IntPtr]$Window = [IntPtr]::Zero, [double]$Seconds = 10) {
+  Wait-For "$Type '$Name'" { Find-All $Name $Type $Window | Select-Object -First 1 } $Seconds
+}
+
+function Test-Shown([string]$Name, [string]$Type, [IntPtr]$Window = [IntPtr]::Zero) { [bool](Find-All $Name $Type $Window) }
+
+function Wait-Gone([string]$Name, [string]$Type, [double]$Seconds = 10) {
+  Wait-For "$Type '$Name' to be gone" { -not (Test-Shown $Name $Type) } $Seconds | Out-Null
+}
+
+function Press($Element) { $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+
+function Get-Focus {
+  $focus = $UIA::FocusedElement
+  if ($focus -and $focus.Current.ProcessId -eq $Player.Id) { $focus }
+}
+
+function Wait-Focus([string]$Name, [double]$Seconds = 5) {
+  try { Wait-For "the focus on '$Name'" { $focus = Get-Focus; $focus -and $focus.Current.Name -like $Name } $Seconds | Out-Null }
+  catch { $focus = Get-Focus; throw "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on '$Name'." }
+}
+
+$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23 }
+function Send-Key([string]$Chord) {
+  $keys = @($Chord -split '\+' | ForEach-Object { $Codes.ContainsKey($_) ? $Codes[$_] : [int][char]$_.ToUpperInvariant() })
+  foreach ($key in $keys) { [Desk]::Key($key, $false, $key -in 0x5D, 0x28, 0x26, 0x24, 0x23) }
+  [array]::Reverse($keys)
+  foreach ($key in $keys) { [Desk]::Key($key, $true, $key -in 0x5D, 0x28, 0x26, 0x24, 0x23) }
+  Start-Sleep -Milliseconds 200
+}
+
+function Open-ByRightClick($Element) {
+  $box = $Element.Current.BoundingRectangle
+  [Desk]::SetCursorPos([int]($box.X + $box.Width / 2), [int]($box.Y + $box.Height / 2)) | Out-Null
+  Start-Sleep -Milliseconds 150
+  [Desk]::Mouse(0x8); [Desk]::Mouse(0x10)
+}
+
+function Get-MenuTexts { @(Find-All '' 'MenuItem' | ForEach-Object { $_.Current.Name }) }
+
+function Assert-Menu([string[]]$Expected) {
+  Wait-For 'a menu' { Test-Shown '' 'MenuItem' } 5 | Out-Null
+  Start-Sleep -Milliseconds 300
+  $texts = Get-MenuTexts
+  Assert (($texts -join '|') -eq ($Expected -join '|')) "The menu has '$($texts -join ', ')' and not '$($Expected -join ', ')'."
+}
+
+function Close-Menu { Send-Key 'Esc'; Wait-Gone '' 'MenuItem' 5 }
+
+function Set-Size([IntPtr]$Window, [int]$Width, [int]$Height) {
+  # 0x14: keep the order, do not activate
+  [Desk]::SetWindowPos($Window, 0, 40, 40, $Width, $Height, 0x14) | Out-Null
+  Start-Sleep -Milliseconds 700
+}
+
+# Another window of the player, by its title, in front.
+function Wait-Window([string]$Title) {
+  $window = Wait-For "the window '$Title'" { Get-AppWindows | Where-Object { [Desk]::TitleOf($_) -like $Title -and $_ -ne $MainWindow } | Select-Object -First 1 } 15
+  [Desk]::SetForegroundWindow($window) | Out-Null
+  Start-Sleep -Milliseconds 800
+  $window
+}
+
+function Close-Window([IntPtr]$Window) {
+  $title = [Desk]::TitleOf($Window)
+  [Desk]::PostMessage($Window, 0x10, 0, 0) | Out-Null
+  Wait-For "'$title' to close" { $Window -notin (Get-AppWindows) } 10 | Out-Null
+}
+
+# Buttons a screen reader has no words for: noted, not failed.
+function Write-Nameless([string]$Where, [IntPtr]$Window) {
+  $count = @(Find-All '' 'Button' $Window | Where-Object { -not $_.Current.Name -and -not $_.Current.IsOffscreen }).Count
+  if ($count) { Write-Line "NOTE ${Where}: $count button(s) without a name" }
+}
+
+function Select-Page([string]$Name, [IntPtr]$Window) {
+  $element = Wait-For "the page '$Name'" { Find-All $Name 'Text' $Window | Where-Object {
+      [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($_).Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem
+    } | Select-Object -First 1 }
+  $item = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($element)
+  $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  Start-Sleep -Milliseconds 500
+}
+
+function Read-Logs {
+  $files = Get-ChildItem (Join-Path $LocalData 'logs') -Filter '*.log' -ErrorAction Ignore | Sort-Object LastWriteTime
+  ($files | ForEach-Object {
+      $stream = [IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite') # the player has it open
+      try { [IO.StreamReader]::new($stream).ReadToEnd() } finally { $stream.Dispose() }
+    }) -join "`n"
+}
+
+# Whether the player can play here at all: 'ready', or why not.
+function Get-Engine {
+  $line = Wait-For 'the outcome of the start of the engine' {
+    (Read-Logs) -split "`n" | Where-Object { $_ -match 'render init: done|engine init failure handled' } | Select-Object -First 1
+  } 30
+  $line -match 'render init: done' ? 'ready' : ($line -replace '^.*engine init failure handled: ', '').Trim()
+}
+
+# --- films, songs and the profile --------------------------------------------------------------------------------
+$Films = 'Harbor Lights', 'The Long Way North', 'Paper Boats', 'Salt and Cedar', 'Night Ferry', 'A Quiet Orchard',
+  'Signal Hill', 'Glass Mountain', 'The Cartographer', 'Winter Garden', 'Blue Hour', 'Low Tide', 'Copper Sky', 'Old Bridge'
+$OnlineUrl = 'https://www.youtube.com/watch?v=okplayertst'
+
+function New-Media {
+  if (Test-Path $Media) { return }
+  $filmFolder = New-Item -ItemType Directory -Force (Join-Path $Media 'Films')
+  $songFolder = New-Item -ItemType Directory -Force (Join-Path $Media 'Music\Evening Tide')
+  $ffmpeg = Join-Path (Split-Path $App) 'ffmpeg.exe'
+  # The arguments in one text, parted by spaces, and the paths after it: PowerShell would tear "-c:v" apart.
+  function Invoke-Ffmpeg([string]$Arguments, [string[]]$More) {
+    $all = @('-hide_banner', '-loglevel', 'error', '-y') + ($Arguments -split ' ') + $More
+    & $ffmpeg $all
+    if ($LASTEXITCODE) { throw "ffmpeg ended with $LASTEXITCODE." }
+  }
+
+  # One film with two sound tracks and two subtitle tracks; the others are copies of it.
+  $subtitle = Join-Path $filmFolder "$($Films[0]).srt"
+  "1`n00:00:01,000 --> 00:10:00,000`nA line of the subtitles`n" | Set-Content $subtitle
+  $film = Join-Path $filmFolder "$($Films[0]).mkv"
+  Push-Location $filmFolder # so that no path is among the arguments that are split
+  Copy-Item $subtitle sub.srt
+  Invoke-Ffmpeg ('-f lavfi -i testsrc2=size=1280x720:rate=5 -f lavfi -i sine=440 -f lavfi -i sine=660 -i sub.srt -i sub.srt ' +
+    '-map 0:v -map 1:a -map 2:a -map 3 -map 4 -t 600 -c:v libx264 -preset ultrafast -crf 40 -c:a aac -b:a 32k -c:s srt ' +
+    '-metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -metadata:s:s:0 language=eng -metadata:s:s:1 language=fra') $film
+  Remove-Item sub.srt, $subtitle
+  Pop-Location
+  foreach ($name in $Films | Select-Object -Skip 1) { Copy-Item $film (Join-Path $filmFolder "$name.mkv") }
+
+  # Pictures that can be told apart.
+  for ($i = 0; $i -lt $Films.Count; $i++) {
+    $hue = [int]($i * 360 / $Films.Count)
+    Invoke-Ffmpeg ('-f lavfi -i gradients=size=640x360:c0=0x204080:c1=0xE09050:x0=0:y0=0:x1=640:y1=360:duration=1:rate=1 ' +
+      "-vf hue=h=$hue -frames:v 1") (Join-Path $Media "poster-$i.jpg")
+  }
+  $cover = Join-Path $Media 'poster-3.jpg'
+  $number = 0
+  foreach ($title in 'First Light', 'Slow Water', 'Evening Tide') {
+    $number++
+    Invoke-Ffmpeg "-f lavfi -i sine=$(300 + 60 * $number) -i" @($cover, '-map', '0:a', '-map', '1:v', '-t', '120', '-c:a', 'libmp3lame',
+      '-b:a', '64k', '-c:v', 'mjpeg', '-disposition:v', 'attached_pic', '-id3v2_version', '3', '-metadata', "title=$title",
+      '-metadata', 'artist=The Harbor Trio', '-metadata', 'album=Evening Tide', '-metadata', "track=$number",
+      (Join-Path $songFolder "0$number $title.mp3"))
+  }
+  0..19 | ForEach-Object { '[{0:00}:{1:00}.00]Line {2} of the song, sung slowly' -f [Math]::Floor($_ * 6 / 60), ($_ * 6 % 60), ($_ + 1) } |
+    Set-Content (Join-Path $songFolder '01 First Light.lrc')
+}
+
+function Get-FilmPath([string]$Name) { Join-Path $Media "Films\$Name.mkv" }
+
+# The newest is the first film; then the online video; then the other films. Its last entry is a file that is gone.
+function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '') {
+  Stop-Player
+  foreach ($folder in $Profiles, $LocalData) { if (Test-Path $folder) { Remove-Item $folder -Recurse -Force } }
+  $posters = New-Item -ItemType Directory -Force (Join-Path $Profiles 'posters')
+  $settings = [ordered]@{ version = 2; appearance = @{ theme = $Theme }; updates = @{ auto_check = $false } }
+  if ($Keybindings) { $settings.advanced = @{ keybindings = $Keybindings } }
+  $settings | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'settings.json')
+  @{ folders = @(Join-Path $Media 'Music') } | ConvertTo-Json | Set-Content (Join-Path $Profiles 'music-folders.json')
+  if ($NoHistory) { return }
+
+  $history = [ordered]@{}
+  $now = [DateTime]::UtcNow
+  $entry = {
+    param($Key, $Title, $Minutes, $Place, $Finished, $Picture)
+    $poster = Join-Path $posters "ui-check-$Picture.jpg"
+    Copy-Item (Join-Path $Media "poster-$Picture.jpg") $poster -Force
+    $history[$Key] = [ordered]@{ Position = $Place; Duration = 600; Finished = $Finished
+      LastOpenedUtc = $now.AddMinutes(-$Minutes).ToString('o'); Title = $Title; PosterPath = $poster; Bookmarks = @(); UserChapters = @() }
+  }
+  for ($i = 0; $i -lt $Films.Count; $i++) {
+    $finished = $i -eq 3
+    & $entry (Get-FilmPath $Films[$i]) $Films[$i] ($i -eq 0 ? 5 : 60 * $i * $i) ($finished ? 0 : 120 + 20 * $i) $finished $i
+    if ($i -eq 0) { & $entry $OnlineUrl 'A walk by the sea' 30 200 $false 7 }
+  }
+  & $entry (Join-Path $Media 'Films\Moved Away.mkv') 'Moved Away' 20000 300 $false 5
+  $history | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'history.json')
+}
+
+function Read-History { Get-Content (Join-Path $Profiles 'history.json') -Raw | ConvertFrom-Json -AsHashtable }
+
+# --- the run ---------------------------------------------------------------------------------------------------
 Write-Line "Windows $([Environment]::OSVersion.Version), app $((Get-Item $App).VersionInfo.ProductVersion)"
 Write-Line "Screen: $([Desk]::Resolution(1920, 1080)); now $([System.Windows.Forms.SystemInformation]::VirtualScreen)"
-New-Item -ItemType Directory -Force $Media | Out-Null
+# Nothing the player does here may reach a server.
+New-NetFirewallRule -DisplayName 'OK Player UI check' -Direction Outbound -Program $App -Action Block | Out-Null
+New-Media
+$FilmMenu = 'Resume', 'Play from start', 'Show in History', 'Remove from history'
+$OnlineMenu = 'Resume', 'Play from start', 'Save Video…', 'Show in History', 'Remove from history'
 
 Scenario 'first-run' {
-  Reset-Profile
+  New-Profile -NoHistory
   Start-Player
-  Step 'the player opens' {
-    Save-Picture 'first start'
-    Save-Tree 'first start'
+  Step 'the player opens with the first-run page' {
+    Save-Tree 'first run'
+    Save-Picture 'first run'
+    Find 'Welcome to OK Player' 'Text' | Out-Null
+  }
+  Write-Line "The engine: $(Get-Engine)"
+  Step 'the ways to open something are there' {
+    foreach ($name in 'Open file', 'Open URL', 'Music', 'Jellyfin', 'YouTube') { Find $name 'Button' -Seconds 3 | Out-Null }
+  }
+  Step 'Tab goes through them in the order they are read in' {
+    $order = @(foreach ($press in 1..14) { Send-Key 'Tab'; $focus = Get-Focus; $focus ? $focus.Current.Name : '-' })
+    Write-Line "  Tab: $($order -join ' > ')"
+    $wanted = 'Open file', 'Open URL', 'Music', 'Jellyfin', 'YouTube'
+    $met = @($order | Where-Object { $_ -in $wanted } | Select-Object -Unique)
+    Assert (($met -join '|') -eq ($wanted -join '|')) "Tab went through '$($met -join ', ')'."
+  }
+  Step 'Open URL opens its dialog, and Esc closes it' {
+    Press (Find 'Open URL' 'Button')
+    Find 'Cancel' 'Button' | Out-Null
+    Save-Picture 'Open URL'
+    Send-Key 'Esc'
+    Wait-Gone 'Cancel' 'Button'
+  }
+  Step 'the page in a narrow window' { Set-Size $MainWindow 760 700; Save-Picture 'first run 760x700'; Find 'YouTube' 'Button' | Out-Null }
+  Stop-Player
+  New-Profile -NoHistory -Theme 'Dark'
+  Start-Player
+  Step 'the page in the dark theme' { Find 'Welcome to OK Player' 'Text' | Out-Null; Save-Picture 'first run dark' }
+}
+
+Scenario 'home-menu' {
+  New-Profile
+  Start-Player
+  Step 'Home lists what was watched' {
+    Save-Tree 'Home'
+    Save-Picture 'Home'
+    Find "Resume, $($Films[0])" 'Button' | Out-Null
+    Find 'A walk by the sea*' 'Button' | Out-Null
+  }
+  Write-Nameless 'Home' $MainWindow
+  foreach ($key in 'Menu', 'Shift+F10') {
+    Step "$key on the first card" {
+      (Find "Resume, $($Films[0])" 'Button').SetFocus()
+      Send-Key $key
+      Assert-Menu $FilmMenu
+      Save-Picture "first card by $key"
+      Close-Menu
+      Wait-Focus "Resume, $($Films[0])"
+    }
+    Step "$key on a card under Recent" {
+      (Find "$($Films[1])*" 'Button').SetFocus()
+      Send-Key $key
+      Assert-Menu $FilmMenu
+      Save-Picture "Recent by $key"
+      Close-Menu
+      Wait-Focus "$($Films[1])*"
+    }
+  }
+  Step 'a right-click on the first card' {
+    Open-ByRightClick (Find $Films[0] 'Text')
+    Assert-Menu $FilmMenu
+    Save-Picture 'first card by right-click'
+    Close-Menu
+  }
+  Step 'the button with three dots on the first card' {
+    Press (Find "More actions, $($Films[0])" 'Button')
+    Assert-Menu $FilmMenu
+    Save-Picture 'first card by its button'
+    Close-Menu
+  }
+  Step 'a right-click on a card under Recent' {
+    Open-ByRightClick (Find "$($Films[1])*" 'Button')
+    Assert-Menu $FilmMenu
+    Save-Picture 'Recent by right-click'
+    Close-Menu
+  }
+  Step 'an online video can be saved from its menu' {
+    Open-ByRightClick (Find 'A walk by the sea*' 'Button')
+    Assert-Menu $OnlineMenu
+    Save-Picture 'online video by right-click'
+    Close-Menu
+  }
+  Step 'the list behind "+N more" opens' {
+    Press (Find '+* more' 'Button')
+    Find 'MORE RECENT' 'Text' | Out-Null
+    Save-Picture 'more recent'
+    Save-Tree 'more recent'
+  }
+  foreach ($way in 'right-click', 'Menu', 'Shift+F10') {
+    Step "$way on a row behind `"+N more`"" {
+      if (-not (Test-Shown 'MORE RECENT' 'Text')) { Press (Find '+* more' 'Button'); Find 'MORE RECENT' 'Text' | Out-Null }
+      $row = Find "$($Films[6])*" 'Button'
+      if ($way -eq 'right-click') { Open-ByRightClick $row } else { $row.SetFocus(); Send-Key $way }
+      Assert-Menu $FilmMenu
+      Save-Picture "a row of more by $way"
+      Close-Menu
+      Assert (Test-Shown 'MORE RECENT' 'Text') 'Esc closed the list together with the menu.'
+    }
+  }
+  Step 'Home in a narrow window' {
+    Send-Key 'Esc'
+    Set-Size $MainWindow 760 700
+    Save-Picture 'Home 760x700'
+    Find '+* more' 'Button' | Out-Null
   }
 }
 
-$failed = @($Journal | Where-Object { -not $_.Passed })
-Write-Line "$($Journal.Count) steps, $($failed.Count) failed"
-$Journal | ConvertTo-Json -AsArray | Set-Content (Join-Path $Out 'journal.json')
-if ($failed) { exit 1 }
+function Remove-ByMenu { Press (Find 'Remove from history' 'MenuItem') }
+
+Scenario 'home-remove' {
+  New-Profile
+  Start-Player
+  Step 'Remove a card under Recent: the next one gets the focus' {
+    (Find "$($Films[1])*" 'Button').SetFocus()
+    Send-Key 'Menu'
+    Remove-ByMenu
+    Wait-Gone "$($Films[1])*" 'Button'
+    Save-Picture 'after Remove under Recent'
+    Wait-Focus "$($Films[2])*"
+  }
+  Step 'its file is still there, and its entry is not' {
+    Assert (Test-Path (Get-FilmPath $Films[1])) 'The film was deleted.'
+    Wait-For 'the entry to leave history.json' { -not (Read-History).ContainsKey((Get-FilmPath $Films[1])) } 5 | Out-Null
+  }
+  Step 'Remove the first card: the next one takes its place and the focus' {
+    (Find "Resume, $($Films[0])" 'Button').SetFocus()
+    Send-Key 'Shift+F10'
+    Remove-ByMenu
+    Wait-Gone "Resume, $($Films[0])" 'Button'
+    Save-Picture 'after Remove of the first card'
+    Wait-Focus 'Resume, A walk by the sea'
+    Assert (Test-Path (Get-FilmPath $Films[0])) 'The film was deleted.'
+  }
+  Step 'Remove a row behind "+N more": the next row gets the focus' {
+    Press (Find '+* more' 'Button')
+    Find 'MORE RECENT' 'Text' | Out-Null
+    (Find "$($Films[7])*" 'Button').SetFocus()
+    Send-Key 'Menu'
+    Remove-ByMenu
+    Wait-Gone "$($Films[7])*" 'Button'
+    Save-Picture 'after Remove of a row of more'
+    Wait-Focus "$($Films[8])*"
+    Assert (Test-Path (Get-FilmPath $Films[7])) 'The film was deleted.'
+  }
+  Step 'a history that is in use is not changed' {
+    Send-Key 'Esc'
+    $before = Get-Content (Join-Path $Profiles 'history.json') -Raw
+    $held = [IO.File]::Open((Join-Path $Profiles 'history.json'), 'Open', 'Read', 'None')
+    try {
+      (Find "$($Films[2])*" 'Button').SetFocus()
+      Send-Key 'Menu'
+      Remove-ByMenu
+      Find 'Not removed: the history could not be saved. Try again' 'Text' -Seconds 6 | Out-Null
+      Save-Picture 'Remove while the history is in use'
+      Find "$($Films[2])*" 'Button' | Out-Null
+    } finally { $held.Dispose() }
+    Assert ((Get-Content (Join-Path $Profiles 'history.json') -Raw) -eq $before) 'history.json has changed.'
+  }
+}
+
+Scenario 'show-in-history' {
+  New-Profile
+  Start-Player
+  $far = $Films[8] # behind "+N more" on Home, and below the edge of the list in History
+  foreach ($layout in 'list', 'grid') {
+    Step "Show in History, as a $layout" {
+      Press (Find '+* more' 'Button')
+      (Find "$far*" 'Button').SetFocus()
+      Send-Key 'Menu'
+      Press (Find 'Show in History' 'MenuItem')
+      Find "Show as $layout" 'Button' | Out-Null
+      Wait-Focus "More, $far"
+      Start-Sleep -Milliseconds 500
+      Save-Picture "shown in History as a $layout"
+      Save-Tree "shown in History as a $layout"
+      $box = (Find "More, $far" 'Button').Current.BoundingRectangle
+      $frame = [Desk]::FrameOf($MainWindow)
+      Assert (-not (Get-Focus).Current.IsOffscreen -and $box.Top -gt $frame.Top + 60 -and $box.Bottom -lt $frame.Bottom - 40) "The row is at $box, out of sight."
+      Assert ((Find "Show as $layout" 'Button').Current.ItemStatus -eq 'Selected') "History is not shown as a $layout."
+    }
+    if ($layout -eq 'list') {
+      Step 'History as a grid, and back to Home' {
+        Press (Find 'Show as grid' 'Button')
+        Start-Sleep -Milliseconds 500
+        Save-Picture 'History as a grid'
+        Press (Find 'Home' 'Button')
+        Find '+* more' 'Button' | Out-Null
+      }
+    }
+  }
+  Write-Nameless 'History' $MainWindow
+  Step 'a file that is gone can be found or removed' {
+    Press (Find 'Missing 1' 'Button')
+    Find 'Find Moved Away' 'Button' | Out-Null
+    Save-Picture 'missing as a grid'
+    Press (Find 'Show as list' 'Button')
+    Find 'Find Moved Away' 'Button' | Out-Null
+    Save-Picture 'missing as a list'
+  }
+  Step 'History in a narrow window' {
+    Press (Find 'All' 'Button')
+    Set-Size $MainWindow 760 700
+    Save-Picture 'History 760x700 as a list'
+    Press (Find 'Show as grid' 'Button')
+    Start-Sleep -Milliseconds 500
+    Save-Picture 'History 760x700 as a grid'
+  }
+}
+
+Scenario 'second-start' {
+  New-Profile
+  Start-Player
+  $engine = Get-Engine
+  $first = $Player.Id
+  $place = Join-Path $Media 'Films'
+  foreach ($arguments in @("$($Films[4]).mkv"), @('--resume', '90', '--sub', '2', '--audio', '2', "$($Films[5]).mkv")) {
+    Step "OkPlayer.exe $($arguments -join ' '), from the folder of the film" {
+      $start = [Diagnostics.ProcessStartInfo]::new($App)
+      foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
+      $start.WorkingDirectory = $place
+      $start.UseShellExecute = $false
+      $known = ([regex]::Matches((Read-Logs), 'redirect completed')).Count
+      $second = [Diagnostics.Process]::Start($start)
+      Assert $second.WaitForExit(20000) 'The second start did not end.'
+      Wait-For 'the name of the film to be handed over' { ([regex]::Matches((Read-Logs), 'redirect completed')).Count -gt $known } 20 | Out-Null
+      Wait-For 'one process of the player' { @(Get-Process OkPlayer -ErrorAction Ignore).Count -eq 1 } 10 | Out-Null
+      Assert ((Get-Process OkPlayer).Id -eq $first) 'The first player is gone.'
+      Assert (@(Get-AppWindows).Count -eq 1) "There are $(@(Get-AppWindows).Count) windows."
+      Save-Picture "after the start with $($arguments.Count) arguments"
+    }
+  }
+  if ($engine -ne 'ready') { Skip 'the film plays at its place with its tracks' $engine }
+}
+
+Scenario 'save-video' {
+  New-Profile
+  Start-Player
+  foreach ($from in 'Home', 'History') {
+    Step "Save Video asks where to, from $from" {
+      if ($from -eq 'Home') { Open-ByRightClick (Find 'A walk by the sea*' 'Button') }
+      else { Press (Find 'History' 'Button'); $more = Find 'More, A walk by the sea' 'Button'; $more.SetFocus(); Press $more }
+      Press (Find 'Save Video…' 'MenuItem')
+      $dialog = Wait-For 'the dialog of Windows' {
+        [Desk]::WindowsOf($Player.Id) | Where-Object { [Desk]::ClassOf($_) -eq '#32770' } | Select-Object -First 1
+      } 20
+      Start-Sleep -Seconds 1
+      Save-Picture "Save Video from $from" -Screen
+      Assert ([Desk]::TitleOf($dialog) -eq 'Save Video') "The title is '$([Desk]::TitleOf($dialog))'."
+      $names = @(Find-All '' 'Edit' $dialog | ForEach-Object { $_.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value })
+      Assert ($names -match 'A walk by the sea') "The suggested name is '$($names -join ', ')'."
+      [Desk]::PostMessage($dialog, 0x10, 0, 0) | Out-Null
+      Wait-For 'the dialog to close' { $dialog -notin [Desk]::WindowsOf($Player.Id) } 10 | Out-Null
+      Assert (-not (Test-Shown 'Cancel saving the video' 'Button')) 'A save runs after Cancel.'
+    }
+  }
+}
+
+Scenario 'shortcuts' {
+  # The viewer's own keys: they must come back.
+  New-Profile -Keybindings "open-file=F7`nmute=F8"
+  $file = Join-Path $Profiles 'settings.json'
+  $before = Get-Content $file -Raw
+  $held = [IO.File]::Open($file, 'Open', 'Read', 'None')
+  $warning = "Your settings file is in use, so your shortcuts can't be shown or changed right now. They are kept."
+  try {
+    Start-Player
+    Step 'the player says that the settings cannot be read' {
+      Save-Picture 'start while the settings are in use'
+      Find "Your settings can't be read right now*" 'Text' -Seconds 3 | Out-Null
+    }
+    Press (Find 'Settings' 'Button')
+    $settings = Wait-Window 'Settings*'
+    Step 'Shortcuts warns and lets nothing be changed' {
+      Select-Page 'Shortcuts' $settings
+      Find $warning 'Text' $settings | Out-Null
+      Save-Picture 'Shortcuts while the settings are in use' $settings
+      Save-Tree 'Shortcuts while the settings are in use'
+      Assert (-not (Test-Shown 'F7' 'Button' $settings)) 'It shows keys it cannot know.'
+      $on = @(Find-All '' 'Button' $settings | Where-Object { $_.Current.IsEnabled -and $_.Current.Name -match '^(O|M|Space|Add|Reset|Reset all)$' })
+      Assert (-not $on) "These buttons can be pressed: $(($on | ForEach-Object { $_.Current.Name }) -join ', ')."
+    }
+    Step 'Try again changes nothing while the file is still in use' {
+      Press (Find 'Try again' 'Button' $settings)
+      Start-Sleep -Seconds 1
+      Find $warning 'Text' $settings | Out-Null
+    }
+  } finally { $held.Dispose() }
+  Step 'Try again brings the keys of the viewer back' {
+    Assert ((Get-Content $file -Raw) -eq $before) 'The file was changed while it was in use.'
+    Press (Find 'Try again' 'Button' $settings)
+    Wait-For 'the warning to go' { -not (Test-Shown $warning 'Text' $settings) } 5 | Out-Null
+    Save-Picture 'Shortcuts after Try again' $settings
+    Save-Tree 'Shortcuts after Try again'
+    foreach ($key in 'F7', 'F8') { Find $key '' $settings | Out-Null }
+    $kept = (Get-Content $file -Raw | ConvertFrom-Json).advanced.keybindings
+    Assert ($kept -match 'open-file=F7' -and $kept -match 'mute=F8') "The file has '$kept'."
+  }
+}
+
+foreach ($theme in 'Light', 'Dark') {
+  Scenario "windows-$($theme.ToLowerInvariant())" {
+    New-Profile -Theme $theme
+    Start-Player
+    $engine = Get-Engine
+    Step 'Home' { Save-Picture 'Home'; Find "Resume, $($Films[0])" 'Button' | Out-Null }
+    $expect = @{
+      YouTube = { param($w) Find 'Filter this list, Enter searches YouTube' '' $w }
+      Jellyfin = { param($w) Find 'Sign in to Jellyfin' 'Text' $w }
+      Music = { param($w) Find 'Evening Tide' 'Text' $w -Seconds 30 }
+    }
+    foreach ($name in 'YouTube', 'Jellyfin', 'Music') {
+      Step "the window $name" {
+        Press (Find $name 'Button' $MainWindow)
+        $window = Wait-Window $name
+        & $expect[$name] $window | Out-Null
+        Start-Sleep -Seconds 1
+        Save-Picture $name $window
+        Save-Tree $name
+        Write-Nameless $name $window
+        if ($name -eq 'Music') {
+          (Find-All 'Evening Tide*' 'ListItem' $window | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+          Find 'Play First Light' 'Button' $window | Out-Null
+          Save-Picture 'Music, an album' $window
+          foreach ($view in 'Artists', 'Folders') {
+            (Find $view 'TabItem' $window).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            Save-Picture "Music, $view" $window
+          }
+        }
+        Set-Size $window 760 700
+        Save-Picture "$name 760x700" $window
+        Close-Window $window
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      }
+    }
+    Step 'Settings, every page' {
+      Press (Find 'Settings' 'Button' $MainWindow)
+      $window = Wait-Window 'Settings*'
+      Write-Nameless 'Settings' $window
+      foreach ($page in 'Appearance', 'Playback', 'Subtitles', 'Video', 'Audio', 'Shortcuts', 'Integration', 'Advanced', 'About') {
+        Select-Page $page $window
+        Save-Picture "Settings, $page" $window
+      }
+      Close-Window $window
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    }
+    Step 'Send Feedback' {
+      Open-ByRightClick (Find 'Pick up where you left off*' 'Text' $MainWindow)
+      Save-Picture 'the menu of the player'
+      Press (Find 'Send Feedback…' 'MenuItem')
+      Find 'Description' 'Edit' | Out-Null
+      Save-Picture 'Send Feedback'
+      Save-Tree 'Send Feedback'
+      Set-Size $MainWindow 760 700
+      Save-Picture 'Send Feedback 760x700'
+      Press (Find-All 'Close' 'Button' | Select-Object -Last 1)
+      Wait-Gone 'Description' 'Edit'
+    }
+    if ($engine -ne 'ready') { Skip 'Send to Scribe' "It needs a file that plays. $engine" }
+  }
+}
+
+Scenario 'lyrics' {
+  New-Profile
+  Start-Player
+  $engine = Get-Engine
+  if ($engine -ne 'ready') {
+    Skip 'the lyrics of a song and Stage' $engine
+    Skip 'a song parks the film, and the film comes back' $engine
+  }
+}
+
+$counts = $Journal | Group-Object Result -NoElement | ForEach-Object { "$($_.Count) $($_.Name)" }
+Write-Line "Steps: $($counts -join ', ')"
+ConvertTo-Json @($Journal) | Set-Content (Join-Path $Out 'journal.json')
+if ($env:GITHUB_STEP_SUMMARY) {
+  $rows = $Journal | ForEach-Object { "| $($_.Scenario) | $($_.Step) | $($_.Result) | $($_.Why -replace '\|', '/') | $($_.Picture) |" }
+  @('| Scenario | Step | Result | Why | Picture |', '|---|---|---|---|---|') + $rows | Add-Content $env:GITHUB_STEP_SUMMARY
+}
+if ($Journal | Where-Object Result -eq 'failed') { exit 1 }

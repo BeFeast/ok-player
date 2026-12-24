@@ -17,10 +17,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ui-check:
-    name: Windows and menus on a real desktop
+  build:
+    name: Build the app
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    outputs:
+      key: ${{ steps.app.outputs.cache-primary-key }}
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +32,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: artifacts/ui-check-app
+          lookup-only: true
           key: ui-check-app-${{ hashFiles('src/**', 'rust/**', 'native/**', 'OkPlayer.sln', 'Directory.*.props', 'scripts/fetch-*.ps1', 'scripts/build-windows-ffi.ps1') }}
 
       - uses: actions/setup-dotnet@v4
@@ -78,16 +81,39 @@ jobs:
           path: artifacts/ui-check-app
           key: ${{ steps.app.outputs.cache-primary-key }}
 
+  ui-check:
+    name: Walk (${{ matrix.part.name }})
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - { name: home, scenarios: "'first-run', 'home-menu'" }
+          - { name: remove, scenarios: "'home-remove', 'save-video'" }
+          - { name: history, scenarios: "'show-in-history', 'second-start', 'lyrics'" }
+          - { name: light, scenarios: "'windows-light'" }
+          - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Take the built app
+        uses: actions/cache/restore@v4
+        with:
+          path: artifacts/ui-check-app
+          key: ${{ needs.build.outputs.key }}
+          fail-on-cache-miss: true
+
       - name: Walk the windows
         shell: pwsh
-        timeout-minutes: 22
-        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check
+        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -Only ${{ matrix.part.scenarios }}
 
       - name: Upload the pictures and the journal
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-ui-check
+          name: windows-ui-check-${{ matrix.part.name }}
           path: artifacts/ui-check
           if-no-files-found: warn
           retention-days: 14
