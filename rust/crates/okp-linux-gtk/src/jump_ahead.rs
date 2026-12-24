@@ -19,6 +19,13 @@ pub(crate) struct JumpAheadControl {
     right_panels: RefCell<Vec<gtk::Revealer>>,
 }
 
+/// Not one that waits for Play: the engine can still show the time of what played before it.
+pub(crate) fn page_that_plays(state: &PlayerState) -> Option<&String> {
+    let plays = state.media_load_state == crate::network_media::MediaLoadState::Playing;
+    let url = state.current_url.as_ref().filter(|_| plays)?;
+    (youtube_open::is_youtube_url(url) && position(state).is_some()).then_some(url)
+}
+
 fn position(state: &PlayerState) -> Option<f64> {
     state.mpv.as_ref()?.observed_playback_state().time_pos
 }
@@ -79,10 +86,7 @@ impl JumpAheadControl {
 
     /// Ask YouTube once per opened video, after it has begun to play.
     fn follow_source(&self, state: &PlayerState) {
-        let url = state
-            .current_url
-            .as_ref()
-            .filter(|url| youtube_open::is_youtube_url(url) && position(state).is_some());
+        let url = page_that_plays(state);
         if self.source.borrow().as_ref() != url {
             self.source.replace(url.cloned());
             self.from_chapters.set(false);

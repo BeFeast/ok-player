@@ -2,7 +2,7 @@
 //! claim and final rename belong to the session. Only a worker probes media,
 //! which may be on a sleeping or disconnected volume.
 use super::*;
-use okp_core::queue_resume::{self, ResumeQueue};
+use okp_core::queue_resume::{self, ResumeQueue, Slot};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -62,6 +62,9 @@ pub(super) struct Relaunch {
     // The waiting queue was refused and its other rows are in Up Next. The
     // user decides what plays, so a late authorizer must not start it.
     shown: bool,
+    // The YouTube page of the last launch, current in Up Next, and where it starts. It opens
+    // when the viewer presses Play or picks it, and its document stays until it plays.
+    page: Option<(PlaylistItem, f64)>,
     rows: Option<Receiver<AuthorizedRows>>,
     // Bumped under its lock when the put-back document is dropped. A worker
     // publishes that document under the same lock only if the count is
@@ -111,13 +114,14 @@ impl Relaunch {
         self.pending = None;
         self.waiting = None;
         self.shown = false;
+        self.page = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// A new open replaces a queue that was waiting for an authorizer, so
     /// the document put back for it must not come back on the next launch.
     pub(super) fn supersede(&mut self) {
-        if self.waiting.is_some() {
+        if self.waiting.is_some() || self.page.is_some() {
             self.discard();
         } else {
             self.cancel();
@@ -131,6 +135,7 @@ impl Relaunch {
         *superseded = superseded.wrapping_add(1);
         if let Some(profile) = &self.profile {
             let _ = queue_resume::clear(profile);
+            let _ = queue_resume::clear_in(profile, Slot::YouTube);
         }
     }
 
@@ -177,8 +182,10 @@ impl State {
             }
             HistoryAction::Clear {} => {
                 let (waiting, shown) = (self.relaunch.waiting.take(), self.relaunch.shown);
+                let page = self.relaunch.page.take();
                 self.relaunch.discard();
                 self.relaunch.forgotten = true;
+                self.relaunch.page = page.map(|(row, _)| (row, 0.0));
                 if let Some(mut queue) = waiting {
                     // Its title was not seen in this run, so it stays, and only its place goes.
                     // It is not saved again: this queue was part of the history.
@@ -191,12 +198,16 @@ impl State {
                 }
             }
             HistoryAction::Remove { source } | HistoryAction::CommitTrashed { source } => {
+                let page = self.relaunch.page.take();
                 self.relaunch.discard();
                 if self.playlist.is_reading()
                     || queue_resume::contains_source(self.playlist.list(), &source.to_item())
                 {
                     self.relaunch.forgotten = true;
                 }
+                // It still opens in this run. The quit writes its document again, unless
+                // something in it was forgotten.
+                self.relaunch.page = page;
             }
             _ => return,
         }
@@ -233,15 +244,26 @@ impl State {
         let Some(profile) = &self.relaunch.profile else {
             return DispatchResult::NoOp {};
         };
-        let Ok(Some(claim)) = queue_resume::claim(profile) else {
-            return DispatchResult::NoOp {};
+        type Reading = Box<dyn FnOnce() -> std::io::Result<Option<ResumeQueue>> + Send>;
+        let read: Reading = if queue_resume::latest(profile) == Some(Slot::YouTube) {
+            let _ = queue_resume::clear(profile);
+            let Ok(Some(stored)) = queue_resume::waiting(profile, Slot::YouTube) else {
+                return DispatchResult::NoOp {};
+            };
+            Box::new(move || stored.read())
+        } else {
+            let Ok(Some(claim)) = queue_resume::claim(profile) else {
+                return DispatchResult::NoOp {};
+            };
+            let _ = queue_resume::clear_in(profile, Slot::YouTube);
+            Box::new(move || claim.read())
         };
         let send = self.relaunch.start_read();
         self.relaunch.signal = Some(Arc::clone(&signal));
         let result = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
-                if let Ok(Some(queue)) = claim.read() {
+                if let Ok(Some(queue)) = read() {
                     let _ = send.send(Read::Queue(queue));
                 }
                 drop(send);
@@ -262,6 +284,7 @@ impl State {
 
     pub(super) fn poll_relaunch(&mut self, engine: &dyn Engine) {
         self.poll_authorized_rows();
+        self.poll_page();
         let Some(read) = &self.relaunch.pending else {
             return;
         };
@@ -275,7 +298,9 @@ impl State {
                 if !self.can_restore() {
                     return;
                 }
-                if !queue.has_jellyfin() {
+                if queue.current_is_youtube() {
+                    self.show_page(queue);
+                } else if !queue.has_jellyfin() {
                     self.restore_queue(engine, queue, Vec::new());
                 } else if self.relaunch.authorizer.is_none() && !queue.current_is_jellyfin() {
                     // Nothing can authorize the Jellyfin rows yet, but the
@@ -308,6 +333,96 @@ impl State {
             }
             Err(_) => {}
         }
+    }
+
+    /// Show the queue around a YouTube page. Nothing opens, and YouTube is asked for nothing.
+    fn show_page(&mut self, queue: ResumeQueue) {
+        let (rows, position) = (queue.unavailable_jellyfin_rows(), queue.position);
+        self.playlist.restored(queue, rows, &self.history);
+        let row = self.playlist.list().current().cloned();
+        self.relaunch.page = row.map(|row| (row, position));
+        self.authorize_rows();
+    }
+
+    /// Once the page plays, its queue is one like any other.
+    fn poll_page(&mut self) {
+        let core = self.machine.machine();
+        let plays = matches!(
+            core.status(),
+            PlaybackStatus::Playing | PlaybackStatus::Paused
+        );
+        if let Some((row, _)) = &self.relaunch.page
+            && plays
+            && core.snapshot().source.as_ref() == Some(row)
+        {
+            self.relaunch.page = None;
+            self.relaunch.clear_kept();
+        }
+    }
+
+    /// Whether `command` starts the page that waits, and where: Play with nothing open, its row
+    /// in Up Next, or its card in History and Continue Watching. The card would otherwise
+    /// replace the queue by that one page.
+    pub(super) fn page_to_play(&self, command: &Command) -> Option<f64> {
+        let (row, place) = self.relaunch.page.as_ref()?;
+        let list = self.playlist.list();
+        let status = self.machine.machine().status();
+        if status.is_active() || status == PlaybackStatus::Opening || list.current() != Some(row) {
+            return None;
+        }
+        let is_page = |source: &MediaSource| {
+            let alone = okp_core::playlist::Playlist::from_items(vec![row.clone()], None, false);
+            queue_resume::contains_source(&alone, &source.to_item())
+        };
+        match command {
+            Command::SetPaused { paused: false } | Command::TogglePause {} => Some(*place),
+            Command::Playlist {
+                action: PlaylistAction::Jump { index },
+            } => (list.current_index() == Some(*index)).then_some(*place),
+            Command::Open {
+                source,
+                resume_from,
+                ..
+            }
+            | Command::History {
+                action:
+                    HistoryAction::Open {
+                        source,
+                        resume_from,
+                    },
+            } => is_page(source).then(|| {
+                // As for any open: the caller's second, then the address's, then the kept one.
+                let named = okp_core::url_start::split_start_time(&source.location).start;
+                resume_from.or(named).unwrap_or(*place)
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn play_page(&mut self, engine: &dyn Engine, position: f64) -> DispatchResult {
+        let index = self.playlist.list().current_index();
+        let Some(open) = index.and_then(|index| self.playlist.jump(index)) else {
+            return DispatchResult::NoOp {};
+        };
+        self.user_open_serial = self.user_open_serial.wrapping_add(1);
+        self.open_planned(engine, open.starting_at(position), false)
+    }
+
+    /// The queue of a page that did not play in this run, for the next one.
+    fn capture_page(&self) -> Option<(PathBuf, ResumeQueue)> {
+        let (row, position) = self.relaunch.page.as_ref()?;
+        let list = self.playlist.list();
+        if !self.history.can_resume()
+            || self.relaunch.forgotten
+            || self.playlist.is_guest()
+            || list.current() != Some(row)
+        {
+            return None;
+        }
+        Some((
+            self.relaunch.profile.clone()?,
+            ResumeQueue::capture_waiting(list, *position)?,
+        ))
     }
 
     /// An unavailable current row starts nothing, and no other row starts in
@@ -457,10 +572,31 @@ impl State {
         {
             return None;
         }
+        // A live broadcast has a position that means nothing the next time.
+        // A page that goes on from a copy has no length for a moment either.
+        let from_copy = self.continues_playback || self.playing_partial().is_some();
+        let live = self.resolved_is_live
+            || (!from_copy && current.duration.is_none_or(|length| length <= 0.0));
+        let queue = ResumeQueue::capture(list, position?)?;
+        let position = if live && queue.current_is_youtube() {
+            0.0
+        } else {
+            queue.position
+        };
         Some((
             self.relaunch.profile.clone()?,
-            ResumeQueue::capture(list, position?)?,
+            ResumeQueue { position, ..queue },
         ))
+    }
+}
+
+/// Where this shell keeps a queue. One that waits for its Jellyfin account goes into the shared
+/// document, as ever: every version of this shell puts it back.
+fn slot(queue: &ResumeQueue) -> Slot {
+    if queue.current_is_youtube() {
+        Slot::YouTube
+    } else {
+        Slot::Shared
     }
 }
 
@@ -497,7 +633,7 @@ impl Session {
     }
 
     pub(super) fn close_for_quit(&self) -> DispatchResult {
-        self.close_preparing(queue_resume::prepare)
+        self.close_preparing(|profile, queue| queue_resume::prepare_in(profile, slot(queue), queue))
     }
 
     pub(super) fn close_preparing(
@@ -511,13 +647,15 @@ impl Session {
             let mut state = lock(&self.shared.state);
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
+            let page = state.capture_page();
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved
             // for the next launch, even if its document is not back yet.
             let capture = state
                 .capture_queue()
-                .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)));
+                .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)))
+                .or(page);
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
             let result =
@@ -535,6 +673,8 @@ impl Session {
         };
         // Never join an unresponsive media read, or hold the state lock while
         // waiting for the worker. A cancelled or late save cannot be published.
+        let written = slot(&queue);
+        let folder = profile.clone();
         let (send, receive) = mpsc::channel();
         let _ = thread::Builder::new()
             .name("queue-quit".into())
@@ -543,8 +683,11 @@ impl Session {
             });
         if let Ok(Ok(prepared)) = receive.recv_timeout(timeout) {
             let state = lock(&self.shared.state);
-            if state.relaunch.generation == generation && prepared.commit().is_err() {
-                return rejected(RejectReason::Unavailable);
+            if state.relaunch.generation == generation {
+                if prepared.commit().is_err() {
+                    return rejected(RejectReason::Unavailable);
+                }
+                let _ = queue_resume::clear_others(&folder, written);
             }
         } else {
             return rejected(RejectReason::Unavailable);

@@ -62,6 +62,19 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
+    public void AVideo_IsCalledByItsTitle_OnceThatIsKnown()
+    {
+        var h = New();
+        Assert.Null(h.VideoTitle(Watch + "abcdefghijk"));
+        h.Record(Watch + "abcdefghijk", 700, 3600);
+        Assert.Null(h.VideoTitle(Watch + "abcdefghijk")); // nobody has named it
+        h.Record(Watch + "abcdefghijk", 710, 3600, title: "Winter tide");
+        Assert.Equal("Winter tide", New().VideoTitle(Watch + "abcdefghijk")); // the next start
+        h.Record(Movie, 700, 3600);
+        Assert.Null(h.VideoTitle(Movie));
+    }
+
+    [Fact]
     public void VideosThatDifferOnlyByCase_AreKeptApart_AlsoInAFileAnOlderVersionReads()
     {
         var h = New();

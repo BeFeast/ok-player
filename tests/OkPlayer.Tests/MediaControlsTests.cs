@@ -22,6 +22,15 @@ public class MediaControlsTests
         => Assert.Null(MediaControls.CommandFromButtonName(name));
 
     [Fact]
+    public void Play_is_offered_while_the_video_of_the_last_start_waits()
+    {
+        var projected = MediaControls.Project(new MediaControlSnapshot(
+            HasMedia: false, IsPaused: false, 0, 0, 1, CanGoNext: true, CanGoPrevious: true, WaitsForPlay: true));
+        Assert.Equal(MediaControlPlaybackStatus.Paused, projected.PlaybackStatus);
+        Assert.True(projected is { CanPlay: true, CanPause: false, CanStop: false, CanGoNext: false });
+    }
+
+    [Fact]
     public void Project_NoMedia_ClosesAndDisablesTheSession()
     {
         var projected = MediaControls.Project(new MediaControlSnapshot(

@@ -229,6 +229,7 @@ public sealed partial class PlayerView
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
         _navigation.Closed();
         _loading = false;
+        PageFailed(message);
         ApplyMediaPresence();
         await ShowProblemAsync(title, message);
     }

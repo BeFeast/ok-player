@@ -148,11 +148,13 @@ pub(crate) fn handle_mpris_command(
     match command {
         MprisCommand::Raise => window.present(),
         MprisCommand::Quit => window.close(),
-        MprisCommand::Play => set_playback_paused(state, false),
-        MprisCommand::Pause => set_playback_paused(state, true),
-        MprisCommand::PlayPause => {
-            with_mpv(state, |mpv| mpv.cycle_pause());
+        MprisCommand::Play => {
+            if !crate::queue_resume::play_page(state, None) {
+                set_playback_paused(state, false);
+            }
         }
+        MprisCommand::Pause => set_playback_paused(state, true),
+        MprisCommand::PlayPause => crate::playback::toggle_play_pause(state),
         MprisCommand::Stop => {
             close_current_media(state, status_toast);
         }

@@ -22,6 +22,7 @@ public enum MediaControlPlaybackStatus
 }
 
 /// <summary>The player state needed to project an operating-system media session.</summary>
+/// <param name="WaitsForPlay">Nothing is loaded, and Play opens the video the last start was closed in.</param>
 public readonly record struct MediaControlSnapshot(
     bool HasMedia,
     bool IsPaused,
@@ -29,7 +30,8 @@ public readonly record struct MediaControlSnapshot(
     double DurationSeconds,
     double PlaybackRate,
     bool CanGoNext,
-    bool CanGoPrevious);
+    bool CanGoPrevious,
+    bool WaitsForPlay = false);
 
 /// <summary>A normalized, platform-neutral operating-system media-session projection.</summary>
 public readonly record struct MediaControlProjection(
@@ -81,11 +83,11 @@ public static class MediaControls
         if (!snapshot.HasMedia)
         {
             return new MediaControlProjection(
-                MediaControlPlaybackStatus.Closed,
+                snapshot.WaitsForPlay ? MediaControlPlaybackStatus.Paused : MediaControlPlaybackStatus.Closed,
                 TimeSpan.Zero,
                 TimeSpan.Zero,
                 1.0,
-                CanPlay: false,
+                CanPlay: snapshot.WaitsForPlay,
                 CanPause: false,
                 CanStop: false,
                 CanGoNext: false,

@@ -421,7 +421,11 @@ fn the_player_that_closed_last_decides_which_queue_comes_back() {
         thread::sleep(Duration::from_millis(2));
     };
     assert_eq!(taken.position, 3.0);
-    assert!(queue_resume::waiting(dir.path()).unwrap().is_none());
+    assert!(
+        queue_resume::waiting(dir.path(), Slot::Jellyfin)
+            .unwrap()
+            .is_none()
+    );
 
     // A quit in a file leaves one document as well, also when this start was private.
     leave(dir.path(), &list, 5.0);
@@ -528,7 +532,9 @@ fn the_only_copy_of_a_waiting_queue_is_never_gone() {
     let path = shell.dir.path().join(DOCUMENT);
     let written = std::fs::metadata(&path).unwrap().modified().unwrap();
     // Reading it neither moves nor rewrites it, so a full disk or a crash costs nothing.
-    let stored = queue_resume::waiting(shell.dir.path()).unwrap().unwrap();
+    let stored = queue_resume::waiting(shell.dir.path(), Slot::Jellyfin)
+        .unwrap()
+        .unwrap();
     assert!(path.exists());
     assert!(stored.read().unwrap().is_some());
     assert!(show(shell.dir.path()).is_some());

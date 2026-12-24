@@ -264,7 +264,8 @@ final class SystemIntegration: NSObject {
         let entries = DockMenuModel.entries(snapshot,
             canNext: album?.canStepMusic(.next) ?? playlist?.canStep(.next) ?? false,
             canPrevious: album?.canStepMusic(.previous) ?? playlist?.canStep(.previous) ?? false,
-            albumPaused: album?.musicPaused)
+            albumPaused: album?.musicPaused,
+            waits: !privateSession && (playlist as? SessionPlaylist)?.state.currentIndex != nil)
         for entry in entries {
             let item = NSMenuItem(title: entry.title, action: #selector(dockMenuItemChosen(_:)), keyEquivalent: "")
             item.target = self

@@ -28,7 +28,7 @@ public sealed partial class PlayerView
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
         return new ParkedLane(_lanes.Active, path, _playlist)
         {
-            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration),
+            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration, _youTubeVideo),
             Paused = Vm.IsPaused,
             AwaitingPlay = _awaitingPlay,
             Ended = ended,
@@ -81,7 +81,7 @@ public sealed partial class PlayerView
         if (_jellyfinQueue.Opening == source)
             return; // on its way
         int chosen = Choose();
-        if (_queueReturn.Waits(source))
+        if (_queueReturn.Waits(source) || _queueReturn.IsPage(source))
         {
             BringBackWaiting(parked, source);
             return;

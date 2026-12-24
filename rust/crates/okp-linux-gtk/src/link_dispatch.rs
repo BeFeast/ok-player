@@ -283,7 +283,11 @@ pub(crate) fn link_playback_summary(state: &PlayerState) -> PlaybackSummary {
     if let Some(path) = &state.current_file {
         PlaybackSummary::playing(Target::Path(path.clone().into_os_string()))
     } else if let Some(url) = &state.current_url {
-        PlaybackSummary::playing(Target::Url(url.clone()))
+        PlaybackSummary {
+            // A video that only waits for Play cannot seek: a link to it opens it, with its queue.
+            seek_refused: crate::queue_resume::page_in_front(state),
+            ..PlaybackSummary::playing(Target::Url(url.clone()))
+        }
     } else {
         PlaybackSummary::idle()
     }
