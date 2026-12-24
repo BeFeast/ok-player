@@ -9,6 +9,10 @@ public static class JellyfinText
         "When you stop watching, OK Player will send your position and watched status to this Jellyfin profile for " +
         "verified single editions. Private sessions and short replays are excluded.";
 
+    /// <summary>How wide the search box is, so that "Search all libraries" fits in it beside its button.</summary>
+    /// <param name="textScale">Of Windows, 1 to 2.25.</param>
+    public static double SearchWidth(double textScale) => 240 + 80 * (Math.Clamp(textScale, 1, 2.25) - 1);
+
     /// <summary>The line under the title. Of an album: artist and year. Of a song: artist and length. Of a video: series and episode or year, length, and whether it was seen.</summary>
     public static string Detail(JellyfinEntry entry)
     {

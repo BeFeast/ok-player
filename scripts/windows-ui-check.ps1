@@ -3028,6 +3028,9 @@ Scenario 'waiting-title' {
         Assert (-not (Test-Shown 'NOW PLAYING' 'Text' $MainWindow)) 'It says that something plays.'
         $rows = @(Find-All 'Queue actions' 'Button' $MainWindow).Count
         Assert ($rows -eq 3) "Up Next shows $rows of its 3 rows."
+        $panel = Get-Box 'Save .m3u' 'Button' $MainWindow; $bar = Get-WaitingBar
+        Write-Line "  Up Next ends at about $($panel.Bottom), the bar begins at $($bar.Top)"
+        Assert ($panel.Bottom -le $bar.Top) 'Up Next covers the bar.'
         if (& $open) { (Find-Id 'WaitingUpNextButton' $MainWindow).SetFocus(); Send-Key 'Enter'; Start-Sleep -Milliseconds 700 }
         $watch = [Diagnostics.Stopwatch]::StartNew()
         (Find 'Retry' 'Button' $MainWindow).SetFocus(); Send-Key 'Enter'
@@ -3157,6 +3160,9 @@ Scenario 'jellyfin-server' {
         Find 'Northern Harbour*' 'ListItem' $JellyfinBrowser -Seconds 15 | Out-Null
         Start-Sleep -Milliseconds 800 # the posters
         Save-Picture "$where, the libraries" $JellyfinBrowser
+        $search = (Find-Id 'SearchBox' $JellyfinBrowser).Current.BoundingRectangle
+        Write-Line "  the search box is $($search.Width) wide"
+        Assert ($search.Width -ge ($look.Size -eq 200 ? 300 : 240)) 'The words in the search box are cut off.'
       }
       $window = $JellyfinBrowser
       Step "${where}: the albums of a music library" {
@@ -3187,8 +3193,12 @@ Scenario 'jellyfin-server' {
         foreach ($press in 1..2) { Press (Find 'Back' 'Button' $window); Start-Sleep -Milliseconds 400 }
         $row = Find 'Empty shelf*' 'ListItem' $window
         $row.SetFocus(); Send-Key 'Enter'
-        Find 'There is nothing here.' 'Text' $window | Out-Null
+        $box = Get-Box 'There is nothing here.' 'Text' $window
         Save-Picture "$where, an empty library" $window
+        $frame = [Desk]::FrameOf($window); $middle = ($box.Top + $box.Bottom) / 2
+        $list = (Find-Id 'Rows' $window).Current.BoundingRectangle
+        Write-Line "  the message is at $middle in a list from $($list.Top) to $($list.Bottom)"
+        Assert ($middle -gt $list.Top -and $middle -lt $list.Top + 0.65 * $list.Height) 'The message is at the edge of the window.'
       }
       Close-Window $window
       [Desk]::SetForegroundWindow($MainWindow) | Out-Null

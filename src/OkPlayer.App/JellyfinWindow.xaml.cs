@@ -22,6 +22,7 @@ public sealed partial class JellyfinWindow : Window
     private const int LoadAhead = 8;
 
     private readonly JellyfinService _service;
+    private readonly Windows.UI.ViewManagement.UISettings _ui = new(); // the size of text
     private readonly JellyfinBrowser _browser;
     private readonly JellyfinPosters _posters;
     private readonly ObservableCollection<JellyfinRow> _rows = new();
@@ -56,6 +57,8 @@ public sealed partial class JellyfinWindow : Window
         Rows.ItemsSource = _rows;
         PlaybackNote.Text = whyNot();
         PlaybackNote.Visibility = Show(!canPlay());
+        FitSearch();
+        _ui.TextScaleFactorChanged += OnTextScaleChanged;
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;
         _browser.Changed += Sync;
@@ -67,6 +70,7 @@ public sealed partial class JellyfinWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            _ui.TextScaleFactorChanged -= OnTextScaleChanged;
             App.Settings.Changed -= ApplyTheme;
             _browser.Changed -= Sync;
             _service.ViewingChanged -= Sync;
@@ -274,7 +278,36 @@ public sealed partial class JellyfinWindow : Window
         PageMessage.Visibility = Show(PageMessage.Text.Length > 0);
         MoreButton.Content = page.Error is null ? "Show more" : "Try again";
         MoreButton.Visibility = Show(!page.Loading && (page.Error is not null || page.HasMore));
+        PlacePageState();
     }
+
+    /// <summary>What the page says of itself is below its rows, or in the middle when it has none.</summary>
+    private void PlacePageState()
+    {
+        bool empty = _rows.Count == 0;
+        if (empty == (EmptyPage.Child is not null))
+            return;
+        if (empty)
+        {
+            Rows.Footer = null; // an element has one parent
+            EmptyPage.Child = PageState;
+        }
+        else
+        {
+            EmptyPage.Child = null;
+            Rows.Footer = PageState;
+        }
+    }
+
+    /// <summary>The words in the empty box have to fit when Windows shows text larger.</summary>
+    private void FitSearch() => SearchBox.Width = JellyfinText.SearchWidth(_ui.TextScaleFactor);
+
+    private void OnTextScaleChanged(Windows.UI.ViewManagement.UISettings sender, object args) => // on another thread
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_closed)
+                FitSearch();
+        });
 
     private void ShowRows(JellyfinPage page, bool moved)
     {
