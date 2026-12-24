@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for sharded macOS 2x verification planning, execution, and aggregation."""
 from contextlib import redirect_stdout
+import functools
 import hashlib
 import http.client
 import http.server
@@ -103,6 +104,27 @@ raise SystemExit(exit_code)
     return path
 
 
+UNIT_STAGES = {part: stages for part, (_, stages) in shards_mod.UNIT_PARTS.items()}
+
+
+def make_unit_evidence(folder, part, source_sha=SHA, stages=None, failing=None):
+    """What run-unit leaves behind: the record of a unit test part and the log of each stage."""
+    stages = UNIT_STAGES[part] if stages is None else stages
+    (folder / "unit-meta").mkdir(parents=True, exist_ok=True)
+    (folder / "unit-tests").mkdir(exist_ok=True)
+    for stage in stages:
+        (folder / "unit-tests" / f"{stage}.log").write_text(f"log of {stage}\n")
+    (folder / "unit-meta" / f"unit-{part}.json").write_text(json.dumps({
+        "part": part, "name": shards_mod.UNIT_PARTS[part][0], "source_sha": source_sha,
+        "stages": [{"stage": stage, "exit": int(stage == failing), "seconds": 1.0} for stage in stages]}))
+    return folder
+
+
+def make_all_unit_evidence(shards_dir):
+    for part in UNIT_STAGES:
+        make_unit_evidence(shards_dir / f"units-{part}", part)
+
+
 def make_fake_build_dir(build_dir, source_sha=SHA):
     build_dir.mkdir(parents=True, exist_ok=True)
     archive_bytes = b"fake-macos-app-zip-bytes"
@@ -112,8 +134,7 @@ def make_fake_build_dir(build_dir, source_sha=SHA):
     (build_dir / "source-sha.txt").write_text(source_sha + "\n", encoding="utf-8")
     (build_dir / "version.txt").write_text("0.11.0 (1.42)\n", encoding="utf-8")
     (build_dir / "signing.txt").write_text("mode=ad-hoc\n", encoding="utf-8")
-    (build_dir / "tests.log").write_text("rust tests ok\n", encoding="utf-8")
-    (build_dir / "swift-test.log").write_text("swift tests ok\n", encoding="utf-8")
+    (build_dir / "build.log").write_text("built\n", encoding="utf-8")
     snaps = build_dir / "snapshots"
     snaps.mkdir(parents=True, exist_ok=True)
     (snaps / "window-light.png").write_bytes(b"PNG-window-light")
@@ -176,6 +197,15 @@ class DiscoveryAndShardingTests(unittest.TestCase):
         plan = shards_mod.plan_shards(tasks, shards_mod.DEFAULT_SHARD_COUNT)
         placement = {task.task_id: i for i, bucket in enumerate(plan) for task in bucket}
         self.assertNotEqual(placement["updates-status"], placement["unified-jellyfin-tools"])
+
+    def test_no_part_of_the_hosted_plan_takes_longer_than_five_minutes(self):
+        tasks = shards_mod.discover_tasks(ROOT)
+        parts = shards_mod.plan_shards(tasks, shards_mod.DEFAULT_SHARD_COUNT)
+        seconds = [sum(task.estimated_seconds for task in part) for part in parts]
+        # A claim and an upload take 6 seconds, and a busy Mac was up to 7 % slower than usual.
+        self.assertLess(max(seconds) * 1.07 + 6, 5 * 60)
+        measured = [task for task in tasks if task.task_id in shards_mod.MEASURED_TASK_SECONDS]
+        self.assertGreater(len(measured), 0.9 * len(tasks), "a plan of guesses is no plan")
 
     def test_validate_shard_plan_fails_if_a_scenario_is_dropped(self):
         tasks = shards_mod.discover_tasks(ROOT)
@@ -645,6 +675,8 @@ class UnifiedRoutingTests(unittest.TestCase):
                                         "--zip", str(self.archive), "--output", str(shards),
                                         "--verifier", str(runner), "--error-retries", "0"])
                 self.assertEqual(code, expected)
+                for part in UNIT_STAGES:
+                    make_unit_evidence(shards, part)
                 verdict = json.loads((shards / "verify/unified-shelf/result.json").read_text())
                 self.assertEqual(verdict["status"], "failed" if fault else "passed")
                 self.assertEqual(verdict["appearances"][1]["checkpoints"][0]["png"], "dark/example.png")
@@ -758,6 +790,7 @@ class ExecutionAndAggregationTests(unittest.TestCase):
                 "--verifier", str(verifier),
             ])
             codes.append(code)
+        make_all_unit_evidence(shards_dir)
         return shards_dir, codes
 
     def test_sharded_run_and_aggregate_produces_complete_evidence_layout(self):
@@ -785,7 +818,9 @@ class ExecutionAndAggregationTests(unittest.TestCase):
         self.assertTrue((merged / "ok-player-macos-arm64.zip").is_file())
         self.assertIn(self.zip_digest, (merged / "SHA256SUMS.txt").read_text())
         self.assertTrue((merged / "snapshots" / "window-light.png").is_file())
-        self.assertTrue((merged / "swift-test.log").is_file())
+        self.assertEqual((merged / "unit-tests" / "swift.log").read_text(), "log of swift\n")
+        self.assertEqual({path.stem for path in (merged / "unit-tests").iterdir()},
+                         {stage for stages in UNIT_STAGES.values() for stage in stages})
 
         # Every positive and negative task has result.json, screenshots, and per-scenario logs.
         expected_dirs = [
@@ -989,7 +1024,7 @@ class ExecutionAndAggregationTests(unittest.TestCase):
         summary = (merged / "verify-summary.txt").read_text()
         self.assertIn("Build job did not succeed (result=failure)", summary)
         self.assertNotIn("Missing shard manifest", summary)
-        self.assertTrue((merged / "swift-test.log").is_file())
+        self.assertTrue((merged / "build.log").is_file())
 
     def test_cancelled_retry_keeps_first_diagnostics_outside_the_verdict(self):
         output = self.root / "cancelled"
@@ -1263,7 +1298,9 @@ class EarlierJobCauseTests(unittest.TestCase):
         self.assertNotIn("Cause:", (merged / "verify-summary.txt").read_text())
 
 
-TAKEOVER = ROOT / ".github/actions/verify-macos-part/action.yml"
+ACTIONS = ROOT / ".github/actions"
+TAKEOVER = ACTIONS / "verify-macos-part/action.yml"
+WORKFLOW = ROOT / ".github/workflows/macos-player-preview.yml"
 
 
 GHOST_SECONDS = shards_mod.GHOST_SECONDS
@@ -1323,12 +1360,17 @@ class FakeRun:
             return "failure" if fault == "answer lost" else "success"
 
 
+@functools.lru_cache
+def parsed(path):
+    import yaml
+    return yaml.safe_load(path.read_text())
+
+
 class HostedMac:
-    """Runs the steps of .github/actions/verify-macos-part as GitHub's runner would."""
+    """Runs the steps that share the work, of the workflow and of its actions, as GitHub's runner would."""
 
     def __init__(self, test, worker, attempt=1):
-        import yaml
-        self.steps = yaml.safe_load(TAKEOVER.read_text())["runs"]["steps"]
+        self.inputs, self.owned, self.ran = {}, None, []
         self.test, self.hosted, self.worker, self.attempt = test, test.hosted, worker, attempt
         self.temp = Path(tempfile.mkdtemp(dir=test.root, prefix=f"mac-{worker}-"))
         shutil.copytree(test.build_dir, self.temp / "build-artifact")
@@ -1343,6 +1385,7 @@ class HostedMac:
         text = re.sub(r"steps\.(?P<step>\w+)\.(?P<kind>outcome|outputs)(?:\.(?P<key>\w+))?", lookup, expression)
         text = re.sub(r"inputs\.(\w+)", lambda m: repr(str(self.inputs[m[1]])), text)
         text = text.replace("runner.temp", repr(str(self.temp))).replace("always()", "True")
+        text = text.replace("github.token", "'t'").replace("matrix.helper", repr(self.worker))
         return eval(text.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}})
 
     def fill(self, text, state):
@@ -1351,22 +1394,54 @@ class HostedMac:
     def python(self, run, env):
         """The step's command with the arguments it has in the action, in this process for speed."""
         setup, command = run.split("python3 scripts/verify-macos-shards.py ")
-        self.test.assertEqual(setup.strip(), "set -Eeuo pipefail")
+        self.test.assertIn(setup.strip(), ("", "set -Eeuo pipefail"))
         argv = [string.Template(word).substitute(env) for word in shlex.split(command.replace("\\\n", " "))]
-        argv += (["--root", str(self.test.repo)] if argv[0] == "run-shard" else
-                 ["--repo", "o/r", "--run-id", "7", "--attempt", str(self.attempt), "--api", self.hosted.url])
+        argv += {"run-shard": ["--root", str(self.test.repo)], "unit-result": [],
+                 "run-unit": ["--script", str(self.test.unit_script)]}.get(argv[0], [
+                     "--repo", "o/r", "--run-id", "7", "--attempt", str(self.attempt), "--api", self.hosted.url])
         return shards_mod.main(argv)
 
     def take_a_part(self):
         """One use of the action; the part it ran, or None."""
-        self.inputs = {"total": self.test.total, "worker": self.worker, "token": "t"}
-        state = {}
-        for index, step in enumerate(self.steps):
+        self.owned = None
+        self.action("verify-macos-part", {"total": self.test.total, "worker": self.worker, "token": "t"})
+        return self.owned
+
+    def take_units(self, part):
+        """The steps of the workflow for one part of the unit tests; the part, or None."""
+        job = parsed(WORKFLOW)["jobs"]["helpers" if self.worker else "build"]
+        steps = [step for step in job["steps"] if f"unit_{part}" in f"{step.get('id')} {step.get('if')}"]
+        self.owned = None
+        self.play(steps, {"plan": {"outcome": "success", "outputs": {"shard_count": str(self.test.total)}},
+                          "work": {"outcome": "success", "outputs": {"open": "true"}}})
+        return self.owned
+
+    def action(self, name, inputs):
+        """One use of a local action; its outputs."""
+        definition = parsed(ACTIONS / name / "action.yml")
+        self.test.assertLessEqual(set(inputs), set(definition["inputs"]))
+        outer = self.inputs
+        self.inputs = {**{key: item.get("default", "") for key, item in definition["inputs"].items()}, **inputs}
+        try:
+            state = self.play(definition["runs"]["steps"], {})
+            return {key: self.fill(item["value"], state) for key, item in definition.get("outputs", {}).items()}
+        finally:
+            self.inputs = outer
+
+    def play(self, steps, state):
+        for index, step in enumerate(steps):
             sid = step.get("id", f"step-{index}")
             if "if" in step and not self.value(step["if"], state):
                 continue
             outputs = {}
-            if "uses" in step:
+            self.ran.append(step.get("name"))
+            if step.get("uses", "").startswith("./.github/actions/"):
+                name = Path(step["uses"]).name
+                outputs = self.action(name, {key: self.fill(item, state) for key, item in step["with"].items()})
+                if name == "claim-macos-part":
+                    self.owned = outputs["part"] or None
+                outcome = "success"
+            elif "uses" in step:
                 if sid.startswith("claim"):
                     self.before_claim()
                 name = self.fill(step["with"]["name"], state)
@@ -1395,7 +1470,7 @@ class HostedMac:
                 if done.returncode and not step.get("continue-on-error"):
                     self.test.fail(done.stdout + done.stderr)
             state[sid] = {"outcome": outcome, "outputs": outputs}
-        return state["own"]["outputs"].get("part") or None
+        return state
 
     def work(self, uses=4):
         return [part for part in (self.take_a_part() for _ in range(uses)) if part]
@@ -1430,6 +1505,9 @@ class TakeoverTests(unittest.TestCase):
         self.archive = make_fake_build_dir(self.build_dir)[:12]
         self.hosted = FakeRun()
         self.addCleanup(self.hosted.close)
+        self.unit_script = self.root / "units.sh"
+        self.unit_script.write_text('echo "ran $1"\\n')
+        self.finish_units()
 
     def verifier(self, failing="none"):
         """scripts/verify as make_fake_verifier writes it, in shell: it runs dozens of times."""
@@ -1446,12 +1524,18 @@ exit $code
 """)
         path.chmod(0o755)
 
+    def finish_units(self):
+        """The unit tests passed already, as in every test that is about the scenarios."""
+        for part in UNIT_STAGES:
+            prefix = shards_mod.evidence_prefix(part, "passed", shards_mod.unit_id(SHA), 1, 1, units=True)
+            self.hosted.upload(f"{prefix}-{SHA}-7", make_unit_evidence(self.root / f"unit-evidence-{part}", part))
+
     def evidence(self):
         return sorted(name for name in self.hosted.names if name.startswith("macos-verify-shard-"))
 
     def aggregate(self, build_dir=None, archive=""):
         shards = Path(tempfile.mkdtemp(dir=self.root))
-        for name in self.evidence():
+        for name in self.evidence() + [name for name in self.hosted.names if name.startswith("macos-unit-tests-")]:
             shutil.copytree(self.hosted.contents[name], shards / name)
         merged = Path(tempfile.mkdtemp(dir=self.root))
         with redirect_stdout(io.StringIO()):
@@ -1472,7 +1556,7 @@ exit $code
                 on_sleep()
 
         args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=attempt, total=self.total,
-                                     archive=self.archive, minutes=55))
+                                     archive=self.archive, source_sha=SHA, minutes=55))
         with redirect_stdout(io.StringIO()):
             return shards_mod.cmd_wait_for_evidence(args, sleep=sleep, clock=lambda: sum(waited)), sum(waited)
 
@@ -1520,7 +1604,7 @@ exit $code
             output.write_text("")
             with redirect_stdout(io.StringIO()), patch.dict(os.environ, {"GITHUB_TOKEN": "t"}):
                 shards_mod.main(["open-parts", "--repo", "o/r", "--run-id", "7", "--attempt", "1",
-                                 "--api", self.hosted.url, "--total", "3",
+                                 "--api", self.hosted.url, "--total", "3", "--source-sha", SHA,
                                  "--zip", str(self.build_dir / "ok-player-macos-arm64.zip"),
                                  "--github-output", str(output)])
             return output.read_text()
@@ -1687,7 +1771,7 @@ exit $code
     def open_parts_at_the_end(self):
         with redirect_stdout(io.StringIO()):
             return shards_mod.main(["open-parts", "--fail", "--repo", "o/r", "--run-id", "7", "--attempt", "1",
-                                    "--api", self.hosted.url, "--total", "3",
+                                    "--api", self.hosted.url, "--total", "3", "--source-sha", SHA,
                                     "--zip", str(self.build_dir / "ok-player-macos-arm64.zip")])
 
     def test_a_mac_that_leaves_a_part_to_nobody_ends_red(self):
@@ -1716,6 +1800,7 @@ exit $code
             with self.subTest(failing=failing):
                 self.verifier(failing)
                 self.hosted.names.clear()
+                self.finish_units()
                 self.hosted.fault = lambda name: "answer lost" if "-shard-" in name and "-u" not in name else None
                 HostedMac(self, 0).work(3)
                 self.assertEqual(len(self.evidence()), 6)
@@ -1740,9 +1825,9 @@ exit $code
         self.assertGreaterEqual(waited, 3 * 60)
 
     def test_waiting_leaves_most_of_the_hourly_requests_of_the_repository(self):
-        # 1,000 an hour for all runs. Nine gates waited at once on 2026-12-21.
-        gates = 9 * 3600 / shards_mod.GATE_POLL_SECONDS
-        self.assertLess(gates + 2 * 2 * 3600 / shards_mod.EVIDENCE_POLL_SECONDS, 900)
+        # 1,000 an hour for all runs. GitHub gives an account five Macs at a time.
+        waiting = 5 * 3600 / shards_mod.BUILD_POLL_SECONDS
+        self.assertLess(waiting + 2 * 2 * 3600 / shards_mod.EVIDENCE_POLL_SECONDS, 900)
 
     def test_a_hung_scenario_leaves_time_for_its_evidence(self):
         import yaml
@@ -1775,7 +1860,7 @@ exit $code
             self.assertEqual(shards_mod.next_part(unreadable, 3, self.archive, 1, 0, {1: [1, 0]}), (2, 1))
             self.assertIsNone(shards_mod.next_part(unreadable, 3, self.archive, 1, 0, dict.fromkeys((1, 2, 3), [1, 0])))
 
-    def test_helpers_are_asked_for_only_once_the_app_is_stored(self):
+    def test_a_helper_goes_on_once_the_app_is_stored(self):
         bridge = shards_mod.load_bridge()
 
         def build(status, *steps, attempt=2):
@@ -1783,7 +1868,8 @@ exit $code
                      "steps": [{"name": name, "conclusion": conclusion} for name, conclusion in steps]}]
 
         handover = shards_mod.HANDOVER_STEP
-        args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=2))
+        args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=2, once=False, mac=False,
+                                     github_output=None))
         for history, code in (
                 ([build("queued"), build("in_progress", ("Build app", None)),
                   build("in_progress", ("Build app", "success"), (handover, "success"))], 0),
@@ -1802,6 +1888,22 @@ exit $code
                 self.assertEqual(shards_mod.cmd_wait_for_build(args, sleep=sleep), code)
                 self.assertEqual(len(slept), len(history) - 1)
 
+    def test_helpers_are_asked_for_once_the_build_has_its_mac(self):
+        build = {"name": shards_mod.load_bridge().BUILD_JOB, "run_attempt": 1, "steps": []}
+        for history, code in ((("queued", "queued", "in_progress"), 0), (("queued", "completed"), 1)):
+            states, slept = iter(history), []
+
+            def step(seconds=None):
+                slept.append(seconds)
+                self.hosted.jobs = [{**build, "status": next(states)}]
+
+            step()
+            args = type("Args", (), dict(repo="o/r", api=self.hosted.url, run_id="7", attempt=1, once=False,
+                                         mac=True, github_output=None))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(shards_mod.cmd_wait_for_build(args, sleep=step), code)
+            self.assertEqual(len(slept), len(history))
+
     def test_a_helper_without_a_mac_is_no_cause_and_no_error(self):
         HostedMac(self, 0).work()
         bridge = shards_mod.load_bridge()
@@ -1810,15 +1912,314 @@ exit $code
         self.assertIsNone(shards_mod.classify_earlier_jobs(bridge, [spare], {}, SHA))
         build = {"id": 1, "name": bridge.BUILD_JOB, "status": "completed", "conclusion": "failure",
                  "runner_id": 3, "steps": [{"name": "Build app", "conclusion": "failure"}]}
-        gate = {"id": 2, "name": bridge.GATE_JOB, "status": "completed", "conclusion": "failure",
-                "runner_id": 4, "steps": [{"name": "Wait", "conclusion": "failure"}]}
-        causes = [line for line in shards_mod.classify_earlier_jobs(bridge, [build, gate, spare], {}, SHA).lines
+        waited = {"id": 2, "name": f"{bridge.HELPER_JOB} (2)", "status": "completed", "conclusion": "failure",
+                  "runner_id": 4, "steps": [{"name": bridge.WAIT_STEPS[1], "conclusion": "failure"}]}
+        causes = [line for line in shards_mod.classify_earlier_jobs(bridge, [build, waited, spare], {}, SHA).lines
                   if line.startswith("Cause:")]
         self.assertEqual(len(causes), 1, causes)
         self.assertIn(bridge.BUILD_JOB, causes[0])
 
+    # The unit tests are parts of the same run.
+
+    def forget_units(self):
+        self.hosted.names[:] = [name for name in self.hosted.names if not name.startswith("macos-unit-tests-")]
+
+    def failing_stage(self, stage):
+        self.unit_script.write_text(f'echo "ran $1"\n[ "$1" != {stage} ]\n')
+
+    def test_a_helper_tests_the_rust_code_before_there_is_an_app(self):
+        self.forget_units()
+        helper, builder = HostedMac(self, 1), HostedMac(self, 0)
+        archive = helper.temp / "build-artifact/ok-player-macos-arm64.zip"
+        archive.rename(self.root / "not-built-yet")
+        self.assertEqual(helper.take_units(1), "1")
+        self.assertEqual(HostedMac(self, 2).take_units(1), None, "it is taken")
+        self.assertEqual(HostedMac(self, 2).take_units(2), "2")
+        self.assertEqual([builder.take_units(part) for part in (3, 1, 2)], ["3", None, None])
+        self.assertEqual(self.open_parts_at_the_end(), 1, "the scenarios are left")
+        builder.work()
+        self.assertEqual(self.open_parts_at_the_end(), 0)
+        code, summary = self.aggregate()
+        self.assertEqual(code, 0, summary)
+        self.assertIn("unit tests 1 (Rust session and FFI): ffi exit=0", summary)
+
+    def test_the_build_mac_alone_runs_every_unit_test_too(self):
+        self.forget_units()
+        mac = HostedMac(self, 0)
+        self.assertEqual([mac.take_units(part) for part in (3, 1, 2)], ["3", "1", "2"])
+        self.assertEqual(mac.work(), ["1", "2", "3"])
+        self.assertEqual(self.wait([]), (0, 0))
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_a_failed_unit_test_ends_the_run_at_once_and_red(self):
+        self.forget_units()
+        self.failing_stage("session-build")
+        helper, builder = HostedMac(self, 1), HostedMac(self, 0)
+        self.assertEqual(helper.take_units(1), "1")
+        self.assertEqual(helper.job_env, {"OKP_UNIT_FAILED": "true"})
+        name, = [name for name in self.hosted.names if name.startswith("macos-unit-tests-")]
+        self.assertIn("-1-failed-", name)
+        record = json.loads((self.hosted.contents[name] / "unit-meta/unit-1.json").read_text())
+        self.assertEqual([(stage["stage"], stage["exit"]) for stage in record["stages"]],
+                         [("ffi", 0), ("session-build", 1)], "a stage after a failed one proves nothing")
+        self.assertEqual(builder.work(), [], "no Mac verifies the app of a red run")
+        self.assertEqual(self.open_parts_at_the_end(), 0, "and that Mac is not the cause")
+        self.assertEqual(self.wait([self.helper("in_progress")]), (0, 0))
+        code, summary = self.aggregate()
+        self.assertEqual(code, 1)
+        self.assertIn("Unit tests 'Rust session and FFI': stage session-build ended with exit 1", summary)
+        self.assertIn("did not run: session", summary)
+
+    def test_a_mac_lost_in_the_unit_tests_fails_the_run_and_a_second_attempt_repeats_only_them(self):
+        self.forget_units()
+        HostedMac(self, 1).take_units(2)
+        self.hosted.names.append(shards_mod.claim_name(1, shards_mod.unit_id(SHA), 1, 1, f"{SHA}-7", units=True))
+        builder = HostedMac(self, 0)
+        self.assertEqual([builder.take_units(part) for part in (3, 1)], ["3", None])
+        builder.work()
+        waiting = self.wait([self.helper("in_progress")], on_sleep=lambda: self.hosted.jobs.clear())
+        self.assertEqual(waiting, (0, shards_mod.EVIDENCE_POLL_SECONDS), "only while that Mac works")
+        code, summary = self.aggregate()
+        self.assertEqual(code, 1)
+        self.assertIn("Unit tests 'Rust session and FFI' have no result", summary)
+        again = HostedMac(self, 0, attempt=2)
+        self.assertEqual([again.take_units(part) for part in (3, 1, 2)], [None, "1", None])
+        self.assertEqual(self.aggregate()[0], 0)
+
+    def test_the_aggregate_asks_for_every_stage_of_every_unit_test_part(self):
+        HostedMac(self, 0).work()
+        self.assertEqual(self.aggregate()[0], 0)
+        for part, stages in UNIT_STAGES.items():
+            name = next(name for name in self.hosted.names if name.startswith(f"macos-unit-tests-{part}-"))
+            good = self.hosted.contents[name]
+            for index, broken in enumerate((dict(stages=stages[:-1]), dict(stages=()), dict(source_sha="b" * 40),
+                                            dict(failing=stages[-1]))):
+                with self.subTest(part=part, **broken):
+                    self.hosted.contents[name] = make_unit_evidence(self.root / f"broken-{part}-{index}", part, **broken)
+                    self.assertEqual(self.aggregate()[0], 1)
+            self.hosted.contents[name] = good
+            with self.subTest(part=part, missing=True):
+                self.hosted.names.remove(name)
+                self.assertEqual(self.aggregate()[0], 1)
+                self.hosted.names.append(name)
+
+    def test_the_unit_tests_are_asked_for_even_when_no_scenario_is(self):
+        for units, code in ((True, 0), (False, 1)):
+            shards = Path(tempfile.mkdtemp(dir=self.root))
+            if units:
+                make_all_unit_evidence(shards)
+            self.assertEqual(shards_mod.main([
+                "aggregate", "--root", str(self.repo), "--mode", "skip", "--source-sha", SHA, "--build-dir",
+                str(self.build_dir), "--shards-dir", str(shards), "--output", tempfile.mkdtemp(dir=self.root)]), code)
+
+    def test_a_mac_that_leaves_unit_tests_to_nobody_ends_red(self):
+        HostedMac(self, 0).work()
+        self.assertEqual(self.open_parts_at_the_end(), 0)
+        self.forget_units()
+        self.assertEqual(self.open_parts_at_the_end(), 1)
+
+    def test_a_helper_looks_once_whether_the_app_is_there(self):
+        bridge = shards_mod.load_bridge()
+        output = self.root / "built"
+
+        def look(status, *steps):
+            output.write_text("")
+            self.hosted.jobs = [{"name": bridge.BUILD_JOB, "status": status, "run_attempt": 1,
+                                 "steps": [{"name": name, "conclusion": "success"} for name in steps]}]
+            with redirect_stdout(io.StringIO()):
+                return shards_mod.main(["wait-for-build", "--once", "--repo", "o/r", "--run-id", "7", "--attempt", "1",
+                                        "--api", self.hosted.url, "--github-output", str(output)]), output.read_text()
+
+        self.assertEqual(look("queued"), (0, ""))
+        self.assertEqual(look("in_progress", shards_mod.HANDOVER_STEP), (0, "built=true\n"))
+        self.assertEqual(look("completed"), (1, ""))
+
+
+class UnitTestScriptTests(unittest.TestCase):
+    """The scripts run the same tests whether one Mac builds and tests or several share the stages."""
+
+    # Notes every call, and leaves the files the build script goes on with.
+    TOOL = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$CALLS"
+case "$(basename "$0") $*" in
+  "cargo build"*okp-updater*) mkdir -p "$CARGO_TARGET_DIR/$T"; : > "$CARGO_TARGET_DIR/$T/okp-updater"
+     printf '#!/bin/sh\\n: > "$1"\\n' > "$CARGO_TARGET_DIR/$T/okp-macos-document-types"
+     chmod +x "$CARGO_TARGET_DIR/$T/okp-macos-document-types" ;;
+  "cargo build"*okp-ffi*) out="$CARGO_TARGET_DIR/$T/build/okp-ffi-1/out"; mkdir -p "$out"; : > "$out/okp_core.h"
+     [ "$LIBRARY" != "no header" ] || exit 101
+     echo '{"reason":"compiler-artifact","package_id":"path+file:///r/okp-core#0.1.0"}'
+     echo '{"reason":"build-script-executed","package_id":"path+file:///r/okp-ffi#0.1.0","out_dir":"'"$out"'"}'
+     # The library takes longer than its header: it ends once the shell is being compiled.
+     for _ in $(seq 100); do ! grep -q "^swift build.*--target" "$CALLS" || break; sleep 0.1; done
+     grep -q "^swift build.*--target" "$CALLS" || exit 99
+     [ "$LIBRARY" != fails ] || { echo "error: broken library" >&2; exit 101; }
+     [ "$LIBRARY" != killed ] || { kill -9 $(cat "$OKP_MACOS_WORK/library.pid"); exit 0; }
+     : > "$CARGO_TARGET_DIR/$T/libokp_ffi.dylib" ;;
+  "swift build"*--target*) [ -z "$SHELL_FAILS" ] || { echo "error: broken shell"; exit 1; } ;;
+  "swift build"*--show-bin-path*) echo "$BIN_PATH" ;;
+  xcrun*) echo /sdk ;;
+  "ditto -x"*) mkdir -p "$4/OK Player.app/Contents/Frameworks"; : > "$4/OK Player.app/Contents/Frameworks/libokp_ffi.dylib" ;;
+esac
+"""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="okp-units-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.repo = self.root / "repo"
+        for name in ("scripts/build-macos-preview.sh", "scripts/macos-unit-tests.sh"):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / name, self.repo / name)
+        (self.repo / "macos/Sources/COKPCore").mkdir(parents=True)
+        (self.repo / "scripts/generate-macos-palette.py").write_text("")
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "x"], check=True)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for name in ("cargo", "swift", "xcrun", "otool", "install_name_tool", "plutil", "ditto", "shasum"):
+            (self.bin / name).write_text(self.TOOL)
+            (self.bin / name).chmod(0o755)
+        (self.bin / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.05\n")
+        (self.bin / "sleep").chmod(0o755)
+        for folder in ("prefix/lib", "swift-out", "receipt"):
+            (self.root / folder).mkdir(parents=True)
+        (self.root / "prefix/lib/libmpv.dylib").touch()
+        (self.root / "swift-out/ok-player").touch()
+        (self.root / "receipt/okp_core.h").touch()
+
+    def calls(self, script, *arguments, stages=(), **environment):
+        """(result, what Cargo and Swift were asked for) of the script, or of one process per stage."""
+        calls = self.root / "calls"
+        calls.write_text("")
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.root), "CALLS": str(calls),
+            "T": "aarch64-apple-darwin/release", "BIN_PATH": str(self.root / "swift-out"),
+            "OKP_MPV_PREFIX": str(self.root / "prefix"), "OKP_MACOS_OUTPUT": tempfile.mkdtemp(dir=self.root),
+            "CARGO_TARGET_DIR": tempfile.mkdtemp(dir=self.root), "OKP_MACOS_MAIN_REF": "HEAD",
+            "OKP_MACOS_WORK": str(work), "OKP_MACOS_RECEIPT": str(self.root / "receipt"), **environment}
+        for step in [arguments] if not stages else [(stage,) for stage in stages]:
+            result = subprocess.run(["bash", str(self.repo / "scripts" / script), *step], text=True,
+                                    capture_output=True, env=env, timeout=60)
+            if result.returncode:
+                break
+        lines = [line.replace(str(work), "WORK").strip() for line in calls.read_text().splitlines()]
+        return result, [line for line in lines if line.startswith(("cargo", "swift"))]
+
+    @staticmethod
+    def of_tests(calls):
+        return sorted(call for call in calls if call.split()[1] == "test" and "--no-run" not in call)
+
+    def test_the_stages_of_the_workflow_are_every_test_of_a_whole_build(self):
+        _, whole = self.calls("build-macos-preview.sh")
+        self.assertEqual(len(self.of_tests(whole)), 4, whole)
+        shared = []
+        for stages in UNIT_STAGES.values():
+            for stage in stages:
+                result, calls = self.calls("macos-unit-tests.sh", stage)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                shared += calls
+        self.assertEqual(self.of_tests(shared), self.of_tests(whole))
+
+    def test_both_jobs_set_every_variable_the_stages_need(self):
+        import yaml
+        script = (ROOT / "scripts/macos-unit-tests.sh").read_text()
+        needed = set(re.findall(r"\$\{(OKP_\w+):\?", script)) | {"CARGO_TARGET_DIR"}
+        self.assertLessEqual({"OKP_MACOS_RECEIPT", "OKP_MACOS_WORK", "OKP_MPV_PREFIX"}, needed)
+        jobs = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())["jobs"]
+        inputs = re.findall(r'echo "(\w+)=', (ROOT / "scripts/macos-ci-inputs.sh").read_text())
+        for job in ("build", "helpers"):
+            steps = jobs[job]["steps"]
+            first = next(i for i, step in enumerate(steps) if "run-unit" in step.get("run", ""))
+            before = "\n".join(step.get("run", "") for step in steps[:first])
+            exported = dict(re.findall(r'echo "(\w+)=([^"]*)"', before))
+            self.assertLessEqual(needed, {*exported, *inputs}, job)
+            # Where the build leaves the app and a helper downloads it.
+            self.assertEqual(exported["OKP_MACOS_RECEIPT"], "$RUNNER_TEMP/build-artifact")
+            swift = next(step for step in steps if step.get("run", "").split("--source-sha")[0].strip().endswith("--stage swift"))
+            self.assertEqual(swift["env"]["OKP_MACOS_OUTPUT"], "${{ runner.temp }}/units/3/unit-tests")
+            self.assertIn('--output "$RUNNER_TEMP/units/3"', swift["run"])
+
+    def test_the_app_alone_runs_no_test_and_builds_the_same(self):
+        _, whole = self.calls("build-macos-preview.sh")
+        _, app = self.calls("build-macos-preview.sh", "app")
+        self.assertEqual(self.of_tests(app), [])
+        self.assertEqual(sorted(app), sorted(call for call in whole if call not in self.of_tests(whole)))
+        self.assertEqual(sum("--release" in call or "-c release" in call for call in app), 5, app)
+
+    STAGES = ("library", "shell", "updater", "package")
+
+    def test_the_steps_of_the_workflow_build_what_one_call_builds(self):
+        import yaml
+        steps = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())["jobs"]["build"]["steps"]
+        used = re.findall(r"build-macos-preview\.sh (\w+)", " ".join(step.get("run", "") for step in steps))
+        self.assertEqual(tuple(used), self.STAGES)
+        _, app = self.calls("build-macos-preview.sh", "app")
+        result, staged = self.calls("build-macos-preview.sh", stages=self.STAGES)
+        # Past the build itself this tree has nothing to package.
+        self.assertIn("generate-macos-info-plist.py", result.stderr)
+        self.assertEqual(sorted(staged), sorted(app))
+
+    def test_a_failure_beside_the_other_stages_is_red_with_its_log(self):
+        for environment, stage, words in (
+                ({"LIBRARY": "no header"}, "library", "library ended with 101"),
+                ({"LIBRARY": "fails"}, "shell", "error: broken library"),
+                ({"LIBRARY": "killed"}, "shell", "library ended with killed"),
+                ({"SHELL_FAILS": "1"}, "package", "error: broken shell")):
+            with self.subTest(**environment):
+                before = self.STAGES[:self.STAGES.index(stage)]
+                if before:
+                    self.assertEqual(self.calls("build-macos-preview.sh", stages=before, **environment)[0].returncode, 0)
+                for run in (dict(stages=(*before, stage)), dict()):
+                    result, calls = self.calls("build-macos-preview.sh", *([] if run else ["app"]), **run, **environment)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(words, result.stdout + result.stderr)
+                    self.assertFalse(any("--product" in call for call in calls), "nothing is linked")
+
+    def test_a_single_stage_needs_the_folder_the_stages_share(self):
+        self.assertNotEqual(self.calls("build-macos-preview.sh", "shell", OKP_MACOS_WORK="")[0].returncode, 0)
+
+    def test_an_unknown_stage_or_mode_is_refused(self):
+        self.assertEqual(self.calls("macos-unit-tests.sh", "sessions")[0].returncode, 64)
+        self.assertEqual(self.calls("macos-unit-tests.sh")[0].returncode, 64)
+        self.assertEqual(self.calls("build-macos-preview.sh", "apps")[0].returncode, 64)
+
+    def test_a_failed_test_is_the_exit_code(self):
+        (self.bin / "cargo").write_text(self.TOOL + 'case "$2" in test) exit 101;; esac\n'.replace("$2", "$1"))
+        self.assertEqual(self.calls("macos-unit-tests.sh", "core")[0].returncode, 101)
+        result, calls = self.calls("build-macos-preview.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 1, "a whole build stops at the first failed test")
+
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_both_kinds_of_mac_can_run_every_unit_test_stage(self):
+        import yaml
+        jobs = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())["jobs"]
+        for job_id in ("build", "helpers"):
+            steps = jobs[job_id]["steps"]
+            texts = [step.get("run", "") for step in steps]
+            found = [tuple(re.search(r"run-unit --part (\d) --stage (\S+)", text).groups())
+                     for text in texts if "run-unit" in text]
+            self.assertEqual(sorted(found), sorted((str(part), stage) for part, stages in UNIT_STAGES.items()
+                                                   for stage in stages))
+            # A stage records its own failure; the job then ends on it before any scenario.
+            stops = [index for index, step in enumerate(steps) if step.get("if") == "env.OKP_UNIT_FAILED == 'true'"]
+            last_unit = max(index for index, text in enumerate(texts) if "run-unit" in text)
+            first_part = min(index for index, step in enumerate(steps)
+                             if step.get("uses") == "./.github/actions/verify-macos-part")
+            self.assertTrue(any(last_unit < index < first_part for index in stops), job_id)
+            for index in stops:
+                self.assertIn("exit 1", steps[index]["run"])
+                self.assertNotIn("continue-on-error", steps[index])
+            # The scenarios run the packaged app on a Mac without the runtime and the build tree.
+            clean = next(index for index, step in enumerate(steps)
+                         if step.get("name") == "Leave only the packaged app on this Mac")
+            self.assertTrue(last_unit < clean < first_part)
+        build = [step.get("name") for step in jobs["build"]["steps"]]
+        self.assertLess(build.index(shards_mod.HANDOVER_STEP), build.index("Take the Swift tests"))
+
     def test_workflow_builds_once_shards_verify_and_publishes_one_final_player_artifact(self):
         try:
             import yaml
@@ -1834,13 +2235,25 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.build.result == 'success'", wait["if"].split(" && "))
         merge = next(step for step in jobs["aggregate"]["steps"] if "shards.py aggregate" in step.get("run", ""))
         self.assertIn('--archive "${{ needs.build.outputs.archive }}"', merge["run"])
+        # Asked for when the build has its Mac, not when the app is built: the Rust tests need no app.
         self.assertEqual(jobs["helpers"]["needs"], "gate")
         self.assertNotIn("needs", jobs["gate"])
-        self.assertFalse(jobs["helpers"]["strategy"]["fail-fast"])
+        self.assertEqual(jobs["gate"]["runs-on"], "ubuntu-latest")
+        self.assertIn("wait-for-build --mac", jobs["gate"]["steps"][-1]["run"])
+        self.assertEqual(jobs["gate"]["name"], shards_mod.load_bridge().GATE_JOB)
+        # Ten repeats of the longest scenario take 25 minutes in one step.
+        first = next(step for step in jobs["build"]["steps"] if step.get("name") == "Verify a part (1)")
+        self.assertGreaterEqual(first["timeout-minutes"], 30)
+        # A refused helper neither ends the others nor the asking: the next one takes its turn.
+        strategy = jobs["helpers"]["strategy"]
+        self.assertFalse(strategy["fail-fast"])
+        self.assertEqual(strategy["max-parallel"], 3)
+        self.assertGreaterEqual(len(strategy["matrix"]["helper"]), 3 * strategy["max-parallel"])
         bridge = shards_mod.load_bridge()
-        self.assertEqual(jobs["gate"]["name"], bridge.GATE_JOB)
         self.assertTrue(jobs["helpers"]["name"].startswith(bridge.HELPER_JOB))
-        for job_id in ("build", "gate", "helpers"):
+        for job_id in ("build", "helpers"):
+            named = [step.get("name") for step in jobs[job_id]["steps"]]
+            self.assertLessEqual(set(bridge.WAIT_STEPS) if job_id == "helpers" else set(), set(named))
             self.assertEqual(jobs[job_id]["permissions"], {"contents": "read", "actions": "read"})
         for job_id in ("build", "helpers"):
             names = [step.get("name") for step in jobs[job_id]["steps"]]
