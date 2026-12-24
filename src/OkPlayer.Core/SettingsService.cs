@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -128,11 +130,22 @@ public sealed class SettingsService
 
     private void Load()
     {
+        _seen = Flat(Current);
         if (_file is null)
             return;
         _busyNotice = !_file.Read(Parse);
         _damagedNotice = _file.Damaged;
+        SavedRetentionDays = Current.HistoryRetentionDays;
     }
+
+    // While the file cannot be read: the settings as of the last save, and the names of those changed since the start.
+    // A setting that was changed and then put back to its default is a choice too.
+    private JsonObject _seen = new();
+    private readonly HashSet<string> _chosen = new();
+
+    /// <summary>How long history is kept, as the file has it. 0, for ever, as long as that is not known: nothing may be
+    /// deleted for a choice that was not saved.</summary>
+    public int SavedRetentionDays { get; private set; }
 
     private bool _busyNotice, _damagedNotice; // the viewer has yet to be told
 
@@ -176,31 +189,46 @@ public sealed class SettingsService
     {
         if (!_file!.Unread)
             return true;
-        JsonObject defaults = Flat(new AppSettings()), here = Flat(Current);
+        JsonObject here = Flat(Current);
+        foreach (string name in here.Concat(_seen).Select(setting => setting.Key))
+            if (!JsonNode.DeepEquals(here[name], _seen[name]))
+                _chosen.Add(name);
+        _seen = here;
         if (!_file.Read(Parse))
             return false;
         _damagedNotice |= _file.Damaged;
         JsonObject both = Flat(Current);
-        foreach (var (name, value) in here)
-            if (!JsonNode.DeepEquals(value, defaults[name]))
-                both[name] = value?.DeepClone();
+        foreach (string name in _chosen.Where(n => !JsonNode.DeepEquals(here[n], Flat(new AppSettings())[n])))
+            if (here[name] is { } value)
+                both[name] = value.DeepClone();
+            else
+                both.Remove(name); // null is not written down
         Current = both.Deserialize<AppSettings>(JsonOpts)!;
         return true;
     }
 
     private static JsonObject Flat(AppSettings settings) => JsonSerializer.SerializeToNode(settings, JsonOpts)!.AsObject();
 
-    /// <summary>Write the current settings to disk (best-effort) and notify listeners.</summary>
-    public void Save()
+    /// <summary>Write the current settings to disk and notify listeners.</summary>
+    /// <returns>False when they could not be written. They hold until the player closes, and the next save tries
+    /// again.</returns>
+    public bool Save()
     {
+        bool saved = true;
         if (_file is not null)
             lock (_lock)
-                if (CatchUp())
+            {
+                saved = CatchUp();
+                if (saved)
                 {
                     UpdateCanonical(_document, Current);
-                    _file.Write(_document.ToJsonString(JsonOpts));
+                    saved = _file.Write(_document.ToJsonString(JsonOpts));
                 }
+            }
+        if (true)
+            SavedRetentionDays = Current.HistoryRetentionDays;
         Changed?.Invoke();
+        return saved;
     }
 
     private static JsonObject NewCanonicalDocument() => new()

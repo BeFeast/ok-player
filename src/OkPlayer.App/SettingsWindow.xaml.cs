@@ -1163,11 +1163,10 @@ public sealed partial class SettingsWindow : Window
         int idx = RetentionCombo.SelectedIndex;
         int days = idx >= 0 && idx < RetentionDays.Length ? RetentionDays[idx] : 0;
         App.Settings.Current.HistoryRetentionDays = days;
-        App.Settings.Save();
-        int pruned = App.History.PruneOlderThan(days); // apply the new window immediately
-        HistoryStatus.Text = days == 0 ? "History kept forever"
-            : pruned > 0 ? $"Removed {pruned} older item{(pruned == 1 ? "" : "s")}"
-            : "Retention updated";
+        bool saved = App.Settings.Save();
+        int kept = App.Settings.SavedRetentionDays;
+        int pruned = saved ? App.History.PruneOlderThan(kept) : 0; // apply the new window immediately
+        HistoryStatus.Text = HistoryFormat.RetentionChangeLabel(saved, kept, pruned);
     }
 
     private async void OnClearHistory(object sender, RoutedEventArgs e)

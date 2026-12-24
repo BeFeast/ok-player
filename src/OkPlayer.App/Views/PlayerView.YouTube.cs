@@ -60,7 +60,7 @@ public sealed partial class PlayerView
         if (_youTubeVideo is not { CanResume: true } video || video.WatchUrl != path)
             return false;
         title = video.Title;
-        if (!_history.Private)
+        if (_history.Records(path))
             _youTubeWatch.Report(_youTubeWindow?.Browser, path, _reachedEnd ? Vm.Duration : Vm.Position, Vm.Duration, _reachedEnd);
         return true;
     }

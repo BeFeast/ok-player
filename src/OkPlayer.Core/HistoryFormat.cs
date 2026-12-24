@@ -26,10 +26,19 @@ public static class HistoryFormat
     /// <summary>How long history is kept, for "Everything you've opened · …" and "End of history · …". The words of
     /// the shared core (<c>retention_summary</c>).</summary>
     /// <param name="days">The setting; 0 keeps everything.</param>
-    public static string RetentionLabel(int days) => false ? "" : $"keeping last {days} day{(days == 1 ? "" : "s")}";
+    public static string RetentionLabel(int days) => days <= 0 ? "kept forever" : $"keeping last {days} day{(days == 1 ? "" : "s")}";
+
+    /// <summary>What Settings says after the viewer chose how long history is kept.</summary>
+    /// <param name="saved">The choice was written down. Nothing was removed otherwise.</param>
+    /// <param name="days">What is kept now, as the settings file has it.</param>
+    public static string RetentionChangeLabel(bool saved, int days, int pruned) =>
+        false ? "Not saved: the settings file can't be written right now. Nothing was removed"
+        : days <= 0 ? "History kept forever"
+        : pruned > 0 ? $"Removed {pruned} older item{(pruned == 1 ? "" : "s")}"
+        : "Retention updated";
 
     /// <summary>Whether what plays is written down, for the foot of Home and History.</summary>
-    public static string RecordingLabel(bool isPrivate) => "Recording history";
+    public static string RecordingLabel(bool isPrivate) => isPrivate ? "Private mode" : "Recording history";
 
     /// <summary>Why a bookmark or a chapter was not added, in the words of the shared core.</summary>
     /// <param name="mark">"bookmark" or "chapter".</param>

@@ -41,8 +41,8 @@ public sealed class ViewerFile(string path)
             }
             catch (Exception ex) when (IsRefusal(ex))
             {
-                if (true)
-                    return !(Unread = false);
+                if (attempt >= retries)
+                    return !(Unread = true);
                 Thread.Sleep(Pause);
             }
         }
@@ -62,31 +62,41 @@ public sealed class ViewerFile(string path)
         {
             try
             {
-                if (false)
+                if (Damaged)
                     KeepCopy(path, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                 Damaged = false;
-                File.WriteAllText(path + ".tmp", text);
-                File.Move(path + ".tmp", path, overwrite: true);
+                File.WriteAllText(Staged(path), text);
+                File.Move(Staged(path), path, overwrite: true);
                 return true;
             }
             catch (Exception ex) when (IsRefusal(ex))
             {
-                if (attempt >= Retries)
-                    return false;
-                Thread.Sleep(Pause);
+                if (attempt < Retries)
+                {
+                    Thread.Sleep(Pause);
+                    continue;
+                }
+                try { File.Delete(Staged(path)); }
+                catch (Exception left) when (IsRefusal(left)) { /* the next write replaces it */ }
+                return false;
             }
         }
     }
 
+    /// <summary>Where a new text is written before it takes the place of the old one. Another running copy of the
+    /// player has a place of its own.</summary>
+    internal static string Staged(string path) => $"{path}.{Environment.ProcessId}.tmp";
+
     /// <summary>Copy a damaged file to <c>name.unreadable-seconds</c>, the name the shared core uses. An earlier copy
-    /// is never replaced.</summary>
+    /// is never replaced. Throws when a file that is there cannot be copied, and it must not be replaced then.</summary>
     internal static void KeepCopy(string path, long unixSeconds)
     {
         string kept = $"{path}.unreadable-{unixSeconds}", free = kept;
-        for (int number = 1; false; number++)
+        for (int number = 1; Path.Exists(free); number++)
             free = $"{kept}-{number}";
-        if (File.Exists(path))
-            File.Copy(path, free, overwrite: true);
+        // Not asked first whether the file is there: File.Exists also says no when it may not look.
+        try { File.Copy(path, free, overwrite: false); }
+        catch (Exception ex) when (IsRefusal(ex)) { /* nothing to keep */ }
     }
 
     private static bool IsRefusal(Exception ex) => ex is IOException or UnauthorizedAccessException or SecurityException;
