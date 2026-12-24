@@ -119,6 +119,23 @@ public sealed class YouTubePageTests : IDisposable
         Assert.Equal("{\"version\": 99}", File.ReadAllText(file));
     }
 
+    [Fact]
+    public void What_was_watched_is_kept_but_not_in_private()
+    {
+        const string video = "https://www.youtube.com/watch?v=fixture0001";
+        using (var page = Open(isPrivate: true))
+            Assert.False(page.Progress(video, 50, 100, finished: false).Changed);
+        Assert.Empty(Directory.GetFileSystemEntries(_profile));
+
+        using (var page = Open())
+        {
+            Assert.True(page.Progress(video, 50, 100, finished: false).Changed);
+            Assert.True(page.Progress(video, 100, 100, finished: true).Changed);
+            Assert.Equal(new YouTubeReply(), page.Progress("https://example.com/a", 50, 100, finished: false));
+        }
+        Assert.Contains("fixture0001", File.ReadAllText(Path.Combine(_profile, "youtube-manager.json")));
+    }
+
     /// <summary>The reply for a video, as <c>youtube_page.rs</c> writes it. One with a video needs the network.</summary>
     [Fact]
     public void A_video_is_understood()

@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -40,6 +42,53 @@ public sealed partial class PlayerView
     /// <summary>The main window closes, and this one must not outlive it.</summary>
     internal void CloseYouTubeWindow() => _youTubeWindow?.Close();
 
+    /// <summary>How long closing the player may wait for the mark of the video in the YouTube lists.</summary>
+    private static readonly TimeSpan YouTubeWatchLimit = TimeSpan.FromSeconds(1);
+
+    private readonly YouTubeWatch _youTubeWatch =
+        new(() => new YouTubePage(AppFolder(Environment.SpecialFolder.ApplicationData), privateSession: false));
+    private readonly YouTubePosters _youTubePosters = new();
+
+    /// <summary>Whether History keeps the place in what plays, which is so for every file but not for every video on
+    /// YouTube. Also tells the YouTube lists how far the video is.</summary>
+    /// <param name="title">The name of a video. A file is named after itself.</param>
+    private bool KeepsPlace(string path, out string? title)
+    {
+        title = null;
+        if (!IsYouTube(path))
+            return true;
+        if (_youTubeVideo is not { CanResume: true } video || video.WatchUrl != path)
+            return false;
+        title = video.Title;
+        if (!_history.Private)
+            _youTubeWatch.Report(_youTubeWindow?.Browser, path, _reachedEnd ? Vm.Duration : Vm.Position, Vm.Duration, _reachedEnd);
+        return true;
+    }
+
+    /// <summary>The second a link asks to start at. Without the shared core the video opens as if there were none.</summary>
+    private static double? StartOf(string link)
+    {
+        try { return UrlStart.Of(link.Trim()); }
+        catch (Exception e) when (e is OkpCoreException or ArgumentException) { return null; }
+    }
+
+    /// <summary>Give the videos on Home their pictures. A private session asks YouTube for none.</summary>
+    private async Task FetchYouTubePostersAsync(string folder)
+    {
+        foreach (var entry in Recents.Where(entry => entry.Poster is null && IsYouTube(entry.Path)).ToList())
+        {
+            if (_history.Private || _viewUnloaded)
+                return;
+            string poster = Path.Combine(folder, PosterHash(entry.Path) + ".jpg");
+            if (!await _youTubePosters.SaveAsync(entry.Path, poster) || _history.Get(entry.Path) is null)
+                continue; // no picture now, or the entry was removed meanwhile
+            _history.SetPoster(entry.Path, poster);
+            // Home may have listed its items again while the picture came.
+            DispatcherQueue.TryEnqueue(() =>
+                (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
+        }
+    }
+
     private static bool IsYouTube(string path) => YouTubeLink.Classify(path, out _) != YouTubeLinkKind.NotYouTube;
 
     /// <summary>Drop a lookup the user no longer waits for and return to the welcome screen.</summary>
@@ -75,6 +124,8 @@ public sealed partial class PlayerView
             _opens.SourceFound();
             engine.CommandAsync(YouTubeLoad.Command(video));
             _youTubeVideo = video;
+            if (!video.CanResume)
+                (_resumeTarget, _explicitResume) = (-1, null); // the place belongs to another video, or to none
             _loadWatchdog.Start();
         }
         catch (OperationCanceledException) { /* superseded, closed or shutting down */ }

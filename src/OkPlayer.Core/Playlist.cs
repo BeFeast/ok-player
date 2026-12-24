@@ -280,5 +280,5 @@ public sealed class Playlist
     private int IndexOf(string path) => _items.FindIndex(p => SamePath(p, path));
 
     private static bool SamePath(string left, string right) =>
-        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        HomeLead.IsSameMedia(left, right);
 }

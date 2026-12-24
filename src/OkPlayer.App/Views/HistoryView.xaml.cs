@@ -405,8 +405,9 @@ public sealed partial class HistoryView : UserControl
         menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
 
         menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
-        menu.Items.Add(MenuItem("Copy path", (_, _) => CopyPath(row)));
+        if (!row.IsOnline)
+            menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
+        menu.Items.Add(MenuItem(row.IsOnline ? "Copy link" : "Copy path", (_, _) => CopyPath(row)));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(MenuItem("Remove from history", (_, _) => Remove(row)));
 
@@ -447,7 +448,7 @@ public sealed partial class HistoryView : UserControl
         var data = new DataPackage();
         data.SetText(row.Path);
         Clipboard.SetContent(data);
-        ToastRequested?.Invoke(this, "Path copied");
+        ToastRequested?.Invoke(this, row.IsOnline ? "Link copied" : "Path copied");
     }
 
     private void Remove(HistoryRow row)

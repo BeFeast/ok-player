@@ -262,6 +262,7 @@ public sealed partial class PlayerView : UserControl
         Vm.LoadFailed -= OnLoadFailed;
         try { SaveProgress(); }
         catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
+        _youTubeWatch.Finish(YouTubeWatchLimit);
         SaveQueueForNextStart(); // before Jellyfin closes: its rows are named by the account
         _jellyfin?.StopWatching(); // saved while the engine stops; CloseJellyfin waits for it
 
@@ -724,7 +725,7 @@ public sealed partial class PlayerView : UserControl
         {
             _pendingInitialPath = null;
             OpenMedia(path); // a command-line file queued before the engine was ready
-            _explicitResume = _pendingInitialResume; // after OpenMedia (it resets per-open state)
+            _explicitResume = _pendingInitialResume ?? _explicitResume; // after OpenMedia (it resets per-open state)
             _pendingInitialResume = null;
             ApplyLaunchTracks(_pendingInitialSub, _pendingInitialAudio);
             _pendingInitialSub = _pendingInitialAudio = null;
@@ -1480,7 +1481,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (_awaitingPlay && Vm.IsPaused)
             return; // brought back from the last start and not played since: History stays as it was
-        if (_currentPath is { } path && Vm.HasMedia && Vm.Duration > 0)
+        if (_currentPath is { } path && Vm.HasMedia && Vm.Duration > 0 && KeepsPlace(path, out string? title))
         {
             // "Finished" latches only when the file played through to a natural EOF (_reachedEnd), never from a
             // sampled position — so seeking into the final stretch, or seeking back after the credits, can't flip
@@ -1490,7 +1491,7 @@ public sealed partial class PlayerView : UserControl
             double completeAt = Math.Max(Vm.Duration * 0.95, Vm.Duration - 30);
             double position = (_reachedEnd || Vm.Position >= completeAt) ? 0 : Vm.Position;
             // Also remember the user's current subtitle/audio track choice so reopening the file restores it.
-            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId);
+            _history.Record(path, position, Vm.Duration, _reachedEnd, Vm.CurrentSubtitleId, Vm.CurrentAudioId, title);
         }
     }
 
@@ -1779,6 +1780,7 @@ public sealed partial class PlayerView : UserControl
                 DispatcherQueue.TryEnqueue(() =>
                     (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
             }
+            await FetchYouTubePostersAsync(dir);
         }
         catch { /* best effort */ }
         finally { _generatingPosters = false; }
@@ -2836,7 +2838,7 @@ public sealed partial class PlayerView : UserControl
         if (Video.Engine is not null)
         {
             OpenMedia(path);
-            _explicitResume = resumeSeconds; // set after OpenMedia, which resets per-open state; applied on first Duration
+            _explicitResume = resumeSeconds ?? _explicitResume; // set after OpenMedia, which resets per-open state; applied on first Duration
             ApplyLaunchTracks(subTrack, audioTrack);
         }
         else
@@ -2898,6 +2900,7 @@ public sealed partial class PlayerView : UserControl
             ShowToast("This YouTube link is not a single video");
             return;
         }
+        double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
         _opens.CancelLookup();
@@ -2939,6 +2942,7 @@ public sealed partial class PlayerView : UserControl
             _explicitResume = null; // a launch resume belongs only to its launch file (the two launch paths set it
                                     // again right after this call); clearing here drops a stale value if that file
                                     // never reported a Duration, so the next normal open isn't force-seeked.
+            _explicitResume = linkStart; // the second a YouTube link names comes before the place in History
             _opens.NextGeneration(); // invalidate any in-flight chapter-warm pass for the previous file
             _panelTabUserChosen = false; // a new file re-defaults the panel tab (audio -> Up Next, video -> Chapters)
             ResetLyricsData();     // drop the prior file's lyrics; an open overlay reloads when the new tags arrive
@@ -3292,7 +3296,7 @@ public sealed partial class PlayerView : UserControl
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
-            !string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase))
+            !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath))
         {
             PlayFromPlaylist(path, keepPage: false);
         }
@@ -3490,7 +3494,7 @@ public sealed partial class PlayerView : UserControl
         }
         if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceTarget is string next)
         {
-            if (string.Equals(next, _currentPath, StringComparison.OrdinalIgnoreCase))
+            if (OkPlayer.Core.HomeLead.IsSameMedia(next, _currentPath))
             {
                 Vm.SeekToFraction(0); // Repeat One: restart the loaded file, not reload+resume into an EOF loop
                 Vm.Play();

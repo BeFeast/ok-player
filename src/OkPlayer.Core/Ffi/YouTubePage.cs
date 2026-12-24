@@ -57,7 +57,8 @@ public sealed record YouTubeFeed(
 
 /// <param name="Error">Why it failed, for the viewer.</param>
 /// <param name="Toast">What was done, for the viewer.</param>
-public sealed record YouTubeReply(string? Error = null, string? Toast = null);
+/// <param name="Changed">What was watched makes a difference to the lists.</param>
+public sealed record YouTubeReply(string? Error = null, string? Toast = null, bool Changed = false);
 
 /// <summary>The core's YouTube page. Every call may wait for the disk, and <see cref="Fetch"/> for the network.</summary>
 public interface IYouTubePage : IDisposable
@@ -92,6 +93,9 @@ public interface IYouTubePage : IDisposable
     YouTubeReply ToggleTopic(string query);
 
     YouTubeReply Undo();
+
+    /// <summary>A video was watched up to a place. It is kept here only; YouTube is not told.</summary>
+    YouTubeReply Progress(string url, double position, double duration, bool finished);
 }
 
 /// <summary>
@@ -142,6 +146,9 @@ public sealed class YouTubePage : IYouTubePage
 
     public YouTubeReply Undo() => Send(new UndoRequest(), "request");
 
+    public YouTubeReply Progress(string url, double position, double duration, bool finished) =>
+        Send(new ProgressRequest(url, position, duration, finished), nameof(url));
+
     /// <summary>A request still running finishes before the core frees the page.</summary>
     public void Dispose() => _handle.Dispose();
 
@@ -168,6 +175,7 @@ public sealed class YouTubePage : IYouTubePage
 [JsonDerivedType(typeof(HideKeywordRequest), "hide_keyword")]
 [JsonDerivedType(typeof(TopicRequest), "topic")]
 [JsonDerivedType(typeof(UndoRequest), "undo")]
+[JsonDerivedType(typeof(ProgressRequest), "progress")]
 internal abstract record YouTubeRequest;
 
 internal sealed record SessionRequest(bool Private, ulong Session) : YouTubeRequest;
@@ -187,6 +195,8 @@ internal sealed record HideKeywordRequest(string Keyword) : YouTubeRequest;
 internal sealed record TopicRequest(string Query) : YouTubeRequest;
 
 internal sealed record UndoRequest : YouTubeRequest;
+
+internal sealed record ProgressRequest(string Url, double Position, double Duration, bool Finished) : YouTubeRequest;
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,

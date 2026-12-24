@@ -53,6 +53,8 @@ internal sealed class FakeYouTubePage : IYouTubePage
     public YouTubeReply HideKeyword(string keyword) => Change($"hide {keyword}");
     public YouTubeReply ToggleTopic(string query) => Change($"topic {query}");
     public YouTubeReply Undo() => Change("undo");
+    public YouTubeReply Progress(string url, double position, double duration, bool finished) =>
+        Change($"progress {url[^1]} {position}/{duration}{(finished ? " finished" : "")}");
     public void Dispose() => Disposed = true;
 
     private YouTubeReply Change(string line)
