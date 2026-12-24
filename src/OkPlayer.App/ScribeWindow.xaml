@@ -34,11 +34,9 @@
                     <Button x:Name="StopButton" Content="Cancel sending" Click="OnStop" CornerRadius="7" Padding="14,7"
                             FontSize="12.5" Visibility="Collapsed" />
                     <Button x:Name="OpenButton" Content="Open in Scribe" Click="OnOpen" CornerRadius="7" Padding="14,7"
-                            FontSize="12.5" FontWeight="SemiBold" Background="{ThemeResource OkAccentBrush}"
-                            Foreground="{ThemeResource OkOnAccentBrush}" BorderThickness="0" Visibility="Collapsed" />
+                            FontSize="12.5" FontWeight="SemiBold" Style="{StaticResource AccentButtonStyle}" BorderThickness="0" Visibility="Collapsed" />
                     <Button x:Name="SendButton" Content="Send" Click="OnSend" CornerRadius="7" Padding="18,7"
-                            FontSize="12.5" FontWeight="SemiBold" Background="{ThemeResource OkAccentBrush}"
-                            Foreground="{ThemeResource OkOnAccentBrush}" BorderThickness="0" />
+                            FontSize="12.5" FontWeight="SemiBold" Style="{StaticResource AccentButtonStyle}" BorderThickness="0" />
                 </StackPanel>
             </StackPanel>
         </ScrollViewer>

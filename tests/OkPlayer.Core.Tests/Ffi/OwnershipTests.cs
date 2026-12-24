@@ -69,4 +69,20 @@ public class OwnershipTests
                 NativeMethods.okp_playlist_preview_new().Dispose();
         });
     }
+
+    // The request is encoded once: garbage of this size would drown the measurement.
+    [Fact]
+    public unsafe void Local_catalogs_are_returned()
+    {
+        OkpCore.EnsureLoaded();
+        var directory = Utf8Text.EncodeAbsolutePath(Path.Combine(Path.GetTempPath(), new string('a', 4 << 20)), "directory");
+        NativeMemory.AssertNoLeak(() =>
+        {
+            fixed (byte* text = directory)
+            {
+                using var catalog = NativeMethods.okp_local_catalog_new(text);
+                Assert.False(catalog.IsInvalid);
+            }
+        });
+    }
 }

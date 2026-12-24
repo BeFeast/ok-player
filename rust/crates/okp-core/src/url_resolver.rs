@@ -33,6 +33,8 @@ use crate::media_formats;
 use crate::network_media;
 use crate::playback_failure::{PlaybackFailureDiagnostic, PlaybackFailureKind};
 use crate::web_page::WebPage;
+#[cfg(windows)]
+use crate::windows_job::ToolJob;
 use crate::youtube_access::{self, AccessStep, SignInOffer};
 use crate::youtube_open::{self, YOUTUBE_RESOLVER};
 
@@ -365,6 +367,9 @@ pub struct ResolveControl {
     cancelled: AtomicBool,
     #[cfg(unix)]
     process_group: Mutex<Option<libc::pid_t>>,
+    /// The running `yt-dlp` with everything it started.
+    #[cfg(windows)]
+    job: Mutex<Option<ToolJob>>,
 }
 
 impl ResolveControl {
@@ -379,6 +384,8 @@ impl ResolveControl {
         }
         #[cfg(unix)]
         self.signal_process_group(libc::SIGTERM);
+        #[cfg(windows)]
+        self.stop_job();
         true
     }
 
@@ -428,6 +435,36 @@ impl ResolveControl {
                 libc::kill(-pid, signal);
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn job(&self) -> std::sync::MutexGuard<'_, Option<ToolJob>> {
+        self.job
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(windows)]
+    fn register_job(&self, job: ToolJob) {
+        *self.job() = Some(job);
+        if self.is_cancelled() {
+            self.stop_job();
+        }
+    }
+
+    #[cfg(windows)]
+    fn stop_job(&self) {
+        if let Some(job) = &*self.job() {
+            job.stop();
+        }
+    }
+
+    /// The run is over. Clearing up after it can take a moment, so the lock is not held
+    /// meanwhile: `cancel` never waits.
+    #[cfg(windows)]
+    fn clear_job(&self) {
+        let job = self.job().take();
+        drop(job);
     }
 }
 
@@ -561,6 +598,7 @@ pub fn discover_yt_dlp_in(
             .filter(|path| is_executable_file(path))
             .cloned(),
         UrlResolverMode::System => {
+            let name = format!("{YOUTUBE_RESOLVER}{}", std::env::consts::EXE_SUFFIX);
             if let Some(managed) = config
                 .managed_executable
                 .as_ref()
@@ -570,14 +608,14 @@ pub fn discover_yt_dlp_in(
             }
             if let Some(path_var) = path_env {
                 for dir in std::env::split_paths(path_var) {
-                    let candidate = dir.join(YOUTUBE_RESOLVER);
+                    let candidate = dir.join(&name);
                     if is_executable_file(&candidate) {
                         return Some(candidate);
                     }
                 }
             }
             for dir in extra_dirs {
-                let candidate = dir.join(YOUTUBE_RESOLVER);
+                let candidate = dir.join(&name);
                 if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
@@ -602,7 +640,16 @@ fn standard_user_tool_dirs() -> Vec<PathBuf> {
         }
         dirs
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // The installer puts a copy next to the player.
+        std::env::current_exe()
+            .ok()
+            .and_then(|player| Some(player.parent()?.to_path_buf()))
+            .into_iter()
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         Vec::new()
     }
@@ -956,6 +1003,11 @@ fn run_yt_dlp_with_env(
         }
     }
 
+    #[cfg(windows)]
+    let job = ToolJob::prepare(&mut command, false).map_err(|error| UrlResolveError::Failed {
+        detail: format!("yt-dlp could not be started: {error}"),
+    })?;
+
     let mut child = crate::process_spawn::spawn(&mut command).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             UrlResolveError::ToolMissing
@@ -974,6 +1026,17 @@ fn run_yt_dlp_with_env(
         return Err(UrlResolveError::Failed {
             detail: format!("Could not track yt-dlp process: {error}"),
         });
+    }
+    #[cfg(windows)]
+    {
+        if let Err(error) = job.adopt(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(UrlResolveError::Failed {
+                detail: format!("Could not track yt-dlp process: {error}"),
+            });
+        }
+        control.register_job(job);
     }
 
     let stdout_pipe = child.stdout.take();
@@ -1033,6 +1096,8 @@ fn await_yt_dlp_child(
     let stderr = stderr_reader
         .join()
         .unwrap_or_else(|_| Err(io::Error::other("stderr reader panicked")));
+    #[cfg(windows)]
+    control.clear_job();
 
     let status = outcome?;
     if control.is_cancelled() {
@@ -1074,7 +1139,9 @@ fn terminate_child(child: &mut std::process::Child, control: &ResolveControl) {
         }
         control.signal_process_group(libc::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    control.stop_job();
+    #[cfg(not(any(unix, windows)))]
     let _ = control;
     let _ = child.kill();
     let _ = child.wait();
@@ -2626,6 +2693,58 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// As the single-file `yt-dlp.exe`: a loader whose child does the work and holds the
+    /// output. Nothing here ends by itself for a minute.
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_ends_the_loader_and_the_program_it_started() {
+        let folder = tempfile::tempdir().unwrap();
+        let (loader, held) = (folder.path().join("loader.cmd"), folder.path().join("held"));
+        // The first ping gives the job time to take the loader in, as unpacking does.
+        fs::write(
+            &loader,
+            "@echo off\r\nping -n 2 127.0.0.1 > nul\r\ncmd.exe /d /c \"%~dp0program.cmd\"\r\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.path().join("program.cmd"),
+            "@echo off\r\nping -n 60 127.0.0.1 > \"%~dp0held\"\r\n",
+        )
+        .unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let args = ["/d", "/c", loader.to_str().unwrap()].map(str::to_owned);
+        let control = ResolveControl::new();
+
+        let (result, waited) = thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_yt_dlp(
+                    &system.join("cmd.exe"),
+                    &args,
+                    Duration::from_secs(50),
+                    &control,
+                    MAX_STDOUT_BYTES,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !held.exists() {
+                assert!(Instant::now() < deadline, "the program did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let cancelled = Instant::now();
+            control.cancel();
+            (run.join().unwrap(), cancelled.elapsed())
+        });
+
+        assert!(
+            matches!(result, Err(UrlResolveError::Cancelled)),
+            "{result:?}"
+        );
+        // The call waits for the loader itself, so that one is gone too.
+        assert!(waited < Duration::from_secs(2), "it took {waited:?}");
+        // Windows does not delete a file that a running program writes to.
+        fs::remove_file(&held).expect("the program still runs");
+    }
 
     #[test]
     fn plan_open_url_validates_and_routes_direct_and_extractor_urls() {

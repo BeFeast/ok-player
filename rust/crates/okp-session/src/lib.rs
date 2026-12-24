@@ -110,8 +110,6 @@ pub mod url_resolve;
 pub mod video;
 #[cfg(feature = "engine")]
 pub mod window;
-#[cfg(windows)]
-mod windows_job;
 #[cfg(feature = "engine")]
 pub mod wire_path;
 #[cfg(feature = "engine")]

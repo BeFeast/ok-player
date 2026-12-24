@@ -46,6 +46,7 @@ public sealed class Playlist
             _items.Sort(NaturalComparer.Instance);
         _rng = rng;
         CurrentIndex = IndexOf(current);
+        Origin = QueueOrigin.Among(_items);
         _order = new List<int>();
         RebuildOrder();
     }
@@ -56,6 +57,7 @@ public sealed class Playlist
         _items = items;
         _rng = new Random();
         CurrentIndex = index;
+        Origin = QueueOrigin.Among(items);
         _shuffle = shuffledOrder.Count > 0;
         _order = new List<int>();
         if (_shuffle)
@@ -78,6 +80,10 @@ public sealed class Playlist
     public int Count => _items.Count;
     public int CurrentIndex { get; private set; } // index into _items, or -1
     public RepeatMode Repeat { get; set; } = RepeatMode.Off;
+
+    /// <summary>What the list was made of. Until somebody who knows says so, only whether one folder has all of
+    /// it.</summary>
+    public QueueOrigin Origin { get; set; }
 
     /// <summary>Shuffle the play order (current file stays first); turning it off restores natural order.</summary>
     public bool Shuffle
@@ -115,8 +121,10 @@ public sealed class Playlist
         if (selected.Count == 0)
             return null;
 
-        if (IndexOf(current) < 0)
+        bool hadCurrent = IndexOf(current) >= 0;
+        if (!hadCurrent)
             _items.Insert(0, current);
+        List<int>? order = null;
 
         if (mode == QueueInsertMode.Append)
         {
@@ -124,17 +132,47 @@ public sealed class Playlist
             if (selected.Count == 0)
                 return null;
             _items.AddRange(selected);
+            Origin = Origin.With(selected, current);
         }
         else
         {
+            var queued = new HashSet<string>(_items, _paths);
+            Origin = Origin.With(selected.FindAll(path => !queued.Contains(path)), current);
+            if (_shuffle && hadCurrent)
+                order = OrderWithNext(IndexOf(current), known, selected.Count);
             _items.RemoveAll(known.Contains);
             int currentIndex = IndexOf(current);
             _items.InsertRange(Math.Max(0, currentIndex) + 1, selected);
         }
 
         CurrentIndex = IndexOf(current);
-        RebuildOrder();
+        if (order is null)
+            RebuildOrder();
+        else
+            _order = order;
         return selected.Count;
+    }
+
+    /// <summary>The shuffled order once <paramref name="count"/> entries stand after the current one: they play next,
+    /// and the rest goes on as it was shuffled. As <c>shuffled_after_insert</c> of the shared core.</summary>
+    /// <param name="current">The index of the current entry now, before the change.</param>
+    /// <param name="moved">The entries that leave their places.</param>
+    private List<int> OrderWithNext(int current, HashSet<string> moved, int count)
+    {
+        var places = new int[_items.Count]; // where each entry goes, or -1
+        int place = 0;
+        for (int i = 0; i < _items.Count; i++)
+            places[i] = moved.Contains(_items[i]) ? -1 : i > current ? count + place++ : place++;
+        var order = new List<int>(place + count);
+        foreach (int i in _order)
+        {
+            if (places[i] < 0)
+                continue;
+            order.Add(places[i]);
+            for (int added = 1; i == current && added <= count; added++)
+                order.Add(places[i] + added);
+        }
+        return order;
     }
 
     public bool Contains(string path) => IndexOf(path) >= 0;
@@ -181,6 +219,15 @@ public sealed class Playlist
             CurrentIndex--;
         RebuildOrder();
         return true;
+    }
+
+    /// <summary>Remove every entry of a file that is gone, except the playing one and the last remaining one.</summary>
+    public bool RemoveMedia(string path)
+    {
+        bool removed = false;
+        for (int index = _items.Count - 1; index >= 0; index--)
+            removed |= SamePath(_items[index], path) && Remove(index);
+        return removed;
     }
 
     /// <summary>Give an entry another address. It stays where it is, in the play order too. False when it is not in

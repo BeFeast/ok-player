@@ -17,21 +17,6 @@ public sealed class LiveMpvOwnershipTests : IDisposable
 
     // The requests are encoded once: garbage of this size would drown the measurement.
     [LiveMpvFact]
-    public unsafe void Local_catalogs_are_returned()
-    {
-        OkpCore.EnsureLiveMpv();
-        var directory = Utf8Text.EncodeAbsolutePath(Path.Combine(Path.GetTempPath(), Long), "directory");
-        NativeMemory.AssertNoLeak(() =>
-        {
-            fixed (byte* text = directory)
-            {
-                using var catalog = LiveMpvMethods.okp_local_catalog_new(text);
-                Assert.False(catalog.IsInvalid);
-            }
-        });
-    }
-
-    [LiveMpvFact]
     public unsafe void Subtitle_services_are_returned()
     {
         OkpCore.EnsureLiveMpv();

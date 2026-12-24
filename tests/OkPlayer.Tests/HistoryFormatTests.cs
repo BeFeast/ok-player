@@ -55,6 +55,24 @@ public class HistoryFormatTests
         Assert.Equal("1m left", s.Label);
     }
 
+    [Theory]
+    [InlineData(600, 125, "8m left")]     // 7:55
+    [InlineData(600, 120, "8m left")]
+    [InlineData(600, 595, "1m left")]
+    [InlineData(3600, 200, "57m left")]
+    public void Home_AndHistory_SayTheSameTimeLeft(double duration, double position, string expected)
+    {
+        Assert.Equal(expected, HistoryFormat.TimeLeft(duration - position));
+        Assert.Equal(expected, HistoryFormat.DeriveState("film.mkv", position, duration, finished: false).Label);
+    }
+
+    [Theory]
+    [InlineData(6720, "1h 52m left")]
+    [InlineData(7199, "2h 0m left")] // not "1h 60m"
+    [InlineData(-5, "1m left")]
+    public void TimeLeft_OnHome_NamesTheHours(double seconds, string expected) =>
+        Assert.Equal(expected, HistoryFormat.TimeLeft(seconds));
+
     [Fact]
     public void DeriveState_ZeroDuration_IsBarely_WithClampedMinute()
     {

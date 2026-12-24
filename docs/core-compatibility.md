@@ -189,6 +189,8 @@ behaves identically on both sides.
   the same `litEnough = 48` early-stop and `minUsableLuma = 22` usable floor, and the same
   "keep the brightest, one fixed 30s grab when the duration is unknown" behaviour. The shell
   decodes candidate frames and feeds their [`image_luma`] scores in; the pick/verdict is shared.
+  Windows now takes the offsets and the thresholds back from here (`okp_poster_sample_offsets`,
+  `okp_poster_light`), so there is one set of numbers; its `PosterQueue` fills Home and History.
 - **Cache identity is stronger than the Windows poster filename.** Windows names the poster PNG
   by `SHA1(path)` alone and re-validates its luma on every pass; the port's `poster_cache_key`
   hashes path **plus byte length plus mtime** (matching the Windows *thumbnail* file key and the
@@ -204,12 +206,13 @@ behaves identically on both sides.
 - **Online sources are sampled while they play.** `PlaybackPosterSampler` applies the same score
   to at most seven frames of one playback, without a seek or a second open; a failed capture uses
   up an attempt. `okp-session` (`url_poster`) drives it for macOS and Linux. The page thumbnail
-  goes first, and a stored black poster counts as missing. Windows does not use it.
+  goes first, and a stored black poster counts as missing. Windows drives it from its own
+  `PosterQueue`, through `okp_playback_poster_*` of the C ABI.
 - **A poster goes with its History entry.** On macOS and Linux, Remove deletes the poster of a
   local file or an address (unless another entry is the same online video), and Clear deletes
   all of them. Retention pruning leaves them until the next Clear.
 - **Audio cover art is out of scope here.** Windows' poster pass also fills audio recents from
-  sidecar/embedded cover art (`EnsureAudioPosterAsync`); the Linux poster path classifies audio
+  sidecar/embedded cover art (`PosterQueue`); the Linux poster path classifies audio
   (and URL/network) sources as a non-video fallback and generates no frame for them. This
   regression is specifically the local-video representative-frame path.
 
@@ -312,8 +315,9 @@ the file's own chapters and on the seek timeline.
 ## Lyrics sidecar discovery → `okp_core::lyrics` (Linux shell extraction)
 
 The Windows synced-lyrics feature resolves a sheet in four steps — sidecar `.lrc` → metadata-keyed
-cache → LRCLIB exact → LRCLIB fuzzy — inside `OkPlayer.App/Services/LyricsService.cs` (App layer,
-untested). The Linux slice (issue #189) ports **only the sidecar seam** to the core, where it is
+cache → LRCLIB exact → LRCLIB fuzzy — in `OkPlayer.Core/Lyrics` (until #1521 in
+`OkPlayer.App/Services/LyricsService.cs`). The first two run when the panel opens; LRCLIB is asked only when the
+viewer presses the button, as in `okp-session` `lyrics.rs`, whose states and words it repeats. The Linux slice (issue #189) ports **only the sidecar seam** to the core, where it is
 directly unit-tested, and renders it in the GTK shell; cache and network are deferred.
 
 - **Sidecar path rule.** `sidecar_path` mirrors the C# `TryReadSidecar`: same directory, same file
@@ -647,13 +651,14 @@ point, duration or track id (the ABI reads them as "none"), an enum value outsid
 
 The other types in `OkPlayer.Core.Ffi` bind the rest of the default `okp-ffi` surface the same way:
 library navigation, update intervals, feedback, the playlist library and preview, the queue that comes back
-in the next start, Jellyfin, and the reference film. The Windows app loads the library at startup and logs its ABI version or why it is
+in the next start, the local folder catalogue, Jellyfin, and the reference film. The Windows app loads the library at startup and logs its ABI version or why it is
 not usable. Its Jellyfin window uses the Jellyfin binding to sign in and browse. To play,
 it hands its own libmpv engine to `okp_jellyfin_add_stream_protocol`, which adds the core's `okpjellyfin://`
 stream protocol. The caller passes the address of `mpv_stream_cb_add_ro`, so `okp-ffi` still loads without
 libmpv; with a library that lacks the export the app browses but does not play. `YouTubeTools` asks
 `okp_youtube_tools_request` for the player's own yt-dlp and Deno (`managed_tools`), which the core checks and
-updates in the background; without one the app runs the copy it bundles. The `live-mpv` exports have
+updates in the background; without one the app runs the copy it bundles. `YouTubePlaylistPage` reads a
+playlist page with either copy through `okp_youtube_playlist_request`. The `live-mpv` exports have
 no C# binding.
 
 - **Sentinels are `Option`/enums, never magic values.** The convention noted for `Playlist`,

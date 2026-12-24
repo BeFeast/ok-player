@@ -55,6 +55,60 @@ public sealed class PlaylistLibraryTests : IDisposable
     }
 
     [Fact]
+    public void A_renamed_playlist_keeps_its_id_its_place_and_its_content()
+    {
+        var first = Library.SaveSnapshot("Queue", [LocalFile()]);
+        Library.SaveOriginal("Original", Page);
+
+        Library.Rename(first, "Вечер");
+
+        var saved = Library.Load();
+        Assert.Equal((first, "Вечер"), (saved[0].Id, saved[0].Label));
+        Assert.Equal([LocalFile()], Assert.IsType<PlaylistContent.Snapshot>(saved[0].Content).Entries);
+        Assert.Equal("Original", saved[1].Label);
+        Assert.Equal(PlaylistLibraryError.InvalidInput, Fails(() => Library.Rename(first, "https://example.org")));
+        Assert.Equal(PlaylistLibraryError.Missing, Fails(() => Library.Rename(Guid.NewGuid(), "Lost")));
+        Assert.Equal("Вечер", Library.Load()[0].Label);
+    }
+
+    [Fact]
+    public void Entries_a_save_would_be_refused_for_are_known_before()
+    {
+        PlaylistEntry[] entries =
+        [
+            LocalFile(),
+            new("Relative", new PlaylistSource.Local("a.mkv")),
+            new("Clip", new PlaylistSource.YouTube("https://youtu.be/dQw4w9WgXcQ?si=1")),
+            LocalFile() with { Label = "https://example.org/a" },
+            new("Stream", new PlaylistSource.YouTube("https://example.org/a.mp4")),
+        ];
+        Assert.Equal([1, 3, 4], Library.RefusedEntries(entries));
+        Assert.False(File.Exists(Path.Combine(_profile, "playlists.json")));
+        Library.SaveSnapshot("Rest", [entries[0], entries[2]]);
+    }
+
+    [Fact]
+    public void A_library_in_use_refuses_an_edit_and_loses_nothing()
+    {
+        var id = Library.SaveSnapshot("Queue", [LocalFile()]);
+        var file = Path.Combine(_profile, "playlists.json");
+        var before = File.ReadAllText(file);
+
+        using (File.Open(Path.Combine(_profile, "playlists.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Equal(PlaylistLibraryError.Unavailable, Fails(() => Library.Rename(id, "New")));
+            Assert.Equal(PlaylistLibraryError.Unavailable, Fails(() => Library.Remove(id)));
+        }
+        if (OperatingSystem.IsWindows())
+            using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read)) // a backup or a virus scanner
+                Assert.Equal(PlaylistLibraryError.Unavailable, Fails(() => Library.Remove(id)));
+
+        Assert.Equal(before, File.ReadAllText(file));
+        Assert.Equal(["playlists.json", "playlists.lock"], Directory.GetFiles(_profile).Select(Path.GetFileName).Order());
+        Library.Rename(id, "New");
+    }
+
+    [Fact]
     public void Refused_requests_say_why_and_change_nothing()
     {
         var id = Library.SaveOriginal("Original", Page);

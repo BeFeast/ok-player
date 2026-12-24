@@ -51,6 +51,18 @@ internal sealed class QueueResumeHandle : SafeHandleZeroOrMinusOneIsInvalid
     }
 }
 
+/// <summary>Owns an <c>OkpPlaybackPoster*</c>.</summary>
+internal sealed class PlaybackPosterHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public PlaybackPosterHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_playback_poster_free(handle);
+        return true;
+    }
+}
+
 /// <summary>Text the core allocated. Each kind goes back through its own function. Invalid when the core
 /// returned null.</summary>
 internal abstract class CoreTextHandle() : SafeHandleZeroOrMinusOneIsInvalid(ownsHandle: true)
@@ -106,6 +118,18 @@ internal sealed class SaveVideoHandle : SafeHandleZeroOrMinusOneIsInvalid
     protected override bool ReleaseHandle()
     {
         NativeMethods.okp_save_video_free(handle);
+        return true;
+    }
+}
+
+/// <summary>Owns an <c>OkpLocalCatalog*</c>. A call in progress keeps it alive.</summary>
+internal sealed class LocalCatalogHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public LocalCatalogHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_local_catalog_free(handle);
         return true;
     }
 }

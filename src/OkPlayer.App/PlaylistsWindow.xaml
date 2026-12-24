@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="OkPlayer.App.PlaylistsWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ctl="using:OkPlayer.App.Controls"
+    xmlns:vm="using:OkPlayer.App.ViewModels">
+
+    <Grid x:Name="Root" Background="{ThemeResource OkSettingsWindowBrush}" RowDefinitions="42,Auto,Auto,*">
+        <Grid x:Name="DragRegion" Background="Transparent" />
+
+        <Grid Grid.Row="1" Margin="24,0,24,10" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10">
+            <TextBlock Text="Playlists" Style="{StaticResource OkSettingsTitleTextStyle}" VerticalAlignment="Center"
+                       AutomationProperties.HeadingLevel="Level1" />
+            <ProgressRing x:Name="BusyRing" Grid.Column="1" Width="18" Height="18" IsActive="False"
+                          AutomationProperties.Name="Updating playlists" />
+            <ctl:WrapRow Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <AutoSuggestBox x:Name="SearchBox" Width="220" PlaceholderText="Search playlists and tracks" QueryIcon="Find"
+                                AutomationProperties.Name="Search playlists and tracks" TextChanged="OnSearchChanged" />
+                <Button x:Name="LinkButton" MinHeight="32" Padding="12,4" CornerRadius="7" FontSize="12.5"
+                        Content="Add YouTube playlist&#x2026;" Click="OnAddLink" />
+                <Button x:Name="SaveButton" MinHeight="32" Padding="12,4" CornerRadius="7" FontSize="12.5"
+                        Content="Save queue&#x2026;" Click="OnSaveQueue" ToolTipService.ToolTip="Save the current queue as a playlist"
+                        AutomationProperties.Name="Save the current queue as a playlist" />
+            </ctl:WrapRow>
+        </Grid>
+
+        <StackPanel Grid.Row="2" Margin="24,0,24,0" Spacing="6">
+            <InfoBar x:Name="Notice" IsOpen="False" IsClosable="False" Severity="Warning" Margin="0,0,0,6">
+                <InfoBar.ActionButton>
+                    <Button x:Name="ReloadButton" Content="Reload" Click="OnReload" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+            <TextBlock x:Name="HiddenText" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12.5" Margin="0,0,0,8"
+                       Foreground="{ThemeResource OkTextSecondaryBrush}" />
+        </StackPanel>
+
+        <!-- nothing to list: a private session, nothing saved yet, or nothing found -->
+        <StackPanel x:Name="EmptyPanel" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" MaxWidth="420"
+                    Visibility="Collapsed">
+            <FontIcon x:Name="EmptyIcon" Glyph="&#xE90B;" FontSize="36" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+            <TextBlock x:Name="EmptyTitle" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" TextAlignment="Center"
+                       AutomationProperties.LiveSetting="Polite" />
+            <TextBlock x:Name="EmptyText" TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+        </StackPanel>
+
+        <Grid x:Name="BrowsePanel" Grid.Row="3" ColumnDefinitions="2*,3*" Visibility="Collapsed">
+            <ListView x:Name="PlaylistList" Padding="16,0,8,16" SelectionMode="Single" SelectionChanged="OnPlaylistChosen"
+                      DoubleTapped="OnPlaylistDoubleTapped" PreviewKeyDown="OnPlaylistKeyDown" AutomationProperties.Name="Playlists">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="vm:PlaylistRow">
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" Padding="0,6">
+                            <Border Width="48" Height="48" CornerRadius="6" Background="{ThemeResource OkSubtleFillStrongBrush}">
+                                <FontIcon Glyph="{x:Bind Glyph}" FontSize="18" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock Text="{x:Bind Title}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                           ToolTipService.ToolTip="{x:Bind Title}" />
+                                <TextBlock Text="{x:Bind Detail}" FontSize="12.5" TextTrimming="CharacterEllipsis"
+                                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            </StackPanel>
+                            <Button Grid.Column="2" Click="OnPlayRow" Tag="{x:Bind Playlist}" Width="32" Height="32" Padding="0"
+                                    CornerRadius="16" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="Play"
+                                    AutomationProperties.Name="{x:Bind PlayName}">
+                                <FontIcon Glyph="&#xE768;" FontSize="13" />
+                            </Button>
+                        </Grid>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+
+            <TextBlock x:Name="ChooseText" Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+                       Text="Choose a playlist to see what is in it" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+
+            <Grid x:Name="DetailPanel" Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="8,0,0,0" Visibility="Collapsed">
+                <Grid Margin="16,4,24,14" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+                    <StackPanel VerticalAlignment="Center" Spacing="4">
+                        <TextBlock x:Name="DetailTitle" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2"
+                                   TextTrimming="CharacterEllipsis" AutomationProperties.HeadingLevel="Level2" />
+                        <TextBlock x:Name="DetailText" FontSize="12.5" TextWrapping="Wrap" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                        <TextBlock x:Name="LinkText" FontSize="12.5" TextTrimming="CharacterEllipsis" IsTextSelectionEnabled="True"
+                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Visibility="Collapsed" />
+                    </StackPanel>
+                    <ProgressRing x:Name="OpeningRing" Grid.Column="1" Width="18" Height="18" IsActive="False"
+                                  AutomationProperties.Name="Opening the playlist" />
+                    <Button x:Name="PlayButton" Grid.Column="2" Content="Play" Click="OnPlay" VerticalAlignment="Center" CornerRadius="7"
+                            Padding="22,8" FontWeight="SemiBold" BorderThickness="0" Style="{StaticResource AccentButtonStyle}" AutomationProperties.Name="Play this playlist" />
+                    <Button x:Name="MoreButton" Grid.Column="3" Width="34" Height="34" Padding="0" CornerRadius="7" VerticalAlignment="Center"
+                            ToolTipService.ToolTip="Playlist options" AutomationProperties.Name="Playlist options">
+                        <FontIcon Glyph="&#xE712;" FontSize="14" />
+                        <Button.Flyout>
+                            <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                <MenuFlyoutItem x:Name="ReplaceItem" Text="Replace with current queue&#x2026;" Click="OnReplace" />
+                                <MenuFlyoutItem Text="Rename&#x2026;" Click="OnRename" KeyboardAcceleratorTextOverride="F2" />
+                                <MenuFlyoutItem Text="Remove&#x2026;" Click="OnRemove" KeyboardAcceleratorTextOverride="Del" />
+                            </MenuFlyout>
+                        </Button.Flyout>
+                    </Button>
+                </Grid>
+                <StackPanel x:Name="LoadingPanel" Grid.Row="1" Margin="16,0,24,10" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
+                    <ProgressRing x:Name="LoadingRing" Width="16" Height="16" IsActive="False" />
+                    <TextBlock Text="Reading the playlist on YouTube&#x2026;" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                </StackPanel>
+                <ListView x:Name="EntryList" Grid.Row="2" Padding="8,0,16,16" SelectionMode="Single" DoubleTapped="OnEntryDoubleTapped"
+                          PreviewKeyDown="OnEntryKeyDown" ContainerContentChanging="OnEntryShown" AutomationProperties.Name="Tracks">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="vm:PlaylistEntryRow">
+                            <Grid ColumnDefinitions="32,36,*,Auto" ColumnSpacing="10" Padding="0,4">
+                                <Button Click="OnPlayEntry" Tag="{x:Bind Index}" Width="32" Height="32" Padding="0" CornerRadius="16"
+                                        Background="Transparent" BorderThickness="0" Visibility="{x:Bind StartVisibility}"
+                                        ToolTipService.ToolTip="Play from here" AutomationProperties.Name="{x:Bind PlayName}">
+                                    <FontIcon Glyph="&#xE768;" FontSize="13" />
+                                </Button>
+                                <TextBlock Grid.Column="1" Text="{x:Bind Number}" FontSize="12.5" HorizontalAlignment="Right"
+                                           VerticalAlignment="Center" Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="1">
+                                    <TextBlock Text="{x:Bind Title}" FontSize="13.5" TextTrimming="CharacterEllipsis"
+                                               Opacity="{x:Bind TitleOpacity, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind Hint}" />
+                                    <TextBlock Text="{x:Bind Problem, Mode=OneWay}" Visibility="{x:Bind ProblemVisibility, Mode=OneWay}"
+                                               FontSize="12" Foreground="{ThemeResource OkErrorBrush}" />
+                                </StackPanel>
+                                <TextBlock Grid.Column="3" Text="{x:Bind Source}" FontSize="12.5" VerticalAlignment="Center"
+                                           Foreground="{ThemeResource OkTextSecondaryBrush}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Grid>
+        </Grid>
+
+        <Border x:Name="Toast" Grid.Row="3" Background="{ThemeResource OkPopoverBrush}" BorderThickness="1"
+                BorderBrush="{ThemeResource OkStrokeBrush}" CornerRadius="8" Padding="14,8" Margin="16"
+                HorizontalAlignment="Center" VerticalAlignment="Bottom" Visibility="Collapsed">
+            <TextBlock x:Name="ToastText" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+        </Border>
+    </Grid>
+</Window>

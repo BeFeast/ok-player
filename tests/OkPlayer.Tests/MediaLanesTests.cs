@@ -100,6 +100,20 @@ public sealed class MediaLanesTests
     }
 
     [Fact]
+    public void What_waits_goes_with_its_file_and_otherwise_only_loses_the_entry()
+    {
+        var lanes = WithSong(out var film);
+        Assert.False(lanes.RemoveMedia("/films/b.mkv"));
+        Assert.Same(film, lanes.Parked);
+        Assert.Equal([Film], film.Queue!.Items);
+
+        Assert.True(lanes.RemoveMedia(Film));
+        Assert.Null(lanes.Parked);
+        Assert.False(lanes.RemoveMedia(Film));
+        Assert.Equal(MediaLane.Music, lanes.Active);
+    }
+
+    [Fact]
     public void An_album_that_has_played_to_its_end_is_not_parked()
     {
         var lanes = WithSong(out var film);

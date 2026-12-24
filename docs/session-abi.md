@@ -886,8 +886,10 @@ ignored. Jellyfin titles always come from the current authenticated grant.
 `okp_playlist_library_request` performs one operation against the application
 profile on a worker thread. `load` returns the saved records. `saveOriginal`
 stores a canonical YouTube playlist page. `saveSnapshot` stores the visible
-order, duplicates, labels and stable media identities. `replaceSnapshot` and
-`remove` apply only to the specified UUID. The shell calls these operations
+order, duplicates, labels and stable media identities. `replaceSnapshot`,
+`rename` and `remove` apply only to the specified UUID. A single unsuitable
+entry rejects the whole save: `refusedEntries` returns the positions of such
+entries, so that the shell can name them first. The shell calls these operations
 only outside private sessions. A profile or visibility change invalidates
 Jellyfin playback grants and hides playlists bound to another scope.
 
@@ -896,6 +898,12 @@ original. Run `okp_playlist_preview_request` off the UI thread. The caller can
 request cancellation with `okp_playlist_preview_cancel` and must wait for
 both calls to finish before `okp_playlist_preview_free`. Free returned strings
 with `okp_string_free`. Explicit playback resolves the original again.
+
+A shell that runs yt-dlp itself opens a playlist with `okp_youtube_playlist_page`,
+which gives the canonical address of a playlist page, or null for any other
+address, and `okp_youtube_playlist_request`, which reads its title and videos
+with one of the programs the shell names. It uses the same single-use handle and
+the same cancellation as the preview. Each video resolves when it is reached.
 
 `queue_view {}` projects the same playlist for the Up Next panel. It returns
 `rows` in playlist identity order, `current_index` for the pinned card, a
@@ -1089,7 +1097,7 @@ configuration directory. It starts in private mode. Use
 `okp_local_catalog_set_private` on each privacy transition and discard replies
 from older sessions. Serialize blocking `okp_local_catalog_request` calls on
 a worker queue. Release replies with `okp_string_free` and the idle handle
-with `okp_local_catalog_free`. Request and response documents contain local
+with `okp_local_catalog_free`. These functions need no `live-mpv`. Request and response documents contain local
 paths and should stay out of logs.
 
 Each request has an `action`. After the user chooses a directory and answers

@@ -46,7 +46,7 @@ public sealed class HistorySafetyTests : IDisposable
     {
         Seed();
         FileStream locked = Lock();
-        Task release = Task.Run(async () => { await Task.Delay(80); locked.Dispose(); });
+        Task release = BriefLock.Release(locked, 80);
 
         var h = New();
 
@@ -348,6 +348,16 @@ public sealed class HistorySafetyTests : IDisposable
         WriteEverything(h, Film);
         WriteEverything(h, Linked);
         Assert.Empty(New().All());
+    }
+
+    [Fact]
+    public void AnEntryThroughALink_NamesTheRealPathToo()
+    {
+        var h = New();
+        h.Record(Linked, 100, 6000);
+        h.AlsoKnownAs([(Film, Linked)]);
+        Assert.Equal([Linked, Film], h.NamesOf(Linked));
+        Assert.Equal([Film], h.NamesOf(Film));
     }
 
     [Fact]

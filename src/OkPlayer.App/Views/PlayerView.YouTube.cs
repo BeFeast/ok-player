@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using OkPlayer.App.Services;
 using OkPlayer.Core;
@@ -19,6 +20,7 @@ public sealed partial class PlayerView
     private readonly YouTubeTools _youTubeTools =
         new(AppFolder(Environment.SpecialFolder.LocalApplicationData), Log.Warn);
     private readonly YouTubeResolver _youTubeResolver;
+    private readonly YouTubePlaylistOpener _youTubePlaylists;
     private YouTubeVideo? _youTubeVideo; // the video the engine was last given, or null
 
     private YouTubeWindow? _youTubeWindow;
@@ -29,6 +31,7 @@ public sealed partial class PlayerView
         {
             var window = new YouTubeWindow(AppFolder(Environment.SpecialFolder.ApplicationData), _history.Private);
             window.PlayRequested += PlayFromYouTubeWindow;
+            window.PlaylistRequested += page => OpenMedia(page);
             window.Closed += (_, _) => _youTubeWindow = null;
             _youTubeWindow = window;
         }
@@ -43,14 +46,17 @@ public sealed partial class PlayerView
     }
 
     /// <summary>The main window closes, and this one must not outlive it.</summary>
-    internal void CloseYouTubeWindow() => _youTubeWindow?.Close();
+    internal void CloseYouTubeWindow()
+    {
+        _youTubeWindow?.Close();
+        YouTubeSignIn.Shutdown(); // no yt-dlp outlives the player with the sign-in
+    }
 
     /// <summary>How long closing the player may wait for the mark of the video in the YouTube lists.</summary>
     private static readonly TimeSpan YouTubeWatchLimit = TimeSpan.FromSeconds(1);
 
     private readonly YouTubeWatch _youTubeWatch =
         new(() => new YouTubePage(AppFolder(Environment.SpecialFolder.ApplicationData), privateSession: false));
-    private readonly YouTubePosters _youTubePosters = new();
 
     /// <summary>Whether History keeps the place in what plays, which is so for every file but not for every video on
     /// YouTube. Also tells the YouTube lists how far the video is.</summary>
@@ -75,30 +81,12 @@ public sealed partial class PlayerView
         catch (Exception e) when (e is OkpCoreException or ArgumentException) { return null; }
     }
 
-    /// <summary>Give the videos on Home their pictures. A private session asks YouTube for none.</summary>
-    private async Task FetchYouTubePostersAsync(string folder)
-    {
-        foreach (var entry in Recents.Where(entry => entry.Poster is null && IsYouTube(entry.Path)).ToList())
-        {
-            if (_history.Private || _viewUnloaded)
-                return;
-            string poster = Path.Combine(folder, PosterFiles.NameFor(entry.Path) + ".jpg");
-            if (!await _youTubePosters.SaveAsync(entry.Path, poster))
-                continue; // no picture now
-            _history.SetPoster(entry.Path, poster);
-            if (_history.Get(entry.Path) is null)
-                continue; // the entry was removed meanwhile, and the picture with it
-            // Home may have listed its items again while the picture came.
-            DispatcherQueue.TryEnqueue(() =>
-                (Recents.FirstOrDefault(shown => shown.Path == entry.Path) ?? entry).Poster = PosterImage.Load(poster));
-        }
-    }
-
     private static bool IsYouTube(string path) => YouTubeLink.Classify(path, out _) != YouTubeLinkKind.NotYouTube;
 
     /// <summary>Drop a lookup the user no longer waits for and return to the welcome screen.</summary>
     private void AbandonYouTubeOpen()
     {
+        _youTubePlaylists.Cancel();
         if (!_opens.LookupInFlight)
             return;
         _opens.CancelLookup();
@@ -127,11 +115,13 @@ public sealed partial class PlayerView
             YouTubeVideo video = await Task.Run(() =>
             {
                 _youTubeTools.Check(); // for a player that stays open for days; this lookup does not wait for it
-                return _youTubeResolver.ResolveAsync(link, open.Token);
+                // Asked again at every step: a private session that begins meanwhile never uses the YouTube sign-in.
+                return _youTubeResolver.ResolveAsync(link, () => _history.Private, open.Token);
             }, open.Token);
             if (!IsCurrentOpen(open) || Video.Engine is not { } engine)
                 return;
             _opens.SourceFound();
+            _youTubePlaylists.Found();
             engine.CommandAsync(YouTubeLoad.Command(video));
             _youTubeVideo = video;
             if (!video.CanResume)
@@ -142,7 +132,13 @@ public sealed partial class PlayerView
         catch (YouTubeResolveException ex)
         {
             Log.Step(YouTubeErrors.LogLine(ex));
-            if (IsCurrentOpen(open))
+            if (!IsCurrentOpen(open))
+                return;
+            if (_youTubePlaylists.NextStart(_playlist, link.WatchUrl, ex.Kind) is { } next)
+                OpenFromPlaylist(next, _resume.Exact);
+            else if (ex.Offer == YouTubeSignInOffer.Offered)
+                await OfferYouTubeSignInAsync(ex, link);
+            else
                 await FailYouTubeOpenAsync(ex.Title, ex.Message);
         }
         catch (Exception ex)
@@ -156,6 +152,62 @@ public sealed partial class PlayerView
             _opens.EndLookup(open);
         }
     }
+
+    /// <summary>The title of an entry whose address does not name it: from Jellyfin, a saved playlist or one of YouTube.
+    /// Null for every other.</summary>
+    private string? TitleOf(string path) =>
+        _jellyfinQueue.TitleOf(path) ?? _playlistTitles.GetValueOrDefault(path) ?? _youTubePlaylists.TitleOf(path);
+
+    /// <summary>Read a playlist and open it as the queue. Until then, and when it cannot be read, what plays goes
+    /// on.</summary>
+    /// <param name="startAt">The second a launch names, for the first video.</param>
+    /// <param name="tracks">The tracks a launch names, for the same one.</param>
+    private async Task OpenYouTubePlaylistAsync(string page, double? startAt, (int? Subtitle, int? Audio) tracks)
+    {
+        // As a dropped folder: this wins over what was chosen before, and whatever is chosen meanwhile wins over it.
+        _queueResume.Cancel();
+        int chosen = Choose(), switches = _queueResume.PrivateSwitches;
+        Task<YouTubePlaylistAnswer?> reading = _youTubePlaylists.ReadAsync(
+            page, () => _viewUnloaded || chosen != _opens.Choice, () => _repeat);
+        ShowPlaylistBar();
+        YouTubePlaylistAnswer? answer = await reading;
+        if (_viewUnloaded)
+            return;
+        ShowPlaylistBar();
+        if (answer?.Problem is { } problem)
+        {
+            Log.Step(answer.LogLine ?? "youtube playlist failed");
+            await ShowProblemAsync(problem.Title, problem.Message);
+        }
+        if (answer?.Queue is not { Current: { } first } queue)
+            return;
+        // A song in front is parked with its queue.
+        OpenMedia(first, lane: MediaLane.Video, startAt: startAt, tracks: tracks);
+        if (_currentPath != first)
+            return; // it did not open, and the viewer has been told
+        _shuffle = false; // a playlist has an order
+        _playlist = queue;
+        _youTubePlaylists.Started(queue);
+        _queueResume.QueueOpened(_history.Private);
+        OpenedSince(switches);
+        RebuildUpNext();
+        Vm.Play();
+        if (answer.Notice is { } notice)
+            ShowToast(notice, TimeSpan.FromSeconds(7)); // more to read than usual
+    }
+
+    /// <summary>Show that a playlist is being read, with a way to stop it.</summary>
+    private void ShowPlaylistBar()
+    {
+        bool reading = _youTubePlaylists.Reading;
+        PlaylistBar.Visibility = VisIf(reading);
+        PlaylistRing.IsActive = reading;
+        if (reading)
+            FrameworkElementAutomationPeer.CreatePeerForElement(PlaylistBarText)
+                ?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
+    private void OnPlaylistCancelClick(object sender, RoutedEventArgs e) => _youTubePlaylists.Cancel();
 
     private bool IsCurrentOpen(CancellationTokenSource open) => !_viewUnloaded && _opens.IsCurrent(open);
 
@@ -178,6 +230,7 @@ public sealed partial class PlayerView
             CloseButtonText = "Close",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         try { await dialog.ShowAsync(); }
         catch { ShowToast(title); } // another dialog is already open

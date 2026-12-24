@@ -802,6 +802,7 @@ mod tests {
                 kind: SaveStagingKind::CopyPartialFile,
                 target_file_name: "clip.mkv".to_owned(),
                 owner_pid: dead_pid,
+                owner_started: None,
                 created_at_unix: 1,
             }],
         };

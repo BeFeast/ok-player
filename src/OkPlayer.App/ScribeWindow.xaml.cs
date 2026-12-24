@@ -99,11 +99,7 @@ public sealed partial class ScribeWindow : Window
         AppWindow.Hide();
     }
 
-    private void ApplyTheme()
-    {
-        if (Content is FrameworkElement root)
-            root.RequestedTheme = AccentManager.RequestedTheme;
-    }
+    private void ApplyTheme() => AccentManager.ApplyTo(this);
 
     private void Sync()
     {

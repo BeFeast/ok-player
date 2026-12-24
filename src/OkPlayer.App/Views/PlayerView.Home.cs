@@ -43,6 +43,10 @@ public sealed partial class PlayerView
         VideoBackdrop.Visibility = VisIf(page == PlayerPage.Video);
         LoadingOverlay.Visibility = VisIf(page == PlayerPage.Loading);
 
+        BottomChrome.Visibility = VisIf(page == PlayerPage.Video); // unseen elsewhere, but Tab would still go through it
+        if (page != PlayerPage.Home)
+            MoreRecentsLink.Flyout.Hide(); // one of its rows led away
+
         ActiveVideoBar.Visibility = VisIf(canReturn);
         ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);
         bool parked = ShowParked(page is PlayerPage.Home or PlayerPage.History);
@@ -97,6 +101,7 @@ public sealed partial class PlayerView
     {
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
         {
+            Choose(); // a playlist that is still being read does not replace it
             _history.Opened(path, byViewer: true); // chosen again, also when it was removed from History meanwhile
             ReturnToVideo();
         }
@@ -123,10 +128,10 @@ public sealed partial class PlayerView
     }
 
     /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>
-    private void OpenFromPlaylist(string path)
+    private void OpenFromPlaylist(string path, double? startAt = null)
     {
         _keepPage = true;
-        try { OpenMedia(path); }
+        try { OpenMedia(path, startAt: startAt); }
         finally { _keepPage = false; }
     }
 

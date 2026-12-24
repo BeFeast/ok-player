@@ -1,6 +1,8 @@
 //! Blocking projection of the per-profile playlist library. The core owns
 //! validation, canonical identities, concurrent edits and atomic persistence.
-use okp_core::playlist_library::{PlaylistEntry, PlaylistLibrary, preview_original};
+use okp_core::playlist_library::{
+    PlaylistEntry, PlaylistLibrary, preview_original, refused_entries,
+};
 use okp_core::url_resolver::ResolveControl;
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char};
@@ -40,6 +42,15 @@ fn perform(library: &PlaylistLibrary, bytes: &[u8]) -> io::Result<Vec<u8>> {
             library.replace_snapshot(id(&request["id"])?, &items)?;
             Ok(b"true".to_vec())
         }
+        Some("rename") if fields == 3 => {
+            let label = request["label"].as_str().ok_or(invalid)?;
+            library.rename(id(&request["id"])?, label)?;
+            Ok(b"true".to_vec())
+        }
+        Some("refusedEntries") if fields == 2 => {
+            let items = entries(&mut request["entries"])?;
+            Ok(serde_json::to_vec(&refused_entries(&items))?)
+        }
         Some("remove") if fields == 2 => {
             library.remove(id(&request["id"])?)?;
             Ok(b"true".to_vec())
@@ -49,7 +60,8 @@ fn perform(library: &PlaylistLibrary, bytes: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// Execute one explicit playlist operation on a background worker. Load returns
-/// an array, each save a UUID, replace and remove true. Errors return a JSON
+/// an array, each save a UUID, replace, rename and remove true, refusedEntries
+/// the positions of the entries a save would be rejected for. Errors return a JSON
 /// object with a stable code. Never log the request or response. Release any
 /// non-null response with `okp_string_free`.
 ///
@@ -85,7 +97,7 @@ pub unsafe extern "C" fn okp_playlist_library_request(
     CString::new(reply).map_or(ptr::null_mut(), CString::into_raw)
 }
 
-pub struct OkpPlaylistPreview(ResolveControl);
+pub struct OkpPlaylistPreview(pub(crate) ResolveControl);
 
 /// A single cancelable lookup, independent of the active playback session.
 #[unsafe(no_mangle)]

@@ -81,6 +81,7 @@ public sealed class HistoryService
     private readonly Dictionary<string, string> _alsoKnownAs = new(StringComparer.OrdinalIgnoreCase);
 
     private string? _playing; // the key of what is open in the player, or null
+    private bool _foundPlaying; // it got a further place from RelocateAsync, and the player has not taken it yet
     // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
     private readonly HashSet<string> _removedWhilePlaying = new(MediaPathComparer.Instance);
     private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
@@ -93,7 +94,13 @@ public sealed class HistoryService
     /// readable (resume from before still works), and deletions (<see cref="Clear"/>, removes) still
     /// apply. Session-scoped: defaults off every launch, opt-in per session.
     /// </summary>
-    public bool Private { get; set; }
+    public bool Private
+    {
+        get => _private;
+        set { lock (_lock) _private = value; } // after this, a picture under way does not come through
+    }
+
+    private volatile bool _private;
 
     /// <summary>Raised after records are removed or moved out-of-band (<see cref="Clear"/>,
     /// <see cref="PruneOlderThan"/>, <see cref="RelocateAsync"/>, …) so other windows — the player's continue-watching recents — can
@@ -261,6 +268,7 @@ public sealed class HistoryService
         lock (_lock)
         {
             _playing = Key(path);
+            _foundPlaying = false;
             if (byViewer)
                 _removedWhilePlaying.Remove(_playing);
         }
@@ -270,7 +278,22 @@ public sealed class HistoryService
     public void Closed()
     {
         lock (_lock)
+        {
             _playing = null;
+            _foundPlaying = false;
+        }
+    }
+
+    /// <summary>The viewer found a moved file, it is the one that plays, and its entry came with a further place. True
+    /// once, for the player to go there; until then nothing is written over that place.</summary>
+    public bool TakeFoundPlace()
+    {
+        lock (_lock)
+        {
+            bool found = _foundPlaying;
+            _foundPlaying = false;
+            return found;
+        }
     }
 
     /// <summary>The viewer removed this while it played and has not opened it since: nothing is written down for
@@ -397,10 +420,10 @@ public sealed class HistoryService
         lock (_lock)
         {
             FileRecord r = GetOrCreate(path);
-            r.Position = position;
+            if (!_foundPlaying || !MediaPathComparer.Instance.Equals(_playing, Key(path)))
+                (r.Position, r.Finished) = (position, finished);
             if (duration > 0)
                 r.Duration = duration;
-            r.Finished = finished;
             r.Title = VideoAt(path) is null ? Path.GetFileNameWithoutExtension(path) : title ?? r.Title ?? UntitledVideo;
             r.LastOpenedUtc = DateTime.UtcNow.ToString("o");
             if (subtitleId.HasValue)
@@ -453,6 +476,24 @@ public sealed class HistoryService
             DeleteUnusedPosters();
         else if (!Private)
             Save();
+    }
+
+    /// <summary>Put a picture that was just made in its place and name it, in one step: an entry that was removed
+    /// meanwhile gets none, and nor does any during a private session.</summary>
+    /// <param name="made">The new picture, on the same drive as <paramref name="poster"/>.</param>
+    /// <returns>False when nothing was put there; <paramref name="made"/> is left as it is then.</returns>
+    public bool AddPoster(string path, string made, string poster)
+    {
+        lock (_lock)
+        {
+            if (Private || Find(path) is null)
+                return false;
+            try { File.Move(made, poster, overwrite: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+            Own(path)!.PosterPath = poster;
+        }
+        Save();
+        return true;
     }
 
     private void DeleteUnusedPosters()
@@ -666,11 +707,14 @@ public sealed class HistoryService
             if (string.IsNullOrEmpty(old.Title) || old.Title == Path.GetFileNameWithoutExtension(from))
                 merged.Title = Path.GetFileNameWithoutExtension(to);
             _records[to] = merged;
+            _foundPlaying = MediaPathComparer.Instance.Equals(_playing, to)
+                && !merged.Finished && merged.Position > (other?.Position ?? 0);
         }
         if (!Save())
         {
             lock (_lock)
             {
+                _foundPlaying = false;
                 _records.Remove(to);
                 _records[from] = old;
                 if (other is not null)
@@ -774,6 +818,13 @@ public sealed class HistoryService
             return HistoryEditResult.Unchanged;
         path = Key(path);
         return RemoveWhere((key, _) => MediaPathComparer.Instance.Equals(key, path), byViewer: true, out int _);
+    }
+
+    /// <summary>What a file may be open as when its entry is <paramref name="path"/>: see <see cref="AlsoKnownAs"/>.</summary>
+    public IReadOnlyList<string> NamesOf(string path)
+    {
+        lock (_lock)
+            return Names(Key(path));
     }
 
     /// <summary>The path of an entry, and the real paths of files that were reached through it.</summary>

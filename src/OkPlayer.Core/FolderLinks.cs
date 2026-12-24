@@ -58,7 +58,35 @@ internal sealed class RealFolderFiles : IFolderFiles
         AttributesToSkip = 0, IgnoreInaccessible = false, RecurseSubdirectories = false,
     };
 
-    public IEnumerable<FolderEntry> List(string folder) =>
+    public IEnumerable<FolderEntry> List(string folder)
+    {
+        using IEnumerator<FolderEntry> entries = Entries(folder);
+        while (true)
+        {
+            try
+            {
+                if (!entries.MoveNext())
+                    yield break;
+            }
+            catch (Exception e) when (IsDriveGone(e, folder)) { throw new DriveNotFoundException(e.Message); }
+            yield return entries.Current;
+        }
+    }
+
+    /// <summary>"Not found" on a drive that is not plugged in, or not any more, is not a deleted folder or a dead
+    /// link.</summary>
+    private static bool IsDriveGone(Exception fault, string path) =>
+        fault is FileNotFoundException or DirectoryNotFoundException &&
+        Path.GetPathRoot(Path.GetFullPath(path)) is { } root && !Directory.Exists(root);
+
+    private static IEnumerator<FolderEntry> Entries(string folder)
+    {
+        // Opening the folder already fails when it is not there.
+        try { return Enumerate(folder).GetEnumerator(); }
+        catch (Exception e) when (IsDriveGone(e, folder)) { throw new DriveNotFoundException(e.Message); }
+    }
+
+    private static FileSystemEnumerable<FolderEntry> Enumerate(string folder) =>
         new FileSystemEnumerable<FolderEntry>(folder, (ref FileSystemEntry entry) =>
         {
             string path = entry.ToSpecifiedFullPath();
@@ -131,9 +159,7 @@ internal sealed class RealFolderFiles : IFolderFiles
             target = FinalTarget(target);
             attributes = File.GetAttributes(target); // throws with the reason when nothing is there
         }
-        // "Not found" on a drive that is not plugged in is not a dead link.
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException &&
-            Path.GetPathRoot(Path.GetFullPath(target)) is { } root && !Directory.Exists(root))
+        catch (Exception e) when (IsDriveGone(e, target))
         {
             throw new DriveNotFoundException(e.Message);
         }

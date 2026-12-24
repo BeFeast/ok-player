@@ -338,7 +338,7 @@ public class HistoryServiceTests : IDisposable
         Assert.True(File.Exists(_path));
 
         var locker = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None);
-        var release = Task.Run(() => { Thread.Sleep(60); locker.Dispose(); }); // free it within the retry budget
+        Task release = BriefLock.Release(locker, 60); // free it within the retry budget
         a.Record(Movie, 305, 600, subtitleId: 4); // retries until the lock clears instead of giving up
         release.Wait();
 

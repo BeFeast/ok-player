@@ -12,16 +12,16 @@ public sealed partial class PlayerView
 {
     private readonly MediaLanes _lanes = new();
     private ParkedLane? _returning; // OpenMedia is bringing it back
-    private int _chosenOpens;       // what somebody chose to open or close; the next item of a queue does not count
 
     /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end: the last
     /// entry, not just the one in front.</summary>
-    private ParkedLane? FrontLane()
+    /// <param name="evenAtTheEnd">Also when it has played to its end.</param>
+    private ParkedLane? FrontLane(bool evenAtTheEnd = false)
     {
         if (!MediaActive || _currentPath is not { } path)
             return null;
         bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
-        if (ended && _playlist?.PeekNext is null)
+        if (ended && !evenAtTheEnd && _playlist?.PeekNext is null)
             return null;
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
         return new ParkedLane(_lanes.Active, path, _playlist)
@@ -44,7 +44,8 @@ public sealed partial class PlayerView
         ParkedLane? front = FrontLane();
         if (_returning is { } back)
         {
-            _lanes.Return(front);
+            if (_lanes.Parked == back) // else it was in front, and what is parked stays so
+                _lanes.Return(front);
             _playlist = back.Queue;
             (_repeat, _shuffle) = (back.Repeat, back.Shuffle);
         }
@@ -52,6 +53,17 @@ public sealed partial class PlayerView
         {
             _playlist = null; // it waits with what was parked, and this open makes its own
         }
+    }
+
+    /// <summary>Somebody chose something to open or close: it wins over whatever was chosen before and is still being
+    /// read.</summary>
+    /// <returns>To compare with <see cref="OpenTracker.Choice"/> once it has been read.</returns>
+    private int Choose()
+    {
+        _youTubePlaylists.Cancel();
+        _jellyfinQueue.Cancel();
+        EndPlaylistFile();
+        return _opens.Choose();
     }
 
     private void OnReturnToParkedClick(object sender, RoutedEventArgs e) => _ = ReturnToParkedAsync();
@@ -65,8 +77,8 @@ public sealed partial class PlayerView
         string source = parked.Source;
         if (_jellyfinQueue.Opening == source)
             return; // on its way
-        int chosen = ++_chosenOpens;
-        bool Superseded() => _viewUnloaded || chosen != _chosenOpens || _lanes.Parked != parked;
+        int chosen = Choose();
+        bool Superseded() => _viewUnloaded || chosen != _opens.Choice || _lanes.Parked != parked;
 
         JellyfinPlayback? playback = null;
         if (JellyfinPlayback.IsStream(source))
@@ -113,6 +125,8 @@ public sealed partial class PlayerView
             return;
         }
         _queueResume.QueueReturned(parked.Withheld);
+        if (parked.Queue is null && parked.Withheld)
+            _privateQueues.Keep(_playlist); // its folder is listed again
         double? place = parked.Position ?? playback?.Start;
         if (place > 0)
             _resume.Exact = place;
@@ -128,6 +142,42 @@ public sealed partial class PlayerView
         _awaitingPlay = parked.AwaitingPlay;
         _reachedEnd = parked.Ended; // it was watched, and stays so
         Focus(FocusState.Programmatic); // the button that was pressed is gone
+    }
+
+    /// <summary>Open again what was in front and was closed for nothing: its queue, at the same place, paused. The page
+    /// stays.</summary>
+    private bool Reopen(ParkedLane closed)
+    {
+        if (_navigation.HistoryOpen)
+            _navigation.ShowHistory(active: true);
+        else
+            _navigation.ShowHome(active: true);
+        bool paused = Vm.IsPaused;
+        Vm.Pause(); // before the file is there, so that it never starts
+        _awaitingPlay = false;
+        _returning = closed;
+        _keepPage = true;
+        try { OpenMedia(closed.Source, fromStart: closed.Position is not null); }
+        finally
+        {
+            _returning = null;
+            _keepPage = false;
+        }
+        if (!_loading)
+        {
+            _navigation.Closed();
+            if (!paused)
+                Vm.Play(); // it did not open; the next file must not wait
+            return false;
+        }
+        _queueResume.QueueReturned(closed.Withheld);
+        if (closed.Queue is null && closed.Withheld)
+            _privateQueues.Keep(_playlist); // its folder is listed again
+        if (closed.Position is > 0)
+            _resume.Exact = closed.Position;
+        _awaitingPlay = closed.AwaitingPlay;
+        _reachedEnd = closed.Ended;
+        return true;
     }
 
     /// <summary>The way back, on Home, in History and in both menus.</summary>

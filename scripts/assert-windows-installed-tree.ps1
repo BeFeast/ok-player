@@ -7,15 +7,13 @@
     The Windows installer can be built, installed, and started successfully
     while shipping without its playback engine or without ffmpeg, because both
     natives are bundled through Content items guarded by Condition="Exists(...)"
-    in src/OkPlayer.App/OkPlayer.App.csproj, and scripts/fetch-natives.ps1
-    treats the ffmpeg download as best-effort (a failed fetch only warns).
-    Neither omission is visible from a successful publish, a successful pack, or
-    a window appearing on screen, so the installed tree is asserted directly.
+    in src/OkPlayer.App/OkPlayer.App.csproj. Neither omission is visible from a
+    successful publish, a successful pack, or a window appearing on screen, so
+    the installed tree is asserted directly.
 
-    Existence alone is not enough. The same best-effort fetch path that can skip
-    a download can also leave a truncated or empty file behind, and a zero-byte
-    libmpv-2.dll satisfies any Test-Path check. Each required file therefore
-    also carries a minimum size. These floors are a check against a broken
+    Existence alone is not enough. A fetch that broke off can also leave a
+    truncated or empty file behind, and a zero-byte libmpv-2.dll satisfies any
+    Test-Path check. Each required file therefore also carries a minimum size. These floors are a check against a broken
     fetch, not a version check: they sit orders of magnitude below the real
     artifacts, so they cannot start failing because a native was legitimately
     rebuilt smaller.
@@ -53,7 +51,7 @@ $required = @(
     @{
         Path     = 'ffmpeg.exe'
         MinBytes = 1MB
-        Reason   = 'media processing (subtitle auto-sync); fetch-natives.ps1 treats the ffmpeg download as best-effort, so a failed fetch ships an installer without it'
+        Reason   = 'Save Video, Export Clip and the subtitle auto-sync; bundled by a Condition="Exists(...)" Content item, so a publish that ran without scripts/fetch-ffmpeg.ps1 ships an installer without them'
     },
     @{
         Path     = 'yt-dlp.exe'

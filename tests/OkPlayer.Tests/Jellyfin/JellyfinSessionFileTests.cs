@@ -52,7 +52,7 @@ public sealed class JellyfinSessionFileTests : IDisposable
     {
         Assert.True(Open().Save(Session));
         var locked = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.None);
-        Task release = Task.Run(async () => { await Task.Delay(80); locked.Dispose(); });
+        Task release = BriefLock.Release(locked, 80);
         Assert.Equal(Session, Open().Load());
         await release;
     }

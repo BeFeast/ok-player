@@ -43,7 +43,7 @@ public static class Program
         // behaviour, never a non-starting app).
         try
         {
-            if (RedirectToPrimaryInstance())
+            if (RedirectToPrimaryInstance(args))
             {
                 Log.Step("single-instance: redirected to primary; this process exits");
                 return 0; // we handed this launch to the running instance; this process exits
@@ -65,7 +65,7 @@ public static class Program
     /// <summary>Claim (or find) the single-instance key. If another instance already owns it, forward this
     /// launch's activation to it (so our file opens there) and report <c>true</c> so we exit. Otherwise we are
     /// the primary: wire the handler that later redirects land on, and report <c>false</c> so we start normally.</summary>
-    private static bool RedirectToPrimaryInstance()
+    private static bool RedirectToPrimaryInstance(string[] args)
     {
         AppInstance primary = AppInstance.FindOrRegisterForKey("OkPlayer-single-instance");
         if (primary.IsCurrent)
@@ -76,10 +76,29 @@ public static class Program
             return false;
         }
 
+        if (RestartWithFullPaths(args))
+            return true;
+
         AppActivationArguments activation = AppInstance.GetCurrent().GetActivatedEventArgs();
         Log.Step("single-instance: not primary — redirecting activation (blocking)");
         primary.RedirectActivationToAsync(activation).AsTask().GetAwaiter().GetResult();
         Log.Step("single-instance: redirect completed");
         return true;
+    }
+
+    /// <summary>A redirect carries the command line and not the folder it was typed in, so the running instance could
+    /// not find <c>film.mkv</c>. Start once more with the full path, and let that process redirect.</summary>
+    private static bool RestartWithFullPaths(string[] args)
+    {
+        try
+        {
+            if (Environment.ProcessPath is not { } program || OkPlayer.Core.LaunchTarget.WithFullPaths(args) is not { } full)
+                return false;
+            using var again = System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(program, full) { UseShellExecute = false });
+            Log.Step("single-instance: started again with full paths");
+            return again is not null;
+        }
+        catch (Exception ex) { Log.Exception("RestartWithFullPaths", ex); return false; }
     }
 }

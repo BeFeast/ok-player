@@ -34,6 +34,7 @@ public sealed partial class SettingsWindow : Window
 
     // Reads the live Windows personalization accent so the "System accent" card can preview the real colour.
     private readonly Windows.UI.ViewManagement.UISettings _ui = new();
+    private Microsoft.UI.System.ThemeSettings? _themeSettings;
 
     /// <summary>Opens Settings on <paramref name="initialPanel"/> (by display name, e.g. "Subtitles"), or on
     /// About when null/unknown — About is the default landing page. The name argument is the deep-link seam:
@@ -49,6 +50,7 @@ public sealed partial class SettingsWindow : Window
         App.Settings.Changed += ApplyTheme;
         App.MpvVersionChanged += OnMpvVersionChanged;
         App.Updates.Changed += OnUpdatesChanged; // a background check finishing while About is open refreshes the card
+        InitYouTubeAccount();
         if (Content is FrameworkElement rootEl)
             rootEl.ActualThemeChanged += OnActualThemeChanged;
         Closed += (_, _) =>
@@ -396,11 +398,7 @@ public sealed partial class SettingsWindow : Window
         return t;
     }
 
-    private void ApplyTheme()
-    {
-        if (Content is FrameworkElement root)
-            root.RequestedTheme = AccentManager.RequestedTheme;
-    }
+    private void ApplyTheme() => AccentManager.ApplyTo(this);
 
     // The segment pills and shortcut editor rows bake theme-dependent colors when they are built.
     // ActualThemeChanged fires whenever the effective theme flips — by setting change or
@@ -525,11 +523,20 @@ public sealed partial class SettingsWindow : Window
     private ShortcutEditorRow? _capturingShortcutRow;
     private OkPlayer.Core.ShortcutSlot _capturingShortcutSlot;
 
+    private string _shownKeybindings = ""; // what the rows were made from
+    private bool _shortcutsUnread;         // the rows show defaults, because the viewer's own shortcuts are not known
+
     private void LoadShortcuts()
     {
-        if (_shortcutsBuilt)
+        bool read = App.Settings.TryRead(); // may change the theme, which drops the rows or makes them
+        if (_shortcutsBuilt && read && !_shortcutsUnread && _shownKeybindings == App.Settings.Current.Keybindings)
             return;
 
+        _capturingShortcutRow = null;
+        _shortcutRows.Clear();
+        ShortcutsHost.Children.Clear();
+        _shownKeybindings = App.Settings.Current.Keybindings;
+        _shortcutsUnread = !read;
         IReadOnlyList<OkPlayer.Core.ShortcutBinding> bindings;
         try
         {
@@ -554,7 +561,13 @@ public sealed partial class SettingsWindow : Window
         _shortcutsBuilt = true;
         RefreshAllShortcutRows();
         FilterShortcutRows();
+        ShortcutsUnreadNotice.IsOpen = _shortcutsUnread;
+        if (_shortcutsUnread)
+            foreach (ShortcutEditorRow row in _shortcutRows)
+                row.PrimaryButton.IsEnabled = row.SecondaryButton.IsEnabled = false;
     }
+
+    private void OnReadShortcutsAgain(object sender, RoutedEventArgs e) => LoadShortcuts();
 
     private ShortcutEditorRow BuildShortcutEditorRow(
         OkPlayer.Core.ShortcutAction action,
@@ -800,9 +813,25 @@ public sealed partial class SettingsWindow : Window
             SetShortcutStatus(error.Message, error: true);
             return;
         }
-        App.Settings.Current.Keybindings = OkPlayer.Core.ShortcutModel.ConfigTextFromBindings(bindings);
-        App.Settings.Save();
-        SetShortcutStatus(successMessage);
+        string edited = OkPlayer.Core.ShortcutModel.ConfigTextFromBindings(bindings);
+        switch (App.Settings.SaveKeybindings(_shownKeybindings, edited))
+        {
+            case ShortcutSave.Saved:
+                _shownKeybindings = edited;
+                SetShortcutStatus(successMessage);
+                break;
+            case ShortcutSave.NotWritten:
+                _shownKeybindings = edited;
+                SetShortcutStatus("The shortcuts could not be saved. They hold until the player closes.", error: true);
+                break;
+            case ShortcutSave.Unread:
+                LoadShortcuts(); // takes the change back and says why
+                break;
+            case ShortcutSave.Outdated:
+                LoadShortcuts();
+                SetShortcutStatus("Your saved shortcuts could be read only now. Make the change again.", error: true);
+                break;
+        }
     }
 
     private void ClearShortcutConflicts()
@@ -822,7 +851,7 @@ public sealed partial class SettingsWindow : Window
     {
         ClearShortcutConflicts();
         Brush error = Res("OkErrorBrush", new SolidColorBrush(Color.FromArgb(0xFF, 0xB4, 0x23, 0x18)));
-        Brush tint = new SolidColorBrush((Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark
+        Brush tint = new SolidColorBrush(IsDark
             ? Color.FromArgb(0x18, 0xFF, 0x6B, 0x5E)
             : Color.FromArgb(0x0F, 0xB4, 0x23, 0x18));
         foreach (ShortcutEditorRow row in _shortcutRows.Where(row => row.Action == left || row.Action == right))
@@ -1179,6 +1208,7 @@ public sealed partial class SettingsWindow : Window
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Content.XamlRoot,
+            RequestedTheme = ((FrameworkElement)Content).ActualTheme,
         };
         try
         {
@@ -1196,7 +1226,7 @@ public sealed partial class SettingsWindow : Window
     {
         foreach (string ext in exts)
         {
-            var cb = new CheckBox { Content = ext, Tag = ext, FontSize = 12.5, MinWidth = 0, IsChecked = _assoc.IsAssigned(ext) };
+            var cb = new CheckBox { Content = ext, Tag = ext, FontSize = 12.5, MinWidth = 0, MinHeight = 34, IsChecked = _assoc.IsAssigned(ext) };
             cb.Checked += OnAssocToggle;
             cb.Unchecked += OnAssocToggle;
             host.Children.Add(cb);
@@ -1418,7 +1448,16 @@ public sealed partial class SettingsWindow : Window
         BrandAccentSwatch.Background = new SolidColorBrush(
             AccentManager.ToColor(AppearancePalettes.Colors(appearance.Active).Accent));
         BrandAccentText.Text = AppearancePalettes.AccentLabel(appearance.Active);
+        NameChoice(AccentBrandBtn, BrandAccentText.Text, brand);
+        NameChoice(AccentSystemBtn, "System accent", !brand);
         SystemAccentSwatch.Background = new SolidColorBrush(_ui.GetColorValue(Windows.UI.ViewManagement.UIColorType.Accent));
+    }
+
+    /// <summary>What a screen reader says for a card made of a swatch and a text.</summary>
+    private static void NameChoice(Button card, string name, bool selected)
+    {
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, name);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(card, selected ? "Selected" : string.Empty);
     }
 
     /// <summary>One palette card: a swatch of the light and dark canvas with an accent dot, outlined when chosen.</summary>
@@ -1450,15 +1489,21 @@ public sealed partial class SettingsWindow : Window
         // The selected "pill" must lift off the track in both themes: a light card on light Mica, a
         // translucent-white pill on dark (the system card fill is too faint there). Pair it with the
         // theme-aware accent text so the label stays readable (the light-theme accent text is too dark on dark).
-        bool dark = b.ActualTheme == ElementTheme.Dark;
+        b.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
+        if (HighContrast)
+        {
+            b.Background = selected ? Res("OkAccentBrush", Accent) : Transparent;
+            b.Foreground = Res(selected ? "OkOnAccentBrush" : "OkTextBodyBrush", AccentText);
+            return;
+        }
+        // More white than this would take the contrast of the accent text below 4.5.
         b.Background = selected
-            ? (dark ? new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
+            ? (IsDark ? new SolidColorBrush(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF))
                     : Res("CardBackgroundFillColorDefaultBrush", new SolidColorBrush(Colors.White)))
             : Transparent;
         b.Foreground = selected
             ? Res("OkAccentTextBrush", AccentText)
             : Res("OkTextBodyBrush", new SolidColorBrush(Color.FromArgb(0xDE, 0, 0, 0)));
-        b.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
     }
 
     private void StyleCard(Button b, bool selected)
@@ -1509,34 +1554,26 @@ public sealed partial class SettingsWindow : Window
     private static readonly SolidColorBrush AccentText = new(AccentManager.ToColor(AccentPalette.Brand.TextLight));
     private static readonly SolidColorBrush AccentTint = new(AccentManager.ToColor(AccentPalette.Brand.TintLight));
 
-    /// <summary>Resolve a brush from the merged resources for the window's CURRENT theme. System brushes (e.g.
-    /// CardBackgroundFillColorDefaultBrush) live flat and resolve directly; the design-system Ok* brushes live
-    /// ONLY inside <c>ResourceDictionary.ThemeDictionaries</c> (Light/Dark/HighContrast), which a flat
-    /// <c>TryGetValue</c> can't see — so for those we walk the merged dictionaries' theme dictionaries for the
-    /// active ActualTheme. Without this, code-set Ok* foregrounds fell back to the light-only color and were
-    /// near-black on dark (the "black text on black buttons" bug). The fallback is a last resort only.</summary>
+    /// <summary>The theme this window shows. The first page is built before the window is on the screen, and until then
+    /// its elements report the mode of Windows, whatever theme they were given.</summary>
+    private bool IsDark => AccentManager.RequestedTheme switch
+    {
+        ElementTheme.Dark => true,
+        ElementTheme.Light => false,
+        _ => (Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark,
+    };
+
+    private bool HighContrast =>
+        (_themeSettings ??= Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id)).HighContrast;
+
+    /// <summary>The brush for the theme this window shows. The application's own lookup answers for the light or dark
+    /// mode of Windows: a dark player on a light Windows got the dark text of the light theme on its dark buttons. It is
+    /// right in high contrast, which only Windows turns on, and for a key that no theme has.</summary>
     private Brush Res(string key, Brush fallback)
     {
-        if (Application.Current.Resources.TryGetValue(key, out var v) && v is Brush flat)
-            return flat;
-        bool dark = (Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark;
-        return TryThemedBrush(Application.Current.Resources, key, dark ? "Dark" : "Light", out var themed)
-            ? themed
-            : fallback;
-    }
-
-    private static bool TryThemedBrush(ResourceDictionary dict, string key, string themeKey, out Brush brush)
-    {
-        brush = Transparent;
-        if (dict.ThemeDictionaries.TryGetValue(themeKey, out var themeObj) && themeObj is ResourceDictionary themed
-            && themed.TryGetValue(key, out var v) && v is Brush b)
-        {
-            brush = b;
-            return true;
-        }
-        foreach (var md in dict.MergedDictionaries)
-            if (TryThemedBrush(md, key, themeKey, out brush))
-                return true;
-        return false;
+        if (!HighContrast
+            && AccentManager.ThemedBrush(key, IsDark ? ElementTheme.Dark : ElementTheme.Light) is { } themed)
+            return themed;
+        return Application.Current.Resources.TryGetValue(key, out var found) && found is Brush brush ? brush : fallback;
     }
 }
