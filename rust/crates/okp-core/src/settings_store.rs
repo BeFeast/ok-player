@@ -818,6 +818,15 @@ impl SettingsStore {
         }
     }
 
+    pub fn set_picture_adjustment(&mut self, adjustment: PictureAdjustment, value: f64) {
+        match adjustment {
+            PictureAdjustment::Brightness => self.set_brightness(value),
+            PictureAdjustment::Contrast => self.set_contrast(value),
+            PictureAdjustment::Saturation => self.set_saturation(value),
+            PictureAdjustment::Gamma => self.set_gamma(value),
+        }
+    }
+
     pub fn set_brightness(&mut self, value: f64) {
         if let Some(value) = normalized_video_adjustment(Some(value))
             && !same_video_adjustment(self.data.video.brightness, value)
@@ -950,6 +959,27 @@ impl SettingsStore {
                 (source != YoutubeCookiesSource::Off).then_some(source);
             self.dirty = true;
         }
+    }
+
+    /// Choose where cookies come from, and save it. `preselected` is the browser a form shows
+    /// before the viewer picks one. It is saved only when the file is known to name none.
+    pub fn choose_youtube_cookies(
+        &mut self,
+        source: YoutubeCookiesSource,
+        preselected: Option<&str>,
+    ) -> io::Result<()> {
+        self.set_youtube_cookies_source(source);
+        let saved = self.save();
+        if source != YoutubeCookiesSource::Browser || self.youtube_cookies_browser().is_some() {
+            return saved;
+        }
+        self.set_youtube_cookies_browser(preselected.map(str::to_owned));
+        if self.problem.is_some() {
+            // It holds for now, and is not noted as a choice: the file may name another.
+            self.seen = serde_json::to_value(&self.data).map_err(io::Error::other)?;
+            return saved;
+        }
+        self.save()
     }
 
     pub fn set_youtube_cookies_browser(&mut self, browser: Option<String>) -> bool {
@@ -1872,6 +1902,13 @@ impl SettingsStore {
             Found::Damaged => viewer_file::keep_copy(path)?,
             Found::Missing | Found::Known(_) => {}
         }
+        // The settings may be a link into a folder the viewer keeps elsewhere. The file there
+        // is replaced and the link stays.
+        let linked = path
+            .is_symlink()
+            .then(|| fs::canonicalize(path))
+            .transpose()?;
+        let path = linked.as_deref().unwrap_or(path);
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -1880,6 +1917,8 @@ impl SettingsStore {
         let json = serde_json::to_vec_pretty(data).map_err(io::Error::other)?;
         let mut staging = tempfile::NamedTempFile::new_in(parent)?;
         staging.write_all(&json)?;
+        // Without it a power cut can leave the new name on an empty file.
+        staging.as_file().sync_all()?;
         let mut tries = 0;
         loop {
             match staging.persist(path) {
