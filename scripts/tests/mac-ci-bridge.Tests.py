@@ -510,6 +510,18 @@ class SettledGitHub(FakeGitHub):
         return f"log of job {job_id}\n"
 
 
+class ArtifactListTests(unittest.TestCase):
+    def test_the_list_goes_beyond_the_first_page(self):
+        # Every part leaves a claim and a result, and each attempt adds its own.
+        class Paged(bridge.GitHub):
+            def _json(self, method, path, body=None):
+                page, = (int(number) for number in re.findall(r"&page=(\d+)", path))
+                names = [{"name": f"macos-claim-{number}"} for number in range(130)]
+                return {"artifacts": names[(page - 1) * 100:page * 100]}
+
+        self.assertEqual(len(Paged("o/r", "t").artifacts(7)), 130)
+
+
 class SpareHelperTests(unittest.TestCase):
     """The aggregate job is the verdict: a helper that got no Mac neither delays nor fails it."""
 

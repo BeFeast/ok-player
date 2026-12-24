@@ -43,7 +43,7 @@ runs:
           --source-sha "$SOURCE_SHA" \
           --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip" \
           --output "$RUNNER_TEMP/parts/$PART" \
-          --minutes 24 \
+          --minutes 12 \
           --ref-name "$GITHUB_REF_NAME"
 
     - name: Remember a failed scenario

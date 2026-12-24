@@ -377,7 +377,7 @@ the generated fixture's SHA-256.
 The rest of the work is shared by every Mac of the run: the one that built the app and up to
 two more, which are asked for at the same time and join when GitHub has them. There are
 three parts of unit tests (Rust session and FFI, Rust core, Swift), and the scenarios and
-negative controls are cut into six parts. Every Mac claims one part after another until none
+negative controls are cut into twenty parts of about four minutes. Every Mac claims one part after another until none
 is left (`.github/actions/claim-macos-part`). The Rust tests need no app, so a helper starts
 with them; for the Swift tests it takes the player library out of the packaged app. A failed
 unit test ends the run: no Mac starts another part. A Mac

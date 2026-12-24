@@ -448,7 +448,14 @@ class GitHub:
         self._json("POST", f"actions/runs/{run_id}/rerun-failed-jobs")
 
     def artifacts(self, run_id):
-        return self._json("GET", f"actions/runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
+        # Two for each part and attempt: more than a page once the failed jobs ran again.
+        found = []
+        for page in range(1, 11):
+            artifacts = self._json("GET", f"actions/runs/{run_id}/artifacts?per_page=100&page={page}").get("artifacts", [])
+            found += artifacts
+            if len(artifacts) < 100:
+                break
+        return found
 
     def download(self, url):
         return self._open("GET", url)

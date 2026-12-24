@@ -521,7 +521,7 @@ jobs:
       # inside the step.
       - name: Verify a part (1)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -530,7 +530,7 @@ jobs:
 
       - name: Verify a part (2)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -539,7 +539,7 @@ jobs:
 
       - name: Verify a part (3)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -548,7 +548,7 @@ jobs:
 
       - name: Verify a part (4)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -557,7 +557,7 @@ jobs:
 
       - name: Verify a part (5)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -566,7 +566,7 @@ jobs:
 
       - name: Verify a part (6)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -575,7 +575,133 @@ jobs:
 
       - name: Verify a part (7)
         if: steps.plan.outputs.run_verify == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (8)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (9)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (10)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (11)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (12)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (13)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (14)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (15)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (16)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (17)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (18)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (19)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (20)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (21)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -917,7 +1043,7 @@ jobs:
 
       - name: Verify a part (1)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -926,7 +1052,7 @@ jobs:
 
       - name: Verify a part (2)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -935,7 +1061,7 @@ jobs:
 
       - name: Verify a part (3)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -944,7 +1070,7 @@ jobs:
 
       - name: Verify a part (4)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -953,7 +1079,7 @@ jobs:
 
       - name: Verify a part (5)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -962,7 +1088,7 @@ jobs:
 
       - name: Verify a part (6)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}
@@ -971,7 +1097,133 @@ jobs:
 
       - name: Verify a part (7)
         if: steps.work.outputs.open == 'true'
-        timeout-minutes: 40
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (8)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (9)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (10)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (11)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (12)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (13)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (14)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (15)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (16)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (17)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (18)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (19)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (20)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (21)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 20
         uses: ./.github/actions/verify-macos-part
         with:
           total: ${{ steps.plan.outputs.shard_count }}

@@ -197,6 +197,15 @@ class DiscoveryAndShardingTests(unittest.TestCase):
         placement = {task.task_id: i for i, bucket in enumerate(plan) for task in bucket}
         self.assertNotEqual(placement["updates-status"], placement["unified-jellyfin-tools"])
 
+    def test_no_part_of_the_hosted_plan_takes_longer_than_five_minutes(self):
+        tasks = shards_mod.discover_tasks(ROOT)
+        parts = shards_mod.plan_shards(tasks, shards_mod.DEFAULT_SHARD_COUNT)
+        seconds = [sum(task.estimated_seconds for task in part) for part in parts]
+        # A claim and an upload take 6 seconds, and a busy Mac was up to 7 % slower than usual.
+        self.assertLess(max(seconds) * 1.07 + 6, 5 * 60)
+        measured = [task for task in tasks if task.task_id in shards_mod.MEASURED_TASK_SECONDS]
+        self.assertGreater(len(measured), 0.9 * len(tasks), "a plan of guesses is no plan")
+
     def test_validate_shard_plan_fails_if_a_scenario_is_dropped(self):
         tasks = shards_mod.discover_tasks(ROOT)
         shards = shards_mod.plan_shards(tasks, 4)
