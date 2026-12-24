@@ -57,6 +57,10 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 /// scanner looks at every file of it.
 const FIRST_RUN_LIMIT: Duration = Duration::from_secs(120);
 
+/// How often a release may be kept from its first run, as by that scanner, before
+/// it counts as one that does not run on this machine.
+const FIRST_RUN_TRIES: u32 = 3;
+
 /// The most an unpacked directory release may hold.
 pub const MAX_UNPACKED_BYTES: u64 = 768 * 1024 * 1024;
 
@@ -335,6 +339,17 @@ pub struct ManagedState {
     /// SHA-256 of a release asset whose program does not run on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
+    /// The release asset whose program was kept from its first run last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldRelease>,
+}
+
+/// A release that was downloaded but could not be tried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRelease {
+    /// SHA-256 of its asset.
+    pub sha256: String,
+    pub times: u32,
 }
 
 /// What one update check did.
@@ -525,6 +540,7 @@ impl ManagedTool {
                     self.install_dir_release(&download, entry, &expected)?;
                 }
                 state.rejected = None;
+                state.held = None;
                 state.sha256 = Some(expected.clone());
                 state.checked_at = Some(now);
                 self.save_state(&state)?;
@@ -636,11 +652,9 @@ impl ManagedTool {
         if !crate::url_resolver::is_executable_file(&staged) {
             return Err(invalid(format!("the archive holds no executable {entry}")));
         }
-        if !starts(&staged, FIRST_RUN_LIMIT) {
-            let _ = self.save_state(&ManagedState {
-                rejected: Some(digest.to_owned()),
-                ..self.state()
-            });
+        let first = first_run(&staged, FIRST_RUN_LIMIT);
+        if first != FirstRun::Good {
+            let _ = self.save_state(&after_first_run(self.state(), first, digest));
             return Err(io::Error::other(format!("the new {entry} does not run")));
         }
         let name: String = digest.chars().take(RELEASE_NAME_LEN).collect();
@@ -704,8 +718,47 @@ fn rename_settled(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether `executable --version` ends well within `timeout`.
-fn starts(executable: &Path, timeout: Duration) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstRun {
+    Good,
+    /// The program itself failed, and will again.
+    Failed,
+    /// It was not allowed to start or to end. That says nothing about the program.
+    Held,
+}
+
+/// What the state remembers when the first run of the release `digest` was not good.
+fn after_first_run(mut state: ManagedState, run: FirstRun, digest: &str) -> ManagedState {
+    let times = match state.held.take() {
+        Some(held) if held.sha256 == digest => held.times + 1,
+        _ => 1,
+    };
+    if run == FirstRun::Failed || times >= FIRST_RUN_TRIES {
+        state.rejected = Some(digest.to_owned());
+    } else {
+        state.held = Some(HeldRelease {
+            sha256: digest.to_owned(),
+            times,
+        });
+        // The older copy stays in use, and the next look is as far away as after any other.
+        state.checked_at = state.attempted_at;
+    }
+    state
+}
+
+/// Whether another program, such as a virus scanner, kept a program from starting.
+fn is_held(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::ExecutableFileBusy
+            | io::ErrorKind::ResourceBusy
+    ) || (cfg!(windows) && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+/// Run `executable --version`, which must end within `timeout`.
+fn first_run(executable: &Path, timeout: Duration) -> FirstRun {
     let mut command = std::process::Command::new(executable);
     command
         .arg("--version")
@@ -719,7 +772,12 @@ fn starts(executable: &Path, timeout: Duration) -> bool {
         // CREATE_NO_WINDOW: the player has no console to show it in.
         command.creation_flags(0x0800_0000);
     }
-    matches!(run_within(command, timeout), Ok(Some(status)) if status.success())
+    match run_within(command, timeout) {
+        Ok(Some(status)) if status.success() => FirstRun::Good,
+        Ok(None) => FirstRun::Held,
+        Err(error) if is_held(&error) => FirstRun::Held,
+        Ok(Some(_)) | Err(_) => FirstRun::Failed,
+    }
 }
 
 /// Unpack every file of `archive` under `into`, keeping each file's
@@ -1445,6 +1503,52 @@ mod tests {
         copy.update(&windows_release(&next), 5)
             .expect("the next one");
         assert_eq!(version_beside(&copy.installed().unwrap()), "next");
+    }
+
+    #[test]
+    fn a_release_that_was_only_held_up_is_tried_again_a_few_times() {
+        let seen = ManagedState {
+            attempted_at: Some(50),
+            ..ManagedState::default()
+        };
+        let mut state = seen.clone();
+        for times in 1..FIRST_RUN_TRIES {
+            state = after_first_run(state, FirstRun::Held, "one");
+            let held = state.held.as_ref().expect("counted");
+            assert_eq!((held.sha256.as_str(), held.times), ("one", times));
+            assert_eq!((&state.rejected, state.checked_at), (&None, Some(50)));
+        }
+        // Another release starts from the beginning.
+        let other = after_first_run(state.clone(), FirstRun::Held, "two");
+        assert_eq!(other.held.map(|held| held.times), Some(1));
+        assert_eq!(other.rejected, None);
+
+        state = after_first_run(state, FirstRun::Held, "one");
+        assert_eq!((state.rejected.as_deref(), state.held), (Some("one"), None));
+        let failed = after_first_run(seen, FirstRun::Failed, "one");
+        assert_eq!(failed.rejected.as_deref(), Some("one"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_run_tells_a_broken_program_from_one_that_was_held_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let program = root.path().join("program");
+        let run = |text: &str, mode: u32, limit: Duration| {
+            fs::write(&program, text).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(mode)).unwrap();
+            first_run(&program, limit)
+        };
+        let long = Duration::from_secs(40);
+        assert_eq!(run("#!/bin/sh\nexit 0\n", 0o755, long), FirstRun::Good);
+        assert_eq!(run("#!/bin/sh\nexit 3\n", 0o755, long), FirstRun::Failed);
+        assert_eq!(run("#!/bin/sh\nexit 0\n", 0o644, long), FirstRun::Held);
+        let short = Duration::from_millis(100);
+        assert_eq!(
+            run("#!/bin/sh\nexec sleep 600\n", 0o755, short),
+            FirstRun::Held
+        );
     }
 
     #[test]

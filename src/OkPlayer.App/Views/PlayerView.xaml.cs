@@ -2922,6 +2922,7 @@ public sealed partial class PlayerView : UserControl
             (pathOrUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ||
              pathOrUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)))
         {
+            _resume.Exact = null; // it was for a link or a queue that has not loaded, not for the first entry of this list
             OpenM3u(pathOrUrl); // a LOCAL .m3u playlist file (an HLS .m3u8 URL is a live stream — mpv plays it)
             return;
         }
@@ -3253,7 +3254,8 @@ public sealed partial class PlayerView : UserControl
         // A playlist launch (OkPlayer.exe playlist.m3u --resume <s>) parks its exact resume in _resume.Exact
         // after the outer OpenMedia(m3u) returned — but that resume targets the playlist's FIRST entry, and the
         // inner OpenMedia below resets per-open state (clearing _resume.Exact). Capture it across the open so
-        // the first entry still honours the launch resume. Null in every non-launch open, so this is a no-op there.
+        // the first entry still honours the launch resume. Null in every other open: OpenMedia(m3u) has dropped what an
+        // earlier open left.
         double? launchResume = _resume.Exact;
         OpenMedia(valid[0]); // plays; UpdatePlaylist's SetCurrent keeps this list rather than the folder
         _resume.Exact = launchResume;
