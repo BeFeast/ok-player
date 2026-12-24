@@ -106,6 +106,19 @@ public static class Desk
         if (SendInput(1, new[] { input }, Marshal.SizeOf<Input>()) != 1) throw new InvalidOperationException("The click was not taken.");
     }
 
+    /// <summary>Moves the mouse as a hand does. A cursor that is only put somewhere is not over anything for the app.</summary>
+    public static void Move(int x, int y)
+    {
+        SetCursorPos(x - 6, y);
+        for (int i = 0; i < 6; i++)
+        {
+            var input = new Input { Type = 0 };
+            input.U.Mouse = new MouseInput { X = 1, Flags = 1 };
+            if (SendInput(1, new[] { input }, Marshal.SizeOf<Input>()) != 1) throw new InvalidOperationException("The mouse was not moved.");
+            System.Threading.Thread.Sleep(30);
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct HighContrast { public int Size, Flags; public IntPtr Scheme; }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool SystemParametersInfo(uint action, uint parameter, ref HighContrast value, uint how);
@@ -1847,14 +1860,13 @@ Scenario 'hover' {
       param($Element, [IntPtr]$Window, [string]$What)
       $rest = (Get-Contrast $Element).Ground
       $box = $Element.Current.BoundingRectangle
-      [Desk]::SetCursorPos([int]($box.X + 8), [int]($box.Y + $box.Height / 2)) | Out-Null
-      Start-Sleep -Milliseconds 200
-      [Desk]::SetCursorPos([int]($box.X + 10), [int]($box.Y + $box.Height / 2)) | Out-Null
+      [Desk]::Move([int]($box.X + 12), [int]($box.Y + $box.Height / 2))
       Start-Sleep -Milliseconds 600
       $now = (Get-Contrast $Element).Ground
       Save-Picture "$theme, $What under the mouse" $Window
       Write-Line "  $theme, ${What}: $($rest.Name) and under the mouse $($now.Name)"
-      [Desk]::SetCursorPos(5, 1000) | Out-Null
+      [Desk]::Move(12, 1000)
+      Assert ($now.Name -ne $rest.Name) 'Nothing has changed: the mouse was not over it.'
       Assert ([Math]::Max($now.R, [Math]::Max($now.G, $now.B)) - [Math]::Min($now.R, [Math]::Min($now.G, $now.B)) -gt 70) "It turns from $($rest.Name) to $($now.Name)."
     }
     Step "${theme}: Resume on Home" { & $over (Find "Resume, $($Films[0])" 'Button') $MainWindow 'Resume' }
