@@ -381,8 +381,11 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     if !is_media_url(&url) {
         return false;
     }
-    note_window_open(state);
     let split = split_start_time(&url);
+    if crate::queue_resume::plays_waiting_page(state, &split.url, split.start) {
+        return true;
+    }
+    note_window_open(state);
     let url = &split.url;
 
     // The session's History reopen rule: only this open plays a saved copy, never in a

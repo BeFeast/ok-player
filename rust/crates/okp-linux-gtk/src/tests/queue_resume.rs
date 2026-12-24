@@ -729,3 +729,34 @@ fn a_song_over_the_waiting_video_and_a_cleared_history_do_what_they_do_for_a_fil
     run.stop();
     assert!(!folder.page_document().exists());
 }
+
+#[test]
+fn the_card_of_the_waiting_video_in_history_keeps_its_queue_and_a_cleared_history_its_card_true() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    assert!(!run.card().contains("01:17"), "{}", run.card());
+    run.stop();
+
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    assert!(crate::history_view::load_history_source(&run.state, page));
+    assert!(
+        !crate::queue_resume::page_waits(&run.state.borrow()),
+        "it was tried"
+    );
+    assert_eq!(run.items().len(), 2);
+    assert_eq!(run.place(), Some(77.0));
+    assert!(folder.page_document().exists());
+}

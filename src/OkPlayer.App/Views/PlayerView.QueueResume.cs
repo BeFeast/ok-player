@@ -154,6 +154,14 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             Vm.TogglePlay();
     }
 
+    /// <summary>What was opening failed. When it is the video of the last start, the bar says why. Call it once nothing loads
+    /// any more: the Play key of the system comes back with it.</summary>
+    private void PageFailed(string reason)
+    {
+        if (_currentPath is { } path)
+            _queueReturn.PageFailed(path, reason);
+    }
+
     void IQueueReturnPlayer.PlayPage(string page, double position)
     {
         _openingPage = true;

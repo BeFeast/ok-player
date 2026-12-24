@@ -1245,6 +1245,10 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _player.Opens(File, _player.Queue!);
         Assert.False(_core.OnDisk);
         Assert.False(_return.IsPage(Page));
+
+        // Opened again like any other video, and it fails.
+        (_player.Shown, _player.Active) = (Page, false);
+        Assert.Null(_return.Front);
     }
 
     [Fact]
@@ -1254,6 +1258,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         var parked = new ParkedLane(MediaLane.Video, Page, _player.Queue) { Position = Left, NotOpened = true };
         _player.ParkedQueue = _player.Queue;
         _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        _player.Opens("/music/next.flac", new Playlist(["/music/next.flac"], "/music/next.flac", sort: false)); // the album goes on
         Assert.True(_core.OnDisk);
         Assert.True(_return.IsPage(parked.Source));
         Assert.Equal((Page, Left), (Quit(parked)!.Value.Current, _core.Kept!.Value.Position));

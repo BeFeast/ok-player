@@ -396,7 +396,7 @@ fn play_the_row_and_its_card_start_the_waiting_video_at_its_place_with_its_queue
             },
             _ => Command::History {
                 action: HistoryAction::Open {
-                    source: page.clone(),
+                    source: page,
                     resume_from: None,
                 },
             },
@@ -404,12 +404,19 @@ fn play_the_row_and_its_card_start_the_waiting_video_at_its_place_with_its_queue
         {
             let state = lock(&session.shared.state);
             assert_eq!(state.page_to_play(&command), Some(40.0), "{command:?}");
+            let link = Command::Open {
+                source: video("https://youtu.be/SameVideo01?t=30"),
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            };
+            assert_eq!(state.page_to_play(&link), Some(30.0));
         }
+        // Without yt-dlp on this machine the page fails at once.
         assert!(matches!(
             session.dispatch(&command),
-            DispatchResult::Accepted { .. }
+            DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
         ));
-        assert_eq!(session.snapshot().source, Some(page));
         assert_eq!(playlist(&session).items, before.items);
         assert_eq!(playlist(&session).current_index, Some(1));
         // It may still fail, and a quit now keeps it.

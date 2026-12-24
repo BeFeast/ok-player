@@ -433,6 +433,7 @@ public sealed partial class PlayerView : UserControl
         _navigation.Closed();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
+        PageFailed("The video could not be played. Retry goes on where you stopped.");
         ApplyMediaPresence();  // back to the idle welcome surface
     }
 
@@ -445,6 +446,7 @@ public sealed partial class PlayerView : UserControl
             return; // already resolved between the tick firing and now
         _navigation.Closed();
         _loading = false;
+        PageFailed("The video did not start in time. Retry goes on where you stopped.");
         ApplyMediaPresence();
         ShowToast("Couldn't play this file");
     }
@@ -2811,7 +2813,7 @@ public sealed partial class PlayerView : UserControl
 
     private void UpdatePlaylist(string pathOrUrl)
     {
-        if (_returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
+        if (!_openingPage && _returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
             SetPlaylistFor(pathOrUrl);
         RebuildUpNext();
     }

@@ -152,8 +152,10 @@ public sealed class JellyfinQueueReturn(
     /// <summary>It did not open. It stays in front with its queue and place, and nothing else starts.</summary>
     public void PageFailed(string address, string reason)
     {
-        if (IsPage(address))
-            _pageReason = reason;
+        if (!IsPage(address))
+            return;
+        _pageReason = reason;
+        player.Refresh();
     }
 
     private void PlayPage(string row, double position)
@@ -303,8 +305,8 @@ public sealed class JellyfinQueueReturn(
                 EndAside(front.Row, front.Position); // for a song that did not open
         }
         resume.Cancel();
-        if (!parks && !_pageOpens)
-            _page = null;
+        if (!parks && !_pageOpens && IsPage(player.Shown))
+            DropPage(); // one that is parked stays
     }
 
     /// <summary>This one was parked, and something else took its place.</summary>
@@ -315,7 +317,13 @@ public sealed class JellyfinQueueReturn(
         EndAside(parked.Source, parked.Position ?? 0);
         resume.Cancel();
         if (IsPage(parked.Source))
-            _page = null;
+            DropPage();
+    }
+
+    private void DropPage()
+    {
+        _places.Remove(_page!);
+        _page = null;
     }
 
     /// <summary>The core sees a title that is set aside in front again by the row it came back as.</summary>

@@ -390,7 +390,11 @@ impl State {
                         source,
                         resume_from,
                     },
-            } => is_page(source).then(|| resume_from.unwrap_or(*place)),
+            } => is_page(source).then(|| {
+                // As for any open: the caller's second, then the address's, then the kept one.
+                let named = okp_core::url_start::split_start_time(&source.location).start;
+                resume_from.or(named).unwrap_or(*place)
+            }),
             _ => None,
         }
     }
