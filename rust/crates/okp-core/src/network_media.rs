@@ -132,7 +132,7 @@ pub fn history_progress_is_eligible(is_url: bool, load_confirmed: bool) -> bool 
 
 /// True when the duration is known (finite and positive). A live stream or a
 /// not-yet-resolved network file reports no duration, so the transport readout falls
-/// back to the `--:--` sentinel (see [`crate::time_code::format_duration`]) instead of
+/// back to the `--:--` sentinel (see [`format_duration_total`]) instead of
 /// broken timeline math.
 pub fn duration_is_known(duration: Option<f64>) -> bool {
     matches!(duration, Some(value) if value.is_finite() && value > 0.0)

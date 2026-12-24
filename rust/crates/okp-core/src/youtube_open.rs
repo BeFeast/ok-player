@@ -7,7 +7,7 @@
 //! generic error.
 //!
 //! No parsing/classification or business logic belongs in a shell (freeze-boundary): the
-//! host recognition, the outcome decision, and the user-facing copy live here so the Linux
+//! host recognition and the user-facing copy live here so the Linux
 //! shell (and a future Windows port) only probe for the tool and render the result. The
 //! tool probe itself is impure (it scans `PATH`), so the shell injects its result as a bool
 //! — mirroring how [`crate::network_path::is_network`] takes an injected drive-type probe.
@@ -25,26 +25,6 @@ pub const YOUTUBE_RESOLVER: &str = "yt-dlp";
 /// is the privacy-embed host; `youtu.be` is the short-link host.
 const YOUTUBE_DOMAINS: &[&str] = &["youtube.com", "youtu.be", "youtube-nocookie.com"];
 
-/// What the shell should do with a URL typed into "Open URL". Pure and deterministic given
-/// the URL and whether the resolver is installed, so the outcome is unit-testable without a
-/// host probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenUrlOutcome {
-    /// Not a URL OK Player can act on (empty, a bare path, a sentence with a link in it,
-    /// `file://`, …). The shell asks for a valid stream URL.
-    Invalid,
-    /// A direct stream URL that is not YouTube (`http(s)://`, `rtsp://`, `smb://`, …). Hand
-    /// it straight to the engine, exactly as before this surface existed.
-    PlayDirect,
-    /// A YouTube URL and the resolver ([`YOUTUBE_RESOLVER`]) is available. Hand it to the
-    /// engine, whose `ytdl` hook shells out to the resolver to open the real stream.
-    PlayYouTube,
-    /// A YouTube URL but the resolver is missing. Nothing is handed to the engine; the shell
-    /// shows the missing-tooling state (see [`tooling_missing_notice`]) instead of letting a
-    /// generic engine failure stand in for it.
-    YouTubeToolingMissing,
-}
-
 /// True when `url` points at YouTube (any of [`YOUTUBE_DOMAINS`] or a subdomain of one).
 /// Recognition is by host, so `https://www.youtube.com/watch?v=…`, `https://youtu.be/…`,
 /// and `https://music.youtube.com/…` all match, while a look-alike host
@@ -58,25 +38,6 @@ pub fn is_youtube_url(url: &str) -> bool {
     YOUTUBE_DOMAINS
         .iter()
         .any(|domain| host_matches_domain(&host, domain))
-}
-
-/// Decide the outcome for a URL typed into "Open URL". `resolver_available` is whether the
-/// shell found [`YOUTUBE_RESOLVER`] on the host — the one impure input, injected so this
-/// stays pure. A non-URL is [`OpenUrlOutcome::Invalid`]; a non-YouTube stream URL is always
-/// [`OpenUrlOutcome::PlayDirect`] regardless of the resolver (existing playback is
-/// untouched); a YouTube URL resolves to play-or-missing-tooling on the probe.
-pub fn resolve_open_url(url: &str, resolver_available: bool) -> OpenUrlOutcome {
-    if !crate::media_formats::is_playable_url(Some(url)) {
-        return OpenUrlOutcome::Invalid;
-    }
-    if !is_youtube_url(url) {
-        return OpenUrlOutcome::PlayDirect;
-    }
-    if resolver_available {
-        OpenUrlOutcome::PlayYouTube
-    } else {
-        OpenUrlOutcome::YouTubeToolingMissing
-    }
 }
 
 /// The in-app explanation for a YouTube or X URL that cannot be opened because the resolver
@@ -111,8 +72,7 @@ pub fn youtube_support_preparing_hint() -> String {
 /// The host component of a URL — everything after `scheme://` up to the first `/`, `?`, or
 /// `#`, with any `user:pass@` userinfo and `:port` stripped. `None` when the text has no
 /// `://` authority or the host is empty. Deliberately tiny (no URL-crate dependency): it
-/// only needs to recover the host for domain matching, not to fully validate the URL —
-/// [`crate::media_formats::is_playable_url`] guards validity in [`resolve_open_url`].
+/// only needs to recover the host for domain matching, not to fully validate the URL.
 pub(crate) fn url_host(url: &str) -> Option<&str> {
     let (_scheme, rest) = url.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
@@ -168,65 +128,6 @@ mod tests {
         ] {
             assert!(!is_youtube_url(url), "{url}");
         }
-    }
-
-    #[test]
-    fn resolve_open_url_rejects_non_urls() {
-        // Junk, bare paths, embedded links, and `file://` are never playable — the probe
-        // does not change that.
-        for text in [
-            "",
-            "   ",
-            "movie.mkv",
-            "watch this: https://youtu.be/abc",
-            "file:///home/user/clip.mkv",
-        ] {
-            assert_eq!(
-                resolve_open_url(text, true),
-                OpenUrlOutcome::Invalid,
-                "{text}"
-            );
-            assert_eq!(
-                resolve_open_url(text, false),
-                OpenUrlOutcome::Invalid,
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_open_url_plays_non_youtube_streams_regardless_of_tooling() {
-        // Requirement: existing arbitrary stream-URL playback stays intact and never
-        // depends on the YouTube resolver being present.
-        for url in [
-            "https://example.com/video.mkv",
-            "http://host:8080/stream",
-            "smb://nas/share/movie.mkv",
-            "rtsp://host/live",
-        ] {
-            assert_eq!(
-                resolve_open_url(url, true),
-                OpenUrlOutcome::PlayDirect,
-                "{url}"
-            );
-            assert_eq!(
-                resolve_open_url(url, false),
-                OpenUrlOutcome::PlayDirect,
-                "{url}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_open_url_youtube_outcome_follows_the_tooling_probe() {
-        let url = "https://www.youtube.com/watch?v=abc123";
-        // Resolver present -> hand to the engine (its ytdl hook resolves the stream).
-        assert_eq!(resolve_open_url(url, true), OpenUrlOutcome::PlayYouTube);
-        // Resolver missing -> the deliberate missing-tooling state, not a silent hand-off.
-        assert_eq!(
-            resolve_open_url(url, false),
-            OpenUrlOutcome::YouTubeToolingMissing
-        );
     }
 
     #[test]
