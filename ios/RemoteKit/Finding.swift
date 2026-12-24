@@ -169,6 +169,8 @@ public enum PlayerRace {
                 }
             }
             try Task.checkCancellation()
+            // In the order of the addresses, not in the order in which they gave up.
+            failed.failures.sort { (endpoints.firstIndex(of: $0.endpoint) ?? 0) < (endpoints.firstIndex(of: $1.endpoint) ?? 0) }
             throw failed
         }
     }
@@ -177,15 +179,21 @@ public enum PlayerRace {
 /// Why a player with a version 2 key was not found. One address is asked once in the clear, without a signature or this
 /// phone's id, and its answer only chooses the words: anyone can give it.
 enum Explanation {
+    /// A player that is there answers at once, and the user waits.
+    static let patience: TimeInterval = 1.5
+
     static func problem(_ failed: PlayerRace.AllFailed, player: RememberedPlayer, transport: Transport) async -> RemoteProblem {
         let errors = failed.failures.map(\.error)
         if errors.contains(where: { $0 as? ConnectionFailure == .localNetworkDenied }) { return .localNetworkDenied }
-        // The address that did most: it showed another certificate, or at least it answered.
-        func rank(_ error: Error) -> Int { [.otherCertificate: 0, .notSecure: 1, .closed: 2][error as? ConnectionFailure] ?? 3 }
+        // The address that did most: it showed another certificate, or it answered, or it took the connection and kept
+        // silent, as a player from before TLS does.
+        func rank(_ error: Error) -> Int { [.otherCertificate: 0, .notSecure: 1, .closed: 2, .timedOut: 3][error as? ConnectionFailure] ?? 4 }
         let otherCertificate = errors.contains { rank($0) == 0 }
+        let gone: [ConnectionFailure] = [.refused, .unreachable, .nameNotFound]
+        if errors.allSatisfy({ ($0 as? ConnectionFailure).map(gone.contains) == true }) { return .mostTelling(errors, player: player.name) }
         guard let asked = failed.failures.min(by: { rank($0.error) < rank($1.error) })?.endpoint else { return .unreachable(player.name) }
         do {
-            let info = try await PlayerClient(endpoint: asked, transport: transport).info().info
+            let info = try await PlayerClient(endpoint: asked, transport: transport).info(timeout: patience).info
             if info.id != player.id { return .wrongPlayer }
             if otherCertificate { return .anotherDevice(player.name) }
             return info.offersSecurePairing ? .busy(player.name) : .updatePlayer(player.name)
@@ -216,7 +224,10 @@ enum PendingPairing {
             return winner
         }
         // A clock that was set back must not keep it for ever.
-        if abs(now.timeIntervalSince(pending.created)) >= life { secrets.dropPending(for: player) }
+        // Another pairing can have stored its own key while the player was asked about this one.
+        if abs(now.timeIntervalSince(pending.created)) >= life, secrets.pending(for: player)?.created == pending.created {
+            secrets.dropPending(for: player)
+        }
         return nil
     }
 

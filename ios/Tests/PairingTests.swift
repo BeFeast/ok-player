@@ -79,6 +79,54 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(player.paths.filter { $0 == "/v2/pair/finish" }.count, 1, "a wrong code sends no last step")
     }
 
+    /// Lost requests use up tries, but they say nothing about who answers.
+    func testLostRequestsAreNotCalledAnotherDevice() async {
+        let player = TestPlayer(), pairing = pairing(network([first: player]))
+        await pairing.start(clientName: "Phone")
+        player.before = { if $0.target == "/v2/pair/login" { throw ConnectionFailure.timedOut } }
+        await pairing.type("BBBBBB")
+        await pairing.type("BBBBBB")
+        XCTAssertEqual(pairing.hint, "No answer. 3 tries left.")
+        player.before = { _ in }
+        await pairing.type("BBBBBB")
+        XCTAssertEqual(pairing.hint, "Wrong code. 2 tries left.")
+        await pairing.type("BBBBBB")
+        XCTAssertEqual(pairing.hint, "Wrong code. 1 try left. Another device may be answering for this player.")
+    }
+
+    func testACodeThatRanOutDuringTheCheckIsNotOfferedAgain() async {
+        let player = TestPlayer()
+        let pairing = Pairing(expected: "p1", candidates: [first], memory: memory, secrets: secrets, transport: network([first: player]), life: 0.2)
+        await pairing.start(clientName: "Phone")
+        player.before = { _ in Thread.sleep(forTimeInterval: 0.3) }
+        await pairing.type("BBBBBB")
+        XCTAssertEqual(failure(pairing), "The code expired")
+    }
+
+    func testLeavingBeforeTheCodeIsAskedForTakesItOffThePlayer() async {
+        let player = TestPlayer(), pairing = pairing(network([first: player])), asked = Counter()
+        player.before = { if $0.target == "/v2/pair" { _ = asked.next(); Thread.sleep(forTimeInterval: 0.2) } }
+        let screen = Task { await pairing.start(clientName: "Phone") }
+        _ = await eventually { asked.value == 1 }
+        screen.cancel()
+        await pairing.cancel()
+        await screen.value
+        XCTAssertEqual(player.paths, ["/v2/pair", "/v2/pair/cancel"])
+    }
+
+    func testLeavingDuringTheCheckSendsNoLastStep() async {
+        let player = TestPlayer(), pairing = pairing(network([first: player])), asked = Counter()
+        await pairing.start(clientName: "Phone")
+        player.before = { if $0.target == "/v2/pair/login" { _ = asked.next(); Thread.sleep(forTimeInterval: 0.2) } }
+        let typing = Task { await pairing.type(player.code) }
+        _ = await eventually { asked.value == 1 }
+        await pairing.cancel()
+        await typing.value
+        XCTAssertFalse(player.paths.contains("/v2/pair/finish"))
+        XCTAssertTrue(items.values.isEmpty)
+        XCTAssertEqual(failure(pairing), "Pairing was cancelled")
+    }
+
     func testLeavingTheCodeScreenTakesTheCodeOffThePlayer() async {
         let player = TestPlayer(), pairing = pairing(network([first: player]))
         await pairing.start(clientName: "Phone")
@@ -193,6 +241,14 @@ final class PairingTests: XCTestCase {
             XCTAssertFalse((title + detail).contains("EVIL"), title + detail)
             XCTAssertFalse((title + detail).contains("24"), "a number is from the network too")
         }
+        // Also when the very first question is refused, over plain HTTP.
+        for code in ["unavailable", "EVIL CODE", "private_session", "busy"] {
+            let transport = ScriptedTransport { _, _ in json(#"{"error":{"code":"\#(code)","message":"EVIL WORDS"}}"#, status: 503) }
+            let pairing = pairing(transport)
+            await pairing.start(clientName: "Phone")
+            guard case .failed(let title, let detail) = pairing.phase else { return XCTFail("\(pairing.phase)") }
+            XCTAssertFalse((title + detail).contains("EVIL"), title + detail)
+        }
         XCTAssertEqual(Pairing.notice, "Enter the code from the player’s own screen. If it shows no code, stop.")
     }
 
@@ -226,6 +282,14 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(player.paths, ["/v2/pair", "/v2/pair/login", "/v2/pair/cancel"])
     }
 
+    func testAKeyThatWasNotReallyKeptStopsThePairingToo() async {
+        let player = TestPlayer(), pairing = pairing(network([first: player]))
+        await pairing.start(clientName: "Phone")
+        items.losesWrites = true
+        await pairing.type(player.code)
+        XCTAssertEqual(player.paths, ["/v2/pair", "/v2/pair/login", "/v2/pair/cancel"])
+    }
+
     func testALostLastReplyIsMadeUpForByAsking() async {
         let player = TestPlayer(), pairing = pairing(network([first: player]))
         player.after = { if $0.target == "/v2/pair/finish" { throw ConnectionFailure.closed } }
@@ -236,6 +300,12 @@ final class PairingTests: XCTestCase {
     }
 
     func testAfterALostReplyAndARestartNoSecondCodeIsNeeded() async {
+        for opensALink in [false, true] { await restartAfterALostReply(opensALink) }
+    }
+
+    /// The app then either goes to the code screen again or simply connects.
+    private func restartAfterALostReply(_ opensALink: Bool) async {
+        SecretKind.allCases.forEach { items.delete($0, "p1") }
         let player = TestPlayer()
         items.setToken("old", for: "p1")
         var isGone = false
@@ -254,6 +324,15 @@ final class PairingTests: XCTestCase {
         player.before = { _ in }
         player.after = { _ in }
         let paths = player.paths.count
+        if opensALink {
+            let link = connect(network([first: player]))
+            let connected = await eventually { link.phase == .connected }
+            XCTAssertTrue(connected, "\(link.phase)")
+            XCTAssertEqual(link.protection, .protected)
+            XCTAssertEqual(Array(items.values.keys), ["p1.key"])
+            link.suspend()
+            return
+        }
         let again = self.pairing(network([first: player]))
         await again.start(clientName: "Phone")
         guard case .done = again.phase else { return XCTFail("\(again.phase)") }
@@ -275,7 +354,13 @@ final class PairingTests: XCTestCase {
         try await settle(after: 90)
         XCTAssertNotNil(secrets.pending(for: "p1"), "no answer decides nothing")
         player.before = { _ in }
+        // Another pairing stores its key while the player is asked about the old one.
+        let newer = PlayerKey(key: SecretKey { $0[0] = 2 }, fingerprint: player.fingerprint, created: Date() + 50), store = secrets
+        player.before = { _ in try store.savePending(newer, for: "p1") }
         try await settle(after: 61)
+        XCTAssertEqual(secrets.pending(for: "p1")?.created.timeIntervalSince1970, newer.created.timeIntervalSince1970.rounded(.down))
+        player.before = { _ in }
+        try await settle(after: 111)
         XCTAssertNil(secrets.pending(for: "p1"))
     }
 
@@ -364,7 +449,8 @@ final class PairingTests: XCTestCase {
             XCTAssertTrue(told, "\(what): \(link.phase)")
             let advice: [String: Advice] = ["Another device answers as Desk": .init(text: "Another device answers as Desk", canPair: true),
                                             "Update OK Player on Desk": .init(text: "Update OK Player on Desk", canPair: false),
-                                            "Desk is busy": .init(text: "Desk is busy", canPair: false)]
+                                            "Desk is busy": .init(text: "Desk is busy", canPair: false),
+                                            "A different player answered": .init(text: "A different player answered", canPair: false)]
             XCTAssertEqual(link.advice, advice[problem.title], what)
             link.suspend()
             XCTAssertTrue(impostor.paths.isEmpty, what)
@@ -387,12 +473,30 @@ final class PairingTests: XCTestCase {
             ([(first, ConnectionFailure.timedOut), (second, .otherCertificate)], second, RemoteProblem.anotherDevice("Desk")),
             ([(first, .refused), (second, .notSecure)], second, .busy("Desk")),
             ([(first, .notSecure), (second, .refused)], first, .busy("Desk")),
+            // An old player keeps silent, and the overlay network is off.
+            ([(first, .unreachable), (second, .timedOut)], second, .busy("Desk")),
+            ([(first, .timedOut), (second, .timedOut)], first, .busy("Desk")),
         ] {
             let transport = ScriptedTransport { _, _ in json(infoJSON(paired: false, secure: true)) }
             let told = await Explanation.problem(.init(failures: failures.map { ($0.0, $0.1) }), player: known, transport: transport)
             XCTAssertEqual(told, problem)
             XCTAssertEqual(transport.requests.map(\.endpoint), [asked])
+            XCTAssertEqual(transport.patience, [1.5], "the user waits")
         }
+        let nobody = ScriptedTransport { _, _ in json(infoJSON(paired: false)) }
+        let away = await Explanation.problem(.init(failures: [(first, ConnectionFailure.refused), (second, .unreachable)]), player: known, transport: nobody)
+        XCTAssertEqual(away, .notListening("Desk"))
+        XCTAssertTrue(nobody.requests.isEmpty, "nothing to ask where nobody is")
+        // Ties follow the order of the addresses, not of their failures.
+        let slow = first
+        let late = ScriptedTransport(certificate: { endpoint in
+            if endpoint == slow { Thread.sleep(forTimeInterval: 0.05) }
+            throw ConnectionFailure.timedOut
+        }) { _, _ in json(infoJSON(paired: false)) }
+        do {
+            _ = try await PlayerRace.all([first, second], expected: "p1", channel: .secure(.first), transport: late)
+            XCTFail("expected a failure")
+        } catch { XCTAssertEqual((error as? PlayerRace.AllFailed)?.failures.map(\.endpoint), [first, second]) }
         let full = ScriptedTransport { _, _ in json(#"{"error":{"code":"busy","message":"EVIL WORDS"}}"#, status: 503) }
         let told = await Explanation.problem(.init(failures: [(first, ConnectionFailure.notSecure)]), player: known, transport: full)
         XCTAssertEqual(told, .busy("Desk"))
@@ -412,12 +516,39 @@ final class PairingTests: XCTestCase {
         }
     }
 
-    func testARequestIsSignedForTheCertificateOfItsConnection() async throws {
+    /// The two are equal as long as the check of the transport works. If it ever fails, the signature must not fit.
+    func testTheSignatureNamesTheConnectionsCertificateAndNotTheStoredOne() async throws {
+        struct Broken: Transport {
+            let shown: Fingerprint, sent: @Sendable (HTTPRequest) -> Void
+            func send(_ request: HTTPRequest, to endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int) async throws -> HTTPReply {
+                throw ConnectionFailure.refused
+            }
+            func sendSecurely(to endpoint: PlayerEndpoint, trust: Trust, timeout: TimeInterval, bodyLimit: Int,
+                              request: @escaping @Sendable (Fingerprint) throws -> HTTPRequest) async throws -> HTTPReply {
+                sent(try request(shown))
+                return json(stateJSON())
+            }
+        }
+        let known = try XCTUnwrap(Fingerprint(certificate: Data([1]))), shown = try XCTUnwrap(Fingerprint(certificate: Data([2])))
+        let key = SecretKey { $0[0] = 7 }, log = MemoryItems()
+        let signer = try Signer(phone: "phone", key: key, player: PlayerInfo(id: "p1", name: "", session: .init(id: "s1", now: 5)))
+        let transport = Broken(shown: shown) { try? log.write(Data(($0.authorization ?? "").utf8), .token, "header") }
+        _ = try await PlayerClient(endpoint: first, channel: .secure(.only(known)), signer: signer, transport: transport).state()
+        let header = String(decoding: log.values["header"] ?? Data(), as: UTF8.self), parts = header.split(separator: ".").map(String.init)
+        XCTAssertEqual(parts.count, 5)
+        func mac(_ fingerprint: Fingerprint) throws -> String {
+            try pairingMAC(key: key, player: "p1", fingerprint: fingerprint, session: "s1", at: XCTUnwrap(UInt64(parts[2])), nonce: parts[3],
+                           method: "GET", target: "/v1/state", body: Data())
+        }
+        XCTAssertEqual(parts[4], try mac(shown))
+        XCTAssertNotEqual(parts[4], try mac(known))
+    }
+
+    func testAPlayerWithAnotherCertificateThanItShowsIsLeft() async throws {
         let player = await paired()
         let link = connect(network([first: player]))
         let connected = await eventually { link.phase == .connected }
         XCTAssertTrue(connected)
-        // The certificate check of a broken app would let this through; the signature still would not fit.
         player.ownCertificate = Data("the real one".utf8)
         let lost = await eventually { link.phase != .connected }
         XCTAssertTrue(lost)
@@ -445,6 +576,43 @@ final class PairingTests: XCTestCase {
         XCTAssertTrue(asked, "\(link.phase)")
     }
 
+    /// One link from before the pairing to after it, with a player that is gone by then.
+    func testTheNoteEndsWithThePairingAndNotWithTheNextConnection() async throws {
+        items.setToken("secret", for: "p1")
+        let transport = ScriptedTransport { request, _ in
+            request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request), secure: true)) : json(stateJSON())
+        }
+        let link = connect(transport)
+        let connected = await eventually { link.phase == .connected }
+        XCTAssertTrue(connected)
+        XCTAssertEqual(link.advice?.canPair, true)
+        transport.change { _, _ in throw ConnectionFailure.refused }
+        let key = PlayerKey(key: SecretKey { $0[0] = 1 }, fingerprint: try XCTUnwrap(Fingerprint(certificate: Data([1]))), created: Date())
+        try secrets.savePending(key, for: "p1")
+        try secrets.confirmPending(for: "p1")
+        link.choose(try XCTUnwrap(link.player))
+        XCTAssertNil(link.advice)
+        let lost = await eventually { if case .lost = link.phase { true } else { false } }
+        XCTAssertTrue(lost)
+        XCTAssertNil(link.advice)
+        XCTAssertEqual(link.protection, .protected)
+        link.suspend()
+    }
+
+    func testAnotherChoiceDoesNotInheritTheAlarm() async {
+        await paired()
+        let impostor = TestPlayer()
+        impostor.certificate = Data("another".utf8)
+        let link = connect(network([first: impostor]))
+        let alarmed = await eventually { link.phase == .lost(.anotherDevice("Desk")) }
+        XCTAssertTrue(alarmed)
+        items.setToken("secret", for: "tv")
+        link.choose(RememberedPlayer(id: "tv", name: "TV", addresses: [PlayerAddress(host: "192.0.2.99", port: 1)]))
+        XCTAssertEqual(link.phase, .connecting)
+        XCTAssertEqual(link.advice, Advice(text: "Not protected", canPair: false))
+        link.suspend()
+    }
+
     /// Decision 3.
     func testAVersionOneTokenKeepsWorkingWithANote() async {
         items.setToken("secret", for: "p1")
@@ -463,6 +631,11 @@ final class PairingTests: XCTestCase {
             let lost = await eventually { link.phase == .lost(.unreachable("Desk")) }
             XCTAssertTrue(lost)
             XCTAssertNotNil(link.advice, "it stays while the player is away")
+            // The hint is not remembered.
+            transport.change { request, _ in request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request))) : json(stateJSON()) }
+            let back = await eventually { link.phase == .connected }
+            XCTAssertTrue(back)
+            XCTAssertEqual(link.protection, .open(canPair: false))
             XCTAssertTrue(transport.secured.isEmpty)
             link.suspend()
         }

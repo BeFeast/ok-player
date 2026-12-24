@@ -56,21 +56,28 @@ final class CheckPlayerTests: XCTestCase {
             throw ConnectionFailure.timedOut
         }
 
+        /// A moment in the reports: how many there were, and the last connection that the settings before it met.
+        struct Mark { var events = 0, connections = 0 }
+
         /// Everything reported after the returned mark met the new settings.
-        @discardableResult func tell(_ command: [String: Any]) throws -> Int {
+        @discardableResult func tell(_ command: [String: Any]) throws -> Mark {
             let start = count
             try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: command) + Data("\n".utf8))
-            _ = try wait("done", from: start)
-            return count
+            let done = try wait("done", from: start)
+            return Mark(events: count, connections: done["connections"] as? Int ?? 0)
         }
-        @discardableResult func set(_ settings: [String: Any]) throws -> Int { try tell(["set": settings]) }
+        @discardableResult func set(_ settings: [String: Any]) throws -> Mark { try tell(["set": settings]) }
+        /// A reply can overtake the report of its request. The answer to a command cannot.
+        private func catchUp() { _ = try? set([:]) }
 
         var endpoint: PlayerEndpoint { .address(host: "127.0.0.1", port: port) }
-        var code: String { all("screen").compactMap { $0["code"] as? String }.last ?? "" }
-        func targets(from start: Int = 0) -> [String] { all("request", from: start).compactMap { $0["target"] as? String } }
+        var code: String { catchUp(); return all("screen").compactMap { $0["code"] as? String }.last ?? "" }
+        func targets() -> [String] { catchUp(); return all("request").compactMap { $0["target"] as? String } }
         /// Bytes that arrived inside TLS, over all connections that are done.
-        func secureBytes(from start: Int = 0) -> Int {
-            all("connection", from: start).filter { $0["tls"] as? Bool == true }.reduce(0) { $0 + ($1["bytes"] as? Int ?? 0) }
+        func secureBytes(from mark: Mark = Mark()) -> Int {
+            catchUp()
+            return all("connection").filter { $0["tls"] as? Bool == true && ($0["number"] as? Int ?? 0) > mark.connections }
+                .reduce(0) { $0 + ($1["bytes"] as? Int ?? 0) }
         }
     }
 
@@ -162,7 +169,7 @@ final class CheckPlayerTests: XCTestCase {
             await reaches(link, .lost(problem), what)
             link.suspend()
             XCTAssertEqual(player.secureBytes(from: mark), 0, what)
-            for request in player.all("request", from: mark) {
+            for request in player.all("request", from: mark.events) {
                 XCTAssertEqual(request["target"] as? String, "/v1/info", what)
                 XCTAssertEqual(request["signature"] as? String, "none", what)
             }

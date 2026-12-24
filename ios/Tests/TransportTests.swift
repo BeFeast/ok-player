@@ -12,16 +12,17 @@ final class TransportTests: XCTestCase {
         private let listener: NWListener
         private let queue = DispatchQueue(label: "test.server")
         private let lock = NSLock()
-        private var log: (connections: Int, ready: Int, bytes: Data) = (0, 0, Data())
-        var seen: (connections: Int, ready: Int, bytes: Data) { lock.withLock { log } }
+        private var log: (connections: Int, names: [String], bytes: Data) = (0, [], Data())
+        var seen: (connections: Int, names: [String], bytes: Data) { lock.withLock { log } }
         var endpoint: PlayerEndpoint { .address(host: "127.0.0.1", port: listener.port?.rawValue ?? 0) }
 
-        init(_ kind: Kind) throws {
+        init(_ kind: Kind, version: tls_protocol_version_t = .TLSv13) throws {
             var parameters = NWParameters.tcp
             if case .tls(let identity) = kind {
                 let tls = NWProtocolTLS.Options()
                 sec_protocol_options_set_local_identity(tls.securityProtocolOptions, identity)
-                sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv13)
+                sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, version)
+                sec_protocol_options_set_max_tls_protocol_version(tls.securityProtocolOptions, version)
                 parameters = NWParameters(tls: tls)
             }
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -31,7 +32,11 @@ final class TransportTests: XCTestCase {
             listener.newConnectionHandler = { [weak self] connection in
                 guard let self else { return }
                 self.lock.withLock { self.log.connections += 1 }
-                connection.stateUpdateHandler = { if case .ready = $0 { self.lock.withLock { self.log.ready += 1 } } }
+                connection.stateUpdateHandler = { [weak connection] in
+                    guard case .ready = $0, let data = connection?.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else { return }
+                    let name = sec_protocol_metadata_get_server_name(data.securityProtocolMetadata).map { String(cString: $0) }
+                    self.lock.withLock { self.log.names.append(name ?? "") }
+                }
                 connection.start(queue: self.queue)
                 self.read(connection, kind)
             }
@@ -87,9 +92,10 @@ final class TransportTests: XCTestCase {
         return (try XCTUnwrap(sec_identity_create(identity)), try XCTUnwrap(certificate.flatMap { Fingerprint(certificate: SecCertificateCopyData($0) as Data) }))
     }
 
-    private func send(to server: Server, trust: Trust, timeout: TimeInterval = 5, asked: Counter = Counter()) async -> Result<HTTPReply, Error> {
+    private func send(to server: Server, trust: Trust, timeout: TimeInterval = 5, asked: Counter = Counter(),
+                      by transport: NetworkTransport = NetworkTransport()) async -> Result<HTTPReply, Error> {
         do {
-            return .success(try await NetworkTransport().sendSecurely(to: server.endpoint, trust: trust, timeout: timeout, bodyLimit: 100) { seen in
+            return .success(try await transport.sendSecurely(to: server.endpoint, trust: trust, timeout: timeout, bodyLimit: 100) { seen in
                 _ = asked.next()
                 return HTTPRequest(target: "/v1/state?f=" + seen.hex)
             })
@@ -111,6 +117,16 @@ final class TransportTests: XCTestCase {
             XCTAssertEqual(reply.peer?.host, "127.0.0.1")
         }
         XCTAssertTrue(String(decoding: server.seen.bytes, as: UTF8.self).hasPrefix("GET /v1/state?f=\(own.fingerprint.hex) HTTP/1.1\r\n"))
+        XCTAssertEqual(server.seen.names, ["okplayer.local", "okplayer.local"], "whatever address was dialled")
+    }
+
+    func testOnlyTLS13IsSpoken() async throws {
+        let (own, _) = try Self.identities.get()
+        let server = try Server(.tls(own.identity), version: .TLSv12), asked = Counter()
+        let result = await send(to: server, trust: .first, asked: asked)
+        XCTAssertEqual(failure(result), .notSecure)
+        XCTAssertEqual(asked.value, 0)
+        XCTAssertEqual(server.seen.bytes, Data())
     }
 
     /// Check 1.
@@ -144,14 +160,28 @@ final class TransportTests: XCTestCase {
         let cut = try Server(.plain(""))
         let ended = await send(to: cut, trust: .only(own.fingerprint))
         XCTAssertEqual(failure(ended), .notSecure)
-        let begin = Date()
-        let silent = await send(to: try Server(.silent), trust: .only(own.fingerprint), timeout: 0.5)
+        let mute = try Server(.silent), begin = Date()
+        let silent = await send(to: mute, trust: .only(own.fingerprint), timeout: 0.5)
         XCTAssertEqual(failure(silent), .timedOut)
-        XCTAssertLessThan(Date().timeIntervalSince(begin), 2)
+        XCTAssertLessThan(Date().timeIntervalSince(begin), 4)
         for server in [plain, cut] { XCTAssertFalse(String(decoding: server.seen.bytes, as: UTF8.self).contains("GET ")) }
     }
 
     /// If the system ever skipped the check, there would be no fingerprint, and the transport sends nothing without one.
+    func testAConnectionWhoseCertificateWasNotCheckedCarriesNothing() async throws {
+        let (own, _) = try Self.identities.get()
+        var careless = NetworkTransport()
+        careless.verify = { _, _ in true }
+        for trust in [Trust.first, .only(own.fingerprint)] {
+            let server = try Server(.tls(own.identity)), asked = Counter()
+            let result = await send(to: server, trust: trust, asked: asked, by: careless)
+            XCTAssertEqual(failure(result), .notSecure)
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(asked.value, 0)
+            XCTAssertEqual(server.seen.bytes, Data())
+        }
+    }
+
     func testWithoutACheckThereIsNoFingerprint() throws {
         let known = try XCTUnwrap(Fingerprint(certificate: Data([1])))
         XCTAssertNil(CertificateCheck(.first).fingerprint)

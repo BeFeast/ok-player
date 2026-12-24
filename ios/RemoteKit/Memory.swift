@@ -175,7 +175,11 @@ public final class PlayerSecrets {
     func key(for player: String) -> PlayerKey? { items.read(.key, player).flatMap(PlayerKey.init(stored:)) }
     func pending(for player: String) -> PlayerKey? { items.read(.pending, player).flatMap(PlayerKey.init(stored:)) }
 
-    func savePending(_ key: PlayerKey, for player: String) throws { try write(key, .pending, player) }
+    /// Read back, because the last step of a pairing depends on it.
+    func savePending(_ key: PlayerKey, for player: String) throws {
+        try write(key, .pending, player)
+        guard pending(for: player) != nil else { throw SecretStorageFailure(status: errSecItemNotFound) }
+    }
 
     /// The player has confirmed the key. Only now does the older secret go.
     func confirmPending(for player: String) throws {

@@ -90,6 +90,8 @@ public final class PlayerLink {
             switch problem {
             case .anotherDevice: return Advice(text: problem.title, canPair: true)
             case .updatePlayer, .busy: return Advice(text: problem.title, canPair: false)
+            // Over an open link the note about that comes first.
+            case .wrongPlayer where protection == .protected: return Advice(text: problem.title, canPair: false)
             default: break
             }
         default: break
@@ -116,13 +118,16 @@ public final class PlayerLink {
             lostAt = nil
             notice = nil
         }
-        if player?.id != self.player?.id || protection == nil {
-            switch player.flatMap({ secrets.credential(for: $0.id) }) {
-            case .token?: protection = .open(canPair: nil)
-            case .key?: protection = .protected
-            case nil: protection = nil
-            }
+        // Read every time: a pairing may have replaced the token since.
+        switch player.flatMap({ secrets.credential(for: $0.id) }) {
+        case .key?: protection = .protected
+        case .token?:
+            if case .open? = protection, player?.id == self.player?.id { break }
+            protection = .open(canPair: nil)
+        case nil: protection = nil
         }
+        // What was wrong with the last choice says nothing about this one.
+        if case .lost = phase { phase = .connecting }
         memory.chosenID = player?.id
         self.player = player
         resume()
@@ -190,6 +195,7 @@ public final class PlayerLink {
         let endpoints = endpoints(for: player)
         _ = try await PendingPairing.settle(player.id, at: endpoints, secrets: secrets, phone: memory.clientID, transport: transport)
         guard let credential = secrets.credential(for: player.id) else { throw RemoteProblem.pairAgain(player.name) }
+        if case .key = credential { protection = .protected }
         let client: PlayerClient
         do {
             client = try await PlayerClient.paired(with: player, at: endpoints, credential: credential, phone: memory.clientID, transport: transport)
@@ -205,7 +211,7 @@ public final class PlayerLink {
         memory.save(updated)
         self.player = updated
         self.info = info
-        if case .token = credential { protection = .open(canPair: info.offersSecurePairing) } else { protection = .protected }
+        if case .token = credential { protection = .open(canPair: info.offersSecurePairing) }
         self.client = client
         clock = PlaybackClock(state: state, receivedAt: Date())
         lostAt = nil

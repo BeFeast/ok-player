@@ -109,16 +109,20 @@ public protocol Transport: Sendable {
 /// HTTP over NWConnection. App Transport Security blocks cleartext URLSession
 /// requests to 100.64.0.0/10, and has no place for a player's own certificate.
 public struct NetworkTransport: Transport {
+    /// Answers for the certificate of a connection. Only a test puts something else here.
+    var verify: @Sendable (CertificateCheck, Data?) -> Bool = { $0.answer(certificate: $1) }
+
     public init() {}
 
     public func send(_ request: HTTPRequest, to endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int) async throws -> HTTPReply {
         let bytes = try request.encoded()
-        return try await Exchange(check: nil, endpoint: endpoint, timeout: timeout, bodyLimit: bodyLimit) { _ in bytes }.run()
+        return try await Exchange(tls: nil, endpoint: endpoint, timeout: timeout, bodyLimit: bodyLimit) { _ in bytes }.run()
     }
 
     public func sendSecurely(to endpoint: PlayerEndpoint, trust: Trust, timeout: TimeInterval, bodyLimit: Int,
                              request: @escaping @Sendable (Fingerprint) throws -> HTTPRequest) async throws -> HTTPReply {
-        try await Exchange(check: CertificateCheck(trust), endpoint: endpoint, timeout: timeout, bodyLimit: bodyLimit) { seen in
+        let check = CertificateCheck(trust)
+        return try await Exchange(tls: (check, Self.tls(check, verify: verify)), endpoint: endpoint, timeout: timeout, bodyLimit: bodyLimit) { seen in
             guard let seen else { throw ConnectionFailure.notSecure }
             return try request(seen).encoded()
         }.run()
@@ -126,7 +130,7 @@ public struct NetworkTransport: Transport {
 
     /// TLS 1.3 only. Without tickets and resumption every connection shows its certificate. The name, the dates and
     /// the issuer do not count: the certificate is the player's own, and the phone's clock may be wrong.
-    static func tls(_ check: CertificateCheck) -> NWProtocolTLS.Options {
+    private static func tls(_ check: CertificateCheck, verify: @escaping @Sendable (CertificateCheck, Data?) -> Bool) -> NWProtocolTLS.Options {
         let tls = NWProtocolTLS.Options(), options = tls.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(options, .TLSv13)
         sec_protocol_options_set_max_tls_protocol_version(options, .TLSv13)
@@ -135,7 +139,7 @@ public struct NetworkTransport: Transport {
         sec_protocol_options_set_tls_tickets_enabled(options, false)
         sec_protocol_options_set_verify_block(options, { _, presented, complete in
             let chain = SecTrustCopyCertificateChain(sec_trust_copy_ref(presented).takeRetainedValue()) as? [SecCertificate]
-            complete(check.answer(certificate: chain?.first.map { SecCertificateCopyData($0) as Data }))
+            complete(verify(check, chain?.first.map { SecCertificateCopyData($0) as Data }))
         }, DispatchQueue(label: "okplayer.remote.certificate"))
         return tls
     }
@@ -154,13 +158,13 @@ private final class Exchange: @unchecked Sendable {
     private var finished = false
     private var sent = false
 
-    init(check: CertificateCheck?, endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int,
+    init(tls: (check: CertificateCheck, options: NWProtocolTLS.Options)?, endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int,
          bytes: @escaping @Sendable (Fingerprint?) throws -> Data) {
-        self.check = check
+        check = tls?.check
         self.bytes = bytes
         self.timeout = timeout
         parser = ResponseParser(bodyLimit: bodyLimit)
-        let parameters = check.map { NWParameters(tls: NetworkTransport.tls($0)) } ?? .tcp
+        let parameters = tls.map { NWParameters(tls: $0.options) } ?? .tcp
         // The player listens on IPv4 only.
         (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
         connection = NWConnection(to: endpoint.network, using: parameters)

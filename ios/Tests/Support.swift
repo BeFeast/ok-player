@@ -8,6 +8,8 @@ final class ScriptedTransport: Transport, @unchecked Sendable {
     private let lock = NSLock()
     private var log: [(request: HTTPRequest, endpoint: PlayerEndpoint)] = []
     private var answer: Answer
+    /// The time limits of the requests over plain HTTP.
+    private(set) var patience: [TimeInterval] = []
     private var secureLog: [(request: HTTPRequest, endpoint: PlayerEndpoint)] = []
     /// The certificate at an address. It throws where nothing opens TLS.
     private let certificate: @Sendable (PlayerEndpoint) throws -> Data
@@ -27,7 +29,7 @@ final class ScriptedTransport: Transport, @unchecked Sendable {
     func change(_ answer: @escaping Answer) { lock.withLock { self.answer = answer } }
 
     func send(_ request: HTTPRequest, to endpoint: PlayerEndpoint, timeout: TimeInterval, bodyLimit: Int) async throws -> HTTPReply {
-        let answer = lock.withLock { log.append((request, endpoint)); return self.answer }
+        let answer = lock.withLock { log.append((request, endpoint)); patience.append(timeout); return self.answer }
         return try await answer(request, endpoint)
     }
 
@@ -39,6 +41,8 @@ final class ScriptedTransport: Transport, @unchecked Sendable {
         let request = try request(seen)
         lock.withLock { secureLog.append((request, endpoint)) }
         var reply = try await secure(request, endpoint)
+        // A real connection is cut when nobody waits for it any more.
+        try Task.checkCancellation()
         reply.fingerprint = seen
         return reply
     }
@@ -48,13 +52,15 @@ final class ScriptedTransport: Transport, @unchecked Sendable {
 final class MemoryItems: SecretItems {
     private(set) var values: [String: Data] = [:]
     var refusesWrites = false
+    /// Takes a write and keeps nothing.
+    var losesWrites = false
 
     init(tokens: [String: String] = [:]) { for (player, token) in tokens { values[player] = Data(token.utf8) } }
 
     func read(_ kind: SecretKind, _ player: String) -> Data? { values[player + kind.rawValue] }
     func write(_ data: Data, _ kind: SecretKind, _ player: String) throws {
         if refusesWrites { throw SecretStorageFailure(status: -1) }
-        values[player + kind.rawValue] = Data(data)
+        if !losesWrites { values[player + kind.rawValue] = Data(data) }
     }
     func delete(_ kind: SecretKind, _ player: String) { values[player + kind.rawValue] = nil }
 }

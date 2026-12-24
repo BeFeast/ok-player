@@ -18,7 +18,7 @@ public final class Pairing {
     public static let notice = "Enter the code from the player’s own screen. If it shows no code, stop."
     static let tries = 5
     /// The code's life by this phone's own clock.
-    static let life: TimeInterval = 60
+    private let life: TimeInterval
     private static let doubt = "Another device may be answering for this player."
 
     public private(set) var phase = Phase.starting
@@ -41,10 +41,13 @@ public final class Pairing {
     @ObservationIgnored private let transport: Transport
     @ObservationIgnored private var started: Started?
     @ObservationIgnored private var used = 0
+    /// Codes that were answered with something that does not fit. A lost connection is none of them.
+    @ObservationIgnored private var misfits = 0
 
     /// `expected` is nil for a typed address, where the id is only known after the first reply.
     public init(expected: String?, candidates: [PlayerEndpoint], typed: PlayerAddress? = nil,
-                memory: PlayerMemory, secrets: PlayerSecrets, transport: Transport = NetworkTransport()) {
+                memory: PlayerMemory, secrets: PlayerSecrets, transport: Transport = NetworkTransport(), life: TimeInterval = 60) {
+        self.life = life
         self.expected = expected
         self.candidates = candidates
         self.typed = typed
@@ -58,6 +61,7 @@ public final class Pairing {
         hint = nil
         code = ""
         used = 0
+        misfits = 0
         started = nil
         do {
             // Only a hint which address to use and whether the player knows version 2.
@@ -65,10 +69,16 @@ public final class Pairing {
             if let paired = try await alreadyPaired(found) { phase = .done(paired); return }
             guard found.info.offersSecurePairing else { throw RemoteProblem.updatePlayer("the player") }
             let first = PlayerClient(endpoint: found.endpoint, channel: .secure(.first), transport: transport)
-            let step = try await first.startPairing(clientID: memory.clientID, clientName: clientName)
+            // Not cut off when the user leaves: the player would go on showing a code that nobody can take away.
+            let phone = memory.clientID
+            let step = try await Task { try await first.startPairing(clientID: phone, clientName: clientName) }.value
             let offer = try JSONDecoder().decode(PairingOffer.self, from: step.response)
             // From here on only the certificate of the first connection.
             let client = PlayerClient(endpoint: found.endpoint, channel: .secure(.only(step.fingerprint)), transport: transport)
+            if Task.isCancelled {
+                await Task { try? await client.cancelPairing(offer.pairing_id) }.value
+                throw CancellationError()
+            }
             guard offer.player.id == found.info.id else {
                 try? await client.cancelPairing(offer.pairing_id)
                 throw RemoteProblem.wrongPlayer
@@ -76,7 +86,7 @@ public final class Pairing {
             started = Started(client: client, id: offer.pairing_id,
                               exchange: PairingExchange(clientID: memory.clientID, playerID: offer.player.id, fingerprint: step.fingerprint,
                                                         request: step.request, response: step.response))
-            phase = .enterCode(expires: Date().addingTimeInterval(Self.life))
+            phase = .enterCode(expires: Date().addingTimeInterval(life))
         } catch { end(error) }
     }
 
@@ -97,8 +107,10 @@ public final class Pairing {
             // The player knows the code and saw what this phone saw.
             try await finish(started, ke3, PlayerKey(key: key, fingerprint: started.exchange.fingerprint, created: Date()))
         } catch is PairingFailure {
+            misfits += 1
             await again(started, expires, "Wrong code.")
         } catch HTTPError.malformed {
+            misfits += 1
             await again(started, expires, "Wrong code.")
         } catch let failure as ConnectionFailure where failure != .otherCertificate {
             await again(started, expires, "No answer.")
@@ -114,12 +126,15 @@ public final class Pairing {
     private func again(_ started: Started, _ expires: Date, _ what: String) async {
         guard case .checking = phase else { return }
         code = ""
-        let left = Self.tries - used
-        if left > 0 {
-            hint = "\(what) \(left) \(left == 1 ? "try" : "tries") left." + (used > 1 ? " \(Self.doubt)" : "")
+        let left = Self.tries - used, doubt = misfits > 1 ? " \(Self.doubt)" : ""
+        if left > 0, expires <= Date() {
+            // The countdown reached its end while the code was being checked.
+            phase = Self.expired
+        } else if left > 0 {
+            hint = "\(what) \(left) \(left == 1 ? "try" : "tries") left.\(doubt)"
             phase = .enterCode(expires: expires)
         } else {
-            phase = .failed(title: "The code no longer works", detail: "Ask the player for a new one. \(Self.doubt)")
+            phase = .failed(title: "The code no longer works", detail: "Ask the player for a new one.\(doubt)")
             try? await started.client.cancelPairing(started.id)
         }
     }
@@ -165,8 +180,10 @@ public final class Pairing {
     }
 
     public func expire() {
-        if case .enterCode = phase { phase = .failed(title: "The code expired", detail: "Ask the player for a new one.") }
+        if case .enterCode = phase { phase = Self.expired }
     }
+
+    private static let expired = Phase.failed(title: "The code expired", detail: "Ask the player for a new one.")
 
     /// A player this phone still knows needs no new code. A version 2 key is tried only with its own certificate; a
     /// version 1 token only where the player offers nothing better. A new certificate therefore leads to a new code.

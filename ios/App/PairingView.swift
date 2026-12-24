@@ -40,22 +40,27 @@ struct PairingView: View {
     }
 
     private func entry(_ expires: Date) -> some View {
-        VStack(spacing: 20) {
-            Text("Enter the code").font(.title2.bold()).foregroundStyle(Color(.text))
-            Text(Pairing.notice).foregroundStyle(Color(.textMuted))
-            letters
-            if let hint = pairing.hint { Text(hint).foregroundStyle(Color(.danger)).accessibilityIdentifier("hint") }
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let left = max(0, Int(expires.timeIntervalSince(context.date).rounded(.up)))
-                Text("The code works for \(left) s").font(.footnote).monospacedDigit().foregroundStyle(Color(.textMuted))
-                    .onChange(of: left) { if left == 0 { pairing.expire() } }
+        // It scrolls: with large text the warning must not be cut off above the keyboard.
+        ScrollView {
+            VStack(spacing: 20) {
+                Text("Enter the code").font(.title2.bold()).foregroundStyle(Color(.text))
+                Text(Pairing.notice).foregroundStyle(Color(.textMuted))
+                letters
+                if let hint = pairing.hint { Text(hint).foregroundStyle(Color(.danger)).accessibilityIdentifier("hint") }
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let left = max(0, Int(expires.timeIntervalSince(context.date).rounded(.up)))
+                    Text("The code works for \(left) s").font(.footnote).monospacedDigit().foregroundStyle(Color(.textMuted))
+                        .onChange(of: left) { if left == 0 { pairing.expire() } }
+                }
             }
-            Spacer()
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 40)
+            .frame(maxWidth: .infinity)
         }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 24)
-        .padding(.top, 40)
-        .frame(maxWidth: .infinity)
+        .onChange(of: pairing.hint) { _, hint in
+            if let hint { AccessibilityNotification.Announcement(hint).post() }
+        }
     }
 
     private var letters: some View {
@@ -88,6 +93,7 @@ struct PairingView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .accessibilityLabel("Six letters")
+                .accessibilityHint(Pairing.notice)
                 .accessibilityIdentifier("code")
         }
         .onChange(of: text) { _, typed in
