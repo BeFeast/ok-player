@@ -28,6 +28,7 @@ private final class MemoryVault: TVRemoteStore {
 final class RemoteTests: XCTestCase {
     private var actions: [String] = []
     private var plays: [[String: Any]] = []
+    private var refusals = 0
     private var rows: [String: TVRow] = [
         "film": TVRow(id: "film", title: "Last Local", kind: "Movie", year: 2025),
         "episode": TVRow(id: "episode", title: "Arrival", kind: "Episode", series: "Space", season: 1, episode: 3),
@@ -46,6 +47,10 @@ final class RemoteTests: XCTestCase {
                 return TVReply(items: [row])
             case "tvplay":
                 plays.append(request)
+                if refusals > 0 {
+                    refusals -= 1
+                    return TVReply(error: "Jellyfin does not answer.")
+                }
                 return TVReply(stream: "http://127.0.0.1:4810/test/master.m3u8", copied: request["safe"] as? Bool == false)
             case "tvtimes": return TVReply(times: TVServerTimes(master: 12, playlist: 30, init: 5, segment: 700))
             default: return TVReply()
@@ -157,6 +162,87 @@ final class RemoteTests: XCTestCase {
 
         _ = await choose(session, "episode")
         XCTAssertEqual(session.place, 0, "another video has its own place")
+    }
+
+    func testAFilmComesBackFromSleepAtItsPlaceAndPaused() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film", from: 1500)
+        XCTAssertFalse(session.holds, "a choice plays")
+        let shown = try XCTUnwrap(session.presentation)
+        _ = await session.stream(shown)
+        let player = FakeTransport()
+        session.attach(player, for: shown)
+        session.reached(.picture, shown)
+        player.position = 2400
+        session.setAsleep(true)
+        // What the screen does then.
+        session.attach(nil, for: shown)
+        session.releaseStream(shown)
+        let early = await session.stream(shown)
+        XCTAssertNil(early, "nothing opens in the background")
+        XCTAssertEqual(session.presentation?.id, shown.id)
+
+        session.setAsleep(false)
+        XCTAssertTrue(session.holds)
+        // The network needs a moment.
+        session.retryPause = .zero
+        refusals = 3
+        let url = await session.stream(shown)
+        XCTAssertNotNil(url)
+        XCTAssertEqual(plays.count, 5)
+        XCTAssertEqual(plays.last?["start"] as? Double, 2400)
+        XCTAssertEqual(session.remoteState().item, "film", "the phone still sees it")
+        // Play in the phone ends that, also for a retry with the encoded stream.
+        session.attach(FakeTransport(), for: shown)
+        XCTAssertTrue(session.run(.play))
+        XCTAssertFalse(session.holds)
+
+        // Without sleep a refusal is told at once.
+        session.releaseStream(shown)
+        refusals = 1
+        let refused = await session.stream(shown)
+        XCTAssertNil(refused)
+        XCTAssertEqual(session.playback.phase, .failed)
+    }
+
+    func testStopANewChoiceAndSignOutForgetTheFilmOfBeforeSleep() async throws {
+        let session = await makeSession()
+        func sleep() async {
+            _ = await choose(session, "film", from: 1500)
+            session.setAsleep(true)
+            session.setAsleep(false)
+            XCTAssertTrue(session.holds)
+        }
+        await sleep()
+        XCTAssertTrue(session.run(.stop))
+        XCTAssertNil(session.presentation)
+        await sleep()
+        _ = await choose(session, "episode")
+        XCTAssertEqual(session.place, 0)
+        XCTAssertFalse(session.holds, "a new choice plays")
+        await sleep()
+        session.setAsleep(true)
+        _ = await choose(session, "episode")
+        XCTAssertTrue(session.holds, "but not if it arrives while the app leaves the screen")
+        await session.signOut()
+        session.setAsleep(false)
+        XCTAssertNil(session.presentation)
+    }
+
+    func testTimeAsleepIsNotWaiting() {
+        var waited = TVWaiting()
+        var now = ContinuousClock.now
+        waited.observe(true, at: now)
+        for _ in 0..<40 {
+            now += .milliseconds(250)
+            waited.observe(true, at: now)
+        }
+        XCTAssertEqual(waited.time, .seconds(10))
+        now += .seconds(8 * 3600)
+        waited.observe(true, at: now)
+        XCTAssertEqual(waited.time, .seconds(11))
+        waited.observe(false, at: now)
+        XCTAssertEqual(waited.time, .zero)
     }
 
     func testTheReceiptGetsTheTimeOfEachStageAndNothingElse() async throws {

@@ -79,3 +79,16 @@ struct TVVideoProgress {
         if delta > 0, delta < 1 { seconds += delta }
     }
 }
+
+/// How long a video has kept the viewer waiting. No clock leaves out the time in which only
+/// this app was suspended, so a gap between two looks counts as at most one second.
+struct TVWaiting {
+    private var last: ContinuousClock.Instant?
+    private(set) var time = Duration.zero
+
+    mutating func observe(_ waiting: Bool, at now: ContinuousClock.Instant = .now) {
+        defer { last = now }
+        guard waiting else { time = .zero; return }
+        if let last { time += min(last.duration(to: now), .seconds(1)) }
+    }
+}
