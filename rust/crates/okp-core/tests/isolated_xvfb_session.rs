@@ -35,61 +35,138 @@ fn independent_xvfb_processes_are_reaped_before_the_next_session() {
 }
 
 #[test]
-fn main_window_fit_session_has_one_multiscreen_manager_and_two_supervisors() {
-    let script = include_str!("../../../../scripts/smoke-linux-main-window.sh");
+fn main_window_sessions_are_private_and_start_no_player_over_a_held_name() {
+    let idle = run_smoke(
+        "smoke-linux-main-window.sh",
+        "session-only",
+        &[("OKP_MAIN_WINDOW_IDLE_ONLY", "1")],
+    );
+    idle.assert_session("1280x900x24 -nolisten tcp -noreset", &[":7.0"]);
+
+    let fit = |fault| {
+        let env = [("OKP_MAIN_WINDOW_FIT_ONLY", "1"), ("CC", "cc")];
+        run_smoke("smoke-linux-main-window.sh", fault, &env)
+    };
+    let screens = "1280x900x24 -screen 1 1024x768x24 -nolisten tcp -noreset";
+    let held = fit("names-held");
+    assert_ne!(held.status, Some(0));
+    held.assert_session(screens, &[":7.0"]);
+    assert!(held.calls("player").is_empty());
+    let out = held.root.path().join("out");
     assert_eq!(
-        script.matches("xfwm4 --sm-client-disable").count(),
-        2,
-        "the script needs one Xfwm for idle smoke and one for the fit session"
+        held.calls("dbus-names"),
+        [format!(
+            "cache={0}/fit-cache runtime={0}/fit-runtime com.befeast.okplayer \
+             org.mpris.MediaPlayer2.okplayer org.a11y.Bus org.a11y.atspi.Registry",
+            out.display()
+        )]
     );
-    assert!(script.contains("wait_for_window_manager \"$PRIMARY_DISPLAY\" primary"));
-    assert!(script.contains("wait_for_window_manager \"$SECONDARY_DISPLAY\" secondary"));
-    assert!(script.contains("run-linux-isolated-xvfb-session.sh"));
-    assert!(script.contains("run-linux-isolated-dbus-session.sh"));
+    let evidence = held.read("fit-evidence.txt");
+    assert!(evidence.contains("xdg_runtime_mode=700\naccessibility_disabled=true\n"));
+    let ready = held.read("fit-lifecycle.log");
+    assert!(ready.contains("display=:7.0 label=primary"), "{ready}");
+    assert!(ready.contains("display=:7.1 label=secondary"), "{ready}");
+    let compiler = held.calls("cc").join("\n");
     assert!(
-        script
-            .contains("__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+        compiler.starts_with("-Wall -Wextra -Werror ")
+            && compiler.contains("/scripts/send-x11-close-request.c -o ")
+            && compiler.ends_with(" -lX11"),
+        "{compiler}"
     );
-    assert!(!script.contains("-extension GLX"));
-    assert!(script.contains("XDG_CACHE_HOME=\"$OUT_DIR/fit-cache\""));
-    assert!(script.contains("XDG_RUNTIME_DIR=\"$OUT_DIR/fit-runtime\""));
-    assert!(script.contains("xdg_runtime_mode=%s\\naccessibility_disabled=true"));
-    assert!(script.contains("org.a11y.Bus"));
-    assert!(script.contains("org.a11y.atspi.Registry"));
-    assert!(script.contains("assert_logged_fit_containment"));
-    assert!(script.contains("logged_monitor_workarea_containment=pass"));
 
-    let close = script
-        .split_once("close_app() {")
-        .and_then(|(_, tail)| tail.split_once("\n}\n\nquit_app()"))
-        .map(|(body, _)| body)
-        .expect("main-window close helper");
-    assert!(close.contains("route=ewmh-close-window"));
-    assert!(close.contains("\"$X11_CLOSE_REQUEST\" \"$window_id\""));
-    assert!(close.contains("result=already-gone"));
-    assert!(close.contains("\"$X11_CLOSE_REQUEST\" --probe \"$window_id\""));
-    assert!(close.contains("close_status == 3"));
-    assert!(close.contains("probe_status == 3"));
-    assert!(!close.contains("xdotool getwindowgeometry"));
-    assert!(!close.contains("xdotool key"));
-    assert!(!close.contains("xdotool click"));
-    assert!(!close.contains("xdotool windowclose"));
+    let one_screen = fit("wm-primary-only");
+    assert_ne!(one_screen.status, Some(0));
+    assert!(one_screen.calls("dbus-names").is_empty());
+}
 
-    assert!(script.contains("scripts/send-x11-close-request.c"));
-    assert!(script.contains("pkg-config --cflags --libs x11"));
-    assert!(script.contains("\"$CC_BIN\" -Wall -Wextra -Werror \"$X11_CLOSE_REQUEST_SOURCE\""));
+#[test]
+fn fitted_window_must_stay_inside_its_workarea_and_monitor() {
+    let script = include_str!("../../../../scripts/smoke-linux-main-window.sh");
+    let end = "\nwait_for_log() {";
+    let helpers = shell_section(script, "fit_log_rect() {", end, "containment");
+    for (workarea, window, contained) in [
+        ("1024x700+1280,0", "960x540+1300,20", true),
+        ("1024x700+1280,0", "960x540+1200,20", false),
+        ("1024x700+1280,0", "960x540+1300,200", false),
+        ("1024x700+1280,0", "960x540+1400,20", false),
+        ("1024x800+1280,0", "960x540+1300,20", false),
+    ] {
+        let probe = format!(
+            "rg() {{ grep -E \"$@\"; }}\n{helpers}\nassert_logged_fit_containment \"$LOG\" fit"
+        );
+        let root = unique_temp_dir("okp-fit-containment");
+        let log = root.path().join("app.log");
+        fs::write(
+            &log,
+            format!(
+                "window fit request: video=1x1 monitor_geometry=1024x768+1280,0 \
+                 workarea={workarea} window={window}\n"
+            ),
+        )
+        .unwrap();
+        let output = Command::new("bash")
+            .args(["-euo", "pipefail", "-c", &probe])
+            .env("LOG", &log)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), contained, "{workarea} {window}");
+    }
+}
 
-    let close_request = include_str!("../../../../scripts/send-x11-close-request.c");
-    assert!(close_request.contains("_NET_CLOSE_WINDOW"));
-    assert!(close_request.contains("RootWindowOfScreen(attributes.screen)"));
-    assert!(close_request.contains("SubstructureRedirectMask | SubstructureNotifyMask"));
-    assert!(close_request.contains("XSendEvent"));
-    assert!(close_request.contains("XSetErrorHandler(record_x11_error)"));
-    // Both halves of XGetWindowAttributes must count as "gone": the second round
-    // trip fails with BadDrawable, not BadWindow, when the window dies mid-call.
-    assert!(close_request.contains("code == BadWindow || code == BadDrawable"));
-    assert!(close_request.contains("window_gone_error(x11_error_code)"));
-    assert!(close_request.contains("strcmp(argv[1], \"--probe\")"));
+#[test]
+fn main_window_close_asks_the_window_manager_once_and_never_types() {
+    let script = include_str!("../../../../scripts/smoke-linux-main-window.sh");
+    let close = shell_section(script, "close_app() {", "\nquit_app()", "close helper");
+    let root = unique_temp_dir("okp-close-route");
+    let probe = format!(
+        r#"set -euo pipefail
+OUT_DIR={out}
+X11_CLOSE_REQUEST=request
+request() {{ echo "request $*" >>"$OUT_DIR/calls"; [[ "$1" != --probe ]] || return 3; }}
+xdotool() {{ echo "xdotool $*" >>"$OUT_DIR/calls"; }}
+finish_app_shutdown() {{ cat "$OUT_DIR/calls"; echo "finish $1"; }}
+{close}
+close_app 4194310
+"#,
+        out = root.path().display()
+    );
+    assert_eq!(
+        run_probe(&probe, "close route"),
+        "request 4194310\nrequest --probe 4194310\nfinish last_window_close\n"
+    );
+}
+
+/// The helper itself, linked against a fake Xlib that raises the error it is told to.
+#[test]
+fn close_request_reaches_the_root_window_and_knows_a_gone_window() {
+    let root = unique_temp_dir("okp-close-request");
+    let binary = root.path().join("close-request");
+    let xlib = root.path().join("xlib.c");
+    fs::write(&xlib, FAKE_XLIB).unwrap();
+    let compiled = Command::new("cc")
+        .arg(repository().join("scripts/send-x11-close-request.c"))
+        .arg(&xlib)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("cc should run");
+    assert_success(&compiled);
+    let run = |args: &[&str], error: &str| {
+        let mut command = Command::new(&binary);
+        let output = command.args(args).env("X_ERROR", error).output().unwrap();
+        let sent = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), sent)
+    };
+    // 1572864 is SubstructureRedirectMask | SubstructureNotifyMask.
+    let request = "_NET_CLOSE_WINDOW window=66 to=77 mask=1572864\n".to_owned();
+    assert_eq!(run(&["0x42"], "0"), (Some(0), request));
+    assert_eq!(run(&["--probe", "0x42"], "0"), (Some(0), String::new()));
+    // BadWindow, then BadDrawable: the window can die between the two round trips.
+    for gone in ["3", "9"] {
+        assert_eq!(run(&["0x42"], gone), (Some(3), String::new()));
+        assert_eq!(run(&["--probe", "0x42"], gone), (Some(3), String::new()));
+    }
+    assert_eq!(run(&["0x42"], "10"), (Some(1), String::new()));
 }
 
 #[test]
@@ -240,7 +317,7 @@ fn portability_media_smokes_use_isolated_sessions_and_wait_for_xfwm() {
         let script = &format!("smoke-linux-{name}.sh");
         let stuck = run_smoke(script, "wm-never", &[]);
         assert_eq!(stuck.status, Some(75), "{script}: {}", stuck.stderr);
-        stuck.assert_session(&format!("{width}x900x24 -nolisten tcp"));
+        stuck.assert_session(&format!("{width}x900x24 -nolisten tcp"), &[":7.0"]);
         assert!(stuck.calls("player").is_empty(), "{script}");
 
         let ready = run_smoke(script, "player-exits", &[]);
@@ -777,6 +854,7 @@ fn run_smoke(smoke: &str, fault: &str, env: &[(&str, &str)]) -> SmokeRun {
         fs::create_dir_all(dir).unwrap();
     }
     fs::write(media.join("subtest.mkv"), "").unwrap();
+    symlink(repository().join("brand"), path.join("brand")).unwrap();
     let text = fs::read(repository().join("scripts").join(script)).unwrap();
     write_executable(&path.join("scripts").join(script), text);
     write_executable(&path.join("fake"), FAKE_DESKTOP);
@@ -814,19 +892,25 @@ impl SmokeRun {
     }
 
     /// One Xvfb with Mesa's EGL and GLX left on, one bus inside it, one Xfwm.
-    fn assert_session(&self, screen: &str) {
+    fn assert_session(&self, screens: &str, managers: &[&str]) {
         let egl = "egl=/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-        assert_eq!(self.calls("xvfb"), [format!("{egl} -screen 0 {screen}")]);
+        assert_eq!(self.calls("xvfb"), [format!("{egl} -screen 0 {screens}")]);
         assert_eq!(self.calls("dbus"), ["display=:7.0"]);
-        assert_eq!(self.calls("xfwm4"), [":7.0"]);
+        let managers: Vec<_> = managers
+            .iter()
+            .map(|display| format!("{display} --sm-client-disable"))
+            .collect();
+        assert_eq!(self.calls("xfwm4"), managers);
         assert!(self.calls("unisolated").is_empty());
     }
 }
 
 const FAKE_COMMANDS: &str = "bin/xfwm4 bin/xprop bin/xdotool bin/xwininfo bin/import bin/magick
     bin/rg bin/sleep bin/ffmpeg bin/ffprobe bin/Xvfb bin/xauth bin/gdbus bin/flock bin/mcookie
-    bin/xvfb-run bin/dbus-run-session bin/player
-    scripts/run-linux-isolated-xvfb-session.sh scripts/run-linux-isolated-dbus-session.sh";
+    bin/xvfb-run bin/dbus-run-session bin/cc bin/pkg-config bin/player
+    scripts/run-linux-isolated-xvfb-session.sh scripts/run-linux-isolated-dbus-session.sh
+    scripts/wait-for-x11-app-clear.sh scripts/wait-for-dbus-names-clear.sh
+    scripts/generate-linux-acceptance-media.sh";
 
 const FAKE_DESKTOP: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -839,20 +923,29 @@ case "$name" in
     exec "${@:4}" ;;
   run-linux-isolated-dbus-session.sh) log "dbus display=${DISPLAY:-}"; exec "${@:2}" ;;
   xvfb-run|dbus-run-session) log "unisolated $name" ;;
-  xfwm4) log "xfwm4 $DISPLAY"; exec /bin/sleep 30 ;;
+  wait-for-x11-app-clear.sh) : >"$2" ;;
+  wait-for-dbus-names-clear.sh)
+    : >"$1"
+    log "dbus-names cache=$XDG_CACHE_HOME runtime=$XDG_RUNTIME_DIR ${*:2}"
+    [[ "$FAULT" != names-held ]] ;;
+  xfwm4) log "xfwm4 $DISPLAY $*"; exec /bin/sleep 30 ;;
   xprop)
     for _ in {1..500}; do grep -q '^xfwm4 ' "$WORLD/calls" && break; /bin/sleep 0.01; done
-    [[ "$FAULT" != wm-never && "$*" == '-root _NET_SUPPORTING_WM_CHECK' ]] &&
-      echo 'WM_CHECK: window id # 0x2000' ;;
+    [[ "$FAULT" != wm-never && "$FAULT$DISPLAY" != wm-primary-only:7.1 &&
+      "$*" == '-root _NET_SUPPORTING_WM_CHECK' ]] && echo 'WM_CHECK: window id # 0x2000' ;;
+  pkg-config) [[ "$*" != *--libs* ]] || echo -lX11 ;;
+  cc) log "cc $*" ;;
   import|ffmpeg) log "$name $*"; : >"${!#}" ;;
   magick) [[ "$*" == *playing* ]] && echo 0 || echo 1 ;;
   xwininfo) printf '  Width: 1280\n  Height: 900\n  Map State: IsViewable\n' ;;
   rg) exec grep -E "$@" ;;
   sleep)
-    # Short sleeps are polls; a long one waits for the player to come up.
+    # Short sleeps are polls; a long one waits for the player to come up, or for the window
+    # manager where the test looks no further.
     [[ "$1" == 0.05 ]] && exit 0
     [[ "$1" == 0.* ]] && exec /bin/sleep 0.02
-    for _ in {1..3000}; do grep -q '^player ' "$WORLD/calls" && break; /bin/sleep 0.01; done ;;
+    up=player; [[ "$FAULT" == session-only ]] && up=xfwm4
+    for _ in {1..3000}; do grep -q "^$up " "$WORLD/calls" && break; /bin/sleep 0.01; done ;;
   player)
     [[ "$FAULT" =~ panicked|fatal|Aborted|dumped ]] && echo "$FAULT"
     mode=software-no-dri; [[ "$FAULT" == hardware ]] && mode=hardware
@@ -889,4 +982,27 @@ case "$name" in
       *Escape*) [[ "$FAULT" != crash ]] || die ;;
     esac ;;
 esac
+"#;
+
+const FAKE_XLIB: &str = r#"#include <X11/Xlib.h>
+#include <stdio.h>
+#include <stdlib.h>
+static Screen screen = {.root = 77};
+static XErrorHandler handler;
+static const char *atom;
+Display *XOpenDisplay(const char *name) { return (Display *)&screen; }
+int XCloseDisplay(Display *display) { return 0; }
+int XSync(Display *display, Bool discard) { return 0; }
+XErrorHandler XSetErrorHandler(XErrorHandler next) { handler = next; return NULL; }
+Atom XInternAtom(Display *display, const char *name, Bool existing) { atom = name; return 1; }
+Status XGetWindowAttributes(Display *display, Window window, XWindowAttributes *out) {
+    XErrorEvent error = {.error_code = atoi(getenv("X_ERROR"))};
+    out->screen = &screen;
+    if (error.error_code) handler(display, &error);
+    return !error.error_code;
+}
+Status XSendEvent(Display *display, Window to, Bool propagate, long mask, XEvent *event) {
+    printf("%s window=%lu to=%lu mask=%ld\n", atom, event->xclient.window, to, mask);
+    return 1;
+}
 "#;
