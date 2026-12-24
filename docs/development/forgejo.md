@@ -16,6 +16,12 @@ reruns cannot approve a stale title or acceptance block. The initial bootstrap b
 push exercised Actions before the workflow reached `main`; its push trigger
 was removed once the canonical PR existed. Only PR runs exercise declarations.
 
+A failed check does not stop "Linux smokes": every check runs, the job is red if any of them
+failed, and its last step lists what failed and how long each check took. A check whose
+precondition (packages, toolchain, player build) failed is listed as not run; its own step
+shows green, because the step that broke the precondition is the red one. A cancelled job,
+or one out of time, stops at once and prints no list.
+
 Windows integration, the separate Debian APT provisioning gate, and the
 `verify-apt-source-instructions.sh` container smoke and
 `container-fixup-ownership.Tests.sh` user-namespace test still run on GitHub. They require Windows and an isolated container runtime respectively;
