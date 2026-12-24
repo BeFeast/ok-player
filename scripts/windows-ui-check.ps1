@@ -2582,7 +2582,7 @@ Scenario 'questions' {
     }
     Step "$theme on ${windows}: Open URL" {
       Press (Find 'Open URL' 'Button' $MainWindow)
-      (Find-All '' 'Edit' $MainWindow | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://example.invalid/film')
+      (Find '' 'Edit' $MainWindow).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://example.invalid/film')
       & $look 'Open URL' 'PrimaryButton' $MainWindow
     }
     Step "$theme on ${windows}: the link of History can be read" {
@@ -2718,6 +2718,8 @@ Scenario 'hover' {
     Start-Player
     $try = {
       param($Element, [IntPtr]$Window, [string]$What)
+      [Desk]::Move(12, 1000)
+      Start-Sleep -Milliseconds 800 # a question fades in, after it has the focus
       $rest = (Get-Contrast $Element).Ground
       $box = $Element.Current.BoundingRectangle
       [Desk]::Move([int]($box.X + 12), [int]($box.Y + $box.Height / 2))
