@@ -870,7 +870,7 @@ Scenario 'history-trash' {
     $more.SetFocus()
     Press $more
     Press (Find 'Move to Trash…' 'MenuItem')
-    Find "Move “$name.mkv” to Trash?" '' | Out-Null
+    Find "Move *$name.mkv* to Trash?" '' | Out-Null
   }
   Step 'an online video has no Move to Trash' {
     Press (Find 'More, A walk by the sea' 'Button')
@@ -955,8 +955,8 @@ Scenario 'save-video' {
       Start-Sleep -Seconds 1
       Save-Picture "Save Video from $from" -Screen
       Assert ([Desk]::TitleOf($dialog) -eq 'Save Video') "The title is '$([Desk]::TitleOf($dialog))'."
-      $names = @(Find-All 'File name*' 'Edit' $dialog | ForEach-Object { $_.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value })
-      Assert ($names -match 'A walk by the sea') "The suggested name is '$($names -join ', ')'."
+      $suggested = (Find-Id '1001' $dialog).Current.Name
+      Assert ($suggested -eq 'A walk by the sea') "The suggested name is '$suggested'."
       [Desk]::PostMessage($dialog, 0x10, 0, 0) | Out-Null
       Wait-For 'the dialog to close' { $dialog -notin [Desk]::WindowsOf($Player.Id) } 10 | Out-Null
       Assert (-not (Test-Shown 'Cancel saving the video' 'Button')) 'A save runs after Cancel.'
@@ -1031,7 +1031,7 @@ foreach ($theme in 'Light', 'Dark') {
           Find 'Play First Light' 'Button' $window | Out-Null
           Save-Picture 'Music, an album' $window
           foreach ($view in 'Artists', 'Folders') {
-            (Find $view 'TabItem' $window).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            (Find $view 'ListItem' $window).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
             Save-Picture "Music, $view" $window
           }
         }
@@ -1061,7 +1061,8 @@ foreach ($theme in 'Light', 'Dark') {
       Save-Tree 'Send Feedback'
       Set-Size $MainWindow 760 700
       Save-Picture 'Send Feedback 760x700'
-      Press (Find-All 'Close' 'Button' | Select-Object -Last 1)
+      # The dialog has the lowest one.
+      Press (Find-All 'Close' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
       Wait-Gone 'Description' 'Edit'
     }
     if ($engine -ne 'ready') { Skip 'Send to Scribe' "It needs a file that plays. $engine" }
@@ -1109,16 +1110,17 @@ Scenario 'no-engine' {
   $engine = Get-Engine
   if ($engine -eq 'ready') { Skip 'a player without its engine' 'The engine has started here.'; return }
   Write-Line "  $engine"
-  $why = "This machine's graphics driver*"
+  $notice = "This machine's graphics driver*"
   $close = { # not the button of the window, which is above it
+    if (-not (Test-Shown $notice 'Text')) { return }
     Press (Find-All 'Close' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
-    Wait-Gone $why 'Text'
+    Wait-Gone $notice 'Text'
   }
-  Step 'Home says why nothing plays' { Find $why 'Text' | Out-Null; Save-Picture 'the notice' }
+  Step 'Home says why nothing plays' { Find $notice 'Text' | Out-Null; Save-Picture 'the notice' }
   Step 'the notice can be closed, and playing from Home brings it back' {
     & $close
     Press (Find "Resume, $($Films[0])" 'Button')
-    Find $why 'Text' -Seconds 5 | Out-Null
+    Find $notice 'Text' -Seconds 5 | Out-Null
     Save-Picture 'Resume on Home'
     Find "Resume, $($Films[0])" 'Button' | Out-Null
   }
@@ -1128,7 +1130,7 @@ Scenario 'no-engine' {
     $more = Find "More, $($Films[2])" 'Button'
     $more.SetFocus(); Press $more
     Press (Find 'Play from start' 'MenuItem')
-    Find $why 'Text' -Seconds 5 | Out-Null
+    Find $notice 'Text' -Seconds 5 | Out-Null
     Save-Picture 'Play from History'
   }
   Step 'a song of the Music window says it where the viewer looks' {
@@ -1145,17 +1147,18 @@ Scenario 'no-engine' {
   }
   Step 'a film opened from Explorer says it too' {
     [Desk]::SetForegroundWindow($MainWindow) | Out-Null
-    if (Test-Shown $why 'Text') { & $close }
-    Start-Process $App -ArgumentList "`"$(Get-FilmPath $Films[4])`"" -Wait
+    if (Test-Shown $notice 'Text') { & $close }
+    $second = Start-Process $App -ArgumentList "`"$(Get-FilmPath $Films[4])`"" -PassThru
+    Assert $second.WaitForExit(15000) 'The second start did not end.'
     Start-Sleep -Seconds 2
     Save-Picture 'a film from Explorer'
-    Find $why 'Text' -Seconds 3 | Out-Null
+    Find $notice 'Text' -Seconds 3 | Out-Null
   }
   Stop-Player
   Step 'the player started by a film says it as well' {
     Start-Player @((Get-FilmPath $Films[4]))
     Save-Picture 'started by a film'
-    Find $why 'Text' | Out-Null
+    Find $notice 'Text' | Out-Null
     Set-Size $MainWindow 760 700
     Save-Picture 'started by a film 760x700'
   }
