@@ -69,6 +69,9 @@ internal sealed class FakeQueueCore
                 if (!_private)
                     DropKept();
                 break;
+            case "leaveUnread":
+                _saved = null;
+                break;
             case "setAside":
                 (_place, _aside, _kept) = (null, _aside || _kept, false);
                 break;

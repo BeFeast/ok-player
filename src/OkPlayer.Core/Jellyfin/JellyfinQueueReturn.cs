@@ -179,7 +179,7 @@ public sealed class JellyfinQueueReturn(
     public void Choosing()
     {
         if (resume.Reading)
-            resume.Cancel();
+            resume.LeaveUnread();
     }
 
     /// <summary>Something else opens now, or the queue in front is closed. Call it before

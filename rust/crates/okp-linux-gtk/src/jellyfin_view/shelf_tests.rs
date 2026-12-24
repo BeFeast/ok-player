@@ -207,6 +207,9 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
                     "Size":host.media.len()})
             })
             .collect();
+        if item.is_some_and(|item| item["Unplayable"] == true) {
+            sources.clear();
+        }
         if item.is_some_and(|item| item["LastEditionFirst"] == true) {
             sources.reverse();
         }

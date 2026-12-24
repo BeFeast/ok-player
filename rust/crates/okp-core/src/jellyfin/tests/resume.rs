@@ -613,3 +613,36 @@ fn a_library_film_is_kept_also_when_a_new_policy_withdrew_its_address() {
     assert!(may_have_pending_queue(dir.path()));
     calls.join().unwrap();
 }
+
+#[test]
+fn a_choice_that_may_open_nothing_does_not_cost_a_queue_still_being_read() {
+    let dir = tempfile::tempdir().unwrap();
+    leave(dir.path(), &queue(dir.path(), MINE), 5.0);
+    let mut side = begin(dir.path());
+    side.leave_unread();
+    assert!(!side.is_reading());
+    let empty = Playlist::default();
+    assert!(side.quit(&front(&empty), SERVER_WAIT).is_none());
+    assert_eq!(show(dir.path()).unwrap().2, 5.0);
+
+    // Something opens after all.
+    let mut side = begin(dir.path());
+    side.leave_unread();
+    side.cancel();
+    assert!(!dir.path().join(DOCUMENT).exists());
+}
+
+#[test]
+fn a_title_that_could_open_but_has_not_is_known_while_it_is_parked() {
+    let mut shell = Shell::shown();
+    assert_eq!(shell.answer(MINE, "Jellyfin.mkv"), Some(77.5));
+    let film = shell.list.current().unwrap().clone();
+    shell.side.set_aside();
+    shell.side.cancel(); // the song opens
+    assert!(shell.side.is_parked(&film) && shell.saved());
+    // It is back in front, and then something else opens.
+    shell.side.restoring(film.clone(), 77.5);
+    assert!(!shell.side.is_parked(&film));
+    shell.side.cancel();
+    assert!(!shell.saved());
+}

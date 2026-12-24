@@ -1960,7 +1960,7 @@ pub(crate) fn deliver_launch_request(
     // Another program asked for something, so a queue of the last start that is still being
     // read stays away even if this request opens nothing in the end. One that is on screen and
     // waits for its account goes only when something opens.
-    state.borrow_mut().queue_resume.discard_unread();
+    state.borrow_mut().queue_resume.leave_unread();
     let released = {
         let mut delivery = delivery.borrow_mut();
         // Closing the window detaches the engine before the process quits. A launch forwarded

@@ -112,6 +112,8 @@ pub struct ShellQueueResume {
     kept: bool,
     /// It is, and the queue in it is parked: what opens now does not replace it.
     aside: bool,
+    /// The title that did not open before its queue was parked.
+    parked: Option<PlaylistItem>,
     /// This process started in a private session, so what is on disk was never shown.
     unseen: bool,
     /// What the client opened of a restored queue. The addresses die with the sign-in and
@@ -199,6 +201,13 @@ impl ShellQueueResume {
         }
     }
 
+    /// Something was chosen that may open nothing in the end. A queue that is still being
+    /// read does not come over it now. One that waits for its account stays on disk until
+    /// something opens.
+    pub fn leave_unread(&mut self) {
+        self.pending = None;
+    }
+
     /// History was cleared or something was removed from it. A queue that is
     /// still being read may hold it, so that queue does not come back.
     pub fn discard_unread(&mut self) {
@@ -240,9 +249,12 @@ impl ShellQueueResume {
 
     /// The taken queue is loading `row`, `position` seconds in.
     pub fn restoring(&mut self, row: PlaylistItem, position: f64) {
-        // A title that waits is in front again, so what opens next replaces it.
-        if matches!(&row, PlaylistItem::Url(url) if jellyfin::is_resume_placeholder(url)) {
+        // A title that did not open is in front again, so what opens next replaces it.
+        if self.is_parked(&row)
+            || matches!(&row, PlaylistItem::Url(url) if jellyfin::is_resume_placeholder(url))
+        {
             self.kept |= std::mem::take(&mut self.aside);
+            self.parked = None;
         }
         self.place = Some(Place { row, position });
     }
@@ -256,8 +268,14 @@ impl ShellQueueResume {
     /// The shell parks the queue that waits, to play something over it. It stays on disk
     /// until the shell shows it again with [`Self::wait`] or closes.
     pub fn set_aside(&mut self) {
-        self.place = None;
+        self.parked = self.place.take().map(|place| place.row);
         self.aside |= std::mem::take(&mut self.kept);
+    }
+
+    /// Whether `row` was parked with [`Self::set_aside`]: it has not had its turn yet.
+    #[must_use]
+    pub fn is_parked(&self, row: &PlaylistItem) -> bool {
+        self.parked.as_ref() == Some(row)
     }
 
     /// The engine plays `row` and is `position` seconds in. When its source breaks off

@@ -87,6 +87,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// start.</summary>
     public void Cancel() => Ask(new CancelQueueResume());
 
+    /// <summary>Something was chosen that may open nothing. A queue still being read does not come back now. One that
+    /// waits for its Jellyfin account stays on disk until something opens.</summary>
+    public void LeaveUnread() => Ask(new LeaveUnreadQueue());
+
     /// <summary>The queue in front only waits for its Jellyfin account and is parked, before <see cref="Cancel"/>: it stays
     /// on disk until <see cref="Restoring"/> shows it again.</summary>
     public void SetAside() => Ask(new SetQueueAside());
@@ -284,6 +288,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(TakeResumedQueue), "take")]
 [JsonDerivedType(typeof(CancelQueueResume), "cancel")]
 [JsonDerivedType(typeof(DiscardUnreadQueue), "discardUnread")]
+[JsonDerivedType(typeof(LeaveUnreadQueue), "leaveUnread")]
 [JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
 [JsonDerivedType(typeof(SetQueueAside), "setAside")]
 [JsonDerivedType(typeof(SetQueuePrivate), "setPrivate")]
@@ -303,6 +308,8 @@ internal sealed record TakeResumedQueue : QueueResumeRequest;
 internal sealed record CancelQueueResume : QueueResumeRequest;
 
 internal sealed record DiscardUnreadQueue : QueueResumeRequest;
+
+internal sealed record LeaveUnreadQueue : QueueResumeRequest;
 
 internal sealed record DiscardKeptQueue : QueueResumeRequest;
 

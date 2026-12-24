@@ -14,7 +14,17 @@ impl LibrarySurface {
         let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
             return;
         };
-        if self.private_policy.get() {
+        // A song that began in the private session would end with that policy. It is applied
+        // when the song is over.
+        let plays = self
+            .state
+            .borrow()
+            .current_url
+            .as_deref()
+            .is_some_and(okp_core::jellyfin::is_direct_play);
+        if self.private_policy.get() && (!plays || queue_resume::title_waits(&self.state.borrow()))
+        {
+            self.private_policy.set(false);
             // Signed in during a private session. What follows comes back here.
             *self.chosen_title.borrow_mut() = chosen;
             self.epoch.set(self.epoch.get() + 1);
@@ -127,6 +137,14 @@ impl LibrarySurface {
         }
     }
 
+    /// The private session is over, and so is what played from the account in it.
+    pub(super) fn leave_private_policy(&self, open: Option<&str>) {
+        let plays = open.is_some_and(okp_core::jellyfin::is_direct_play);
+        if self.private_policy.get() && !plays && self.is_signed_in() {
+            self.resume_queue(None);
+        }
+    }
+
     /// A film of a restored queue plays: its place is kept like that of any other film, from
     /// the moment it plays and not while it is only shown.
     pub(super) fn follow_restored(&self, open: Option<&str>, playhead: Option<Playhead>) {
@@ -138,6 +156,7 @@ impl LibrarySurface {
             && okp_core::jellyfin::is_saved_playlist_stream(stream)
             && self.cleared_title.borrow().as_deref() != Some(stream)
             && !self.viewing.follows(stream)
+            && !self.viewing.has_refused(stream)
         {
             self.viewing
                 .watch(self.client(), stream, false, self.viewing_writable.get());

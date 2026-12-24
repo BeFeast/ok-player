@@ -102,7 +102,7 @@ struct JellyfinReply: Decodable {
     var scopeCounts, genreCounts: [String: Int]?
     var hint: String?
     var verifiedLAN: Bool?
-    var viewing, writable, sync, saved, reported, revokePending: Bool?
+    var viewing, writable, sync, saved, reported, revokePending, watching: Bool?
     var resumeAt, previewFrom: Double?
     var queued: [JellyfinTitle]?
     var playlistProfile: String?
@@ -2131,7 +2131,7 @@ extension JellyfinLibrary {
         episodeSource = nil
         skipNextEpisode()
         viewingRequest += 1
-        clearedStream = lastSample?.stream ?? armed
+        clearedStream = lastSample?.stream ?? armed ?? clearedStream
         lastSample = nil
         armed = nil
         viewingHistory = []
@@ -2221,7 +2221,7 @@ extension JellyfinLibrary {
         }
         // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
         // follows it from its first sample. Songs are called "Music" there.
-        if snapshot.status == .playing, let stream, stream != clearedStream,
+        if armed == nil, snapshot.status == .playing, let stream, stream != clearedStream,
            stream.hasPrefix("okpjellyfin://"), stream.contains("/Jellyfin.") {
             armed = stream
         }
@@ -2296,6 +2296,12 @@ extension JellyfinLibrary {
             guard epoch == account, !privateSession else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             if let error = reply.error { viewingProblem = error }
+            if reply.error != nil, reply.watching != true, !stopped {
+                // The core does not follow this one. Asking again would only fail again.
+                clearedStream = sample.stream
+                if armed == sample.stream { armed = nil }
+                if lastSample?.stream == sample.stream { lastSample = nil }
+            }
             if reply.reported == false { problem = "The Jellyfin edition or progress changed. Your local position is saved." }
             if stopped && quitCallbacks.isEmpty && (reply.saved == true || reply.error != nil) {
                 refreshViewingHistory()

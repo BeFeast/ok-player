@@ -1575,6 +1575,7 @@ impl LibrarySurface {
         private: bool,
     ) {
         if !private {
+            self.leave_private_policy(open);
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);

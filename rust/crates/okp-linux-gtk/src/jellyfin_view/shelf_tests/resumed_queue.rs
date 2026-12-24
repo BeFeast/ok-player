@@ -579,3 +579,51 @@ fn a_sign_in_during_a_private_session_keeps_the_films_after_it() {
         assert!(player.library.viewing.followed().is_some());
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_the_server_does_not_offer_now_is_kept_under_a_song_with_its_place() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let film = server.host.items.lock().unwrap().remove(0);
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.shows_the_film();
+        player.settle();
+        assert!(player.card().contains("does not offer this title now"));
+        player.play_song("song.wav");
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.poll();
+        player.close();
+
+        server.host.items.lock().unwrap().push(film);
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_the_server_refuses_to_describe_is_asked_for_once() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        // Its edition was replaced meanwhile.
+        server.change(FILM, |film| film["Unplayable"] = true.into());
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            let asks = lines.iter().filter(|line| line.contains("PlaybackInfo"));
+            asks.count()
+        };
+        let before = asked();
+        for step in 0..5 {
+            player.poll_at(left + f64::from(step));
+        }
+        assert_eq!(asked(), before + 1);
+    });
+}

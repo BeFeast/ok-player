@@ -88,6 +88,7 @@ enum Request {
     Take,
     Cancel,
     DiscardUnread,
+    LeaveUnread,
     SetAside,
     DiscardKept,
     SetPrivate {
@@ -183,6 +184,7 @@ impl State {
             }
             Request::Cancel => shell.cancel(),
             Request::DiscardUnread => shell.discard_unread(),
+            Request::LeaveUnread => shell.leave_unread(),
             Request::SetAside => shell.set_aside(),
             Request::DiscardKept => shell.discard_kept(),
             Request::SetPrivate { private } => shell.set_private(private),
@@ -305,6 +307,8 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `restoring` (`row`, `position`): that item of the queue is loading, or it is on
 ///   screen again and waits. A quit before it has loaded keeps this place.
 /// - `cancel`: something else was opened or closed.
+/// - `leaveUnread`: something was chosen that may open nothing. A queue still being read
+///   does not come back in this process; one that waits for its account stays on disk.
 /// - `setAside`: the queue that waits is parked, and something plays over it. It stays
 ///   on disk until `restoring` shows it again.
 /// - `discardUnread`: History was cleared or something was removed from it.

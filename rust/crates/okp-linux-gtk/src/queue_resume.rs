@@ -246,6 +246,18 @@ pub(crate) fn title_waits(state: &PlayerState) -> bool {
             .is_some()
 }
 
+/// Whether the queue under a song stopped in a title that has not opened yet.
+fn parked_title_waits(state: &PlayerState) -> bool {
+    let Some(row @ PlaylistItem::Url(url)) = state
+        .lanes
+        .parked()
+        .and_then(|parked| parked.queue.list().current())
+    else {
+        return false;
+    };
+    okp_core::jellyfin::is_resume_placeholder(url) || state.queue_resume.is_parked(row)
+}
+
 /// Whether the title in front is one that came back and plays or can play now. Asking the
 /// client for other rows would end it.
 pub(crate) fn has_opened(state: &PlayerState) -> bool {
@@ -406,9 +418,9 @@ pub(crate) fn save_queue_for_next_start(
     let state = &mut *state;
     // A song may play over a film that could not open yet. The film is the one that has not
     // had its turn, so it comes back.
-    if let Some(parked) = state.lanes.parked()
-        && let Some(film @ PlaylistItem::Url(url)) = parked.queue.list().current()
-        && okp_core::jellyfin::is_resume_placeholder(url)
+    let waits = parked_title_waits(state);
+    if let Some(parked) = state.lanes.parked().filter(|_| waits)
+        && let Some(film) = parked.queue.list().current()
         && let Some(list) = parked.queue.for_next_start()
     {
         state.queue_resume.wait(film.clone(), parked.position);
@@ -456,13 +468,12 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
         state.playlist.keep_from_next_start();
         state.queue_resume.discard_kept();
     }
+    let waits = parked_title_waits(state);
     if let Some(parked) = state.lanes.parked_mut()
         && forgets(&parked.queue)
     {
         parked.queue.keep_from_next_start();
-        if let Some(PlaylistItem::Url(url)) = parked.queue.list().current()
-            && okp_core::jellyfin::is_resume_placeholder(url)
-        {
+        if waits {
             state.queue_resume.discard_kept();
         }
     }
