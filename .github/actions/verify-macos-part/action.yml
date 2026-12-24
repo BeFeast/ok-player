@@ -1,0 +1,127 @@
+name: Verify one part of the macOS app
+description: >-
+  Claim a part of the 2x verification that no other Mac of this run has taken, run it and
+  upload its evidence. Does nothing when no part is left or another Mac was faster.
+  A failed scenario or a lost upload does not stop the Mac from taking the next part: it
+  sets OKP_SCENARIO_FAILED or OKP_EVIDENCE_LOST, and the job fails on them at its end.
+inputs:
+  total:
+    description: Number of parts the verification is cut into
+    required: true
+  worker:
+    description: 0 for the Mac that built the app, 1 and up for helpers
+    required: true
+  token:
+    description: Token that can read this run's artifacts
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Choose a part
+      id: part
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        TOTAL: ${{ inputs.total }}
+        WORKER: ${{ inputs.worker }}
+      run: |
+        set -Eeuo pipefail
+        python3 scripts/verify-macos-shards.py next-part \
+          --total "$TOTAL" \
+          --worker "$WORKER" \
+          --source-sha "$SOURCE_SHA" \
+          --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip" \
+          --state "$RUNNER_TEMP/tried-parts.json" \
+          --claim-file "$RUNNER_TEMP/claim.json" \
+          --github-output "$GITHUB_OUTPUT"
+
+    # The claim: GitHub refuses a second artifact of this name (409), already when it is
+    # created, so exactly one Mac gets past this step. Never set `overwrite` here.
+    - name: Claim it
+      id: claim
+      if: steps.part.outputs.part != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.part.outputs.claim }}
+        path: ${{ runner.temp }}/claim.json
+        if-no-files-found: error
+        retention-days: 1
+
+    - name: Run the scenarios of the part
+      id: verify
+      if: steps.claim.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        PART: ${{ steps.part.outputs.part }}
+        TOTAL: ${{ inputs.total }}
+      run: |
+        set -Eeuo pipefail
+        python3 scripts/verify-macos-shards.py run-shard \
+          --shard "$PART" \
+          --total "$TOTAL" \
+          --source-sha "$SOURCE_SHA" \
+          --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip" \
+          --output "$RUNNER_TEMP/parts/$PART" \
+          --ref-name "$GITHUB_REF_NAME"
+
+    - name: Remember a failed scenario
+      if: always() && steps.verify.outcome == 'failure'
+      shell: bash
+      run: echo "OKP_SCENARIO_FAILED=true" >> "$GITHUB_ENV"
+
+    # Artifact creation can time out on GitHub's side after the part has already
+    # verified everything (#1157). Retry only the upload, under the same name, so a
+    # transient timeout does not discard finished verification or force a rerun.
+    # A permanent failure still fails the job, and the aggregate keeps rejecting
+    # a missing, stale or incomplete part.
+    - name: Upload shard verification evidence
+      id: upload_evidence
+      if: always() && steps.claim.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.verify.outcome == 'success' && steps.part.outputs.passed || steps.part.outputs.failed }}
+        path: ${{ runner.temp }}/parts/${{ steps.part.outputs.part }}
+        if-no-files-found: warn
+        retention-days: 1
+
+    - name: Wait before retrying the shard evidence upload
+      if: always() && steps.upload_evidence.outcome == 'failure'
+      shell: bash
+      run: sleep 30
+
+    - name: Retry the shard evidence upload
+      id: upload_evidence_retry
+      if: always() && steps.upload_evidence.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.verify.outcome == 'success' && steps.part.outputs.passed || steps.part.outputs.failed }}
+        path: ${{ runner.temp }}/parts/${{ steps.part.outputs.part }}
+        if-no-files-found: warn
+        retention-days: 1
+        overwrite: true
+
+    - name: Wait before the last shard evidence upload
+      if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
+      shell: bash
+      run: sleep 90
+
+    - name: Upload the shard evidence a last time
+      id: upload_evidence_last
+      if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.verify.outcome == 'success' && steps.part.outputs.passed || steps.part.outputs.failed }}
+        path: ${{ runner.temp }}/parts/${{ steps.part.outputs.part }}
+        if-no-files-found: warn
+        retention-days: 1
+        overwrite: true
+
+    - name: Remember lost evidence
+      if: always() && steps.upload_evidence_last.outcome == 'failure'
+      shell: bash
+      run: echo "OKP_EVIDENCE_LOST=true" >> "$GITHUB_ENV"

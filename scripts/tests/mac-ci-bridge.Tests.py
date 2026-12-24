@@ -411,7 +411,7 @@ class RecordedBridgeTests(unittest.TestCase):
 
     def test_allocation_failure_is_reported_before_the_missing_zip_and_stays_red(self):
         github = RecordedGitHub("allocation_with_capacity_annotation", artifact=None)
-        passed, report, lines, remote = run_bridge(github)
+        passed, report, lines, remote = run_bridge(github, timeout=90 * 60)
         self.assertFalse(passed)
         cause = next(i for i, line in enumerate(report) if line.startswith("Cause: hosted runner allocation"))
         missing = report.index("The run published no macOS artifact: a job never got a runner.")
@@ -475,6 +475,107 @@ class RecordedBridgeTests(unittest.TestCase):
         self.assertEqual(statuses.posted[-1], ("failure", "macOS build failure: hosted runner not allocated"))
 
 
+def settled_jobs(aggregate="success", build="success", helper="queued", attempt=1, runner=0):
+    """The jobs of a run whose aggregate job is done, with a helper in the given state."""
+    done = helper not in ("queued", "in_progress")
+    return [
+        {"id": 1, "name": bridge.BUILD_JOB, "status": "completed", "conclusion": build, "runner_id": 1,
+         "run_attempt": attempt, "steps": [{"name": "Verify a part (1)", "conclusion": build}]},
+        {"id": 2, "name": bridge.GATE_JOB, "status": "completed", "conclusion": "success", "runner_id": 2,
+         "run_attempt": attempt, "steps": [{"name": "Wait", "conclusion": "success"}]},
+        {"id": 3, "name": f"{bridge.HELPER_JOB} (1)", "status": "completed" if done else helper,
+         "conclusion": helper if done else None, "runner_id": runner, "run_attempt": attempt,
+         "steps": [{"name": "Verify a part (1)", "conclusion": helper}] if runner else []},
+        {"id": 4, "name": bridge.AGGREGATE_JOB, "status": "completed", "conclusion": aggregate, "runner_id": 4,
+         "run_attempt": attempt, "steps": [{"name": "Merge evidence and verify shard completeness",
+                                           "conclusion": aggregate}]},
+    ]
+
+
+class SettledGitHub(FakeGitHub):
+    """A run whose aggregate job is done; GitHub ends it only when it is cancelled."""
+
+    def __init__(self, jobs, status="in_progress", conclusion=None):
+        super().__init__([(status, conclusion)], artifact_zip())
+        self.listed = jobs
+
+    def cancel(self, run_id):
+        super().cancel(run_id)
+        self.states = [("completed", "cancelled")]
+
+    def jobs(self, run_id):
+        return self.listed
+
+    def job_log(self, job_id):
+        return f"log of job {job_id}\n"
+
+
+class SpareHelperTests(unittest.TestCase):
+    """The aggregate job is the verdict: a helper that got no Mac neither delays nor fails it."""
+
+    def timed(self, github):
+        clock, lines = Clock(), []
+        subject = bridge.Bridge(github, FakeRemote(), out=lines.append, sleep=clock.sleep, clock=clock,
+                                poll_seconds=30, start_timeout=300)
+        passed, report = subject.run(SHA, REF, 135 * 60, max_timeout_seconds=140 * 60)
+        return passed, report, lines, clock.now
+
+    def test_a_queued_helper_does_not_hold_a_passed_run_back(self):
+        github = SettledGitHub(settled_jobs())
+        passed, report, _, seconds = self.timed(github)
+        self.assertTrue(passed, report)
+        self.assertLess(seconds, 60)
+        self.assertEqual((github.cancelled, github.reruns), ([100], []))
+        self.assertFalse(any(line.startswith("Cause:") for line in report), report)
+
+    def test_a_helper_that_never_got_a_mac_does_not_fail_a_passed_run(self):
+        for conclusion in ("cancelled", "failure"):
+            github = SettledGitHub(settled_jobs(helper="cancelled"), "completed", conclusion)
+            passed, report, _, _ = self.timed(github)
+            self.assertTrue(passed, report)
+            self.assertEqual((github.cancelled, github.reruns), ([], []))
+
+    def test_a_helper_that_is_just_ending_may_end(self):
+        github = SettledGitHub(settled_jobs(helper="in_progress", runner=3))
+        github.states = [("in_progress", None), ("in_progress", None), ("completed", "success")]
+        passed, report, _, _ = self.timed(github)
+        self.assertTrue(passed, report)
+        self.assertEqual(github.cancelled, [])
+
+    def test_a_failed_scenario_is_red_at_once_and_not_run_again_for_want_of_a_mac(self):
+        for helper, status, conclusion in (("queued", "in_progress", None), ("cancelled", "completed", "failure")):
+            with self.subTest(helper=helper):
+                github = SettledGitHub(settled_jobs("failure", helper=helper), status, conclusion)
+                passed, report, lines, seconds = self.timed(github)
+                self.assertFalse(passed)
+                self.assertLess(seconds, 120)
+                self.assertEqual(github.reruns, [])
+                self.assertFalse(any("allocation" in line for line in report), report)
+                self.assertIn("  log of job 4", lines)
+
+    def test_a_red_build_job_is_never_green_whatever_the_aggregate_says(self):
+        github = SettledGitHub(settled_jobs("success", build="failure"), "completed", "failure")
+        self.assertFalse(self.timed(github)[0])
+
+    def test_the_verdict_of_an_earlier_attempt_does_not_count(self):
+        jobs = settled_jobs("success", attempt=1)
+        self.assertTrue(bridge.verified({"run_attempt": 1}, jobs))
+        self.assertFalse(bridge.verified({"run_attempt": 2}, jobs))
+
+    def test_waiting_for_the_build_to_get_a_mac_costs_none_of_the_time_to_run(self):
+        gate = {"id": 2, "name": bridge.GATE_JOB, "status": "in_progress", "conclusion": None}
+        build = {"id": 1, "name": bridge.BUILD_JOB, "status": "queued", "conclusion": None}
+        self.assertFalse(bridge.has_active_job({"status": "in_progress"}, [gate, build]))
+        self.assertTrue(bridge.has_active_job({"status": "in_progress"}, [gate, dict(build, status="in_progress")]))
+
+    def test_a_refused_build_is_still_run_again_although_the_gate_failed_with_it(self):
+        recorded = RECORDED["allocation_with_capacity_annotation"]
+        gate = {"id": 9, "name": bridge.GATE_JOB, "status": "completed", "conclusion": "failure", "runner_id": 5,
+                "steps": [{"name": "Wait until the build has stored the app", "conclusion": "failure"}]}
+        annotations = {int(job_id): notes for job_id, notes in recorded["annotations"].items()}
+        self.assertEqual(bridge.diagnose([*recorded["jobs"], gate], annotations, SHA).kind, "runner_allocation")
+
+
 class AllocationRerunTests(unittest.TestCase):
     """A run that failed only for want of a runner has its failed jobs run again."""
 
@@ -521,6 +622,10 @@ class AllocationRerunTests(unittest.TestCase):
                 outcome = "failure" if attempt <= self.refusals else "success"
                 return {**self._run(100, "completed", outcome), "run_attempt": attempt}
 
+            def jobs(self, run_id):
+                going = self._current()["status"] != "completed"
+                return [] if going else super().jobs(run_id)
+
             def rerun_failed(self, run_id):
                 super().rerun_failed(run_id)
                 self.asked.append(clock.now)
@@ -554,7 +659,7 @@ class AllocationRerunTests(unittest.TestCase):
     def test_a_rerun_needs_the_time_for_what_is_missing(self):
         # A refused shard needs a shard; a refused build needs the build and the shards.
         shard, build = "allocation_without_annotation", "allocation_with_capacity_annotation"
-        for case, minutes, reruns in ((shard, 29, []), (shard, 31, [100]), (build, 50, []), (build, 56, [100])):
+        for case, minutes, reruns in ((shard, 29, []), (shard, 31, [100]), (build, 60, []), (build, 66, [100])):
             with self.subTest(case=case, minutes=minutes):
                 github = self.Recovering(case)
                 passed, report, _, _ = run_bridge(github, timeout=minutes * 60)
@@ -795,11 +900,16 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(self.relevant(head, base=before), "relevant=false")
         self.assertEqual(self.relevant(head, base=self.base), "relevant=true")
 
-    def scope_of_a_push(self, head, before, runs):
+    def scope_of_a_push(self, head, before, runs, red=(), jobs=()):
         """What a push to main decides when GitHub lists these passed (branch, commit) runs."""
         def answer(github, method, path, body=None):
             if isinstance(runs, Exception):
                 raise runs
+            if path.endswith("/jobs?per_page=100"):
+                return {"jobs": jobs}
+            if "status=completed" in path:
+                return {"workflow_runs": [{"id": 5, "head_branch": name, "head_sha": sha, "conclusion": "cancelled"}
+                                          for name, sha in red]}
             self.assertIn("status=success", path)
             return {"workflow_runs": [{"head_branch": name, "head_sha": sha} for name, sha in runs]}
 
@@ -819,6 +929,18 @@ class ScopeTests(unittest.TestCase):
         main = [(f"mac-ci/main-from-{self.base}", self.base)]
         self.assertEqual(self.scope_of_a_push(head, before, main), "relevant=true")
         self.assertEqual(self.scope_of_a_push(head, before, [("mac-ci/main", shared), *main]), "relevant=false")
+
+    def test_a_build_that_passed_without_all_its_macs_counts_for_a_push(self):
+        shared = commit(self.repo, "rust/crates/okp-core/src/lib.rs", "shared\n")
+        head = commit(self.repo, "docs/notes.md", "docs\n")
+        main = [(f"mac-ci/main-from-{self.base}", self.base)]
+        red = [(f"mac-ci/main-from-{self.base}", shared)]
+        for aggregate, answer in (("success", "relevant=false"), ("failure", "relevant=true")):
+            jobs = settled_jobs(aggregate, helper="cancelled")
+            self.assertEqual(self.scope_of_a_push(head, shared, main, red, jobs), answer)
+        # Another branch's run says nothing about main.
+        other = [(f"mac-ci/pr-7-from-{self.base}", shared)]
+        self.assertEqual(self.scope_of_a_push(head, shared, main, other, settled_jobs("success")), "relevant=true")
 
     def test_a_push_counts_only_whole_builds_of_main(self):
         shared = commit(self.repo, "rust/crates/okp-core/src/lib.rs", "shared\n")
@@ -840,6 +962,7 @@ class ScopeTests(unittest.TestCase):
             "rust/Cargo.lock", "rust/crates/okp-session/src/lib.rs", "rust/crates/okp-ffi/src/live.rs",
             "rust/crates/okp-mpv/src/player.rs", "rust/crates/okp-core/src/branding.rs",
             ".github/workflows/macos-player-preview.yml", ".forgejo/workflows/macos-pr-check.yml",
+            ".github/actions/verify-macos-part/action.yml",
         ]
         skips = [
             "docs/qa-records/x.md", "scripts/generate-chrome-icons.py", "rust/crates/okp-linux-gtk/src/main.rs",
@@ -1205,16 +1328,18 @@ class DeadlineAndProgressTests(unittest.TestCase):
 
         # The bridge must not give up on a run that every job limit on GitHub still allows.
         mirror = yaml.safe_load((ROOT / ".github/workflows/macos-player-preview.yml").read_text())
-        limits = {name: job["timeout-minutes"] for name, job in mirror["jobs"].items()}
-        self.assertGreater(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, max(limits.values()))
+        build = mirror["jobs"]["build"]
+        # What shows no progress is one step: the build, or a part of the verification.
+        steps = [step["timeout-minutes"] for job in mirror["jobs"].values() for step in job["steps"]
+                 if "timeout-minutes" in step]
+        self.assertGreater(bridge.DEFAULT_STALL_TIMEOUT_MINUTES, max(steps))
         step = next(s for s in workflow["jobs"]["bridge"]["steps"] if "ACTIVE_MINUTES" in s.get("env", {}))
         self.assertIn('--timeout-minutes "$ACTIVE_MINUTES"', step["run"])
         (polling_active, active), (polling_wait, wait) = (
             [int(n) for n in re.findall(r"'(\d+)'", step["env"][name])]
             for name in ("ACTIVE_MINUTES", "MAX_WAIT_MINUTES"))
-        # A shard that waits for its Mac while another runs is active time too, and GitHub
-        # lets it wait for 15 minutes.
-        self.assertGreaterEqual(polling_active, sum(limits.values()) + 15)
+        # Helpers and the aggregate run beside the build Mac or add a minute to it.
+        self.assertGreaterEqual(polling_active, build["timeout-minutes"])
         self.assertLess(polling_active, polling_wait)
         self.assertEqual((active, wait),
                          (bridge.DEFAULT_ACTIVE_TIMEOUT_MINUTES, bridge.DEFAULT_MAX_TIMEOUT_MINUTES))

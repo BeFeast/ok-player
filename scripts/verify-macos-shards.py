@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
 import os
@@ -14,11 +15,11 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-# 3 shards fit in a single parallel wave inside GitHub's 5 concurrent macOS runners on
-# public repos even while 1-2 other PRs or main builds run, avoiding wave-2 queueing and
-# GitHub's 15-minute macos-26 runner acquisition timeout. The 30-minute job limit
-# includes setup, retries and evidence upload.
-DEFAULT_SHARD_COUNT = 3
+# The verification is cut into parts that the Macs of a run claim one after another: the
+# Mac that built the app starts at once, and up to two more join when GitHub has them. A
+# part is about 14 minutes. Fewer parts leave Macs idle at the end; more parts only add
+# claims and uploads (3 to 9 parts differ by three minutes on the runs of 2026-12-24).
+DEFAULT_SHARD_COUNT = 6
 DEFAULT_TASK_SECONDS = 25.0
 ESTIMATED_TASK_SECONDS = {
     # Per-attempt planning allowances from run 50222053731, rounded up to 5s.
@@ -596,6 +597,227 @@ def cmd_run_shard(args):
     return 0 if shard_ok else 1
 
 
+CLAIM_PREFIX = "macos-claim-"
+EVIDENCE_PREFIX = "macos-verify-shard-"
+# The step of the build job after which the app is in GitHub's artifact storage.
+HANDOVER_STEP = "Hand the app over to the verification"
+PART_ARTIFACT = re.compile(
+    rf"^(?:(?P<claim>{CLAIM_PREFIX})|{EVIDENCE_PREFIX})(?P<part>\d+)"
+    r"(?:-(?P<outcome>passed|failed))?-(?P<archive>[0-9a-f]{12})-a(?P<attempt>\d+)(?:-g(?P<generation>\d+))?-")
+# How long a claim that no artifact shows may still be on its way. See next_part.
+GHOST_SECONDS = 60
+POLL_SECONDS = 20
+
+
+def archive_id(path):
+    """The app archive a claim or evidence belongs to: a rebuilt app needs new evidence."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
+
+
+def claim_name(part, archive, attempt, generation, suffix):
+    return f"{CLAIM_PREFIX}{part}-{archive}-a{attempt}-g{generation}-{suffix}"
+
+
+def evidence_name(part, outcome, archive, attempt, suffix):
+    return f"{EVIDENCE_PREFIX}{part}-{outcome}-{archive}-a{attempt}-{suffix}"
+
+
+class PartBoard:
+    """Which parts of the verification are claimed or done, read from the run's artifact names.
+
+    GitHub refuses a second artifact of the same name in one attempt of a run, already when
+    it is created. A claim is such an artifact, so of two Macs that claim a part at the same
+    time exactly one gets it. A later attempt repeats only what has not passed.
+    """
+
+    def __init__(self, names, total, archive, attempt):
+        self.total, self.claimed, self.passed, self.reported = total, set(), set(), set()
+        for match in filter(None, map(PART_ARTIFACT.match, names)):
+            if match["archive"] != archive:
+                continue
+            part, current = int(match["part"]), int(match["attempt"]) == attempt
+            if match["claim"]:
+                if current:
+                    self.claimed.add(part)
+            elif match["outcome"] == "passed":
+                self.passed.add(part)
+            elif current:
+                self.reported.add(part)
+
+    def unsettled(self):
+        """Parts without a passed result and without any result of this attempt."""
+        return [part for part in range(1, self.total + 1) if part not in self.passed | self.reported]
+
+    def open(self):
+        return [part for part in self.unsettled() if part not in self.claimed]
+
+
+def part_order(total, worker):
+    """Where a Mac starts looking: the build Mac (0) in front, helper 1 at the end, others between."""
+    parts = list(range(1, total + 1))
+    if worker == 0:
+        return parts
+    if worker == 1:
+        return parts[::-1]
+    return sorted(parts, key=lambda part: (abs(part - (total + 1) / 2), part))
+
+
+def next_part(read_names, total, archive, attempt, worker, tried, sleep=time.sleep):
+    """(part, generation) for this Mac to claim, or None when nothing is left to take.
+
+    `tried` maps the parts this Mac already tried to claim to the last generation it tried.
+    An upload that broke off can leave a name taken that no artifact shows: nobody owns the
+    part, and nobody can claim it under that name. Once nothing else is left and the claim
+    still does not show after a minute, the part is offered under the next generation.
+    """
+    def look():
+        try:
+            return PartBoard(read_names(), total, archive, attempt).open()
+        except Exception as error:  # noqa: BLE001 - the claim itself decides, not this list
+            print(f"::warning::could not read the claims of this run: {error}", flush=True)
+            return None
+
+    order = part_order(total, worker)
+    available = look()
+    fresh = [part for part in order if part not in tried and (available is None or part in available)]
+    if fresh:
+        return fresh[0], 1
+    if not available:
+        return None
+    sleep(GHOST_SECONDS)
+    available = look() or []
+    ghosts = [part for part in order if part in available]
+    return (ghosts[0], tried.get(ghosts[0], 0) + 1) if ghosts else None
+
+
+def run_github(args):
+    bridge = load_bridge()
+    return bridge, bridge.GitHub(args.repo, os.environ.get("GITHUB_TOKEN", ""), args.api)
+
+
+def artifact_names(github, run_id):
+    return [item["name"] for item in github.artifacts(run_id) if not item.get("expired")]
+
+
+def cmd_next_part(args):
+    _, github = run_github(args)
+    archive, suffix = archive_id(args.zip), f"{args.source_sha}-{args.run_id}"
+    tried = {}
+    if args.state.is_file():
+        tried = {int(part): last for part, last in json.loads(args.state.read_text()).items()}
+    found = next_part(lambda: artifact_names(github, args.run_id), args.total, archive,
+                      args.attempt, args.worker, tried)
+    if not found:
+        print("Every part of the verification is claimed or done.", flush=True)
+        write_github_output(args.github_output, {"part": ""})
+        return 0
+    part, generation = found
+    tried[part] = generation
+    args.state.write_text(json.dumps(tried))
+    args.claim_file.write_text(json.dumps({"part": part, "worker": args.worker,
+                                           "runner": os.environ.get("RUNNER_NAME", "")}) + "\n")
+    write_github_output(args.github_output, {
+        "part": part,
+        "claim": claim_name(part, archive, args.attempt, generation, suffix),
+        "passed": evidence_name(part, "passed", archive, args.attempt, suffix),
+        "failed": evidence_name(part, "failed", archive, args.attempt, suffix),
+    })
+    print(f"Claiming part {part} of {args.total}.", flush=True)
+    return 0
+
+
+def cmd_open_parts(args):
+    """Tell a Mac that came late whether there is anything left before it prepares itself."""
+    _, github = run_github(args)
+    try:
+        left = PartBoard(artifact_names(github, args.run_id), args.total,
+                         archive_id(args.zip), args.attempt).open()
+    except Exception as error:  # noqa: BLE001 - unreadable means look again when claiming
+        print(f"::warning::could not read the claims of this run: {error}", flush=True)
+        left = range(1, args.total + 1)
+    print(f"Parts nobody has taken yet: {', '.join(map(str, left)) or 'none'}", flush=True)
+    write_github_output(args.github_output, {"open": "true" if left else "false"})
+    return 0
+
+
+def cmd_wait_for_build(args, sleep=time.sleep):
+    """Hold the extra Macs back until the build job has stored the app; 1 when it never will."""
+    bridge, github = run_github(args)
+    while True:
+        try:
+            jobs = github.jobs(args.run_id)
+        except bridge.BridgeError as error:
+            print(f"::warning::could not read this run's jobs: {error}", flush=True)
+            jobs = []
+        build = next((job for job in jobs if job.get("name") == bridge.BUILD_JOB
+                      and job.get("run_attempt", args.attempt) == args.attempt), None)
+        if build:
+            steps = {step.get("name"): step.get("conclusion") for step in build.get("steps") or []}
+            if steps.get(HANDOVER_STEP) == "success":
+                print("The app is built; two more Macs can help to verify it.", flush=True)
+                return 0
+            if build.get("status") == "completed" or bridge._failed_steps(build):
+                print("The build stored no app, so there is nothing to verify.", flush=True)
+                return 1
+        sleep(POLL_SECONDS)
+
+
+def evidence_is_coming(bridge, jobs, board):
+    """Whether a part without a result can still get one, now that the build Mac is done."""
+    helpers = [job for job in jobs if str(job.get("name", "")).startswith(bridge.HELPER_JOB)
+               and job.get("status") != "completed"]
+    if any(part in board.claimed for part in board.unsettled()) \
+            and any(job.get("status") == "in_progress" for job in helpers):
+        return True
+    return bool(board.open() and helpers)
+
+
+def cmd_wait_for_evidence(args, sleep=time.sleep, clock=time.monotonic):
+    """Wait only for parts another Mac is working on, never for a Mac nobody needs.
+
+    Always 0: `aggregate` judges what is there and names what is missing.
+    """
+    bridge, github = run_github(args)
+    deadline = clock() + args.minutes * 60
+    while True:
+        try:
+            # Jobs first: a Mac stores its evidence before its job ends.
+            jobs = github.jobs(args.run_id)
+            board = PartBoard(artifact_names(github, args.run_id), args.total, args.archive, args.attempt)
+        except bridge.BridgeError as error:
+            print(f"::warning::could not read this run: {error}", flush=True)
+        else:
+            missing = ", ".join(map(str, board.unsettled()))
+            if not missing:
+                print("Every part has a result.", flush=True)
+                return 0
+            if not evidence_is_coming(bridge, jobs, board):
+                print(f"::warning::No Mac is working on part(s) {missing} any more.", flush=True)
+                return 0
+            print(f"Waiting for part(s) {missing}.", flush=True)
+        if clock() >= deadline:
+            print("::warning::Stopped waiting for the remaining parts.", flush=True)
+            return 0
+        sleep(POLL_SECONDS)
+
+
+def current_evidence(shard_dirs, archive):
+    """The result that counts for each part: of this app, and of the last attempt that has one."""
+    kept, latest = [], {}
+    for shard_dir in shard_dirs:
+        match = PART_ARTIFACT.match(shard_dir.name)
+        if not match:
+            kept.append(shard_dir)
+        elif match["archive"] == archive:
+            attempts = latest.setdefault(int(match["part"]), {})
+            attempts.setdefault(int(match["attempt"]), []).append(shard_dir)
+    for attempts in latest.values():
+        # Two results of one attempt mean two Macs ran the part: both are kept, and the
+        # aggregate fails on the duplicate instead of choosing one.
+        kept += attempts[max(attempts)]
+    return sorted(kept)
+
+
 def copy_tree_no_overwrite(source, destination):
     """Copy a directory tree, raising FileExistsError if any destination file already exists."""
     for path in sorted(source.rglob("*")):
@@ -720,10 +942,12 @@ def classify_earlier_jobs(bridge, jobs, annotations, source_sha):
     """Diagnosis of the build and verify jobs, or None while none of them failed.
 
     The aggregate job is still running when it asks, so it and any unfinished job are
-    left out: only a finished build or verify job explains a missing artifact.
+    left out: only a finished build or verify job explains a missing artifact. A helper
+    that never got a Mac explains nothing either: the other Macs do its work.
     """
-    finished = [job for job in jobs
-                if job.get("name") != bridge.AGGREGATE_JOB and job.get("status") == "completed"]
+    finished = [job for job in jobs if job.get("status") == "completed"
+                and job.get("name") not in (bridge.AGGREGATE_JOB, bridge.GATE_JOB)
+                and not bridge.spare_helper(job, annotations)]
     if not any(job.get("conclusion") in ("failure", "cancelled", "timed_out") for job in finished):
         return None
     return bridge.diagnose(finished, annotations, source_sha)
@@ -784,13 +1008,14 @@ def cmd_aggregate(args):
         errors.append("Build succeeded but build receipt directory is missing")
 
     # A job that never got a hosted runner, or an upload that failed, explains any
-    # missing receipt or shard below: name it first (#1226).
+    # missing receipt or shard below: it is named first (#1226), and only if one is missing.
+    causes = []
     if args.jobs_json and Path(args.jobs_json).is_file():
         bridge = load_bridge(root)
         jobs, annotations = read_recorded_jobs(args.jobs_json)
         diagnosis = classify_earlier_jobs(bridge, jobs, annotations, args.source_sha)
         if diagnosis:
-            errors[:0] = [line for line in diagnosis.lines if line.startswith("Cause:")]
+            causes = [line for line in diagnosis.lines if line.startswith("Cause:")]
 
     if args.build_result != "success":
         errors.append(f"Build job did not succeed (result={args.build_result})")
@@ -798,6 +1023,9 @@ def cmd_aggregate(args):
     manifests = []
     seen_shards = set()
     shard_dirs = discover_shard_dirs(args.shards_dir) if args.shards_dir else []
+    archive = merged / "ok-player-macos-arm64.zip"
+    if archive.is_file():
+        shard_dirs = current_evidence(shard_dirs, archive_id(archive))
     verify_shards_dir = merged / "verify-shards"
 
     if mode != "skip" and args.build_result == "success":
@@ -944,6 +1172,9 @@ def cmd_aggregate(args):
             if args.verify_result != "success":
                 errors.append(f"Verification matrix job did not succeed (result={args.verify_result})")
 
+    if errors:
+        errors[:0] = causes
+
     summary_lines = [
         f"source_sha={args.source_sha}",
         f"mode={mode}",
@@ -1033,7 +1264,35 @@ def main(argv=None):
     jobs_parser.add_argument("--summary", type=Path)
     jobs_parser.add_argument("--github-output", type=Path)
 
+    def run_command(name, handler, text, *, mac=False):
+        command = subparsers.add_parser(name, help=text)
+        command.set_defaults(handler=handler)
+        command.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+        command.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
+        command.add_argument("--attempt", type=int, default=int(os.environ.get("GITHUB_RUN_ATTEMPT") or 1))
+        command.add_argument("--api", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+        if mac:
+            command.add_argument("--total", type=int, required=True)
+            command.add_argument("--zip", type=Path, required=True)
+            command.add_argument("--github-output", type=Path, required=True)
+        return command
+
+    next_parser = run_command("next-part", cmd_next_part, "choose the next part for this Mac to claim", mac=True)
+    next_parser.add_argument("--source-sha", required=True)
+    next_parser.add_argument("--worker", type=int, required=True, help="0 is the build Mac, helpers count from 1")
+    next_parser.add_argument("--state", type=Path, required=True, help="what this Mac tried so far")
+    next_parser.add_argument("--claim-file", type=Path, required=True)
+    run_command("open-parts", cmd_open_parts, "is there a part nobody has claimed?", mac=True)
+    run_command("wait-for-build", cmd_wait_for_build, "wait until the build job has stored the app")
+    evidence_parser = run_command("wait-for-evidence", cmd_wait_for_evidence,
+                                  "wait for the parts other Macs still work on")
+    evidence_parser.add_argument("--total", type=int, required=True)
+    evidence_parser.add_argument("--archive", required=True, help="first 12 digits of the app archive's SHA-256")
+    evidence_parser.add_argument("--minutes", type=int, default=55)
+
     args = parser.parse_args(argv)
+    if hasattr(args, "handler"):
+        return args.handler(args)
     if args.command == "plan":
         return cmd_plan(args)
     if args.command == "run-shard":
