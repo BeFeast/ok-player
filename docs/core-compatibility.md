@@ -654,7 +654,8 @@ it hands its own libmpv engine to `okp_jellyfin_add_stream_protocol`, which adds
 stream protocol. The caller passes the address of `mpv_stream_cb_add_ro`, so `okp-ffi` still loads without
 libmpv; with a library that lacks the export the app browses but does not play. `YouTubeTools` asks
 `okp_youtube_tools_request` for the player's own yt-dlp and Deno (`managed_tools`), which the core checks and
-updates in the background; without one the app runs the copy it bundles. The `live-mpv` exports have
+updates in the background; without one the app runs the copy it bundles. `YouTubePlaylistPage` reads a
+playlist page with either copy through `okp_youtube_playlist_request`. The `live-mpv` exports have
 no C# binding.
 
 - **Sentinels are `Option`/enums, never magic values.** The convention noted for `Playlist`,

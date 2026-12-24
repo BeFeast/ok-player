@@ -85,7 +85,7 @@ pub unsafe extern "C" fn okp_playlist_library_request(
     CString::new(reply).map_or(ptr::null_mut(), CString::into_raw)
 }
 
-pub struct OkpPlaylistPreview(ResolveControl);
+pub struct OkpPlaylistPreview(pub(crate) ResolveControl);
 
 /// A single cancelable lookup, independent of the active playback session.
 #[unsafe(no_mangle)]

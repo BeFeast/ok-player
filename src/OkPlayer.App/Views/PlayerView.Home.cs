@@ -127,10 +127,10 @@ public sealed partial class PlayerView
     }
 
     /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>
-    private void OpenFromPlaylist(string path)
+    private void OpenFromPlaylist(string path, double? startAt = null)
     {
         _keepPage = true;
-        try { OpenMedia(path); }
+        try { OpenMedia(path, startAt: startAt); }
         finally { _keepPage = false; }
     }
 

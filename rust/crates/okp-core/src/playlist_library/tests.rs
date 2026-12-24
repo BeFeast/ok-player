@@ -123,6 +123,7 @@ fn opening_the_original_refetches_membership_without_editing_a_saved_copy() {
 fn preview_keeps_repeats_and_never_exposes_incomplete_or_unsafe_labels() {
     use crate::url_resolver::youtube_playlist::FlatEntry;
     let page = |truncated| FlatPlaylist {
+        title: None,
         truncated,
         entries: ["First", "https://cdn.example/hidden?token=private"]
             .into_iter()

@@ -1334,6 +1334,20 @@
         <views:SaveVideoCard x:Name="SaveVideoHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top"
                              MaxWidth="340" Margin="14,56,14,0" />
 
+        <!-- A YouTube playlist is being read, below the toast. What plays goes on. -->
+        <Border x:Name="PlaylistBar" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Top"
+                Margin="14,112,14,0" Padding="14,6,6,6" CornerRadius="12" RequestedTheme="Dark"
+                Background="{StaticResource OkOverVideoToastBrush}"
+                BorderThickness="0,1,0,0" BorderBrush="{StaticResource OkOverVideoHairlineBrush}">
+            <StackPanel Orientation="Horizontal" Spacing="12">
+                <ProgressRing x:Name="PlaylistRing" IsActive="False" Width="18" Height="18" />
+                <TextBlock x:Name="PlaylistBarText" Text="Reading the YouTube playlist&#x2026;" VerticalAlignment="Center"
+                           Foreground="#F2FFFFFF" FontSize="13" FontWeight="Medium" AutomationProperties.LiveSetting="Polite" />
+                <Button Content="Cancel" Click="OnPlaylistCancelClick" AllowFocusOnInteraction="False"
+                        AutomationProperties.Name="Cancel reading the playlist" />
+            </StackPanel>
+        </Border>
+
         <!-- ===== OSD toast (top-center, shared scrim style) ===== -->
         <Border x:Name="ToastHost" VerticalAlignment="Top" HorizontalAlignment="Center"
                 Margin="0,64,0,0" Padding="14,8" CornerRadius="12" Opacity="0" IsHitTestVisible="False"

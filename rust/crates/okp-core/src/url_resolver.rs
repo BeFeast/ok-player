@@ -909,6 +909,7 @@ pub fn resolve_with_yt_dlp_args_and_env(
 
 /// Both stream and flat playlist lookups use the configured executable, process
 /// group, deadline and output limits. A flat entry is never a playable stream.
+#[cfg(not(windows))]
 fn run_yt_dlp(
     executable: &Path,
     args: &[String],
@@ -954,6 +955,12 @@ fn run_yt_dlp_with_env(
                 Ok(())
             });
         }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
 
     let mut child = crate::process_spawn::spawn(&mut command).map_err(|error| {
@@ -1076,8 +1083,31 @@ fn terminate_child(child: &mut std::process::Child, control: &ResolveControl) {
     }
     #[cfg(not(unix))]
     let _ = control;
+    #[cfg(windows)]
+    kill_process_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// The player has no console to show a console program in.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The single-file `yt-dlp.exe` does its work in a second process. That one holds the
+/// output pipes, so ending only the first would wait for the whole lookup.
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    let Some(system) = std::env::var_os("SystemRoot") else {
+        return;
+    };
+    let _ = Command::new(Path::new(&system).join("System32").join("taskkill.exe"))
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 fn read_bounded(pipe: Option<impl Read>, limit: usize) -> io::Result<(Vec<u8>, bool)> {

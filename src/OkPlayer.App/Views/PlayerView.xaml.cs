@@ -142,12 +142,13 @@ public sealed partial class PlayerView : UserControl
     public PlayerView()
     {
         _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools);
+        _youTubePlaylists = new OkPlayer.Core.YouTubePlaylistOpener(_youTubeTools);
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
-            (text, path) => _folderDrop.Matches(text, path, _jellyfinQueue!.TitleOf(path)));
+            (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
-        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _jellyfinQueue.TitleOf,
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         InitializeComponent();
 
@@ -244,6 +245,7 @@ public sealed partial class PlayerView : UserControl
         if (_viewUnloaded) return;
         _viewUnloaded = true;
         _opens.CancelLookup();
+        _youTubePlaylists.Cancel();
         Log.Step("player shutdown: stopping timers and saving progress");
         _opens.NextGeneration();
         _previewToken++;
@@ -2718,6 +2720,11 @@ public sealed partial class PlayerView : UserControl
     /// file loads, so this is set once right after open — no per-open latch needed. -1 means "none"/off.</summary>
     private void ApplyLaunchTracks(int? subTrack, int? audioTrack)
     {
+        if (_youTubePlaylists.Reading)
+        {
+            _playlistTracks = (subTrack, audioTrack); // for its first video, not for what still plays
+            return;
+        }
         // -1 = explicit off; >= 1 = a real (1-based) mpv track. 0 would mean "auto" to mpv, so ignore it —
         // LaunchArgs already rejects 0, this just keeps the apply site self-defending.
         if (subTrack is int s)
@@ -2763,11 +2770,17 @@ public sealed partial class PlayerView : UserControl
         var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {
-            ShowToast("This YouTube link is not a single video");
+            if (OkPlayer.Core.YouTubePlaylistOpener.PageOf(pathOrUrl) is { } playlist)
+                _ = OpenYouTubePlaylistAsync(playlist, startAt);
+            else
+                ShowToast("This YouTube link is not a video or a playlist");
             return;
         }
         if (!_keepPage)
+        {
             _chosenOpens++;
+            _youTubePlaylists.Cancel();
+        }
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
@@ -2868,7 +2881,7 @@ public sealed partial class PlayerView : UserControl
     /// or just the file name for a local path.</summary>
     private string DisplayNameFor(string pathOrUrl)
     {
-        if (_jellyfinQueue.TitleOf(pathOrUrl) is { } title)
+        if (TitleOf(pathOrUrl) is { } title)
             return title;
         if (pathOrUrl.Contains("://", StringComparison.Ordinal))
             return pathOrUrl;

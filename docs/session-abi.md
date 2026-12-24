@@ -897,6 +897,12 @@ request cancellation with `okp_playlist_preview_cancel` and must wait for
 both calls to finish before `okp_playlist_preview_free`. Free returned strings
 with `okp_string_free`. Explicit playback resolves the original again.
 
+A shell that runs yt-dlp itself opens a playlist with `okp_youtube_playlist_page`,
+which gives the canonical address of a playlist page, or null for any other
+address, and `okp_youtube_playlist_request`, which reads its title and videos
+with one of the programs the shell names. It uses the same single-use handle and
+the same cancellation as the preview. Each video resolves when it is reached.
+
 `queue_view {}` projects the same playlist for the Up Next panel. It returns
 `rows` in playlist identity order, `current_index` for the pinned card, a
 `heading` for multiple items, and `scanning`. A row carries its playlist
