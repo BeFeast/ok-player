@@ -83,7 +83,8 @@ impl PageFacts {
             description: page.and_then(|page| page.description.clone()),
             thumbnail_url: None,
             chapters: page_chapters(chapters),
-            chapters_known: true,
+            // This reply may keep quiet about them, so none here does not mean none.
+            chapters_known: false,
         }
     }
 

@@ -1416,7 +1416,11 @@ fn fetch_next_metadata(origin: &str, video_id: &str, timeout: Duration) -> Optio
     let page_url = format!("{ORIGIN}/watch?v={video_id}");
     let page = crate::youtube_watch_page::from_next_reply(&page_url, video_id, &value);
     if title.is_some() || page.is_some() {
-        let facts = PageFacts::from_watch_page(title.clone(), &chapters, page.as_ref());
+        let facts = PageFacts::from_watch_page(
+            title.clone(),
+            &watch_page_chapters(&chapters, page.as_ref()),
+            page.as_ref(),
+        );
         page_facts::remember(&page_url, facts);
     }
     Some(NextMetadata {
@@ -1424,6 +1428,21 @@ fn fetch_next_metadata(origin: &str, video_id: &str, timeout: Duration) -> Optio
         chapters,
         page,
     })
+}
+
+/// The chapters of a watch page: its own list, or else the one in the description, which YouTube
+/// makes chapters of when it begins at 0:00.
+fn watch_page_chapters(
+    listed: &[ResolvedChapter],
+    page: Option<&youtube_access::YoutubeVideo>,
+) -> Vec<ResolvedChapter> {
+    if !listed.is_empty() {
+        return listed.to_vec();
+    }
+    page.and_then(|page| page.description.as_deref())
+        .map(parse_description_chapters)
+        .filter(|chapters| chapters.first().is_some_and(|first| first.start == 0.0))
+        .unwrap_or_default()
 }
 
 /// Read the public page of the YouTube video `url` into [`crate::page_facts`], without cookies.
@@ -1571,6 +1590,32 @@ fn build_resolved_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_page_without_a_list_names_its_chapters_in_the_description() {
+        let page = |text: &str| {
+            youtube_access::YoutubeVideo::from_page(
+                "https://youtu.be/aqz-KE-bpKQ",
+                None,
+                Some(text),
+            )
+        };
+        let starts = |listed: &[ResolvedChapter], text: &str| -> Vec<f64> {
+            watch_page_chapters(listed, page(text).as_ref())
+                .iter()
+                .map(|chapter| chapter.start)
+                .collect()
+        };
+        let listed = [ResolvedChapter {
+            start: 7.0,
+            title: None,
+        }];
+
+        assert_eq!(starts(&[], "0:00 Intro\n1:30 Song"), [0.0, 90.0]);
+        assert_eq!(starts(&listed, "0:00 Intro\n1:30 Song"), [7.0]);
+        assert_eq!(starts(&[], "1:30 the best part\n4:00 the end"), [0.0; 0]);
+        assert!(watch_page_chapters(&[], None).is_empty());
+    }
 
     #[test]
     fn parse_helpers_handle_escaped_iframe_api_and_sts_boundaries() {

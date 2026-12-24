@@ -471,23 +471,27 @@ fn a_picture_that_cannot_be_used_does_not_cost_the_chapters() {
 }
 
 #[test]
-fn a_file_that_brought_its_own_chapters_is_saved_as_it_is() {
-    let mut bench = Bench::new("own-chapters", "mkv");
-    page(&bench.url);
-    bench.save_as_saved();
-    let saved = bench.target.clone();
-    fs::rename(&saved, &bench.source).unwrap();
-    page_facts::remember(
-        &bench.url,
-        PageFacts {
-            title: Some("Another name".to_owned()),
-            ..PageFacts::default()
-        },
-    );
+fn a_file_that_brought_its_own_chapters_or_picture_is_saved_as_it_is() {
+    for name in ["own-chapters", "own-picture"] {
+        let mut bench = Bench::new(name, "mkv");
+        page(&bench.url);
+        bench.save_as_saved();
+        let picture = bench.root.path().join("cover.jpg");
+        fs::write(&picture, jpeg()).unwrap();
+        let mut args = vec!["-i", bench.target.to_str().unwrap(), "-c", "copy"];
+        args.extend(["-map", "0:v:0", "-map", "0:a:0"]);
+        if name == "own-picture" {
+            args.extend(["-map_chapters", "-1", "-attach", picture.to_str().unwrap()]);
+            args.extend(["-metadata:s:t", "mimetype=image/jpeg"]);
+        }
+        args.push(bench.source.to_str().unwrap());
+        ffmpeg(&args);
+        fs::remove_file(&bench.target).unwrap();
 
-    bench.save_as_saved();
+        bench.save_as_saved();
 
-    bench.assert_saved_as_it_was();
+        bench.assert_saved_as_it_was();
+    }
 }
 
 #[test]
@@ -595,7 +599,8 @@ fn a_cancelled_or_closed_save_stops_ffmpeg_and_leaves_nothing() {
         assert_eq!(bench.videos().len(), 2, "the unfinished file and the page");
 
         if close {
-            bench.save.shutdown();
+            // As the window does it, which then waits for the worker.
+            bench.save.shutdown_detached().unwrap().join().unwrap();
         } else {
             bench.save.cancel(None);
             let events = bench.finish();
@@ -612,19 +617,13 @@ fn a_cancelled_or_closed_save_stops_ffmpeg_and_leaves_nothing() {
     }
 }
 
-#[test]
-fn an_ffmpeg_that_only_repeats_itself_is_given_up() {
-    let bench = Bench::new("hanging", "mkv");
-    let tool = bench.root.path().join("ffmpeg");
-    let running = bench.root.path().join("running");
-    write_executable(
-        &tool,
-        format!(
-            "#!/bin/sh\necho $$ > '{}'\nwhile :; do echo out_time_us=5; sleep 0.01; done\n",
-            running.display()
-        ),
-    );
-    let request = SaveExportRequest::new(&bench.url, &bench.source, &bench.target);
+/// What `script` in the place of ffmpeg makes of the copy of a video of four seconds, and the
+/// progress it shows.
+fn copy_with(script: &str, silence_limit: Duration) -> (Result<CopyEnd, Unsaved>, Vec<f64>) {
+    let root = tempfile::tempdir().unwrap();
+    let tool = root.path().join("ffmpeg");
+    write_executable(&tool, format!("#!/bin/sh\n{script}\n"));
+    let request = SaveExportRequest::new("https://example.test/copy", "a.mkv", "b.mkv");
     let save = ChapterSave {
         request: &request,
         title: "",
@@ -632,17 +631,34 @@ fn an_ffmpeg_that_only_repeats_itself_is_given_up() {
         pages: OFFLINE,
         cancellation: &SaveExportCancellation::default(),
         journal: None,
+        silence_limit,
     };
-    let mut lines = 0;
+    let mut shown = Vec::new();
+    let outcome = save.copy_streams(&tool, &[], 4.0, |fraction, _| shown.push(fraction));
+    (outcome, shown)
+}
 
-    let outcome = save.run_tool(&tool, &[], Duration::from_millis(500), |_| {
-        lines += 1;
-        false
-    });
+#[test]
+fn an_ffmpeg_that_only_repeats_itself_is_given_up() {
+    // It would end by itself, and successfully, long after the limit.
+    let script = "i=0\nwhile [ $i -lt 40 ]; do\n\
+        printf 'total_size=9\\nout_time_us=2000000\\n'; sleep 0.5; i=$((i+1)); done";
+
+    let (outcome, _) = copy_with(script, Duration::from_secs(2));
 
     assert!(matches!(outcome, Err(Unsaved::CopyInstead)));
-    assert!(lines > 1, "it did report");
-    assert!(!is_running(bench.running()));
+}
+
+#[test]
+fn the_progress_never_goes_back() {
+    // ffmpeg ends a file that has a cover with the time of the cover.
+    let script = "printf 'out_time_us=1000000\\nout_time_us=N/A\\nout_time_us=3000000\\n'\n\
+        printf 'out_time_us=40000\\nprogress=end\\n'";
+
+    let (outcome, shown) = copy_with(script, SILENCE_LIMIT);
+
+    assert!(matches!(outcome, Ok(CopyEnd::Finished)));
+    assert_eq!(shown, [0.25, 0.75]);
 }
 
 #[test]
@@ -665,7 +681,7 @@ fn a_page_that_does_not_answer_does_not_hold_the_cancellation() {
         matches!(events.last(), Some(SaveVideoEvent::Canceled { .. })),
         "{events:?}"
     );
-    assert!(started.elapsed() < PAGE_LIMIT);
+    assert!(started.elapsed() < PAGE_LIMIT / 2);
     assert_eq!(bench.videos(), [""; 0]);
     drop(held);
 }

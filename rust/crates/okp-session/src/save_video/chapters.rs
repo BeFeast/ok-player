@@ -26,8 +26,9 @@ use super::{RegisteredDownloadStaging, download_folder};
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// A description of a file takes milliseconds; a sleeping disk needs seconds.
 const OUTLINE_LIMIT: Duration = Duration::from_secs(60);
-/// ffmpeg reports twice a second while it copies. One that gets no further for so long hangs.
-const SILENCE_LIMIT: Duration = Duration::from_secs(180);
+/// One that gets no further for so long hangs. Generous, because it is silent while a slow
+/// network folder takes in the end of a large file, and the viewer can cancel at any time.
+pub(super) const SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// Room for the description and the chapters of a page, which ffmpeg prints before the streams.
 const MAX_TOOL_TEXT: usize = 1024 * 1024;
 const PAGE_LIMIT: Duration = Duration::from_secs(12);
@@ -58,6 +59,8 @@ pub(super) struct ChapterSave<'a> {
     pub(super) cancellation: &'a SaveExportCancellation,
     /// `None` in a private session.
     pub(super) journal: Option<&'a Arc<SaveStagingJournal>>,
+    /// [`SILENCE_LIMIT`], or less in a test.
+    pub(super) silence_limit: Duration,
 }
 
 /// How a run of ffmpeg ended that was not cancelled.
@@ -202,7 +205,7 @@ impl ChapterSave<'_> {
     ) -> Result<CopyEnd, Unsaved> {
         let mut bytes = 0;
         let mut done = 0.0;
-        let (status, text) = self.run_tool(ffmpeg, args, SILENCE_LIMIT, |line| {
+        let (status, text) = self.run_tool(ffmpeg, args, self.silence_limit, |line| {
             if let Some(size) = line.strip_prefix("total_size=") {
                 let written = size.trim().parse().unwrap_or(bytes);
                 std::mem::replace(&mut bytes, written) != written
@@ -210,8 +213,13 @@ impl ChapterSave<'_> {
                 .filter(|sample| !sample.ended)
                 .and_then(|sample| sample.fraction)
             {
-                report(fraction, bytes);
-                std::mem::replace(&mut done, fraction) != fraction
+                // The last report of a file with a cover is the time of that one picture.
+                let further = fraction > done;
+                if further {
+                    done = fraction;
+                    report(done, bytes);
+                }
+                further
             } else {
                 false
             }

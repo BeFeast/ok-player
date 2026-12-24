@@ -10,7 +10,9 @@ use std::process::Command as Process;
 
 use common::{engine_lock, headless_config, wait_for};
 use okp_core::page_facts::{PageChapter, PageFacts};
-use okp_core::save_remux::{MediaOutline, RemuxContainer, RemuxFiles, page_ffmetadata, remux_args};
+use okp_core::save_remux::{
+    MediaOutline, RemuxContainer, RemuxFiles, outline_args, page_ffmetadata, remux_args,
+};
 use okp_session::Session;
 use okp_session::protocol::{Command, DispatchResult, MediaSource, SourceKind, Status};
 use okp_test_fixtures::unique_temp_dir;
@@ -78,6 +80,12 @@ fn a_saved_file_opens_with_its_chapters_and_not_with_its_cover() {
                 output: &saved,
             },
         ));
+        let described = Process::new("ffmpeg")
+            .args(outline_args(container, &saved))
+            .output()
+            .unwrap();
+        let described = MediaOutline::parse(&String::from_utf8_lossy(&described.stderr));
+        assert!(described.has_picture(), "{extension}: {described:?}");
 
         let session = Session::new(&headless_config(root.path())).expect("libmpv starts");
         let opened = session.dispatch(&Command::Open {

@@ -41,7 +41,7 @@ use crate::media_download::{MediaDownloadJob, Notify};
 
 mod chapters;
 
-use chapters::{ChapterSave, PageSource, Unsaved};
+use chapters::{ChapterSave, PageSource, SILENCE_LIMIT, Unsaved};
 
 const EXPLICIT_SAVE_MAX_BYTES: u64 = u64::MAX;
 const COPY_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
@@ -1372,6 +1372,7 @@ impl SessionSaveVideo {
                     pages,
                     cancellation: &worker_cancellation,
                     journal: copy_journal.as_ref(),
+                    silence_limit: SILENCE_LIMIT,
                 }
                 .run(|stage, bytes| {
                     let _ = sender.send(CopyEvent::Stage(stage, bytes));

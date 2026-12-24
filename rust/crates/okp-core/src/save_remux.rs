@@ -8,6 +8,7 @@ use std::path::Path;
 use crate::page_facts::{PageChapter, PageFacts};
 use crate::time_code;
 use crate::url_resolver::{ResolvedChapter, chapters_to_ffmetadata, escape_ffmetadata};
+use crate::youtube_access::is_video_title;
 
 const FFMETADATA_HEADER: &str = ";FFMETADATA1\n";
 /// How much the length may differ after the copy, in seconds. A container rounds, and a sound
@@ -139,7 +140,7 @@ pub fn outline_args(container: RemuxContainer, file: &Path) -> Vec<OsString> {
     args
 }
 
-/// The page as an ffmetadata document. `None` when no chapter lies within `duration`: such a
+/// The page as an ffmetadata document; `title` is for a page that names none. `None` when no chapter lies within `duration`: such a
 /// video is saved as it is.
 #[must_use]
 pub fn page_ffmetadata(facts: &PageFacts, title: &str, duration: f64) -> Option<String> {
@@ -153,9 +154,11 @@ pub fn page_ffmetadata(facts: &PageFacts, title: &str, duration: f64) -> Option<
         })
         .collect();
     let chapters = chapters_to_ffmetadata(&chapters, Some(duration))?;
+    // The name of the file may come from an address.
+    let title = Some(title).filter(|title| is_video_title(title));
     let mut document = String::from(FFMETADATA_HEADER);
     for (name, value) in [
-        ("title", Some(facts.title.as_deref().unwrap_or(title))),
+        ("title", facts.title.as_deref().or(title)),
         ("artist", facts.channel.as_deref()),
         ("date", facts.published.as_deref()),
         ("description", facts.description.as_deref()),
@@ -205,11 +208,9 @@ pub fn remux_args(
     } else {
         args.extend(words(&["-map", "0"]));
     }
-    // Without a disposition named here ffmpeg marks the first of several tracks as the default,
-    // and a player would begin to show subtitles nobody asked for.
-    if outline.count("Video: ") > 0 {
-        args.extend(words(&["-disposition:v:0", "default"]));
-    }
+    // Unless some disposition is named, ffmpeg marks the first of several tracks as the default,
+    // and a player would begin to show subtitles nobody asked for. This one changes nothing.
+    args.extend(words(&["-disposition:0", "-karaoke"]));
     args.extend(words(&[
         "-c",
         "copy",
@@ -364,6 +365,9 @@ At least one output file must be specified";
             )
         );
         assert_eq!(page_ffmetadata(&PageFacts::default(), "Name", 60.0), None);
+        let address = "https://r1.googlevideo.com/videoplayback?sig=x";
+        let document = page_ffmetadata(&facts, address, 60.0).unwrap();
+        assert!(!document.contains("sig"), "{document}");
     }
 
     #[test]
