@@ -1248,7 +1248,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("song.flac");
         fs::write(&path, b"media").unwrap();
-        let list = Playlist::from_items(vec![PlaylistItem::Local(path)], None, false);
+        let song = PlaylistItem::Local(path);
+        let list = Playlist::from_items(vec![song.clone()], Some(&song), false);
         let queue = ResumeQueue::capture(&list, 5.0).unwrap();
 
         save(dir.path(), &queue).unwrap();

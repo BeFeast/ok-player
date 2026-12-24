@@ -332,18 +332,18 @@ fn a_missing_current_file_is_not_replaced_by_another_one() {
 }
 
 #[test]
-fn an_address_with_a_password_never_reaches_the_disk() {
-    let folder = Folder::new();
-    let run = folder.playing();
-    let secret = "http://viewer:secret@127.0.0.1:9/film.mp4";
-    assert!(matches!(
-        queue_playlist_items(
-            &run.state,
-            vec![PlaylistItem::Url(secret.to_owned())],
-            QueueInsertMode::Append
-        ),
-        QueueOutcome::Queued(1)
-    ));
-    run.stop();
-    assert!(!folder.document().exists());
+fn an_address_with_a_credential_never_reaches_the_disk() {
+    for secret in [
+        "http://viewer:secret@127.0.0.1:9/film.mp4",
+        "http://127.0.0.1:9/film.mp4?token=secret",
+    ] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let rows = vec![folder.item(0), PlaylistItem::Url(secret.to_owned())];
+        assert!(play_list(&run.state, rows.clone()));
+        run.until_loaded();
+        assert_eq!(run.items(), rows);
+        run.stop();
+        assert!(!folder.document().exists(), "{secret}");
+    }
 }
