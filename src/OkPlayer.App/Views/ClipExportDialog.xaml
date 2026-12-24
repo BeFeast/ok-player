@@ -16,10 +16,12 @@
         <StackPanel Spacing="12" Padding="0,0,16,0">
             <TextBlock x:Name="SourceText" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkTextSecondaryBrush}" />
 
-            <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBox x:Name="StartBox" Header="Start" Width="120" TextChanged="OnRangeChanged" />
-                <TextBox x:Name="EndBox" Header="End" Width="120" TextChanged="OnRangeChanged" />
-                <Button x:Name="LoopButton" Content="Use A&#x2013;B loop" VerticalAlignment="Bottom" Click="OnUseLoop" />
+            <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                    <TextBox x:Name="StartBox" Grid.Column="0" Header="Start" MinWidth="196" HorizontalAlignment="Stretch" TextChanged="OnRangeChanged" />
+                    <TextBox x:Name="EndBox" Grid.Column="1" Header="End" MinWidth="196" HorizontalAlignment="Stretch" TextChanged="OnRangeChanged" />
+                </Grid>
+                <Button x:Name="LoopButton" Content="Use A&#x2013;B loop" HorizontalAlignment="Left" Click="OnUseLoop" />
             </StackPanel>
 
             <RadioButtons x:Name="FormatButtons" Header="Format" MaxColumns="2" SelectedIndex="0"

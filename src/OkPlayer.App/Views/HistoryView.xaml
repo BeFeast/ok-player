@@ -16,6 +16,7 @@
 
         <ScrollViewer Grid.Row="0" x:Name="Scroll" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollMode="Disabled" ZoomMode="Disabled" Padding="0">
+            <Grid>
             <StackPanel MaxWidth="792" HorizontalAlignment="Stretch" Padding="26,30,26,40">
 
                 <!-- header: back + title + search -->
@@ -341,6 +342,7 @@
                     </Border>
                 </Grid>
             </StackPanel>
+            </Grid>
         </ScrollViewer>
 
         <!-- footer: left goes back Home, center records pill, right gear -->
