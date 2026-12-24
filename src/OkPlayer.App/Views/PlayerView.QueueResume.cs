@@ -82,8 +82,6 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _queueReturn.CameBack(queue);
         RebuildUpNext();
         ApplyMediaPresence();
-        if (_playlist.Count > 1 && !_panelOpen)
-            TogglePanel();
     }
 
     /// <summary>The queue in front as it is parked while its title has not opened.</summary>

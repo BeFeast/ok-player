@@ -191,15 +191,14 @@ public sealed partial class PlayerView
     }
 
     /// <summary>The way back, on Home, in History and in both menus.</summary>
-    /// <returns>How many bars are shown.</returns>
-    private int ShowParked(bool onPage)
+    private void ShowParked(bool onPage)
     {
-        int waits = ShowWaitingBar(onPage) ? 1 : 0;
+        ShowWaitingBar(onPage);
         ParkedLane? parked = _lanes.Parked;
         ReturnMenuItem.Visibility = ReturnMoreItem.Visibility = VisIf(parked is not null);
         ParkedBar.Visibility = VisIf(onPage && parked is not null);
         if (parked is null)
-            return waits;
+            return;
         string label = MediaLanes.ReturnLabel(parked.Lane);
         ReturnMenuItem.Text = ReturnMoreItem.Text = ParkedButtonText.Text = label;
         ParkedTitle.Text = parked.Title;
@@ -207,6 +206,5 @@ public sealed partial class PlayerView
         ParkedIcon.Glyph = parked.Lane == MediaLane.Music ? "\uE8D6" : "\uE714";
         Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(ParkedButton, MediaLanes.ReturnHint(parked.Lane));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ParkedButton, $"{label}: {parked.Title}");
-        return onPage ? waits + 1 : waits;
     }
 }

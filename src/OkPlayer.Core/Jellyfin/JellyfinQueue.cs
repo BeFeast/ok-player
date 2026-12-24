@@ -14,7 +14,8 @@ public sealed record JellyfinReopened(JellyfinPlayback? Playback, string? Proble
 /// thread.
 /// </summary>
 /// <param name="canPlay">Whether the player can open an <c>okpjellyfin://</c> location.</param>
-public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> canPlay) : IFilmPageSource
+/// <param name="whyNot">What to say while it cannot; <see cref="JellyfinBrowser.PlaybackUnavailable"/> without it.</param>
+public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> canPlay, Func<string>? whyNot = null) : IFilmPageSource
 {
     private readonly Dictionary<string, JellyfinPlayback> _titles = new(StringComparer.OrdinalIgnoreCase); // as Playlist
     private int _request; // for a title of a queue
@@ -128,7 +129,7 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
         try
         {
             answer = service() is not { } jellyfin ? Fails(JellyfinService.SignInFirst)
-                : !canPlay() ? Fails(JellyfinBrowser.PlaybackUnavailable)
+                : !canPlay() ? Fails(whyNot?.Invoke() ?? JellyfinBrowser.PlaybackUnavailable)
                 : await ask(jellyfin);
         }
         catch (JellyfinException e)

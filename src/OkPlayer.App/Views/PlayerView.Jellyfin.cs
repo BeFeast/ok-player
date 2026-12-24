@@ -64,7 +64,7 @@ public sealed partial class PlayerView
     {
         if (_jellyfinWindow is null)
         {
-            var window = new JellyfinWindow(Jellyfin, EngineOpensJellyfin);
+            var window = new JellyfinWindow(Jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
             window.Choosing += () =>
             {
                 _queueReturn.Choosing();
