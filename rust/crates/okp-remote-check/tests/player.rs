@@ -554,10 +554,10 @@ fn the_request_that_locks_the_pairing_takes_the_code_from_the_screen() {
     };
     assert_eq!(answer.code(), "pairing_locked");
     player.paths();
-    let screens = player
+    let mut screens = player
         .events
         .iter()
         .filter(|event| event["event"] == "screen");
-    let last = screens.last().unwrap();
+    let last = screens.next_back().unwrap();
     assert!(last["code"].is_null());
 }

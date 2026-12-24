@@ -481,7 +481,12 @@ fn neither_a_relay_nor_silent_connections_get_in_the_way_of_the_real_player() {
     phone.move_to(relay.address());
     assert_eq!(phone.get("/v1/state").unwrap().code(), "unpaired");
     phone.move_to(real.address());
-    let mut silent = Phone::new(real.address());
-    silent.hold(3, Channel::Tls, false).unwrap();
+    // An address where no paired phone has signed yet gets four connections in all,
+    // so the phone has to be a known one before the silent ones come.
     assert_eq!(phone.get("/v1/state").unwrap().status, 200);
+    let mut silent = Phone::new(real.address());
+    silent.hold(6, Channel::Tls, false).unwrap();
+    for _ in 0..5 {
+        assert_eq!(phone.get("/v1/state").unwrap().status, 200);
+    }
 }
