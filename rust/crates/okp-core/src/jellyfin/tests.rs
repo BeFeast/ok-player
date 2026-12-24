@@ -9,6 +9,7 @@ mod identity;
 mod libraries;
 mod music;
 mod playlists;
+mod resume;
 mod saved;
 mod sorting;
 mod subtitles;

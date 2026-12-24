@@ -10,15 +10,25 @@
 //! ([`ShellQueueResume::quit`]). The document and its rules are
 //! [`crate::queue_resume`]'s. Reads and writes of the queue run on threads of
 //! their own: the media may be on a sleeping or disconnected volume.
+//!
+//! A queue that stops in a Jellyfin title cannot load at once. The shell shows it
+//! with rows that open nothing and says so with [`ShellQueueResume::wait`]. When an
+//! account is there, it asks its client for [`ShellQueueResume::jellyfin_rows`] and
+//! gives the answer to [`ShellQueueResume::answered`], which says which rows open now
+//! and whether the title may load. Until then the queue stays on disk.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+
+use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
-use crate::queue_resume::{self, ResumeQueue};
+use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot};
 
 /// The queue in front when the shell closes.
 pub struct FrontQueue<'a> {
@@ -34,14 +44,68 @@ pub struct FrontQueue<'a> {
     pub resume_enabled: bool,
 }
 
+/// The row a restored queue stops in, and where it starts.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    row: PlaylistItem,
+    position: f64,
+}
+
+/// The rows of a queue that one account may open again.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JellyfinRows(Vec<(PlaylistItem, JellyfinRef)>);
+
+impl JellyfinRows {
+    /// Whether there is nothing to ask for.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The `prepareplaylist` request of [`jellyfin::Jellyfin::request`] for them. Its
+    /// batch has to be activated before the streams are used.
+    #[must_use]
+    pub fn request(&self) -> Value {
+        let sources: Vec<_> = self
+            .0
+            .iter()
+            .map(|(_, reference)| reference.to_playlist_source())
+            .collect();
+        json!({"action": "prepareplaylist", "sources": sources})
+    }
+
+    /// Whether one of them is still in `list`. Otherwise the answer is not wanted.
+    #[must_use]
+    pub fn still_in(&self, list: &Playlist) -> bool {
+        self.0.iter().any(|(row, _)| list.items().contains(row))
+    }
+}
+
+/// What the answer of a Jellyfin client changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answered {
+    /// Rows of the queue and what takes their place, also when the server does not
+    /// offer the title now.
+    pub rows: Vec<(PlaylistItem, PlaylistItem)>,
+    /// Load the current row now, paused, this many seconds in.
+    pub start: Option<f64>,
+}
+
 /// One shell process' side of the handoff.
 #[derive(Debug, Default)]
 pub struct ShellQueueResume {
     profile: Option<PathBuf>,
     pending: Option<Receiver<ResumeQueue>>,
     ready: bool,
-    /// Where the restored item starts, for a quit before it has loaded.
-    opening_at: Option<f64>,
+    private_session: bool,
+    /// For a quit before the restored item has loaded: a Jellyfin title that waits for
+    /// its account, or an item that is loading.
+    place: Option<Place>,
+    /// The Jellyfin document of the last start is on disk, or a thread puts it there.
+    kept: bool,
+    // Bumped under its lock when that document is dropped. The thread publishes under
+    // the same lock and only if the count is unchanged, so it cannot come back.
+    dropped: Arc<Mutex<u64>>,
 }
 
 impl ShellQueueResume {
@@ -58,6 +122,7 @@ impl ShellQueueResume {
     ) {
         self.cancel();
         self.profile = profile.map(Path::to_owned);
+        self.private_session = private_session;
         if private_session {
             return;
         }
@@ -65,19 +130,44 @@ impl ShellQueueResume {
             self.clear();
             return;
         }
-        // Claimed here, so that a slow reader never takes a later quit's queue.
-        // Without a saved queue this is one failed lookup and no thread.
-        let Some(Ok(Some(claim))) = self.profile.as_deref().map(queue_resume::claim) else {
+        let Some(profile) = self.profile.clone() else {
             return;
         };
+        // Claimed here, so that a slow reader never takes a later quit's queue.
+        // Without a saved queue these are two failed lookups and no thread.
+        let (claim, slot) = match queue_resume::claim(&profile) {
+            Ok(Some(claim)) => {
+                // This version leaves one document. With both, a version that does not
+                // know the other one closed later.
+                drop_jellyfin(&profile, &self.dropped);
+                (claim, Slot::Shared)
+            }
+            _ => match queue_resume::claim_in(&profile, Slot::Jellyfin) {
+                Ok(Some(claim)) => (claim, Slot::Jellyfin),
+                _ => return,
+            },
+        };
         let (send, receive) = mpsc::channel();
+        let dropped = Arc::clone(&self.dropped);
+        let count = *lock(&dropped);
         let reader = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
-                if let Ok(Some(queue)) = claim.read() {
-                    let _ = send.send(queue);
+                let Ok(Some(queue)) = claim.read() else {
+                    return;
+                };
+                // It may wait for an account longer than this process lives.
+                if slot == Slot::Jellyfin
+                    && let Ok(prepared) = queue_resume::prepare_in(&profile, slot, &queue)
+                {
+                    let dropped = lock(&dropped);
+                    if *dropped == count {
+                        let _ = prepared.commit_if_absent();
+                    }
                 }
+                let _ = send.send(queue);
             });
+        self.kept = reader.is_ok() && slot == Slot::Jellyfin;
         self.pending = reader.is_ok().then_some(receive);
     }
 
@@ -86,20 +176,42 @@ impl ShellQueueResume {
         self.ready = true;
     }
 
+    /// The private session was switched. In it nothing comes back and nothing on disk
+    /// changes. A title that waits for its account still waits after it.
+    pub fn set_private(&mut self, private_session: bool) {
+        self.private_session = private_session;
+        if private_session {
+            self.pending = None;
+        }
+    }
+
     /// Something else was opened, closed or asked for: nothing comes back.
     pub fn cancel(&mut self) {
         self.pending = None;
-        self.opening_at = None;
+        self.place = None;
+        if !self.private_session {
+            self.drop_kept();
+        }
     }
 
     /// History was cleared or something was removed from it. A queue that is
     /// still being read may hold it, so that queue does not come back.
     pub fn discard_unread(&mut self) {
-        self.pending = None;
+        if self.pending.take().is_some() {
+            self.drop_kept();
+        }
+    }
+
+    /// The queue that waits for its account must not come back either: what was
+    /// removed from History is in it.
+    pub fn discard_kept(&mut self) {
+        self.discard_unread();
+        self.drop_kept();
     }
 
     /// The saved queue, once, when it was read and the player is ready. The
-    /// caller loads its current item paused, or drops the queue.
+    /// caller loads its current item paused, drops the queue, or, when
+    /// [`ResumeQueue::current_is_jellyfin`], shows it and calls [`Self::wait`].
     pub fn take(&mut self) -> Option<ResumeQueue> {
         if !self.ready {
             return None;
@@ -119,17 +231,83 @@ impl ShellQueueResume {
         self.pending.is_some()
     }
 
-    /// The taken queue is loading, `position` seconds into its current item.
-    pub fn restoring(&mut self, position: f64) {
-        self.opening_at = Some(position);
+    /// The taken queue is loading `row`, `position` seconds in.
+    pub fn restoring(&mut self, row: PlaylistItem, position: f64) {
+        self.place = Some(Place { row, position });
     }
 
-    fn clear(&self) {
-        if let Some(profile) = &self.profile
-            && let Err(error) = queue_resume::clear(profile)
+    /// The taken queue is on screen, and `row`, its current one, opens nothing until
+    /// its account is there. Then it starts `position` seconds in.
+    pub fn wait(&mut self, row: PlaylistItem, position: f64) {
+        self.place = Some(Place { row, position });
+    }
+
+    /// Where `row` starts, when it is the title that waits for its account or that has
+    /// not loaded yet.
+    #[must_use]
+    pub fn place_of(&self, row: &PlaylistItem) -> Option<f64> {
+        let place = self.place.as_ref().filter(|place| place.row == *row)?;
+        Some(place.position)
+    }
+
+    /// What to ask the client for, whose `visibility` reply named `profile` as its
+    /// `playlistProfile`. The rows of another account or server are left out: they stay
+    /// as they are and wait for their own.
+    #[must_use]
+    pub fn jellyfin_rows(&self, list: &Playlist, profile: Option<&str>) -> JellyfinRows {
+        let mut rows = queue_resume::unauthorized_rows(list);
+        rows.retain(|(_, row)| !self.private_session && Some(row.profile.as_str()) == profile);
+        JellyfinRows(rows)
+    }
+
+    /// The client answered `asked` with `streams`, one for each. `None` when that is no
+    /// answer to it. The current row starts only while nothing else was opened since.
+    pub fn answered(
+        &mut self,
+        asked: &JellyfinRows,
+        streams: Vec<String>,
+        list: &Playlist,
+    ) -> Option<Answered> {
+        if streams.len() != asked.0.len()
+            || !streams.iter().all(|url| jellyfin::is_direct_play(url))
         {
+            return None;
+        }
+        let mut start = None;
+        let mut rows = Vec::with_capacity(streams.len());
+        for ((row, _), stream) in asked.0.iter().zip(streams) {
+            let opens = !jellyfin::is_unavailable_playlist_stream(&stream);
+            let stream = PlaylistItem::Url(stream);
+            if let Some(place) = &mut self.place
+                && place.row == *row
+            {
+                place.row = stream.clone();
+                if opens && !self.private_session && list.current() == Some(row) {
+                    start = Some(place.position);
+                }
+            }
+            rows.push((row.clone(), stream));
+        }
+        Some(Answered { rows, start })
+    }
+
+    fn drop_kept(&mut self) {
+        if std::mem::take(&mut self.kept)
+            && let Some(profile) = &self.profile
+        {
+            drop_jellyfin(profile, &self.dropped);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.kept = false;
+        let Some(profile) = &self.profile else {
+            return;
+        };
+        if let Err(error) = queue_resume::clear(profile) {
             eprintln!("Could not drop the saved queue: {}", error.kind());
         }
+        drop_jellyfin(profile, &self.dropped);
     }
 
     /// The shell closes: keep `front` for the next start, or make sure nothing
@@ -146,9 +324,14 @@ impl ShellQueueResume {
         // Closed before the queue of the last start was on screen: keep it.
         let unread = pending.filter(|_| front.source.is_none() && front.resume_enabled);
         if queue.is_none() && unread.is_none() {
-            self.clear();
+            // What waits for its account is on disk already, unless something was opened
+            // or forgotten since.
+            if !(self.kept && front.resume_enabled) || self.waiting_row_left(front) {
+                self.clear();
+            }
             return None;
         }
+        let dropped = Arc::clone(&self.dropped);
         thread::Builder::new()
             .name("queue-quit".into())
             .spawn(move || {
@@ -157,28 +340,72 @@ impl ShellQueueResume {
                 else {
                     return;
                 };
-                let saved = queue_resume::prepare(&profile, &queue).and_then(|prepared| {
-                    if Instant::now() < deadline {
-                        prepared.commit()
-                    } else {
-                        Err(std::io::ErrorKind::TimedOut.into())
-                    }
-                });
-                if let Err(error) = saved {
+                if let Err(error) = save(&profile, &queue, deadline, &dropped) {
                     eprintln!("Could not keep the queue: {}", error.kind());
                 }
             })
             .ok()
     }
 
+    /// The viewer took the title that waited out of the queue, or chose another row.
+    fn waiting_row_left(&self, front: &FrontQueue<'_>) -> bool {
+        self.place
+            .as_ref()
+            .zip(front.playlist)
+            .is_some_and(|(place, list)| list.current() != Some(&place.row))
+    }
+
     fn capture(&self, front: &FrontQueue<'_>) -> Option<ResumeQueue> {
         let list = front.playlist?;
-        if !front.resume_enabled || front.source.is_none() || front.source != list.current() {
+        let current = list.current()?;
+        if !front.resume_enabled {
             return None;
         }
-        let queue = ResumeQueue::capture(list, front.position.or(self.opening_at)?)?;
-        // Nothing can authorize a Jellyfin stream for the next start yet, and no
-        // other item may stand in for the current one.
-        (!queue.current_is_jellyfin()).then(|| queue.in_lane(front.lane))
+        let place = self.place.as_ref().filter(|place| place.row == *current);
+        let place = place.map(|place| place.position);
+        let queue = match front.source {
+            Some(source) if source == current => {
+                ResumeQueue::capture(list, front.position.or(place)?)
+            }
+            Some(_) => None,
+            None => ResumeQueue::capture_waiting(list, place?),
+        };
+        Some(queue?.in_lane(front.lane))
     }
+}
+
+fn lock(count: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
+    count.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn drop_jellyfin(profile: &Path, dropped: &Mutex<u64>) {
+    let mut dropped = lock(dropped);
+    *dropped = dropped.wrapping_add(1);
+    if let Err(error) = queue_resume::clear_in(profile, Slot::Jellyfin) {
+        eprintln!("Could not drop the saved queue: {}", error.kind());
+    }
+}
+
+/// One quit leaves one document.
+fn save(
+    profile: &Path,
+    queue: &ResumeQueue,
+    deadline: Instant,
+    dropped: &Mutex<u64>,
+) -> std::io::Result<()> {
+    let slot = if queue.current_is_jellyfin() {
+        Slot::Jellyfin
+    } else {
+        Slot::Shared
+    };
+    let prepared = queue_resume::prepare_in(profile, slot, queue)?;
+    if Instant::now() >= deadline {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    prepared.commit()?;
+    match slot {
+        Slot::Shared => drop_jellyfin(profile, dropped),
+        Slot::Jellyfin => queue_resume::clear(profile)?,
+    }
+    Ok(())
 }
