@@ -1,0 +1,434 @@
+//! The place in a Jellyfin film, through the shell's own requests and queue, against a
+//! loopback server that plays Jellyfin (#1584). No display is needed.
+
+use super::*;
+use crate::jellyfin_view::{overview_request, visibility_request};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const ID: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
+const LENGTH: u64 = 2_097_155;
+const RUNTIME_TICKS: u64 = 72_000_000_000; // two hours
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A Jellyfin server on the loopback that answers by route and writes down every request.
+struct Server {
+    url: String,
+    lines: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/jf/", listener.local_addr().unwrap());
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (lines, stop) = (Arc::clone(&lines), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            answer(&stream, &lines);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(e) => panic!("the test server failed: {e}"),
+                    }
+                }
+            })
+        };
+        Self {
+            url,
+            lines,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>) {
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let line = line.trim_end().to_owned();
+    lines.lock().unwrap().push(line.clone());
+    let path = line.split(' ').nth(1).unwrap_or("");
+    let route = path.split('?').next().unwrap_or("");
+    let (status, headers, body): (u16, String, Vec<u8>) = if route.ends_with("/Videos/")
+        || route.contains("/Videos/")
+    {
+        (
+            206,
+            format!("Content-Range: bytes 0-0/{LENGTH}\r\nETag: \"one\"\r\n"),
+            vec![0],
+        )
+    } else {
+        let json = if route.ends_with("/Users/AuthenticateByName") {
+            json!({"User":{"Id":"00000000-0000-0000-0000-000000000011","Name":"Viewer"},
+                "ServerId":"00000000-0000-0000-0000-000000000801","AccessToken":"private-token"})
+        } else if route.ends_with(&format!("/Items/{ID}/PlaybackInfo")) {
+            json!({"MediaSources":[{"Id":"edit","Protocol":"File","SupportsDirectPlay":true,
+                "Container":"mkv","RunTimeTicks":RUNTIME_TICKS,"Size":LENGTH}]})
+        } else if route.ends_with("/UserItems/Resume") || route.ends_with("/Items") {
+            // Nothing on the server knows the place: it is kept on this computer only.
+            json!({"Items":[{"Id":ID,"Name":"A Night at Sea","Type":"Movie",
+                "RunTimeTicks":RUNTIME_TICKS,"UserData":{"PlaybackPositionTicks":0,"Played":false}}],
+                "TotalRecordCount":1})
+        } else {
+            json!({"Items":[]})
+        };
+        (200, String::new(), json.to_string().into_bytes())
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{headers}Content-Type: application/json\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(&body).unwrap();
+}
+
+/// One start of the player: its own client, queue and main loop, the history in `folder`.
+struct Player {
+    context: glib::MainContext,
+    queue: Rc<RequestQueue>,
+    viewing: Rc<Viewing>,
+    client: Client,
+    notices: Rc<RefCell<Vec<String>>>,
+    keeps: bool,
+}
+
+impl Player {
+    fn start(server: &Server, folder: &Path, private: bool) -> Self {
+        let context = glib::MainContext::new();
+        let queue = Rc::new(RequestQueue::default());
+        let viewing = Viewing::new(Rc::clone(&queue));
+        let notices = Rc::new(RefCell::new(Vec::new()));
+        {
+            let notices = Rc::clone(&notices);
+            viewing.set_notice(Rc::new(move |message: &str| {
+                notices.borrow_mut().push(message.to_owned())
+            }));
+        }
+        let mut player = Self {
+            context,
+            queue,
+            viewing,
+            client: Client::default(),
+            notices,
+            keeps: false,
+        };
+        let login = player.ask(json!({"action":"login","server":server.url,
+            "username":"Viewer","password":"a secret"}));
+        assert!(login["user"].is_string(), "{login}");
+        let place = ViewingPlace {
+            directory: folder.to_owned(),
+            retention_days: 0,
+        };
+        let policy = player.ask(visibility_request(true, private, Some(&place)));
+        assert!(policy["error"].is_null(), "{policy}");
+        player.keeps = keeps_places(&policy, private);
+        // Home lists the film, as the shell's overview does after every sign-in.
+        player.ask(overview_request(if private { "recent" } else { "resume" }));
+        player
+    }
+
+    /// One request through the queue, waiting for its reply.
+    fn ask(&self, request: Value) -> Value {
+        let reply = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&reply);
+        self.on_loop(|| {
+            self.queue.push(
+                Arc::clone(&self.client),
+                &request,
+                || true,
+                move |value| {
+                    *slot.borrow_mut() = Some(value);
+                },
+            );
+        });
+        self.settle();
+        reply.take().expect("the request was answered")
+    }
+
+    fn on_loop<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.context.with_thread_default(work).unwrap()
+    }
+
+    /// Run the main loop until nothing is queued or on its way.
+    fn settle(&self) {
+        let deadline = Instant::now() + WAIT;
+        self.on_loop(|| {
+            loop {
+                while self.context.iteration(false) {}
+                if self.queue.is_idle() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the queue never emptied");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
+
+    /// Open the film as the library does: `play`, then follow the stream that started.
+    fn play(&self, private: bool) -> (String, f64) {
+        let reply = self.ask(json!({"action":"play","id":ID}));
+        let stream = reply["stream"].as_str().expect("a stream").to_owned();
+        let start = start_position(VideoStart::Resume(0.0), &reply, private);
+        self.viewing
+            .watch(Arc::clone(&self.client), &stream, private, self.keeps);
+        (stream, start)
+    }
+
+    /// One engine poll, then whatever it sent.
+    fn poll(&self, open: Option<&str>, position: f64, playing: bool, private: bool) {
+        self.on_loop(|| {
+            self.viewing.follow(
+                open,
+                Playhead::new(Some(position), Some(7200.0), playing),
+                private,
+            )
+        });
+        self.settle();
+    }
+}
+
+fn no_report_reached_the_server(server: &Server) {
+    let requests = server.requests();
+    assert!(!requests.is_empty());
+    for line in requests {
+        // A report goes to the playing endpoints, after a read of the item's UserData.
+        let reported = line.contains("/Sessions/Playing")
+            || (line.contains("/UserItems/") && !line.contains("/UserItems/Resume"));
+        assert!(!reported, "the server heard of the playback: {line}");
+    }
+}
+
+#[test]
+fn a_place_survives_a_stop_and_a_new_start_of_the_player() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let player = Player::start(&server, folder.path(), false);
+        assert!(player.keeps, "the core keeps places for this account");
+        let (stream, start) = player.play(false);
+        assert_eq!(start, 0.0, "nothing was kept yet");
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(Some(&stream), 410.0, false, false); // paused
+        player.poll(Some(&stream), 412.0, true, false);
+        player.poll(Some(&stream), 1834.5, true, false);
+        // Something else is opened: the film stops where it was.
+        player.poll(Some("/films/other.mkv"), 3.0, true, false);
+        assert_eq!(player.viewing.tracked(), None);
+        assert!(player.notices.borrow().is_empty(), "{:?}", player.notices);
+    }
+    let again = Player::start(&server, folder.path(), false);
+    let (_, start) = again.play(false);
+    assert_eq!(start, 1834.5, "the film goes on where it was left");
+    no_report_reached_the_server(&server);
+}
+
+#[test]
+fn closing_in_the_middle_of_a_film_saves_its_last_place() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 400.0, true, false);
+        // Within the second after the checkpoint: nothing goes to the core yet.
+        player.poll(Some(&stream), 401.25, true, false);
+        let last = player.on_loop(|| player.viewing.finish());
+        last.expect("the close saves the last place")
+            .join()
+            .unwrap();
+        assert_eq!(player.viewing.tracked(), None);
+    }
+    let again = Player::start(&server, folder.path(), false);
+    assert_eq!(again.play(false).1, 401.25);
+    no_report_reached_the_server(&server);
+}
+
+#[test]
+fn a_private_session_keeps_nothing_even_when_switched_on_in_the_middle_of_a_film() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(Some(&stream), 400.0, false, false);
+        // Private from here: what plays now is not kept, also after it is switched off.
+        player.poll(Some(&stream), 900.0, true, true);
+        player.poll(Some(&stream), 950.0, false, false);
+        player.poll(None, 950.0, false, false);
+        assert!(player.on_loop(|| player.viewing.finish()).is_none());
+    }
+    let again = Player::start(&server, folder.path(), false);
+    assert_eq!(again.play(false).1, 400.0, "the place from before stays");
+
+    // Signed in during a private session: the core opens no file at all.
+    let private = tempfile::tempdir().unwrap();
+    let guest = Player::start(&server, private.path(), true);
+    assert!(!guest.keeps);
+    let (stream, start) = guest.play(true);
+    assert_eq!(start, 0.0);
+    guest.poll(Some(&stream), 500.0, true, true);
+    guest.poll(None, 500.0, false, true);
+    assert!(guest.on_loop(|| guest.viewing.finish()).is_none());
+    assert!(private.path().read_dir().unwrap().next().is_none());
+    no_report_reached_the_server(&server);
+}
+
+#[test]
+fn a_place_that_cannot_be_written_is_said_once_and_the_film_goes_on() {
+    let server = Server::start();
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("state");
+    std::fs::create_dir(&folder).unwrap();
+    {
+        let player = Player::start(&server, &folder, false);
+        let (stream, _) = player.play(false);
+        // The folder is gone for a while, like a network drive.
+        let away = root.path().join("away");
+        std::fs::rename(&folder, &away).unwrap();
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(Some(&stream), 405.0, false, false);
+        player.poll(Some(&stream), 406.0, true, false);
+        assert_eq!(player.notices.borrow().len(), 1, "{:?}", player.notices);
+        assert_eq!(player.viewing.tracked().as_deref(), Some(stream.as_str()));
+        std::fs::rename(&away, &folder).unwrap();
+        player.poll(Some(&stream), 2210.0, false, false); // a pause saves it
+        player.poll(None, 2210.0, false, false);
+        assert_eq!(player.notices.borrow().len(), 1, "{:?}", player.notices);
+    }
+    let again = Player::start(&server, &folder, false);
+    assert_eq!(again.play(false).1, 2210.0);
+}
+
+#[test]
+fn any_other_error_ends_the_tracking_of_that_stream() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    // A stream the core never handed out: it refuses every sample of it.
+    let stream = "okpjellyfin://00000000000000000000000000000000/Jellyfin.mkv";
+    player
+        .viewing
+        .watch(Arc::clone(&player.client), stream, false, true);
+    player.poll(Some(stream), 400.0, true, false);
+    assert_eq!(player.viewing.tracked(), None);
+    assert_eq!(player.notices.borrow().len(), 1);
+    player.poll(Some(stream), 405.0, false, false);
+    assert_eq!(player.notices.borrow().len(), 1, "said once");
+}
+
+#[test]
+fn clearing_the_history_clears_the_places() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(None, 400.0, false, false);
+        let cleared = player.ask(json!({"action":"clearviewing"}));
+        assert!(cleared["error"].is_null(), "{cleared}");
+    }
+    assert_eq!(
+        Player::start(&server, folder.path(), false).play(false).1,
+        0.0
+    );
+
+    // Signed out, the files of every account go; nothing else in the folder does.
+    {
+        let player = Player::start(&server, folder.path(), false);
+        let (stream, _) = player.play(false);
+        player.poll(Some(&stream), 400.0, true, false);
+        player.poll(None, 400.0, false, false);
+    }
+    std::fs::write(folder.path().join("history.json"), b"{}").unwrap();
+    delete_viewing_files(folder.path());
+    let left: Vec<_> = std::fs::read_dir(folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("history.json")]);
+    assert_eq!(
+        Player::start(&server, folder.path(), false).play(false).1,
+        0.0
+    );
+}
+
+#[test]
+fn a_film_starts_where_the_core_says() {
+    let listed = VideoStart::Resume(300.0);
+    let verified = json!({"stream":"s","canResume":true,"resumeAt":1200.0});
+    assert_eq!(start_position(listed, &verified, false), 1200.0);
+    // Watched to the end here: the core says the beginning, the server's row does not count.
+    let finished = json!({"stream":"s","canResume":true,"resumeAt":0.0});
+    assert_eq!(start_position(listed, &finished, false), 0.0);
+    // No place kept here (no account profile): the listed one, if the item may resume.
+    let unkept = json!({"stream":"s","canResume":true});
+    assert_eq!(start_position(listed, &unkept, false), 300.0);
+    let edition = json!({"stream":"s","canResume":false});
+    assert_eq!(start_position(listed, &edition, false), 0.0);
+    assert_eq!(start_position(listed, &verified, true), 0.0);
+    assert_eq!(start_position(VideoStart::Beginning, &verified, false), 0.0);
+}
+
+#[test]
+fn a_playhead_the_core_cannot_take_is_no_sample() {
+    assert_eq!(Playhead::new(None, Some(10.0), true), None);
+    assert_eq!(Playhead::new(Some(1.0), None, true), None);
+    assert_eq!(Playhead::new(Some(1.0), Some(0.0), true), None);
+    assert_eq!(Playhead::new(Some(f64::NAN), Some(10.0), true), None);
+    assert_eq!(Playhead::new(Some(-1.0), Some(10.0), true), None);
+    assert_eq!(
+        Playhead::new(Some(12.0), Some(10.0), false),
+        Some(Playhead {
+            position: 10.0,
+            duration: 10.0,
+            playing: false
+        })
+    );
+    assert_eq!(retention_days(-3), 0);
+    assert_eq!(retention_days(30), 30);
+}

@@ -108,6 +108,7 @@ mod history_view;
 mod home_view;
 mod integration;
 mod jellyfin_view;
+mod jellyfin_viewing;
 mod jump_ahead;
 mod karaoke;
 mod keyboard;

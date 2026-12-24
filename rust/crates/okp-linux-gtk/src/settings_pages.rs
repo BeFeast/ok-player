@@ -2848,6 +2848,13 @@ pub(crate) fn settings_history_retention_row(
                 })
         };
 
+        if result.is_ok() {
+            // The places in Jellyfin films follow the same setting (#1584).
+            let library = state.borrow().library.upgrade();
+            if let Some(library) = library {
+                library.retain_viewing(retention.days());
+            }
+        }
         match result {
             Ok(removed) if removed > 0 => status_toast.show(&format!(
                 "Retention updated — removed {removed} older item{}",

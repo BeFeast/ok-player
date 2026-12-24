@@ -2041,7 +2041,7 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
 /// What the engine shows of the open media, for the session history: its status, position
 /// and title. Runs on every engine poll; the history decides when to save.
 pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
-    let report = {
+    let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);
         let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
@@ -2058,17 +2058,44 @@ pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
             }
             _ => okp_core::player::PlaybackStatus::Idle,
         };
-        EngineReport {
+        let time_pos = playback.as_ref().and_then(|playback| playback.time_pos);
+        let duration = playback.as_ref().and_then(|playback| playback.duration);
+        // A Jellyfin film is kept out of this history; the library follows it instead.
+        let jellyfin = state.library.upgrade().map(|library| {
+            let open = match &source {
+                Some(PlaylistItem::Url(url)) if okp_core::jellyfin::is_direct_play(url) => {
+                    Some(url.clone())
+                }
+                _ => None,
+            };
+            let playhead = match status {
+                okp_core::player::PlaybackStatus::Playing
+                | okp_core::player::PlaybackStatus::Paused => {
+                    crate::jellyfin_viewing::Playhead::new(
+                        time_pos,
+                        duration,
+                        status == okp_core::player::PlaybackStatus::Playing,
+                    )
+                }
+                _ => None,
+            };
+            (library, open, playhead, state.private_session)
+        });
+        let report = EngineReport {
             status,
-            time_pos: playback.as_ref().and_then(|playback| playback.time_pos),
-            duration: playback.as_ref().and_then(|playback| playback.duration),
+            time_pos,
+            duration,
             title: source
                 .as_ref()
                 .map(|source| history_title_update(&state, source)),
             ..EngineReport::default()
-        }
+        };
+        (report, jellyfin)
     };
     let _ = state.borrow_mut().history.refresh(report);
+    if let Some((library, open, playhead, private)) = jellyfin {
+        library.follow_playback(open.as_deref(), playhead, private);
+    }
 }
 
 /// The title the history keeps for `source`: the page title for a URL (a cached replay keeps
@@ -2314,6 +2341,11 @@ pub(crate) fn finish_current_progress(
         };
         (state.private_session, source)
     };
+    if let PlaylistItem::Url(url) = &source
+        && let Some(library) = state.borrow().library.upgrade()
+    {
+        library.reached_end(url);
+    }
 
     let (youtube, youtube_duration) = {
         let mut state = state.borrow_mut();
