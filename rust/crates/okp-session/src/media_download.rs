@@ -51,6 +51,7 @@ const PROGRESS_PREFIX: &str = "OKP-PROGRESS\t";
 const OUTPUT_PREFIX: &str = "OKP-OUTPUT\t";
 const META_PREFIX: &str = "OKP-META\t";
 const TRACKS_PREFIX: &str = "OKP-TRACKS\t";
+const PLAN_PREFIX: &str = "OKP-PLAN\t";
 pub(crate) const TOOL_UNAVAILABLE: &str =
     "yt-dlp could not be started; install it and ensure it is executable.";
 /// Starts every failure message of the metadata probe that ran and exited.
@@ -201,6 +202,25 @@ pub(crate) struct ProbeResult {
 pub(crate) struct CachedReplayProbe {
     pub(crate) probe: ProbeResult,
     pub(crate) access: Vec<String>,
+}
+
+impl CachedReplayProbe {
+    /// The duration the page gave for its video, in seconds.
+    pub(crate) fn duration(&self) -> Option<f64> {
+        self.probe.duration
+    }
+
+    /// The probe of a page that says its video is this long.
+    #[cfg(test)]
+    pub(crate) fn of_duration(duration: Option<f64>) -> Self {
+        Self {
+            probe: ProbeResult {
+                duration,
+                ..ProbeResult::default()
+            },
+            access: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1511,6 +1531,17 @@ type DownloadChildOutput = (
     Option<DownloadTrackSpec>,
 );
 
+/// The selection `yt-dlp` downloads. A replay names the audio of a pair first: that
+/// track is small and whole within seconds, and a copy that is still downloading plays
+/// from disk only beside its whole audio (#1130). A saved video keeps the order asked.
+fn download_format(request: &MediaDownloadRequest) -> String {
+    let selector = request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT);
+    match request.purpose {
+        DownloadPurpose::ReplayCache => crate::replay_cache::audio_first_format(selector),
+        DownloadPurpose::UserSave => selector.to_owned(),
+    }
+}
+
 fn download_with_yt_dlp(
     executable: &Path,
     request: &MediaDownloadRequest,
@@ -1538,7 +1569,7 @@ fn download_with_yt_dlp(
         .arg("--max-filesize")
         .arg(request.max_bytes.to_string())
         .arg("--format")
-        .arg(request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT))
+        .arg(download_format(request))
         .arg("--paths")
         .arg(staging)
         .arg("--output")
@@ -1557,6 +1588,15 @@ fn download_with_yt_dlp(
         .arg(format!(
             "after_move:{META_PREFIX}%(id)s\t%(duration)s\t%(height)s\t%(vcodec)s\t%(acodec)s\t%(fps)s\t%(availability)s\t%(is_live)s\t%(live_status)s\t%(drm)s"
         ));
+    let selector = request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT);
+    let audio_first = is_replay && download_format(request) != selector;
+    if audio_first {
+        // What is about to be downloaded, so the progress of a small audio that
+        // comes first is not shown as the progress of the whole.
+        command.arg("--print").arg(format!(
+            "before_dl:{PLAN_PREFIX}%(requested_formats.:.format_id)j"
+        ));
+    }
     if is_replay {
         command.arg("--keep-video").arg("--print").arg(format!(
             "after_move:{TRACKS_PREFIX}%(requested_formats.:.format_id)j\t%(requested_formats.:.ext)j\t%(requested_formats.:.vcodec)j\t%(requested_formats.:.acodec)j"
@@ -1594,6 +1634,7 @@ fn download_with_yt_dlp(
             &reader_output,
             &reader_meta,
             &reader_tracks,
+            audio_first,
         )
     });
     let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_DIAGNOSTIC_BYTES));
@@ -1802,6 +1843,7 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_download_output(
     stdout: impl Read,
     job_id: DownloadJobId,
@@ -1810,14 +1852,35 @@ fn read_download_output(
     output_path: &Mutex<Option<PathBuf>>,
     print_meta: &Mutex<Option<DownloadPrintMeta>>,
     track_spec: &Mutex<Option<DownloadTrackSpec>>,
+    audio_first: bool,
 ) -> io::Result<()> {
     let mut last_downloaded_bytes = 0;
+    // `yt-dlp` reports each file by itself. The audio of a pair that comes first is a
+    // hundredth of the download: shown as a percentage it would run to 100 and fall
+    // back to 1 when the video starts. Until then the progress has no total.
+    let mut in_leading_audio = false;
     for line in BufReader::new(stdout).split(b'\n') {
         // An odd byte in a line for information must not fail a finished download.
         let line = line?;
         let line = String::from_utf8_lossy(&line);
         let line = line.trim_end_matches('\r');
-        if let Some(mut progress) = parse_progress_line(job_id, line) {
+        if audio_first && let Some(plan) = line.strip_prefix(PLAN_PREFIX) {
+            in_leading_audio =
+                serde_json::from_str::<Vec<String>>(plan).is_ok_and(|formats| formats.len() == 2);
+        } else if in_leading_audio && leading_file_was_on_disk(line) {
+            // A download taken up again: the audio is there, and the video counts
+            // on from what it has, so its count never starts again.
+            in_leading_audio = false;
+        } else if let Some(mut progress) = parse_progress_line(job_id, line) {
+            if in_leading_audio {
+                if progress.downloaded_bytes < last_downloaded_bytes {
+                    // The count starts again: the video has begun.
+                    in_leading_audio = false;
+                    last_downloaded_bytes = 0;
+                } else {
+                    progress.total_bytes = None;
+                }
+            }
             last_downloaded_bytes = last_downloaded_bytes.max(progress.downloaded_bytes);
             progress.downloaded_bytes = last_downloaded_bytes;
             push_event(events, notify, MediaDownloadEvent::Progress(progress));
@@ -2012,6 +2075,18 @@ fn parse_progress_line(job_id: DownloadJobId, line: &str) -> Option<MediaDownloa
         job_id,
         downloaded_bytes,
         total_bytes,
+    })
+}
+
+/// A file that was whole before this run is reported once, with its size and no count
+/// of bytes downloaded.
+fn leading_file_was_on_disk(line: &str) -> bool {
+    line.strip_prefix(PROGRESS_PREFIX).is_some_and(|rest| {
+        let mut fields = rest.split('\t');
+        fields
+            .next()
+            .is_some_and(|count| parse_optional_u64(count).is_none())
+            && fields.next().and_then(parse_optional_u64).is_some()
     })
 }
 
@@ -2224,6 +2299,7 @@ mod output_tests {
             &output,
             &meta,
             &Mutex::new(None),
+            false,
         )
         .expect("the download is finished");
         assert_eq!(
@@ -2231,6 +2307,69 @@ mod output_tests {
             Some(Path::new("/stage/media.mkv"))
         );
         assert_eq!(meta.into_inner().unwrap().unwrap().video_height, Some(1080));
+    }
+
+    /// The percentages shown while `yt-dlp` says this.
+    fn percentages(said: &str, audio_first: bool) -> Vec<u8> {
+        let notify: Notify = Arc::new(|| {});
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        read_download_output(
+            said.as_bytes(),
+            DownloadJobId(7),
+            &events,
+            &notify,
+            &Mutex::new(None),
+            &Mutex::new(None),
+            &Mutex::new(None),
+            audio_first,
+        )
+        .expect("the output is read");
+        let events = events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                MediaDownloadEvent::Progress(progress) => progress.percent(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_percentage_of_a_replay_whose_audio_comes_first_never_falls_back() {
+        // A five megabyte audio, then a five hundred megabyte video.
+        let mut said = String::from("OKP-PLAN\t[\"251\", \"401\"]\n");
+        for megabytes in [0, 2, 5] {
+            said.push_str(&format!(
+                "OKP-PROGRESS\t{}\t5000000\tNA\n",
+                megabytes * 1_000_000
+            ));
+        }
+        for megabytes in [0, 5, 250, 500] {
+            said.push_str(&format!(
+                "OKP-PROGRESS\t{}\t500000000\tNA\n",
+                megabytes * 1_000_000
+            ));
+        }
+        let shown = percentages(&said, true);
+        assert_eq!(shown, vec![0, 1, 50, 100], "the video alone is counted");
+
+        // Taken up again after it was set aside: the audio is on disk and the video
+        // counts on from the two hundred megabytes it has.
+        let mut resumed = String::from("OKP-PLAN\t[\"251\", \"401\"]\n");
+        resumed.push_str("OKP-PROGRESS\tNA\t5000000\tNA\n");
+        for megabytes in [200, 350, 500] {
+            resumed.push_str(&format!(
+                "OKP-PROGRESS\t{}\t500000000\tNA\n",
+                megabytes * 1_000_000
+            ));
+        }
+        assert_eq!(percentages(&resumed, true), vec![40, 70, 100]);
+
+        // A download that is one file has its percentage from the start.
+        let single = said.replace("[\"251\", \"401\"]", "NA");
+        assert_eq!(percentages(&single, true)[..3], [0, 40, 100]);
+        // A saved video comes video first and is counted as before.
+        assert_eq!(percentages(&said, false)[..3], [0, 40, 100]);
     }
 }
 
@@ -3862,5 +4001,28 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","wav"]\t["avc1","none"]\t["none","pcm_
         assert!(control.is_hard_cancelled());
         assert!(control.hard_cancel_flag().load(Ordering::Acquire));
         assert!(!control.cancel());
+    }
+
+    #[test]
+    fn a_replay_downloads_its_audio_first_and_a_saved_video_keeps_its_order() {
+        let root = TempDir::new().expect("temp root");
+        let mut download = request(root.path(), DownloadContainer::Preserve, 1024);
+        assert_eq!(download_format(&download), "bestvideo+bestaudio/best");
+        download.format_selector = Some("bestvideo[height<=1080]+bestaudio/best".into());
+        assert_eq!(
+            download_format(&download),
+            "bestvideo[height<=1080]+bestaudio/best"
+        );
+
+        download.purpose = DownloadPurpose::ReplayCache;
+        assert_eq!(
+            download_format(&download),
+            "bestaudio+bestvideo[height<=1080]/best"
+        );
+        // Format ids say nothing of what they hold: their order is kept.
+        download.format_selector = Some("137+140/best".into());
+        assert_eq!(download_format(&download), "137+140/best");
+        download.format_selector = None;
+        assert_eq!(download_format(&download), "bestaudio+bestvideo/best");
     }
 }
