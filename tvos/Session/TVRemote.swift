@@ -87,9 +87,13 @@ extension TVSession {
         }
         guard let transport, playback.phase != .failed else { return false }
         switch command {
-        case .play: transport.setPaused(false)
+        case .play:
+            release()
+            transport.setPaused(false)
         case .pause: transport.setPaused(true)
-        case .toggle: transport.setPaused(!transport.paused)
+        case .toggle:
+            release()
+            transport.setPaused(!transport.paused)
         case .seek(let seconds): return move(transport, to: seconds)
         case .skip(let seconds): return move(transport, to: transport.position + seconds)
         // The Siri Remote and the TV own the volume, and there is no window.

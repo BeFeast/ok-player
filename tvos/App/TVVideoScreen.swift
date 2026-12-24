@@ -17,8 +17,9 @@ private final class PlayerTransport: TVTransport {
     private var target: Double?
     private var seeks = 0
 
-    init(_ player: AVPlayer, from start: Double) {
+    init(_ player: AVPlayer, from start: Double, paused: Bool) {
         self.player = player
+        pausedByViewer = paused
         target = start > 0 ? start : nil
     }
 
@@ -30,7 +31,7 @@ private final class PlayerTransport: TVTransport {
         player.currentItem.map(\.duration.seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
     var paused: Bool { player.timeControlStatus == .paused }
-    private(set) var pausedByViewer = false
+    private(set) var pausedByViewer: Bool
     func setPaused(_ paused: Bool) {
         pausedByViewer = paused
         paused ? player.pause() : player.play()
@@ -82,6 +83,7 @@ struct TVVideoScreen: View {
                     Text(failure).foregroundStyle(.secondary)
                     HStack(spacing: 35) {
                         Button("Try Again") {
+                            session.release()
                             self.failure = nil
                             safe = false
                             loading = true
@@ -108,7 +110,13 @@ struct TVVideoScreen: View {
             }
         }
         .preferredColorScheme(.dark)
-        .task(id: attempt) { await run() }
+        .task(id: Run(attempt: attempt, asleep: session.asleep)) { await run() }
+        .onChange(of: session.asleep) { _, asleep in
+            guard asleep, failure == nil else { return }
+            releasePlayer()
+            session.releaseStream(request)
+            loading = true
+        }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { note in
             guard let item = note.object as? AVPlayerItem, item === controller.player?.currentItem else { return }
             finish(.ended)
@@ -122,9 +130,15 @@ struct TVVideoScreen: View {
         .onDisappear { finish(.stopped) }
     }
 
+    private struct Run: Equatable {
+        let attempt: Int
+        let asleep: Bool
+    }
+
     private func run() async {
+        guard !session.asleep, failure == nil else { return }
         let url = await session.stream(request, safe: safe)
-        guard !Task.isCancelled, session.presentation?.id == request.id else { return }
+        guard !Task.isCancelled, !session.asleep, session.presentation?.id == request.id else { return }
         guard let url else {
             failure = TVPlayback.FailureStage.openStream.message
             session.releaseStream(request)
@@ -140,16 +154,16 @@ struct TVVideoScreen: View {
             return
         }
         let player = AVPlayer(url: url)
-        let transport = PlayerTransport(player, from: session.place)
+        let transport = PlayerTransport(player, from: session.place, paused: session.holds)
         controller.player = player
         session.attach(transport, for: request)
         // Show the first picture as soon as there is one. The loopback proxy reads ahead of
         // a server in the same house, so waiting for a large buffer only costs time.
         player.automaticallyWaitsToMinimizeStalling = false
-        player.play()
+        if !session.holds { player.play() }
         var shown = false
         var progress = TVVideoProgress()
-        var waitingSince = ContinuousClock.now
+        var waited = TVWaiting()
         while !Task.isCancelled, controller.player === player, let item = player.currentItem {
             if player.status == .failed || item.status == .failed {
                 failed(.player, item.error ?? player.error)
@@ -171,10 +185,10 @@ struct TVVideoScreen: View {
             let paused = player.timeControlStatus == .paused && visible
             progress.observe(position: player.currentTime().seconds, playing: playing, displaying: visible)
             let waiting = !visible || (!playing && !paused)
-            if !waiting { waitingSince = .now }
+            waited.observe(waiting)
             // An encoder can take long. A copied stream that shows nothing will not.
             let patience: Duration = session.opening.copied && !shown ? .seconds(20) : .seconds(45)
-            if waitingSince.duration(to: .now) > patience {
+            if waited.time > patience {
                 failed(.timeout, nil)
                 return
             }

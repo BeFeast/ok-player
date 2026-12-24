@@ -65,7 +65,10 @@ struct OKPlayerTV: App {
                 #endif
                 await session.start()
             }
-            .onChange(of: phase) { _, phase in remote.setAsleep(phase == .background) }
+            .onChange(of: phase) { _, phase in
+                session.setAsleep(phase == .background)
+                remote.setAsleep(phase == .background)
+            }
             // A question left open would keep the video off the screen.
             .onChange(of: session.opens) { confirmingSignOut = false }
             .onChange(of: session.connectivity, initial: true) { _, snapshot in

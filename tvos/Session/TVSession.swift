@@ -72,6 +72,12 @@ final class TVSession {
     /// Where the current video opens, now and after a failure: the resume point until there
     /// is a picture, then the last position.
     @ObservationIgnored private(set) var place = 0.0
+    /// The app is off the screen, or the Apple TV sleeps.
+    private(set) var asleep = false
+    /// The video opens paused, because it was on when the app left the screen.
+    @ObservationIgnored private(set) var holds = false
+    /// Between two attempts to open a video again after sleep.
+    @ObservationIgnored var retryPause = Duration.seconds(1)
     @ObservationIgnored var onPlaybackChange: (() -> Void)?
     // The library's SwiftUI observers can be suspended under a full-screen player.
     private(set) var playback = TVPlayback() {
@@ -319,6 +325,7 @@ extension TVSession {
         if let presentation { closeVideo(presentation) }
         opening = TVOpening()
         place = start
+        holds = asleep
         playback = TVPlayback(phase: .loading)
         presentation = TVPresentation(item: item, start: start, asked: asked)
     }
@@ -354,6 +361,20 @@ extension TVSession {
         place = position
     }
 
+    /// tvOS may suspend the app and close its loopback server at any time from here on. The
+    /// screen gives the stream back, and opens the video at its place, paused, on return.
+    func setAsleep(_ value: Bool) {
+        guard value != asleep else { return }
+        if value, let presentation {
+            rememberPlace(presentation)
+            holds = true
+        }
+        asleep = value
+    }
+
+    /// The viewer wants it to play.
+    func release() { holds = false }
+
     /// Moves the player. The place is kept even if the video fails before it gets there.
     func seek(_ transport: TVTransport, to seconds: Double) {
         place = seconds
@@ -370,14 +391,21 @@ extension TVSession {
     /// `safe` asks for the encoded stream after a copied one has failed.
     func stream(_ request: TVPresentation, safe: Bool = false) async -> URL? {
         await stopping?.value
-        guard presentation?.id == request.id, !Task.isCancelled, streamOwner == nil,
+        guard presentation?.id == request.id, !Task.isCancelled, !asleep, streamOwner == nil,
               let video = request.item.video else { return nil }
         streamOwner = request.id
         opening = TVOpening(retried: safe)
         playback = TVPlayback(phase: .loading, opening: opening)
-        let reply = await send([
+        let play: [String: Any] = [
             "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
-        ])
+        ]
+        var reply = await send(play)
+        // Right after sleep the network may not be back yet.
+        for _ in 0..<15 where holds && reply.error != nil && reply.expired != true && reply.accessDenied != true {
+            do { try await Task.sleep(for: retryPause) } catch { return nil }
+            guard presentation?.id == request.id, streamOwner == request.id, !asleep else { return nil }
+            reply = await send(play)
+        }
         guard presentation?.id == request.id else { return nil }
         if reply.expired == true || reply.accessDenied == true {
             reportFailure(request, at: .openStream)

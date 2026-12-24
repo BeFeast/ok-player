@@ -17,6 +17,9 @@ AVKit receives a temporary loopback HLS URL for the selected video. The core
 keeps the Jellyfin token and server URLs out of the player. The server needs to
 allow remuxing or transcoding for the account and be able to process the source.
 Closing the video retires the URL and requests cleanup for that play session.
+When the app leaves the screen or the Apple TV sleeps, the stream is given back. On
+return the same video opens at the same place, paused. That lasts as long as tvOS keeps
+the app in memory; after a new launch the library is shown.
 The player skips optional Jellyfin Trickplay thumbnail playlists when opening
 the video. This alpha does not report playback to Jellyfin History, save a resume point,
 download media for offline use or play audio-only albums.
