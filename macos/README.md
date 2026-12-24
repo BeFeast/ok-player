@@ -375,7 +375,7 @@ unless the app wrote both window snapshots. The artifact carries the same files 
 the generated fixture's SHA-256.
 
 The rest of the work is shared by every Mac of the run: the one that built the app and up to
-two more, which are asked for at the same time and join when GitHub has them. When GitHub
+three more, which are asked for at the same time and join when GitHub has them. When GitHub
 refuses one, the next of the list asks again while the run goes on. There are
 three parts of unit tests (Rust session and FFI, Rust core, Swift), and the scenarios and
 negative controls are cut into twenty parts of about four minutes. Every Mac claims one part after another until none

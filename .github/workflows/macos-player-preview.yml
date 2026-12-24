@@ -22,7 +22,7 @@ name: macOS player preview
 # Structure:
 #   1. `build` (macos-26): builds the app, checks rpaths/signature/document-types and a
 #      bounded smoke, and uploads the intermediate `macos-build-*` receipt.
-#   2. `helpers` (up to two more macos-26 Macs) are asked for at the same time, again when
+#   2. `helpers` (up to three more macos-26 Macs) are asked for at the same time, again when
 #      GitHub refuses one, and share the rest of the work with the build Mac. That work is cut into parts:
 #      the unit tests (Rust session and FFI, Rust core, Swift) and the scenarios of the 2x
 #      verification with their negative controls. Every Mac claims a part, runs it, uploads
@@ -748,14 +748,15 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # Two at a time. GitHub refuses a Mac after 15 to 25 minutes, for good, and then the next
+    # Three at a time: with the build Mac that is four of the five Macs an account may use at
+    # once, and leaves one for the build of another run. GitHub refuses a Mac after 15 to 25 minutes, for good, and then the next
     # one of the list asks again. One that comes when no part is left ends within a minute,
     # and nobody waits for one that is still asking.
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
-        helper: [1, 2, 3, 4, 5, 6, 7, 8]
+        helper: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:

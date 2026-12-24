@@ -2206,7 +2206,7 @@ class WorkflowContractTests(unittest.TestCase):
         # A refused helper neither ends the others nor the asking: the next one takes its turn.
         strategy = jobs["helpers"]["strategy"]
         self.assertFalse(strategy["fail-fast"])
-        self.assertEqual(strategy["max-parallel"], 2)
+        self.assertEqual(strategy["max-parallel"], 3)
         self.assertGreaterEqual(len(strategy["matrix"]["helper"]), 3 * strategy["max-parallel"])
         bridge = shards_mod.load_bridge()
         self.assertTrue(jobs["helpers"]["name"].startswith(bridge.HELPER_JOB))
