@@ -142,7 +142,8 @@ public sealed record FolderPage(LibraryPlace Place, IReadOnlyList<LibraryRow> Ro
                     ? Video(media, Path.GetFileName(media.ShownPath), folder.Name)
                     : Video(media, way[^1], string.Join(" \u203A ", way[..^1].Prepend(folder.Name))));
             }
-        return new FolderPage(place, [.. rows.OrderBy(row => row.Name, NaturalComparer.Instance)], rows.Count);
+        return new FolderPage(place, [.. rows.OrderBy(row => row.Name, NaturalComparer.Instance)
+            .ThenBy(row => row.ShownPath, NaturalComparer.Instance)], rows.Count);
     }
 
     private static LibraryRow Video(ScannedMedia media, string name, string where) =>

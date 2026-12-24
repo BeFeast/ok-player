@@ -67,26 +67,26 @@ public sealed class LocalCatalog : IChosenFolders
     private readonly Lock _privacyGate = new();
 
     /// <param name="configDirectory">The profile's absolute settings directory.</param>
-    /// <exception cref="OkpCoreException">The shared core cannot be used, or has no <c>live-mpv</c>.</exception>
+    /// <exception cref="OkpCoreException">The shared core cannot be used.</exception>
     public unsafe LocalCatalog(string configDirectory)
     {
         fixed (byte* directory = Utf8Text.EncodeAbsolutePath(configDirectory, nameof(configDirectory)))
         {
-            OkpCore.EnsureLiveMpv();
-            _handle = LiveMpvMethods.okp_local_catalog_new(directory);
+            OkpCore.EnsureLoaded();
+            _handle = NativeMethods.okp_local_catalog_new(directory);
         }
         if (_handle.IsInvalid)
             throw new OkpCoreException(OkpCoreFailure.InvalidResponse, "The shared core returned no local catalog.");
     }
 
     /// <summary>Whether the file name marks an episode, such as S01E02 or 1x02.</summary>
-    /// <exception cref="OkpCoreException">The shared core cannot be used, or has no <c>live-mpv</c>.</exception>
+    /// <exception cref="OkpCoreException">The shared core cannot be used.</exception>
     public static unsafe bool IsEpisode(string path)
     {
         fixed (byte* text = Utf8Text.Encode(path, nameof(path)))
         {
-            OkpCore.EnsureLiveMpv();
-            return LiveMpvMethods.okp_is_episode_path(text);
+            OkpCore.EnsureLoaded();
+            return NativeMethods.okp_is_episode_path(text);
         }
     }
 
@@ -95,7 +95,7 @@ public sealed class LocalCatalog : IChosenFolders
     public void SetPrivate(bool enabled)
     {
         lock (_privacyGate)
-            LiveMpvMethods.okp_local_catalog_set_private(_handle, enabled);
+            NativeMethods.okp_local_catalog_set_private(_handle, enabled);
     }
 
     public IReadOnlyList<ChosenFolder> Folders() => Chosen(new ListFolders());
@@ -150,7 +150,7 @@ public sealed class LocalCatalog : IChosenFolders
             string text;
             lock (_gate)
             {
-                using var reply = LiveMpvMethods.okp_local_catalog_request(_handle, json);
+                using var reply = NativeMethods.okp_local_catalog_request(_handle, json);
                 text = reply.Read();
             }
             var result = CoreJson.Decode(text, LocalCatalogJson.Default.JsonElement);

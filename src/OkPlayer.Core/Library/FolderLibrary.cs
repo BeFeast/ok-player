@@ -77,17 +77,24 @@ public sealed class FolderLibrary : IDisposable
     public FolderLibrary(Func<IChosenFolders> open, bool isPrivate)
         : this(open, isPrivate, RealFolderFiles.Instance, Patience.Shared) { }
 
-    /// <param name="wait">How long any disk or server may stay silent, instead of the usual times.</param>
-    internal FolderLibrary(Func<IChosenFolders> open, bool isPrivate, IFolderFiles files, Patience patience, TimeSpan? wait = null)
+    /// <param name="dropped">The limits for a dropped folder. The viewer waits for that one, and not for a library: so
+    /// here a server behind a link has as long as any disk to wake up, which also keeps it from counting as silent for
+    /// the rest of the app, and everything behind links is read.</param>
+    internal FolderLibrary(Func<IChosenFolders> open, bool isPrivate, IFolderFiles files, Patience patience, FolderScan? dropped = null)
     {
-        var usual = new FolderScan();
+        dropped ??= new FolderScan();
         (_open, _private) = (open, isPrivate);
         _scan = new FolderScan
         {
             Files = files, Patience = patience, MaxDepth = Depth, Leave = IsLeft,
-            RootPatience = wait ?? usual.RootPatience, LinkPatience = wait ?? usual.LinkPatience,
+            RootPatience = dropped.RootPatience, LinkPatience = dropped.RootPatience,
+            LinkedBudget = TimeSpan.MaxValue, MaxLinks = int.MaxValue,
         };
     }
+
+    /// <summary>Adds what was known to a new scan. Slow for thousands of videos, so not under the lock, which the
+    /// window takes several times a second.</summary>
+    internal Func<FolderScanResult, FolderScanResult?, FolderScanResult> Merge { get; init; } = (result, last) => result.KeepUnread(last);
 
     /// <summary>The list, the state of a folder or the problem is different now. Raised on any thread. Videos that are
     /// found meanwhile are not announced one by one.</summary>
@@ -275,6 +282,9 @@ public sealed class FolderLibrary : IDisposable
         lock (_lock)
         {
             (older, entry.Running) = (entry.Running, cancel);
+            // A scan that was given up has no result, but what it found is known.
+            if (entry.Found.Count > 0)
+                entry.Last = (entry.Last ?? new FolderScanResult([], [], [])) with { Media = entry.Media() };
             (entry.Found, entry.State) = (found, FolderState.Waiting);
             others = [.. _entries.Where(other => other != entry).Select(other => other.Path)];
         }
@@ -308,11 +318,15 @@ public sealed class FolderLibrary : IDisposable
                 return; // removed, read again, or the window was closed
             }
             result = result with { Media = [.. result.Media.Where(IsVideo)] };
+            FolderScanResult? last;
+            lock (_lock)
+                last = entry.Last; // only the scan that runs changes it
+            FolderScanResult merged = Merge(result, last);
             lock (_lock)
             {
                 if (entry.Running != cancel)
                     return;
-                entry.Last = result.KeepUnread(entry.Last);
+                entry.Last = merged;
                 (entry.Running, entry.Found, entry.State) = (null, [], StateOf(entry.Shown, result));
             }
             Changed?.Invoke();

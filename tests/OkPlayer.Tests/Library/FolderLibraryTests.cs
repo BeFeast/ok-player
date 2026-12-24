@@ -48,7 +48,7 @@ public sealed class FolderLibraryTests : IDisposable
 
     private FolderLibrary Open(TimeSpan? patience = null, bool isPrivate = false)
     {
-        var library = new FolderLibrary(() => _chosen, isPrivate, _files, new Patience(), patience ?? Forever);
+        var library = new FolderLibrary(() => _chosen, isPrivate, _files, new Patience(), new FolderScan { RootPatience = patience ?? Forever });
         _opened.Add(library);
         return library;
     }
@@ -373,6 +373,117 @@ public sealed class FolderLibraryTests : IDisposable
         Assert.Contains("does not answer", (await library.FindAsync(row)).Problem);
         Assert.Contains("does not answer", (await library.FindAsync(row)).Problem);
         Assert.Equal(1, _files.AskedSilent);
+    }
+
+    [Fact]
+    public async Task A_server_behind_a_link_has_as_long_to_wake_up_as_any_disk()
+    {
+        _files.Folder("films", "a.mkv").Link("films/nas", "nas").On(@"\\nas\share", "nas").Folder("nas", "n.mkv").Silence("films/nas");
+        _chosen.List.Add(new(_files["films"], false));
+        var patience = new Patience();
+        var asked = new SemaphoreSlim(0);
+        // For a dropped folder this server would be given up at once.
+        var library = new FolderLibrary(() => _chosen, false, _files, patience,
+            new FolderScan { RootPatience = Forever, LinkPatience = TimeSpan.Zero });
+        _opened.Add(library);
+        await library.ReloadAsync();
+        await Task.Run(() => Assert.True(SpinWait.SpinUntil(() => _files.AskedSilent > 0, Forever)));
+
+        Assert.False(patience.IsSilent(@"\\nas\share"));
+        _files.Wake();
+        await Until(library, IsRead);
+        Assert.Equal(FolderState.Ready, State(library, "films"));
+        Assert.Equal(["n.mkv"], Names(Page(library, "films", "films/nas")));
+    }
+
+    [Theory]
+    [InlineData(1000, -1)] // no time for what is behind links
+    [InlineData(1, 60_000)]
+    public async Task Everything_behind_links_is_read_beyond_the_limits_of_a_dropped_folder(int links, int milliseconds)
+    {
+        _files.Folder("films").Link("films/one", "one").Folder("one", "1.mkv").Folder("one/more", "2.mkv")
+            .Link("films/two", "two").Folder("two", "3.mkv");
+        _chosen.List.Add(new(_files["films"], false));
+        var library = new FolderLibrary(() => _chosen, false, _files, new Patience(), new FolderScan
+        {
+            RootPatience = Forever, MaxLinks = links, LinkedBudget = TimeSpan.FromMilliseconds(milliseconds),
+        });
+        _opened.Add(library);
+        await library.ReloadAsync();
+        await Until(library, IsRead);
+
+        Assert.Equal(FolderState.Ready, State(library, "films"));
+        Assert.Equal(3, Page(library, "films").Videos);
+    }
+
+    [Fact]
+    public async Task The_window_is_not_held_up_while_a_scan_is_added_to_what_was_known()
+    {
+        _files.Folder("films", "a.mkv");
+        _chosen.List.Add(new(_files["films"], false));
+        bool free = false;
+        FolderLibrary? library = null;
+        library = new FolderLibrary(() => _chosen, false, _files, new Patience(), new FolderScan { RootPatience = Forever })
+        {
+            Merge = (result, last) =>
+            {
+                free = Task.Run(() => library!.Folders.Count).Wait(TimeSpan.FromSeconds(20));
+                return result.KeepUnread(last);
+            },
+        };
+        _opened.Add(library);
+        await library.ReloadAsync();
+        await Until(library, IsRead);
+
+        Assert.True(free);
+        Assert.Equal(["a.mkv"], Names(Page(library, "films")));
+    }
+
+    [Theory]
+    [InlineData(false)] // F5
+    [InlineData(true)]  // the window was closed and opened again
+    public async Task What_an_unfinished_scan_found_stays_when_the_folder_is_read_again(bool closed)
+    {
+        _files.Folder("films", "a.mkv").Folder("films/slow", "b.mkv");
+        using var reached = new SemaphoreSlim(0);
+        using var go = new ManualResetEventSlim();
+        string held = _files["films/slow"];
+        _files.Listing = folder =>
+        {
+            if (folder != held) return;
+            reached.Release();
+            go.Wait(Forever);
+        };
+        _chosen.List.Add(new(_files["films"], false));
+        var library = Open();
+        await library.ReloadAsync();
+        Assert.True(await reached.WaitAsync(Forever));
+
+        held = _files["films"]; // the second scan finds nothing yet
+        if (closed)
+            library.Stop();
+        await library.ReloadAsync();
+        Assert.True(await reached.WaitAsync(Forever));
+        Assert.Equal(["a.mkv"], Names(Page(library, "films")));
+        Assert.Equal(1, Assert.Single(library.Folders).Videos);
+
+        go.Set();
+        await Until(library, IsRead);
+        Assert.Equal(["slow", "a.mkv"], Names(Page(library, "films")));
+    }
+
+    [Fact]
+    public void Videos_with_one_name_keep_their_order_however_they_were_found()
+    {
+        string root = _files["films"];
+        ScannedMedia[] found = [.. new[] { "Show 1/e1.mkv", "Show 2/e1.mkv", "Show 10/e1.mkv" }
+            .Select(name => new ScannedMedia(_files["films/" + name], _files["films/" + name]))];
+        string[] Find(IEnumerable<ScannedMedia> media) => [.. FolderPage.Of(new LibraryPlace(null, Query: "e1"),
+            [new FolderContents(root, "films", [.. media], [])]).Rows.Select(row => row.ShownPath)];
+
+        string[] order = [.. found.Select(media => media.ShownPath)];
+        Assert.Equal(order, Find(found));
+        Assert.Equal(order, Find(found.Reverse()));
     }
 
     [Fact]

@@ -46,7 +46,11 @@ public sealed partial class PlayerView
             return; // something else was chosen meanwhile
         if (found.Path is not { } path)
         {
-            _libraryWindow?.Notify(found.Problem ?? "This video cannot be opened.");
+            string problem = found.Problem ?? "This video cannot be opened.";
+            if (_libraryWindow is { } window)
+                window.Notify(problem);
+            else
+                ShowToast(problem, TimeSpan.FromSeconds(7)); // it was closed meanwhile
             return;
         }
         _history.AlsoKnownAs([(path, video.ShownPath)]); // what was saved for the path through a link still counts
