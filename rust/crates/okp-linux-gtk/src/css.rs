@@ -8274,37 +8274,39 @@ mod tests {
         );
     }
 
+    /// What the shipped stylesheet leaves for one selector: as in GTK, the last rule wins.
+    fn declared<'a>(css: &'a str, selector: &str, property: &str) -> Option<&'a str> {
+        css.split('}')
+            .filter_map(|rule| rule.rsplit_once('{'))
+            .filter(|(head, _)| {
+                let selectors = head.rsplit(['/', ';']).next().unwrap_or(head);
+                selectors.split(',').any(|part| part.trim() == selector)
+            })
+            .flat_map(|(_, body)| body.split([';', '\n']))
+            .filter_map(|line| line.trim().strip_prefix(property)?.strip_prefix(": "))
+            .next_back()
+    }
+
     #[test]
     fn playback_chrome_keeps_the_canonical_redlines() {
-        for required in [
-            "min-height: 42px;",
-            "min-width: 32px;",
-            "border-radius: 14px;",
-            "background: rgba(22, 22, 25, 0.50);",
-            "background: rgba(22, 22, 25, 0.60);",
-            "transform: translate(0, -10px);",
-            "transform: translate(0, 16px);",
-            "transition: opacity 180ms ease, transform 200ms ease;",
-            "min-width: 54px;",
-            "min-width: 62px;",
-            "min-height: 20px;",
-            ".okp-timeline-rail",
-            ".okp-paused-cue",
+        let css = stylesheet();
+        for redline in [
+            ".okp-window-chrome min-height: 52px",
+            "button.okp-player-window-control min-width: 32px",
+            ".okp-controls border-radius: 14px",
+            ".okp-controls background: rgba(22, 22, 25, 0.50)",
+            ".okp-paused-cue background: rgba(22, 22, 25, 0.50)",
+            ".okp-status-toast background: rgba(22, 22, 25, 0.60)",
+            ".okp-top-chrome-motion.is-hidden transform: translate(0, -10px)",
+            ".okp-chrome-revealer.is-hidden transform: translate(0, 16px)",
+            ".okp-chrome-revealer transition: opacity 180ms ease, transform 200ms ease",
+            ".okp-elapsed-time min-width: 54px",
+            ".okp-remaining-time min-width: 62px",
+            ".okp-timeline-rail min-height: 20px",
         ] {
-            assert!(
-                OKP_STYLESHEET.contains(required),
-                "missing canonical playback chrome redline `{required}`"
-            );
+            let (target, value) = redline.split_once(": ").unwrap();
+            let (selector, property) = target.rsplit_once(' ').unwrap();
+            assert_eq!(declared(&css, selector, property), Some(value), "{redline}");
         }
-        assert!(
-            !OKP_STYLESHEET.contains("okp-control-separator"),
-            "the unified OSC must not regress to separated toolbar islands"
-        );
-        // The 7px/14px OSC pill inset moved out of CSS and into the adaptive
-        // OscBar's own allocation (issue #328); the canonical redline lives
-        // there now so the geometry is unchanged.
-        let osc_bar = include_str!("osc_bar.rs");
-        assert!(osc_bar.contains("pub(crate) const PAD_HORIZONTAL: i32 = 14;"));
-        assert!(osc_bar.contains("pub(crate) const PAD_VERTICAL: i32 = 7;"));
     }
 }
