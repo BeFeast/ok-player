@@ -3720,6 +3720,7 @@ pub(crate) fn build_empty_surface(
         layout_class: Rc::new(Cell::new(None)),
         home_movies: Rc::new(RefCell::new((Vec::new(), std::collections::HashMap::new()))),
         home_movies_host: Rc::new(RefCell::new(None)),
+        home_rail: Rc::new(RefCell::new(None)),
         home_jellyfin_lead_host: Rc::new(RefCell::new(None)),
         music_owns: Rc::new(Cell::new(false)),
         music_present: Rc::new(Cell::new(false)),
@@ -3937,11 +3938,7 @@ pub(crate) fn build_empty_surface(
                 ChipKind::Video => chip_surface.close_browse(),
                 ChipKind::Music => chip_surface.show_now_playing(),
                 ChipKind::ParkedVideo => {
-                    if crate::music_lane::swap_lanes(&chip_state).is_some() {
-                        chip_surface.music_owns.set(false);
-                        chip_surface.return_swaps_lanes.set(false);
-                    }
-                    chip_surface.close_browse();
+                    return_to_parked_video(&chip_surface, &chip_state);
                 }
             });
     }
@@ -3955,11 +3952,7 @@ pub(crate) fn build_empty_surface(
                 ChipKind::Video => toggle_play_pause(&play_state),
                 ChipKind::Music => crate::music_lane::toggle_music(&play_state),
                 ChipKind::ParkedVideo => {
-                    if crate::music_lane::swap_lanes(&play_state).is_some() {
-                        play_surface.music_owns.set(false);
-                        play_surface.return_swaps_lanes.set(false);
-                    }
-                    play_surface.close_browse();
+                    return_to_parked_video(&play_surface, &play_state);
                 }
             });
     }
@@ -4047,7 +4040,11 @@ pub(crate) fn build_empty_surface(
                             "okp-video-x-generic-symbolic",
                         ),
                         title: m.title.clone(),
-                        detail: "Jellyfin  ·  Movie".to_owned(),
+                        detail: if m.episode.is_some() {
+                            "Jellyfin  ·  Episode".to_owned()
+                        } else {
+                            "Jellyfin  ·  Movie".to_owned()
+                        },
                         group: "Library",
                         hint: String::new(),
                         action: crate::top_bar::CommandAction::Movie {
@@ -4141,7 +4138,11 @@ pub(crate) fn build_empty_surface(
     }
     let played_surface = surface.clone();
     library.set_on_played(Rc::new(move |lane| match lane {
-        okp_core::media_lanes::MediaLane::Video => played_surface.close_browse(),
+        okp_core::media_lanes::MediaLane::Video => {
+            played_surface.music_owns.set(false);
+            played_surface.return_swaps_lanes.set(false);
+            played_surface.close_browse();
+        }
         okp_core::media_lanes::MediaLane::Music => played_surface.show_now_playing(),
     }));
     {
@@ -4159,6 +4160,21 @@ pub(crate) fn build_empty_surface(
         library.auto_restore_and_fetch_home_movies();
     }
     surface
+}
+
+/// The now-playing chip brings back the film a song parked. A film of the library may take a
+/// moment; the page on screen stays until it opens.
+fn return_to_parked_video(surface: &EmptySurface, state: &Rc<RefCell<PlayerState>>) {
+    use crate::music_lane::LaneReturn;
+    let returned = crate::music_lane::swap_lanes(state);
+    if returned == LaneReturn::Opening {
+        return;
+    }
+    if returned == LaneReturn::Swapped {
+        surface.music_owns.set(false);
+        surface.return_swaps_lanes.set(false);
+    }
+    surface.close_browse();
 }
 
 /// Window action that leaves a playing video for the browse pages.

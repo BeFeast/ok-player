@@ -14,8 +14,6 @@ pub(crate) const HISTORY_PAGE_SIZE: usize = 30;
 const PREPARE_STEP: std::time::Duration = std::time::Duration::from_millis(16);
 const HOME_CARD_WIDTH: i32 = 216;
 const HOME_CARD_HEIGHT: i32 = 122;
-const HOME_MOVIE_WIDTH: i32 = 150;
-const HOME_MOVIE_HEIGHT: i32 = 225;
 
 pub(crate) fn humanize_location(path: &str, raw: &str) -> String {
     let lower_path = path.to_lowercase();
@@ -626,54 +624,16 @@ impl EmptySurface {
         let Some(host) = self.home_movies_host.borrow().clone() else {
             return;
         };
-        while let Some(child) = host.first_child() {
-            host.remove(&child);
-        }
-        let (movies, textures) = self.home_movies.borrow().clone();
-        if movies.is_empty() {
-            host.set_visible(false);
-            return;
-        }
-        host.set_visible(true);
-        let heading_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let heading = gtk::Label::new(Some("Movies"));
-        heading.add_css_class("okp-home-section-title");
-        heading.set_xalign(0.0);
-        heading.set_hexpand(true);
-        heading_row.append(&heading);
-        let all = gtk::Button::with_label("Library");
-        all.add_css_class("okp-home-section-link");
-        all.set_has_frame(false);
-        all.set_valign(gtk::Align::Center);
-        {
-            let surf = self.clone();
-            all.connect_clicked(move |_| {
-                surf.library.open_collection("movies");
-                surf.show_library();
+        let rail = self.home_rail.borrow().clone();
+        let rail = rail
+            .filter(|rail| rail.stands_in(&host))
+            .unwrap_or_else(|| {
+                let rail = Rc::new(crate::home_rail::HomeRail::new(&host, self));
+                *self.home_rail.borrow_mut() = Some(Rc::clone(&rail));
+                rail
             });
-        }
-        heading_row.append(&all);
-        host.append(&heading_row);
-
-        let rail = gtk::ScrolledWindow::new();
-        rail.add_css_class("okp-home-movies-scroller");
-        rail.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-        rail.set_hexpand(true);
-        rail.set_min_content_height(HOME_MOVIE_HEIGHT + 64);
-
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        row.add_css_class("okp-home-movies-rail");
-        row.set_margin_top(4);
-        row.set_margin_bottom(8);
-        for movie in &movies {
-            row.append(&home_movie_poster_card(
-                movie,
-                textures.get(&movie.id),
-                self.clone(),
-            ));
-        }
-        rail.set_child(Some(&row));
-        host.append(&rail);
+        let (movies, textures) = self.home_movies.borrow().clone();
+        rail.update(&movies, &textures);
     }
 
     /// An empty Home with a connected library leads with a film from it: the first one to
@@ -705,7 +665,9 @@ impl EmptySurface {
             self.library.request_backdrop(&movie.id);
             return;
         };
-        if host.widget_name() == movie.id.as_str() && host.first_child().is_some() {
+        // The band names the place, so a new place is a new band.
+        let shown = format!("{}@{:.0}", movie.id, movie.position.unwrap_or(0.0));
+        if host.widget_name() == shown && host.first_child().is_some() {
             return;
         }
         while let Some(child) = host.first_child() {
@@ -714,7 +676,7 @@ impl EmptySurface {
         let Some(parent) = host.root().and_downcast::<gtk::ApplicationWindow>() else {
             return;
         };
-        host.set_widget_name(&movie.id);
+        host.set_widget_name(&shown);
         host.append(&crate::home_view::home_lead(
             crate::home_view::LeadModel::from_jellyfin(movie, texture),
             self.clone(),
@@ -880,6 +842,7 @@ fn welcome_content(
     model: &WelcomeShelf,
 ) -> gtk::Box {
     *surface.home_movies_host.borrow_mut() = None;
+    *surface.home_rail.borrow_mut() = None;
     *surface.home_jellyfin_lead_host.borrow_mut() = None;
     *surface.home_page.borrow_mut() = None;
     match model {
@@ -919,109 +882,6 @@ pub(crate) fn movie_placeholder() -> gtk::Box {
     glyph.set_vexpand(true);
     tile.append(&glyph);
     tile
-}
-
-fn home_movie_poster_card(
-    movie: &crate::jellyfin_view::HomeMovieItem,
-    texture: Option<&gdk::Texture>,
-    surface: EmptySurface,
-) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class("okp-recent-card");
-    button.add_css_class("okp-home-movie-card");
-    button.set_has_frame(false);
-    button.set_size_request(HOME_MOVIE_WIDTH, -1);
-    button.set_halign(gtk::Align::Start);
-    button.set_hexpand(false);
-    button.set_valign(gtk::Align::Start);
-
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    content.set_size_request(HOME_MOVIE_WIDTH, -1);
-    content.set_halign(gtk::Align::Start);
-
-    let frame = gtk::Overlay::new();
-    frame.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
-    frame.set_halign(gtk::Align::Start);
-    frame.set_hexpand(false);
-    frame.set_overflow(gtk::Overflow::Hidden);
-
-    frame.add_css_class("okp-library-cover");
-    frame.set_child(Some(&movie_placeholder()));
-
-    if let Some(tex) = texture {
-        let pic = gtk::Picture::for_paintable(tex);
-        pic.add_css_class("okp-home-movie-picture");
-        pic.set_size_request(HOME_MOVIE_WIDTH, HOME_MOVIE_HEIGHT);
-        pic.set_can_shrink(true);
-        pic.set_content_fit(gtk::ContentFit::Cover);
-        frame.add_overlay(&pic);
-        frame.set_measure_overlay(&pic, false);
-    }
-
-    if let (Some(pos), Some(dur)) = (movie.position, movie.duration)
-        && dur > 0.0
-        && pos > 1.0
-    {
-        let frac = pos / dur;
-        if (0.01..0.96).contains(&frac) {
-            let vignette = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            vignette.add_css_class("okp-poster-bottom-vignette");
-            vignette.set_hexpand(true);
-            vignette.set_vexpand(true);
-            vignette.set_can_target(false);
-            frame.add_overlay(&vignette);
-            frame.set_measure_overlay(&vignette, false);
-
-            let prog = gtk::ProgressBar::new();
-            prog.add_css_class("okp-recent-progress");
-            prog.set_size_request(HOME_MOVIE_WIDTH - 12, -1);
-            prog.set_fraction(frac.clamp(0.02, 0.96));
-            prog.set_valign(gtk::Align::End);
-            prog.set_halign(gtk::Align::Fill);
-            prog.set_margin_start(6);
-            prog.set_margin_end(6);
-            prog.set_margin_bottom(6);
-            frame.add_overlay(&prog);
-        }
-    }
-    content.append(&frame);
-
-    let title = gtk::Label::new(Some(&movie.title));
-    title.add_css_class("okp-recent-title");
-    title.set_xalign(0.0);
-    title.set_width_chars(1);
-    title.set_max_width_chars(1);
-    title.set_wrap(true);
-    title.set_wrap_mode(pango::WrapMode::WordChar);
-    title.set_lines(2);
-    title.set_ellipsize(pango::EllipsizeMode::End);
-    content.append(&title);
-
-    let mut meta_parts = Vec::new();
-    if let Some(year) = movie.year {
-        meta_parts.push(year.to_string());
-    }
-    if let Some(dur) = movie.duration
-        && dur > 0.0
-    {
-        meta_parts.push(okp_core::recents_shelf::runtime_label(dur));
-    }
-    let meta = gtk::Label::new(Some(&meta_parts.join(" · ")));
-    meta.add_css_class("okp-recent-location");
-    meta.set_xalign(0.0);
-    meta.set_width_chars(1);
-    meta.set_max_width_chars(1);
-    meta.set_ellipsize(pango::EllipsizeMode::End);
-    content.append(&meta);
-
-    button.set_child(Some(&content));
-    button.set_tooltip_text(Some(&movie.title));
-    let id = movie.id.clone();
-    let pos = movie.position.unwrap_or(0.0);
-    button.connect_clicked(move |_| {
-        surface.library.play_home_movie(id.clone(), pos);
-    });
-    button
 }
 
 fn home_continuation_card(
