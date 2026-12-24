@@ -91,7 +91,10 @@ mod tests {
         let mut start = |url: &CStr| {
             unsafe { okp_url_start_time(url.as_ptr(), &mut seconds) }.then_some(seconds)
         };
-        assert_eq!(start(c"https://youtu.be/fixture0001?t=1h2m3s"), Some(3723.0));
+        assert_eq!(
+            start(c"https://youtu.be/fixture0001?t=1h2m3s"),
+            Some(3723.0)
+        );
         assert_eq!(start(c"https://youtu.be/fixture0001"), None);
         assert_eq!(start(c"\xff"), None);
         assert!(!unsafe { okp_url_start_time(ptr::null(), ptr::null_mut()) });
