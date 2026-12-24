@@ -1136,11 +1136,11 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                     state.storyboard_timeline = resolved.storyboard_timeline;
                 }
                 let private = state.private_session;
-                let posters = state.url_posters.get_or_insert_with(|| {
-                    okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
-                });
-                posters.set_private(private);
-                posters.fetch(&url, resolved.thumbnail_url.as_deref());
+                if !left_history(&state, &url) {
+                    let posters = url_posters(&mut state);
+                    posters.set_private(private);
+                    posters.fetch(&url, resolved.thumbnail_url.as_deref());
+                }
             }
             result
         }
@@ -1240,11 +1240,11 @@ fn apply_guest_metadata(state: &Rc<RefCell<PlayerState>>) {
                 player.storyboard_timeline = metadata.storyboard_timeline;
             }
             let private = player.private_session;
-            let posters = player.url_posters.get_or_insert_with(|| {
-                okp_session::url_poster::SessionUrlPosters::new(Some(thumbnails::cache_base()))
-            });
-            posters.set_private(private);
-            posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
+            if !left_history(&player, &metadata.original_url) {
+                let posters = url_posters(&mut player);
+                posters.set_private(private);
+                posters.fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
+            }
         }
     }
 }
@@ -1863,7 +1863,7 @@ fn advance_source_generation(state: &mut PlayerState, resolving: Option<&str>) {
     state.resolved_youtube = None;
     state.resolved_web_page = None;
     reset_storyboard_state(state);
-    state.deferred_url_poster = false;
+    state.presented_generation = None;
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.replay_cache.source_changed();
@@ -2325,41 +2325,79 @@ pub(crate) fn record_ready_url_poster(state: &Rc<RefCell<PlayerState>>, engine_p
     if !current_engine_path_matches(state, engine_path) {
         return;
     }
-    prepare_ready_url_poster(&mut state.borrow_mut());
-}
-
-pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
     let mut state = state.borrow_mut();
-    if state.deferred_url_poster {
-        prepare_ready_url_poster(&mut state);
-    }
-    state
-        .url_posters
-        .as_ref()
-        .is_some_and(|posters| posters.take_changed())
+    state.presented_generation = Some(state.source_generation);
 }
 
-fn prepare_ready_url_poster(state: &mut PlayerState) {
-    state.deferred_url_poster = false;
-    if state.private_session
-        || !state.url_history_load_confirmed
-        || state.media_load_state != network_media::MediaLoadState::Playing
-    {
-        return;
+/// The posters of online sources, one cache for the page thumbnails and the frames.
+pub(crate) fn url_posters(
+    state: &mut PlayerState,
+) -> &mut okp_session::url_poster::SessionUrlPosters {
+    let private = state.private_session;
+    state.url_posters.get_or_insert_with(|| {
+        // Test players must never touch the desktop user's posters.
+        let cache_dir = (!cfg!(test)).then(thumbnails::cache_base);
+        let posters = okp_session::url_poster::SessionUrlPosters::new(cache_dir)
+            .with_frame_size(thumbnails::POSTER_WIDTH, thumbnails::POSTER_HEIGHT);
+        posters.set_private(private);
+        posters
+    })
+}
+
+/// Whether the user removed the playing `url` from History: it stays out, and so does its
+/// poster, until it is opened again.
+fn left_history(state: &PlayerState, url: &str) -> bool {
+    state
+        .history
+        .is_source_suppressed(&PlaylistItem::Url(url.to_owned()))
+}
+
+/// Pass on what plays and send the capture the session asks for. True when a poster changed.
+pub(crate) fn poll_url_posters(state: &Rc<RefCell<PlayerState>>) -> bool {
+    if may_capture_url_poster(&state.borrow()) {
+        url_posters(&mut state.borrow_mut());
     }
-    let Some(url) = state.current_url.clone() else {
-        return;
+    let state = state.borrow();
+    let Some(posters) = &state.url_posters else {
+        return false;
     };
-    if state
-        .url_posters
-        .as_ref()
-        .is_some_and(|posters| posters.is_fetching(&url))
-    {
-        state.deferred_url_poster = true;
-        return;
+    let mpv = state.mpv.as_ref();
+    let playback = mpv.map(Mpv::observed_playback_state);
+    let playing = state
+        .current_url
+        .as_deref()
+        .filter(|_| may_capture_url_poster(&state))
+        .map(|url| okp_session::url_poster::PlayingUrl {
+            url,
+            source_generation: state.source_generation,
+            position: playback.as_ref().and_then(|playback| playback.time_pos),
+            duration: playback.as_ref().and_then(|playback| playback.duration),
+        });
+    let sent = posters.poll_frame(playing, |request_id| {
+        mpv.ok_or_else(|| "media closed".to_owned())?
+            .screenshot_raw_async_with_userdata(false, request_id)
+            .map_err(|error| error.to_string())
+    });
+    if sent {
+        // `vo=libmpv` completes a paused capture only once a frame is rendered.
+        if let Some(render_loop) = state.native_render_loop.as_ref() {
+            render_loop.render_for_screenshot();
+        }
+        crate::mpv_bridge::request_video_redraw(&state);
     }
-    let generation = state.source_generation;
-    state.screenshot_jobs.prepare_url_poster(url, generation);
+    posters.take_changed()
+}
+
+/// Whether the engine shows an online source that History lists.
+pub(crate) fn may_capture_url_poster(state: &PlayerState) -> bool {
+    !state.private_session
+        && state.url_history_load_confirmed
+        && state.media_load_state == network_media::MediaLoadState::Playing
+        && state.presented_generation == Some(state.source_generation)
+        && state
+            .current_url
+            .as_deref()
+            .is_some_and(|url| !left_history(state, url))
 }
 
 /// Record that the current file was watched to its end.

@@ -136,7 +136,6 @@ mod queue_resume;
 mod remote_control;
 mod replay_cache;
 mod save_video;
-mod screenshots;
 mod scribe_send;
 mod settings;
 mod settings_pages;
@@ -448,7 +447,6 @@ struct PlayerState {
     karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
-    screenshot_jobs: screenshots::ScreenshotJobs,
     // Saved and clipboard screenshots: okp-session's coordinator owns staging, freshness,
     // encoding and publication; this shell only sends `screenshot-raw` and presents.
     screenshots: ShellScreenshots,
@@ -465,8 +463,9 @@ struct PlayerState {
     url_posters: Option<okp_session::url_poster::SessionUrlPosters>,
     /// What the desktop's media controls show beside the title.
     now_playing: now_playing::NowPlaying,
-    /// A frame is ready but page thumbnail fetching has first claim on the poster.
-    deferred_url_poster: bool,
+    /// The source generation whose own picture the engine shows: only then may a frame of
+    /// it become a History poster.
+    presented_generation: Option<u64>,
     feedback_window: glib::WeakRef<gtk::Window>,
     /// The video frame a feedback screenshot is waiting for.
     feedback_frame: Option<feedback::PendingFrame>,

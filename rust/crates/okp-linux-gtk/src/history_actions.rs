@@ -70,25 +70,32 @@ pub(crate) fn move_history_source_to_trash(
     }
 }
 
+/// Remove `source` from History together with its poster and its place in a saved queue.
+fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std::io::Result<bool> {
+    let active = current_history_source(state).as_ref() == Some(source);
+    let removed = state.history.remove_source_persisted(source, active)?;
+    if removed && active {
+        state.pending_resume = None;
+        state.pending_preferences = None;
+    }
+    url_posters(state);
+    if let Some(posters) = &state.url_posters {
+        posters.source_removed(source, &state.history);
+        if let (PlaylistItem::Local(path), Some(cache_dir)) = (source, posters.cache_dir()) {
+            crate::thumbnails::forget_local_poster(cache_dir, path);
+        }
+    }
+    crate::queue_resume::forget_source(state, source);
+    Ok(removed)
+}
+
 pub(crate) fn remove_history_source(
     surface: &EmptySurface,
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
     source: &PlaylistItem,
 ) {
-    let outcome = {
-        let mut state = state.borrow_mut();
-        let active = current_history_source(&state).as_ref() == Some(source);
-        let outcome = state.history.remove_source_persisted(source, active);
-        if matches!(outcome, Ok(true)) && active {
-            state.pending_resume = None;
-            state.pending_preferences = None;
-        }
-        if outcome.is_ok() {
-            crate::queue_resume::forget_source(&mut state, source);
-        }
-        outcome
-    };
+    let outcome = forget_history_source(&mut state.borrow_mut(), source);
 
     match outcome {
         Ok(true) => {
@@ -431,6 +438,51 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(history.search("").len(), 1);
         assert!(history.is_source_suppressed(&source));
+    }
+
+    #[test]
+    fn local_and_online_posters_leave_with_their_entries() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let posters = root.path().join(okp_core::url_poster::URL_POSTER_DIR);
+        fs::create_dir(&posters).unwrap();
+        let film = root.path().join("film.mkv");
+        fs::write(&film, b"fixture").unwrap();
+        let local = PlaylistItem::Local(film.clone());
+        let online = PlaylistItem::Url("https://example.test/watch/802".to_owned());
+        let modified = fs::metadata(&film).unwrap().modified().unwrap();
+        let modified = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let key = okp_core::poster_frame::poster_cache_key(
+            &local.history_key(),
+            7,
+            modified.as_secs(),
+            modified.subsec_nanos(),
+        );
+        let url_poster =
+            okp_core::url_poster::url_poster_path(root.path(), &online.history_key());
+        let own = [format!("{key}.p1600.jpg"), format!("{key}.none")].map(|name| posters.join(name));
+        let other = posters.join("0123456789abcdef.p1600.jpg");
+        let foreign = posters.join("notes.txt");
+        for file in own.iter().chain([&url_poster, &other, &foreign]) {
+            fs::write(file, b"fixture").unwrap();
+        }
+
+        let mut state = PlayerState {
+            history: seeded_store(root.path().join("history.json"), &local),
+            url_posters: Some(okp_session::url_poster::SessionUrlPosters::new(Some(
+                root.path().to_owned(),
+            ))),
+            ..PlayerState::default()
+        };
+        assert!(forget_history_source(&mut state, &local).unwrap());
+        assert!(own.iter().all(|file| !file.exists()));
+        assert!(url_poster.is_file() && other.is_file());
+        forget_history_source(&mut state, &online).unwrap();
+        assert!(!url_poster.exists() && other.is_file());
+
+        fs::write(&url_poster, b"fixture").unwrap();
+        clear_history_state(&mut state).unwrap();
+        assert!(!url_poster.exists() && !other.exists());
+        assert!(foreign.is_file());
     }
 
     #[test]

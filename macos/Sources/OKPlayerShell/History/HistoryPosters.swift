@@ -256,14 +256,18 @@ final class HistoryPosters: @unchecked Sendable {
                     reply.resume(returning: nil)
                     return
                 }
-                let identity = relative as NSString
+                // The session replaces a dim frame by a better one and deletes the poster
+                // with its History entry, so a cached image belongs to one written file.
+                let file = root.appendingPathComponent(relative)
+                let written = try? FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+                let identity = "\(relative)#\(written?.timeIntervalSince1970 ?? 0)" as NSString
                 if let cached = self.images.object(forKey: identity) {
                     reply.resume(returning: cached)
                     return
                 }
                 // Older releases keyed the JPEG by the exact URL. Only the core
                 // decides which other paths describe this same video.
-                var candidate = Self.readPoster(root.appendingPathComponent(relative), maxDimension: 640)
+                var candidate = Self.readPoster(file, maxDimension: 640)
                 var index: UInt32 = 1
                 while candidate == nil, self.current(revision),
                       let old = self.urlPosterPath(url, index: index) {
