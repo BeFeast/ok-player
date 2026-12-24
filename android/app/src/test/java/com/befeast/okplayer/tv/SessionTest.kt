@@ -170,6 +170,7 @@ class SessionTest {
         assertFalse(session.awake)
         assertEquals(HostState(HostState.Status.PAUSED, "Last Local", "film", 2400.0, 5400.0), session.hostState())
         // A late word of the released player.
+        assertFalse(session.encodeInstead(film, 1.0))
         session.fail(film, Failure.STREAM, 1.0)
         session.attach(FakeTransport(), film)
         assertEquals(Phase.AWAY, session.phase)
@@ -193,6 +194,65 @@ class SessionTest {
         assertFalse(session.presentation!!.paused)
         session.leave()
         assertEquals("tried again, and left before the picture", Phase.AWAY, session.phase)
+    }
+
+    @Test
+    fun aFilmThatComesBackWaitsForTheNetworkButNotForLong() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        val good = core.replies["tvplay"]!!
+        var asked = 0
+        fun offline(times: Int) {
+            asked = 0
+            core.replies["tvplay"] = { request -> if (++asked > times) good(request) else Reply(error = "Offline") }
+        }
+        session.present(FakeCore.FILM)
+        offline(1)
+        assertNull("a film chosen now says so at once", session.stream(session.presentation!!))
+        session.present(FakeCore.FILM)
+        val film = session.presentation!!
+        session.stream(film)
+        session.attach(FakeTransport(30.0), film)
+        session.showing(film)
+        session.leave()
+        session.comeBack()
+        offline(3)
+        assertNotNull(session.stream(film))
+        assertEquals(4, asked)
+        session.leave()
+        session.comeBack()
+        offline(1_000)
+        val before = testScheduler.currentTime
+        assertNull(session.stream(film))
+        assertEquals(Phase.FAILED, session.phase)
+        assertEquals(Session.RETURN_MS, testScheduler.currentTime - before)
+        // The next one says it at once again.
+        session.tryAgain(film)
+        asked = 0
+        assertNull(session.stream(session.presentation!!))
+        assertEquals(1, asked)
+    }
+
+    @Test
+    fun aFilmLeftWithoutAPlayerKeepsItsDuration() = runTest {
+        val core = FakeCore(this)
+        val session = core.session
+        session.pair()
+        session.present(FakeCore.FILM)
+        val film = session.presentation!!
+        session.stream(film)
+        session.attach(FakeTransport(30.0), film)
+        session.showing(film)
+        assertTrue(session.encodeInstead(film, 42.0))
+        session.leave()
+        assertEquals(5400.0, session.hostState().duration!!, 0.0)
+        session.comeBack()
+        session.fail(film, Failure.OPEN)
+        session.tryAgain(film)
+        session.leave()
+        assertEquals(5400.0, session.hostState().duration!!, 0.0)
+        assertTrue(session.run(PhoneCommand.Seek(100.0)))
     }
 
     @Test

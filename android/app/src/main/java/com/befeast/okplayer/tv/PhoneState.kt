@@ -150,7 +150,19 @@ fun Session.run(command: PhoneCommand): Boolean {
         shown.start = to.coerceIn(0.0, duration)
         return true
     }
-    val transport = transport ?: return false
+    val transport = transport
+    if (transport == null) {
+        // It opens. The player that comes reads this.
+        if (phase != Phase.LOADING) return false
+        shown.paused = when (command) {
+            PhoneCommand.Play -> false
+            PhoneCommand.Pause -> true
+            PhoneCommand.Toggle -> !shown.paused
+            else -> return false
+        }
+        playbackChanged()
+        return true
+    }
     fun seek(seconds: Double): Boolean {
         val duration = transport.duration
         if (duration == null || !seconds.isFinite()) return false

@@ -120,7 +120,8 @@ fun TvScreen(app: TvApp) {
             }
         }
     }
-    val shown = session.presentation
+    // While a phone's choice is looked up, the film left behind is not on the screen.
+    val shown = session.presentation.takeIf { session.phase != Phase.AWAY }
     if (shown != null) {
         // A question left open would stay above the video.
         SideEffect { signingOut = false }

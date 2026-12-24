@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -32,8 +33,10 @@ class Presentation(val item: Item, start: Double) {
     var paused = false; internal set
     /** It has been on the screen, so its place is worth keeping. */
     var seen = false; internal set
-    /** While the app is away nobody else knows it. */
+    /** While it has no player nobody else knows it. */
     var duration: Double? = null; internal set
+    /** Opens after the app was away. The network of a TV that has just woken can come later. */
+    var returning = false; internal set
 }
 
 /** `AWAY`: the app left the screen. The film keeps its place and has no player and no stream. */
@@ -293,9 +296,10 @@ class Session(
         streamOwner = request
         val tv = formats()
         if (presentation !== request) return null
-        val reply = send(
+        suspend fun ask() = send(
             action("tvplay", "id" to video.id, "start" to request.start, "safe" to request.safe, "tv" to tv),
         )
+        val reply = if (request.returning) askUntilTheNetworkIsBack(request, ::ask) else ask()
         if (presentation !== request) return null
         request.copied = reply.copied
         if (reply.expired || reply.accessDenied) {
@@ -308,6 +312,18 @@ class Session(
         return url
     }
 
+    private suspend fun askUntilTheNetworkIsBack(request: Presentation, ask: suspend () -> Reply): Reply {
+        var last = Reply.unreadable
+        withTimeoutOrNull(RETURN_MS) {
+            while (presentation === request) {
+                last = ask()
+                if (last.error == null || last.expired || last.accessDenied) break
+                delay(1_000)
+            }
+        }
+        return last
+    }
+
     fun attach(transport: Transport, request: Presentation) {
         if (presentation !== request || phase == Phase.AWAY) return
         this.transport = transport
@@ -316,6 +332,7 @@ class Session(
 
     /** The player started, stopped or moved. */
     fun playbackChanged() {
+        transport?.duration?.let { presentation?.duration = it }
         awake = presentation?.let {
             phase != Phase.FAILED && phase != Phase.AWAY && !(transport?.paused ?: it.paused)
         } ?: false
@@ -327,12 +344,13 @@ class Session(
         if (presentation !== request || phase != Phase.LOADING) return
         phase = Phase.SHOWING
         request.seen = true
+        request.returning = false
         playbackChanged()
     }
 
     /** Once for each video: a copy failed at this place, so the encoded film opens there. */
     fun encodeInstead(request: Presentation, position: Double): Boolean {
-        if (presentation !== request || !request.copied || request.safe) return false
+        if (presentation !== request || phase == Phase.AWAY || !request.copied || request.safe) return false
         request.safe = true
         request.start = position
         phase = Phase.LOADING
@@ -357,6 +375,7 @@ class Session(
         if (presentation !== request) return
         present(request.item, request.start)
         presentation?.seen = request.seen
+        presentation?.duration = request.duration
     }
 
     /** The app leaves the screen. The decoder and the server's conversion go back at once. A film
@@ -382,6 +401,7 @@ class Session(
         val film = presentation ?: return
         if (phase != Phase.AWAY) return
         phase = Phase.LOADING
+        film.returning = true
         onPresentation(film)
         playbackChanged()
     }
@@ -421,6 +441,7 @@ class Session(
         private fun mayKeep(address: String) =
             !address.startsWith("http://", ignoreCase = true) || address.startsWith("http://127.0.0.1:")
 
+        const val RETURN_MS = 15_000L
         const val SIGN_IN = "Sign in to Jellyfin on the TV."
         const val REPLACED = "Something else was chosen on the TV."
 
