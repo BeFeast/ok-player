@@ -280,11 +280,16 @@ impl Profile {
 
     pub(super) fn consent(&mut self, enabled: bool) -> Result<(), Failure> {
         self.book.sync = enabled;
-        if self.save().is_err() {
-            self.book.sync = false;
-            return Err(Failure::HistoryStore);
+        loop {
+            if self.save().is_err() {
+                self.book.sync = false;
+                return Err(Failure::HistoryStore);
+            }
+            // A clearing at this moment kept the answer from before.
+            if !self.renew() {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     pub(super) fn clear(&mut self) -> Result<(), Failure> {

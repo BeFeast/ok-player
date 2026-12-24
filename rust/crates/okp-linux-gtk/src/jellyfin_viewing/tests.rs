@@ -5,6 +5,7 @@ use super::*;
 use crate::jellyfin_view::{overview_request, visibility_request};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const ID: &str = "51d0a6ed629f4ef78fbe19b4c451952b";

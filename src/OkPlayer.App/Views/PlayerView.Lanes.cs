@@ -203,7 +203,7 @@ public sealed partial class PlayerView
         string label = MediaLanes.ReturnLabel(parked.Lane);
         ReturnMenuItem.Text = ReturnMoreItem.Text = ParkedButtonText.Text = label;
         ParkedTitle.Text = parked.Title;
-        ParkedTime.Text = parked.Position is { } position ? FormatPreviewTime(position) : string.Empty;
+        ParkedTime.Text = _queueReturn.PlaceOf(parked) is { } position ? FormatPreviewTime(position) : string.Empty;
         ParkedIcon.Glyph = parked.Lane == MediaLane.Music ? "\uE8D6" : "\uE714";
         Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(ParkedButton, MediaLanes.ReturnHint(parked.Lane));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ParkedButton, $"{label}: {parked.Title}");

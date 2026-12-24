@@ -654,6 +654,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         _app.Private = true;
         _return.PrivateChanged(true);
+        Assert.False(_player.Active); // whatever the server is doing
+        _player.Place = 900;
         await _app.Service.PrivateChangedAsync();
         await SettledAsync();
         Assert.Equal((_film, 500.0, JellyfinQueueReturn.PrivateSession),
@@ -668,7 +670,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         var load = _player.Loads[^1];
         Assert.NotEqual(before, load.Stream);
         Assert.Equal((500.0, true), (load.Start, load.Paused));
-        Assert.True(Resume.Withheld); // this one was seen in the private session
+        Assert.False(Resume.Withheld); // nothing of it was seen in the private session
     });
 
     [Fact]

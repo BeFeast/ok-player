@@ -157,11 +157,15 @@ public sealed partial class JellyfinService
     public void ReachedEnd()
     {
         if (_last is { } last && last.Position >= last.Duration - EndTolerance)
-            StopWatching(finished: true);
+            EndWatching(finished: true);
     }
 
     /// <summary>The film was closed or replaced, or it failed. The last place is saved in the background.</summary>
-    public void StopWatching() => StopWatching(finished: false);
+    public void StopWatching()
+    {
+        EndWatching(finished: false);
+        _open = null;
+    }
 
     /// <summary>Delete the places in films, as the viewer asked, on this computer and for every account. They are gone
     /// when this returns to its caller for the first time: no request to a server comes before. The consent stays with a
@@ -201,10 +205,12 @@ public sealed partial class JellyfinService
         Dispose();
     }
 
-    private void StopWatching(bool finished)
+    /// <summary>The place is not followed any more. The film may stay open: a new policy or the end of the account does not
+    /// close it.</summary>
+    private void EndWatching(bool finished)
     {
         Sample? last = _last;
-        (_watching, _last, _open) = (null, null, null);
+        (_watching, _last) = (null, null);
         if (last is null || _session is not { } session || isPrivate())
             return;
         _ = SaveAsync(session, last with { Position = finished ? last.Duration : last.Position, Playing = false }, stopped: true, finished);

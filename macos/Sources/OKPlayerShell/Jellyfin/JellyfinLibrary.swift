@@ -2141,6 +2141,7 @@ extension JellyfinLibrary {
         // The places of every account go at once, before anything a server is still asked for. What is open
         // goes on where it is, and is not kept until it is opened anew.
         cancelPendingObservations()
+        openFilmSettles = false
         let places: Any = viewingDirectory.map { $0.path as Any } ?? NSNull()
         if !filmEvent(["event": "cleared", "directory": places, "streams": openFilm.map { [$0] } ?? [String](),
                        "signed_in": user != nil]) {

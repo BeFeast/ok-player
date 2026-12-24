@@ -269,7 +269,7 @@ public sealed partial class JellyfinService(
 
     private async Task ApplyPolicyAsync(Session session)
     {
-        StopWatching(); // the core starts over
+        EndWatching(finished: false); // the core starts over
         (_viewing, _policyDue) = (null, false);
         try
         {
@@ -434,7 +434,7 @@ public sealed partial class JellyfinService(
     {
         if (_session is not { } session)
             return;
-        StopWatching(); // goes out before the logout
+        EndWatching(finished: false); // goes out before the logout
         bool listed = _ready;
         (_session, _ready, Libraries, _viewing) = (null, false, [], null);
         Retiring = InTurn(session, () =>

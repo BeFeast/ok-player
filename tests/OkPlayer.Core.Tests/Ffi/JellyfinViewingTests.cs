@@ -256,6 +256,21 @@ public sealed class JellyfinViewingTests : IDisposable
 
         player.Observe(100, Length, playing: true); // opened anew
         player.StopWatching();
+        film = await OpenAsync(player);
+        Assert.Equal(100, film.Start);
+
+        _private = true;
+        await player.PrivateChangedAsync();
+        player.Observe(3000, Length, playing: false); // sought while it is paused
+        player.Observe(4000, Length, playing: false);
+        player.StopWatching();
+        _private = false;
+        await player.PrivateChangedAsync();
+        back = (await player.PlayAsync((await player.RecentAsync()).Single())).Playback!;
+        player.Watch(back, begins: false);
+        player.Observe(4001, Length, playing: true);
+        await player.RecentAsync();
+        player.StopWatching();
         Assert.Equal(100, (await OpenAsync(player)).Start);
     }
 

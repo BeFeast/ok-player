@@ -953,6 +953,8 @@ fn a_cleared_place_is_not_written_again_by_a_film_the_player_brings_back() {
         assert!(player.state.borrow().pending_resume.is_none());
         player.poll_at(5.0);
         assert_eq!(player.library.viewing.followed(), Some(player.stream()));
+        player.library.follow_playback(None, None, false); // it is closed
+        player.settle();
         player.continues(&[(FILM, 5)]);
 
         // Under a song, from the library.

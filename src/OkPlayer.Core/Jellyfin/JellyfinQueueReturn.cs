@@ -343,8 +343,10 @@ public sealed class JellyfinQueueReturn(
     /// after it.</summary>
     public void PrivateChanged(bool privateSession)
     {
-        if (privateSession && Front is not null)
-            WaitAgain(all: true); // the new policy ends every location, and nothing plays from one
+        // The new policy ends every location. A title that plays from one closes now, at the place it has now: the server
+        // may take its time, and what is watched meanwhile is private.
+        if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
+            WaitAgain(all: true);
         resume.PrivateChanged(privateSession, Front is not null ? player.Queue : null);
         if (!AnyWaits())
             return; // when a title that is open loses its location, the account says so
