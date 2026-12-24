@@ -1,5 +1,6 @@
 //! Requests a phone signs with its token instead of sending it, so that neither
-//! a listener nor a device that poses as the player ever gets the token.
+//! a listener nor a device that poses as the player reads the token from them.
+//! What such a device can still do is in `docs/remote-protocol.md`.
 //!
 //! The key is the SHA-256 of the token, which is what the player keeps. The
 //! signature names the player, this run of its server, the time on the server's
@@ -84,9 +85,15 @@ impl Session {
 
     /// Takes a signature that matched. Only a paired phone gets here, so nobody
     /// else can fill the list.
-    pub(super) fn accept(&self, signature: &Signature<'_>, now: Duration) -> Result<(), ApiError> {
-        let now = now.as_secs();
+    pub(super) fn accept(
+        &self,
+        signature: &Signature<'_>,
+        clock: impl FnOnce() -> Duration,
+    ) -> Result<(), ApiError> {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read before the lock, it could be older than what another request has
+        // cleared from the list, and let a repeat through.
+        let now = clock().as_secs();
         seen.retain(|_, at| at.saturating_add(WINDOW) >= now);
         let key = format!("{}.{}", signature.phone, signature.nonce);
         if signature.session != self.id
@@ -182,7 +189,11 @@ mod tests {
         };
         let accept = |header: &str, now: u64| {
             let signature = Signature::parse(header).unwrap();
-            session.accept(&signature, Duration::from_secs(now)).is_ok()
+            let clock = || {
+                assert!(session.seen.try_lock().is_err(), "read under the lock");
+                Duration::from_secs(now)
+            };
+            session.accept(&signature, clock).is_ok()
         };
         let first = header(&session.id, 100, "nonce-nonce-0001");
         assert!(accept(&first, 100));

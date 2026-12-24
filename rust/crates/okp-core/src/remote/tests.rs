@@ -14,13 +14,15 @@ const CLIENT: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01";
 const OTHER: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c02";
 
 #[derive(Default)]
-struct Shell {
+pub(super) struct Shell {
     state: Mutex<HostState>,
     commands: Mutex<Vec<Command>>,
     plays: Mutex<Vec<PlayRequest>>,
     prompts: Mutex<Vec<PairingPrompt>>,
     hidden: Mutex<Vec<String>>,
     private: AtomicBool,
+    /// Offered to phones besides the usual ones.
+    offered: Mutex<Vec<Ipv4Addr>>,
     jellyfin: Mutex<Option<Arc<Mutex<Jellyfin>>>>,
     youtube: Mutex<YoutubeAccount>,
 }
@@ -36,7 +38,9 @@ impl RemoteHost for Shell {
     fn addresses(&self) -> Vec<Ipv4Addr> {
         ["127.0.0.1", "192.168.7.9", "100.64.0.10", "203.0.113.5"]
             .map(|address| address.parse().unwrap())
-            .to_vec()
+            .into_iter()
+            .chain(self.offered.lock().unwrap().iter().copied())
+            .collect()
     }
     fn private_session(&self) -> bool {
         self.private.load(Ordering::Acquire)
@@ -99,7 +103,11 @@ impl Answer {
 }
 
 fn exchange(port: u16, request: &[u8]) -> Option<Answer> {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    exchange_at(Ipv4Addr::LOCALHOST, port, request)
+}
+
+fn exchange_at(address: Ipv4Addr, port: u16, request: &[u8]) -> Option<Answer> {
+    let mut stream = TcpStream::connect((address, port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
@@ -121,6 +129,10 @@ impl Player {
     }
 
     fn with(youtube: YoutubeBrowseClient) -> Self {
+        Self::on(Ipv4Addr::LOCALHOST, youtube)
+    }
+
+    fn on(address: Ipv4Addr, youtube: YoutubeBrowseClient) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let profile = Arc::new(RemoteProfile::open(directory.path()).unwrap());
         let shell = Arc::new(Shell::default());
@@ -130,7 +142,7 @@ impl Player {
             Arc::clone(&shell) as Arc<dyn RemoteHost>,
             Arc::clone(&profile),
             RemoteOptions {
-                address: Ipv4Addr::LOCALHOST,
+                address,
                 port: 0,
                 youtube,
                 clock: Arc::new(move || Duration::from_secs(clock.load(Ordering::Acquire))),
@@ -457,6 +469,16 @@ fn a_signed_request_proves_the_phone_without_its_token() {
     assert_eq!(send(&old, "GET", "/v1/state", ""), refused("stale"));
     let foreign = sign("guess", "nonce-nonce-0004", 500, "GET", "/v1/state", "");
     assert_eq!(send(&foreign, "GET", "/v1/state", ""), refused("unpaired"));
+    // Signed for another method, another query or another player.
+    let get = sign(&token, "nonce-nonce-0006", 500, "GET", "/v1/command", "");
+    assert_eq!(send(&get, "POST", "/v1/command", ""), refused("unpaired"));
+    let (one, two) = ("/v1/search?source=x&q=a", "/v1/search?source=x&q=b");
+    let search = sign(&token, "nonce-nonce-0007", 500, "GET", one, "");
+    assert_eq!(send(&search, "GET", two, ""), refused("unpaired"));
+    let mut other = info.clone();
+    other["id"] = json!(OTHER);
+    let other = phone_authorization(&other, CLIENT, &token, "GET", "/v1/state", b"");
+    assert_eq!(send(&other, "GET", "/v1/state", ""), refused("unpaired"));
     // A removed phone is out, whatever it signs.
     assert!(player.profile.remove(CLIENT).unwrap());
     let late = sign(&token, "nonce-nonce-0005", 500, "GET", "/v1/state", "");
@@ -655,6 +677,47 @@ fn silent_connections_cannot_take_unlimited_places() {
         assert!(Instant::now() < end, "places were not given back");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_phone_that_signed_once_gets_more_places_than_a_stranger() {
+    let player = Player::start();
+    let token = player.pair(CLIENT);
+    assert_eq!(player.get("/v1/state", &token).status, 200);
+    let _held: Vec<_> = (0..6)
+        .map(|_| {
+            let mut stream =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, player.server.port())).unwrap();
+            stream.write_all(b"G").unwrap();
+            stream
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(player.get("/v1/info", "").status, 200);
+}
+
+/// This computer's address on its network. Nothing is sent to find it.
+fn network_address() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(("192.0.2.1", 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(own) if address_kind(own).is_some() => Some(own),
+        _ => None,
+    }
+}
+
+#[test]
+fn an_address_the_player_does_not_offer_gets_no_answer() {
+    let Some(own) = network_address() else {
+        eprintln!("skipped: this computer has no private network address");
+        return;
+    };
+    let player = Player::on(Ipv4Addr::UNSPECIFIED, YoutubeBrowseClient::default());
+    let port = player.server.port();
+    let info = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert!(exchange_at(own, port, info).is_none());
+    player.shell.offered.lock().unwrap().push(own);
+    assert_eq!(exchange_at(own, port, info).unwrap().status, 200);
 }
 
 #[test]
