@@ -503,6 +503,20 @@ fn ten_copies_of_damaged_files_are_enough() {
 }
 
 #[test]
+fn a_new_copy_stays_although_the_others_seem_newer() {
+    let profile = Profile::with("{ half");
+    for ahead in 0..10 {
+        let name = format!("settings.json.unreadable-{}", 99_999_999_990_u64 + ahead);
+        fs::write(profile.dir.path().join(name), ahead.to_string()).unwrap();
+    }
+    let mut store = profile.open();
+    store.set_volume(50.0);
+    store.save().unwrap();
+    assert_eq!(profile.copies().len(), 10);
+    assert!(profile.copies().contains(&"{ half".to_owned()));
+}
+
+#[test]
 fn a_browser_that_a_form_only_shows_does_not_replace_the_saved_one() {
     let browser = YoutubeCookiesSource::Browser;
     let mut document = viewers_own();
@@ -514,6 +528,7 @@ fn a_browser_that_a_form_only_shows_does_not_replace_the_saved_one() {
             .choose_youtube_cookies(browser, Some("brave"))
             .is_err()
     );
+    assert_eq!(store.youtube_cookies_browser(), Some("brave"), "for now");
     profile.becomes_readable(&document);
     store
         .choose_youtube_cookies(browser, Some("brave"))

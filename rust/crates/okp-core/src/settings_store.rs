@@ -976,16 +976,22 @@ impl SettingsStore {
     }
 
     /// Choose where cookies come from, and save it. `preselected` is the browser a form shows
-    /// before the viewer picks one. It is taken only when the file is known to name none.
+    /// before the viewer picks one. It is saved only when the file is known to name none.
     pub fn choose_youtube_cookies(
         &mut self,
         source: YoutubeCookiesSource,
         preselected: Option<&str>,
     ) -> io::Result<()> {
         self.set_youtube_cookies_source(source);
-        self.save()?;
-        if source == YoutubeCookiesSource::Browser && self.youtube_cookies_browser().is_none() {
-            self.set_youtube_cookies_browser(preselected.map(str::to_owned));
+        let saved = self.save();
+        if source != YoutubeCookiesSource::Browser || self.youtube_cookies_browser().is_some() {
+            return saved;
+        }
+        self.set_youtube_cookies_browser(preselected.map(str::to_owned));
+        if self.problem.is_some() {
+            // It holds for now, and is not noted as a choice: the file may name another.
+            self.seen = serde_json::to_value(&self.data).map_err(io::Error::other)?;
+            return saved;
         }
         self.save()
     }

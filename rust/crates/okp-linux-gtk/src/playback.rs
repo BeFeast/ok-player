@@ -140,6 +140,7 @@ pub(crate) fn save_volume_setting(state: &Rc<RefCell<PlayerState>>, volume: f64)
 /// the disk, and this is the thread of the window.
 pub(crate) fn save_settings_soon(state: &mut PlayerState, tell: bool) {
     let due = Instant::now() + Duration::from_millis(400);
+    let tell = tell || state.settings_due.is_some_and(|(_, tell)| tell);
     state.settings_due = Some((due, tell));
 }
 

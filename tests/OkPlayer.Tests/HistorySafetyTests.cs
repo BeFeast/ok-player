@@ -349,6 +349,12 @@ public sealed class HistorySafetyTests : IDisposable
         Assert.Contains("mine", left);
         Assert.DoesNotContain("9", left);
         Assert.DoesNotContain("10-0", left);
+
+        // The clock was ahead when the others were made. The new copy still stays.
+        File.WriteAllText(JsonPath, "damaged again");
+        ViewerFile.KeepCopy(JsonPath, 1);
+        Assert.Contains("damaged again", Copies().Select(File.ReadAllText));
+        Assert.Equal(11, Copies().Length);
     }
 
     [Fact]

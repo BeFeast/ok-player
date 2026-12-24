@@ -108,24 +108,26 @@ public sealed class ViewerFile(string path)
         // Not asked first whether the file is there: File.Exists also says no when it may not look.
         try { File.Copy(path, free, overwrite: false); }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return; /* nothing to keep */ }
-        DropOldCopies(path);
+        DropOldCopies(path, free);
     }
 
     /// <summary>How many copies stay beside one file, as in the shared core. The oldest goes first.</summary>
     internal const int Copies = 10;
 
-    private static void DropOldCopies(string path)
+    /// <param name="made">The new copy. It stays: the clock may have been ahead when the others were made.</param>
+    private static void DropOldCopies(string path, string made)
     {
         string prefix = Path.GetFileName(path) + ".unreadable-";
         try
         {
             string folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
             var copies = Directory.GetFiles(folder, prefix + "*")
+                .Where(copy => Path.GetFileName(copy) != Path.GetFileName(made))
                 .Select(copy => (copy, age: Path.GetFileName(copy)[prefix.Length..].Split('-')))
                 .Where(copy => copy.age.Length <= 2 && copy.age.All(part => ulong.TryParse(part, out _)))
                 .OrderByDescending(copy => ulong.Parse(copy.age[0]))
                 .ThenByDescending(copy => copy.age.Length == 2 ? ulong.Parse(copy.age[1]) : 0);
-            foreach (var (copy, _) in copies.Skip(Copies))
+            foreach (var (copy, _) in copies.Skip(Copies - 1))
                 File.Delete(copy);
         }
         catch (Exception ex) when (IsRefusal(ex)) { /* the next copy tries again */ }

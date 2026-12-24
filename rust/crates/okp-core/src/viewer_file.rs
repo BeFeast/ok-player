@@ -91,7 +91,7 @@ pub(crate) fn keep_copy(path: &Path) -> io::Result<()> {
     for number in 1.. {
         match staged.persist_noclobber(parent.join(&candidate)) {
             Ok(_) => {
-                drop_old_copies(path, parent);
+                drop_old_copies(path, &parent.join(&candidate), parent);
                 return Ok(());
             }
             Err(refusal) if refusal.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -106,7 +106,8 @@ pub(crate) fn keep_copy(path: &Path) -> io::Result<()> {
 }
 
 /// Remove the oldest copies of `path` above [`COPIES`]. Only names that [`keep_copy`] gives count.
-fn drop_old_copies(path: &Path, parent: &Path) {
+/// `made` is the new one. It stays, for the clock may have been ahead when the others were made.
+fn drop_old_copies(path: &Path, made: &Path, parent: &Path) {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return;
     };
@@ -120,9 +121,10 @@ fn drop_old_copies(path: &Path, parent: &Path) {
         .flatten()
         .flatten()
         .filter_map(|entry| Some((age(entry.file_name().to_str()?)?, entry.path())))
+        .filter(|(_, copy)| copy != made)
         .collect();
     copies.sort();
-    for (_, old) in &copies[..copies.len().saturating_sub(COPIES)] {
+    for (_, old) in &copies[..copies.len().saturating_sub(COPIES - 1)] {
         let _ = fs::remove_file(old); // the next copy tries again
     }
 }

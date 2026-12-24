@@ -390,6 +390,7 @@ fn steps_of_a_slider_are_written_once_it_rests() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     set_picture_adjustment(&mut state, brightness, 20.0).unwrap();
+    save_settings_soon(&mut state, false); // a step of the volume right after it
     assert!(!save_due_settings(
         &mut state,
         rested + Duration::from_secs(1)
