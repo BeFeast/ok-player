@@ -121,6 +121,12 @@
                 <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseIn" /></DoubleAnimation.EasingFunction>
             </DoubleAnimation>
         </Storyboard>
+        <Storyboard x:Name="StageLineSb">
+            <DoubleAnimation Storyboard.TargetName="StageCurrentText" Storyboard.TargetProperty="Opacity" From="0.3" To="1" Duration="0:0:0.22" />
+            <DoubleAnimation Storyboard.TargetName="StageCurrentShift" Storyboard.TargetProperty="Y" From="22" To="0" Duration="0:0:0.25">
+                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+            </DoubleAnimation>
+        </Storyboard>
         <Storyboard x:Name="ToastShowSb">
             <DoubleAnimation Storyboard.TargetName="ToastHost" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.15" />
             <DoubleAnimation Storyboard.TargetName="ToastTransform" Storyboard.TargetProperty="Y" To="0" Duration="0:0:0.15">
@@ -315,14 +321,17 @@
              OSC (bottom). Toggled by the Lyrics button; only meaningful for audio. -->
         <Grid x:Name="LyricsOverlay" Visibility="Collapsed" Background="#E6101014"
               Margin="0,40,0,84" RowDefinitions="Auto,*">
-            <Grid Grid.Row="0" Padding="22,14,10,6" ColumnDefinitions="*,Auto">
+            <Grid Grid.Row="0" Padding="22,14,10,6" ColumnDefinitions="*,Auto,Auto">
                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                     <TextBlock x:Name="LyricsHeader" Text="LYRICS" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
                                Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
                     <TextBlock x:Name="LyricsBadge" FontSize="11" FontWeight="SemiBold" CharacterSpacing="60"
                                Foreground="{ThemeResource OkOverVideoTextDimBrush}" Visibility="Collapsed" />
                 </StackPanel>
-                <Button Grid.Column="1" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
+                <Button x:Name="LyricsStageButton" Grid.Column="1" RequestedTheme="Dark" Content="Stage" Padding="12,4" Margin="0,0,6,0"
+                        AllowFocusOnInteraction="False" Click="OnLyricsStageClick" Visibility="Collapsed"
+                        ToolTipService.ToolTip="Show the lyrics across the whole player" />
+                <Button Grid.Column="2" Style="{StaticResource OkOscIconButtonStyle}" Content="&#xE711;"
                         Foreground="{ThemeResource OkOverVideoTextBrush}" Click="OnLyricsClose"
                         ToolTipService.ToolTip="Close lyrics" />
             </Grid>
@@ -357,10 +366,35 @@
                                AutomationProperties.LiveSetting="Polite" />
                     <TextBlock x:Name="LyricsDetail" FontSize="12.5" TextWrapping="Wrap" TextAlignment="Center"
                                Foreground="{ThemeResource OkOverVideoTextDimBrush}" />
-                    <Button x:Name="LyricsActionButton" HorizontalAlignment="Center" Margin="0,6,0,0"
+                    <Button x:Name="LyricsActionButton" HorizontalAlignment="Center" Margin="0,6,0,0" AllowFocusOnInteraction="False"
                             Click="OnLyricsActionClick" />
                 </StackPanel>
             </ScrollViewer>
+        </Grid>
+
+        <!-- Stage: the line being sung, large, in the middle of the whole player, and the next one under it. The margins
+             above and below are equal, so the middle is that of the player; the control bar and the caption buttons lie
+             over them. A click on a line does not take the focus, so that Space still pauses. -->
+        <Grid x:Name="LyricsStageSurface" Visibility="Collapsed" Background="#FF0B0E12" RequestedTheme="Dark"
+              SizeChanged="OnLyricsStageSizeChanged" AutomationProperties.Name="Lyrics Stage">
+            <Button x:Name="LyricsStageBackButton" Content="Back to Lyrics" HorizontalAlignment="Left" VerticalAlignment="Top"
+                    Margin="22,48,0,0" Padding="12,4" AllowFocusOnInteraction="False" Click="OnLyricsStageBackClick" />
+            <Grid Margin="36,92" RowDefinitions="*,2*,*">
+                <Button x:Name="StageCurrentButton" Grid.Row="1" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                        HorizontalContentAlignment="Center" Padding="12,8" Background="Transparent" BorderThickness="0"
+                        AllowFocusOnInteraction="False" Click="OnStageCurrentClick" ToolTipService.ToolTip="Replay this line">
+                    <TextBlock x:Name="StageCurrentText" FontWeight="Bold" TextWrapping="Wrap" TextAlignment="Center"
+                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkOverVideoTextBrush}">
+                        <TextBlock.RenderTransform><TranslateTransform x:Name="StageCurrentShift" /></TextBlock.RenderTransform>
+                    </TextBlock>
+                </Button>
+                <Button x:Name="StageNextButton" Grid.Row="2" HorizontalAlignment="Stretch" VerticalAlignment="Top"
+                        HorizontalContentAlignment="Center" Padding="12,6" Background="Transparent" BorderThickness="0"
+                        AllowFocusOnInteraction="False" Click="OnStageNextClick" ToolTipService.ToolTip="Jump to next line">
+                    <TextBlock x:Name="StageNextText" FontWeight="Medium" TextWrapping="Wrap" TextAlignment="Center"
+                               TextTrimming="CharacterEllipsis" Foreground="{ThemeResource OkOverVideoTextFaintBrush}" />
+                </Button>
+            </Grid>
         </Grid>
 
         <!-- light-first empty / welcome state (over Mica) — hero + continue-watching shelf (PRD 2.2).

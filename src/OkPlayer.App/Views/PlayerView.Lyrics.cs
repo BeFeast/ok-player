@@ -10,7 +10,7 @@ using OkPlayer.Core.Lyrics;
 
 namespace OkPlayer.App.Views;
 
-/// <summary>The lyrics panel of a song. What it shows and when LRCLIB may be asked is decided by
+/// <summary>The lyrics panel of a song, and Stage over it. What it shows and when LRCLIB may be asked is decided by
 /// <see cref="LyricsSession"/>; opening the panel never goes online.</summary>
 public sealed partial class PlayerView
 {
@@ -18,10 +18,13 @@ public sealed partial class PlayerView
     private readonly ObservableCollection<LyricRow> _lyricRows = new();
     private LrcDocument _lyricSheet = LrcDocument.Empty; // the one the rows are made of
     private int _lyricsActiveIndex = -1;                 // the highlighted row, or -1
-    private bool _lyricsOpen;                            // the viewer wants the panel; it follows from song to song
+    private readonly LyricsPanel _lyricsPanel = new();   // what the viewer has open; it follows from song to song
+    private bool _songOnCanvas;                          // not behind Home, not between two songs, not a video
+    private LyricsStage? _stage;                         // what Stage shows
+    private readonly Windows.UI.ViewManagement.UISettings _motion = new(); // "Animation effects" of Windows
     private int _lyricsRead;                             // only the last reading of the tags counts
 
-    private bool LyricsShown => LyricsOverlay.Visibility == Visibility.Visible;
+    private bool LyricsShown => _lyricsPanel.IsOpen && _songOnCanvas;
 
     private void WireLyrics()
     {
@@ -33,21 +36,21 @@ public sealed partial class PlayerView
 
     private void OnLyricsToggle(object sender, RoutedEventArgs e)
     {
-        if (LyricsShown)
+        if (_lyricsPanel.IsOpen)
         {
             CloseLyrics();
             return;
         }
-        _lyricsOpen = true;
-        ShowLyrics();
+        _lyricsPanel.Open();
+        LyricsAppeared();
     }
 
     private void OnLyricsClose(object sender, RoutedEventArgs e) => CloseLyrics();
 
     private void CloseLyrics()
     {
-        _lyricsOpen = false;
-        LyricsOverlay.Visibility = Visibility.Collapsed;
+        _lyricsPanel.Close();
+        PlaceLyrics();
     }
 
     /// <summary>Esc. False when there was nothing to leave.</summary>
@@ -55,16 +58,26 @@ public sealed partial class PlayerView
     {
         if (!LyricsShown)
             return false;
-        CloseLyrics();
+        _lyricsPanel.StepBack(_lyrics.View);
+        PlaceLyrics();
+        FollowLyrics(force: true); // the panel has not followed the song while Stage covered it
+        Focus(FocusState.Programmatic); // the button that had it may be gone
         return true;
     }
 
-    /// <summary>A song is on the canvas: show the panel if the viewer has it open.</summary>
+    /// <summary>A song is on the canvas: show what the viewer has open.</summary>
     private void ShowLyrics()
     {
-        if (!_lyricsOpen || LyricsShown)
+        if (_songOnCanvas)
             return;
-        LyricsOverlay.Visibility = Visibility.Visible;
+        _songOnCanvas = true;
+        if (_lyricsPanel.IsOpen)
+            LyricsAppeared();
+    }
+
+    private void LyricsAppeared()
+    {
+        PlaceLyrics();
         ObserveLyrics();
         FollowLyrics(force: true);
     }
@@ -73,10 +86,17 @@ public sealed partial class PlayerView
     /// ends that.</summary>
     private void HideLyrics(bool hasPicture)
     {
+        _songOnCanvas = false;
         if (hasPicture)
-            CloseLyrics();
-        else
-            LyricsOverlay.Visibility = Visibility.Collapsed;
+            _lyricsPanel.Close();
+        PlaceLyrics();
+    }
+
+    private void PlaceLyrics()
+    {
+        bool stage = LyricsShown && _lyricsPanel.ShowsStage(_lyrics.View);
+        LyricsOverlay.Visibility = VisIf(LyricsShown && !stage);
+        LyricsStageSurface.Visibility = VisIf(stage);
     }
 
     /// <summary>Another file is being opened, or none.</summary>
@@ -126,6 +146,7 @@ public sealed partial class PlayerView
         LyricsBadge.Text = view.Badge ?? string.Empty;
         LyricsBadge.Visibility = VisIf(view.Badge is not null);
         LyricsList.Visibility = VisIf(view.HasSheet);
+        LyricsStageButton.Visibility = VisIf(LyricsPanel.CanStage(view));
         LyricsList.IsItemClickEnabled = view.State == LyricsState.Synced; // plain lines have no place in the song
 
         LyricsBusy.IsActive = view.IsBusy;
@@ -146,6 +167,8 @@ public sealed partial class PlayerView
         LyricsStatus.Visibility = VisIf(!view.HasSheet);
         if (hadFocus && view.ActionText is null)
             Focus(FocusState.Programmatic); // or the keyboard would be left on a button that is gone
+
+        PlaceLyrics();
 
         if (ReferenceEquals(view.Sheet, _lyricSheet))
             return;
@@ -168,11 +191,14 @@ public sealed partial class PlayerView
             return;
         if (_lyricsActiveIndex >= 0)
             _lyricRows[_lyricsActiveIndex].IsActive = false;
+        bool moved = index != _lyricsActiveIndex;
         _lyricsActiveIndex = index;
-        if (index < 0)
-            return;
-        _lyricRows[index].IsActive = true;
-        LyricsList.ScrollIntoView(_lyricRows[index]);
+        if (index >= 0)
+            _lyricRows[index].IsActive = true;
+        if (_lyricsPanel.ShowsStage(_lyrics.View))
+            RenderStage(moved);
+        else if (index >= 0)
+            LyricsList.ScrollIntoView(_lyricRows[index]);
     }
 
     private void OnLyricLineClick(object sender, ItemClickEventArgs e)
@@ -185,5 +211,68 @@ public sealed partial class PlayerView
     {
         Vm.SeekToSeconds(seconds);
         RevealChrome();
+    }
+
+    private void OnLyricsStageClick(object sender, RoutedEventArgs e)
+    {
+        _lyricsPanel.OpenStage();
+        PlaceLyrics();
+        FollowLyrics(force: true);
+        Focus(FocusState.Programmatic);
+    }
+
+    private void OnLyricsStageBackClick(object sender, RoutedEventArgs e) => StepOutOfLyrics();
+
+    private void OnLyricsStageSizeChanged(object sender, SizeChangedEventArgs e) => FitStage();
+
+    private void OnStageCurrentClick(object sender, RoutedEventArgs e) => SeekToStageLine(_stage?.Current);
+
+    private void OnStageNextClick(object sender, RoutedEventArgs e) => SeekToStageLine(_stage?.Next);
+
+    private void SeekToStageLine(StageLine? line)
+    {
+        if (line?.Seconds is { } seconds)
+            SeekToLyric(seconds);
+    }
+
+    private void RenderStage(bool moved)
+    {
+        _stage = LyricsStage.At(_lyricSheet, _lyricsActiveIndex);
+        StageCurrentText.Text = _stage.Current.Text;
+        StageCurrentButton.IsHitTestVisible = StageCurrentButton.IsTabStop = _stage.Current.Seconds is not null;
+        StageNextText.Text = _stage.Next?.Text ?? string.Empty;
+        StageNextButton.IsHitTestVisible = StageNextButton.IsTabStop = _stage.Next?.Seconds is not null;
+        StageNextButton.Visibility = VisIf(_stage.Next is not null);
+        FitStage();
+        if (moved && _motion.AnimationsEnabled)
+            StageLineSb.Begin();
+        else
+            StageLineSb.Stop();
+    }
+
+    // The margins of the two lines in the XAML: of their grid, and of the text inside its button.
+    private const double StageSideMargin = 36 + 12;
+    private const double StageEndMargin = 92;
+
+    /// <summary>Text as large as this player allows, smaller only for a line that would not fit its place.</summary>
+    private void FitStage()
+    {
+        double width = Math.Max(1, ActualWidth - 2 * StageSideMargin);
+        double height = Math.Max(0, ActualHeight - 2 * StageEndMargin);
+        double size = LyricsStage.TextSize(ActualWidth, ActualHeight);
+        Fit(StageCurrentText, size, height / 2 - 16);
+        Fit(StageNextText, size * 0.6, height / 4 - 12);
+
+        void Fit(TextBlock line, double wanted, double room)
+        {
+            line.MaxHeight = double.PositiveInfinity; // or it would be measured with the limit of the previous line
+            line.FontSize = LyricsStage.Fit(wanted, room, fontSize =>
+            {
+                line.FontSize = fontSize;
+                line.Measure(new Windows.Foundation.Size(width, double.PositiveInfinity));
+                return line.DesiredSize.Height;
+            });
+            line.MaxHeight = Math.Max(line.FontSize * 1.5, room); // too long even so: end it with an ellipsis
+        }
     }
 }
