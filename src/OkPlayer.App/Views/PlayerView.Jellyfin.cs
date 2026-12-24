@@ -105,6 +105,22 @@ public sealed partial class PlayerView
         }
     }
 
+    /// <summary>Play a film chosen in the In Focus panel, as the Jellyfin window would. What plays now goes on until
+    /// the server has answered.</summary>
+    private async Task OpenJellyfinFilmAsync(JellyfinVideo film)
+    {
+        int open = _openGeneration;
+        ShowToast($"Opening \u201C{film.Title}\u201D\u2026");
+        var (playback, problem) = await _jellyfinQueue.OpenAsync(
+            film, versions => JellyfinVersionDialog.PickAsync(film.Title, versions, XamlRoot, ActualTheme));
+        if (_viewUnloaded || open != _openGeneration)
+            return; // something else was opened meanwhile
+        if (playback is not null)
+            PlayJellyfin(playback);
+        else if (problem is not null)
+            await ShowProblemAsync($"Couldn't open \u201C{film.Title}\u201D", problem);
+    }
+
     private void OnHistoryCleared() // on the UI thread: Settings asks for it
     {
         _ = Jellyfin.ClearViewingAsync().ContinueWith(
