@@ -37,6 +37,10 @@ public interface IQueueReturnPlayer
     /// <summary>The title in front has another location. Nothing loads.</summary>
     void Renamed(string row);
 
+    /// <summary>The queue chose an entry when the one before had ended, and nobody can open it: go on with the next one,
+    /// if there is one.</summary>
+    void GoOn();
+
     /// <summary>The names in Up Next or <see cref="JellyfinQueueReturn.Front"/> changed.</summary>
     void Refresh();
 
@@ -93,11 +97,13 @@ public sealed class JellyfinQueueReturn(
     internal const string Ready = "Jellyfin is connected. Retry to open this title.";
 
     /// <summary>An entry the viewer asked for. Whatever they choose later wins.</summary>
-    private sealed record Wish(string Row, bool KeepPage);
+    /// <param name="Automatic">The one before had ended, and the queue moved on by itself.</param>
+    private sealed record Wish(string Row, bool KeepPage, bool Automatic);
 
     private readonly HashSet<string> _waiting = [];
     private readonly Dictionary<string, string> _opened = []; // locations of the account, and the rows they stand for
     private readonly HashSet<string> _profiles = [];          // those this sign-in had
+    private readonly HashSet<string> _played = [];            // of the opened ones, also when they were unavailable at first
     private readonly HashSet<string> _refused = [];           // that wait, and were refused when asked for alone
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
     private JellyfinService? _account;
@@ -134,9 +140,12 @@ public sealed class JellyfinQueueReturn(
     public bool CannotOpen(string row)
     {
         if (!Waits(row))
-            return Unplayed(row);
+            return NotOffered(row);
         return isPrivate() || !canPlay() || _account?.User is null || _refused.Contains(row) || OfAnother(player.Queue, row);
     }
+
+    /// <summary>The server did not offer it, and no Retry has opened it since.</summary>
+    private bool NotOffered(string row) => Unplayed(row) && !_played.Contains(row);
 
     /// <summary>This entry waits for another account than the one that is signed in.</summary>
     private bool OfAnother(Playlist? queue, string row) =>
@@ -158,7 +167,7 @@ public sealed class JellyfinQueueReturn(
         return parked is not null && titles.Is(parked.Source, film) && !Lost(parked.Queue, parked.Source)
             ? JellyfinCardClick.BringBack : JellyfinCardClick.Open;
 
-        bool Lost(Playlist? queue, string row) => Waits(row) ? OfAnother(queue, row) : Unplayed(row);
+        bool Lost(Playlist? queue, string row) => Waits(row) ? OfAnother(queue, row) : NotOffered(row);
     }
 
     /// <summary>Whether <see cref="Open"/> is the way to open this entry: it came back from the last start.</summary>
@@ -247,7 +256,8 @@ public sealed class JellyfinQueueReturn(
     /// <summary>The viewer, or the queue, wants to open an entry this <see cref="Knows"/>. What plays goes on until its
     /// account has answered.</summary>
     /// <param name="keepPage">The queue chose it.</param>
-    public void Open(string row, bool keepPage = false)
+    /// <param name="automatic">It did so because the entry before had ended.</param>
+    public void Open(string row, bool keepPage = false, bool automatic = false)
     {
         if (!Waits(row) && _account?.OpensAgain(row) != true)
         {
@@ -256,7 +266,7 @@ public sealed class JellyfinQueueReturn(
         }
         if (Waits(row))
         {
-            (_wish, _choice) = (new Wish(row, keepPage), player.Choice);
+            (_wish, _choice) = (new Wish(row, keepPage, automatic), player.Choice);
             Ask();
         }
         else if (_opened.ContainsKey(row))
@@ -273,6 +283,7 @@ public sealed class JellyfinQueueReturn(
     {
         if (!(position > 0) || !double.IsFinite(position) || player.Shown is not { } row || !_opened.ContainsKey(row))
             return;
+        _played.Add(row);
         if (duration > 0 && position >= duration - 1)
             _places.Remove(row);
         else
@@ -371,6 +382,7 @@ public sealed class JellyfinQueueReturn(
             if (!all && _account?.OpensAgain(stream) == true)
                 continue;
             _opened.Remove(stream);
+            _played.Remove(stream);
             _waiting.Add(row);
             Name(row, WaitingName, titles.Find(stream)?.SavedItem);
             bool shown = player.Shown == stream;
@@ -442,7 +454,10 @@ public sealed class JellyfinQueueReturn(
         }
         catch (JellyfinException e) when (turn == _turn)
         {
+            bool goesOn = WantedWish() is { Automatic: true } wish && _refused.Contains(wish.Row);
             Say(e.Kind == JellyfinFailureKind.Expired ? SignIn : $"{e.Message} Your place is kept. Retry later.");
+            if (goesOn)
+                player.GoOn();
         }
         catch (JellyfinException)
         {
@@ -489,7 +504,9 @@ public sealed class JellyfinQueueReturn(
         catch (JellyfinException e) when (sources.Count == 1 && turn == _turn
             && e.Kind is JellyfinFailureKind.Failed or JellyfinFailureKind.AccessDenied)
         {
-            if ((WantedWish()?.Row ?? queue.Current) is { } asked && Waits(asked))
+            // Which one it was: the viewer may have asked for nothing.
+            if (queue.Items.FirstOrDefault(row => Waits(row)
+                && resume.JellyfinRows(queue, account.PlaylistProfile, _profiles, row).Count == 1) is { } asked)
                 _refused.Add(asked);
             throw;
         }
@@ -580,6 +597,8 @@ public sealed class JellyfinQueueReturn(
         WaitAgain(); // locations of an earlier answer went with this one
         Say(wished is not null && JellyfinPlaylist.IsUnavailable(wished) ? Gone : OtherAccount,
             aloud: wish is not null && (wished is null || JellyfinPlaylist.IsUnavailable(wished)));
+        if (wish is { Automatic: true } && wished is not null && JellyfinPlaylist.IsUnavailable(wished))
+            player.GoOn();
     }
 
     // ---- the player ----

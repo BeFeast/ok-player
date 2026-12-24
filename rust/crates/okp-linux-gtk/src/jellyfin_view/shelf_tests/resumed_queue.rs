@@ -644,8 +644,14 @@ fn what_was_watched_in_a_private_session_is_no_place_after_it() {
         library.follow_playback(Some(&stream), playing(left + 40.0), false);
         assert_eq!(library.viewing.followed(), None);
 
-        // Opened anew, it is a film like any other.
+        // The player had nothing open for a moment. That is not the viewer's doing.
         library.follow_playback(None, None, false);
+        library.follow_playback(Some(&stream), playing(left + 50.0), false);
+        assert_eq!(library.viewing.followed(), None);
+
+        // The viewer goes to the next one and back: a film like any other.
+        assert!(crate::playlist_ops::jump_playlist_index(&player.state, 1));
+        assert!(crate::playlist_ops::jump_playlist_index(&player.state, 0));
         library.follow_playback(Some(&stream), playing(left), false);
         assert_eq!(library.viewing.followed(), Some(stream));
         player.settle();
@@ -756,5 +762,110 @@ fn a_film_the_server_does_not_offer_now_outlives_a_private_session() {
         player.shows_the_film();
         player.sign_in(&server);
         player.until("the film is back at its place", || player.paused_at(left));
+    });
+}
+
+impl Player {
+    /// A song over the film, which then comes back.
+    fn song_and_back(&self, meanwhile: impl FnOnce()) {
+        self.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        self.poll();
+        self.play_song("song.wav");
+        self.until("the song plays", || {
+            self.playback().time_pos.is_some_and(|time| time < 30.0) && !self.playback().paused
+        });
+        self.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        self.poll();
+        meanwhile();
+        self.return_to_film();
+        self.settle();
+        assert!(okp_core::jellyfin::is_direct_play(&self.stream()));
+    }
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_film_that_comes_back_from_under_a_song_is_not_followed() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let (player, left) = Player::returned(&server, folder.path());
+        player.set_private(true);
+        player.poll_at(left + 30.0);
+        player.song_and_back(|| player.set_private(false));
+        player.poll_at(left + 40.0);
+        assert_eq!(player.library.viewing.followed(), None);
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_library_film_is_followed_only_once_it_is_opened_anew() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.set_private(true);
+        let first = player.open(FILM);
+        player.poll_at(100.0);
+        player.song_and_back(|| player.set_private(false));
+        assert_ne!(player.stream(), first, "an address opens once");
+        player.poll_at(110.0);
+        assert_eq!(player.library.viewing.followed(), None);
+
+        let anew = player.open(FILM);
+        player.poll_at(61.0);
+        assert_eq!(player.library.viewing.followed(), Some(anew));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn neither_a_private_nor_a_cleared_place_comes_back_with_a_new_address() {
+    on_gtk_thread(|| {
+        for cleared in [false, true] {
+            let server = server();
+            let folder = tempfile::tempdir().unwrap();
+            let (player, left) = Player::returned(&server, folder.path());
+            let first = player.stream();
+            if cleared {
+                player.poll_at(left);
+                assert_eq!(player.library.viewing.followed(), Some(first.clone()));
+                player.library.clear_viewing();
+                player.settle();
+            } else {
+                player.set_private(true);
+                player.poll_at(left);
+                player.set_private(false);
+            }
+            player.library.set_show_adult(true);
+            player.settle();
+            assert_ne!(player.stream(), first, "the core withdrew that address");
+            player.until("the film is back", || player.paused_at(left));
+            player.poll_at(left + 1.0);
+            assert_eq!(player.library.viewing.followed(), None, "{cleared}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_chosen_before_the_policy_was_answered_opens_after_it() {
+    on_gtk_thread(|| {
+        let server = server();
+        server.host.library.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.set_show_adult(true);
+        // As "Library" beside the films on Home does it.
+        player.library.open_collection("movies");
+        player.library.shown();
+        player.settle();
+        let model = player.library.model.borrow();
+        let titles: Vec<_> = model.path.iter().map(|folder| &*folder.title).collect();
+        assert_eq!(titles, ["Movies"]);
+        assert!(!player.library.policy_owed.get());
     });
 }

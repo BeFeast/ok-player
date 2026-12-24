@@ -139,7 +139,7 @@ public sealed partial class PlayerView
         {
             if (!keepPage)
                 Choose();
-            _queueReturn.Open(location, keepPage);
+            _queueReturn.Open(location, keepPage, automatic: _queueMovesOn);
             return;
         }
         string title = UpNext.TitleOf(location);

@@ -115,15 +115,15 @@ impl Viewing {
     }
 
     /// No more questions about `stream`. If it is followed now, what it played before that
-    /// counts too. `plays` is whether it goes on.
-    pub(in crate::jellyfin) fn seen(&mut self, stream: &str, plays: bool) {
+    /// counts too.
+    pub(in crate::jellyfin) fn seen(&mut self, stream: &str, stopped: bool) {
         if let Some(since) = self.unseen.remove(stream)
             && let Some(playback) = self.active.iter_mut().find(|open| open.stream == stream)
         {
             playback.observed_playing = true;
             // What the server says of the film by now may be newer than what was watched here:
             // another device can have gone on with it. A short failure does not matter.
-            if !plays || since.elapsed() > SHORT_OUTAGE {
+            if stopped || since.elapsed() > SHORT_OUTAGE {
                 playback.sync = false;
             }
         }

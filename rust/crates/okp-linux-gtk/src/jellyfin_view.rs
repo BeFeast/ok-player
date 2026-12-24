@@ -631,10 +631,12 @@ pub(crate) struct LibrarySurface {
     policy_owed: Cell<bool>,
     /// The client signed in and then got no policy: it takes no other sign-in.
     unusable_client: Cell<bool>,
-    /// The restored title that was open when the viewer cleared the history.
-    cleared_title: RefCell<Option<String>>,
-    /// The restored title that played in a private session and has been open since.
-    private_title: RefCell<Option<String>>,
+    /// The films that were followed when the viewer cleared the history, by their item: a film
+    /// gets another address. Until they are opened from the library.
+    cleared_films: RefCell<HashSet<String>>,
+    /// The films that played in a private session, until the viewer opens them anew. The player
+    /// brings them back at the place they had there.
+    private_films: RefCell<HashSet<String>>,
     /// The waiting title the viewer chose while signed out.
     chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
     /// Bumps when the queue is asked for again: an answer to an earlier request is void.
@@ -893,8 +895,8 @@ impl LibrarySurface {
             private_policy: Cell::new(false),
             policy_owed: Cell::new(false),
             unusable_client: Cell::new(false),
-            cleared_title: RefCell::new(None),
-            private_title: RefCell::new(None),
+            cleared_films: RefCell::default(),
+            private_films: RefCell::default(),
             chosen_title: RefCell::new(None),
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
@@ -1351,6 +1353,12 @@ impl LibrarySurface {
             self.shown();
             return;
         }
+        if self.sends_owed_policy() {
+            // Its answer lists the libraries anew, and then this one opens.
+            *self.pending_collection.borrow_mut() = Some(collection.to_owned());
+            self.resume_queue(None);
+            return;
+        }
         let target = {
             let model = self.model.borrow();
             model
@@ -1471,11 +1479,13 @@ impl LibrarySurface {
     pub(crate) fn shown(&self) {
         if self.model.borrow().user.is_some() {
             self.content.set_visible_child_name("browse");
-            if let Some(pending) = self.pending_collection.borrow_mut().take() {
-                self.open_collection(&pending);
+            if self.sends_owed_policy() {
+                self.resume_queue(None); // and then the collection
+                return;
             }
-            if self.policy_owed.get() {
-                self.resume_queue(None);
+            let pending = self.pending_collection.borrow_mut().take();
+            if let Some(pending) = pending {
+                self.open_collection(&pending);
             }
             return;
         }
@@ -1584,8 +1594,9 @@ impl LibrarySurface {
         playhead: Option<Playhead>,
         private: bool,
     ) {
-        self.note_private(open, playhead, private);
-        if !private {
+        if private {
+            self.note_private(open, playhead);
+        } else {
             self.leave_private_policy(open);
             self.follow_restored(open, playhead);
         }
@@ -1611,8 +1622,8 @@ impl LibrarySurface {
     /// The viewer cleared the history: the places in films go too, on the server's account
     /// here only, never on Jellyfin. Takes no borrow of the player state.
     pub(crate) fn clear_viewing(&self) {
-        if let Some(stream) = self.viewing.followed() {
-            *self.cleared_title.borrow_mut() = Some(stream);
+        if let Some(film) = self.viewing.followed().and_then(|s| self.film_of(&s)) {
+            self.cleared_films.borrow_mut().insert(film);
         }
         self.viewing.forget();
         if self.model.borrow().user.is_some() && self.viewing_writable.get() {
@@ -3148,6 +3159,8 @@ impl LibrarySurface {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
+                    me.cleared_films.borrow_mut().remove(&film_key(&id));
+                    me.private_films.borrow_mut().remove(&film_key(&id));
                     me.viewing
                         .watch(me.client(), stream, private, me.viewing_writable.get());
                     me.note_playing(stream, &id, version.clone());
@@ -3249,8 +3262,10 @@ impl LibrarySurface {
                 return;
             }
             let private = me.state.borrow().private_session;
-            me.viewing
-                .watch(me.client(), fresh, private, me.viewing_writable.get());
+            if me.may_follow(fresh) {
+                me.viewing
+                    .watch(me.client(), fresh, private, me.viewing_writable.get());
+            }
             me.set_notice(None);
             let handler = me.on_played.borrow().clone();
             if let Some(handler) = handler {
@@ -4259,6 +4274,7 @@ pub(crate) fn visibility_request(
 }
 
 mod resumed_queue;
+use resumed_queue::film_key;
 #[cfg(test)]
 mod shelf_tests;
 

@@ -1205,8 +1205,12 @@ fn one_failed_request_does_not_end_the_sharing_of_a_film() {
     let stream = saved_film(&mut client, &profile);
     let away = request(&mut client, observe(&stream, 3100.0, false));
     assert_eq!(away["watching"], true);
-    let plays = request(&mut client, observe(&stream, 3101.0, false));
-    assert_eq!(plays["saved"], true, "{plays}");
+    // It buffers just then, or the viewer pauses.
+    let mut still = observe(&stream, 3101.0, false);
+    still["playing"] = false.into();
+    let still = request(&mut client, still);
+    assert_eq!(still["saved"], true, "{still}");
+    request(&mut client, observe(&stream, 3102.0, false));
     let stopped = request(&mut client, observe(&stream, 3110.0, true));
     assert_eq!(stopped["reported"], true, "{stopped}");
     calls.join().unwrap();

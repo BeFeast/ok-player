@@ -1653,7 +1653,22 @@ pub(crate) fn unique_media_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// the playing item.
 pub(crate) fn navigate_playlist(state: &Rc<RefCell<PlayerState>>, direction: isize) -> bool {
     let open = state.borrow().playlist.step(direction);
-    open.is_some_and(|open| play_planned(state, open))
+    let played = open.is_some_and(|open| play_planned(state, open));
+    if played {
+        opened_by_viewer(state);
+    }
+    played
+}
+
+/// The viewer went to this item, and the queue did not move on by itself.
+fn opened_by_viewer(state: &Rc<RefCell<PlayerState>>) {
+    let (library, url) = {
+        let state = state.borrow();
+        (state.library.upgrade(), state.current_url.clone())
+    };
+    if let (Some(library), Some(url)) = (library, url) {
+        library.opened_by_viewer(&url);
+    }
 }
 
 /// Play the Up Next item at `index`. The cursor is committed by index, so a repeated entry is
@@ -1662,6 +1677,7 @@ pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize
     let open = state.borrow().playlist.jump(index);
     let played = open.is_some_and(|open| play_planned(state, open));
     if played {
+        opened_by_viewer(state);
         play_chosen_media(state);
     }
     played

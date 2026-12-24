@@ -248,7 +248,7 @@ public sealed partial class JellyfinService
         {
             bool watched = _watching == sample.Stream;
             bool goesOn = !stopped && Observed(reply) is { Watching: true };
-            if (!goesOn || !watched || !_unsaved)
+            if (Observed(reply) is not { Unknown: true } && (!goesOn || !watched || !_unsaved))
                 Notice = error; // once, not at every attempt
             if (watched)
                 _unsaved = goesOn;

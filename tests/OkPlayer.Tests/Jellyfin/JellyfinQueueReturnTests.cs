@@ -788,6 +788,29 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(JellyfinCardClick.Open, _return.ClickOn(Card(1), parks ? Park() : null));
     });
 
+    [Fact]
+    public Task The_card_of_a_film_that_Retry_opened_keeps_its_queue() => Ui.RunAsync(async () =>
+    {
+        _gone.Add(Item(1));
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        string film = _player.Shown!;
+        _player.Choice++;
+        _return.Open(film); // it is on the server again
+        Assert.True(_player.Active);
+        _return.Plays(500, 7200);
+        Assert.False(_return.CannotOpen(film));
+
+        _player.Active = false; // it breaks off
+        Assert.Equal(JellyfinCardClick.Retry, _return.ClickOn(Card(1), null));
+        _player.Active = true;
+        var parked = new ParkedLane(MediaLane.Video, film, _player.Queue) { Position = 500 };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        Assert.Equal(JellyfinCardClick.BringBack, _return.ClickOn(Card(1), parked));
+    });
+
     /// <summary>A song starts over the title that waits in front.</summary>
     private ParkedLane Park()
     {
@@ -826,6 +849,45 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         await SettledAsync();
         Assert.True(_return.CannotOpen(third)); // it was refused by itself
         Assert.Null(_player.Queue.AutoAdvanceOver(_return.CannotOpen));
+    });
+
+    [Theory]
+    [InlineData(false, false)] // the server refuses it
+    [InlineData(true, false)]  // or does not offer it
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public Task The_queue_goes_on_when_the_next_title_turns_out_to_be_gone(bool gone, bool chosen) => Ui.RunAsync(async () =>
+    {
+        const string last = "/films/last.mkv";
+        var queue = _core.Take([File, _film, last], 0, 0);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
+        _return.CameBack(queue);
+        await SettledAsync();
+        _player.Choice++; // so that nothing is asked for by itself
+        await _app.SignInAsync();
+        await SettledAsync();
+        (gone ? _gone : _refused).Add(Item(1));
+        Assert.Equal(_film, _player.Queue!.AutoAdvanceOver(_return.CannotOpen));
+
+        _player.Choice++;
+        _return.Open(_film, keepPage: true, automatic: !chosen);
+        await SettledAsync();
+        Assert.Empty(_player.Loads);
+        Assert.Equal(chosen ? [] : new[] { last }, _player.WentOn); // the viewer is told instead
+        Assert.Equal(last, _player.Queue.AutoAdvanceOver(_return.CannotOpen));
+    });
+
+    [Fact]
+    public Task A_title_that_was_refused_at_the_start_is_not_asked_for_again_when_the_file_ends() => Ui.RunAsync(async () =>
+    {
+        const string last = "/films/last.mkv";
+        _refused.Add(Item(1));
+        SaveSignIn();
+        var queue = _core.Take([File, _film, last], 0, 0);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
+        _return.CameBack(queue);
+        await SettledAsync();
+        Assert.Equal(last, _player.Queue!.AutoAdvanceOver(_return.CannotOpen));
     });
 
     [Fact]
@@ -1035,6 +1097,11 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         public void ShowWaiting(string row) => (Shown, Active, Place) = (row, false, null);
 
         public void Renamed(string row) => Shown = row;
+
+        /// <summary>What the queue went on with by itself.</summary>
+        public List<string?> WentOn { get; } = [];
+
+        public void GoOn() => WentOn.Add(Queue!.AutoAdvanceOver(Return!.CannotOpen));
 
         public void Refresh() { }
 

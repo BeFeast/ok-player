@@ -374,6 +374,21 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     [Fact]
+    public async Task A_film_the_core_no_longer_follows_is_no_error()
+    {
+        await _app.SignInAsync();
+        Core["observe"] = _ => FakeJellyfin.Error("Check the Jellyfin request and try again.", more: ""","unknown":true""");
+        Service.Watch(Film);
+        Service.Observe(600, Length, playing: true);
+        await Until(() => Observed.Count == 1);
+        await Service.RecentAsync();
+        Service.Observe(601, Length, playing: false);
+        await Service.RecentAsync();
+        Assert.Null(Service.Notice);
+        Assert.Single(Observed); // it is not asked again
+    }
+
+    [Fact]
     public async Task A_place_that_could_not_be_written_does_not_end_the_film()
     {
         await _app.SignInAsync();
