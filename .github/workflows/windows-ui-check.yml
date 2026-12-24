@@ -109,6 +109,7 @@ jobs:
           - { name: playlists-change, scenarios: "'playlists-change', 'playlists-link'" }
           - { name: playlists-look, scenarios: "'playlists-look'" }
           - { name: questions, scenarios: "'questions'" }
+          - { name: hover, scenarios: "'hover'" }
           - { name: accents, scenarios: "'accents'" }
           - { name: captions, scenarios: "'captions', 'jellyfin-form'" }
           - { name: contrast, scenarios: "'settings-contrast', 'high-contrast'" }

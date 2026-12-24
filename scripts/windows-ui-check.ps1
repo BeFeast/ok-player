@@ -1325,6 +1325,16 @@ Scenario 'no-engine' {
     Save-Picture 'Resume on Home'
     Find "Resume, $($Films[0])" 'Button' | Out-Null
   }
+  Step 'the short message stays below a notice that has come back' {
+    & $close
+    Press (Find "Resume, $($Films[0])" 'Button')
+    $toast = Find 'Playback is unavailable on this machine*' 'Text' $MainWindow -Seconds 3
+    Start-Sleep -Milliseconds 300
+    $at = $toast.Current.BoundingRectangle.Y
+    $box = (Find-Id 'EngineNotice' $MainWindow).Current.BoundingRectangle
+    Write-Line "  the message is at $at, the notice ends at $($box.Bottom)"
+    Assert ($at -ge $box.Bottom) "The message is at $at, on the notice, which ends at $($box.Bottom)."
+  }
   Step 'playing from History says it too' {
     & $close
     Press (Find 'History' 'Button')
@@ -1648,6 +1658,16 @@ Scenario 'playlists-look' {
       $title = Find-All 'Playlists' 'Text' $window | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1
       Assert ($title.Current.BoundingRectangle.Right -le (Find 'Add YouTube playlist…' 'Button' $window).Current.BoundingRectangle.X) 'The title is under a button.'
     }
+    if ($size -eq 200) {
+      Step "${how}: the buttons above the list are shown whole" {
+        foreach ($name in 'Add YouTube playlist…', 'Save the current queue as a playlist') {
+          $box = (Find $name 'Button' $window).Current.BoundingRectangle
+          Write-Line "  ${name}: $($box.Width) x $($box.Height)"
+          Assert ($box.Width -gt 100) "'$name' is $($box.Width) wide: its text is cut off."
+          Assert ($box.Height -gt 36) "'$name' is $($box.Height) high, less than its text."
+        }
+      }
+    }
     Step "${how}: a question" {
       Press (Find 'Playlist options' 'Button' $window)
       Press (Find 'Remove…' 'MenuItem')
@@ -1731,6 +1751,44 @@ function Open-Other([string]$Name) {
   [Desk]::SetForegroundWindow($MainWindow) | Out-Null
   Press (Find $Name 'Button' $MainWindow)
   Wait-Window $Name
+}
+
+# The main buttons stay in the accent under the mouse.
+Scenario 'hover' {
+  foreach ($theme in 'Light', 'Dark') {
+    New-Profile -Theme $theme -Playlists
+    Start-Player
+    $over = {
+      param($Element, [IntPtr]$Window, [string]$What)
+      $rest = (Get-Contrast $Element).Ground
+      $box = $Element.Current.BoundingRectangle
+      [Desk]::SetCursorPos([int]($box.X + 8), [int]($box.Y + $box.Height / 2)) | Out-Null
+      Start-Sleep -Milliseconds 200
+      [Desk]::SetCursorPos([int]($box.X + 10), [int]($box.Y + $box.Height / 2)) | Out-Null
+      Start-Sleep -Milliseconds 600
+      $now = (Get-Contrast $Element).Ground
+      Save-Picture "$theme, $What under the mouse" $Window
+      Write-Line "  $theme, ${What}: $($rest.Name) and under the mouse $($now.Name)"
+      [Desk]::SetCursorPos(5, 1000) | Out-Null
+      Assert ([Math]::Max($now.R, [Math]::Max($now.G, $now.B)) - [Math]::Min($now.R, [Math]::Min($now.G, $now.B)) -gt 70) "It turns from $($rest.Name) to $($now.Name)."
+    }
+    Step "${theme}: Resume on Home" { & $over (Find "Resume, $($Films[0])" 'Button') $MainWindow 'Resume' }
+    Step "${theme}: Open file on Home" { Set-Size $MainWindow 1440 960; & $over (Find 'Open file' 'Button') $MainWindow 'Open file' }
+    Step "${theme}: Play in Playlists" {
+      $window = Open-Playlists
+      Select-Playlist 'Friday films' $window
+      try { & $over (Find 'Play this playlist' 'Button' $window) $window 'Play' } finally { Close-Window $window }
+    }
+    Step "${theme}: the default button of a question" {
+      $window = Open-Playlists
+      Select-Playlist 'Friday films' $window
+      Press (Find 'Playlist options' 'Button' $window)
+      Press (Find 'Remove…' 'MenuItem')
+      Wait-Focus 'Cancel'
+      try { & $over (Find-Id 'CloseButton' $window) $window 'Cancel' } finally { Send-Key 'Esc'; Close-Window $window }
+    }
+    Stop-Player
+  }
 }
 
 # What is drawn in the accent, one by one. The colours it found are given back.
