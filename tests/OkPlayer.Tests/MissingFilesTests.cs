@@ -290,6 +290,48 @@ public sealed class HistoryMissingTests : IDisposable
         Assert.Equal((position, finished), (h.Get(moved)!.Position, h.Get(moved)!.Finished));
     }
 
+    [Theory]
+    [InlineData(300, 20, true)]
+    [InlineData(300, null, true)]  // nothing was saved for the new place yet
+    [InlineData(100, 200, false)]  // the viewer is further already
+    public async Task Relocate_OntoTheOpenFile_KeepsThePlaceThatCameBackForThePlayer(
+        double oldPosition, double? newPosition, bool comesBack)
+    {
+        var h = New();
+        string moved = Media("film.mkv");
+        h.Record(Old, oldPosition, 600);
+        h.Opened(moved, byViewer: true);
+        if (newPosition is { } position)
+            h.Record(moved, position, 600);
+        Assert.False(h.TakeFoundPlace());
+
+        Assert.Equal(HistoryEditResult.Done, await h.RelocateAsync(Old, moved));
+        h.Record(moved, 30, 600, subtitleId: 2); // the player saves before it has gone there
+        Assert.Equal((comesBack ? oldPosition : 30, 2), (h.Get(moved)!.Position, h.Get(moved)!.SubtitleId));
+
+        Assert.Equal(comesBack, h.TakeFoundPlace());
+        Assert.False(h.TakeFoundPlace()); // once
+        h.Record(moved, 310, 600);
+        Assert.Equal(310, h.Get(moved)!.Position);
+    }
+
+    [Fact]
+    public async Task Relocate_OntoAFileThatIsNotOpen_LeavesThePlayerAlone()
+    {
+        var h = New();
+        string moved = Media("film.mkv");
+        h.Record(Old, 300, 600);
+        h.Opened(Media("other.mkv"), byViewer: true);
+        await h.RelocateAsync(Old, moved);
+        Assert.False(h.TakeFoundPlace());
+
+        h.Record(Old, 400, 600);
+        h.Opened(moved, byViewer: true);
+        await h.RelocateAsync(Old, moved);
+        h.Opened(Media("other.mkv"), byViewer: true); // the place belonged to the file before
+        Assert.False(h.TakeFoundPlace());
+    }
+
     [Fact]
     public async Task Relocate_RefusesWhatIsNoPlaceForTheEntry_AndChangesNothing()
     {

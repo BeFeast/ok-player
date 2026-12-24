@@ -123,6 +123,25 @@ public sealed class VideoSaveTests : IDisposable
     }
 
     [UnixFact]
+    public async Task A_restart_stops_the_download_and_leaves_nothing_and_saving_goes_on_if_it_fails()
+    {
+        using var save = Open(Endless);
+        save.Stop(); // nothing runs
+        Task run = save.RunAsync(new VideoToSave(Page, "Film", Live: false), (_, _, _) => Target);
+        await DownloadStarted();
+
+        save.Stop();
+
+        Assert.Empty(Directory.GetFileSystemEntries(_videos));
+        await run.WaitAsync(TimeSpan.FromSeconds(40));
+        Assert.Null(_states.Last());
+        Assert.Equal(["Save canceled"], _notices);
+        WriteTool(Film);
+        await save.RunAsync(new VideoToSave(Page, "Film", Live: false), (_, _, _) => Target);
+        Assert.Equal("film", File.ReadAllText(Target));
+    }
+
+    [UnixFact]
     public async Task A_second_save_waits_for_the_first_to_end()
     {
         using var save = Open(Endless);
@@ -190,17 +209,23 @@ public sealed class VideoSaveTests : IDisposable
 
     private VideoSave Open(string? script, SaveTools? tools = null, bool isPrivate = false)
     {
-        if (script is not null && !OperatingSystem.IsWindows())
-        {
-            string tool = Path.Combine(_data, "yt-dlp");
-            File.WriteAllText(tool, "#!/bin/sh\n" + script.ReplaceLineEndings("\n") + "\n");
-            File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            tools = new SaveTools(tool, null, "/player/ffmpeg");
-        }
+        if (script is not null)
+            tools = new SaveTools(WriteTool(script), null, "/player/ffmpeg");
         var save = new VideoSave(_data, () => tools!, () => isPrivate, _log.Enqueue);
         save.Changed += _states.Enqueue;
         save.Notice += _notices.Enqueue;
         return save;
+    }
+
+    private string WriteTool(string script)
+    {
+        string tool = Path.Combine(_data, "yt-dlp");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.WriteAllText(tool, "#!/bin/sh\n" + script.ReplaceLineEndings("\n") + "\n");
+            File.SetUnixFileMode(tool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        return tool;
     }
 
     private async Task DownloadStarted()

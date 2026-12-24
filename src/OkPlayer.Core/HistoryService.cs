@@ -81,6 +81,7 @@ public sealed class HistoryService
     private readonly Dictionary<string, string> _alsoKnownAs = new(StringComparer.OrdinalIgnoreCase);
 
     private string? _playing; // the key of what is open in the player, or null
+    private bool _foundPlaying; // it got a further place from RelocateAsync, and the player has not taken it yet
     // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
     private readonly HashSet<string> _removedWhilePlaying = new(MediaPathComparer.Instance);
     private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
@@ -261,6 +262,7 @@ public sealed class HistoryService
         lock (_lock)
         {
             _playing = Key(path);
+            _foundPlaying = false;
             if (byViewer)
                 _removedWhilePlaying.Remove(_playing);
         }
@@ -270,7 +272,22 @@ public sealed class HistoryService
     public void Closed()
     {
         lock (_lock)
+        {
             _playing = null;
+            _foundPlaying = false;
+        }
+    }
+
+    /// <summary>The viewer found a moved file, it is the one that plays, and its entry came with a further place. True
+    /// once, for the player to go there; until then nothing is written over that place.</summary>
+    public bool TakeFoundPlace()
+    {
+        lock (_lock)
+        {
+            bool found = _foundPlaying;
+            _foundPlaying = false;
+            return found;
+        }
     }
 
     /// <summary>The viewer removed this while it played and has not opened it since: nothing is written down for
@@ -397,10 +414,10 @@ public sealed class HistoryService
         lock (_lock)
         {
             FileRecord r = GetOrCreate(path);
-            r.Position = position;
+            if (!_foundPlaying || !MediaPathComparer.Instance.Equals(_playing, Key(path)))
+                (r.Position, r.Finished) = (position, finished);
             if (duration > 0)
                 r.Duration = duration;
-            r.Finished = finished;
             r.Title = VideoAt(path) is null ? Path.GetFileNameWithoutExtension(path) : title ?? r.Title ?? UntitledVideo;
             r.LastOpenedUtc = DateTime.UtcNow.ToString("o");
             if (subtitleId.HasValue)
@@ -666,11 +683,14 @@ public sealed class HistoryService
             if (string.IsNullOrEmpty(old.Title) || old.Title == Path.GetFileNameWithoutExtension(from))
                 merged.Title = Path.GetFileNameWithoutExtension(to);
             _records[to] = merged;
+            _foundPlaying = MediaPathComparer.Instance.Equals(_playing, to)
+                && !merged.Finished && merged.Position > (other?.Position ?? 0);
         }
         if (!Save())
         {
             lock (_lock)
             {
+                _foundPlaying = false;
                 _records.Remove(to);
                 _records[from] = old;
                 if (other is not null)

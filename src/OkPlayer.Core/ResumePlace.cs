@@ -12,6 +12,13 @@ public sealed class ResumePlace
     /// (<see cref="HomeLead.IsResumable"/>).</summary>
     public double? Remembered { get; set; }
 
+    /// <summary>Whether to go to a place that History had for the open media only after it was opened.</summary>
+    /// <param name="position">Where the media is now.</param>
+    /// <param name="found">The viewer has just found the moved file this place belongs to, so it counts wherever it is
+    /// further. Otherwise History was read late, and a viewer who is well into the media stays there.</param>
+    public static bool GoesToLate(double place, double position, bool found) =>
+        found ? place > position : position <= 30;
+
     /// <summary>The media goes away, and its place with it.</summary>
     public void Clear() => Exact = Remembered = null;
 

@@ -525,11 +525,20 @@ public sealed partial class SettingsWindow : Window
     private ShortcutEditorRow? _capturingShortcutRow;
     private OkPlayer.Core.ShortcutSlot _capturingShortcutSlot;
 
+    private string _shownKeybindings = ""; // what the rows were made from
+    private bool _shortcutsUnread;         // the rows show defaults, because the viewer's own shortcuts are not known
+
     private void LoadShortcuts()
     {
-        if (_shortcutsBuilt)
+        bool read = App.Settings.TryRead(); // may change the theme, which drops the rows or makes them
+        if (_shortcutsBuilt && read && !_shortcutsUnread && _shownKeybindings == App.Settings.Current.Keybindings)
             return;
 
+        _capturingShortcutRow = null;
+        _shortcutRows.Clear();
+        ShortcutsHost.Children.Clear();
+        _shownKeybindings = App.Settings.Current.Keybindings;
+        _shortcutsUnread = !read;
         IReadOnlyList<OkPlayer.Core.ShortcutBinding> bindings;
         try
         {
@@ -554,7 +563,13 @@ public sealed partial class SettingsWindow : Window
         _shortcutsBuilt = true;
         RefreshAllShortcutRows();
         FilterShortcutRows();
+        ShortcutsUnreadNotice.IsOpen = _shortcutsUnread;
+        if (_shortcutsUnread)
+            foreach (ShortcutEditorRow row in _shortcutRows)
+                row.PrimaryButton.IsEnabled = row.SecondaryButton.IsEnabled = false;
     }
+
+    private void OnReadShortcutsAgain(object sender, RoutedEventArgs e) => LoadShortcuts();
 
     private ShortcutEditorRow BuildShortcutEditorRow(
         OkPlayer.Core.ShortcutAction action,
@@ -800,9 +815,25 @@ public sealed partial class SettingsWindow : Window
             SetShortcutStatus(error.Message, error: true);
             return;
         }
-        App.Settings.Current.Keybindings = OkPlayer.Core.ShortcutModel.ConfigTextFromBindings(bindings);
-        App.Settings.Save();
-        SetShortcutStatus(successMessage);
+        string edited = OkPlayer.Core.ShortcutModel.ConfigTextFromBindings(bindings);
+        switch (App.Settings.SaveKeybindings(_shownKeybindings, edited))
+        {
+            case ShortcutSave.Saved:
+                _shownKeybindings = edited;
+                SetShortcutStatus(successMessage);
+                break;
+            case ShortcutSave.NotWritten:
+                _shownKeybindings = edited;
+                SetShortcutStatus("The shortcuts could not be saved. They hold until the player closes.", error: true);
+                break;
+            case ShortcutSave.Unread:
+                LoadShortcuts(); // takes the change back and says why
+                break;
+            case ShortcutSave.Outdated:
+                LoadShortcuts();
+                SetShortcutStatus("Your saved shortcuts could be read only now. Make the change again.", error: true);
+                break;
+        }
     }
 
     private void ClearShortcutConflicts()
