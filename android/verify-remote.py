@@ -141,6 +141,20 @@ class Emulator:
         """Whether a window keeps the TV from going to sleep."""
         return bool(re.search(r"SCREEN_BRIGHT_WAKE_LOCK\s+'WindowManager", self.run("shell", "dumpsys", "power")))
 
+    def key(self, name):
+        self.run("shell", "input", "keyevent", f"KEYCODE_{name}")
+
+    def front(self):
+        """As a person opens it from the launcher."""
+        self.run("shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LEANBACK_LAUNCHER",
+                 "-n", f"{APP}/.MainActivity")
+
+    def player(self):
+        """The threads of the app's player and of its decoders. They end with them, unlike the few
+        that Media3 and Android keep for the next one."""
+        pid = self.run("shell", "pidof", APP).strip()
+        return sorted(set(re.findall(r"ExoPlayer:(?!Frame)\S+|MediaCodec_loop", self.run("shell", "ps", "-T", "-p", pid))))
+
     def why_awake(self):
         lines = (self.run("shell", "dumpsys", "power") + self.run("shell", "dumpsys", "window")).splitlines()
         return "\n".join(line for line in lines if re.search("WAKE_LOCK|mWakefulness=|mHoldScreen|KEEP_SCREEN_ON|mCurrentFocus", line))
@@ -349,6 +363,78 @@ def after_a_failure(phone, emulator, server, film):
     emulator.step("closeTheApp").done()
 
 
+def left_behind(phone, emulator, server, how, leave):
+    """The app leaves the screen while a film is open."""
+    check(emulator.player(), f"a film has a player before {how}: {emulator.player()}")
+    stopped = server.stopped
+    leave()
+    wait_until(f"{how} gives the stream back to the server", lambda: server.stopped > stopped, 10)
+    wait_until(f"{how} gives the decoder back", lambda: not emulator.player(), 10, lambda: str(emulator.player()))
+    state = phone.ask("/v1/state")[1]
+    check(state["item"] and (state["status"], state["item"]["title"]) == ("paused", "Last Local"),
+          f"the phone sees the film as paused ({state['status']})")
+    time.sleep(3)
+    check(phone.ask("/v1/state")[1]["position"] == state["position"], f"and it does not play on (at {state['position']:.1f})")
+    return state["position"]
+
+
+def comes_back_paused(phone, emulator, place):
+    wait_until("the film is open again", emulator.player, 20)
+    state = phone.wait("and paused", lambda s: s["status"] == "paused", 30)
+    time.sleep(2)
+    later = phone.ask("/v1/state")[1]
+    check(later["status"] == "paused" and abs(later["position"] - place) < 1.5 and abs(state["position"] - place) < 1.5,
+          f"at the same place ({later['position']:.1f} for {place:.1f})")
+
+
+def while_the_app_is_away(phone, emulator, server, film):
+    plays(phone, "a film plays before the TV sleeps", film)
+    phone.command("seek", 70)
+    phone.command("pause")
+    phone.wait("paused at another place", lambda s: s["status"] == "paused" and abs(s["position"] - 70) < 3)
+    place = left_behind(phone, emulator, server, "sleep", lambda: emulator.key("SLEEP"))
+    check(abs(place - 70) < 3, f"the place is kept ({place:.1f})")
+    check(abs(phone.command("skip", -10)["position"] - (place - 10)) < 0.1, "the phone moves the kept place")
+    emulator.key("WAKEUP")
+    time.sleep(2)
+    if APP not in emulator.run("shell", "dumpsys", "window", "displays").split("mFocusedApp", 1)[-1].splitlines()[0]:
+        print("     this TV wakes up on its home screen", flush=True)
+        emulator.front()
+    comes_back_paused(phone, emulator, place - 10)
+    emulator.step("seeTheVideo", name="5-after-sleep").done()
+    phone.command("play")
+    phone.wait("play goes on from there", lambda s: s["status"] == "playing" and place - 9.5 < s["position"] < place + 10)
+
+    place = left_behind(phone, emulator, server, "Home", lambda: emulator.key("HOME"))
+    emulator.step("nothingOpened").done()
+    emulator.front()
+    comes_back_paused(phone, emulator, place)
+
+    place = left_behind(phone, emulator, server, "Home on a paused film", lambda: emulator.key("HOME"))
+    phone.command("play")
+    phone.wait("play on the phone brings the app back and plays", lambda s: s["status"] == "playing" and
+               place + 0.5 < s["position"] < place + 15, 30)
+    emulator.step("seeTheVideo", name="5-played-by-phone").done()
+
+    place = left_behind(phone, emulator, server, "Home once more", lambda: emulator.key("HOME"))
+    emulator.run("shell", "appops", "set", APP, "SYSTEM_ALERT_WINDOW", "deny")
+    phone.command("play")
+    state = phone.wait("without the permission the phone is told", lambda s: s["message"], 5)
+    check("may not open by itself" in state["message"], state["message"])
+    phone.wait("and then sees the film paused again", lambda s: s["status"] == "paused" and s["position"] == place, 15)
+    emulator.step("nothingOpened").done()
+    emulator.run("shell", "appops", "set", APP, "SYSTEM_ALERT_WINDOW", "allow")
+    phone.play(film, "beginning")
+    phone.wait("a choice replaces the film left behind", lambda s: s["status"] == "playing" and 0.5 < s["position"] < 15, 30)
+    left_behind(phone, emulator, server, "Home the last time", lambda: emulator.key("HOME"))
+    check(phone.command("stop")["status"] == "idle", "stop forgets the film left behind")
+    emulator.front()
+    time.sleep(3)
+    check(phone.ask("/v1/state")[1]["status"] == "idle" and not emulator.player(), "it does not come back")
+    check(server.film.encodes == 0, "every time as a copy")
+    emulator.step("closeTheApp").done()
+
+
 def with_a_copy_that_fails(phone, emulator, server, film):
     good, server.film = server.film, server.mislabelled
     plays(phone, "a copy whose sound this TV cannot play is replaced at the same place", film, "resume", 29)
@@ -358,6 +444,13 @@ def with_a_copy_that_fails(phone, emulator, server, film):
           f"by one encoded film ({server.film.asked}, {server.film.encodes})")
     check(phone.ask("/v1/state")[1]["position"] < 60, "and not from another place")
     emulator.step("seeTheVideo", name="5-encoded-instead").done()
+    server.film.broken = True
+    phone.command("seek", 90)
+    phone.wait("an encoded film that the server lost ends with a message", lambda s: s["status"] == "error" and s["message"], 90)
+    server.film.broken = False
+    emulator.step("tryAgain").done()
+    state = phone.wait("Try again plays", lambda s: s["status"] == "playing" and s["position"] > 0, 60)
+    check(89 <= state["position"] < 105, f"from where it was going too (at {state['position']:.1f})")
     phone.command("stop")
     server.film = good
     emulator.step("closeTheApp").done()
@@ -421,6 +514,8 @@ def main():
             emulator.look_for_secrets("after films and a second pairing")
             after_a_failure(phone, emulator, server, film)
             emulator.look_for_secrets("after a failure")
+            while_the_app_is_away(phone, emulator, server, film)
+            emulator.look_for_secrets("after sleep and Home")
             with_a_copy_that_fails(phone, emulator, server, film)
             emulator.look_for_secrets("after an encoded film")
             if not args.shipped:

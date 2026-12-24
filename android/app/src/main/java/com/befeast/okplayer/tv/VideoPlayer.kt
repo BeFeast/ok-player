@@ -40,7 +40,7 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
     }
 
     @OptIn(UnstableApi::class)
-    private suspend fun open(request: Presentation, play: Boolean = true) {
+    private suspend fun open(request: Presentation) {
         val url = session.stream(request) ?: return
         val player = ExoPlayer.Builder(context)
             .setAudioAttributes(
@@ -72,7 +72,7 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
             MediaItem.Builder().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build(),
             (request.start * 1000).toLong(),
         )
-        player.playWhenReady = play
+        player.playWhenReady = !request.paused
         player.prepare()
         session.attach(transport, request)
         var waited = 0
@@ -92,11 +92,11 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
         if (this.player !== player || session.presentation !== request) return
         // Where it was, or where it was going.
         val position = player.currentPosition.coerceAtLeast(0) / 1000.0
-        val play = player.playWhenReady
+        request.paused = !player.playWhenReady
         val again = session.encodeInstead(request, position)
         if (!again) session.fail(request, why, position)
         release()
-        if (again) opening = scope.launch { open(request, play) }
+        if (again) opening = scope.launch { open(request) }
     }
 
     private class PlayerTransport(private val player: ExoPlayer) : Transport {

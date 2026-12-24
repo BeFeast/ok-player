@@ -115,6 +115,9 @@ fun Session.hostState(): HostState {
     val transport = transport
     return when {
         phase == Phase.FAILED -> state.copy(status = HostState.Status.ERROR, message = failure?.message)
+        phase == Phase.AWAY -> state.copy(
+            status = HostState.Status.PAUSED, position = shown.start, duration = shown.duration,
+        )
         transport == null || phase == Phase.LOADING -> state.copy(status = HostState.Status.OPENING)
         // A wait for more data later on is still playing.
         else -> state.copy(
@@ -129,6 +132,22 @@ fun Session.run(command: PhoneCommand): Boolean {
     val shown = presentation ?: return false
     if (command == PhoneCommand.Stop) {
         closeVideo(shown)
+        return true
+    }
+    if (phase == Phase.AWAY) {
+        val to = when (command) {
+            PhoneCommand.Pause -> {
+                shown.paused = true
+                return true
+            }
+            is PhoneCommand.Seek -> command.seconds
+            is PhoneCommand.Skip -> shown.start + command.seconds
+            // To play, the app has to come to the front first.
+            else -> return false
+        }
+        val duration = shown.duration
+        if (duration == null || !to.isFinite()) return false
+        shown.start = to.coerceIn(0.0, duration)
         return true
     }
     val transport = transport ?: return false
