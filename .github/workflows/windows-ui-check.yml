@@ -119,6 +119,7 @@ jobs:
           - { name: jellyfin-server, scenarios: "'jellyfin-server'" }
           - { name: play-next, scenarios: "'play-next'" }
           - { name: karaoke, scenarios: "'karaoke'" }
+          - { name: newer-settings, scenarios: "'newer-settings'" }
           - { name: library-look, scenarios: "'library-look'" }
           - { name: youtube-sign-in, scenarios: "'youtube-sign-in'" }
           - { name: youtube-sign-in-look, scenarios: "'youtube-sign-in-look'" }

@@ -22,6 +22,7 @@ public sealed partial class JellyfinWindow : Window
     private const int LoadAhead = 8;
 
     private readonly JellyfinService _service;
+    private readonly Windows.UI.ViewManagement.UISettings _ui = new(); // the size of text
     private readonly JellyfinBrowser _browser;
     private readonly JellyfinPosters _posters;
     private readonly ObservableCollection<JellyfinRow> _rows = new();
@@ -56,6 +57,8 @@ public sealed partial class JellyfinWindow : Window
         Rows.ItemsSource = _rows;
         PlaybackNote.Text = whyNot();
         PlaybackNote.Visibility = Show(!canPlay());
+        FitSearch();
+        _ui.TextScaleFactorChanged += OnTextScaleChanged;
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;
         _browser.Changed += Sync;
@@ -67,6 +70,7 @@ public sealed partial class JellyfinWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            _ui.TextScaleFactorChanged -= OnTextScaleChanged;
             App.Settings.Changed -= ApplyTheme;
             _browser.Changed -= Sync;
             _service.ViewingChanged -= Sync;
@@ -267,14 +271,28 @@ public sealed partial class JellyfinWindow : Window
             ShowRows(page, moved);
             (_shown, _shownSections) = (page, page.Sections);
         }
-        PageBusy.IsActive = page.Loading;
-        PageMessage.Text = page.Error ?? (page.IsEmpty
+        bool empty = _rows.Count == 0;
+        EmptyPage.Visibility = Show(empty);
+        PageState.Visibility = Show(!empty);
+        PageBusy.IsActive = page.Loading && !empty;
+        EmptyBusy.IsActive = page.Loading && empty;
+        PageMessage.Text = EmptyMessage.Text = page.Error ?? (page.IsEmpty
             ? page.Kind == JellyfinPageKind.Search ? "Nothing found." : "There is nothing here."
             : "");
-        PageMessage.Visibility = Show(PageMessage.Text.Length > 0);
-        MoreButton.Content = page.Error is null ? "Show more" : "Try again";
-        MoreButton.Visibility = Show(!page.Loading && (page.Error is not null || page.HasMore));
+        PageMessage.Visibility = EmptyMessage.Visibility = Show(PageMessage.Text.Length > 0);
+        MoreButton.Content = EmptyMoreButton.Content = page.Error is null ? "Show more" : "Try again";
+        MoreButton.Visibility = EmptyMoreButton.Visibility = Show(!page.Loading && (page.Error is not null || page.HasMore));
     }
+
+    /// <summary>The words in the empty box have to fit when Windows shows text larger.</summary>
+    private void FitSearch() => SearchBox.Width = JellyfinText.SearchWidth(_ui.TextScaleFactor);
+
+    private void OnTextScaleChanged(Windows.UI.ViewManagement.UISettings sender, object args) => // on another thread
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_closed)
+                FitSearch();
+        });
 
     private void ShowRows(JellyfinPage page, bool moved)
     {

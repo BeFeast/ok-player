@@ -2582,7 +2582,7 @@ Scenario 'questions' {
     }
     Step "$theme on ${windows}: Open URL" {
       Press (Find 'Open URL' 'Button' $MainWindow)
-      (Find-All '' 'Edit' $MainWindow | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://example.invalid/film')
+      (Find '' 'Edit' $MainWindow).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('https://example.invalid/film')
       & $look 'Open URL' 'PrimaryButton' $MainWindow
     }
     Step "$theme on ${windows}: the link of History can be read" {
@@ -2718,6 +2718,8 @@ Scenario 'hover' {
     Start-Player
     $try = {
       param($Element, [IntPtr]$Window, [string]$What)
+      [Desk]::Move(12, 1000)
+      Start-Sleep -Milliseconds 800 # a question fades in, after it has the focus
       $rest = (Get-Contrast $Element).Ground
       $box = $Element.Current.BoundingRectangle
       [Desk]::Move([int]($box.X + 12), [int]($box.Y + $box.Height / 2))
@@ -3028,6 +3030,9 @@ Scenario 'waiting-title' {
         Assert (-not (Test-Shown 'NOW PLAYING' 'Text' $MainWindow)) 'It says that something plays.'
         $rows = @(Find-All 'Queue actions' 'Button' $MainWindow).Count
         Assert ($rows -eq 3) "Up Next shows $rows of its 3 rows."
+        $panel = Get-Box 'Save .m3u' 'Button' $MainWindow; $bar = Get-WaitingBar
+        Write-Line "  Up Next ends at about $($panel.Bottom), the bar begins at $($bar.Top)"
+        Assert ($panel.Bottom -le $bar.Top) 'Up Next covers the bar.'
         if (& $open) { (Find-Id 'WaitingUpNextButton' $MainWindow).SetFocus(); Send-Key 'Enter'; Start-Sleep -Milliseconds 700 }
         $watch = [Diagnostics.Stopwatch]::StartNew()
         (Find 'Retry' 'Button' $MainWindow).SetFocus(); Send-Key 'Enter'
@@ -3157,6 +3162,9 @@ Scenario 'jellyfin-server' {
         Find 'Northern Harbour*' 'ListItem' $JellyfinBrowser -Seconds 15 | Out-Null
         Start-Sleep -Milliseconds 800 # the posters
         Save-Picture "$where, the libraries" $JellyfinBrowser
+        $search = (Find-Id 'SearchBox' $JellyfinBrowser).Current.BoundingRectangle
+        Write-Line "  the search box is $($search.Width) wide"
+        Assert ($search.Width -ge ($look.Size -eq 200 ? 300 : 240)) 'The words in the search box are cut off.'
       }
       $window = $JellyfinBrowser
       Step "${where}: the albums of a music library" {
@@ -3187,8 +3195,12 @@ Scenario 'jellyfin-server' {
         foreach ($press in 1..2) { Press (Find 'Back' 'Button' $window); Start-Sleep -Milliseconds 400 }
         $row = Find 'Empty shelf*' 'ListItem' $window
         $row.SetFocus(); Send-Key 'Enter'
-        Find 'There is nothing here.' 'Text' $window | Out-Null
+        $box = Get-Box 'There is nothing here.' 'Text' $window
         Save-Picture "$where, an empty library" $window
+        $frame = [Desk]::FrameOf($window); $middle = ($box.Top + $box.Bottom) / 2
+        $list = (Find-Id 'Rows' $window).Current.BoundingRectangle
+        Write-Line "  the message is at $middle in a list from $($list.Top) to $($list.Bottom)"
+        Assert ($middle -gt $list.Top -and $middle -lt $list.Top + 0.65 * $list.Height) 'The message is at the edge of the window.'
       }
       Close-Window $window
       [Desk]::SetForegroundWindow($MainWindow) | Out-Null
@@ -3354,6 +3366,52 @@ Scenario 'karaoke' {
     }
     if ($engine = Get-Engine) { if ($engine -ne 'ready') { Skip 'Karaoke in the panel of the lyrics' "It is there only while a song plays. $engine" } }
   } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; foreach ($one in $service, $web) { $one.Dispose() } }
+}
+
+# A settings file that a newer OK Player has written. It is never changed, and the reason is the right one.
+Scenario 'newer-settings' {
+  $file = Join-Path $Profiles 'settings.json'
+  $notice = 'Your settings are from a newer OK Player. They are kept; defaults are used'
+  $personal = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      Set-ItemProperty $personal AppsUseLightTheme ($look.Theme -eq 'Dark' ? 0 : 1) -Type DWord # the defaults follow Windows
+      New-Profile
+      '{"version":99,"appearance":{"theme":"Dark","mood":"calm"},"advanced":{"keybindings":"open-file=F7"},"tomorrow":[1,2,3]}' | Set-Content $file
+      $before = Get-FileHash $file
+      Start-Player
+      Step "${where}: the player says so, once" {
+        Find $notice 'Text' $MainWindow -Seconds 5 | Out-Null
+        Save-Picture "$where, the message" $MainWindow
+        $box = Get-Box $notice 'Text' $MainWindow; $frame = [Desk]::FrameOf($MainWindow)
+        Assert ($box.X -ge $frame.Left + 16 -and $box.Right -le $frame.Right - 16) 'The message goes over the edge.'
+        Wait-Gone $notice 'Text' 10
+      }
+      Step "${where}: a setting that is changed leaves the file as it is" {
+        Press (Find 'Settings' 'Button' $MainWindow)
+        $script:Settings = Wait-Window 'Settings*'
+        Set-Size $Settings ($look.Width -eq 760 ? 760 : 1000) 760
+        Select-Page 'Playback' $Settings
+        $switch = Wait-For 'a switch' { Find-All '' 'Button' $Settings | Where-Object {
+            $_.Current.IsEnabled -and $_.GetSupportedPatterns() -contains [System.Windows.Automation.TogglePattern]::Pattern } | Select-Object -First 1 }
+        $switch.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+        Start-Sleep -Seconds 2
+        Save-Picture "$where, a changed setting" $Settings
+        Assert ((Get-FileHash $file).Hash -eq $before.Hash) 'The file has changed.'
+      }
+      Step "${where}: Shortcuts gives the right reason" {
+        Select-Page 'Shortcuts' $Settings
+        Save-Picture "$where, Shortcuts" $Settings
+        $said = @(Find-All '*settings*' 'Text' $Settings | ForEach-Object { $_.Current.Name })
+        Write-Line "  '$($said -join ' / ')'"
+        Assert (-not ($said -like '*file is in use*')) 'It says that the file is in use, and offers to try again.'
+      }
+      Stop-Player
+      Step "${where}: the file is the same after the player has closed" { Assert ((Get-FileHash $file).Hash -eq $before.Hash) 'The file has changed.' }
+    }
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord }
 }
 
 Scenario 'lyrics' {
