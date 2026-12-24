@@ -109,6 +109,11 @@ jobs:
           - { name: playlists-change, scenarios: "'playlists-change'" }
           - { name: playlists-link, scenarios: "'playlists-link'" }
           - { name: playlists-look, scenarios: "'playlists-look'" }
+          - { name: library, scenarios: "'library'" }
+          - { name: library-empty, scenarios: "'library-empty', 'library-many'" }
+          - { name: library-look, scenarios: "'library-look'" }
+          - { name: youtube-sign-in, scenarios: "'youtube-sign-in'" }
+          - { name: youtube-sign-in-look, scenarios: "'youtube-sign-in-look'" }
           - { name: questions, scenarios: "'questions'" }
           - { name: selected-text, scenarios: "'selected-text'" }
           - { name: first-run-text, scenarios: "'first-run-text'" }
