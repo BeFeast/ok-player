@@ -5,9 +5,10 @@
 
 use okp_core::media_lanes::MediaLane;
 use okp_core::playlist::{Playlist, PlaylistItem, RepeatMode};
-use okp_core::queue_handoff::{FrontQueue, ShellQueueResume};
+use okp_core::queue_handoff::{FrontQueue, JellyfinRows, ShellQueueResume};
 use okp_core::queue_resume::ResumeQueue;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 use std::ptr;
@@ -37,13 +38,7 @@ fn is_video(lane: &MediaLane) -> bool {
 
 impl Queue {
     fn into_list(self) -> Playlist {
-        let items = self.items.into_iter().map(|item| {
-            if item.contains("://") {
-                PlaylistItem::Url(item)
-            } else {
-                PlaylistItem::Local(item.into())
-            }
-        });
+        let items = self.items.into_iter().map(item);
         let mut list = Playlist::from_items(items.collect(), None, false);
         list.set_current_index(self.index);
         list.set_repeat(self.repeat);
@@ -54,10 +49,6 @@ impl Queue {
     }
 
     fn of(list: &Playlist, lane: MediaLane) -> Option<Self> {
-        let text = |item: &PlaylistItem| match item {
-            PlaylistItem::Local(path) => path.to_str().map(str::to_owned),
-            PlaylistItem::Url(url) => Some(url.clone()),
-        };
         Some(Self {
             items: list.items().iter().map(text).collect::<Option<_>>()?,
             index: list.current_index()?,
@@ -66,6 +57,21 @@ impl Queue {
             order: list.shuffled_order().unwrap_or_default().to_vec(),
             lane,
         })
+    }
+}
+
+fn item(text: String) -> PlaylistItem {
+    if text.contains("://") {
+        PlaylistItem::Url(text)
+    } else {
+        PlaylistItem::Local(text.into())
+    }
+}
+
+fn text(item: &PlaylistItem) -> Option<String> {
+    match item {
+        PlaylistItem::Local(path) => path.to_str().map(str::to_owned),
+        PlaylistItem::Url(url) => Some(url.clone()),
     }
 }
 
@@ -82,6 +88,26 @@ enum Request {
     Take,
     Cancel,
     DiscardUnread,
+    DiscardKept,
+    SetPrivate {
+        private: bool,
+    },
+    Restoring {
+        row: String,
+        position: f64,
+    },
+    Rows {
+        queue: Queue,
+        /// The `playlistProfile` of the account, None when there is none.
+        profile: Option<String>,
+        #[serde(default)]
+        earlier: Vec<String>,
+        only: Option<String>,
+    },
+    Answered {
+        queue: Queue,
+        streams: Vec<String>,
+    },
     Quit {
         /// None when the queue must not come back.
         queue: Option<Queue>,
@@ -101,17 +127,37 @@ struct Reply {
     position: f64,
     /// A saved queue may still come back.
     reading: bool,
+    /// The current item of `queue` opens nothing until its account is there.
+    waits: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<Vec<Row>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<f64>,
+}
+
+/// `row` of the queue is called `stream` now.
+#[derive(Serialize)]
+struct Row {
+    row: String,
+    stream: String,
 }
 
 #[derive(Default)]
 struct State {
     shell: ShellQueueResume,
+    asked: JellyfinRows,
     writer: Option<(JoinHandle<()>, Instant)>,
 }
 
 impl State {
     fn perform(&mut self, request: Request) -> Reply {
-        let Self { shell, writer } = self;
+        let Self {
+            shell,
+            asked,
+            writer,
+        } = self;
         let mut reply = Reply::default();
         match request {
             Request::Launch {
@@ -122,13 +168,53 @@ impl State {
             } => shell.launch(Some(&config_dir), explicit, private, resume),
             Request::Ready => shell.player_ready(),
             Request::Take => {
-                if let Some((queue, position)) = shell.take().and_then(restored) {
-                    reply.queue = Some(queue);
-                    reply.position = position;
+                if let Some(queue) = shell.take() {
+                    let (position, waits) = (queue.position, queue.current_is_jellyfin());
+                    if let Some((queue, current)) = restored(queue) {
+                        if waits {
+                            shell.wait(current, position);
+                        }
+                        reply.queue = Some(queue);
+                        reply.position = position;
+                        reply.waits = waits;
+                    }
                 }
             }
             Request::Cancel => shell.cancel(),
             Request::DiscardUnread => shell.discard_unread(),
+            Request::DiscardKept => shell.discard_kept(),
+            Request::SetPrivate { private } => shell.set_private(private),
+            Request::Restoring { row, position } => shell.restoring(item(row), position),
+            Request::Rows {
+                queue,
+                profile,
+                earlier,
+                only,
+            } => {
+                let mut list = queue.into_list();
+                if let Some(row) = only.map(item) {
+                    let row = list.items().contains(&row).then_some(row);
+                    list = Playlist::from_items(row.into_iter().collect(), None, false);
+                }
+                *asked = shell.jellyfin_rows_since(&list, profile.as_deref(), &earlier);
+                reply.sources = Some(asked.request()["sources"].take());
+            }
+            Request::Answered { queue, streams } => {
+                let asked = std::mem::take(asked);
+                let list = queue.into_list();
+                if asked.still_in(&list)
+                    && let Some(answered) = shell.answered(&asked, streams, &list)
+                {
+                    let rows = answered.rows.iter().filter_map(|(row, stream)| {
+                        Some(Row {
+                            row: text(row)?,
+                            stream: text(stream)?,
+                        })
+                    });
+                    reply.rows = Some(rows.collect());
+                    reply.start = answered.start;
+                }
+            }
             Request::Quit {
                 queue,
                 playing,
@@ -167,16 +253,22 @@ impl State {
     }
 }
 
-/// Nothing authorizes the Jellyfin rows again yet: they stay in the queue as
-/// locations that open nothing, and the next quit keeps them again.
-fn restored(queue: ResumeQueue) -> Option<(Queue, f64)> {
-    let (position, lane) = (queue.position, queue.lane());
+/// The queue and its current item. Nobody has authorized the Jellyfin rows yet: they are
+/// locations that open nothing, and a quit keeps them again. Of the other items only the
+/// current one has to open now.
+fn restored(queue: ResumeQueue) -> Option<(Queue, PlaylistItem)> {
+    let lane = queue.lane();
     let rows = queue.unavailable_jellyfin_rows();
     let mut list = Playlist::default();
-    queue
-        .restore_with_jellyfin(&mut list, rows)
-        .then(|| Queue::of(&list, lane))?
-        .map(|queue| (queue, position))
+    let filled = if queue.current_is_jellyfin() {
+        queue.restore_rows(&mut list, rows)
+    } else {
+        queue.restore_with_jellyfin(&mut list, rows)
+    };
+    if !filled {
+        return None;
+    }
+    Some((Queue::of(&list, lane)?, list.current()?.clone()))
 }
 
 /// One shell process' side of the queue handoff between two starts.
@@ -194,20 +286,42 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   `explicit` with something to open. The saved queue is read on another thread.
 /// - `ready`: the player can take media.
 /// - `take`: the saved queue, once, when it was read and the player is ready. Load
-///   its current item paused at `position`.
+///   its current item paused at `position`. With `waits` in the reply that item is
+///   a Jellyfin title: show the queue, load nothing, and ask its account.
+/// - `rows` (`queue`, `profile`): what to ask the Jellyfin client for, whose
+///   `visibility` reply named `profile` as its `playlistProfile` (null without one).
+///   The reply has the `sources` of a `prepareplaylist` request, empty when no row
+///   of the queue waits for this account or in a private session. `only` asks for
+///   that one row: a server that refuses a title refuses them all. `earlier` has the
+///   profiles the same sign-in had before: a new content policy changes them.
+/// - `answered` (`queue`, `streams`): the client gave `streams` for the last
+///   `sources`, and `queue` is the queue as it is now. The reply has `rows`, each
+///   with the `row` that is called `stream` from now on, and `start`, the second
+///   to load the current one at, paused. Without `start` nothing loads: something
+///   else was opened, or the server does not offer the title. Without `rows` it was
+///   no answer to the question, or none of the rows is in the queue any more.
+/// - `restoring` (`row`, `position`): that item of the queue is loading, or it is on
+///   screen again and waits. A quit before it has loaded keeps this place.
 /// - `cancel`: something else was opened or closed.
 /// - `discardUnread`: History was cleared or something was removed from it.
+/// - `discardKept`: the same, and the queue that waits for its account holds it.
+/// - `setPrivate` (`private`): the private session was switched. In it nothing comes
+///   back, and what waits stays on disk.
 /// - `quit` (`queue`, `playing`, `position`, `private`, `resume`, `graceMs`): the
 ///   shell closes. Another thread writes the queue, but not after the grace period.
+///   A queue that is not `playing` is kept only while its current item waits or has
+///   not loaded yet.
 /// - `finish`: wait for that thread, at most until the grace period is over.
 ///
 /// Only `finish` waits, so the other steps may run on the UI thread. The reply is
-/// `{"queue", "position", "reading"}`: `queue` is null except after a successful
-/// `take`, and `reading` says that asking again is worth it. A queue is `items`
-/// (paths or addresses), `index`, `repeat` (`off`, `one`, `all`), `autoAdvance`,
-/// `order` (the play order when shuffled, otherwise empty) and, only when it is
-/// `music`, `lane`. Null for a request that is not valid. Never log a request or a reply. Release a reply with
-/// `okp_string_free`.
+/// `{"queue", "position", "reading", "waits"}`: `queue` is null except after a
+/// successful `take`, and `reading` says that asking again is worth it. A queue is
+/// `items` (paths or addresses), `index`, `repeat` (`off`, `one`, `all`),
+/// `autoAdvance`, `order` (the play order when shuffled, otherwise empty) and, only
+/// when it is `music`, `lane`. A row that waits for its account is an
+/// `okpjellyfin://` address that ends in `/Unavailable` and opens nothing. Null for
+/// a request that is not valid. Never log a request or a reply. Release a reply
+/// with `okp_string_free`.
 ///
 /// # Safety
 /// `handle` must be null or live. `request` must be null or a valid
@@ -455,6 +569,152 @@ mod tests {
         shell.quit(&reply["queue"], json!({}));
         let document: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(document["paths"][3], reference);
+    }
+
+    /// A row of the account `profile`, as a start hands it out.
+    fn waiting_row(profile: &str) -> String {
+        let reference: okp_core::queue_resume::JellyfinRef = serde_json::from_value(json!({
+            "profile": profile.repeat(64),
+            "item": "6f9619ff-8b86-4011-b42d-00c04fc964ff",
+            "edition": "edition-1",
+        }))
+        .unwrap();
+        reference.unavailable_row()
+    }
+
+    fn waiting_document(profile: &Path) -> std::path::PathBuf {
+        profile.join("queue-resume-jellyfin.json")
+    }
+
+    /// The next start of a player that was closed in a film of the account `a`. Another
+    /// account's film is next.
+    fn waiting(profile: &Path) -> (Shell, Value) {
+        let mut left = queue(profile);
+        left["items"][2] = json!(waiting_row("a"));
+        left["items"][3] = json!(waiting_row("b"));
+        let shell = Shell::start(profile, json!({"explicit": true}));
+        shell.ask(json!({"op": "restoring", "row": left["items"][2], "position": 77.5}));
+        shell.quit(&left, json!({"playing": false, "position": null}));
+        assert!(waiting_document(profile).exists());
+        assert!(!saved(profile));
+
+        let shell = Shell::start(profile, json!({}));
+        let reply = shell.taken();
+        assert_eq!(reply["waits"], true);
+        assert_eq!(reply["position"], 77.5);
+        assert_eq!(reply["queue"]["index"], 2);
+        assert_eq!(reply["queue"]["order"], left["order"]);
+        (shell, reply["queue"].clone())
+    }
+
+    fn sources(shell: &Shell, queue: &Value, profile: &str) -> Value {
+        let profile = profile.repeat(64);
+        shell.ask(json!({"op": "rows", "queue": queue, "profile": profile}))["sources"].clone()
+    }
+
+    const FILM: &str = "okpjellyfin://1/Jellyfin.mkv";
+
+    #[test]
+    fn a_film_nobody_signed_in_for_is_kept_again_with_its_place() {
+        let profile = tempfile::tempdir().unwrap();
+        let (shell, queue) = waiting(profile.path());
+        shell.quit(&queue, json!({"playing": false, "position": null}));
+
+        let shell = Shell::start(profile.path(), json!({}));
+        let reply = shell.taken();
+        assert_eq!(
+            (&reply["waits"], &reply["position"]),
+            (&json!(true), &json!(77.5))
+        );
+        // A queue in a file does not wait.
+        let profile = tempfile::tempdir().unwrap();
+        leave(profile.path());
+        let reply = Shell::start(profile.path(), json!({})).taken();
+        assert_eq!(reply["waits"], false);
+    }
+
+    #[test]
+    fn the_account_is_asked_for_its_rows_and_the_film_starts_at_its_place() {
+        let profile = tempfile::tempdir().unwrap();
+        let (shell, queue) = waiting(profile.path());
+        let nobody = shell.ask(json!({"op": "rows", "queue": queue, "profile": null}));
+        assert_eq!(nobody["sources"], json!([]));
+        assert_eq!(sources(&shell, &queue, "c"), json!([]));
+
+        let asked = sources(&shell, &queue, "a");
+        assert_eq!(
+            asked,
+            json!([{
+                "kind": "jellyfin", "profile": "a".repeat(64), "edition": "edition-1",
+                "item": "6f9619ff-8b86-4011-b42d-00c04fc964ff",
+            }])
+        );
+        let reply = shell.ask(json!({"op": "answered", "queue": queue, "streams": [FILM]}));
+        assert_eq!(
+            reply["rows"],
+            json!([{"row": queue["items"][2], "stream": FILM}])
+        );
+        assert_eq!(reply["start"], 77.5);
+
+        let only = |row: &Value| {
+            let profile = "a".repeat(64);
+            shell.ask(json!({"op": "rows", "queue": queue, "profile": profile, "only": row}))
+        };
+        assert_eq!(only(&queue["items"][3])["sources"], json!([]));
+        let mut since = asked.clone();
+        since[0]["profile"] = json!("c".repeat(64));
+        let reply = shell.ask(json!({
+            "op": "rows", "queue": queue, "profile": "c".repeat(64), "earlier": ["a".repeat(64)],
+        }));
+        assert_eq!(reply["sources"], since);
+        assert_eq!(only(&queue["items"][2])["sources"], asked);
+
+        // One question, one answer.
+        shell.ask(json!({"op": "answered", "queue": queue, "streams": [FILM]}));
+        let reply = shell.ask(json!({"op": "answered", "queue": queue, "streams": [FILM]}));
+        assert!(reply.get("rows").is_none() && reply.get("start").is_none());
+    }
+
+    #[test]
+    fn a_late_answer_starts_nothing_and_no_answer_changes_nothing() {
+        let profile = tempfile::tempdir().unwrap();
+        let (shell, queue) = waiting(profile.path());
+        sources(&shell, &queue, "a");
+        shell.ask(json!({"op": "cancel"}));
+        assert!(!waiting_document(profile.path()).exists());
+        let reply = shell.ask(json!({"op": "answered", "queue": queue, "streams": [FILM]}));
+        assert_eq!(reply["rows"].as_array().unwrap().len(), 1);
+        assert!(reply.get("start").is_none());
+
+        // Another queue is in front, or the streams are not what was asked for.
+        let files = self::queue(profile.path());
+        for (now, streams) in [(&files, json!([FILM])), (&queue, json!([]))] {
+            sources(&shell, &queue, "a");
+            let reply = shell.ask(json!({"op": "answered", "queue": now, "streams": streams}));
+            assert!(reply.get("rows").is_none());
+        }
+    }
+
+    #[test]
+    fn a_film_that_waits_outlives_a_private_session_but_not_a_cleared_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let document = waiting_document(profile.path());
+        let (shell, queue) = waiting(profile.path());
+        shell.ask(json!({"op": "setPrivate", "private": true}));
+        assert_eq!(sources(&shell, &queue, "a"), json!([]));
+        shell.ask(json!({"op": "cancel"}));
+        assert!(document.exists());
+
+        let (shell, queue) = waiting(profile.path());
+        shell.ask(json!({"op": "setPrivate", "private": true}));
+        shell.ask(json!({"op": "setPrivate", "private": false}));
+        assert_eq!(sources(&shell, &queue, "a").as_array().unwrap().len(), 1);
+        shell.ask(json!({"op": "discardUnread"}));
+        assert!(document.exists(), "it was read and does not hold it");
+        shell.ask(json!({"op": "discardKept"}));
+        assert!(!document.exists());
+        shell.quit(&Value::Null, json!({"playing": false, "position": null}));
+        assert!(!document.exists());
     }
 
     #[test]
