@@ -49,6 +49,23 @@ pub fn remove_network_addresses(info: &mut MediaInfo) {
     }
 }
 
+/// What the engine reports of a copy that is still downloading and is not true of the
+/// video: the size of the file so far, the bitrate worked out from it, and the cache's
+/// own file name as the title of the audio.
+pub fn remove_partial_copy_details(info: &mut MediaInfo, audio_file_name: &str) {
+    for section in &mut info.sections {
+        section.rows.retain(|row| {
+            !row.label.eq_ignore_ascii_case("Size")
+                && !row.label.eq_ignore_ascii_case("Average Bitrate")
+        });
+    }
+    for track in &mut info.tracks {
+        if !audio_file_name.is_empty() && track.title == audio_file_name {
+            track.title = format!("Track {}", track.id);
+        }
+    }
+}
+
 /// What the shell knows when it opens Media Information.
 #[derive(Debug, Clone, Copy)]
 pub struct MediaInfoInput<'a> {
@@ -647,6 +664,41 @@ mod tests {
         info.tracks[0].default = false;
         let sheet = MediaInfoSheet::from_input(&input(&info, None));
         assert_eq!(sheet.track_groups[0].tracks[0].badge.as_deref(), Some("ON"));
+    }
+
+    #[test]
+    fn a_partial_copy_shows_no_size_of_its_own_and_no_cache_file_name() {
+        let mut info = MediaInfo {
+            title: "A video".to_owned(),
+            path: None,
+            sections: vec![
+                section(
+                    "File",
+                    &[
+                        ("Container", "MP4"),
+                        ("Size", "210 MiB"),
+                        ("Average Bitrate", "931 kbps"),
+                    ],
+                ),
+                section("Video", &[("Codec", "AV1")]),
+            ],
+            tracks: vec![
+                track(1, TrackKind::Video, true, false, true),
+                track(2, TrackKind::Audio, true, true, false),
+            ],
+        };
+        info.tracks[0].title = "Main".to_owned();
+        info.tracks[1].title = "media.f251.webm".to_owned();
+        remove_partial_copy_details(&mut info, "media.f251.webm");
+        let rows: Vec<&str> = info.sections[0]
+            .rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(rows, ["Container"]);
+        assert_eq!(info.sections[1].rows.len(), 1);
+        assert_eq!(info.tracks[0].title, "Main");
+        assert_eq!(info.tracks[1].title, "Track 2");
     }
 
     #[test]

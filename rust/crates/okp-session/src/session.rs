@@ -9988,6 +9988,10 @@ fn media_info_sheet(
         // libmpv can repeat its path as a File row, the title or an
         // external audio track. Remove it before building clipboard text.
         crate::media_info::remove_network_addresses(&mut info);
+        if let Some(partial) = state.playing_partial() {
+            let audio = partial.audio.file_name().and_then(|name| name.to_str());
+            crate::media_info::remove_partial_copy_details(&mut info, audio.unwrap_or_default());
+        }
         let fallback = if youtube.is_some() {
             "YouTube"
         } else {
