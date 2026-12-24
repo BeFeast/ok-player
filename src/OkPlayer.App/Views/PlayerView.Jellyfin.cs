@@ -64,12 +64,14 @@ public sealed partial class PlayerView
         _jellyfinWindow.Activate();
     }
 
+    private readonly JellyfinQueue _jellyfinQueue;
+
     private void PlayJellyfin(JellyfinPlayback playback)
     {
+        _jellyfinQueue.Remember(playback); // before the queue shows it
         OpenMedia(playback.Stream);
         if (_currentPath != playback.Stream)
             return; // it did not open, and the viewer has been told
-        LoadingName.Text = playback.Title; // instead of the location
         Vm.ApplyNfoTitle(playback.Title);
         if (playback.Start > 0 && App.Settings.Current.ResumePlayback)
             _explicitResume = playback.Start; // the core has decided: no second opinion near the start or the end

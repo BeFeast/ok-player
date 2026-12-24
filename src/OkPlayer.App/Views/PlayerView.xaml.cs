@@ -153,8 +153,10 @@ public sealed partial class PlayerView : UserControl
     public PlayerView()
     {
         _folderDrop = new OkPlayer.Core.FolderDrop();
-        _upNextSearch = new OkPlayer.Core.QueueSearch(_folderDrop.Matches);
-        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _ => null,
+        _upNextSearch = new OkPlayer.Core.QueueSearch(
+            (text, path) => _folderDrop.Matches(text, path, _jellyfinQueue!.TitleOf(path)));
+        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue();
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _jellyfinQueue.TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         InitializeComponent();
 
@@ -1951,6 +1953,11 @@ public sealed partial class PlayerView : UserControl
             model.FileName = details.Title;        // a watch URL has no file name or folder
             model.DirectoryPath = details.WatchUrl;
         }
+        else if (_jellyfinQueue.TitleOf(path) is { } title)
+        {
+            model.FileName = title;                // neither has a location in the player's own protocol
+            model.DirectoryPath = "Jellyfin";
+        }
         _mediaInfoModel = model;
         var win = new MediaInfoWindow(model);
         win.CopyRequested += (_, _) => OnMediaInfoCopy();
@@ -2960,10 +2967,13 @@ public sealed partial class PlayerView : UserControl
         }
     }
 
-    /// <summary>The label shown under the loading spinner: a stream URL in full (trimming handles overflow),
+    /// <summary>The label shown under the loading spinner: a stream URL in full (trimming handles overflow), a title
+    /// from Jellyfin,
     /// or just the file name for a local path.</summary>
-    private static string DisplayNameFor(string pathOrUrl)
+    private string DisplayNameFor(string pathOrUrl)
     {
+        if (_jellyfinQueue.TitleOf(pathOrUrl) is { } title)
+            return title;
         if (pathOrUrl.Contains("://", StringComparison.Ordinal))
             return pathOrUrl;
         try { return System.IO.Path.GetFileName(pathOrUrl); }
@@ -3136,8 +3146,14 @@ public sealed partial class PlayerView : UserControl
 
     private void OnSavePlaylistClick(object sender, RoutedEventArgs e)
     {
-        if (_playlist is { Count: > 0 })
-            SavePlaylistRequested?.Invoke(this, OkPlayer.Core.M3u.Write(_playlist.Items));
+        if (_playlist is not { Count: > 0 })
+            return;
+        // An address from Jellyfin opens once and only here, so it is no use in a file.
+        var saved = _playlist.Items.Where(path => !OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(path)).ToList();
+        if (saved.Count > 0)
+            SavePlaylistRequested?.Invoke(this, OkPlayer.Core.M3u.Write(saved));
+        else
+            ShowToast("Jellyfin titles can't be saved in an .m3u file");
     }
 
     /// <summary>Open a `.m3u` as the active playlist: parse it (order preserved), keep the entries that exist
@@ -3459,7 +3475,7 @@ public sealed partial class PlayerView : UserControl
             }
             else
             {
-                ShowToast("Up next… " + System.IO.Path.GetFileNameWithoutExtension(next));
+                ShowToast("Up next… " + UpNext.TitleOf(next));
                 OpenFromPlaylist(next);
                 Vm.Play(); // the just-ended file left pause=yes (keep-open); play the next one through
             }

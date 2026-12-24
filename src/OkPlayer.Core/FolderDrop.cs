@@ -75,9 +75,10 @@ public sealed class FolderDrop
 
     /// <summary>Whether a playlist entry matches the search: every word must occur in its title or in the folders
     /// it was reached through (from the dropped item down), so the name of a linked folder finds what is inside.</summary>
-    public bool Matches(string query, string path)
+    /// <param name="title">The title of an entry whose address does not name it.</param>
+    public bool Matches(string query, string path, string? title = null)
     {
-        string text = Path.GetFileName(path) + "\n" + _names.GetValueOrDefault(path);
+        string text = (title ?? Path.GetFileName(path)) + "\n" + _names.GetValueOrDefault(path);
         return query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .All(word => text.Contains(word, StringComparison.CurrentCultureIgnoreCase));
     }
