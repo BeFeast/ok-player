@@ -2212,7 +2212,8 @@ mod output_tests {
         let notify: Notify = Arc::new(|| {});
         let (output, meta) = (Mutex::new(None), Mutex::new(None));
         // What yt-dlp says about "Фильм.mp4" in the Russian code page of Windows.
-        let mut said = b"OKP-META\t\xd4\xe8\xeb\xfc\xec\t24.0\t1080\tavc1\tmp4a\t29.97\r\n".to_vec();
+        let mut said =
+            b"OKP-META\t\xd4\xe8\xeb\xfc\xec\t24.0\t1080\tavc1\tmp4a\t29.97\r\n".to_vec();
         said.extend_from_slice(b"OKP-OUTPUT\t\"/stage/media.mkv\"\r\n");
         read_download_output(
             said.as_slice(),
