@@ -1511,6 +1511,17 @@ type DownloadChildOutput = (
     Option<DownloadTrackSpec>,
 );
 
+/// The selection `yt-dlp` downloads. A replay names the audio of a pair first: that
+/// track is small and whole within seconds, and a copy that is still downloading plays
+/// from disk only beside its whole audio (#1130). A saved video keeps the order asked.
+fn download_format(request: &MediaDownloadRequest) -> String {
+    let selector = request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT);
+    match request.purpose {
+        DownloadPurpose::ReplayCache => crate::replay_cache::audio_first_format(selector),
+        DownloadPurpose::UserSave => selector.to_owned(),
+    }
+}
+
 fn download_with_yt_dlp(
     executable: &Path,
     request: &MediaDownloadRequest,
@@ -1538,7 +1549,7 @@ fn download_with_yt_dlp(
         .arg("--max-filesize")
         .arg(request.max_bytes.to_string())
         .arg("--format")
-        .arg(request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT))
+        .arg(download_format(request))
         .arg("--paths")
         .arg(staging)
         .arg("--output")
@@ -3861,5 +3872,19 @@ printf 'OKP-TRACKS\t["137","140"]\t["mp4","wav"]\t["avc1","none"]\t["none","pcm_
         assert!(control.is_hard_cancelled());
         assert!(control.hard_cancel_flag().load(Ordering::Acquire));
         assert!(!control.cancel());
+    }
+
+    #[test]
+    fn a_replay_downloads_its_audio_first_and_a_saved_video_keeps_its_order() {
+        let root = TempDir::new().expect("temp root");
+        let mut download = request(root.path(), DownloadContainer::Preserve, 1024);
+        assert_eq!(download_format(&download), "bestvideo+bestaudio/best");
+        download.format_selector = Some("137+140/best".into());
+        assert_eq!(download_format(&download), "137+140/best");
+
+        download.purpose = DownloadPurpose::ReplayCache;
+        assert_eq!(download_format(&download), "140+137/best");
+        download.format_selector = None;
+        assert_eq!(download_format(&download), "bestaudio+bestvideo/best");
     }
 }

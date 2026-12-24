@@ -180,6 +180,26 @@ pub(crate) trait Engine: Send + Sync {
         )
     }
 
+    /// True when this engine plays a copy that is still downloading: the growing video
+    /// with its finished audio beside it, up to a fixed end.
+    fn supports_partial_replay(&self) -> bool {
+        false
+    }
+
+    /// Load a copy that is still downloading on behalf of its page. `end` is the time
+    /// up to which the video is on disk; the engine reports an end of file there.
+    /// That end stays where it is: the engine does not see what a download appends to
+    /// a file it has open, and plays on without a picture if it is told otherwise.
+    fn forward_partial_replay(
+        &self,
+        _video: &Path,
+        _audio: &Path,
+        _resume_from: Option<f64>,
+        _end: Option<f64>,
+    ) -> Result<Option<i64>, String> {
+        Err("partial replay is not supported by this engine".to_owned())
+    }
+
     fn supports_local_handoff(&self) -> bool {
         false
     }
@@ -1200,7 +1220,52 @@ fn holds_audio_device(config: &SessionConfig, startup_options: &[(String, String
         && !uses_silent_audio_output(all_options)
 }
 
+/// The file-local options of a copy that is still downloading. The audio is a file of
+/// its own, and `end` keeps the engine from playing on in silence, or without a
+/// picture, past what is on disk.
+pub(crate) fn partial_replay_options(
+    audio: &Path,
+    resume_from: Option<f64>,
+    end: Option<f64>,
+) -> Vec<(&'static str, String)> {
+    let mut options = vec![
+        ("ytdl", "no".to_owned()),
+        ("audio-file", audio.to_string_lossy().into_owned()),
+    ];
+    if let Some(seconds) = resume_from {
+        options.push(("start", media_position(seconds).to_string()));
+    }
+    if let Some(end) = end {
+        options.push(("end", media_position(end).to_string()));
+    }
+    options
+}
+
 impl Engine for MpvEngine {
+    fn supports_partial_replay(&self) -> bool {
+        true
+    }
+
+    fn forward_partial_replay(
+        &self,
+        video: &Path,
+        audio: &Path,
+        resume_from: Option<f64>,
+        end: Option<f64>,
+    ) -> Result<Option<i64>, String> {
+        // The engine takes both paths as text. A path that is not text would reach it
+        // changed, and a video whose audio then fails to load plays in silence.
+        if video.to_str().is_none() || audio.to_str().is_none() {
+            return Err("the partial copy's path is not valid UTF-8".to_owned());
+        }
+        let options = partial_replay_options(audio, resume_from, end);
+        self.set_tracked_media_source(Some(video.to_path_buf()));
+        self.cancel_active_youtube_streams(true);
+        self.mpv
+            .load_with_file_options(&video.to_string_lossy(), &options)
+            .map_err(|error| error.to_string())
+    }
+
     fn open_paused(&self, source: &MediaSource, seconds: f64) -> Result<Option<i64>, String> {
         self.open(source, Some(seconds), true)
     }
@@ -2644,6 +2709,34 @@ mod tests {
         assert_eq!(test_uris.len(), 1);
         assert!(test_target.starts_with("okpyt://"));
         okp_core::youtube_stream::cancel_handoffs(&test_uris);
+    }
+
+    #[test]
+    fn a_partial_copy_loads_with_its_audio_beside_it_and_an_end_at_what_is_on_disk() {
+        let audio = Path::new("/cache/staging/job/media.f251.webm");
+        assert_eq!(
+            partial_replay_options(audio, Some(42.5), Some(310.0)),
+            [
+                ("ytdl", "no".to_owned()),
+                (
+                    "audio-file",
+                    "/cache/staging/job/media.f251.webm".to_owned()
+                ),
+                ("start", "42.5".to_owned()),
+                ("end", "310".to_owned()),
+            ]
+        );
+        // A video that is whole on disk, opened at its start: no limit and no seek.
+        assert_eq!(
+            partial_replay_options(audio, None, None),
+            [
+                ("ytdl", "no".to_owned()),
+                (
+                    "audio-file",
+                    "/cache/staging/job/media.f251.webm".to_owned()
+                ),
+            ]
+        );
     }
 }
 
