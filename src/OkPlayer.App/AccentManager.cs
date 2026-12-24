@@ -1,7 +1,10 @@
+using System;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using OkPlayer.App.Services;
+using OkPlayer.Core;
 using Windows.Foundation;
 using Windows.UI;
 using Windows.UI.ViewManagement;
@@ -51,6 +54,21 @@ internal static class AccentManager
                 return ElementTheme.Default;
             return AppearancePalettes.IsDark(appearance.Active) ? ElementTheme.Dark : ElementTheme.Light;
         }
+    }
+
+    /// <summary>Give a window the appearance of the player: its content, and the buttons for minimize, maximize and close.
+    /// Windows draws those, and by itself in its own light or dark mode. The player window draws its own.</summary>
+    public static void ApplyTo(Window window)
+    {
+        ElementTheme theme = RequestedTheme;
+        if (window.Content is FrameworkElement root)
+            root.RequestedTheme = theme;
+        window.AppWindow.TitleBar.PreferredTheme = theme switch
+        {
+            ElementTheme.Light => TitleBarTheme.Light,
+            ElementTheme.Dark => TitleBarTheme.Dark,
+            _ => TitleBarTheme.UseDefaultAppMode,
+        };
     }
 
     /// <summary>The non-accent brushes: surfaces, text, strokes, error, the window canvas and the control
@@ -185,31 +203,13 @@ internal static class AccentManager
     }
 
     private static SolidColorBrush? FindThemed(string key, string themeKey)
-    {
-        foreach (var md in Application.Current.Resources.MergedDictionaries)
-            if (FindThemedIn(md, key, themeKey) is { } b)
-                return b;
-        return null;
-    }
-
-    private static SolidColorBrush? FindThemedIn(ResourceDictionary dict, string key, string themeKey)
-    {
-        if (dict.ThemeDictionaries.TryGetValue(themeKey, out var themeObj) && themeObj is ResourceDictionary themed
-            && themed.TryGetValue(key, out var v) && v is SolidColorBrush b)
-            return b;
-        foreach (var md in dict.MergedDictionaries)
-            if (FindThemedIn(md, key, themeKey) is { } found)
-                return found;
-        return null;
-    }
+        => Find(Application.Current.Resources, dict =>
+            dict.ThemeDictionaries.TryGetValue(themeKey, out var theme) && theme is ResourceDictionary themed
+                && themed.TryGetValue(key, out var brush) ? brush as SolidColorBrush : null);
 
     private static SolidColorBrush? FindFlat(ResourceDictionary dict, string key)
-    {
-        if (dict.TryGetValue(key, out var v) && v is SolidColorBrush b)
-            return b;
-        foreach (var md in dict.MergedDictionaries)
-            if (FindFlat(md, key) is { } found)
-                return found;
-        return null;
-    }
+        => Find(dict, each => each.TryGetValue(key, out var brush) ? brush as SolidColorBrush : null);
+
+    private static SolidColorBrush? Find(ResourceDictionary dict, Func<ResourceDictionary, SolidColorBrush?> own)
+        => MergedLookup.Find(dict, own, each => each.MergedDictionaries);
 }
