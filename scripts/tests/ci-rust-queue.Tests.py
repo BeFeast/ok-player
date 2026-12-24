@@ -225,7 +225,7 @@ class Queue(Bench):
         code, output = self.play(clippy={**GOOD_CLIPPY, "meet": True},
                                  tests={**GOOD_TESTS, "meet": True})
         self.assertEqual(code, 0, output)
-        labels = set()
+        labels, folders = set(), set()
         for task in ("clippy", "tests"):
             arguments, environment = json.loads((self.root / f"{task}.call").read_text())
             options = dict(zip(arguments[1:], arguments[2:]))
@@ -240,8 +240,29 @@ class Queue(Bench):
             self.assertNotIn(rust_queue.DISPOSABLE, environment)
             self.assertNotIn("hidden", environment.values())
             self.assertNotIn("CARGO_BUILD_JOBS", environment)
+            # The client prints only the end of a long log without it.
+            self.assertEqual(environment["BUILD_SLOT_RAW_OUTPUT"], "1")
             labels.add(options["--label"])
+            folders.add(Path(options["--receipt"]).parent)
         self.assertEqual(labels, {"ci-42-clippy", "ci-42-tests"})
+        self.assertEqual(len(folders), 2, "the client writes its own log next to the receipt")
+
+    def test_the_public_log_names_no_machine_and_no_other_project(self):
+        said = ('build-slot: QUEUED project=ok-player label=ci-42-tests busy=3/15 queue=4 waited=15s '
+                'reason="alpha: reserved; beta: held for pinned other-project-job"\n'
+                "build-slot: PLACED host=gamma slot=6 waited=53s\n"
+                "ssh: connect to host queue.internal port 22: Connection refused\n"
+                "Connection to queue.internal closed by remote host.")
+        tests = played("tests", log="test a::b ... ok\ntest result: ok. 3 passed; 0 failed",
+                       host="gamma", ticket="t-1", ran_s=9)
+        code, output = self.play(tests={**tests, "log": f"{said}\n{tests['log']}"})
+        self.assertEqual(code, 0, output)
+        for name in ("alpha", "beta", "gamma", "other-project", "queue.internal", "t-1"):
+            self.assertNotIn(name, output)
+        self.assertIn("build-slot: QUEUED queue=4 waited=15s\n", output)
+        self.assertIn("build-slot: PLACED slot=6 waited=53s\n", output)
+        self.assertIn('receipt: {"exit": 0, "ran_s": 9, "oom_kill": 0}', output)
+        self.assertIn("test a::b ... ok", output)
 
     def cancel(self, number):
         process = self.start(clippy={"hang": True}, tests={"hang": True})

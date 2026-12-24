@@ -8,17 +8,18 @@ check: repository gates, formatting, Clippy and the workspace tests. "Linux smok
 the packaging policy tests, the virtual display smokes and the longest playback test on
 `main`, and on pull requests that touch what they cover. The repository variable
 `RUST_CHECK_RUNNER` names the runner label of the required job; without it the job runs on
-`ubuntu-latest`. Two more variables send Clippy and the tests to the build queue:
-`RUST_QUEUE_RUNNER`, the label of a permanent machine with the queue client, and
-`RUST_QUEUE_AUTHORS`, the logins whose pull requests from this repository may use it,
-separated by spaces. Without either one the job stays in its container; deleting one is the
-rollback. Pushes to `main`, forks and other authors always stay in the container. This
-choice is made by the workflow file, which a pull request can change, so it is routing and
-not protection: the runner itself must refuse work that is not allowed on that machine.
-The machine needs what `scripts/ci-rust-requirements.sh runner` lists. The two tasks ask the
-queue for a machine it deletes afterwards, and install there what
-`scripts/ci-rust-requirements.sh workspace` lists. They never run on a permanent machine of the
-queue: a task that finds itself on one stops and names what is missing. A push to `main` reuses the green check of the pull request it merged when
+`ubuntu-latest`. The job always stays in its
+container, but Clippy and the tests of a pull request can go to the build queue, which runs
+them side by side. That needs four repository secrets: `OKP_QUEUE_KEY`,
+`OKP_QUEUE_KNOWN_HOSTS`, `OKP_QUEUE_HOST` and `OKP_QUEUE_USER`. Only the step "Build queue
+client" gets them. The key can fetch the client and submit a task of this project to a
+machine that is deleted afterwards; the queue enforces that, not the workflow, because a pull
+request can change its workflow file. Forks get no secrets and pushes to `main` write the
+Cargo cache, so both stay in the container. So does a pull request when the queue does not
+answer: the step warns and the job goes on. Deleting `OKP_QUEUE_KEY` is the rollback.
+The queue's machine installs what `scripts/ci-rust-requirements.sh workspace` lists. A task
+that finds itself on another machine installs nothing, stops and names what is missing. This
+log is public, so the queue's own lines are cut down to numbers. A push to `main` reuses the green check of the pull request it merged when
 both have the same git tree. A title or body edit never builds a head that another run has
 built or is building: it reuses the finished build, or fails at once and leaves the result
 to the building run, which reads the declaration again in its last step. Pull request declarations are read live from Forgejo so

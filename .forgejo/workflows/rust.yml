@@ -50,23 +50,8 @@ env:
 jobs:
   rust:
     name: Rust workspace (Linux)
-    # RUST_CHECK_RUNNER can point this job at container runners fast enough for it.
-    #
-    # RUST_QUEUE_RUNNER is the label of a permanent machine with the build queue client
-    # (#1577). With it, pull requests from this repository by the logins in
-    # RUST_QUEUE_AUTHORS (separated by spaces) run Clippy and the tests as queue tasks.
-    # Without either variable nothing changes, so the queue is switched on and off without
-    # a commit. Main stays in the container: it writes the Cargo cache the others restore.
-    #
-    # THIS CONDITION IS NOT A PROTECTION. Forgejo runs a pull request with the workflow
-    # file of that pull request, which can name any label and drop any condition. It only
-    # sends honest work the right way. What keeps outside code off the permanent machine
-    # has to be enforced on the runner itself and by who may start a workflow.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && contains(format(' {0} ', vars.RUST_QUEUE_AUTHORS), format(' {0} ', github.event.pull_request.user.login))
-      && vars.RUST_QUEUE_RUNNER || vars.RUST_CHECK_RUNNER || 'ubuntu-latest' }}
+    # The repository variable can point this job at runners fast enough for it.
+    runs-on: ${{ vars.RUST_CHECK_RUNNER || 'ubuntu-latest' }}
     # Not every runner behind ubuntu-latest honours this: a runner's own job
     # timeout wins when it is shorter, and one of them stops a job at 60
     # minutes, post steps included (#1235). Keep a cold-cache pull request
@@ -75,32 +60,20 @@ jobs:
     outputs:
       smokes: ${{ steps.smoke-scope.outputs.smokes }}
     env:
-      # The condition of runs-on.
+      # Whether Clippy and the tests may go to the build queue (#1577), whose machines run
+      # them side by side. The job itself stays in its container. Forgejo gives a pull
+      # request from a fork no secrets, so a fork takes the container path. So does main: it
+      # writes the Cargo cache the others restore. Deleting the secret is the rollback.
       RUST_QUEUE: >-
         ${{ github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository
-        && contains(format(' {0} ', vars.RUST_QUEUE_AUTHORS), format(' {0} ', github.event.pull_request.user.login))
-        && vars.RUST_QUEUE_RUNNER != '' }}
+        && secrets.OKP_QUEUE_KEY != '' }}
     steps:
       # Full history: the source-text-only test check compares the allowlist
       # against its state on the base commit to prove the allowlist only shrank.
       - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-
-      # The container path installs packages with sudo and a default toolchain. A variable
-      # changed while this job waited could send that path to the permanent machine.
-      - name: This runner fits the way the job will run
-        run: |
-          queue=false
-          if command -v build-slot >/dev/null || [ -x "$HOME/.local/bin/build-slot" ]; then
-            queue=true
-          fi
-          if [ "$queue" != "$RUST_QUEUE" ]; then
-            echo "Infrastructure, not a test failure: build queue client here: $queue," \
-              "expected: $RUST_QUEUE. Check the runner variables and run the job again." >&2
-            exit 75
-          fi
 
       # The unfinished-work gate runs here, first, because this job is on the
       # branch protection required-checks list: a gate that is not required is a
@@ -196,15 +169,8 @@ jobs:
 
       # Formatting needs only the toolchain, so it is judged before anything slow is
       # installed or restored.
-      - name: The queue runner has what this job needs
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE == 'true'
-        run: |
-          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-          ./scripts/ci-rust-requirements.sh runner
-          printf '%s\n' "$HOME/.local/bin" "$HOME/.cargo/bin" >>"$GITHUB_PATH"
-
       - name: Install Rust toolchain
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE != 'true'
+        if: steps.source-evidence.outputs.reused != 'true'
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1 -c clippy -c rustfmt
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -212,8 +178,6 @@ jobs:
       - name: Format
         if: steps.source-evidence.outputs.reused != 'true'
         working-directory: rust
-        env:
-          RUSTUP_TOOLCHAIN: 1.98.1
         run: cargo fmt --all -- --check
 
       - name: Source-grep detector tests
@@ -240,8 +204,31 @@ jobs:
           node --test browser-extension/tests/bridge.test.mjs
           python3 -m unittest discover -s browser-extension/tests -p 'test_*.py' -v
 
+      # The only step that gets the key. When the queue does not answer, `ready` is not
+      # true and everything below runs in this container as before.
+      - name: Build queue client
+        id: queue
+        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE == 'true'
+        env:
+          OKP_QUEUE_KEY: ${{ secrets.OKP_QUEUE_KEY }}
+          OKP_QUEUE_KNOWN_HOSTS: ${{ secrets.OKP_QUEUE_KNOWN_HOSTS }}
+          OKP_QUEUE_HOST: ${{ secrets.OKP_QUEUE_HOST }}
+          OKP_QUEUE_USER: ${{ secrets.OKP_QUEUE_USER }}
+        run: ./scripts/ci-rust-queue-client.sh
+
+      # The queue's machines install what the player is built with. The other checks of this
+      # job need only these.
+      - name: Install what the repository checks need
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq python3-yaml
+          export PATH="/usr/bin:$PATH"
+          ./scripts/ci-rust-requirements.sh runner
+          echo "/usr/bin" >>"$GITHUB_PATH"
+
       - name: Install Linux dependencies
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE != 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready != 'true'
         run: |
           ./scripts/ci-linux-deps.sh
           # act images may put a separate Python before the distro interpreter.
@@ -319,7 +306,7 @@ jobs:
       # An entry without "deps" in its key is older and also holds the workspace crates;
       # it serves as a fallback until main writes a smaller one on that runner.
       - name: Restore Cargo dependencies and build outputs
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE != 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready != 'true'
         id: cargo-cache
         uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -331,17 +318,17 @@ jobs:
           restore-keys: ${{ runner.os }}-ok-player-cargo-1.98.1-main-
 
       - name: Clippy
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE != 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready != 'true'
         run: ./scripts/ci-rust-check.sh clippy
 
       - name: Test
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE != 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready != 'true'
         run: ./scripts/ci-rust-check.sh tests
 
       # The same two commands on the queue's machines. Exit 75 and the word INFRASTRUCTURE
       # mean that nothing is known about the code.
       - name: Clippy and tests in the build queue
-        if: steps.source-evidence.outputs.reused != 'true' && env.RUST_QUEUE == 'true'
+        if: steps.source-evidence.outputs.reused != 'true' && steps.queue.outputs.ready == 'true'
         run: python3 -B scripts/ci-rust-queue.py
 
       # An edit run looks for this step by name in the other runs of the head: it succeeds

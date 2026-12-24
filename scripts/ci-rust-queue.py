@@ -10,7 +10,8 @@ Exit code:
       the code, so this is never green and never called a test failure
 
 The client writes to files, not to a pipe, so its exit code is its own. Both logs are
-printed in full, the failed tests once more at the end.
+printed in full, the failed tests once more at the end. Only the queue's own lines are cut
+down to numbers: they can name its machines and other projects, and this log is public.
 
 Cancelling: SIGTERM, SIGINT and SIGHUP are passed on to both clients, which get GRACE
 seconds to withdraw their tasks. If this process is killed outright, the kernel sends the
@@ -49,6 +50,12 @@ REASONS = {
     143: "the task was stopped",
     255: "the connection to the machine was lost",
 }
+# What may be shown of a line the queue's client wrote itself, and of a receipt.
+QUEUE_LINE = re.compile(r"^build-slot: .*$", re.MULTILINE)
+QUEUE_WORDS = re.compile(r"\b(?:QUEUED|PLACED|DONE|STOP)\b|\b(?:rc|exit|slot|waited|ran|queue|memory_peak|oom_kill)=[\w.]+")
+SSH_LINE = re.compile(r"^(?:ssh|kex_exchange_identification|Connection (?:to|closed|reset)|client_loop)\b.*$",
+                      re.MULTILINE)
+RECEIPT_WORDS = ("exit", "waited_s", "ran_s", "oom_kill")
 LIBC = ctypes.CDLL(None, use_errno=True)
 
 
@@ -59,22 +66,31 @@ class Cancelled(Exception):
 def client_environment():
     """Without the job's secrets, which the client would show in a process list, and
     without what only the queue may decide: its machine's settings and whether that
-    machine is disposable."""
-    return {name: value for name, value in os.environ.items()
+    machine is disposable. By itself the client prints only the end of a long log."""
+    kept = {name: value for name, value in os.environ.items()
             if not SECRET.search(name) and name not in ("CARGO_BUILD_JOBS", "RUSTUP_TOOLCHAIN", DISPOSABLE)}
+    return {**kept, "BUILD_SLOT_RAW_OUTPUT": "1"}
+
+
+def public(log):
+    """The log without what the queue says about its machines and other work."""
+    log = QUEUE_LINE.sub(lambda line: " ".join(["build-slot:", *QUEUE_WORDS.findall(line[0])]), log)
+    return SSH_LINE.sub("ssh: the connection to the queue ended", log)
 
 
 def start(task, sha, directory):
     label = f"ci-{os.environ.get('GITHUB_RUN_ID', 'manual')}-{task}"
+    # The client keeps a log of its own next to the receipt, under the same name each time.
+    (directory / task).mkdir()
     # No permanent machine of the queue has the whole list of programs, and nothing may be
     # installed there.
     command = ["build-slot", "run", "--project", "ok-player", "--label", label,
                "--needs", "disposable",
                "--source-git", ".", "--source-rev", sha,
                "--wait-minutes", str(WAIT_MINUTES), "--timeout-minutes", str(RUN_MINUTES),
-               "--receipt", str(directory / f"{task}.json"),
+               "--receipt", str(directory / task / "receipt.json"),
                "--", "bash", "scripts/ci-rust-queue-task.sh", task, DISPOSABLE]
-    with open(directory / f"{task}.log", "wb") as log:
+    with open(directory / task / "output.log", "wb") as log:
         # Its own session, so that a runner killing this process group does not take the
         # client before it can withdraw the task.
         return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
@@ -159,10 +175,12 @@ def wait(clients):
 def report(clients, directory):
     outcome, summary = {}, []
     for task, client in clients.items():
-        log = ANSI.sub("", (directory / f"{task}.log").read_text("utf-8", errors="replace"))
-        receipt = read_receipt(directory / f"{task}.json")
+        log = ANSI.sub("", (directory / task / "output.log").read_text("utf-8", errors="replace"))
+        receipt = read_receipt(directory / task / "receipt.json")
         outcome[task], reason = classify(task, client.returncode, log, receipt)
-        print(f"::group::{task}: full log\n{log.rstrip()}\nreceipt: {json.dumps(receipt)}\n"
+        numbers = {word: receipt[word] for word in RECEIPT_WORDS if word in receipt} \
+            if isinstance(receipt, dict) else None
+        print(f"::group::{task}: full log\n{public(log).rstrip()}\nreceipt: {json.dumps(numbers)}\n"
               "::endgroup::")
         if outcome[task] == "passed":
             summary.append(f"{task}: passed")

@@ -24,15 +24,8 @@ spec = importlib.util.spec_from_file_location("evidence", ROOT / "scripts/ci-hea
 evidence = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(evidence)
 
-TOKEN = re.compile(r"\s*('(?:[^']|'')*'|&&|\|\||==|!=|!|[(),]|[\w.-]+)")
-
-
-FUNCTIONS = {
-    "success": lambda: True,
-    # As in Actions: case does not matter, and an unset variable is an empty string.
-    "contains": lambda text, part: part.lower() in text.lower(),
-    "format": lambda pattern, value: pattern.replace("{0}", value),
-}
+TOKEN = re.compile(r"\s*('(?:[^']|'')*'|&&|\|\||==|!=|!|[()]|[\w.-]+)")
+FUNCTIONS = {"success": lambda: True}
 
 
 def evaluate(expression, context):
@@ -48,7 +41,7 @@ def evaluate(expression, context):
             word = {"&&": " and ", "||": " or ", "!": " not "}[word]
         elif word in ("true", "false"):
             word = str(word == "true")
-        elif word[0] not in "'(),=!" and word not in FUNCTIONS:
+        elif word[0] not in "'()=!" and word not in FUNCTIONS:
             word = repr(context.get(word, ""))
         words.append(word)
     return eval("".join(words), {"__builtins__": {}, **FUNCTIONS})  # noqa: S307 - our own workflow
@@ -109,6 +102,10 @@ class Concurrency(unittest.TestCase):
         self.assertFalse(self.cancels(push()))
 
 
+# A job that may use the queue, and whose queue answered.
+QUEUE = {"env.RUST_QUEUE": "true", "steps.queue.outputs.ready": "true"}
+
+
 class Steps(unittest.TestCase):
     def shell(self, item, context, stubs):
         """Run a step's script in a scratch tree; returns (process, GITHUB_OUTPUT text)."""
@@ -163,8 +160,7 @@ class Steps(unittest.TestCase):
         reused = pull("edited", **{"steps.source-evidence.outputs.reused": "true"})
         for item in STEPS[first:passed + 1]:
             self.assertTrue(runs_step(item, pull("opened"))
-                            or runs_step(item, pull("opened", **{"env.RUST_QUEUE": "true"})),
-                            item.get("name"))
+                            or runs_step(item, pull("opened", **QUEUE)), item.get("name"))
             self.assertFalse(runs_step(item, reused), item.get("name"))
             self.assertNotIn("continue-on-error", item)
 
@@ -192,73 +188,109 @@ class Steps(unittest.TestCase):
 
 
 class Where(unittest.TestCase):
-    """Container or build queue: the variables, the author and the steps that follow."""
+    """The container or the build queue: the event, the secret and the queue's answer."""
 
-    ON = {"vars.RUST_QUEUE_RUNNER": "queue-host", "vars.RUST_QUEUE_AUTHORS": "ann bob",
-          "vars.RUST_CHECK_RUNNER": "fast-container", "github.repository": "owner/player",
-          "github.event.pull_request.head.repo.full_name": "owner/player",
-          "github.event.pull_request.user.login": "bob"}
+    OWN = {"github.repository": "owner/player", "secrets.OKP_QUEUE_KEY": "key",
+           "github.event.pull_request.head.repo.full_name": "owner/player"}
 
-    def place(self, context):
-        """(label, whether the job takes the queue path) for an event."""
-        queue = render(JOB["env"]["RUST_QUEUE"], context)
-        self.assertIn(queue, ("true", "false"))
-        return render(JOB["runs-on"], context), queue == "true"
+    def may_use_the_queue(self, context):
+        answer = render(JOB["env"]["RUST_QUEUE"], context)
+        self.assertIn(answer, ("true", "false"))
+        return answer == "true"
 
-    def test_without_variables_nothing_changes(self):
-        off = {**self.ON, "vars.RUST_QUEUE_RUNNER": "", "vars.RUST_QUEUE_AUTHORS": ""}
-        self.assertEqual(self.place(pull("opened", **off)), ("fast-container", False))
-        self.assertEqual(self.place(pull("opened", **{**off, "vars.RUST_CHECK_RUNNER": ""})),
-                         ("ubuntu-latest", False))
-        self.assertEqual(self.place(push(**off)), ("fast-container", False))
+    def test_only_a_pull_request_from_this_repository_with_the_secret_may(self):
+        self.assertTrue(self.may_use_the_queue(pull("opened", **self.OWN)))
+        self.assertFalse(self.may_use_the_queue(push(**self.OWN)), "main writes the cache")
+        for change in ({"secrets.OKP_QUEUE_KEY": ""},
+                       {"github.event.pull_request.head.repo.full_name": "eve/player"},
+                       {"github.event.pull_request.head.repo.full_name": ""}):
+            self.assertFalse(self.may_use_the_queue(pull("opened", **{**self.OWN, **change})),
+                             change)
 
-    def test_listed_author_in_this_repository_uses_the_queue(self):
-        self.assertEqual(self.place(pull("opened", **self.ON)), ("queue-host", True))
-
-    def test_everybody_else_stays_in_the_container(self):
-        for change in ({"github.event.pull_request.head.repo.full_name": "eve/player"},
-                       {"github.event.pull_request.head.repo.full_name": ""},
-                       {"github.event.pull_request.user.login": "eve"},
-                       {"github.event.pull_request.user.login": "bo"},
-                       {"vars.RUST_QUEUE_AUTHORS": ""}):
-            self.assertEqual(self.place(pull("opened", **{**self.ON, **change})),
-                             ("fast-container", False), change)
-
-    def test_main_stays_in_the_container_that_writes_the_cache(self):
-        self.assertEqual(self.place(push(**self.ON)), ("fast-container", False))
-
-    def test_smokes_stay_in_the_container(self):
+    def test_the_job_never_leaves_its_container(self):
+        for context in (pull("opened", **self.OWN), push(**self.OWN)):
+            self.assertEqual(render(JOB["runs-on"], context), "ubuntu-latest")
         self.assertEqual(WORKFLOW["jobs"]["smokes"]["runs-on"], "ubuntu-latest")
 
-    def names(self, queue):
-        context = pull("opened", **{"env.RUST_QUEUE": queue})
-        return {item["name"] for item in STEPS if "name" in item and runs_step(item, context)}
+    def test_one_step_gets_the_secrets(self):
+        holders = [item for item in STEPS if "secrets.OKP_QUEUE" in str(item)]
+        self.assertEqual([item["name"] for item in holders], ["Build queue client"])
+        everything = (ROOT / ".forgejo/workflows/rust.yml").read_text()
+        # Its four lines, and the comparison that says whether there is a key at all.
+        self.assertEqual(everything.count("secrets.OKP_QUEUE"), 5)
+
+    def names(self, **context):
+        return {item["name"] for item in STEPS
+                if "name" in item and runs_step(item, pull("opened", **context))}
 
     def test_each_way_checks_the_source_once(self):
-        container, queue = self.names("false"), self.names("true")
-        self.assertEqual(queue - container, {"The queue runner has what this job needs",
-                                             "Clippy and tests in the build queue"})
+        container, queue = self.names(), self.names(**QUEUE)
+        self.assertEqual(queue - container, {
+            "Build queue client", "Install what the repository checks need",
+            "Clippy and tests in the build queue"})
         self.assertEqual(container - queue, {
-            "Install Rust toolchain", "Install Linux dependencies", "Clippy", "Test",
+            "Install Linux dependencies", "Clippy", "Test",
             "Restore Cargo dependencies and build outputs"})
 
-    def runner_fits(self, queue, client):
-        with tempfile.TemporaryDirectory() as home:
-            if client:
-                path = Path(home, ".local/bin/build-slot")
-                path.parent.mkdir(parents=True)
-                path.write_text("#!/bin/sh\n")
-                path.chmod(0o755)
-            return subprocess.run(
-                [shutil.which("bash"), "-e", "-c", step("This runner fits the way the job will run")["run"]],
-                env={"HOME": home, "PATH": "/nonexistent", "RUST_QUEUE": queue},
-                capture_output=True).returncode
+    def test_queue_that_does_not_answer_leaves_the_work_to_the_container(self):
+        for ready in ("", "false"):
+            names = self.names(**{**QUEUE, "steps.queue.outputs.ready": ready})
+            self.assertEqual(names - self.names(), {"Build queue client"})
+            self.assertEqual(self.names() - names, set())
 
-    def test_container_steps_never_start_on_the_queue_machine(self):
-        self.assertEqual(self.runner_fits("true", client=True), 0)
-        self.assertEqual(self.runner_fits("false", client=False), 0)
-        self.assertEqual(self.runner_fits("false", client=True), 75)
-        self.assertEqual(self.runner_fits("true", client=False), 75)
+
+class Client(unittest.TestCase):
+    """scripts/ci-rust-queue-client.sh with a stand-in for ssh."""
+
+    SECRETS = {"OKP_QUEUE_KEY": "PRIVATE-KEY", "OKP_QUEUE_KNOWN_HOSTS": "queue.internal ssh-ed25519 A",
+               "OKP_QUEUE_HOST": "queue.internal", "OKP_QUEUE_USER": "somebody"}
+
+    def connect(self, ssh, **changes):
+        """(what the script printed, its outputs, its home)."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        home = Path(directory.name)
+        tools = home / "tools"
+        tools.mkdir()
+        if ssh is not None:
+            (tools / "ssh").write_text(f'#!/bin/sh\necho "$*" >"{home}/asked"\n{ssh}\n')
+            (tools / "ssh").chmod(0o755)
+        for name in ("mkdir", "cat", "chmod", "head", "timeout"):
+            (tools / name).symlink_to(shutil.which(name))
+        files = {name: str(home / name) for name in ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH")}
+        result = subprocess.run(
+            [shutil.which("bash"), ROOT / "scripts/ci-rust-queue-client.sh"], text=True,
+            capture_output=True, env={"HOME": str(home), "PATH": str(tools), **files,
+                                      **self.SECRETS, **changes})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        printed = result.stdout + result.stderr
+        for secret in ("PRIVATE-KEY", "queue.internal", "somebody"):
+            self.assertNotIn(secret, printed)
+        return printed, Path(files["GITHUB_OUTPUT"]).read_text(), home
+
+    def test_answer_gives_the_job_a_client_and_its_settings(self):
+        printed, outputs, home = self.connect("echo '#!/usr/bin/env python3'")
+        self.assertEqual(outputs, "ready=true\n", printed)
+        client = home / ".local/bin/build-slot"
+        self.assertEqual(client.read_text(), "#!/usr/bin/env python3\n")
+        self.assertTrue(os.access(client, os.X_OK))
+        self.assertIn("okp-queue fetch-client", (home / "asked").read_text())
+        self.assertIn(str(client.parent), (home / "GITHUB_PATH").read_text())
+        self.assertIn(f"BUILD_SLOT_CONFIG_DIR={home}/.config/build-slot",
+                      (home / "GITHUB_ENV").read_text())
+        self.assertEqual((home / ".ssh/okp-queue").stat().st_mode & 0o777, 0o600)
+        self.assertIn("StrictHostKeyChecking yes", (home / ".ssh/config").read_text())
+        for name in ("GITHUB_ENV", "GITHUB_PATH"):
+            self.assertNotIn("PRIVATE-KEY", (home / name).read_text())
+
+    def test_every_other_answer_is_a_warning_and_not_an_error(self):
+        lost = "echo 'ssh: connect to host queue.internal port 22: refused' >&2; exit 255"
+        for ssh, changes in ((lost, {}), ("echo refused", {}), ("true", {}), (None, {}),
+                             ("echo '#!/bin/sh'", {"OKP_QUEUE_USER": ""}),
+                             ("echo '#!/bin/sh'", {"OKP_QUEUE_HOST": ""})):
+            printed, outputs, _ = self.connect(ssh, **changes)
+            self.assertEqual(outputs, "ready=false\n", (ssh, changes))
+            self.assertIn("::warning::The build queue is not available", printed)
 
 
 if __name__ == "__main__":
