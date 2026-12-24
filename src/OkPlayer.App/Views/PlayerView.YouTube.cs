@@ -46,7 +46,11 @@ public sealed partial class PlayerView
     }
 
     /// <summary>The main window closes, and this one must not outlive it.</summary>
-    internal void CloseYouTubeWindow() => _youTubeWindow?.Close();
+    internal void CloseYouTubeWindow()
+    {
+        _youTubeWindow?.Close();
+        YouTubeSignIn.Shutdown(); // no yt-dlp outlives the player with the sign-in
+    }
 
     /// <summary>How long closing the player may wait for the mark of the video in the YouTube lists.</summary>
     private static readonly TimeSpan YouTubeWatchLimit = TimeSpan.FromSeconds(1);
@@ -111,7 +115,8 @@ public sealed partial class PlayerView
             YouTubeVideo video = await Task.Run(() =>
             {
                 _youTubeTools.Check(); // for a player that stays open for days; this lookup does not wait for it
-                return _youTubeResolver.ResolveAsync(link, open.Token);
+                // Asked again at every step: a private session that begins meanwhile never uses the YouTube sign-in.
+                return _youTubeResolver.ResolveAsync(link, () => _history.Private, open.Token);
             }, open.Token);
             if (!IsCurrentOpen(open) || Video.Engine is not { } engine)
                 return;
@@ -131,6 +136,8 @@ public sealed partial class PlayerView
                 return;
             if (_youTubePlaylists.NextStart(_playlist, link.WatchUrl, ex.Kind) is { } next)
                 OpenFromPlaylist(next, _resume.Exact);
+            else if (ex.Offer == YouTubeSignInOffer.Offered)
+                await OfferYouTubeSignInAsync(ex, link);
             else
                 await FailYouTubeOpenAsync(ex.Title, ex.Message);
         }

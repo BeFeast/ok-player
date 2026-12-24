@@ -50,6 +50,7 @@ public sealed partial class SettingsWindow : Window
         App.Settings.Changed += ApplyTheme;
         App.MpvVersionChanged += OnMpvVersionChanged;
         App.Updates.Changed += OnUpdatesChanged; // a background check finishing while About is open refreshes the card
+        InitYouTubeAccount();
         if (Content is FrameworkElement rootEl)
             rootEl.ActualThemeChanged += OnActualThemeChanged;
         Closed += (_, _) =>

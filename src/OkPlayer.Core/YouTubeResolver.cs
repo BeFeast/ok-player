@@ -15,7 +15,35 @@ namespace OkPlayer.Core;
 public sealed record ToolOutput(int ExitCode, string StandardOutput, string StandardError);
 
 /// <summary>A yt-dlp and the Deno it is given, if there is one.</summary>
-internal sealed record YouTubeToolset(string YtDlp, string? Deno);
+/// <param name="Own">The player's own copy: the one it keeps up to date, or the one installed with it. Only such a
+/// copy is ever given the YouTube sign-in; one found on PATH or put into the tools folder is not.</param>
+/// <param name="OwnDeno">The Deno that is the player's own in the same sense, or null. A lookup with the sign-in
+/// runs no other.</param>
+internal sealed record YouTubeToolset(string YtDlp, string? Deno, bool Own = false, string? OwnDeno = null);
+
+/// <summary>Which videos may be opened with the YouTube sign-in. A video that came in by an address that may not
+/// (<see cref="YouTubeLink.AccountVideo"/>) stays without it for as long as the player runs, also when a playlist
+/// file, the queue or a repeated open name it by its ordinary address later. Safe from any thread.</summary>
+public sealed class YouTubeAccountVideos
+{
+    private readonly HashSet<string> _withheld = new(StringComparer.Ordinal);
+
+    /// <summary>Take note of a link as it came in. Returns the same link.</summary>
+    public YouTubeLink Seen(YouTubeLink link)
+    {
+        if (!link.AccountVideo)
+            lock (_withheld)
+                _withheld.Add(link.VideoId);
+        return link;
+    }
+
+    public bool Allows(YouTubeLink link)
+    {
+        Seen(link);
+        lock (_withheld)
+            return link.AccountVideo && !_withheld.Contains(link.VideoId);
+    }
+}
 
 /// <summary>Turns a YouTube link into a playable <see cref="YouTubeVideo"/> with yt-dlp.</summary>
 public sealed class YouTubeResolver
@@ -32,46 +60,88 @@ public sealed class YouTubeResolver
 
     private readonly Func<IReadOnlyList<YouTubeToolset>> _findTools; // the best first
     private readonly Action? _refused;
+    private readonly IYouTubeSignIn? _signIn;
     private readonly ToolRunner _run;
     private readonly TimeSpan _timeout;
 
     /// <param name="updated">The copies the player keeps up to date. They come before the bundled ones.</param>
-    public YouTubeResolver(YouTubeTools updated) : this(
+    /// <param name="signIn">The sign-in made in the player's own window, for the videos YouTube plays only with
+    /// one. Null when the player has no such window.</param>
+    public YouTubeResolver(YouTubeTools updated, IYouTubeSignIn? signIn = null) : this(
         () => Installed(updated), BoundedProcess.RunAsync, DefaultTimeout,
-        () => updated.Check(refused: true)) { }
+        () => updated.Check(refused: true), signIn) { }
 
     internal YouTubeResolver(Func<string?> findTool, Func<string?> findRuntime, ToolRunner run, TimeSpan timeout)
         : this(() => Toolsets(null, findTool(), findRuntime()), run, timeout) { }
 
     /// <param name="refused">Called when YouTube refuses a lookup, which may mean that yt-dlp is out of date.</param>
     internal YouTubeResolver(
-        Func<IReadOnlyList<YouTubeToolset>> findTools, ToolRunner run, TimeSpan timeout, Action? refused = null)
+        Func<IReadOnlyList<YouTubeToolset>> findTools, ToolRunner run, TimeSpan timeout, Action? refused = null,
+        IYouTubeSignIn? signIn = null)
     {
         _findTools = findTools;
         _run = run;
         _timeout = timeout;
         _refused = refused;
+        _signIn = signIn;
     }
 
     /// <summary>The programs on this computer, the best first. Looking for them touches the disk.</summary>
     internal static IReadOnlyList<YouTubeToolset> Installed(YouTubeTools updated) =>
-        Toolsets(updated.Paths(), Find("yt-dlp.exe"), Find("deno.exe"));
+        Toolsets(updated.Paths(), Find("yt-dlp.exe"), Find("deno.exe"), AppContext.BaseDirectory);
 
     /// <summary>What to run, the best first: the updated copies, then what is installed. A Deno of one kind is used
     /// with a yt-dlp of the other when its own is missing.</summary>
-    internal static IReadOnlyList<YouTubeToolset> Toolsets(YouTubeToolPaths? updated, string? tool, string? runtime)
+    /// <param name="appFolder">Where the player is installed. A yt-dlp found there came with it.</param>
+    internal static IReadOnlyList<YouTubeToolset> Toolsets(
+        YouTubeToolPaths? updated, string? tool, string? runtime, string? appFolder = null)
     {
         var sets = new List<YouTubeToolset>();
         if (updated?.YtDlp is { } own)
-            sets.Add(new YouTubeToolset(own, updated.Deno ?? runtime));
+            sets.Add(new YouTubeToolset(own, updated.Deno ?? runtime, Own: true, OwnDeno: OwnDeno()));
         if (tool is not null)
-            sets.Add(new YouTubeToolset(tool, runtime ?? updated?.Deno));
+            sets.Add(new YouTubeToolset(tool, runtime ?? updated?.Deno, Own: IsIn(appFolder, tool), OwnDeno: OwnDeno()));
         return sets;
+
+        string? OwnDeno() => updated?.Deno ?? (runtime is not null && IsIn(appFolder, runtime) ? runtime : null);
+    }
+
+    private static bool IsIn(string? folder, string file)
+    {
+        if (string.IsNullOrEmpty(folder) || !Path.IsPathFullyQualified(folder) || !Path.IsPathFullyQualified(file))
+            return false;
+        string home = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        return string.Equals(Path.GetDirectoryName(Path.GetFullPath(file)), home, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <exception cref="YouTubeResolveException">The video cannot be opened; the message is for the user.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellation"/> was cancelled.</exception>
-    public async Task<YouTubeVideo> ResolveAsync(YouTubeLink link, CancellationToken cancellation = default)
+    /// <remarks>Never uses the sign-in.</remarks>
+    public Task<YouTubeVideo> ResolveAsync(YouTubeLink link, CancellationToken cancellation = default) =>
+        OpenAsync(link, null, cancellation);
+
+    /// <summary>As above, and when YouTube plays the video only for a signed-in account, with the sign-in made in
+    /// the player's own window. As everywhere else (<c>okp_core::youtube_access</c>), every open first goes
+    /// without it, and a private session never reads it.</summary>
+    /// <exception cref="YouTubeResolveException">The video cannot be opened; <see
+    /// cref="YouTubeResolveException.Offer"/> says whether signing in may help.</exception>
+    /// <param name="privateSession">Asked again at every step: a private session that begins during the lookup
+    /// counts from that moment.</param>
+    public Task<YouTubeVideo> ResolveAsync(
+        YouTubeLink link, Func<bool> privateSession, CancellationToken cancellation = default) =>
+        OpenAsync(
+            link, _signIn is null ? null : new Access(_signIn, privateSession, AccountVideos.Allows(link)), cancellation);
+
+    public Task<YouTubeVideo> ResolveAsync(YouTubeLink link, bool privateSession, CancellationToken cancellation = default) =>
+        ResolveAsync(link, () => privateSession, cancellation);
+
+    /// <summary>The videos that stay without the sign-in. Whatever turns an address into a link tells it.</summary>
+    public YouTubeAccountVideos AccountVideos { get; } = new();
+
+    /// <param name="Eligible">The address may be opened with the sign-in at all.</param>
+    private sealed record Access(IYouTubeSignIn SignIn, Func<bool> Private, bool Eligible);
+
+    private async Task<YouTubeVideo> OpenAsync(YouTubeLink link, Access? access, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         IReadOnlyList<YouTubeToolset> tools = _findTools();
@@ -79,7 +149,7 @@ public sealed class YouTubeResolver
         {
             try
             {
-                return await ResolveWithAsync(tools[next], link, cancellation).ConfigureAwait(false);
+                return await ResolveWithAsync(tools[next], link, access, cancellation).ConfigureAwait(false);
             }
             catch (ToolDidNotRunException) when (next + 1 < tools.Count) { /* the next copy may */ }
             catch (ToolDidNotRunException ex)
@@ -96,22 +166,118 @@ public sealed class YouTubeResolver
         public YouTubeResolveException Error { get; } = error;
     }
 
+    private static bool AsksForSignIn(YouTubeErrorKind kind) =>
+        kind is YouTubeErrorKind.BotCheck or YouTubeErrorKind.SignInRequired;
+
+    // The chain of okp-core: yt-dlp as it is, then the player clients that need no sign-in, then the sign-in.
+    // A video that asks for an account outright skips the other clients.
     private async Task<YouTubeVideo> ResolveWithAsync(
-        YouTubeToolset tools, YouTubeLink link, CancellationToken cancellation)
+        YouTubeToolset tools, YouTubeLink link, Access? access, CancellationToken cancellation)
     {
-        var (tool, runtime) = tools;
+        var (tool, runtime, _, _) = tools;
+        YouTubeResolveException refusal;
         try
         {
             return await ResolveOnceAsync(tool, Arguments(link, runtime), runtime is not null, link, cancellation).ConfigureAwait(false);
         }
-        catch (YouTubeResolveException ex) when (ex.Kind == YouTubeErrorKind.BotCheck)
+        catch (YouTubeResolveException ex) when (AsksForSignIn(ex.Kind))
+        {
+            refusal = ex;
+        }
+        if (refusal.Kind == YouTubeErrorKind.BotCheck)
         {
             _refused?.Invoke();
-            return await ResolveOnceAsync(
-                tool, Arguments(link, runtime, "--extractor-args", "youtube:player_client=" + FallbackClients),
-                runtime is not null, link, cancellation)
-                .ConfigureAwait(false);
+            try
+            {
+                return await ResolveOnceAsync(
+                    tool, Arguments(link, runtime, "--extractor-args", "youtube:player_client=" + FallbackClients),
+                    runtime is not null, link, cancellation)
+                    .ConfigureAwait(false);
+            }
+            catch (YouTubeResolveException ex) when (AsksForSignIn(ex.Kind))
+            {
+                refusal = ex;
+            }
         }
+        return await ResolveSignedInAsync(tools, link, refusal.Kind, access, cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>The last step: the same lookup with the viewer's YouTube sign-in, when there is one and it may be
+    /// used. Otherwise the refusal, with what it offers.</summary>
+    private async Task<YouTubeVideo> ResolveSignedInAsync(
+        YouTubeToolset tools, YouTubeLink link, YouTubeErrorKind refusal, Access? access, CancellationToken cancellation)
+    {
+        YouTubeSignInOffer Offer(bool used) => YouTubeCookies.Offer(
+            canSignIn: access is not null, privateSession: access?.Private() ?? false,
+            ownTool: tools.Own && (access?.Eligible ?? false), usedSignIn: used);
+
+        // A private session does not even look whether there is a sign-in.
+        if (access is null || access.Private() || !tools.Own || !access.Eligible)
+            throw new YouTubeResolveException(refusal, Offer(used: false));
+        using YouTubeSignInRun? run = access.SignIn.Begin();
+        if (run is null)
+            throw new YouTubeResolveException(refusal, Offer(used: false));
+
+        YouTubeCookieFile file;
+        try
+        {
+            file = YouTubeCookieFile.Write(access.SignIn.CookieFolder, run.Cookies);
+        }
+        catch (IOException)
+        {
+            throw new YouTubeResolveException(YouTubeErrorKind.Failed);
+        }
+        using (file) // gone however the run ends: an answer, a refusal, a crash of yt-dlp, a deadline, a cancellation
+        {
+            bool ended = false; // yt-dlp ended by itself, so the file is whole
+            // A sign-out, a private session that begins, or the player closing stops this run and no other.
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, run.Stopped);
+            try
+            {
+                if (access.Private() || !run.Allowed)
+                    throw new OperationCanceledException(run.Stopped);
+                // Like every signed-in lookup of the core, this one leaves nothing in yt-dlp's cache. The Deno is the
+                // player's own or none: a program from PATH never runs beside the cookies.
+                YouTubeVideo video = await ResolveOnceAsync(
+                    tools.YtDlp, Arguments(link, tools.OwnDeno, "--no-cache-dir", "--cookies", file.Path),
+                    tools.OwnDeno is not null, link, stop.Token).ConfigureAwait(false);
+                ended = true;
+                if (access.Private() || !run.Allowed)
+                    throw new OperationCanceledException(run.Stopped); // withdrawn meanwhile: nothing of it is used
+                return video;
+            }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+            {
+                // The sign-in was withdrawn, not the open: say why the video does not play.
+                throw new YouTubeResolveException(
+                    refusal, access.Private() ? YouTubeSignInOffer.PrivateSession : YouTubeSignInOffer.Unavailable);
+            }
+            catch (YouTubeResolveException ex) when (ex.Kind is not (YouTubeErrorKind.TimedOut or YouTubeErrorKind.BadMetadata))
+            {
+                ended = true;
+                throw AsksForSignIn(ex.Kind) ? new YouTubeResolveException(ex.Kind, Offer(used: true)) : ex;
+            }
+            catch (ToolDidNotRunException ex)
+            {
+                throw ex.Error; // the default lookup ran with this copy, so there is no other to try
+            }
+            finally
+            {
+                if (ended && !access.Private())
+                    KeepRotated(run, file);
+            }
+        }
+    }
+
+    private static void KeepRotated(YouTubeSignInRun run, YouTubeCookieFile file)
+    {
+        try
+        {
+            IReadOnlyList<YouTubeCookie> changed = YouTubeCookies.Rotated(run.Cookies, file.ReadBack());
+            if (changed.Count > 0)
+                run.Rotated(changed); // dropped there unless the same sign-in is still the saved one
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the saved sign-in stays as it was */ }
     }
 
     private async Task<YouTubeVideo> ResolveOnceAsync(
@@ -148,7 +314,8 @@ public sealed class YouTubeResolver
     /// own tools folder, so the Deno found there is named.</summary>
     private static IReadOnlyList<string> Arguments(YouTubeLink link, string? runtime, params string[] extra) => new List<string>
     {
-        "--ignore-config", "--no-playlist", "--no-warnings", "--skip-download", "--dump-single-json",
+        // No plugins either: one would run in the same process as the viewer's cookies (as okp-core does).
+        "--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-warnings", "--skip-download", "--dump-single-json",
         "--socket-timeout", "15",
         "--format", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best",
     }.Concat(runtime is null ? Array.Empty<string>() : new[] { "--js-runtimes", "deno:" + runtime })
@@ -237,6 +404,7 @@ internal static class BoundedProcess
         };
         foreach (string variable in new[] { "TEMP", "TMP", "TMPDIR" })
             start.Environment[variable] = temp;
+        start.Environment["YTDLP_NO_PLUGINS"] = "1"; // yt-dlp loads no plugin, whatever its arguments say
         foreach (string argument in arguments)
             start.ArgumentList.Add(argument); // never a command line built by hand
 

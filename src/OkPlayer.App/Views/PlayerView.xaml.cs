@@ -140,7 +140,7 @@ public sealed partial class PlayerView : UserControl
 
     public PlayerView()
     {
-        _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools);
+        _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools, YouTubeSignIn.Account);
         _youTubePlaylists = new OkPlayer.Core.YouTubePlaylistOpener(_youTubeTools);
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
@@ -1656,6 +1656,7 @@ public sealed partial class PlayerView : UserControl
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);
+        YouTubeSignInPrivateChanged();
         PlaylistsPrivateChanged();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
@@ -2632,6 +2633,7 @@ public sealed partial class PlayerView : UserControl
         }
         if (!_keepPage)
             Choose();
+        RememberYouTubeAddress(youTube, pathOrUrl);
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
@@ -2948,7 +2950,9 @@ public sealed partial class PlayerView : UserControl
                 var v = new System.Collections.Generic.List<string>();
                 foreach (var entry in entries)
                     if (OkPlayer.Core.YouTubeLink.Classify(entry, out var video) == OkPlayer.Core.YouTubeLinkKind.Video)
-                        v.Add(video!.WatchUrl); // the address OpenMedia plays, so the playlist cursor matches it
+                        // The address OpenMedia plays, so the playlist cursor matches it. The resolver is told how
+                        // the file named the video: that decides whether the YouTube sign-in may open it.
+                        v.Add(_youTubeResolver.AccountVideos.Seen(video!).WatchUrl);
                     else if (entry.Contains("://") ? !IsYouTube(entry) : System.IO.File.Exists(entry))
                         v.Add(entry);
                 return v;
