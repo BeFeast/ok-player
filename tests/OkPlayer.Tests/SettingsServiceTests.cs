@@ -142,6 +142,52 @@ public class SettingsServiceTests : IDisposable
             Assert.Equal(("Dark", 77, "play-pause=P", 9), (now.Theme, now.DefaultVolume, now.Keybindings, now.SkipStep));
     }
 
+    [Fact]
+    public void AChoicePutBackToItsDefaultWhileTheFileIsInUse_IsStillAChoice()
+    {
+        var saved = New();
+        saved.Current.HistoryRetentionDays = 7;
+        saved.Current.Palette = "Scope";
+        saved.Current.SkipStep = 9;
+        Assert.True(saved.Save());
+
+        SettingsService service;
+        using (new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            service = New();
+            service.Current.HistoryRetentionDays = 30;
+            service.Current.Palette = "Riviera";
+            Assert.False(service.Save());
+            Assert.Equal(0, service.SavedRetentionDays); // nothing may be deleted for a choice that is not saved
+            service.Current.HistoryRetentionDays = 0;
+            service.Current.Palette = null;
+            Assert.False(service.Save());
+        }
+        Assert.True(service.Save());
+
+        foreach (AppSettings now in new[] { service.Current, New().Current })
+            Assert.Equal((0, (string?)null, 9), (now.HistoryRetentionDays, now.Palette, now.SkipStep));
+    }
+
+    [Fact]
+    public void ARetentionThatCannotBeSaved_IsNotTheSavedOne()
+    {
+        var service = New();
+        service.Current.HistoryRetentionDays = 30;
+        Assert.True(service.Save());
+        string staged = OkPlayer.Core.ViewerFile.Staged(_path);
+        Directory.CreateDirectory(staged); // the place it writes to first is taken
+        try
+        {
+            service.Current.HistoryRetentionDays = 7;
+            Assert.False(service.Save());
+            Assert.Equal(30, service.SavedRetentionDays);
+        }
+        finally { Directory.Delete(staged); }
+        Assert.True(service.Save());
+        Assert.Equal((7, 7), (service.SavedRetentionDays, New().SavedRetentionDays));
+    }
+
     [Theory]
     [InlineData("{ this is not valid json ")]
     [InlineData("""{ "version": 99, "appearance": { "theme": "Dark" } }""")] // a later version of the player

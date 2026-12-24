@@ -47,7 +47,7 @@ public sealed partial class PlayerView
         new JellyfinSessionFile(AppFolder(Environment.SpecialFolder.LocalApplicationData)),
         () => _history.Private, Log.Step,
         new JellyfinHistoryPlace( // next to history.json
-            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.Current.HistoryRetentionDays));
+            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays));
 
     private static string AppFolder(Environment.SpecialFolder folder) =>
         Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");

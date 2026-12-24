@@ -139,7 +139,7 @@ public partial class App : Application
         // apply engine-init settings before the video panel is created
         OkPlayer.Render.MpvVideoPanel.HardwareDecoding = Settings.Current.HardwareDecoding;
         Log.Step($"settings: hwdec={Settings.Current.HardwareDecoding}, theme={Settings.Current.Theme}");
-        History.PruneOlderThan(Settings.Current.HistoryRetentionDays); // honour the retention window on launch
+        History.PruneOlderThan(Settings.SavedRetentionDays); // honour the retention window on launch
         // Fill the palette brushes and resolve the accent (app palette or the live Windows system accent) before first render.
         AccentManager.Initialize();
         Settings.Changed += AccentManager.Apply; // re-apply when the accent source is toggled in Settings

@@ -280,7 +280,7 @@ public sealed partial class HistoryView : UserControl
 
     private void RefreshFooter(bool isPrivate)
     {
-        string kept = HistoryFormat.RetentionLabel(App.Settings.Current.HistoryRetentionDays);
+        string kept = HistoryFormat.RetentionLabel(App.Settings.SavedRetentionDays);
         RetentionText.Text = kept;
         EndCapText.Text = $"End of history · {kept}";
         FooterPill.Text = HistoryFormat.RecordingLabel(isPrivate);
