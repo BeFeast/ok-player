@@ -491,6 +491,44 @@ mod tests {
     }
 
     #[test]
+    fn a_forgotten_film_takes_its_place_and_its_queue_with_it() {
+        type Forget = fn(&mut PlayerState, &PlaylistItem);
+        let ways: [Forget; 2] = [
+            |state, film| assert!(forget_history_source(state, film).unwrap()),
+            |state, _| assert_eq!(clear_history_state(state).unwrap(), 1),
+        ];
+        for forget in ways {
+            let root = tempfile::tempdir().expect("temporary history directory");
+            let path = root.path().join("film.mkv");
+            let film = PlaylistItem::Local(path.clone());
+            let mut state = PlayerState {
+                history: seeded_store(root.path().join("history.json"), &film),
+                url_posters: Some(okp_session::url_poster::SessionUrlPosters::new(Some(
+                    root.path().to_owned(),
+                ))),
+                current_file: Some(path),
+                pending_resume: Some(PendingResume {
+                    source_generation: 0,
+                    target: launch_args::ResumeTarget {
+                        seconds: 30.0,
+                        origin: launch_args::ResumeOrigin::Remembered,
+                    },
+                }),
+                pending_preferences: Some((film.clone(), history::PlaybackPreferences::default())),
+                playlist: test_playlist(vec![film.clone()], Some(&film), false),
+                ..PlayerState::default()
+            };
+            assert!(!state.playlist.is_kept_from_next_start());
+
+            forget(&mut state, &film);
+
+            assert_eq!(state.pending_resume, None);
+            assert_eq!(state.pending_preferences, None);
+            assert!(state.playlist.is_kept_from_next_start());
+        }
+    }
+
+    #[test]
     fn automatic_playlist_loads_preserve_removal_guard_for_local_and_url() {
         let root = tempfile::tempdir().expect("temporary history directory");
         let local = root.path().join("movie.mp4");
