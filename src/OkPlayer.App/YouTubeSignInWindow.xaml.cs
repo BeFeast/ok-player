@@ -324,6 +324,12 @@ public sealed partial class YouTubeSignInWindow : Window
     {
         uint dpi = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
         double scale = dpi > 0 ? dpi / 96.0 : 1;
-        AppWindow.Resize(new Windows.Graphics.SizeInt32((int)Math.Round(560 * scale), (int)Math.Round(780 * scale)));
+        var work = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
+            AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Nearest).WorkArea;
+        int width = Math.Min((int)Math.Round(560 * scale), work.Width), height = Math.Min((int)Math.Round(780 * scale), work.Height);
+        // Windows chooses the place without knowing the size: the end of the sign-in page must not be below the screen.
+        AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(
+            Math.Clamp(AppWindow.Position.X, work.X, work.X + work.Width - width),
+            Math.Clamp(AppWindow.Position.Y, work.Y, work.Y + work.Height - height), width, height));
     }
 }

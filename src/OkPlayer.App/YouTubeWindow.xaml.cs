@@ -188,6 +188,18 @@ public sealed partial class YouTubeWindow : Window
         MoreButton.Visibility = Show(placeholder is null && (_browser.CanShowMore || _browser.CanLoadMore));
     }
 
+    private readonly Windows.UI.ViewManagement.UISettings _ui = new();
+
+    private void OnHeaderSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        bool own = YouTubeText.TitleNeedsARow(Header.ActualWidth, HeaderControls.ActualWidth, _ui.TextScaleFactor);
+        Grid.SetRow(HeaderControls, own ? 1 : 0);
+        Grid.SetColumn(HeaderControls, own ? 0 : 1);
+        Grid.SetColumnSpan(HeaderControls, own ? 2 : 1);
+        Grid.SetColumnSpan(PageTitle, own ? 2 : 1);
+        Header.RowSpacing = own ? 8 : 0;
+    }
+
     private void SyncFilters()
     {
         bool ready = _browser.Page is not null;

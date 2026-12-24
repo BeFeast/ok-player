@@ -11,7 +11,7 @@
         </Grid>
 
         <!-- with large text it scrolls, so that the page below keeps most of the window -->
-        <ScrollViewer x:Name="About" Grid.Row="1" Margin="24,0,8,10" MaxHeight="152" UseSystemFocusVisuals="True"
+        <ScrollViewer x:Name="About" Grid.Row="1" Margin="24,0,8,10" MaxHeight="186" UseSystemFocusVisuals="True"
                       AutomationProperties.Name="About this sign-in">
             <TextBlock Margin="0,0,16,0" TextWrapping="Wrap" FontSize="12.5" SizeChanged="OnAboutSizeChanged"
                        Foreground="{ThemeResource OkTextSecondaryBrush}"
