@@ -129,10 +129,11 @@ jobs:
       # idle-window launch below does not exercise. So run it and require it to
       # identify itself. libmpv-2.dll needs no equivalent step: the launch below
       # fails without a working engine.
-      - name: Assert the bundled ffmpeg runs
+      - name: Assert the bundled ffmpeg is the pinned build and runs
         shell: pwsh
         run: |
           $ffmpeg = Join-Path $env:LOCALAPPDATA 'OkPlayer\current\ffmpeg.exe'
+          ./scripts/fetch-ffmpeg.ps1 -Verify $ffmpeg
           $ErrorActionPreference = 'Continue'
           $output = (& $ffmpeg -hide_banner -version 2>&1 |
             ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
