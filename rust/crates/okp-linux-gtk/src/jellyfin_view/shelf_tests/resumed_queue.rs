@@ -1033,3 +1033,27 @@ fn a_place_that_was_only_sought_in_a_private_session_is_not_kept() {
         assert_eq!(player.library.viewing.followed(), None);
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_opens_while_the_history_is_cleared_starts_over_and_is_kept() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        server.host.slow.store(true, Ordering::SeqCst);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        crate::playback::clear_history_state(&mut player.state.borrow_mut()).unwrap();
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.settle();
+        player.until("the film plays from its start", || {
+            player.playback().time_pos.is_some_and(|time| time < 30.0)
+        });
+        player.poll_at(4.0);
+        assert!(player.library.viewing.followed().is_some());
+        player.library.follow_playback(None, None, false);
+        player.settle();
+        player.continues(&[(FILM, 4)]);
+    });
+}

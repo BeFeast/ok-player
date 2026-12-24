@@ -111,3 +111,29 @@ fn a_clearing_takes_every_account_and_no_client_writes_back() {
     assert!(clear(false));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "history.json");
 }
+
+#[test]
+fn a_film_that_was_being_opened_at_the_clearing_is_kept_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, scope(&dir, false));
+    request(&mut client, json!({"action":"history"}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    // The shell has not started it yet, so it names no open film.
+    let event = json!({"event":"cleared","directory":dir.path(),"streams":[],"signed_in":true});
+    assert!(film_event(event.to_string().as_bytes()));
+    request(&mut client, json!({"action":"clearviewing"}));
+    film_begins(play["stream"].as_str().unwrap());
+    let kept = request(&mut client, observe(&play["stream"], 4.0, false));
+    assert_eq!(kept["saved"], true, "{kept}");
+    let file = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+    let book: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+    assert_eq!(book["marks"][0]["position"], 4.0);
+}

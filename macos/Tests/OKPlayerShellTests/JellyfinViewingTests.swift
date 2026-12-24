@@ -807,6 +807,23 @@ extension JellyfinViewingTests {
         XCTAssertEqual(samples, [60])
     }
 
+    func testAFilmThatOpensWhileTheHistoryIsClearedStartsOver() throws {
+        let title = movie()
+        var opened: ((JellyfinReply) -> Void)?
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history", "clearviewing": reply(JellyfinReply(items: [title]))
+            case "play": opened = reply
+            default: break
+            }
+        }
+        var starts: [Double] = []
+        library.resumeViewing(title) { _, start in starts.append(start) }
+        library.clearViewingHistory()
+        try XCTUnwrap(opened)(JellyfinReply(stream: "okpjellyfin://key/Jellyfin.mkv", canResume: true, resumeAt: 3160))
+        XCTAssertEqual(starts, [0])
+    }
+
     func testClearingTellsTheCoreOfTheOpenFilmAtOnceAndOnlyAPlayingOneBegins() {
         let library = session { request, reply in
             if ["history", "observe", "clearviewing"].contains(request["action"] as? String) { reply(JellyfinReply()) }

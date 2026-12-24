@@ -1614,7 +1614,7 @@ impl LibrarySurface {
     /// Jellyfin. `films` are open or set aside. Returns whether the places could be removed.
     /// Takes no borrow of the player state.
     pub(crate) fn clear_viewing(&self, films: &[String]) -> bool {
-        self.viewing.forget();
+        self.viewing.places_cleared();
         let signed_in = self.model.borrow().user.is_some();
         let films: Vec<_> = films.iter().map(String::as_str).collect();
         let directory = self.viewing_directory.borrow().clone();
@@ -3135,6 +3135,7 @@ impl LibrarySurface {
             request["edition"] = edition.into();
         }
         self.show_toast("Opening…");
+        let clearings = self.viewing.clearings();
         self.send(request, move |me, reply| {
             if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
                 return;
@@ -3158,6 +3159,13 @@ impl LibrarySurface {
                 return;
             }
             let private = me.state.borrow().private_session;
+            // A place that was cleared while the server answered is gone.
+            let start = match start {
+                VideoStart::Resume(_) if me.viewing.clearings() != clearings => {
+                    VideoStart::Beginning
+                }
+                start => start,
+            };
             let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
             match reply["stream"].as_str() {
                 Some(stream) => {

@@ -35,6 +35,7 @@ public sealed partial class JellyfinService
     private bool _checking;         // a checkpoint is on its way
     private long _checkedAt;
     private bool _unsaved;          // the last place of this film could not be saved, and that was said
+    private int _clearings;         // how often the viewer deleted the places
     private int _viewingEpoch;      // what was observed in an earlier one is not sent any more
     private bool _changingConsent;
     private bool _policyDue;
@@ -173,6 +174,7 @@ public sealed partial class JellyfinService
     /// <param name="films">The locations that are loaded or parked. They go on, and are not kept.</param>
     public async Task ClearViewingAsync(params string[] films)
     {
+        _clearings++;
         ForgetViewing();
         if (!Tell(JellyfinRequests.PlacesCleared(history?.Directory, films, User is not null)))
             log("jellyfin: not every place was deleted");

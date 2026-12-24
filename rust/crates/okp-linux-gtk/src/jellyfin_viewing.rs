@@ -230,6 +230,7 @@ pub(crate) struct Viewing {
     tracking: RefCell<Option<Tracking>>,
     /// Bumps when what was observed but not yet sent must be dropped.
     epoch: Cell<u64>,
+    clearings: Cell<u64>,
     private: Cell<bool>,
     /// The core does not follow this one. Asking again would only fail again.
     refused: RefCell<Option<String>>,
@@ -244,6 +245,7 @@ impl Viewing {
             queue,
             tracking: RefCell::default(),
             epoch: Cell::new(0),
+            clearings: Cell::new(0),
             private: Cell::new(false),
             refused: RefCell::default(),
             notice: RefCell::default(),
@@ -260,6 +262,16 @@ impl Viewing {
     /// Runs once the last place in a film that stopped is saved.
     pub(crate) fn set_on_stopped(&self, handler: Rc<dyn Fn()>) {
         *self.on_stopped.borrow_mut() = Some(handler);
+    }
+
+    /// Changes when the viewer clears the places. What was asked for before starts over.
+    pub(crate) fn clearings(&self) -> u64 {
+        self.clearings.get()
+    }
+
+    pub(crate) fn places_cleared(&self) {
+        self.clearings.set(self.clearings.get() + 1);
+        self.forget();
     }
 
     pub(crate) fn follows(&self, stream: &str) -> bool {

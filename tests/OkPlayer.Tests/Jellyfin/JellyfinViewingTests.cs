@@ -285,6 +285,25 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     [Fact]
+    public async Task A_film_that_opens_while_the_places_are_cleared_starts_over()
+    {
+        await _app.SignInAsync();
+        using var release = new ManualResetEventSlim();
+        Core["play"] = _ =>
+        {
+            release.Wait(Soon);
+            return $$"""{"stream":"{{Film.Stream}}","resumeAt":2400}""";
+        };
+        var film = new JellyfinVideo("51d0a6ed629f4ef78fbe19b4c451952b", "Film", "Movie");
+        var opening = Service.PlayAsync(film);
+        var clearing = Service.ClearViewingAsync();
+        release.Set();
+        Assert.Equal(0, (await opening).Playback!.Start);
+        await clearing;
+        Assert.Equal(2400, (await Service.PlayAsync(film)).Playback!.Start);
+    }
+
+    [Fact]
     public async Task The_core_hears_which_films_begin_and_where_they_are_in_a_private_session()
     {
         var film = new JellyfinPlayback("okpjellyfin://back/Jellyfin.mkv", "Back", 77.5) { FromPlaylist = true };

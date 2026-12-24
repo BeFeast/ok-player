@@ -888,6 +888,37 @@ fn a_jellyfin_current_row_waits_for_a_late_authorizer_across_quits_and_then_resu
 }
 
 #[test]
+fn a_waiting_queue_starts_over_after_the_history_was_cleared_and_is_not_saved_again() {
+    let clear = Command::History {
+        action: HistoryAction::Clear {},
+    };
+    let (saved, address, server) = SavedJellyfinQueue::new(vec![
+        login_reply(USER_A, "ViewerA", "tok-2"),
+        json!({ "Items": [jellyfin_item_row(ITEM_A, "Feature", EDITION_A)] }),
+    ]);
+    let document = fs::read(pending(saved.root())).unwrap();
+    let (session, _) = saved.waiting();
+    session.dispatch(&clear);
+    assert!(lock(&session.shared.state).relaunch.waits());
+    assert!(!pending(saved.root()).exists());
+    session.dispatch(&Command::CloseForQuit {});
+    drop(session);
+    assert!(!pending(saved.root()).exists());
+
+    fs::write(pending(saved.root()), document).unwrap();
+    let (session, engine) = saved.waiting();
+    session.dispatch(&clear);
+    session.set_jellyfin_authorizer(Some(saved.signed_in(&address)));
+    assert!(wait_for(|| session.snapshot().status == Status::Opening));
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Paused));
+    assert!(session.snapshot().time_pos.is_none_or(|at| at < 1.0));
+    assert_eq!(playlist(&session).items.len(), 2);
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_waiting_queue_is_replaced_by_a_new_open() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

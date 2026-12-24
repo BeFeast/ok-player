@@ -176,8 +176,19 @@ impl State {
                 }
             }
             HistoryAction::Clear {} => {
+                let (waiting, shown) = (self.relaunch.waiting.take(), self.relaunch.shown);
                 self.relaunch.discard();
                 self.relaunch.forgotten = true;
+                if let Some(mut queue) = waiting {
+                    // Its title was not seen in this run, so it stays, and only its place goes.
+                    // It is not saved again: this queue was part of the history.
+                    queue.position = 0.0;
+                    self.relaunch.waiting = Some(queue);
+                    self.relaunch.shown = shown;
+                    if !shown && self.relaunch.authorizer.is_some() && self.can_restore() {
+                        self.authorize_waiting(false); // an answer on its way was for the old place
+                    }
+                }
             }
             HistoryAction::Remove { source } | HistoryAction::CommitTrashed { source } => {
                 self.relaunch.discard();
@@ -498,7 +509,8 @@ impl Session {
         let engine = &*self.shared.engine;
         let (capture, generation, timeout, result) = {
             let mut state = lock(&self.shared.state);
-            let waiting = state.relaunch.waiting.clone();
+            let forgotten = state.relaunch.forgotten;
+            let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved

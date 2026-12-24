@@ -93,10 +93,16 @@ impl Viewing {
     /// The viewer cleared the places on disk since this client read them.
     pub(super) fn forget_cleared(&mut self) {
         if self.profile.as_mut().is_some_and(store::Profile::renew) {
-            self.active.clear();
+            self.start_over();
             self.unseen.clear();
             self.copies.clear();
         }
+    }
+
+    /// What was watched is not followed any more. A film that is only being opened is: it
+    /// begins, without the place that was cleared.
+    fn start_over(&mut self) {
+        self.active.retain_mut(progress::Playback::starts_over);
     }
 
     pub(super) fn playlist_profile(&self, visibility: &Visibility) -> Option<String> {
@@ -338,9 +344,10 @@ impl Viewing {
     }
 
     pub(super) fn clear(&mut self) -> Result<Value, Failure> {
-        let open = self.active.iter().map(progress::Playback::stream);
-        super::films::keep_out(open.chain(self.unseen.keys().map(String::as_str)));
-        self.active.clear();
+        let watched = self.active.iter().filter(|open| open.was_watched());
+        let watched = watched.map(progress::Playback::stream);
+        super::films::keep_out(watched.chain(self.unseen.keys().map(String::as_str)));
+        self.start_over();
         self.unseen.clear();
         self.copies.clear();
         self.profile

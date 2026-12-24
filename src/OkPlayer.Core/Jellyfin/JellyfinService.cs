@@ -201,6 +201,7 @@ public sealed partial class JellyfinService(
     {
         JellyfinPlayReply reply;
         string? edition = video.Edition;
+        int clearings = _clearings;
         try
         {
             reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
@@ -218,9 +219,11 @@ public sealed partial class JellyfinService(
         if (!JellyfinPlayback.IsStream(reply.Stream))
             throw Unreadable();
         Current().Streams.Add(reply.Stream!);
-        // The position of the title fits only a title with a single edition. The core knows the file itself.
+        // The position of the title fits only a title with a single edition. The core knows the file itself. A place that
+        // the viewer cleared while the server answered is gone.
+        double start = clearings != _clearings ? 0 : reply.ResumeAt ?? (reply.CanResume ? video.Position : 0);
         return new JellyfinPlayResult(
-            new JellyfinPlayback(reply.Stream!, video.Title, reply.ResumeAt ?? (reply.CanResume ? video.Position : 0))
+            new JellyfinPlayback(reply.Stream!, video.Title, start)
             {
                 Video = video, Version = version ?? reply.Version,
             }, []);

@@ -374,6 +374,17 @@ impl Playback {
         &self.stream
     }
 
+    pub(super) fn was_watched(&self) -> bool {
+        self.observed_playing
+    }
+
+    /// The places were cleared. Returns whether this film goes on being followed.
+    pub(super) fn starts_over(&mut self) -> bool {
+        self.main = 0.0;
+        self.guard = PreviewGuard::new(None);
+        !self.observed_playing
+    }
+
     fn report(
         &self,
         server: &Server,
