@@ -698,8 +698,7 @@ pure core so the Windows shell renders the same model once its port lands.
   live classification: only a URL whose duration has not resolved reads as live, since a
   local file with no observed duration is just *loading* and renders `00:00`. The shell's
   seek range still clamps to 0 so the bar stays progress-only / disabled rather than running
-  broken timeline math. (`time_code::format_duration` remains the ungated core helper that
-  always uses the sentinel for an unknown duration.)
+  broken timeline math.
 - **Failure presentation (`okp_core::network_media`).** `LoadFailureAction`
   (`Retry` / `OpenAnother` / `CopyDetails`, in that order via `LOAD_FAILURE_ACTIONS`) is the
   contract the shell's failure dialog renders. `failure_detail(url, reason)` builds the

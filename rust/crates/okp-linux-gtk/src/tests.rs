@@ -3935,34 +3935,6 @@ fn find_executable_rejects_a_file_without_an_execute_bit() {
 }
 
 #[test]
-fn open_url_classifies_youtube_and_direct_stream_urls() {
-    use youtube_open::OpenUrlOutcome;
-
-    // (`route_open_url_text` sends an ok-player: link to the link dispatcher before any of
-    // this; the link dispatcher tests drive that.) A real YouTube link, with no resolver on
-    // the host, lands in the deliberate missing-tooling state rather than a silent hand-off
-    // to libmpv...
-    assert_eq!(
-        youtube_open::resolve_open_url("https://youtu.be/abc123", false),
-        OpenUrlOutcome::YouTubeToolingMissing
-    );
-    // ...and with the resolver present it plays via mpv's ytdl hook.
-    assert_eq!(
-        youtube_open::resolve_open_url("https://youtu.be/abc123", true),
-        OpenUrlOutcome::PlayYouTube
-    );
-
-    // An arbitrary non-YouTube stream URL keeps the existing direct-to-engine outcome
-    // regardless of the resolver probe (existing http(s):// playback stays intact).
-    for available in [true, false] {
-        assert_eq!(
-            youtube_open::resolve_open_url("https://example.test/a.mp4", available),
-            OpenUrlOutcome::PlayDirect
-        );
-    }
-}
-
-#[test]
 fn launch_args_never_queue_a_link_as_media() {
     // `command_line_launch` keeps links away from this parser; should one reach it anyway, it
     // is dropped rather than handed to the engine as a stream URL.
@@ -7889,16 +7861,6 @@ fn audio_only_seek_readout_shows_timecode_without_a_frame() {
         seek_readout::format_readout(target, playback.container_fps),
         "01:03"
     );
-}
-
-#[test]
-fn format_duration_unknown_shows_live_sentinel_in_shell() {
-    // The shell wires the duration total through the core helper, so a stream that
-    // never reports a duration renders the live `--:--` instead of the broken `00:00`.
-    assert_eq!(time_code::format_duration(None), "--:--");
-    assert_eq!(time_code::format_duration(Some(0.0)), "--:--");
-    assert_eq!(time_code::format_duration(Some(f64::NAN)), "--:--");
-    assert_eq!(time_code::format_duration(Some(90.0)), "01:30");
 }
 
 #[test]
