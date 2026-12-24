@@ -569,11 +569,12 @@ function New-Playlists {
 function Read-Playlists { @((Get-Content (Join-Path $Profiles 'playlists.json') -Raw | ConvertFrom-Json).playlists | ForEach-Object { $_.label }) }
 
 # The newest is the first film; then the online video; then the other films. Its last entry is a file that is gone.
-function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '', [switch]$Playlists) {
+function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '', [switch]$Playlists, [hashtable]$Look = @{}) {
   Stop-Player
   foreach ($folder in $Profiles, $LocalData) { if (Test-Path $folder) { Remove-Item $folder -Recurse -Force } }
   $posters = New-Item -ItemType Directory -Force (Join-Path $Profiles 'posters')
   $settings = [ordered]@{ version = 2; appearance = @{ theme = $Theme }; updates = @{ auto_check = $false } }
+  foreach ($key in $Look.Keys) { $settings.appearance[$key] = $Look[$key] }
   if ($Keybindings) { $settings.advanced = @{ keybindings = $Keybindings } }
   $settings | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'settings.json')
   @{ folders = @(Join-Path $Media 'Music') } | ConvertTo-Json | Set-Content (Join-Path $Profiles 'music-folders.json')
@@ -1760,6 +1761,83 @@ function Open-Other([string]$Name) {
   Wait-Window $Name
 }
 
+# Windows writes selected text in white, whatever is behind it.
+Scenario 'selected-text' {
+  $cases = [ordered]@{
+    'Scope' = @{ theme = 'Dark'; palette = 'Scope'; dark_palette = 'Scope' }
+    'the accent of Windows, dark' = @{ theme = 'Dark'; accent_source = 'System' }
+    'the own accent, dark' = @{ theme = 'Dark' }
+    'the own accent, light' = @{ theme = 'Light' }
+  }
+  foreach ($how in $cases.Keys) {
+    New-Profile -Playlists -Look $cases[$how]
+    Start-Player
+    $see = {
+      param($Box, [IntPtr]$Window, [string]$What)
+      Start-Sleep -Milliseconds 500
+      $range = $Box.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern).GetSelection()[0]
+      $chosen = $range.GetText(-1)
+      $parts = @($range.GetBoundingRectangles())
+      Assert ($chosen -and $parts.Count) 'Nothing is selected.'
+      $look = Get-Contrast ([pscustomobject]@{ Current = [pscustomobject]@{ BoundingRectangle = $parts[0] } }) 1
+      Save-Picture "$how, $What" $Window
+      Write-Line ("  ${how}, ${What}: '$chosen' {0:n1} ({1} on {2})" -f $look.Ratio, $look.Text.Name, $look.Ground.Name)
+      Assert ($look.Ratio -ge 4.5) ('The contrast is {0:n1}: {1} on {2}.' -f $look.Ratio, $look.Text.Name, $look.Ground.Name)
+    }
+    Step "${how}: the name in Rename" {
+      $window = Open-Playlists
+      Select-Playlist 'Friday films' $window
+      Press (Find 'Playlist options' 'Button' $window)
+      Press (Find 'Rename…' 'MenuItem')
+      Wait-Focus 'Playlist name'
+      try { & $see (Get-Focus) $window 'Rename' } finally { Send-Key 'Esc'; Close-Window $window }
+    }
+    Step "${how}: the search of History" {
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Press (Find 'History' 'Button' $MainWindow)
+      Set-Search 'long way north'
+      $box = Find-Id 'SearchBox' $MainWindow
+      $box.SetFocus()
+      Send-Key 'Ctrl+A'
+      & $see $box $MainWindow 'the search of History'
+    }
+    Stop-Player
+  }
+}
+
+# The page without a history, as wide as ever, and whole when Windows shows larger text.
+Scenario 'first-run-text' {
+  $access = 'HKCU:\Software\Microsoft\Accessibility'
+  if (-not (Test-Path $access)) { New-Item $access | Out-Null }
+  try {
+    foreach ($size in 100, 200) {
+      Set-ItemProperty $access TextScaleFactor $size -Type DWord
+      New-Profile -NoHistory
+      Start-Player
+      foreach ($width in 1440, 760) {
+        Step "the buttons with text at $size %, in a window $width wide" {
+          Set-Size $MainWindow $width 760
+          Save-Picture "first run $size $width"
+          $frame = [Desk]::FrameOf($MainWindow)
+          $boxes = [ordered]@{}
+          foreach ($name in 'Open file', 'Open URL', 'Music', 'Jellyfin', 'YouTube') {
+            $button = Find $name 'Button' $MainWindow
+            $box = $boxes[$name] = $button.Current.BoundingRectangle
+            $texts = @($button.FindAll($Descendants, [System.Windows.Automation.PropertyCondition]::new($ByType, [System.Windows.Automation.ControlType]::Text)) | ForEach-Object { $_.Current.BoundingRectangle })
+            Write-Line "  $size %, ${width}: $name is $($box.Width) x $($box.Height), its texts $(($texts | ForEach-Object { "$($_.Width) x $($_.Height)" }) -join ', ')"
+            Assert $texts.Count "'$name' shows no text."
+            foreach ($text in $texts) { Assert ($text.X -ge $box.X + 4 -and $text.Right -le $box.Right - 4 -and $text.Y -ge $box.Y -and $text.Bottom -le $box.Bottom) "The text of '$name' ($text) does not fit in $box." }
+            Assert ($box.X -ge $frame.Left -and $box.Right -le $frame.Right) "'$name' leaves the window."
+          }
+          $row = $boxes['Music'].Right - $boxes['Open URL'].X
+          if ($size -eq 100) { Assert ([Math]::Abs($row - 280) -le 1 -and [Math]::Abs($boxes['Open file'].Width - 280) -le 1) "The widths are $($boxes['Open file'].Width) and $row, not 280." }
+        }
+      }
+      Stop-Player
+    }
+  } finally { Remove-ItemProperty $access TextScaleFactor }
+}
+
 # The main buttons stay in the accent under the mouse.
 Scenario 'hover' {
   foreach ($theme in 'Light', 'Dark') {
@@ -2024,6 +2102,7 @@ Scenario 'lyrics' {
   $engine = Get-Engine
   if ($engine -ne 'ready') {
     Skip 'the lyrics of a song and Stage' $engine
+    Skip 'the names of Lyrics and Close lyrics' "They are there only while a song plays. $engine"
     Skip 'a song parks the film, and the film comes back' $engine
   }
 }
