@@ -1778,7 +1778,10 @@ pub(crate) fn try_pending_resume(state: &Rc<RefCell<PlayerState>>, duration: f64
         return;
     }
 
-    let Some(target) = pending.target.seek_position(duration) else {
+    let key = current_history_source(&state.borrow())
+        .map(|source| source.history_key())
+        .unwrap_or_default();
+    let Some(target) = pending.target.seek_position(&key, duration) else {
         state.borrow_mut().pending_resume = None;
         return;
     };

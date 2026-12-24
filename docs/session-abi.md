@@ -1440,8 +1440,10 @@ their write succeeds or rolls back.
 What the session does on its own:
 
 - An `open` without `resume_from` starts at the remembered position when the
-  core resume rule allows it: past the first 5%, before the last 30 s (the last
-  5% for media under 10 minutes), and not finished. Once that media has loaded,
+  core resume rule allows it: past the opening part (the first 5%, at most
+  60 s of a sound file and 6 minutes of anything else), before the last 30 s
+  (the last 5% for media under 10 minutes), and not finished. Once that
+  media has loaded,
   a `resumed` event reports the position. A `resume_from` in the open wins.
 - Progress is saved every 10 s while playing, and on pause, `close`, the next
   `open`, `okp_session_free` and the engine quitting. Playing to the end marks

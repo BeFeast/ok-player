@@ -397,7 +397,7 @@ Audio and video are deliberately under-exposed. The user must rarely visit these
 
 ### 12.1 Resume [MVP]
 - On reopen, **auto-resume** from last position.
-- **Skip resume** if `< 5%` watched ("barely started") or **near the end** ("finished" — no resume 30 s before credits).
+- **Skip resume** in the opening part ("barely started") or **near the end** ("finished" — no resume 30 s before credits). The opening part is the first **5%**, but at most **60 seconds** of a sound file (by its extension, `.m4b` included) and at most **6 minutes** of anything else, so a long recording keeps its place. Home, History and the player use the same rule.
 - A companion-app launch with an explicit "resume from X" **overrides** the player's remembered position (§13.1).
 
 ### 12.2 Per-file memory [MVP]
@@ -405,7 +405,7 @@ Persisted per media file (keyed to path; stable keying for moved files is a Late
 
 | Remembered | Notes |
 |---|---|
-| Playback position | Drives resume; subject to the 5% / near-end rule. |
+| Playback position | Drives resume; subject to the opening / near-end rule. |
 | Subtitle track + offset | Aligns with P2-S10. |
 | Audio track | Selected audio track only. |
 | Volume | Including >100% boost level. |
@@ -619,7 +619,7 @@ instance instead of stacking another. Curated-simplicity = 3/10 — smart defaul
 | Panel | Contains | Notes |
 |---|---|---|
 | **Appearance** | Theme (Light / Auto), accent source (system accent vs. OK Player accent), Mica intensity/tint per surface. | Home for all theming — resolves the IA gap (§21 Q12); see §16.3. |
-| **Playback** | Resume behavior (auto-resume; skip if <5%/near-end), auto-advance, repeat/shuffle defaults, default speed + step size, jump ±N value, A–B defaults, gapless toggle. | Smart defaults preselected. |
+| **Playback** | Resume behavior (auto-resume; skip the opening/near-end), auto-advance, repeat/shuffle defaults, default speed + step size, jump ±N value, A–B defaults, gapless toggle. | Smart defaults preselected. |
 | **Subtitles** | Default track-language pref, auto-load external SRT (on), **2–3 style presets** (preview swatches), default delay, per-file offset memory (on), Scribe **Generate** defaults + Online-search source (Day-2 grouped, may be disabled). | Presets only — NOT a per-property editor. |
 | **Video** | Hardware decoding (auto), HDR handling (Later: tone-map/passthrough — shown future/disabled), **"Rarely used" group** (aspect, zoom/pan, rotate, deinterlace). No upscaling/shaders (absent by design). | Geometry collapsed by default. |
 | **Audio** | Output device, volume boost >100% cap, default audio delay. Normalization is a non-exposed sensible default (no control). | Lightly exposed. |

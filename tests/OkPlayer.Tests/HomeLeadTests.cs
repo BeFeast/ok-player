@@ -95,12 +95,42 @@ public sealed class HomeLeadTests : IDisposable
     [InlineData(500, double.PositiveInfinity, false)]
     public void Resume_IsOffered_ExactlyWhereOpeningResumes(double position, double duration, bool resumes)
     {
-        Assert.Equal(resumes, HomeLead.IsResumable(position, duration));
+        Assert.Equal(resumes, HomeLead.IsResumable(Film, position, duration));
         var lead = Lead(Opened("2026-12-23T10:00:00Z", position, duration));
         Assert.Equal(resumes ? HomeAction.Resume : HomeAction.Play, lead.Action);
         Assert.Equal(resumes ? "Resume" : "Play", lead.Button);
         Assert.Equal(resumes, lead.ShowsProgress);
         Assert.Equal(resumes ? "50m left" : "", lead.State);
+    }
+
+    private sealed record OpeningCase(string Path, double Position, double Duration, bool Resumes);
+
+    private static string SharedCases()
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            string file = Path.Combine(dir.FullName, "rust", "crates", "okp-core", "tests", "fixtures", "resume_opening.json");
+            if (System.IO.File.Exists(file))
+                return System.IO.File.ReadAllText(file);
+        }
+        throw new FileNotFoundException("resume_opening.json not found above the test output directory");
+    }
+
+    /// <summary>The cases the shared core is held to as well (recents_shelf.rs).</summary>
+    [Fact]
+    public void HomeHistoryAndThePlayer_AgreeOnTheSharedOpeningCases()
+    {
+        var cases = System.Text.Json.JsonSerializer.Deserialize<OpeningCase[]>(SharedCases(),
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+        Assert.NotEmpty(cases);
+        Assert.All(cases, x =>
+        {
+            Assert.Equal(x.Resumes, HomeLead.IsResumable(x.Path, x.Position, x.Duration));
+            Assert.Equal(x.Resumes ? HomeAction.Resume : HomeAction.Play,
+                Lead(Opened("2026-12-23T10:00:00Z", x.Position, x.Duration), x.Path).Action);
+            Assert.Equal(x.Resumes ? HistoryStateKind.Progress : HistoryStateKind.Barely,
+                HistoryFormat.DeriveState(x.Path, x.Position, x.Duration, finished: false).Kind);
+        });
     }
 
     [Fact]

@@ -298,7 +298,7 @@
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,8" />
                         <ToggleSwitch x:Name="ResumeToggle" OnContent="Resume where you left off"
                                       OffContent="Always start from the beginning" Toggled="OnResumeToggled" />
-                        <TextBlock Text="Reopens a file at the position you stopped (skips the first 5% and the last 30s)."
+                        <TextBlock Text="Reopens a file at the position you stopped (skips the opening and the last 30s)."
                                    FontSize="11.5" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
 
                         <TextBlock Text="ON-SCREEN CONTROLS" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"

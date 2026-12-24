@@ -458,7 +458,8 @@ fn library_marks_return_only_requested_local_rows_and_never_probe_for_files() {
 fn reopening_resumes_by_the_core_rules_at_their_boundaries() {
     let root = unique_temp_dir("okp-session-history-resume-rules");
     // 1000 s: the first 5% ends at 50 s and the last 30 s start at 970 s. A
-    // 100 s file ends with its last 5% (95 s) instead.
+    // 100 s file ends with its last 5% (95 s) instead. In 10 hours the opening
+    // part is at most a minute of sound and six minutes of video.
     let cases = [
         ("/media/below-five-percent.mkv", 49.0, 1000.0, None),
         ("/media/at-five-percent.mkv", 50.0, 1000.0, None),
@@ -468,6 +469,10 @@ fn reopening_resumes_by_the_core_rules_at_their_boundaries() {
         ("/media/inside-last-30s.mkv", 985.0, 1000.0, None),
         ("/media/short-before-last-5pct.mkv", 94.0, 100.0, Some(94.0)),
         ("/media/short-at-last-5pct.mkv", 95.0, 100.0, None),
+        ("/media/audiobook.m4b", 300.0, 36_000.0, Some(300.0)),
+        ("/media/audiobook-opening.m4b", 60.0, 36_000.0, None),
+        ("/media/long-video.mkv", 600.0, 36_000.0, Some(600.0)),
+        ("/media/long-video-opening.mkv", 300.0, 36_000.0, None),
     ];
     seed(
         root.path(),
