@@ -245,7 +245,8 @@ fn a_song_is_made_and_the_engine_plays_it_with_the_voice_at_the_chosen_level() {
     assert_eq!(reply["view"]["state"], "idle");
     assert!(service.calls().is_empty(), "nothing is sent before Start");
 
-    player.ask(json!({"op": "start"}));
+    let started = player.ask(json!({"op": "start"}));
+    assert_eq!(started["pending"], true, "the shell has to poll");
     let ready = player.wait_for("ready");
 
     assert_eq!(ready["view"]["mode"], "instrumental");

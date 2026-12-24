@@ -226,15 +226,18 @@ public sealed class KaraokeSessionTests : IDisposable
     [Fact]
     public async Task Requests_for_a_song_that_is_gone_are_dropped()
     {
-        await PlayAsync();
-        Task start = _karaoke.StartAsync(); // waits for its turn on another thread
+        using var asked = new ManualResetEventSlim();
+        using var answer = new ManualResetEventSlim();
+        _karaoke.Attach(() => { asked.Set(); answer.Wait(); return _tracks; }, _commands.Enqueue);
+        Task observed = _karaoke.ObserveAsync(_files.File("song.mp3"), "Song", isPrivate: false);
+        await UntilAsync(() => asked.IsSet, "question to the engine"); // which takes its time
 
         _karaoke.Leave();
-        await start;
-        await _karaoke.ObserveAsync(_files.File("other.mp3"), "Other", isPrivate: false);
+        answer.Set();
+        await observed;
+        await _karaoke.SetPrivateAsync(false); // shows what the core has now
 
-        Assert.Equal(KaraokeState.Idle, _karaoke.View.State);
-        Assert.Empty(_commands);
+        Assert.Equal(KaraokeState.Unavailable, _karaoke.View.State);
     }
 
     [Theory]

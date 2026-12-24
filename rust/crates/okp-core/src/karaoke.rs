@@ -2329,6 +2329,11 @@ mod tests {
             run_job(&request, &stub, &AtomicBool::new(false), &|_| {}, &|_| {}),
             Err(KaraokeFailure::Unreachable(_))
         ));
+        assert_eq!(
+            stub.log.lock().unwrap().last().unwrap(),
+            "POST http://127.0.0.1:9/jobs/7/cancel",
+            "nobody will fetch the result"
+        );
     }
 
     #[test]

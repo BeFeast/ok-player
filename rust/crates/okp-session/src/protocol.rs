@@ -9,7 +9,7 @@
 //! The golden fixtures under `fixtures/` pin every shape; see `docs/` for the
 //! threading and ownership rules of the C ABI that carries these documents.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use okp_core::app::AppIdentity;
 use okp_core::osc_overflow::{OscLayout, OscSlot};
