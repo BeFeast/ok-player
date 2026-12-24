@@ -603,6 +603,7 @@ pub(crate) fn connect_progress_persistence(
         close_state.borrow_mut().remote.shut_down();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
+        save_settings_now(&mut close_state.borrow_mut());
         let queue_worker = crate::queue_resume::save_queue_for_next_start(
             &close_state,
             crate::save_video::SHUTDOWN_GRACE,

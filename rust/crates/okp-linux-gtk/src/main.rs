@@ -526,6 +526,9 @@ struct PlayerState {
     last_load_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
     settings_page_switcher: Option<Rc<dyn Fn(SettingsPage)>>,
     mpv_conf_edit: Option<Rc<MpvConfEdit>>,
+    /// When to write settings that a slider or the wheel changes step by step, and whether to
+    /// tell the viewer when that fails.
+    settings_due: Option<(Instant, bool)>,
     /// The saved shortcuts that the list in Settings was made from.
     shortcuts_shown: String,
     /// They have a line that this player does not know, so that list shows the defaults.

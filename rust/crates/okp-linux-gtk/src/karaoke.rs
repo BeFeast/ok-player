@@ -172,9 +172,7 @@ pub(crate) fn set_karaoke_vocal_level(state: &Rc<RefCell<PlayerState>>, level: u
     {
         let mut st = state.borrow_mut();
         st.settings.set_karaoke_vocal_level(clamped);
-        if let Err(error) = st.settings.save() {
-            eprintln!("Failed to save the vocal level: {error}");
-        }
+        save_settings_soon(&mut st, false);
     }
     sync_karaoke_engine(state);
 }

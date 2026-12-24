@@ -55,6 +55,9 @@ pub(crate) fn written_by_a_newer_player() -> io::Error {
     )
 }
 
+/// How many copies of damaged files stay beside one file. The oldest goes first.
+const COPIES: usize = 10;
+
 /// Copy a damaged file to `name.unreadable-seconds`, the name History uses too. A copy with the
 /// same bytes is enough, and an earlier one is never replaced. On an error the file must stay.
 pub(crate) fn keep_copy(path: &Path) -> io::Result<()> {
@@ -87,7 +90,10 @@ pub(crate) fn keep_copy(path: &Path) -> io::Result<()> {
     let mut candidate = name.clone();
     for number in 1.. {
         match staged.persist_noclobber(parent.join(&candidate)) {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                drop_old_copies(path, parent);
+                return Ok(());
+            }
             Err(refusal) if refusal.error.kind() == io::ErrorKind::AlreadyExists => {
                 staged = refusal.file;
                 candidate.clone_from(&name);
@@ -97,4 +103,26 @@ pub(crate) fn keep_copy(path: &Path) -> io::Result<()> {
         }
     }
     unreachable!("the numbers do not end")
+}
+
+/// Remove the oldest copies of `path` above [`COPIES`]. Only names that [`keep_copy`] gives count.
+fn drop_old_copies(path: &Path, parent: &Path) {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let age = |copy: &str| {
+        let number = copy.strip_prefix(name)?.strip_prefix(".unreadable-")?;
+        let (seconds, count) = number.split_once('-').unwrap_or((number, "0"));
+        Some((seconds.parse::<u64>().ok()?, count.parse::<u64>().ok()?))
+    };
+    let mut copies: Vec<_> = fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some((age(entry.file_name().to_str()?)?, entry.path())))
+        .collect();
+    copies.sort();
+    for (_, old) in &copies[..copies.len().saturating_sub(COPIES)] {
+        let _ = fs::remove_file(old); // the next copy tries again
+    }
 }

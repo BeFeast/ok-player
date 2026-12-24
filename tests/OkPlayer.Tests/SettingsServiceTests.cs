@@ -242,9 +242,30 @@ public class SettingsServiceTests : IDisposable
         Assert.Equal((7, 7), (service.SavedRetentionDays, New().SavedRetentionDays));
     }
 
+    [Fact]
+    public void AFileOfANewerPlayer_StaysAsItIs()
+    {
+        const string newer = """{ "version": 99, "appearance": { "theme": "Dark" }, "privacy": { "history_retention_days": 7 } }""";
+        File.WriteAllText(_path, newer);
+        var service = New();
+        Assert.Contains("newer", service.TakeNotice());
+        Assert.Null(service.TakeNotice());
+        service.Current.DefaultVolume = 42;
+        Assert.False(service.Save());
+        Assert.Equal(ShortcutSave.Unread, service.SaveKeybindings("", "fullscreen=G"));
+        Assert.Equal((42, 0), (service.Current.DefaultVolume, service.SavedRetentionDays));
+        Assert.Equal(newer, File.ReadAllText(_path));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(_path)!, Path.GetFileName(_path) + ".unreadable-*"));
+
+        // A file this player knows takes its place: what was changed meanwhile joins it.
+        File.WriteAllText(_path, """{ "version": 2, "appearance": { "theme": "Light" } }""");
+        Assert.True(service.Save());
+        Assert.Equal(("Light", 42), (New().Current.Theme, New().Current.DefaultVolume));
+    }
+
     [Theory]
     [InlineData("{ this is not valid json ")]
-    [InlineData("""{ "version": 99, "appearance": { "theme": "Dark" } }""")] // a later version of the player
+    [InlineData("""{ "version": 0, "appearance": { "theme": "Dark" } }""")]
     public void ADamagedFile_IsCopiedBeforeItIsReplaced(string damaged)
     {
         File.WriteAllText(_path, damaged);

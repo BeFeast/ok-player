@@ -464,3 +464,67 @@ fn no_video_is_stored_or_removed_for_a_default_the_viewer_did_not_choose() {
     store.save().unwrap();
     assert!(profile.open().replay_cache_enabled());
 }
+
+#[cfg(unix)]
+#[test]
+fn settings_that_are_a_link_are_changed_where_the_link_leads() {
+    let profile = Profile::empty();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("my-settings.json");
+    fs::write(&target, viewers_own().to_string()).unwrap();
+    std::os::unix::fs::symlink(&target, &profile.path).unwrap();
+    let mut store = profile.open();
+    store.set_volume(50.0);
+    store.save().unwrap();
+    assert_eq!(fs::read_link(&profile.path).unwrap(), target);
+    assert_eq!(SettingsStore::open_at(target).volume(), 50.0);
+}
+
+#[test]
+fn ten_copies_of_damaged_files_are_enough() {
+    let profile = Profile::empty();
+    let copy = |name: &str| profile.dir.path().join(format!("settings.json.{name}"));
+    fs::write(copy("unreadable-9"), "9").unwrap();
+    for number in 0..10 {
+        fs::write(copy(&format!("unreadable-10-{number}")), number.to_string()).unwrap();
+    }
+    fs::write(copy("unreadable-mine"), "of the viewer").unwrap();
+    fs::write(&profile.path, "{ half").unwrap();
+    let mut store = profile.open();
+    store.set_volume(50.0);
+    store.save().unwrap();
+
+    assert!(profile.copies().contains(&"{ half".to_owned()));
+    assert_eq!(profile.copies().len(), 11, "ten, and one with another name");
+    assert!(!copy("unreadable-9").exists());
+    assert!(!copy("unreadable-10-0").exists());
+    assert!(copy("unreadable-10-1").exists());
+    assert!(copy("unreadable-mine").exists());
+}
+
+#[test]
+fn a_browser_that_a_form_only_shows_does_not_replace_the_saved_one() {
+    let browser = YoutubeCookiesSource::Browser;
+    let mut document = viewers_own();
+    document["online_video"] = json!({ "youtube_cookies_browser": "firefox:work" });
+    let profile = Profile::unreadable();
+    let mut store = profile.open();
+    assert!(
+        store
+            .choose_youtube_cookies(browser, Some("brave"))
+            .is_err()
+    );
+    profile.becomes_readable(&document);
+    store
+        .choose_youtube_cookies(browser, Some("brave"))
+        .unwrap();
+    let saved = profile.open();
+    assert_eq!(saved.youtube_cookies_source(), browser);
+    assert_eq!(saved.youtube_cookies_browser(), Some("firefox:work"));
+
+    let mut fresh = Profile::empty().open();
+    fresh
+        .choose_youtube_cookies(browser, Some("brave"))
+        .unwrap();
+    assert_eq!(fresh.youtube_cookies_browser(), Some("brave"));
+}

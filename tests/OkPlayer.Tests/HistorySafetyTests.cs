@@ -337,6 +337,21 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void TenCopiesOfDamagedFiles_AreEnough()
+    {
+        foreach (string name in Enumerable.Range(0, 10).Select(number => $"10-{number}").Append("9").Append("mine"))
+            File.WriteAllText($"{JsonPath}.unreadable-{name}", name);
+        File.WriteAllText(JsonPath, "damaged");
+        ViewerFile.KeepCopy(JsonPath, 11);
+        string[] left = Copies().Select(File.ReadAllText).ToArray();
+        Assert.Equal(11, left.Length); // ten, and one with a name of the viewer's own
+        Assert.Contains("damaged", left);
+        Assert.Contains("mine", left);
+        Assert.DoesNotContain("9", left);
+        Assert.DoesNotContain("10-0", left);
+    }
+
+    [Fact]
     public void ADamagedFileThatCannotBeCopied_IsNotTakenForAMissingOne()
     {
         Directory.CreateDirectory(JsonPath); // there, but File.Exists says no, as it does when it may not look

@@ -133,9 +133,33 @@ pub(crate) fn toggle_volume_mute(state: &Rc<RefCell<PlayerState>>) {
 pub(crate) fn save_volume_setting(state: &Rc<RefCell<PlayerState>>, volume: f64) {
     let mut state = state.borrow_mut();
     state.settings.set_volume(volume);
-    if let Err(error) = state.settings.save() {
-        eprintln!("Failed to save settings: {error}");
+    save_settings_soon(&mut state, false);
+}
+
+/// Write the settings once no more steps of a slider or the wheel come: every write waits for
+/// the disk, and this is the thread of the window.
+pub(crate) fn save_settings_soon(state: &mut PlayerState, tell: bool) {
+    let due = Instant::now() + Duration::from_millis(400);
+    state.settings_due = Some((due, tell));
+}
+
+/// Write what [`save_settings_soon`] left, when it is due at `now`. False when the viewer has
+/// to be told that it failed.
+pub(crate) fn save_due_settings(state: &mut PlayerState, now: Instant) -> bool {
+    match state.settings_due {
+        Some((due, tell)) if due <= now => save_settings_now(state) || !tell,
+        _ => true,
     }
+}
+
+/// Write the settings before the player closes. Returns whether they are saved.
+pub(crate) fn save_settings_now(state: &mut PlayerState) -> bool {
+    state.settings_due = None;
+    state
+        .settings
+        .save()
+        .inspect_err(|error| eprintln!("Failed to save settings: {error}"))
+        .is_ok()
 }
 
 pub(crate) fn adjust_subtitle_delay(state: &Rc<RefCell<PlayerState>>, delta_seconds: f64) {
