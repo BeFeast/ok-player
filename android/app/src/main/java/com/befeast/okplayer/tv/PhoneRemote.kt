@@ -206,7 +206,11 @@ class PhoneRemote(
         if (request.item == null) return failed(request.id, "This TV cannot play that.")
         scope.launch {
             val wanted = { service != null && wantedPlay == request.id }
-            val problem = if (appear(wanted)) session.playChosen(request.item, request.start, wanted) else CLOSED
+            var problem = if (!appear(wanted)) CLOSED else {
+                // Somebody can press Home while the server is asked.
+                session.playChosen(request.item, request.start) { wanted() && stage.visible }
+            }
+            if (problem == Session.REPLACED && !stage.visible) problem = LEFT
             problem?.let { failed(request.id, it) }
         }
     }
@@ -262,5 +266,6 @@ class PhoneRemote(
         const val RECONNECT_SECONDS = 15
         const val APPEAR_MS = 10_000L
         const val CLOSED = "OK Player is closed on the TV and may not open by itself. Open it there first."
+        const val LEFT = "Somebody left OK Player on the TV before the video opened. Choose it again."
     }
 }

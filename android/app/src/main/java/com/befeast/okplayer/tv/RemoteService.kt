@@ -20,9 +20,9 @@ class RemoteService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        show()
-        // Android can bring a killed service back after the switch went off.
-        if (!remote.enabled) {
+        // Android can bring a killed service back after the switch went off, or without letting
+        // it into the foreground. The app starts it again the next time it is opened.
+        if (!show() || !remote.enabled) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -35,7 +35,8 @@ class RemoteService : Service() {
         super.onDestroy()
     }
 
-    private fun show() {
+    /** False when Android refuses. */
+    private fun show(): Boolean {
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "Phone remote", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(
@@ -43,11 +44,16 @@ class RemoteService : Service() {
         )
         val note = Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_remote)
             .setContentTitle("Phone remote is on").setContentIntent(open).setOngoing(true).build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(1, note)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(1, note)
+            }
+        } catch (_: IllegalStateException) { // ForegroundServiceStartNotAllowedException, from Android 12
+            return false
         }
+        return true
     }
 
     private companion object {

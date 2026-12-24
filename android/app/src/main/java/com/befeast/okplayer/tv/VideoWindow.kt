@@ -7,6 +7,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.annotation.OptIn
@@ -25,7 +26,6 @@ class VideoWindow(context: Context, private val title: String, private val close
         setShowPreviousButton(false)
         setShowNextButton(false)
         controllerAutoShow = false
-        keepScreenOn = true
     }
     private val opening = TextView(context).apply {
         text = context.getString(R.string.opening, title)
@@ -46,8 +46,11 @@ class VideoWindow(context: Context, private val title: String, private val close
         view.requestFocus()
     }
 
-    fun update(player: Player?, showing: Boolean) {
+    fun update(player: Player?, showing: Boolean, awake: Boolean) {
         view.player = player
+        // Not the view's own switch: Android misses it between showing the window and drawing it.
+        val on = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        window?.setFlags(if (awake) on else 0, on)
         opening.visibility = if (showing) View.GONE else View.VISIBLE
     }
 

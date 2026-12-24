@@ -22,7 +22,7 @@ interface Transport {
 
 /** One opened video. Two openings of the same film are two presentations. */
 class Presentation(val item: Item, start: Double) {
-    /** Where its stream opens. */
+    /** Where its stream opens, and opens again after a failure. */
     var start = start; internal set
     /** The film's own picture, which this TV may still fail to play. */
     var copied = false; internal set
@@ -73,6 +73,8 @@ class Session(
     /** Told at once, also while nothing draws the screen. */
     var onPresentation: (Presentation?) -> Unit = {}
     var onPlaybackChange: () -> Unit = {}
+    /** The film plays or loads. While it is paused the TV may go to sleep. */
+    var awake by mutableStateOf(false); private set
     private var streamOwner: Presentation? = null
     private var stopping: Job? = null
 
@@ -273,7 +275,7 @@ class Session(
         opens += 1
         transport = null
         onPresentation(next)
-        onPlaybackChange()
+        playbackChanged()
     }
 
     /** The loopback manifest, or null after a failure or when the video is gone. */
@@ -302,6 +304,12 @@ class Session(
     fun attach(transport: Transport, request: Presentation) {
         if (presentation !== request) return
         this.transport = transport
+        playbackChanged()
+    }
+
+    /** The player started, stopped or moved. */
+    fun playbackChanged() {
+        awake = presentation != null && phase != Phase.FAILED && transport?.paused != true
         onPlaybackChange()
     }
 
@@ -309,7 +317,7 @@ class Session(
     fun showing(request: Presentation) {
         if (presentation !== request || phase != Phase.LOADING) return
         phase = Phase.SHOWING
-        onPlaybackChange()
+        playbackChanged()
     }
 
     /** Once for each video: a copy failed at this place, so the encoded film opens there. */
@@ -320,17 +328,23 @@ class Session(
         phase = Phase.LOADING
         transport = null
         releaseStream(request)
-        onPlaybackChange()
+        playbackChanged()
         return true
     }
 
-    fun fail(request: Presentation, why: Failure) {
+    /** `position` is where it was, or was going. Without one nothing has played. */
+    fun fail(request: Presentation, why: Failure, position: Double = request.start) {
         if (presentation !== request || phase == Phase.FAILED) return
+        request.start = position
         phase = Phase.FAILED
         failure = why
         transport = null
         releaseStream(request)
-        onPlaybackChange()
+        playbackChanged()
+    }
+
+    fun tryAgain(request: Presentation) {
+        if (presentation === request) present(request.item, request.start)
     }
 
     fun closeVideo(request: Presentation) {

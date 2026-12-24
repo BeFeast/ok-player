@@ -142,7 +142,7 @@ private fun VideoScreen(app: TvApp, shown: Presentation) {
             Label(shown.item.title, size = 28.sp, bold = true)
             Label(failure.message, Palette.textMuted)
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Action("Try again", focused = true) { session.present(shown.item, shown.start) }
+                Action("Try again", focused = true) { session.tryAgain(shown) }
                 Action("Back to library", onClick = close)
             }
         }
@@ -152,7 +152,8 @@ private fun VideoScreen(app: TvApp, shown: Presentation) {
     val window = remember { VideoWindow(context, shown.item.title, close) }
     val player = app.video.player
     val showing = session.phase == Phase.SHOWING
-    SideEffect { window.update(player, showing) }
+    val awake = session.awake
+    SideEffect { window.update(player, showing, awake) }
     DisposableEffect(window) {
         window.show()
         onDispose(window::dismiss)

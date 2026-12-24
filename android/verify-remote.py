@@ -26,10 +26,16 @@ SPEC.loader.exec_module(tv)
 APP = "com.befeast.okplayer.tv"
 TEST = "com.befeast.okplayer.tvtest"
 PLAYER_PORT = 44650
+JELLYFIN_TOKEN = f"jellyfin-{uuid.uuid4().hex}"
 check = tv.check
 
 
 class Jellyfin(tv.Jellyfin):
+    def reply(self, body, *kind, **more):
+        if isinstance(body, dict) and "AccessToken" in body:
+            body = {**body, "AccessToken": JELLYFIN_TOKEN}
+        super().reply(body, *kind, **more)
+
     def do_GET(self):
         self.server.devices.add(self.headers.get("Authorization", ""))
         # What a saved sign-in is checked against.
@@ -50,7 +56,7 @@ class Film(tv.Server):
     def __init__(self, ffmpeg, folder, mislabelled=False):
         folder.mkdir()
         self.mislabelled = mislabelled
-        self.asked = []  # True for each copy the TV asked for.
+        self.broken = False
         super().__init__(ffmpeg, folder, "hevc", 0)
 
     def make(self):
@@ -69,7 +75,6 @@ class Film(tv.Server):
         ]
 
     def master(self, query, raw):
-        self.asked.append(self.copies(query))
         text = super().master(query, raw).replace("hvc1.2.4.L120.B0", "hvc1.1.6.L63.B0").replace("1920x1080", "640x360")
         if self.mislabelled:
             return text.replace("mp4a.40.2", "ac-3") if self.copies(query) else text
@@ -77,6 +82,11 @@ class Film(tv.Server):
         subtitle = ('#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=YES,FORCED=NO,AUTOSELECT=YES,'
                     f'URI="{tv.fake.hover.EDITION}/Subtitles/2/subtitles.m3u8?SegmentLength=30",LANGUAGE="eng"\n')
         return text.replace("#EXTM3U\n", "#EXTM3U\n" + subtitle, 1).replace(",FRAME-RATE=24", ',FRAME-RATE=24,SUBTITLES="subs"')
+
+    def segment(self, number, query):
+        if self.broken:
+            raise OSError("the server has lost the film")
+        return super().segment(number, query)
 
     def start(self, number, copy, ext, query):
         super().start(number, copy, ext, {**query, "AudioCodec": "ac3"} if copy and self.mislabelled else query)
@@ -86,9 +96,12 @@ class Emulator:
     def __init__(self, adb, serial, server_port):
         self.adb, self.server_port, self.port = [adb, "-s", serial], server_port, None
         self.logs = ""
+        # What nobody may find in the TV's log.
+        self.secrets = [("the film's title", "Last Local"), ("the film's id", tv.MOVIE),
+                        ("the server's address", f"127.0.0.1:{server_port}"), ("the Jellyfin token", JELLYFIN_TOKEN)]
 
     def run(self, *command):
-        done = subprocess.run([*self.adb, *command], text=True, capture_output=True)
+        done = subprocess.run([*self.adb, *command], text=True, errors="replace", capture_output=True)
         if done.returncode:
             raise SystemExit(f"FAIL adb {command[0]}: {done.stdout}{done.stderr}")
         return done.stdout
@@ -104,16 +117,40 @@ class Emulator:
             time.sleep(3)
         print(f"     the emulator's load is {load}", flush=True)
 
-    def keep_logs(self):
-        self.logs += self.run("logcat", "-d")
+    def sdk(self):
+        return int(self.run("shell", "getprop", "ro.build.version.sdk"))
+
+    def roomy_logs(self):
+        """Large enough for one part of the flow."""
+        self.run("logcat", "-G", "16M")
+
+    def look_for_secrets(self, part):
+        """After every part, because the log forgets and a restart empties it."""
+        new = self.run("logcat", "-d")
+        self.logs += new
+        for what, secret in self.secrets:
+            found = re.compile(rf"(?<![\w.]){re.escape(secret)}(?![\w.])")
+            # The steps are told the address and look for the title, and their tool prints both.
+            lines = [line for line in new.splitlines()
+                     if found.search(line) and TEST not in line and not re.search(r" Ui(Device|Object2): ", line)]
+            if lines:
+                raise SystemExit(f"FAIL {what} is in the log {part}" + "".join(f"\n     {line}" for line in lines[:5]))
+        print(f"ok   none of {len(self.secrets)} secrets is in the log {part}", flush=True)
+
+    def stays_on(self):
+        """Whether a window keeps the TV from going to sleep."""
+        return bool(re.search(r"SCREEN_BRIGHT_WAKE_LOCK\s+'WindowManager", self.run("shell", "dumpsys", "power")))
+
+    def why_awake(self):
+        lines = (self.run("shell", "dumpsys", "power") + self.run("shell", "dumpsys", "window")).splitlines()
+        return "\n".join(line for line in lines if re.search("WAKE_LOCK|mWakefulness=|mHoldScreen|KEEP_SCREEN_ON|mCurrentFocus", line))
 
     def reboot(self):
-        self.keep_logs()
         before = self.run("shell", "cat", "/proc/sys/kernel/random/boot_id")
         # A normal shutdown, as a person restarts a TV. `adb reboot` skips it, and Android 14
         # then forgets a permission given in the last half hour. The image of Android 10 does
         # not start again after a normal one. Both end the connection, an error for adb.
-        modern = int(self.run("shell", "getprop", "ro.build.version.sdk")) >= 34
+        modern = self.sdk() >= 34
         subprocess.run([*self.adb, *(["shell", "svc", "power", "reboot"] if modern else ["reboot"])], capture_output=True)
         end = time.monotonic() + 240
         while time.monotonic() < end:
@@ -121,6 +158,7 @@ class Emulator:
             state = subprocess.run([*self.adb, "shell", "getprop sys.boot_completed; cat /proc/sys/kernel/random/boot_id"],
                                    text=True, capture_output=True).stdout.split()
             if len(state) == 2 and state[0] == "1" and state[1] != before.strip():
+                self.roomy_logs()
                 return self.connect()
         raise SystemExit("FAIL the emulator does not come back")
 
@@ -161,11 +199,11 @@ def listens(phone):
         return False
 
 
-def wait_until(what, done, seconds=30):
+def wait_until(what, done, seconds=30, why=lambda: ""):
     end = time.monotonic() + seconds
     while not done():
         if time.monotonic() > end:
-            raise SystemExit(f"FAIL {what}")
+            raise SystemExit(f"FAIL {what}\n{why()}")
         time.sleep(0.3)
     print(f"ok   {what}", flush=True)
 
@@ -179,9 +217,12 @@ def ask_for_code(phone):
 def pair(phone, emulator):
     asked = ask_for_code(phone)
     step = emulator.step("readTheCode")
-    status, reply = phone.ask("/v1/pair/confirm", {"pairing_id": asked, "code": step.told("code")})
+    code = step.told("code")
+    emulator.secrets += [("a pairing code", code), ("a pairing code as shown", f"{code[:3]} {code[3:]}")]
+    status, reply = phone.ask("/v1/pair/confirm", {"pairing_id": asked, "code": code})
     check(status == 200, "the code from the screen pairs the phone")
     phone.token = reply["token"]
+    emulator.secrets.append(("a phone's token", phone.token))
     step.done()
     check(phone.ask("/v1/state")[0] == 200, "a signed request is accepted")
     status, reply = phone.ask("/v1/state", bearer=True)
@@ -271,12 +312,49 @@ def with_permission(phone, emulator, server, film):
     emulator.step("closeTheApp").done()
 
 
+def after_a_kill(phone, emulator):
+    """Android starts the service of a killed app again, and from Android 12 may refuse it the foreground."""
+    if emulator.sdk() < 31:
+        return
+    time.sleep(12)  # An app that was on the screen a moment ago has more rights.
+    emulator.run("shell", "run-as", APP, "kill", "-9", emulator.run("shell", "pidof", APP).strip())
+    time.sleep(15)
+    log = emulator.run("logcat", "-d")
+    crash = re.search(rf"AndroidRuntime: Process: {re.escape(APP)}, .*\n.*", log)
+    check(not crash, "a killed app comes back without a crash" + (f"\n{crash[0]}" if crash else ""))
+    print(f"     its service {'answers' if listens(phone) else 'was not allowed back'}", flush=True)
+    step = emulator.step("openTheApp")
+    step.told("okp")
+    step.done()
+    wait_until("it answers once the app is open", lambda: listens(phone))
+    emulator.step("closeTheApp").done()
+
+
+def after_a_failure(phone, emulator, server, film):
+    plays(phone, "a film plays before the server loses it", film)
+    wait_until("the TV stays on while it plays", emulator.stays_on, 5, emulator.why_awake)
+    phone.command("pause")
+    wait_until("and may sleep while it is paused", lambda: not emulator.stays_on(), 5, emulator.why_awake)
+    phone.command("play")
+    wait_until("and stays on again", emulator.stays_on, 5, emulator.why_awake)
+    server.film.broken = True
+    phone.command("seek", 100)
+    phone.wait("a film that the server lost ends with a message", lambda s: s["status"] == "error" and s["message"], 90)
+    wait_until("the TV may sleep then too", lambda: not emulator.stays_on(), 5, emulator.why_awake)
+    server.film.broken = False
+    emulator.step("tryAgain").done()
+    state = phone.wait("Try again plays", lambda s: s["status"] == "playing" and s["position"] > 0, 60)
+    check(99 <= state["position"] < 115, f"from where the film was going (at {state['position']:.1f})")
+    phone.command("stop")
+    emulator.step("closeTheApp").done()
+
+
 def with_a_copy_that_fails(phone, emulator, server, film):
     good, server.film = server.film, server.mislabelled
     plays(phone, "a copy whose sound this TV cannot play is replaced at the same place", film, "resume", 29)
     phone.command("pause")
     # Media3 may already give up on the playlist, before the server has copied anything.
-    check((server.film.asked, server.film.encodes) == ([True, False], 1),
+    check((server.film.asked, server.film.encodes) == (["h264,hevc", "h264"], 1),
           f"by one encoded film ({server.film.asked}, {server.film.encodes})")
     check(phone.ask("/v1/state")[1]["position"] < 60, "and not from another place")
     emulator.step("seeTheVideo", name="5-encoded-instead").done()
@@ -308,7 +386,7 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--shipped", action="store_true",
                         help="a release package on an image that runs ARM code: it keeps no sign-in at a server on "
-                             "loopback, so the reboot is left out")
+                             "loopback, so the reboot and the kill are left out")
     parser.add_argument("--pictures", type=Path, help="save the screenshots here")
     args = parser.parse_args()
     if not args.serial.startswith("emulator-"):
@@ -328,27 +406,31 @@ def main():
         subprocess.run([*emulator.adb, "shell", "pm", "disable-user", "--user", "0", "com.android.vending"],
                        capture_output=True)
         emulator.settle()
-        emulator.run("logcat", "-c")
+        emulator.roomy_logs()
         emulator.connect()
         phone = tv.Phone(emulator.port)
         try:
             first_use(phone, emulator, server)
+            emulator.look_for_secrets("after the sign-in")
             film = without_permission(phone, emulator)
+            emulator.look_for_secrets("after a pairing")
+            if not args.shipped:
+                after_a_kill(phone, emulator)
+                emulator.look_for_secrets("after a kill")
             with_permission(phone, emulator, server, film)
+            emulator.look_for_secrets("after films and a second pairing")
+            after_a_failure(phone, emulator, server, film)
+            emulator.look_for_secrets("after a failure")
             with_a_copy_that_fails(phone, emulator, server, film)
+            emulator.look_for_secrets("after an encoded film")
             if not args.shipped:
                 after_reboot(phone, emulator, server, film)
+                emulator.look_for_secrets("after the reboot")
             emulator.step("turnOff").done()
             check(not listens(phone), "nothing listens once the switch is off")
             check("RemoteService" not in emulator.run("shell", "dumpsys", "activity", "services", APP),
                   "and its service is gone")
-            emulator.keep_logs()
-            for what, secret in [("the phone's token", phone.token), ("the film's title", "Last Local"),
-                                 ("the film's id", tv.MOVIE), ("the server's address", f"127.0.0.1:{server.server_port}")]:
-                # The steps are told the address and look for the title, and their tool prints both.
-                lines = [line for line in emulator.logs.splitlines()
-                         if secret in line and TEST not in line and not re.search(r" Ui(Device|Object2): ", line)]
-                check(not lines, f"{what} is not in the log" + "".join(f"\n     {line}" for line in lines[:5]))
+            emulator.look_for_secrets("at the end")
             print("PASSED", flush=True)
         finally:
             if args.pictures:

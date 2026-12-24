@@ -69,6 +69,9 @@ final class TVSession {
     @ObservationIgnored var showsHDR: () -> Bool = { false }
     /// How the current video opened. Every report of its playback carries it.
     @ObservationIgnored private(set) var opening = TVOpening()
+    /// Where the current video opens, now and after a failure: the resume point until there
+    /// is a picture, then the last position.
+    @ObservationIgnored private(set) var place = 0.0
     @ObservationIgnored var onPlaybackChange: (() -> Void)?
     // The library's SwiftUI observers can be suspended under a full-screen player.
     private(set) var playback = TVPlayback() {
@@ -315,6 +318,7 @@ extension TVSession {
     func present(_ item: TVItem, from start: Double = 0, asked: ContinuousClock.Instant = .now) {
         if let presentation { closeVideo(presentation) }
         opening = TVOpening()
+        place = start
         playback = TVPlayback(phase: .loading)
         presentation = TVPresentation(item: item, start: start, asked: asked)
     }
@@ -342,6 +346,20 @@ extension TVSession {
         playback.opening = opening
     }
 
+    /// Called while the video plays. A player that has failed no longer knows its position,
+    /// and before the first picture it knows none.
+    func rememberPlace(_ request: TVPresentation) {
+        guard presentation?.id == request.id, opening.picture != nil,
+              let position = transport?.position, position > 0 else { return }
+        place = position
+    }
+
+    /// Moves the player. The place is kept even if the video fails before it gets there.
+    func seek(_ transport: TVTransport, to seconds: Double) {
+        place = seconds
+        transport.seek(to: seconds)
+    }
+
     /// `nil` when the player of `request` is gone.
     func attach(_ transport: TVTransport?, for request: TVPresentation) {
         guard presentation?.id == request.id else { return }
@@ -358,7 +376,7 @@ extension TVSession {
         opening = TVOpening(retried: safe)
         playback = TVPlayback(phase: .loading, opening: opening)
         let reply = await send([
-            "action": "tvplay", "id": video.id, "start": request.start, "hdr": showsHDR(), "safe": safe,
+            "action": "tvplay", "id": video.id, "start": place, "hdr": showsHDR(), "safe": safe,
         ])
         guard presentation?.id == request.id else { return nil }
         if reply.expired == true || reply.accessDenied == true {

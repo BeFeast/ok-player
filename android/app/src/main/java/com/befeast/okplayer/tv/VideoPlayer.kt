@@ -55,7 +55,7 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
         val transport = PlayerTransport(player)
         player.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() = session.showing(request)
-            override fun onEvents(player: Player, events: Player.Events) = session.onPlaybackChange()
+            override fun onEvents(player: Player, events: Player.Events) = session.playbackChanged()
             override fun onPlayerError(error: PlaybackException) = failed(request, player, Failure.STREAM)
             // Media3 leaves out a track it cannot play and goes on without a picture or a sound.
             override fun onTracksChanged(tracks: Tracks) {
@@ -94,7 +94,7 @@ class VideoPlayer(private val context: Context, private val session: Session, pr
         val position = player.currentPosition.coerceAtLeast(0) / 1000.0
         val play = player.playWhenReady
         val again = session.encodeInstead(request, position)
-        if (!again) session.fail(request, why)
+        if (!again) session.fail(request, why, position)
         release()
         if (again) opening = scope.launch { open(request, play) }
     }

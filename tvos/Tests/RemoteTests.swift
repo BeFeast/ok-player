@@ -108,6 +108,57 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(session.opening.retried)
     }
 
+    func testTryAgainOpensWhereTheFilmStopped() async throws {
+        let session = await makeSession()
+        _ = await choose(session, "film", from: 1500)
+        let shown = try XCTUnwrap(session.presentation)
+        /// Opens the video as the screen does and returns the place the core was asked for.
+        func open(_ transport: FakeTransport, safe: Bool = false) async -> Double? {
+            _ = await session.stream(shown, safe: safe)
+            session.attach(transport, for: shown)
+            session.rememberPlace(shown)
+            return plays.last?["start"] as? Double
+        }
+        func fail() {
+            session.reportFailure(shown, at: .player)
+            session.attach(nil, for: shown)
+            session.releaseStream(shown)
+        }
+        let copy = FakeTransport()
+        copy.position = 4
+        let first = await open(copy)
+        XCTAssertEqual(first, 1500)
+        fail()
+        // Nothing has played, so the resume point stays, for the encoded stream as well.
+        let encoded = FakeTransport()
+        let second = await open(encoded, safe: true)
+        XCTAssertEqual(second, 1500)
+
+        session.reached(.picture, shown)
+        encoded.position = 2000
+        session.rememberPlace(shown)
+        encoded.position = 0
+        session.rememberPlace(shown)
+        fail()
+        let again = FakeTransport()
+        let third = await open(again)
+        XCTAssertEqual(third, 2000, "a failed player says 0")
+        XCTAssertEqual(session.place, 2000, "the player starts there too")
+        fail()
+        let retried = await open(again, safe: true)
+        XCTAssertEqual(retried, 2000, "the automatic retry keeps it")
+
+        // A seek counts as soon as it is asked for.
+        session.report(shown, phase: .playing, seconds: 1, hasVideo: true)
+        XCTAssertTrue(session.run(.seek(3000)))
+        fail()
+        let sought = await open(FakeTransport())
+        XCTAssertEqual(sought, 3000)
+
+        _ = await choose(session, "episode")
+        XCTAssertEqual(session.place, 0, "another video has its own place")
+    }
+
     func testTheReceiptGetsTheTimeOfEachStageAndNothingElse() async throws {
         let session = await makeSession()
         _ = await choose(session, "film")

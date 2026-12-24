@@ -11,7 +11,7 @@ struct TVVideo: Equatable, Decodable {
 struct TVPresentation: Identifiable {
     let id = UUID()
     let item: TVItem
-    /// Seconds from the start.
+    /// Where it was asked to open, in seconds from the start. `TVSession.place` goes on from there.
     var start = 0.0
     /// When the viewer or a phone asked for it.
     var asked = ContinuousClock.now

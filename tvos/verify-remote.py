@@ -54,7 +54,7 @@ class Server:
         self.codec = "h264" if film == "h264" else "hevc"
         self.lock = threading.Lock()
         self.job, self.first, self.key, self.out = None, 0, None, None
-        self.starts, self.encodes = 0, 0
+        self.starts, self.encodes, self.at, self.asked = 0, 0, None, []
         self.make()
 
     def make(self):
@@ -125,6 +125,7 @@ class Server:
         self.first, self.out = number, self.folder / f"job{self.starts}"
         self.out.mkdir()
         length = self.length(query)
+        self.at = number * length
         seek = ["-ss", str(number * length), *(["-noaccurate_seek"] if copy else [])] if number else []
         rate = ["-readrate", str(self.slow)] if self.slow and not copy else []
         video = ["-c:v", "copy", *(["-tag:v", "hvc1"] if self.codec == "hevc" else [])] if copy else [
@@ -215,6 +216,7 @@ class Jellyfin(fake.Fixture):
                                           "SupportsTranscoding": True, "RunTimeTicks": SECONDS * 10_000_000,
                                           "MediaStreams": film.streams()}]})
         elif path == f"/Videos/{MOVIE}/master.m3u8":
+            film.asked.append(query["VideoCodec"])
             self.reply(film.master(query, uri.query).encode(), "application/vnd.apple.mpegurl")
         elif path == f"/Videos/{MOVIE}/main.m3u8":
             self.reply(film.playlist(query, uri.query).encode(), "application/vnd.apple.mpegurl")
@@ -355,13 +357,20 @@ def flow(phone, code_file, server):
     while phone.ask("/v1/state")[1]["status"] == "opening":
         time.sleep(0.03)
     first = time.monotonic() - asked
-    jobs, encodes = server.film.starts, server.film.encodes
+    opened = server.film
+    asked_for, jobs, encodes, at = [*opened.asked], opened.starts, opened.encodes, opened.at
     state = phone.wait("the film plays from its resume point",
                        lambda s: s["status"] == "playing" and s["position"] >= 29 and s["duration"])
     check(state["item"]["title"] == "Last Local" and abs(state["duration"] - SECONDS) < 2, "Now Playing names it")
     phone.wait("the picture moves", lambda s: s["position"] > state["position"] + 2)
     print(f"TIME {first:.2f} s from the phone's tap to a playing picture, "
           f"{jobs} ffmpeg starts, {encodes} of them encoding", flush=True)
+    copied = opened.film != "hdr10"  # A Simulator shows no HDR.
+    check(asked_for == ["h264,hevc" if copied else "h264"],
+          f"one request, for {'a copy' if copied else 'H.264'} (asked for {asked_for})")
+    check((jobs, encodes) == (1, 0 if copied else 1),
+          f"the server {'copies' if copied else 'encodes'} it and starts once")
+    check(20 <= at <= 30, f"it starts at the resume point (at {at} s)")
     check(phone.command("pause")["status"] == "paused", "pause")
     held = phone.ask("/v1/state")[1]["position"]
     time.sleep(1.5)

@@ -90,17 +90,17 @@ extension TVSession {
         case .play: transport.setPaused(false)
         case .pause: transport.setPaused(true)
         case .toggle: transport.setPaused(!transport.paused)
-        case .seek(let seconds): return seek(transport, to: seconds)
-        case .skip(let seconds): return seek(transport, to: transport.position + seconds)
+        case .seek(let seconds): return move(transport, to: seconds)
+        case .skip(let seconds): return move(transport, to: transport.position + seconds)
         // The Siri Remote and the TV own the volume, and there is no window.
         case .stop, .next, .previous, .volume, .mute, .fullscreen: return false
         }
         return true
     }
 
-    private func seek(_ transport: TVTransport, to seconds: Double) -> Bool {
+    private func move(_ transport: TVTransport, to seconds: Double) -> Bool {
         guard seconds.isFinite, let duration = transport.duration else { return false }
-        transport.seek(to: min(max(0, seconds), duration))
+        seek(transport, to: min(max(0, seconds), duration))
         return true
     }
 }

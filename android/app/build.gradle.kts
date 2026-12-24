@@ -16,8 +16,8 @@ android {
         applicationId = "com.befeast.okplayer.tv"
         minSdk = 28 // also in build-core.sh
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
     }
 
     buildTypes {

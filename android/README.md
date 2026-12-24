@@ -69,6 +69,8 @@ and there are no subtitles yet.
 
 ## Changes
 
+- **0.1.3** (4): **Try again** goes on where the film stopped, the TV may sleep while a film is
+  paused, and a phone's choice no longer opens in the background after somebody left the app.
 - **0.1.2** (3): films with text subtitles start. They play without the subtitles.
 - **0.1.1** (2): films are copied where the TV plays them, and open at the resume point. The
   player accepts only signed requests from a phone, so the iPhone app must be one that signs.
@@ -94,11 +96,12 @@ keystore and a file with its password. An update must have the same key.
 ## Check
 
 `verify-remote.py` runs the whole way on a TV emulator: sign-in with the arrows, pairing, play
-from a closed app with and without the permission, transport, a copied film with a text subtitle, one whose sound
-the TV cannot play, a reboot, and the switch. Every request of its phone is signed. The
+from a closed app with and without the permission, a killed app, transport, a copied film with a
+text subtitle, one that fails and is tried again, one whose sound the TV cannot play, a reboot,
+and the switch. After each part it looks for titles, addresses, codes and tokens in the log. Every request of its phone is signed. The
 steps on the TV are in `tvtest/`. The emulator's core is built with the feature
 `loopback-fixtures`, which keeps a sign-in at the synthetic server; a release has it not.
-With `--shipped` and a signed release it leaves the reboot out; that needs an image that runs
+With `--shipped` and a signed release it leaves the kill and the reboot out; that needs an image that runs
 ARM code, such as Android TV 14 for x86.
 
 ```sh
