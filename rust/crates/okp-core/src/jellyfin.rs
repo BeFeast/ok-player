@@ -727,6 +727,10 @@ impl Jellyfin {
                     }
                     Action::Consent { enabled } => return self.viewing.configure_sync(enabled),
                     Action::Observe(sample) => {
+                        // A shell cannot tell a song from a film that was unavailable before.
+                        if direct::saved::is_music(sample.stream()) {
+                            return Ok(json!({}));
+                        }
                         if self.viewing.may_follow(&sample)
                             && let Err(error) =
                                 direct::saved::follow(server, &mut self.viewing, sample.stream())

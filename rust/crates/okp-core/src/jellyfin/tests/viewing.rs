@@ -1094,3 +1094,21 @@ fn a_film_that_was_open_when_the_places_were_cleared_is_not_followed_again() {
     assert!(later["saved"].is_null());
     calls.join().unwrap();
 }
+
+#[test]
+fn a_song_of_a_saved_row_has_no_place_and_says_so_quietly() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = json!({"Id":ID,"Name":"A Song","Type":"Audio","MediaSources":[
+        {"Id":"edit","Protocol":"File","SupportsDirectPlay":true,"Container":"mp3"}]});
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![(200, account(1), ""), (200, rows, "")]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+    assert_eq!(
+        request(&mut client, observe(&stream, 60.0, false)),
+        json!({})
+    );
+    calls.join().unwrap();
+}

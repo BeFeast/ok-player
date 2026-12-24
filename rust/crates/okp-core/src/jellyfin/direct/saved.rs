@@ -249,7 +249,7 @@ pub(super) fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
     Some((entry.profile, entry.pin.item, entry.pin.edition))
 }
 
-pub(super) fn is_music(location: &str) -> bool {
+pub(in crate::jellyfin) fn is_music(location: &str) -> bool {
     ticket(location).is_some_and(|entry| entry.music)
 }
 
