@@ -32,6 +32,78 @@ public sealed record AccentPalette(
     public AccentRgb ListSelected => (ListAccent ?? AccentLight).WithAlpha(0x1F);
     public AccentRgb ListSelectedHover => (ListAccent ?? AccentLight).WithAlpha(0x29);
 
+    /// <summary>WinUI 3 standard-control accent brush keys and their colours for Light or Dark theme
+    /// dictionaries (HighContrast stays untouched on Windows system colours). Keeps ToggleSwitch, CheckBox,
+    /// RadioButton, SelectorBar, focused TextBox/PasswordBox, and primary ContentDialog/AccentButton controls
+    /// aligned with the active palette accent — or with the Windows system accent when built via
+    /// <see cref="FromSystem"/>.</summary>
+    public IEnumerable<(string Key, AccentRgb Color)> WinUiAccentBrushes(bool dark)
+    {
+        AccentRgb accent = dark ? AccentDark : AccentLight;
+        AccentRgb accentHover = accent.WithAlpha(0xE6);
+        AccentRgb accentPressed = accent.WithAlpha(0xCC);
+        AccentRgb text = dark ? TextDark : TextLight;
+        AccentRgb secondaryText = dark ? SecondaryDark : SecondaryLight;
+        AccentRgb onAccent = dark ? OnAccentDark : OnAccentLight;
+        AccentRgb onAccentPressed = onAccent.WithAlpha(0xB3);
+
+        // Base Fluent v2 accent tokens
+        yield return ("AccentFillColorDefaultBrush", accent);
+        yield return ("AccentFillColorSecondaryBrush", accentHover);
+        yield return ("AccentFillColorTertiaryBrush", accentPressed);
+        yield return ("AccentFillColorSelectedTextBackgroundBrush", accent);
+        yield return ("AccentTextFillColorPrimaryBrush", text);
+        yield return ("AccentTextFillColorSecondaryBrush", secondaryText);
+        yield return ("AccentTextFillColorTertiaryBrush", text.WithAlpha(0xCC));
+        yield return ("TextOnAccentFillColorPrimaryBrush", onAccent);
+        yield return ("TextOnAccentFillColorSecondaryBrush", onAccentPressed);
+        yield return ("TextControlBorderBrushFocused", accent);
+
+        // Control-specific WinUI 3 brushes (XamlControlsResources resolves their defaults via StaticResource
+        // inside its own dictionary, so overriding only AccentFillColorDefaultBrush in a sibling dictionary
+        // leaves ToggleSwitch, CheckBox, RadioButton, ContentDialog primary button and SelectorBar on Windows'
+        // accent unless their own ThemeResource brush keys are overridden too).
+        yield return ("ToggleSwitchFillOn", accent);
+        yield return ("ToggleSwitchFillOnPointerOver", accentHover);
+        yield return ("ToggleSwitchFillOnPressed", accentPressed);
+        yield return ("ToggleSwitchKnobFillOn", onAccent);
+        yield return ("ToggleSwitchKnobFillOnPointerOver", onAccent);
+        yield return ("ToggleSwitchKnobFillOnPressed", onAccentPressed);
+
+        yield return ("CheckBoxCheckBackgroundFillChecked", accent);
+        yield return ("CheckBoxCheckBackgroundFillCheckedPointerOver", accentHover);
+        yield return ("CheckBoxCheckBackgroundFillCheckedPressed", accentPressed);
+        yield return ("CheckBoxCheckBackgroundStrokeChecked", accent);
+        yield return ("CheckBoxCheckBackgroundStrokeCheckedPointerOver", accentHover);
+        yield return ("CheckBoxCheckBackgroundStrokeCheckedPressed", accentPressed);
+        yield return ("CheckBoxCheckGlyphForegroundChecked", onAccent);
+        yield return ("CheckBoxCheckGlyphForegroundCheckedPointerOver", onAccent);
+        yield return ("CheckBoxCheckGlyphForegroundCheckedPressed", onAccentPressed);
+
+        yield return ("RadioButtonOuterEllipseCheckedStroke", accent);
+        yield return ("RadioButtonOuterEllipseCheckedStrokePointerOver", accentHover);
+        yield return ("RadioButtonOuterEllipseCheckedStrokePressed", accentPressed);
+        yield return ("RadioButtonOuterEllipseCheckedFill", accent);
+        yield return ("RadioButtonOuterEllipseCheckedFillPointerOver", accentHover);
+        yield return ("RadioButtonOuterEllipseCheckedFillPressed", accentPressed);
+        yield return ("RadioButtonCheckGlyphFill", onAccent);
+        yield return ("RadioButtonCheckGlyphFillPointerOver", onAccent);
+        yield return ("RadioButtonCheckGlyphFillPressed", onAccentPressed);
+
+        yield return ("AccentButtonBackground", accent);
+        yield return ("AccentButtonBackgroundPointerOver", accentHover);
+        yield return ("AccentButtonBackgroundPressed", accentPressed);
+        yield return ("AccentButtonForeground", onAccent);
+        yield return ("AccentButtonForegroundPointerOver", onAccent);
+        yield return ("AccentButtonForegroundPressed", onAccentPressed);
+
+        yield return ("SelectorBarItemPillFill", accent);
+        yield return ("ListViewItemSelectionIndicatorBrush", accent);
+        yield return ("ListViewItemSelectionIndicatorPointerOverBrush", accentHover);
+        yield return ("ListViewItemSelectionIndicatorPressedBrush", accentPressed);
+        yield return ("NavigationViewSelectionIndicatorForeground", accent);
+    }
+
     private static readonly AccentRgb White = new(0xFF, 0xFF, 0xFF, 0xFF);
     private static readonly AccentRgb NearBlack = new(0xFF, 0x1A, 0x1A, 0x1A);
 

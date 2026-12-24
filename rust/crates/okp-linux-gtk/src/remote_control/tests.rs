@@ -7,6 +7,7 @@ struct Fixture {
     window: gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     toast: Rc<StatusToast>,
+    mpris: Arc<Mutex<MprisSnapshot>>,
     _directory: tempfile::TempDir,
 }
 
@@ -28,11 +29,13 @@ fn fixture() -> Fixture {
         .application(&test_application())
         .build();
     let toast = Rc::new(StatusToast::new());
-    connect(&window, &state, &toast, Arc::default());
+    let mpris = Arc::default();
+    connect(&window, &state, &toast, Arc::clone(&mpris));
     Fixture {
         window,
         state,
         toast,
+        mpris,
         _directory: directory,
     }
 }
@@ -363,6 +366,54 @@ fn what_was_opened_privately_stays_unnamed_after_the_session() {
         (shown.title, shown.media, shown.item, shown.artwork),
         (None, None, None, None)
     );
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn a_video_opened_in_a_private_session_stays_unnamed_for_the_phone_after_it() {
+    on_gtk_thread(|| {
+        let player = fixture();
+        player.enable();
+        let token = player.pair();
+        let open = |source: u64, title: &str| {
+            let mut state = player.state.borrow_mut();
+            state.current_url = Some(format!("https://example.com/{source}.mkv"));
+            state.source_generation = source;
+            state.media_load_state = network_media::MediaLoadState::Playing;
+            *player.mpris.lock().unwrap() = MprisSnapshot {
+                has_media: true,
+                paused: false,
+                source_generation: source,
+                title: title.into(),
+                ..MprisSnapshot::default()
+            };
+        };
+        // One turn of the timer that hands the server its picture.
+        let settle = || {
+            let end = Instant::now() + 3 * TICK;
+            while Instant::now() < end {
+                settle_main_loop(1);
+            }
+        };
+        set_private_session(&mut player.state.borrow_mut(), true);
+        player.wait("the server stops", |state| state.remote.running.is_none());
+        settle();
+        open(41, "Private film");
+        settle();
+        set_private_session(&mut player.state.borrow_mut(), false);
+        player.wait("the server returns", |state| state.remote.running.is_some());
+        settle();
+        let (_, state) = player.ask("GET", "/v1/state", &token, "");
+        assert_eq!(state["status"], "playing");
+        assert!(!state.to_string().contains("Private film"), "{state}");
+
+        open(42, "Film");
+        settle();
+        let (_, state) = player.ask("GET", "/v1/state", &token, "");
+        assert!(state.to_string().contains("Film"), "{state}");
+        player.state.borrow_mut().remote.shut_down();
+        player.window.destroy();
+    });
 }
 
 #[test]

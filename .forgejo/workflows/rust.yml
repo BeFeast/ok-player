@@ -25,14 +25,17 @@ on:
   # event, so nothing is lost: the declaration is re-read live from the API.
 
 # A title or body edit gets its own group (#837): it must not cancel a source run
-# of the same head, which is the evidence the edit run may reuse. Each main commit is
+# of the same head, which is the evidence the edit run may reuse. Edits of one head queue
+# behind each other instead of cancelling (#1577): one of them may be building a head whose
+# source run was cancelled. A queued run holds no runner. Each main commit is
 # its own group: Forgejo queues a whole run behind its group, so a shared one would keep
 # the next commit's required check waiting for this commit's smokes.
 concurrency:
-  group: rust-${{ github.event_name == 'push' && github.sha || github.ref }}-${{ github.event.action == 'edited' && 'edit' || 'source' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: rust-${{ github.event_name == 'push' && github.sha || github.ref }}-${{ github.event.action == 'edited' && github.event.pull_request.head.sha || 'source' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
 
@@ -112,11 +115,14 @@ jobs:
           lookup-only: true
 
       # The build and tests below are evidence about the source tree. They run once per
-      # tree: a title or body edit reuses this check's result on the same head (#837), and
-      # a merge that gives main exactly the tree of the pull request it merged, workflow
-      # file included, reuses the pull request's result. A source push, a reopen, a merge
-      # of an outdated branch, a check that failed, was cancelled or never finished, or any
-      # API problem builds in full. The gates above run every time.
+      # tree: a title or body edit reuses the build of the same head (#837), and a merge
+      # that gives main exactly the tree of the pull request it merged, workflow file
+      # included, reuses the pull request's result. A source push, a reopen, a merge of an
+      # outdated branch, or a head whose build failed or was cancelled builds in full.
+      # While another run still builds the head, an edit run fails here within a minute
+      # (#1577): the check stays closed, no runner waits, and the building run, whose last
+      # step reads the text again, posts the result that counts. The gates above run every
+      # time.
       - name: Reuse source evidence for the same tree
         id: source-evidence
         if: github.event.action == 'edited' || steps.cargo-entry.outputs.cache-hit == 'true'
@@ -125,8 +131,10 @@ jobs:
           FORGEJO_API_URL: ${{ github.api_url }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: >-
-          ./scripts/ci-head-already-passed.py ${{ github.event_name == 'push' && '--merged' || '' }} "$HEAD_SHA"
-          "Rust / Rust workspace (Linux) (pull_request)" >>"$GITHUB_OUTPUT"
+          ./scripts/ci-head-already-passed.py
+          ${{ github.event_name == 'push' && '--merged' || '--edited' }} "$HEAD_SHA"
+          ${{ github.event_name == 'push' && '"Rust / Rust workspace (Linux) (pull_request)"' || 'rust.yml "Rust workspace (Linux)"' }}
+          >>"$GITHUB_OUTPUT"
           && cat "$GITHUB_OUTPUT"
 
       # The whole rule for "Linux smokes" on a pull request: scripts and packaging, the
@@ -242,6 +250,10 @@ jobs:
           /usr/bin/python3 -B scripts/tests/check-workflow-paths.Tests.py
           /usr/bin/python3 -B scripts/check-workflow-paths.py --root .
 
+      - name: One build per commit policy tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: /usr/bin/python3 -B scripts/tests/rust-check-workflow.Tests.py
+
       - name: Lane split policy tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: ./scripts/tests/lane-split.Tests.sh
@@ -289,6 +301,12 @@ jobs:
           cargo test --workspace --lib --bins "${tests[@]/#/--test=}"
           cargo test --workspace --doc
 
+      # An edit run looks for this step by name in the other runs of the head: it succeeds
+      # only after every check of the source did, whatever the title and body say later.
+      - name: Source checks passed
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: git rev-parse HEAD
+
       # A fresh checkout rebuilds every workspace crate whatever the cache holds, and their
       # outputs were two thirds of it: 6 of 9.4 GB unpacked by each run. Only main runs this
       # step and Cargo refuses an unknown name, so a fixed list would turn main red after a
@@ -312,6 +330,19 @@ jobs:
             ~/.cargo/git/db/
             rust/target/
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      # The last step: this run's result replaces that of an edit run which found a bad text
+      # while this one was building, so it must judge the text as it is now (#1577).
+      - name: No unfinished work declared since the start
+        if: github.event_name == 'pull_request'
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_API_URL: ${{ github.api_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          ./scripts/read-forgejo-pr-declaration.py "$PR_NUMBER" "$RUNNER_TEMP"
+          python3 scripts/check-unfinished-work.py --root . \
+            --title-file "$RUNNER_TEMP/pr-title.txt" --body-file "$RUNNER_TEMP/pr-body.txt"
 
   smokes:
     name: Linux smokes

@@ -16,7 +16,8 @@
 
         <ScrollViewer Grid.Row="0" x:Name="Scroll" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollMode="Disabled" ZoomMode="Disabled" Padding="0">
-            <StackPanel MaxWidth="792" HorizontalAlignment="Center" Padding="26,30,26,40">
+            <Grid>
+            <StackPanel MaxWidth="792" HorizontalAlignment="Stretch" Padding="26,30,26,40">
 
                 <!-- header: back + title + search -->
                 <Grid ColumnDefinitions="Auto,*,Auto" MinHeight="44" ColumnSpacing="11">
@@ -92,6 +93,7 @@
                 <!-- offered only while there are files to find or remove -->
                 <StackPanel x:Name="FilterBar" Visibility="Collapsed" Orientation="Horizontal" Spacing="6" Margin="0,14,0,0">
                     <Button x:Name="AllFilter" Click="OnAllFilterClick" Height="28" Padding="0" CornerRadius="14" BorderThickness="0"
+                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
                             Background="{ThemeResource OkSubtleFillStrongBrush}">
                         <Grid>
                             <Border x:Name="AllFilterActive" CornerRadius="14" Background="{ThemeResource OkAccentTintBrush}" />
@@ -100,6 +102,7 @@
                         </Grid>
                     </Button>
                     <Button x:Name="MissingFilter" Click="OnMissingFilterClick" Height="28" Padding="0" CornerRadius="14" BorderThickness="0"
+                            HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
                             Background="{ThemeResource OkSubtleFillStrongBrush}"
                             ToolTipService.ToolTip="Files that are no longer where you opened them">
                         <Grid>
@@ -341,6 +344,7 @@
                     </Border>
                 </Grid>
             </StackPanel>
+            </Grid>
         </ScrollViewer>
 
         <!-- footer: left goes back Home, center records pill, right gear -->

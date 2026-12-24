@@ -118,8 +118,19 @@ if ! grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"; then
   echo 'Pointer did not activate the seek preview' >&2
   exit 1
 fi
-# Keep the pointer stationary through the OSC's hide interval and the worker reply.
+# The card goes away with the controls, so keep the pointer alive until the worker replies.
+for attempt in $(seq 1 40); do
+  grep -Fq 'interaction: seek-thumbnail=shown' "$OUT_DIR/app.log" && break
+  xdotool mousemove --window "$window_id" "$((seek_x + attempt % 2 * 3))" "$seek_y"
+  sleep 0.2
+done
+import -window "$window_id" "$OUT_DIR/card.png"
+# A real pointer left on the timeline must not hold the controls up (#1565).
 sleep 4
+if [[ "$(grep -F 'interaction: chrome revealed=' "$OUT_DIR/app.log" | tail -n1)" != *'revealed=false' ]]; then
+  echo 'The controls stayed up under a resting pointer' >&2
+  exit 1
+fi
 
 xwininfo -root -tree >"$OUT_DIR/tree.txt"
 xwininfo -id "$window_id" >"$OUT_DIR/window.xwininfo"
@@ -138,8 +149,7 @@ if [[ "$width" != "1280" || "$height" != "800" || "$border" != "0" || "$state" !
   exit 1
 fi
 
-# Assert the stationary GTK card received the worker's frame. The screenshot above
-# remains available for visual inspection.
+# Assert the GTK card received the worker's frame; card.png shows it.
 grep -Fq 'interaction: seek-hover=shown' "$OUT_DIR/app.log"
 grep -Fq 'interaction: seek-thumbnail=shown' "$OUT_DIR/app.log"
 

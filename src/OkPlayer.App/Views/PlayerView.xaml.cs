@@ -1618,7 +1618,7 @@ public sealed partial class PlayerView : UserControl
                 Meta = rec.Duration > 0 ? FormatRuntime(rec.Duration) : string.Empty,
                 TimeLeft = chip,
                 Progress = progress,
-                PlaceholderGradient = PosterGradient(Recents.Count),
+                PlaceholderGradient = AccentManager.PosterPlaceholderBrush(Recents.Count),
             };
             if (!string.IsNullOrEmpty(rec.PosterPath) && System.IO.File.Exists(rec.PosterPath))
                 entry.Poster = PosterImage.Load(rec.PosterPath!);
@@ -1698,36 +1698,6 @@ public sealed partial class PlayerView : UserControl
         int h = total / 3600, m = total % 3600 / 60;
         return h > 0 ? $"{h}h {m}m left" : $"{Math.Max(1, m)}m left";
     }
-
-    // Rotating band-04 placeholder gradients so a card without a poster still looks designed.
-    // Soft light placeholders shown while a poster frame decodes (or if a file can't produce one) — they sit
-    // on the light Mica shell, so they read as clean "loading" cards rather than the old near-black blocks.
-    private static readonly (string A, string B)[] PosterPalette =
-    {
-        ("#FFE7EEF4", "#FFCFDCE8"), ("#FFE6EEEB", "#FFCEDED7"), ("#FFEFE9E2", "#FFDBD0C4"),
-        ("#FFEAEAF2", "#FFD3D3E4"), ("#FFEDEAE6", "#FFD8D0C6"),
-    };
-
-    private static Microsoft.UI.Xaml.Media.Brush PosterGradient(int index)
-    {
-        var (a, b) = PosterPalette[index % PosterPalette.Length];
-        return new Microsoft.UI.Xaml.Media.LinearGradientBrush
-        {
-            StartPoint = new Windows.Foundation.Point(0.1, 0),
-            EndPoint = new Windows.Foundation.Point(0.9, 1),
-            GradientStops =
-            {
-                new Microsoft.UI.Xaml.Media.GradientStop { Color = Hex(a), Offset = 0 },
-                new Microsoft.UI.Xaml.Media.GradientStop { Color = Hex(b), Offset = 1 },
-            },
-        };
-    }
-
-    private static Windows.UI.Color Hex(string s)
-        => Windows.UI.Color.FromArgb(0xFF,
-            System.Convert.ToByte(s.Substring(3, 2), 16),
-            System.Convert.ToByte(s.Substring(5, 2), 16),
-            System.Convert.ToByte(s.Substring(7, 2), 16));
 
     private bool _generatingPosters;
 
