@@ -258,6 +258,113 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(scope.Surface, AppearancePalettes.Pair(appearance).ThemedBrushes(dark: true)["OkSurfaceCardBrush"]);
     }
 
+    [Theory]
+    [InlineData(ResolvedPalette.BeFeastLight)]
+    [InlineData(ResolvedPalette.Riviera)]
+    [InlineData(ResolvedPalette.AzureLight)]
+    public void PosterPlaceholder_KeepsOriginalLightGradientsForLightPalettes(ResolvedPalette palette)
+    {
+        var expected = new[]
+        {
+            ("E7EEF4", "CFDCE8"),
+            ("E6EEEB", "CEDED7"),
+            ("EFE9E2", "DBD0C4"),
+            ("EAEAF2", "D3D3E4"),
+            ("EDEAE6", "D8D0C6"),
+        };
+
+        for (int i = 0; i < expected.Length; i++)
+        {
+            var (start, end) = AppearancePalettes.PosterPlaceholder(palette, i);
+            Assert.Equal(expected[i].Item1, $"{start.R:X2}{start.G:X2}{start.B:X2}");
+            Assert.Equal(expected[i].Item2, $"{end.R:X2}{end.G:X2}{end.B:X2}");
+        }
+        // Wraps cleanly for negative and large indices.
+        Assert.Equal(
+            AppearancePalettes.PosterPlaceholder(palette, 4),
+            AppearancePalettes.PosterPlaceholder(palette, -1));
+        Assert.Equal(
+            AppearancePalettes.PosterPlaceholder(palette, 2),
+            AppearancePalettes.PosterPlaceholder(palette, 7));
+    }
+
+    [Theory]
+    [InlineData(ResolvedPalette.BeFeastDark)]
+    [InlineData(ResolvedPalette.Scope)]
+    public void PosterPlaceholder_UsesDarkPaletteSurfacesForDarkPalettes(ResolvedPalette palette)
+    {
+        var seen = new HashSet<(AccentRgb, AccentRgb)>();
+        for (int i = 0; i < AppearancePalettes.PosterPlaceholderCount; i++)
+        {
+            var (start, end) = AppearancePalettes.PosterPlaceholder(palette, i);
+            Assert.Equal(0xFF, start.A);
+            Assert.Equal(0xFF, end.A);
+            Assert.False(start.IsLight, $"slot {i} start should be dark in {palette}");
+            Assert.False(end.IsLight, $"slot {i} end should be dark in {palette}");
+            seen.Add((start, end));
+        }
+        Assert.Equal(AppearancePalettes.PosterPlaceholderCount, seen.Count);
+
+        // Dark palettes follow their own surface family (Scope plum != BeFeast Dark navy).
+        Assert.NotEqual(
+            AppearancePalettes.PosterPlaceholder(ResolvedPalette.BeFeastDark, 0),
+            AppearancePalettes.PosterPlaceholder(ResolvedPalette.Scope, 0));
+    }
+
+    [Theory]
+    [MemberData(nameof(AllPalettes))]
+    public void WinUiAccentBrushes_FollowsActivePaletteWithReadableOnAccentText(ResolvedPalette palette)
+    {
+        bool dark = AppearancePalettes.IsDark(palette);
+        AccentPalette accent = AppearancePalettes.Accent(Showing(palette));
+        Dictionary<string, AccentRgb> brushes = accent.WinUiAccentBrushes(dark)
+            .ToDictionary(entry => entry.Key, entry => entry.Color);
+
+        BrandThemeColors expected = AppearancePalettes.Colors(palette);
+        Assert.Equal(expected.Accent, brushes["AccentFillColorDefaultBrush"]);
+        Assert.Equal(expected.Accent, brushes["TextControlBorderBrushFocused"]);
+        Assert.Equal(expected.Accent, brushes["AccentFillColorSelectedTextBackgroundBrush"]);
+        Assert.Equal(expected.Accent, brushes["ToggleSwitchFillOn"]);
+        Assert.Equal(expected.Accent, brushes["CheckBoxCheckBackgroundFillChecked"]);
+        Assert.Equal(expected.Accent, brushes["RadioButtonOuterEllipseCheckedStroke"]);
+        Assert.Equal(expected.Accent, brushes["AccentButtonBackground"]);
+        Assert.Equal(expected.Accent, brushes["SelectorBarItemPillFill"]);
+        Assert.Equal(expected.Accent, brushes["ListViewItemSelectionIndicatorBrush"]);
+        Assert.Equal(expected.OnAccent, brushes["TextOnAccentFillColorPrimaryBrush"]);
+        Assert.Equal(expected.OnAccent, brushes["ToggleSwitchKnobFillOn"]);
+        Assert.Equal(expected.OnAccent, brushes["CheckBoxCheckGlyphForegroundChecked"]);
+        Assert.Equal(expected.OnAccent, brushes["RadioButtonCheckGlyphFill"]);
+        Assert.Equal(expected.OnAccent, brushes["AccentButtonForeground"]);
+        Assert.Equal(expected.Link, brushes["AccentTextFillColorPrimaryBrush"]);
+        Assert.Equal(expected.Accent.WithAlpha(0xE6), brushes["AccentFillColorSecondaryBrush"]);
+        Assert.Equal(expected.Accent.WithAlpha(0xCC), brushes["AccentFillColorTertiaryBrush"]);
+        Assert.Equal(expected.OnAccent.WithAlpha(0xB3), brushes["TextOnAccentFillColorSecondaryBrush"]);
+        AtLeast(4.5, brushes["TextOnAccentFillColorPrimaryBrush"], brushes["AccentFillColorDefaultBrush"],
+            $"WinUI on-accent text in {palette}");
+    }
+
+    [Fact]
+    public void WinUiAccentBrushes_FollowsWindowsSystemAccentWhenSourceIsSystem()
+    {
+        AccentRgb sysBase = new(0xFF, 0xD1, 0x34, 0x38);
+        AccentRgb sysDark1 = new(0xFF, 0xB0, 0x26, 0x2A);
+        AccentRgb sysDark2 = new(0xFF, 0x8C, 0x1A, 0x1E);
+        AccentRgb sysDark3 = new(0xFF, 0x5C, 0x0F, 0x12);
+        AccentRgb sysLight1 = new(0xFF, 0xE8, 0x5D, 0x60);
+        AccentRgb sysLight2 = new(0xFF, 0xF5, 0x8A, 0x8C);
+        AccentRgb sysLight3 = new(0xFF, 0xFF, 0xB8, 0xB9);
+
+        AccentPalette sys = AccentPalette.FromSystem(sysBase, sysDark1, sysDark2, sysDark3, sysLight1, sysLight2, sysLight3);
+        var light = sys.WinUiAccentBrushes(dark: false).ToDictionary(e => e.Key, e => e.Color);
+        var dark = sys.WinUiAccentBrushes(dark: true).ToDictionary(e => e.Key, e => e.Color);
+
+        Assert.Equal(sysBase, light["AccentFillColorDefaultBrush"]);
+        Assert.Equal(sysBase, light["TextControlBorderBrushFocused"]);
+        Assert.Equal(sysLight2, dark["AccentFillColorDefaultBrush"]);
+        Assert.Equal(sysLight2, dark["TextControlBorderBrushFocused"]);
+        Assert.Equal(sysDark3, dark["TextOnAccentFillColorPrimaryBrush"]);
+    }
+
     /// <summary>The appearance in which <paramref name="active"/> is on screen.</summary>
     private static ResolvedAppearance Showing(ResolvedPalette active)
     {

@@ -2,6 +2,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using OkPlayer.App.Services;
+using Windows.Foundation;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 
@@ -19,6 +20,7 @@ internal static class AccentManager
 {
     private static readonly UISettings _ui = new();
     private static DispatcherQueue? _dispatcher;
+    private static LinearGradientBrush[]? _posterPlaceholders;
 
     /// <summary>Fill the palette brushes, wire the live-update path and apply the current accent once. Call
     /// on the UI thread at startup, after the app resources exist and before the first window: the palette
@@ -90,6 +92,13 @@ internal static class AccentManager
         SetThemed("OkAccentTintBrush", p.TintLight, p.TintDark);
         SetThemed("OkOnAccentBrush", p.OnAccentLight, p.OnAccentDark);
 
+        foreach (var (key, color) in p.WinUiAccentBrushes(dark: false))
+            if (FindThemed(key, "Light") is { } b) b.Color = ToColor(color);
+        foreach (var (key, color) in p.WinUiAccentBrushes(dark: true))
+            if (FindThemed(key, "Dark") is { } b) b.Color = ToColor(color);
+
+        ApplyPosterPlaceholders(appearance.Active);
+
         // Over-video accents are theme-invariant (they sit on the dark video plane) — one bright shade.
         SetFlat("OkSeekFillBrush", p.OverVideo);
         SetFlat("OkOverVideoAccentBrush", p.OverVideo);
@@ -131,6 +140,49 @@ internal static class AccentManager
     /// <summary>The live themed <c>Ok*</c> brush for <paramref name="theme"/>, or null for any other key.</summary>
     internal static Brush? ThemedBrush(string key, ElementTheme theme)
         => FindThemed(key, theme == ElementTheme.Dark ? "Dark" : "Light");
+
+    /// <summary>Live placeholder gradient for a media card without a poster. Shared across Home and History;
+    /// its stops update in place when the active palette changes.</summary>
+    internal static Brush PosterPlaceholderBrush(int index)
+    {
+        EnsurePosterPlaceholders(Appearance.Active);
+        int count = _posterPlaceholders!.Length;
+        int slot = ((index % count) + count) % count;
+        return _posterPlaceholders[slot];
+    }
+
+    private static void EnsurePosterPlaceholders(ResolvedPalette active)
+    {
+        if (_posterPlaceholders is not null)
+            return;
+        _posterPlaceholders = new LinearGradientBrush[AppearancePalettes.PosterPlaceholderCount];
+        for (int i = 0; i < _posterPlaceholders.Length; i++)
+        {
+            var (start, end) = AppearancePalettes.PosterPlaceholder(active, i);
+            _posterPlaceholders[i] = new LinearGradientBrush
+            {
+                StartPoint = new Point(0.1, 0),
+                EndPoint = new Point(0.9, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = ToColor(start), Offset = 0 },
+                    new GradientStop { Color = ToColor(end), Offset = 1 },
+                },
+            };
+        }
+    }
+
+    private static void ApplyPosterPlaceholders(ResolvedPalette active)
+    {
+        if (_posterPlaceholders is null)
+            return;
+        for (int i = 0; i < _posterPlaceholders.Length; i++)
+        {
+            var (start, end) = AppearancePalettes.PosterPlaceholder(active, i);
+            _posterPlaceholders[i].GradientStops[0].Color = ToColor(start);
+            _posterPlaceholders[i].GradientStops[1].Color = ToColor(end);
+        }
+    }
 
     private static SolidColorBrush? FindThemed(string key, string themeKey)
     {
