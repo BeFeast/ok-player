@@ -238,11 +238,6 @@ impl PlannedOpen {
         &self.item
     }
 
-    /// Where to start playing, in seconds, when not where History would.
-    pub fn resume_from(&self) -> Option<f64> {
-        self.resume_from
-    }
-
     /// Whether the end of the previous item chose this open rather than the
     /// user (History records it as automatic).
     pub fn is_automatic(&self) -> bool {

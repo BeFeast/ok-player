@@ -812,16 +812,7 @@ public sealed class HistoryService
     /// mapped network drive) is never hidden on a false Exists; only a genuinely local-and-missing file is
     /// dropped. Without this, an NFS file vanished from recents on any transient blip.</summary>
     private static bool IsListable(string path)
-        => path.Contains("://", StringComparison.Ordinal) || IsNetworkPath(path) || File.Exists(path);
-
-    /// <summary>True for a UNC path or a path on a mapped network drive — see <see cref="OkPlayer.Core.NetworkPath"/>.
-    /// Network paths are never hidden on a false <see cref="File.Exists"/> (a flaky share returns <c>false</c>
-    /// even when the file is there), so an NFS/SMB file doesn't vanish from recents on a transient blip.</summary>
-    public static bool IsNetworkPath(string path) => NetworkPath.IsNetwork(path);
-
-    /// <summary>Testable core (injected drive-type probe) — forwards to <see cref="OkPlayer.Core.NetworkPath"/>.</summary>
-    internal static bool IsNetworkPath(string path, Func<string, DriveType?> rootDriveType)
-        => NetworkPath.IsNetwork(path, rootDriveType);
+        => path.Contains("://", StringComparison.Ordinal) || NetworkPath.IsNetwork(path) || File.Exists(path);
 
     /// <summary>Wipe all watch history (resume positions, recents, bookmarks, user chapters) and its pictures. What
     /// plays goes on, and is not written down again until the viewer opens it again.</summary>

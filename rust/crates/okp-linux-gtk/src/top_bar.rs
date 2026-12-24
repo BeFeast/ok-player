@@ -706,13 +706,6 @@ impl CommandField {
             activator(action);
         }
     }
-
-    /// What the results would do, in order.
-    #[allow(dead_code)]
-    #[cfg(test)]
-    pub(crate) fn result_actions(&self) -> Vec<CommandAction> {
-        self.actions.borrow().clone()
-    }
 }
 
 fn command_row_button(row: &CommandRow) -> gtk::Button {

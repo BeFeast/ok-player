@@ -3244,4 +3244,18 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn the_hdr_row_states_what_happens_and_offers_nothing_to_press() {
+        crate::tests::on_gtk_thread(|| {
+            use crate::tests::find_descendant;
+            let row = settings_hdr_handling_row().upcast::<gtk::Widget>();
+            let name = find_label(&row, "okp-info-label").expect("the name of the row");
+            assert_eq!(name.text(), "HDR handling");
+            assert!(find_label(&row, "okp-settings-value").is_some_and(|v| !v.text().is_empty()));
+            assert!(find_descendant::<gtk::Button>(&row).is_none());
+            assert!(find_descendant::<gtk::Switch>(&row).is_none());
+        });
+    }
 }

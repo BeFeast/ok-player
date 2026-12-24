@@ -16,7 +16,7 @@ pub(crate) struct ReplayCacheRuntime {
 impl Default for ReplayCacheRuntime {
     fn default() -> Self {
         Self::new(
-            app_cache_dir(),
+            thumbnails::cache_base(),
             find_executable(youtube_open::YOUTUBE_RESOLVER),
         )
     }
@@ -283,18 +283,6 @@ pub(crate) fn set_replay_cache_private_session(
 
 pub(crate) fn shutdown_replay_cache(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().replay_cache.shutdown();
-}
-
-/// The app's cache directory, `$XDG_CACHE_HOME/ok-player`: it holds `replay-cache/` and the
-/// fetched lyrics (`lyrics/`).
-pub(crate) fn app_cache_dir() -> PathBuf {
-    if let Some(cache_home) = env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(cache_home).join("ok-player");
-    }
-    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home).join(".cache/ok-player");
-    }
-    env::temp_dir().join("ok-player")
 }
 
 #[cfg(test)]

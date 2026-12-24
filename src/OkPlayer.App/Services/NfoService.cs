@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Threading;
 using System.Threading.Tasks;
 using OkPlayer.Core;
 
@@ -18,7 +17,7 @@ public static class NfoService
 
     /// <summary>Parsed <c>.nfo</c> for <paramref name="mediaPath"/>, or null when there's no usable sidecar.
     /// Local files only (a remote read could stall). Never throws.</summary>
-    public static Task<NfoMetadata?> GetAsync(string mediaPath, CancellationToken ct = default)
+    public static Task<NfoMetadata?> GetAsync(string mediaPath)
     {
         if (string.IsNullOrEmpty(mediaPath) || mediaPath.Contains("://", StringComparison.Ordinal))
             return Task.FromResult<NfoMetadata?>(null);
@@ -33,14 +32,13 @@ public static class NfoService
                 string folderMovie = Path.Combine(dir, "movie.nfo");
                 foreach (string candidate in new[] { sameName, folderMovie })
                 {
-                    ct.ThrowIfCancellationRequested();
                     if (Read(candidate) is { } xml && NfoMetadata.Parse(xml) is { } nfo)
                         return nfo;
                 }
             }
-            catch { /* unreadable path / permissions / cancellation — treat as no .nfo */ }
+            catch { /* unreadable path / permissions — treat as no .nfo */ }
             return null;
-        }, ct);
+        });
     }
 
     private static string? Read(string path)

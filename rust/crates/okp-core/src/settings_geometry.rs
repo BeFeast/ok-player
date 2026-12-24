@@ -55,14 +55,6 @@ impl SettingsGeometry {
         lines
     }
 
-    /// Distance from the rail search's magnifier to the start of its query: the Windows
-    /// rail's 8 px, where stock GTK leaves 6 (#751, #753).
-    pub fn rail_search_gap(&self) -> Option<f64> {
-        let icon = self.plane(RAIL_SEARCH_ICON_PLANE)?;
-        let query = self.plane(RAIL_SEARCH_QUERY_PLANE)?;
-        Some(query.bounds.x - (icon.bounds.x + icon.bounds.width))
-    }
-
     /// The named plane, if this sample carries it.
     pub fn plane(&self, name: &str) -> Option<&Plane> {
         self.planes.iter().find(|plane| plane.name == name)
@@ -217,17 +209,5 @@ mod tests {
             assert!(line.contains(" page=appearance "), "{line}");
             assert!(line.contains(" seq=9 "), "{line}");
         }
-    }
-
-    #[test]
-    fn the_rail_search_gap_is_measured_from_the_magnifier_to_the_query() {
-        let mut geometry = about();
-        assert_eq!(geometry.rail_search_gap(), Some(8.0));
-        let entry = geometry.plane(RAIL_SEARCH_PLANE).expect("rail search");
-        assert_eq!(entry.bounds.height, 32.0);
-        geometry
-            .planes
-            .retain(|plane| plane.name != RAIL_SEARCH_QUERY_PLANE);
-        assert_eq!(geometry.rail_search_gap(), None);
     }
 }

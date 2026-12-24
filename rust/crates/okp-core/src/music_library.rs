@@ -64,21 +64,6 @@ impl MusicAlbum {
         }
     }
 
-    /// The detail line: `1989 · 9 songs · 38 min`, skipping what is unknown.
-    pub fn summary(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(year) = self.year {
-            parts.push(year.to_string());
-        }
-        let count = self.tracks.len();
-        parts.push(format!("{count} song{}", if count == 1 { "" } else { "s" }));
-        if let Some(total) = self.total_duration() {
-            let minutes = (total / 60.0).round() as u64;
-            parts.push(format!("{} min", minutes.max(1)));
-        }
-        parts.join(" · ")
-    }
-
     /// Sum of the track durations, when every track's duration is known.
     pub fn total_duration(&self) -> Option<f64> {
         if self.tracks.is_empty() {
@@ -465,7 +450,6 @@ mod tests {
             .collect();
         assert_eq!(titles, ["Crystal Ann", "Alison Hell"]);
         assert_eq!(alice_album.tracks[1].duration, Some(3.0));
-        assert_eq!(alice_album.summary(), "1989 · 2 songs · 1 min");
         let octavarium = albums.iter().find(|a| a.title == "Octavarium").unwrap();
         assert_eq!(octavarium.artist.as_deref(), Some("Dream Theater"));
         assert_eq!(octavarium.year, Some(2005));

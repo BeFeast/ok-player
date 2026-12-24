@@ -64,17 +64,8 @@ internal static partial class MpvNative
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial MpvError mpv_command_async(MpvHandle handle, ulong replyUserData, [In] string?[] args);
 
-    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial MpvError mpv_set_property_string(MpvHandle handle, string name, string data);
-
     [LibraryImport(Lib, EntryPoint = "mpv_get_property_string", StringMarshalling = StringMarshalling.Utf8)]
     internal static partial IntPtr mpv_get_property_string_raw(MpvHandle handle, string name);
-
-    [LibraryImport(Lib, EntryPoint = "mpv_set_property", StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial MpvError mpv_set_property_double(MpvHandle handle, string name, MpvFormat format, ref double data);
-
-    [LibraryImport(Lib, EntryPoint = "mpv_set_property", StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial MpvError mpv_set_property_flag(MpvHandle handle, string name, MpvFormat format, ref int data);
 
     [LibraryImport(Lib, EntryPoint = "mpv_get_property", StringMarshalling = StringMarshalling.Utf8)]
     internal static partial MpvError mpv_get_property_double(MpvHandle handle, string name, MpvFormat format, out double data);

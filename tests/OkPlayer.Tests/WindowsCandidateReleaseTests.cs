@@ -82,6 +82,29 @@ public sealed class WindowsCandidateReleaseTests
         Assert.Equal(WindowsCandidateRelease.ManifestFileName, plan.UploadOrder[^2]);
     }
 
+    /// <summary>The published build is 41. An installed candidate goes only forward, and back only to a package that is
+    /// the one it was.</summary>
+    [Fact]
+    public void Assemble_RefusesABuildThatIsNotNewer_AndAPreviousPackageThatIsAnother()
+    {
+        WindowsCandidateManifest published = Manifest(SourceSha, 41);
+        WindowsCandidateArtifact full = published.Artifacts.Single();
+        WindowsCandidatePlan Assemble(long build, string previousSha, long previousSize)
+        {
+            byte[] package = Encoding.UTF8.GetBytes("package");
+            return WindowsCandidateRelease.Assemble(OtherSha, build, "builder", DateTimeOffset.Parse("2026-07-20T12:00:00Z"),
+                Feed(build, FullName(build), Sha(package), package.LongLength),
+                new Dictionary<string, byte[]> { [FullName(build)] = package },
+                published, Feed(41, full.Name, previousSha, previousSize));
+        }
+
+        Assert.Equal(42, Assemble(42, full.Sha256, full.Size).Manifest.BuildNumber);
+        Assert.Throws<InvalidOperationException>(() => Assemble(41, full.Sha256, full.Size));
+        Assert.Throws<InvalidOperationException>(() => Assemble(40, full.Sha256, full.Size));
+        Assert.Throws<InvalidDataException>(() => Assemble(42, new string('0', 64), full.Size));
+        Assert.Throws<InvalidDataException>(() => Assemble(42, full.Sha256, full.Size + 1));
+    }
+
     [Fact]
     public void Assemble_RejectsWrongPackageIdOrTamperedBytes()
     {

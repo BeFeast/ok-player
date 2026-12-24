@@ -168,6 +168,29 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     [Fact]
+    public async Task Consent_taken_back_while_a_report_is_on_its_way_stops_that_report()
+    {
+        var player = await StartAsync();
+        await player.SetSyncAsync(true, player.ConsentScope);
+        await OpenAsync(player);
+        player.Observe(1800, Length, playing: true);
+        await player.RecentAsync(); // whatever that asks is answered
+
+        int answered = _server.Calls.Count;
+        _alive.Reset();
+        player.StopWatching();
+        for (var clock = Stopwatch.StartNew(); _server.Calls.Count == answered; await Task.Delay(5))
+            Assert.True(clock.Elapsed < Limit, "The server was not asked about the film first.");
+        var off = player.SetSyncAsync(false, player.ConsentScope);
+        _alive.Set();
+        await off;
+        player.Shutdown(Limit);
+
+        Assert.Empty(Reports);
+        Assert.Equal(1800, (await OpenAsync(await StartAsync())).Start);
+    }
+
+    [Fact]
     public async Task A_private_session_during_a_film_leaves_the_old_place_and_tells_nobody()
     {
         var player = await StartAsync();

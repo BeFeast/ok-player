@@ -522,13 +522,14 @@ mod tests {
         assert_eq!(format_editable_time(59.9999997), "01:00");
         assert_eq!(format_editable_time(3610.041667), "01:00:10.041667");
         assert!(ClipFrameSteps::project(time, None, Some(20.0), None).is_none());
-        let args = build_encode_args(
+        let args = build_encode_args_with_audio(
             Path::new("source.mov"),
             ClipExportSelection {
                 start_seconds: 1.041667,
                 end_seconds: 2.083333,
             },
             ClipExportFormat::VideoClip,
+            ClipExportAudio::Original,
             Path::new("target.mp4"),
         );
         assert!(args.windows(2).any(|w| w == ["-ss", "1.041667"]));

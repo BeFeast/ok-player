@@ -535,15 +535,6 @@ impl BuildDecision {
     pub fn should_build(&self) -> bool {
         matches!(self, Self::Build { .. })
     }
-
-    /// The resolved SHA, whichever variant this is.
-    #[must_use]
-    pub fn sha(&self) -> &str {
-        match self {
-            Self::Build { head_sha } => head_sha,
-            Self::SkipUnchanged { sha } => sha,
-        }
-    }
 }
 
 /// Outcome of a single bounded gate.

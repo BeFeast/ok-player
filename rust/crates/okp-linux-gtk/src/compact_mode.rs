@@ -643,3 +643,123 @@ fn schedule_compact_snap(window: gtk::ApplicationWindow, drag_started: Rc<Cell<b
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{descendants_with_class, on_gtk_thread, settle_main_loop, test_application};
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn compact_mode_trades_the_player_chrome_for_its_own_and_gives_it_back() {
+        on_gtk_thread(|| {
+            let window = gtk::ApplicationWindow::builder()
+                .application(&test_application())
+                .default_width(1000)
+                .default_height(600)
+                .build();
+            let root = tempfile::tempdir().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+                history: history::HistoryStore::open_test(root.path().join("history.json")),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let chrome = Rc::new(ChromeVisibility::new());
+            let controls = build_controls(
+                &window,
+                Rc::new(RefCell::new(None)),
+                Rc::clone(&state),
+                Rc::new(Cell::new(false)),
+                Rc::new(Cell::new(false)),
+                Rc::clone(&toast),
+                Rc::clone(&chrome),
+            );
+            chrome.set_child(&controls_bar(&controls));
+            let title_bar = build_player_window_chrome(&window, Rc::clone(&toast));
+            let browse = build_empty_surface(&window, Rc::clone(&state), Rc::clone(&toast));
+            let mode = CompactMode::build(
+                &window,
+                CompactModeInputs {
+                    state: Rc::clone(&state),
+                    status_toast: toast,
+                    chrome: &chrome,
+                    window_chrome: &title_bar,
+                    controls: &controls,
+                    empty_surface: &browse,
+                    resize_handles: Vec::new(),
+                },
+            );
+            let stage = gtk::Overlay::new();
+            stage.set_child(Some(&gtk::DrawingArea::new()));
+            stage.add_overlay(chrome.widget());
+            stage.add_overlay(title_bar.widget());
+            for overlay in mode.overlays() {
+                stage.add_overlay(overlay);
+            }
+            window.set_child(Some(&stage));
+            window.present();
+            settle_main_loop(20);
+
+            toggle_compact_mode(&window);
+            assert!(
+                !window_compact_mode_active(&window),
+                "with nothing open there is no picture to shrink the window to"
+            );
+
+            {
+                let mut state = state.borrow_mut();
+                state.current_file = Some(root.path().join("film.mkv"));
+                state.current_video_dimensions = Some(VideoDimensions {
+                    width: 1280,
+                    height: 720,
+                });
+            }
+            chrome.set_has_media(true);
+            let compact_controls_shown = || mode.overlays().map(|overlay| overlay.is_visible());
+            let player_chrome_shown = || {
+                let osc = chrome.widget();
+                [
+                    osc.is_visible(),
+                    osc.is_sensitive(),
+                    osc.can_target(),
+                    title_bar.widget().is_visible(),
+                ]
+            };
+            assert_eq!(player_chrome_shown(), [true; 4]);
+            assert_eq!(compact_controls_shown(), [false; 3]);
+
+            toggle_compact_mode(&window);
+            // Pointer travel over the small window asks for the controls again.
+            chrome.show_for_activity();
+            settle_main_loop(10);
+            assert!(window_compact_mode_active(&window));
+            assert_eq!(window.default_size(), (480, 270), "the small window");
+            assert_eq!(compact_controls_shown(), [true; 3]);
+            assert_eq!(
+                player_chrome_shown(),
+                [false; 4],
+                "the full control bar and the title bar stay off the small window"
+            );
+
+            assert!(restore_compact_mode(&window));
+            settle_main_loop(40);
+            assert!(!window_compact_mode_active(&window));
+            assert_eq!(compact_controls_shown(), [false; 3]);
+            assert_eq!(
+                player_chrome_shown(),
+                [true; 4],
+                "leaving compact mode gives the player its controls back"
+            );
+
+            toggle_compact_mode(&window);
+            let close = descendants_with_class(stage.upcast_ref(), "okp-compact-close");
+            close[0]
+                .downcast_ref::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+            assert!(!has_loaded_media(&state), "the cross closes the film");
+            window.destroy();
+        });
+    }
+}

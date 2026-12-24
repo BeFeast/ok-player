@@ -501,20 +501,6 @@ impl Entry {
         }
     }
 
-    pub fn smb_url(&self) -> Option<&str> {
-        match self {
-            Self::Smb(entry) => Some(entry.url()),
-            _ => None,
-        }
-    }
-
-    pub fn http_url(&self) -> Option<&str> {
-        match self {
-            Self::Http(entry) => Some(entry.url()),
-            _ => None,
-        }
-    }
-
     fn capture(item: &PlaylistItem) -> Option<Self> {
         match item {
             PlaylistItem::Local(path) => Some(Self::Local(path.clone())),

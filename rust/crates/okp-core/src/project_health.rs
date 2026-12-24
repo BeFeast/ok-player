@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::candidate_channel::{AcceptanceStatus, CandidateFeed};
+use crate::candidate_channel::{AcceptanceStatus, CandidateFeed, is_hex};
 use crate::update_selection::compare_versions;
 use crate::velopack_artifacts::LINUX_VELOPACK_PACKAGE_ID;
 
@@ -1729,10 +1729,6 @@ fn check_with_reason_codes(
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
-}
-
-fn is_hex(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

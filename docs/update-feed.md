@@ -32,7 +32,8 @@ All installed builds poll a channel manifest under `https://befeast.github.io/ok
   overridable via `OKP_LINUX_DEB_FEED_URL`; parsed by `okp_core::update_selection::DebFeed` and
   `select_deb_update_from_feed`). Its shape is purpose-built for the `.deb` lane and differs from
   the Velopack manifests: it names the newest release's `ok-player_*_amd64.deb` and its
-  `SHA256SUMS` URL, which the shell verifies before handing the package to `pkexec` (#132).
+  `SHA256SUMS` URL. The shell reads only the version from it, to say that an update exists. It
+  does not download, verify or install the package: the system's package manager does.
 
 Shared invariants across all three feeds:
 

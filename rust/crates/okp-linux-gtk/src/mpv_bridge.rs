@@ -2085,11 +2085,7 @@ pub(crate) fn connect_state_poll(
         // maximized loads still consume their deliberate no-resize skip immediately.
         if source_loaded
             && env::var_os("OKP_WINDOW_SIZE").is_none()
-            && window.is_mapped()
-            && (window.is_fullscreen()
-                || window.is_maximized()
-                || player_window_fit_area_available(&window, &window_bounds))
-            && let Some(request) = take_initial_window_fit(&state)
+            && let Some(request) = take_window_fit_when_placed(&window, &window_bounds, &state)
         {
             fit_player_window_to_video(
                 &window,
@@ -2662,6 +2658,21 @@ pub(crate) fn take_initial_window_fit(
     let mut state = state.borrow_mut();
     let source_generation = state.source_generation;
     state.initial_window_fit.take(source_generation)
+}
+
+/// The first fit of the source that is open, once the window is on a monitor. Until then it
+/// stays pending; a fullscreen or maximized window uses it up without a resize.
+pub(crate) fn take_window_fit_when_placed(
+    window: &gtk::ApplicationWindow,
+    window_bounds: &RefCell<Option<PlayerWindowBounds>>,
+    state: &Rc<RefCell<PlayerState>>,
+) -> Option<window_fit::InitialFitRequest> {
+    let placed = window.is_fullscreen()
+        || window.is_maximized()
+        || player_window_fit_area_available(window, window_bounds);
+    (window.is_mapped() && placed)
+        .then(|| take_initial_window_fit(state))
+        .flatten()
 }
 
 fn run_presentation_exercise(state: &Rc<RefCell<PlayerState>>, playback: Option<PlaybackState>) {

@@ -89,7 +89,7 @@ impl LyricsRenderState {
             // is the settings' `lyrics.lrclib_base_url`, or lrclib.net.
             coordinator: Rc::new(RefCell::new(SessionLyrics::new(
                 Arc::new(|| {}),
-                Some(app_cache_dir()),
+                Some(thumbnails::cache_base()),
                 lrclib_base_url,
             ))),
             rendered: RefCell::new(None),
@@ -733,7 +733,7 @@ impl LyricsSurface {
         self.state.rendered.replace(None);
         self.state.rendered_karaoke.replace(None);
         self.state.rendered_stage.replace(None);
-        clear_list_box_children(&self.list);
+        clear_box(&self.list);
         self.state.rows.borrow_mut().clear();
         self.state.active.set(None);
     }
@@ -912,7 +912,7 @@ impl LyricsSurface {
     /// Replace the rendered sheet from the projected view. Clears the old rows, resets the
     /// highlight, and picks the header/body for the synced / plain / status case.
     fn rebuild(&self, view: &LyricsLookupView, state: &Rc<RefCell<PlayerState>>) {
-        clear_list_box_children(&self.list);
+        clear_box(&self.list);
         self.state.rows.borrow_mut().clear();
         self.state.active.set(None);
         self.header.set_text(&view.header);
@@ -1185,12 +1185,6 @@ fn lyrics_status_row(
     }
 
     row.upcast()
-}
-
-fn clear_list_box_children(list: &gtk::Box) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
 }
 
 /// Scroll the active row toward the vertical centre of the viewport. Defensive: if the row has no

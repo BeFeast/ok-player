@@ -388,26 +388,6 @@ pub enum UpdateChannel {
     Candidate,
 }
 
-impl UpdateChannel {
-    /// Parses the cross-shell string encoding, defaulting to `Public` for any
-    /// unknown or absent value so a typo never silently enrolls an install in
-    /// the candidate channel.
-    pub fn from_setting(value: Option<&str>) -> Self {
-        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("candidate") => Self::Candidate,
-            _ => Self::Public,
-        }
-    }
-
-    /// The persisted string encoding.
-    pub fn as_setting(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Candidate => "candidate",
-        }
-    }
-}
-
 /// Update-check preference. Always serialized (matching both shells), default on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpdateSettings {
@@ -863,30 +843,6 @@ mod tests {
             .unwrap(),
             HistoryRetention::ALL
         );
-    }
-
-    #[test]
-    fn update_channel_parses_and_defaults_to_public() {
-        assert_eq!(
-            UpdateChannel::from_setting(Some("candidate")),
-            UpdateChannel::Candidate
-        );
-        assert_eq!(
-            UpdateChannel::from_setting(Some("Candidate")),
-            UpdateChannel::Candidate
-        );
-        assert_eq!(
-            UpdateChannel::from_setting(Some("public")),
-            UpdateChannel::Public
-        );
-        // Unknown or absent never silently enrolls in the candidate channel.
-        assert_eq!(
-            UpdateChannel::from_setting(Some("beta")),
-            UpdateChannel::Public
-        );
-        assert_eq!(UpdateChannel::from_setting(None), UpdateChannel::Public);
-        assert_eq!(UpdateChannel::Candidate.as_setting(), "candidate");
-        assert_eq!(UpdateChannel::Public.as_setting(), "public");
     }
 
     #[test]

@@ -1153,4 +1153,59 @@ mod tests {
             window.close();
         });
     }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn space_in_a_settings_window_pauses_before_the_focused_button_sees_it() {
+        crate::tests::on_gtk_thread(|| {
+            use glib::translate::IntoGlib;
+            let state = Rc::new(RefCell::new(PlayerState {
+                mpv: Some(Mpv::new().expect("libmpv is required")),
+                ..PlayerState::default()
+            }));
+            let paused = || {
+                crate::tests::settle_main_loop(15);
+                let state = state.borrow();
+                state.mpv.as_ref().unwrap().playback_state().unwrap().paused
+            };
+            let window = gtk::Window::new();
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let button = gtk::Button::with_label("Check for updates");
+            let recorder = gtk::Button::with_label("Press a key");
+            recorder.add_css_class("is-capturing");
+            content.append(&button);
+            content.append(&recorder);
+            window.set_child(Some(&content));
+            let gtk_own = window.observe_controllers().n_items();
+            connect_companion_play_pause_space(&window, Rc::clone(&state));
+            let controllers = window.observe_controllers();
+            assert_eq!(controllers.n_items(), gtk_own + 1);
+            let keys = (0..controllers.n_items())
+                .filter_map(|index| controllers.item(index).and_downcast())
+                .find(|keys: &gtk::EventControllerKey| {
+                    keys.propagation_phase() == gtk::PropagationPhase::Capture
+                })
+                .expect("the window hears a key before its buttons do");
+            let none = gdk::ModifierType::empty();
+            let space = gdk::Key::space.into_glib();
+            let press = || keys.emit_by_name::<bool>("key-pressed", &[&space, &65_u32, &none]);
+            let release = || keys.emit_by_name::<()>("key-released", &[&space, &65_u32, &none]);
+            window.present();
+            let before = paused();
+
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&button));
+            assert!(press(), "the button must not be pressed as well");
+            assert!(press(), "nor by the repeats of a held key");
+            assert_eq!(paused(), !before, "a held Space pauses once");
+            release();
+            assert!(press());
+            assert_eq!(paused(), before, "the next press resumes");
+            release();
+
+            gtk::prelude::GtkWindowExt::set_focus(&window, Some(&recorder));
+            assert!(!press(), "a field recording a shortcut takes the Space");
+            assert_eq!(paused(), before);
+            window.destroy();
+        });
+    }
 }

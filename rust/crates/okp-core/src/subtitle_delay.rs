@@ -1,5 +1,4 @@
-//! Subtitle-delay entry parsing and delay readout formatting, extracted from
-//! the Linux GTK shell (EPIC #134, B7). The Windows flyout edits the delay
+//! Subtitle-delay entry parsing and delay readout formatting. The Windows flyout edits the delay
 //! through a numeric NumberBox, so entry parsing has no C# counterpart; the
 //! label mirrors the Windows toast/readout format (`{ms:+0;-0;0} ms`). See the
 //! compatibility note in docs/core-compatibility.md.

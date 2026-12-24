@@ -943,20 +943,6 @@ impl SettingsStore {
         }
     }
 
-    pub fn set_replay_cache_max_bytes(&mut self, max_bytes: u64) -> bool {
-        if !(crate::replay_cache::MIN_REPLAY_CACHE_CAPACITY_BYTES
-            ..=crate::replay_cache::MAX_REPLAY_CACHE_CAPACITY_BYTES)
-            .contains(&max_bytes)
-        {
-            return false;
-        }
-        if self.replay_cache_max_bytes() != max_bytes {
-            self.data.online_video.replay_cache_max_bytes = Some(max_bytes);
-            self.dirty = true;
-        }
-        true
-    }
-
     pub fn set_youtube_cookies_source(&mut self, source: YoutubeCookiesSource) {
         if self.youtube_cookies_source() != source {
             // Keep `Off` absent so default settings files stay minimal.
@@ -1009,13 +995,6 @@ impl SettingsStore {
         if self.restore_uri_scheme_default() != restore {
             // Absent rather than `false`, so a default document stays free of the section.
             self.data.integration.restore_uri_scheme_default = restore.then_some(true);
-            self.dirty = true;
-        }
-    }
-
-    pub fn set_uri_scheme_handling_enabled(&mut self, enabled: bool) {
-        if self.uri_scheme_handling_enabled() != enabled {
-            self.data.integration.handle_uri_scheme = Some(enabled);
             self.dirty = true;
         }
     }

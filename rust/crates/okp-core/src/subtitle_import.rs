@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExternalSubtitleOrigin {
     LocalFile,
-    OnlineSearch { provider: String, result_id: String },
     Scribe,
 }
 
@@ -22,20 +21,6 @@ impl ExternalSubtitleImport {
         Self {
             path: path.into(),
             origin: ExternalSubtitleOrigin::LocalFile,
-        }
-    }
-
-    pub(crate) fn online_search(
-        path: impl Into<PathBuf>,
-        provider: impl Into<String>,
-        result_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            path: path.into(),
-            origin: ExternalSubtitleOrigin::OnlineSearch {
-                provider: provider.into(),
-                result_id: result_id.into(),
-            },
         }
     }
 
