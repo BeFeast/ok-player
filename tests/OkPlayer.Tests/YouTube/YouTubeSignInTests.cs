@@ -480,6 +480,53 @@ public class YouTubeAccountTests
     }
 
     [Fact]
+    public async Task A_profile_that_its_browser_still_holds_does_not_hold_up_the_player_or_a_new_sign_in()
+    {
+        if (OperatingSystem.IsWindows() || Environment.UserName == "root")
+            return; // the stand-in for a browser that holds its profile is a folder that may not be written
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        string held = account.BeginSignIn()!.ProfileFolder;
+        string inside = Path.Combine(held, "EBWebView");
+        Directory.CreateDirectory(inside);
+        File.WriteAllText(Path.Combine(inside, "Cookies"), "profile");
+        File.SetUnixFileMode(inside, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        Task<YouTubeSignOutResult> signOut;
+        YouTubeSignInAttempt later;
+        try
+        {
+            signOut = Task.Run(() => account.SignOut());
+            for (int waited = 0; File.Exists(Saved) && waited < 200; waited++)
+                await Task.Delay(25);
+            Assert.False(File.Exists(Saved)); // the sign-in itself is gone at once
+            await Task.Delay(300);            // by now the sign-out is busy with the profile
+
+            // What the window of the player needs meanwhile answers at once.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            account.PrivateBegan();
+            later = account.BeginSignIn()!;
+            Assert.True(later.Live);
+            Assert.False(account.SignedIn);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), "the lock was held while the profile was deleted");
+            Assert.False(signOut.IsCompleted);
+
+            // A sign-in window opened meanwhile has its own profile.
+            Directory.CreateDirectory(Path.Combine(later.ProfileFolder, "EBWebView"));
+        }
+        finally
+        {
+            File.SetUnixFileMode(inside, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        YouTubeSignOutResult result = await signOut.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(result.Complete);
+        Assert.False(Directory.Exists(held));
+        Assert.True(Directory.Exists(Path.Combine(later.ProfileFolder, "EBWebView"))); // not the sign-out's to remove
+        Assert.True(later.Live);
+    }
+
+    [Fact]
     public void Closing_the_player_stops_the_runs_with_the_sign_in()
     {
         YouTubeAccount account = Open();

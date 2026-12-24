@@ -116,6 +116,9 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     private sealed class ActiveRun
     {
         public CancellationTokenSource Stop { get; } = new();
+
+        /// <summary>Set under the lock: from then on the run may not use the sign-in.</summary>
+        public bool Withdrawn { get; set; }
         public TaskCompletionSource Ended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -194,7 +197,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn
                 allowed: () =>
                 {
                     lock (_gate)
-                        return version == _version && !active.Stop.IsCancellationRequested && !_isPrivate();
+                        return version == _version && !active.Withdrawn && !_isPrivate();
                 },
                 rotated: changed => Rotated(version, changed),
                 ended: () =>
@@ -275,14 +278,16 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     /// private session that began or a sign-out cannot be overtaken by a save that was already on its way.</summary>
     internal bool Commit(YouTubeSignInAttempt attempt, IReadOnlyList<YouTubeCookie> cookies)
     {
+        ActiveRun[] runs;
         lock (_gate)
         {
             if (!ReferenceEquals(_attempt, attempt) || _isPrivate() || !Store(cookies))
                 return false;
             _attempt = null;
             _version++; // another sign-in: what earlier runs bring back is not for it
-            StopRuns();
+            runs = Withdraw();
         }
+        Stop(runs);
         Changed?.Invoke();
         return true;
     }
@@ -331,10 +336,20 @@ public sealed class YouTubeAccount : IYouTubeSignIn
         }
     }
 
-    // Under the lock.
-    private Task StopRuns()
+    /// <summary>Under the lock: the runs lose the sign-in at once.</summary>
+    private ActiveRun[] Withdraw()
     {
-        ActiveRun[] runs = _runs.ToArray(); // a run may end, and leave the list, while it is being stopped
+        ActiveRun[] runs = _runs.ToArray();
+        foreach (ActiveRun run in runs)
+            run.Withdrawn = true;
+        return runs;
+    }
+
+    /// <summary>After the lock: tell the runs to stop. What a run does when it is told (kill yt-dlp, delete its
+    /// cookies file, give itself back) may take a moment and may need the lock, so nothing waits for it here.</summary>
+    /// <returns>Done when every run has ended.</returns>
+    private static Task Stop(ActiveRun[] runs)
+    {
         foreach (ActiveRun run in runs)
         {
             try { run.Stop.Cancel(); }
@@ -347,50 +362,83 @@ public sealed class YouTubeAccount : IYouTubeSignIn
     /// sign-in stop. Runs without it are not touched. The saved sign-in stays for later.</summary>
     public void PrivateBegan()
     {
+        ActiveRun[] runs;
         lock (_gate)
         {
             _attempt = null;
-            StopRuns();
+            runs = Withdraw();
         }
+        Stop(runs);
     }
 
     /// <summary>The player closes: stop the runs that hold the sign-in, wait for their cookies files to go, and
     /// remove what is left of them.</summary>
     public bool Shutdown(TimeSpan? wait = null)
     {
-        Task ended;
+        ActiveRun[] runs;
         lock (_gate)
         {
             _attempt = null;
-            ended = StopRuns();
+            runs = Withdraw();
         }
-        bool inTime = Wait(ended, wait ?? TimeSpan.FromSeconds(5));
+        bool inTime = Wait(Stop(runs), wait ?? TimeSpan.FromSeconds(5));
         return YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero) && inTime;
     }
 
     /// <summary>Remove the sign-in. First it is withdrawn from everything that holds it, then the yt-dlp runs
     /// with it are stopped and waited for, and only then the files go: the saved cookies, the cookies files of
-    /// lookups and the profiles of sign-in windows. The sign-in window must be closed first.</summary>
+    /// lookups and the profiles of sign-in windows. The sign-in window must be closed first. The profiles are
+    /// deleted outside the lock, because their browser may hold them for seconds, and only those that were there
+    /// when the sign-in was removed: a sign-in window opened meanwhile keeps its own.</summary>
     /// <returns>What is off the disk. Calling again tries again.</returns>
     public YouTubeSignOutResult SignOut(TimeSpan? wait = null)
     {
-        Task ended;
+        ActiveRun[] runs;
         lock (_gate)
         {
             _version++; // from here on no run may use or bring back the sign-in
             _attempt = null;
-            ended = StopRuns();
+            runs = Withdraw();
         }
-        Wait(ended, wait ?? RunsEndWithin);
-        YouTubeSignOutResult result;
+        Wait(Stop(runs), wait ?? RunsEndWithin);
+        bool account, files;
+        string[] profiles;
         lock (_gate)
         {
-            bool account = Delete(FilePath) && !Path.Exists(FilePath);
-            bool files = YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero) && !YouTubeCookieFile.AnyLeft(CookieFolder);
-            result = new YouTubeSignOutResult(account, files, RemoveFolder(ProfilesFolder, attempts: 40));
+            account = Delete(FilePath) && !Path.Exists(FilePath);
+            files = YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero) && !YouTubeCookieFile.AnyLeft(CookieFolder);
+            profiles = ListProfiles();
         }
+        bool profilesGone = RemoveProfiles(profiles);
         Changed?.Invoke();
-        return result;
+        return new YouTubeSignOutResult(account, files, profilesGone);
+    }
+
+    private string[] ListProfiles()
+    {
+        try
+        {
+            return Directory.Exists(ProfilesFolder) ? Directory.GetFileSystemEntries(ProfilesFolder) : [];
+        }
+        catch (Exception e) when (IsStorageFailure(e))
+        {
+            return [ProfilesFolder]; // unreadable: say that something is left
+        }
+    }
+
+    /// <summary>Delete these profiles and nothing else, then their folder if it is empty.</summary>
+    private bool RemoveProfiles(string[] profiles)
+    {
+        bool gone = true;
+        foreach (string profile in profiles)
+            gone &= File.Exists(profile) ? Delete(profile) : RemoveFolder(profile, attempts: 40);
+        try
+        {
+            if (Directory.Exists(ProfilesFolder))
+                Directory.Delete(ProfilesFolder); // only when nothing is in it
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* a newer window's profile is there */ }
+        return gone;
     }
 
     private static bool Wait(Task ended, TimeSpan limit)
