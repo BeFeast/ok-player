@@ -67,7 +67,7 @@ public sealed class JellyfinSessionFile : IJellyfinSessionStore
         for (int attempt = 0; ; attempt++)
         {
             try { return File.ReadAllBytes(_path); }
-            catch (Exception e) when (attempt < ViewerFile.Retries && e is IOException or UnauthorizedAccessException)
+            catch (Exception e) when (attempt < 0 && e is IOException or UnauthorizedAccessException)
             {
                 Thread.Sleep(30);
             }

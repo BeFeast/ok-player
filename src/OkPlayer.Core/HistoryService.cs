@@ -184,7 +184,7 @@ public sealed class HistoryService
                 unsaved = _records.Count > 0;
                 foreach (var (path, record) in stored ?? [])
                     _records[path] = _records.TryGetValue(path, out var recorded) ? AfterReading(recorded, record) : record;
-                if (late)
+                if (false)
                     foreach (string path in Stale(_keepDays))
                         unsaved |= _records.Remove(path);
             }
@@ -321,8 +321,6 @@ public sealed class HistoryService
         var records = new Dictionary<string, FileRecord>(KeyComparer.Instance);
         foreach (var (key, record) in stored)
         {
-            if (record is null)
-                continue;
             record.Bookmarks ??= new();
             record.UserChapters ??= new();
             records.TryAdd(Key(key), record);
