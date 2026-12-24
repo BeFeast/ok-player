@@ -183,18 +183,31 @@ public class YouTubeAccountTests
     /// <summary>Turns every byte around, and like DPAPI refuses what it did not make.</summary>
     private sealed class Flip : IDataProtector
     {
+        public int Unprotected;
+
         public byte[] Protect(byte[] data) => [0xF1, .. data.Select(b => (byte)~b)];
 
-        public byte[] Unprotect(byte[] data) => data is [0xF1, .. var rest]
-            ? [.. rest.Select(b => (byte)~b)] : throw new CryptographicException();
+        public byte[] Unprotect(byte[] data)
+        {
+            Unprotected++;
+            return data is [0xF1, .. var rest] ? [.. rest.Select(b => (byte)~b)] : throw new CryptographicException();
+        }
     }
+
+    private readonly Flip _flip = new();
+    private YouTubeAccount? _opened;
 
     private readonly string _folder = SignInSamples.NewFolder();
     private long _now = SignInSamples.Now;
 
     private bool _private;
 
-    private YouTubeAccount Open() => new(_folder, new Flip(), () => _now, () => _private);
+    // As a player that starts again: the one before it has ended and let go of the sign-in.
+    private YouTubeAccount Open()
+    {
+        _opened?.Dispose();
+        return _opened = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+    }
 
     /// <summary>What a run would be handed now.</summary>
     private static IReadOnlyList<YouTubeCookie>? Held(YouTubeAccount account)
@@ -224,7 +237,7 @@ public class YouTubeAccountTests
         string onDisk = Encoding.Latin1.GetString(File.ReadAllBytes(Saved));
         Assert.DoesNotContain("SAPISID", onDisk);
         Assert.DoesNotContain("secret", onDisk);
-        Assert.Equal([Saved], Directory.GetFiles(_folder)); // no staging file stays
+        Assert.Equal([Saved], Directory.GetFiles(_folder).Where(file => !file.EndsWith(".lock"))); // no staging file stays
         Assert.Equal(["SAPISID", "LOGIN_INFO", "SID"], Held(Open())!.Select(c => c.Name));
         Assert.True(Open().SignedIn);
     }
@@ -347,7 +360,6 @@ public class YouTubeAccountTests
         Assert.True(account.Save(SignInSamples.SignedIn()));
         YouTubeSignInRun run = account.Begin()!;
         Assert.True(run.Allowed);
-        bool storeThereWhenRunEnded = false;
         using CancellationTokenRegistration stopped = run.Stopped.Register(() => { });
 
         Task<YouTubeSignOutResult> signOut = Task.Run(() => account.SignOut());
@@ -357,13 +369,11 @@ public class YouTubeAccountTests
         Assert.True(run.Stopped.IsCancellationRequested); // the run is told to stop
         Assert.False(run.Allowed);                        // and may not use the sign-in any more
         await Task.Delay(150);
-        Assert.False(signOut.IsCompleted);                // nothing is deleted while it still runs
-        storeThereWhenRunEnded = File.Exists(Saved);
+        Assert.False(signOut.IsCompleted);                // it is not over while that run still goes
         run.Rotated([SignInSamples.Cookie("SAPISID", "rotated")]); // what it brings back is dropped
         run.Dispose();
 
         Assert.True((await signOut).Complete);
-        Assert.True(storeThereWhenRunEnded);
         Assert.False(File.Exists(Saved));
         Assert.Null(Held(account));
     }
@@ -413,7 +423,7 @@ public class YouTubeAccountTests
         Assert.Null(account.Begin());
         Assert.Null(account.BeginSignIn());
         Assert.False(account.Save(Other()));
-        Assert.True(account.SignedIn); // it is kept for later, only not used
+        Assert.Equal(YouTubeAccountState.PrivateSaved, account.State()); // it is kept for later, only not used
 
         _private = false;
         Assert.Equal("SAPISID-secret", Held(account)![0].Value); // nothing was written meanwhile
@@ -553,6 +563,163 @@ public class YouTubeAccountTests
         Assert.False(Directory.Exists(held));
         Assert.True(Directory.Exists(Path.Combine(early, "EBWebView"))); // not the sign-out's to remove
         Assert.True(Directory.Exists(Path.Combine(later, "EBWebView")));
+    }
+
+    // ---- the second review ----
+
+    private async Task<Task<YouTubeSignOutResult>> SignOutThatWaitsFor(YouTubeAccount account, YouTubeSignInRun run)
+    {
+        Task<YouTubeSignOutResult> signOut = Task.Run(() => account.SignOut());
+        for (int waited = 0; !run.Stopped.IsCancellationRequested && waited < 400; waited++)
+            await Task.Delay(25);
+        Assert.True(run.Stopped.IsCancellationRequested);
+        Assert.False(signOut.IsCompleted);
+        return signOut;
+    }
+
+    [Fact]
+    public async Task While_a_sign_out_waits_for_a_run_nobody_is_handed_the_old_sign_in()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun run = account.Begin()!;
+
+        Task<YouTubeSignOutResult> signOut = await SignOutThatWaitsFor(account, run);
+
+        Assert.False(File.Exists(Saved)); // gone together with the withdrawal, not after the wait
+        Assert.Null(account.Begin());     // another video opened meanwhile gets nothing
+        Assert.False(account.SignedIn);
+        run.Dispose();
+        Assert.True((await signOut).Complete);
+    }
+
+    [Fact]
+    public async Task A_sign_in_made_while_a_sign_out_waits_for_a_run_stays()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun run = account.Begin()!;
+
+        Task<YouTubeSignOutResult> signOut = await SignOutThatWaitsFor(account, run);
+        Assert.True(account.Save(Other())); // the viewer signs in again at once
+        run.Dispose();
+        YouTubeSignOutResult result = await signOut;
+
+        Assert.True(result.AccountGone); // the old one is
+        Assert.Equal("other-account", Held(account)![0].Value);
+    }
+
+    [Fact]
+    public void A_run_that_has_not_ended_may_still_write_its_cookies_file()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        using YouTubeSignInRun run = account.Begin()!; // a yt-dlp that does not end in time
+
+        YouTubeSignOutResult result = account.SignOut(Briefly);
+
+        Assert.True(result.AccountGone);
+        Assert.False(result.FilesGone);
+        Assert.False(result.Complete);
+    }
+
+    [Fact]
+    public void A_run_that_a_private_session_stopped_writes_nothing_back_after_that_session()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        using YouTubeSignInRun run = account.Begin()!;
+
+        _private = true;
+        account.PrivateBegan();
+        _private = false; // switched off again before the stopped run comes back
+
+        Assert.False(run.Allowed);
+        run.Rotated([SignInSamples.Cookie("SAPISID", "late")]);
+        Assert.Equal("SAPISID-secret", Held(account)![0].Value);
+    }
+
+    [Fact]
+    public void A_private_session_does_not_read_the_saved_sign_in_even_for_settings()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        Assert.Equal(YouTubeAccountState.SignedIn, account.State());
+        int before = _flip.Unprotected;
+        Assert.True(before > 0);
+
+        _private = true;
+        Assert.Equal(YouTubeAccountState.PrivateSaved, account.State());
+        Assert.False(account.SignedIn);
+        Assert.True(account.HasData);
+        Assert.Null(account.Begin());
+        Assert.Equal(before, _flip.Unprotected); // nothing was decrypted
+
+        Assert.True(account.SignOut().Complete); // removing it needs no reading either
+        Assert.Equal(YouTubeAccountState.PrivateNothing, account.State());
+        Assert.Equal(before, _flip.Unprotected);
+        _private = false;
+        Assert.Equal(YouTubeAccountState.NotSignedIn, account.State());
+    }
+
+    [Fact]
+    public void A_second_player_neither_uses_nor_clears_the_sign_in_of_the_first()
+    {
+        YouTubeAccount first = Open();
+        Assert.True(first.Save(SignInSamples.SignedIn()));
+        Assert.True(first.Available);
+        using YouTubeSignInRun run = first.Begin()!;
+        using YouTubeCookieFile file = YouTubeCookieFile.Write(first.CookieFolder, run.Cookies); // its yt-dlp runs
+        string profile = first.BeginSignIn()!.ProfileFolder;
+        Directory.CreateDirectory(profile);
+
+        using var second = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        Assert.False(second.Available);
+        Assert.Equal(YouTubeAccountState.OtherPlayer, second.State());
+        Assert.Null(second.Begin());
+        Assert.Null(second.BeginSignIn());
+        Assert.False(second.Save(Other()));
+        Assert.False(second.SignOut().Complete);
+
+        Assert.True(File.Exists(file.Path)); // its start cleared nothing, and neither did asking
+        Assert.True(Directory.Exists(profile));
+        Assert.True(File.Exists(Saved));
+        Assert.Equal("SAPISID-secret", Held(first)![0].Value);
+
+        // The first player ends, as when the viewer closes it and opens it again at once: the second, which
+        // started while the first was still closing, has the sign-in from then on.
+        first.Dispose();
+        Assert.Equal(YouTubeAccountState.SignedIn, second.State());
+        Assert.True(second.Available);
+        Assert.Equal("SAPISID-secret", Held(second)![0].Value);
+        Assert.NotNull(second.BeginSignIn());
+        Assert.False(File.Exists(file.Path)); // and it cleared what its start could not
+        Assert.False(Directory.Exists(profile));
+
+        // A player that has ended does not take it back.
+        Assert.False(first.Available);
+        second.Dispose();
+        Assert.False(second.Available);
+        Assert.Null(second.Begin());
+        using var third = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        Assert.True(third.Available);
+    }
+
+    [Fact]
+    public void A_save_that_a_crash_cut_short_leaves_nothing_behind()
+    {
+        string staged = Saved + ".0123456789abcdef.tmp";
+        Directory.CreateDirectory(_folder);
+        File.WriteAllText(staged, "half");
+        YouTubeAccount account = Open();
+        Assert.False(File.Exists(staged)); // the start of the player clears it
+
+        File.WriteAllText(staged, "half");
+        Assert.True(account.HasData);
+        Assert.Equal(YouTubeAccountState.LeftoverFiles, account.State());
+        Assert.True(account.SignOut().Complete);
+        Assert.False(File.Exists(staged));
+        Assert.False(account.HasData);
     }
 
     [Fact]
@@ -1003,13 +1170,41 @@ public class YouTubeSignInResolveTests
         Assert.All(runs, arguments => Assert.True(
             arguments.ToList().IndexOf("--no-plugin-dirs") < arguments.ToList().IndexOf("--"))); // an option, not an operand
         Assert.Equal("deno:path-deno.exe", Deno(runs[0]));
+        Assert.DoesNotContain("--no-js-runtimes", runs[0]);
+        Assert.DoesNotContain("--no-js-runtimes", runs[1]);
+        // Without a Deno of its own the run is told to use none: left alone, yt-dlp would find one in PATH.
         Assert.Null(Deno(runs[2]));
+        Assert.Contains("--no-js-runtimes", runs[2]);
 
         runs.Clear();
         await new YouTubeResolver(
             () => [new YouTubeToolset("yt-dlp.exe", "path-deno.exe", Own: true, OwnDeno: "own-deno.exe")], run, Soon, null,
             new FakeSignIn(SignInSamples.SignedIn())).ResolveAsync(Link(), privateSession: false);
         Assert.Equal("deno:own-deno.exe", Deno(runs[2]));
+        // First the list is cleared, then the player's own is named: the other order would clear that too.
+        Assert.True(runs[2].ToList().IndexOf("--no-js-runtimes") < runs[2].ToList().IndexOf("--js-runtimes"));
+        Assert.Equal(1, runs[2].Count(argument => argument == "--js-runtimes"));
+    }
+
+    [Fact]
+    public async Task A_run_that_was_called_off_does_not_start()
+    {
+        string marker = Path.Combine(SignInSamples.NewFolder(), "started");
+        (string shell, string[] arguments) = OperatingSystem.IsWindows()
+            ? (Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe", new[] { "/c", "echo started>" + marker }) // the temp path has no spaces
+            : ("/bin/sh", new[] { "-c", "echo started > '" + marker + "'" });
+
+        // The program does run when nobody called it off.
+        await BoundedProcess.RunAsync(shell, arguments, Soon, CancellationToken.None);
+        Assert.True(File.Exists(marker));
+        File.Delete(marker);
+
+        using var calledOff = new CancellationTokenSource();
+        calledOff.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => BoundedProcess.RunAsync(shell, arguments, Soon, calledOff.Token));
+        await Task.Delay(500);
+        Assert.False(File.Exists(marker));
     }
 
     [Fact]
@@ -1090,6 +1285,7 @@ public class YouTubeSignInResolveTests
         Assert.Equal(1, runs);
         Assert.Equal(YouTubeSignInOffer.Unavailable, refused.Offer);
         Assert.Empty(withdrawn.FilesLeft());
+        Assert.False(Directory.Exists(withdrawn.CookieFolder)); // no cookies file was ever written for it
     }
 
     [Fact]

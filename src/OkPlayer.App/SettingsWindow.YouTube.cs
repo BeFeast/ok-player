@@ -29,32 +29,41 @@ public sealed partial class SettingsWindow
 
     private async void ShowYouTubeAccount()
     {
-        bool signedIn, hasData;
+        OkPlayer.Core.YouTubeAccountState state;
+        bool hasData;
         try
         {
-            // Reads and decrypts a file.
-            (signedIn, hasData) = await Task.Run(() => (YouTubeSignIn.Account.SignedIn, YouTubeSignIn.Account.HasData));
+            // A private session reads and decrypts nothing for this; otherwise it reads a file.
+            (state, hasData) = await Task.Run(() => (YouTubeSignIn.Account.State(), YouTubeSignIn.Account.HasData));
         }
         catch (Exception)
         {
-            (signedIn, hasData) = (false, true);
+            (state, hasData) = (OkPlayer.Core.YouTubeAccountState.LeftoverFiles, true);
         }
         if (_closed)
             return;
+        bool signedIn = state == OkPlayer.Core.YouTubeAccountState.SignedIn;
+        bool other = state == OkPlayer.Core.YouTubeAccountState.OtherPlayer;
         bool isPrivate = YouTubeSignIn.IsPrivate;
-        YouTubeAccountStatus.Text = (signedIn, isPrivate) switch
+        YouTubeAccountStatus.Text = state switch
         {
-            (true, false) => "Signed in.",
-            (true, true) => "Signed in. This private session does not use the sign-in.",
-            (false, false) when hasData => "Not signed in. Files of an earlier sign-in are still on this computer.",
-            (false, false) => "Not signed in.",
-            (false, true) => "Not signed in. A private session cannot sign in: turn Private session off first.",
+            OkPlayer.Core.YouTubeAccountState.SignedIn => "Signed in.",
+            OkPlayer.Core.YouTubeAccountState.LeftoverFiles =>
+                "Not signed in. Files of an earlier sign-in are still on this computer.",
+            OkPlayer.Core.YouTubeAccountState.PrivateSaved =>
+                "Private session: a YouTube sign-in is not used and not read. Sign-in data is saved on this computer.",
+            OkPlayer.Core.YouTubeAccountState.PrivateNothing =>
+                "Private session: a YouTube sign-in is not used. To sign in, turn Private session off first.",
+            OkPlayer.Core.YouTubeAccountState.OtherPlayer =>
+                "Another OK Player that is already running has the YouTube sign-in. Use Settings there.",
+            _ => "Not signed in.",
         };
         YouTubeSignInButton.Content = signedIn ? "Sign in again\u2026" : "Sign in to YouTube\u2026";
-        YouTubeSignInButton.IsEnabled = !isPrivate && !_youTubeBusy;
+        YouTubeSignInButton.IsEnabled = !isPrivate && !other && !_youTubeBusy;
         // For as long as anything of a sign-in is on disk, live or not, there is something to remove.
-        YouTubeSignOutButton.Content = signedIn ? "Sign out" : "Remove sign-in files";
-        YouTubeSignOutButton.Visibility = signedIn || hasData ? Visibility.Visible : Visibility.Collapsed;
+        YouTubeSignOutButton.Content = signedIn || state == OkPlayer.Core.YouTubeAccountState.PrivateSaved
+            ? "Sign out" : "Remove sign-in files";
+        YouTubeSignOutButton.Visibility = !other && (signedIn || hasData) ? Visibility.Visible : Visibility.Collapsed;
         YouTubeSignOutButton.IsEnabled = !_youTubeBusy;
     }
 
