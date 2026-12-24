@@ -844,3 +844,39 @@ fn tv_plays_granted_camera_video_with_hls_and_stops_only_that_session() {
         assert!(!req.line.contains("api_key") && !req.line.contains("/Sessions/Playing"));
     }
 }
+
+#[test]
+fn a_tv_gets_a_copy_of_what_it_names_and_an_apple_tv_names_nothing() {
+    let item = format!("{:032x}", 2);
+    let film = json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+        "MediaStreams":[{"Type":"Video","Index":0,"Codec":"h264","Profile":"High","Level":40,
+            "Width":1920,"Height":1080,"VideoRangeType":"SDR"}]}]})
+    .to_string();
+    let decoder = json!({"h264":{"level":42,"width":1920,"height":1088,"bitrate":60_000_000,
+        "pixels":125_337_600.0},"hevc":null,"aac":8,"ac3":0,"eac3":0,"hdr10":false,"hlg":false});
+    for (extra, copied) in [
+        (json!({}), true),
+        (json!({"tv":decoder}), true),
+        (json!({"tv":decoder,"safe":true}), false),
+        (json!({"tv":{}}), false),
+    ] {
+        let (origin, calls) = serve(vec![
+            body(LOGIN),
+            page(vec![root(1, "Clips", "homevideos")]),
+            page(vec![child(1, 2, "Clip", "Video")]),
+            body(&film),
+            (204, vec![]),
+        ]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &origin);
+        configure(&mut client, false);
+        children(&mut client, 1, 1, 0);
+        let mut play = json!({"action":"tvplay","id":item,"start":12.5});
+        for (key, value) in extra.as_object().unwrap() {
+            play[key] = value.clone();
+        }
+        assert_eq!(request(&mut client, play)["copied"], copied, "{extra}");
+        request(&mut client, json!({"action":"tvstop"}));
+        calls.join().unwrap();
+    }
+}

@@ -127,7 +127,8 @@ enum Action {
         parent: Uuid,
         ids: Vec<Uuid>,
     },
-    /// `hdr`: the screen shows HDR. `safe`: copying this video has failed.
+    /// `tv`: what this TV plays. An Apple TV names only `hdr`, whether its screen shows
+    /// HDR. `safe`: copying this video has failed.
     TvPlay {
         id: String,
         #[serde(default)]
@@ -136,6 +137,7 @@ enum Action {
         hdr: bool,
         #[serde(default)]
         safe: bool,
+        tv: Option<tv_format::Tv>,
     },
     /// How long the server took for each part of the open TV stream.
     TvTimes,
@@ -571,11 +573,12 @@ impl Jellyfin {
                         start,
                         hdr,
                         safe,
+                        tv,
                     } => {
                         self.catalogue.title(&id)?;
                         let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
                         self.tv_stream = None;
-                        let (stream, copied) = server.tv_stream(item, start, hdr, safe)?;
+                        let (stream, copied) = server.tv_stream(item, start, hdr, tv, safe)?;
                         let reply = json!({"stream":stream.url(),"copied":copied});
                         self.tv_stream = Some(stream);
                         return Ok(reply);

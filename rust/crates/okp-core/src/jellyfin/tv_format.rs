@@ -1,14 +1,72 @@
-//! What Jellyfin may hand to an Apple TV 4K untouched. The server compares the
+//! What Jellyfin may hand to a TV untouched. The server compares the
 //! request with the source (`EncodingHelper.CanStreamCopyVideo` and
 //! `CanStreamCopyAudio`), so the request has to name exactly what the TV plays;
 //! anything else keeps the H.264 request that the server can always produce.
+use serde::Deserialize;
 use serde_json::Value;
 
-/// Far above any film on a home server, and within what the decoder takes.
-const MAX_BITRATE: u64 = 160_000_000;
-/// H.264 5.2 and HEVC 5.1, as Jellyfin writes them.
-const MAX_LEVEL_H264: f64 = 52.0;
-const MAX_LEVEL_HEVC: f64 = 153.0;
+/// What a TV and its screen play. What is missing does not play.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Tv {
+    h264: Option<Decoder>,
+    hevc: Option<Decoder>,
+    /// Main 10. Not every decoder has it.
+    hevc10: Option<Decoder>,
+    /// The most channels, decoded or passed on to what is connected.
+    aac: u64,
+    ac3: u64,
+    eac3: u64,
+    /// What the screen shows.
+    hdr10: bool,
+    hlg: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct Decoder {
+    /// As Jellyfin writes it: 52 is H.264 5.2 and 153 is HEVC 5.1.
+    level: f64,
+    width: u64,
+    height: u64,
+    bitrate: u64,
+    /// In a second. Without it the level says enough.
+    pixels: Option<f64>,
+}
+
+impl Tv {
+    /// An Apple TV 4K, which does not name its decoders.
+    pub(super) fn apple(hdr: bool) -> Self {
+        let decoder = |level| {
+            Some(Decoder {
+                level,
+                width: 4096,
+                height: 2304,
+                // Far above any film on a home server, and within what the decoder takes.
+                bitrate: 160_000_000,
+                pixels: None,
+            })
+        };
+        Self {
+            h264: decoder(52.0),
+            hevc: decoder(153.0),
+            hevc10: decoder(153.0),
+            aac: 8,
+            ac3: 8,
+            eac3: 8,
+            hdr10: hdr,
+            hlg: hdr,
+        }
+    }
+
+    fn channels(&self, codec: &str) -> u64 {
+        match codec {
+            "aac" => self.aac,
+            "ac3" => self.ac3,
+            "eac3" => self.eac3,
+            _ => 0,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Format {
@@ -17,10 +75,10 @@ pub(super) struct Format {
     pub(super) copies_video: bool,
 }
 
-/// `hdr`: the TV and its screen show HDR. `safe`: a copy has failed before.
-pub(super) fn choose(source: &Value, hdr: bool, safe: bool) -> Format {
+/// `safe`: a copy has failed before.
+pub(super) fn choose(source: &Value, tv: &Tv, safe: bool) -> Format {
     let video = first(source, "Video", |_| true);
-    let Some(video) = video.filter(|video| !safe && plays(video, hdr)) else {
+    let Some(video) = video.filter(|video| !safe && plays(video, tv)) else {
         return Format {
             query: "VideoCodec=h264&AudioCodec=aac&VideoBitrate=12000000&AudioBitrate=192000\
                     &MaxAudioChannels=2&MaxWidth=1920&MaxHeight=1080&SegmentContainer=ts\
@@ -50,7 +108,7 @@ pub(super) fn choose(source: &Value, hdr: bool, safe: bool) -> Format {
     let channels = audio.and_then(|audio| audio["Channels"].as_u64());
     query.push_str(&match codec.to_ascii_lowercase().as_str() {
         // An audio limit would turn a 640 kbit/s AC-3 track into AAC.
-        codec @ ("aac" | "ac3" | "eac3") if channels.is_some_and(|n| (1..=8).contains(&n)) => {
+        codec if channels.is_some_and(|n| (1..=tv.channels(codec)).contains(&n)) => {
             format!("&AudioCodec={codec}&MaxAudioChannels=8")
         }
         _ => "&AudioCodec=aac&AudioBitrate=192000&MaxAudioChannels=2".to_owned(),
@@ -70,20 +128,21 @@ fn first<'a>(source: &'a Value, kind: &str, fits: impl Fn(&Value) -> bool) -> Op
         .min_by_key(|stream| stream["Index"].as_i64())
 }
 
-fn plays(video: &Value, hdr: bool) -> bool {
+fn plays(video: &Value, tv: &Tv) -> bool {
     let text = |key: &str| video[key].as_str().unwrap_or("");
     let within = |key: &str, most: u64| video[key].as_u64().is_some_and(|n| n > 0 && n <= most);
-    let level = |most: f64| video["Level"].as_f64().is_none_or(|level| level <= most);
-    if video["IsInterlaced"] == true
-        || video["IsAnamorphic"] == true
-        || !within("Width", 4096)
-        || !within("Height", 2304)
-        || video["BitRate"]
-            .as_u64()
-            .is_some_and(|rate| rate > MAX_BITRATE)
-    {
+    if video["IsInterlaced"] == true || video["IsAnamorphic"] == true {
         return false;
     }
+    let fits = |decoder: Option<Decoder>| {
+        decoder.is_some_and(|most| {
+            within("Width", most.width)
+                && within("Height", most.height)
+                && video["Level"].as_f64().is_none_or(|n| n <= most.level)
+                && video["BitRate"].as_u64().is_none_or(|n| n <= most.bitrate)
+                && most.pixels.is_none_or(|most| pixels(video) <= most)
+        })
+    };
     let range = text("VideoRangeType");
     match text("Codec").to_ascii_lowercase().as_str() {
         "h264" => {
@@ -94,31 +153,39 @@ fn plays(video: &Value, hdr: bool) -> bool {
                 && video["BitDepth"].as_u64().is_none_or(|bits| bits == 8)
                 && video["IsAVC"] != false
                 && range == "SDR"
-                && level(MAX_LEVEL_H264)
+                && fits(tv.h264)
         }
         "hevc" => {
-            matches!(text("Profile"), "Main" | "Main 10")
-                && matches!(text("PixelFormat"), "" | "yuv420p" | "yuv420p10le")
+            fits(match text("Profile") {
+                "Main" => tv.hevc,
+                "Main 10" => tv.hevc10,
+                _ => None,
+            }) && matches!(text("PixelFormat"), "" | "yuv420p" | "yuv420p10le")
                 && video["BitDepth"].as_u64().is_none_or(|bits| bits <= 10)
-                && level(MAX_LEVEL_HEVC)
                 && match range {
                     "SDR" => true,
                     // Dolby Vision 7 and 8 carry a base layer that is HDR10 or HLG by
                     // itself. Without DOVI in the request the server labels it as that.
                     "HDR10"
                     | "HDR10Plus"
-                    | "HLG"
                     | "DOVIWithHDR10"
                     | "DOVIWithHDR10Plus"
-                    | "DOVIWithHLG"
                     | "DOVIWithEL"
-                    | "DOVIWithELHDR10Plus" => hdr,
+                    | "DOVIWithELHDR10Plus" => tv.hdr10,
+                    "HLG" | "DOVIWithHLG" => tv.hlg,
                     // Profile 5 has no such layer.
                     _ => false,
                 }
         }
         _ => false,
     }
+}
+
+/// In a second, at the rate the film has or else at the highest usual one.
+fn pixels(video: &Value) -> f64 {
+    let number = |key: &str| video[key].as_f64().filter(|n| *n > 0.0);
+    let rate = number("RealFrameRate").or_else(|| number("AverageFrameRate"));
+    number("Width").unwrap_or(0.0) * number("Height").unwrap_or(0.0) * rate.unwrap_or(60.0)
 }
 
 #[cfg(test)]
@@ -148,7 +215,22 @@ mod tests {
     }
 
     fn ask(video: Value, audio: Value, hdr: bool) -> Format {
-        choose(&json!({"MediaStreams":[audio,video]}), hdr, false)
+        on(&Tv::apple(hdr), video, audio)
+    }
+
+    fn on(tv: &Tv, video: Value, audio: Value) -> Format {
+        choose(&json!({"MediaStreams":[audio,video]}), tv, false)
+    }
+
+    /// A TV box with a 4K decoder for HEVC and a smaller one for H.264, on an HDR10 screen
+    /// behind a receiver for Dolby Digital.
+    fn a_box(changes: Value) -> Tv {
+        let hevc = json!({"level":153,"width":3840,"height":2160,"bitrate":100_000_000,
+            "pixels":3840.0 * 2160.0 * 60.0});
+        let tv = json!({"hevc":hevc,"hevc10":hevc,"aac":8,"ac3":6,"hdr10":true,
+            "h264":{"level":42,"width":1920,"height":1088,"bitrate":60_000_000,
+                "pixels":1920.0 * 1088.0 * 60.0}});
+        serde_json::from_value(with(tv, changes)).unwrap()
     }
 
     #[test]
@@ -231,11 +313,11 @@ mod tests {
                 "{video}"
             );
         }
-        assert_eq!(choose(&json!({}), true, false).query, today);
+        assert_eq!(choose(&json!({}), &Tv::apple(true), false).query, today);
         // An SDR screen gets the server's tone mapping, and a copy that failed is not repeated.
         assert_eq!(ask(hevc("HDR10"), audio("aac", 2), false).query, today);
         assert!(ask(hevc("SDR"), audio("aac", 2), false).copies_video);
-        let failed = choose(&json!({"MediaStreams":[h264()]}), true, true);
+        let failed = choose(&json!({"MediaStreams":[h264()]}), &Tv::apple(true), true);
         assert_eq!(failed.query, today);
     }
 
@@ -257,9 +339,83 @@ mod tests {
         let two = json!({"MediaStreams":[h264(), {"Type":"Audio","Index":4,"Codec":"aac","Channels":2},
             {"Type":"Audio","Index":2,"Codec":"dts","Channels":6}]});
         assert!(
-            choose(&two, true, false)
+            choose(&two, &Tv::apple(true), false)
                 .query
                 .contains("AudioCodec=aac&AudioBitrate")
         );
+    }
+
+    #[test]
+    fn a_tv_that_names_its_decoders_gets_only_what_they_take() {
+        let aac = || audio("aac", 2);
+        let copied = |changes: Value, video: Value| on(&a_box(changes), video, aac()).copies_video;
+        let main = || {
+            with(
+                hevc("SDR"),
+                json!({"Profile":"Main","PixelFormat":"yuv420p","BitDepth":8}),
+            )
+        };
+        assert!(copied(json!({}), h264()));
+        assert!(copied(
+            json!({}),
+            with(hevc("HDR10"), json!({"RealFrameRate":59.94}))
+        ));
+        // No decoder, no 10-bit one, and no names at all.
+        assert!(!copied(json!({"h264":null}), h264()));
+        assert!(!copied(json!({"hevc":null}), main()));
+        assert!(!copied(json!({"hevc10":null}), hevc("SDR")));
+        assert!(copied(json!({"hevc10":null}), main()));
+        assert!(!on(&Tv::default(), h264(), aac()).copies_video);
+        // Larger, of a higher level, or with more bits or pictures than the decoder takes.
+        let limits = [
+            json!({"Width":3840,"Height":2160}),
+            json!({"Height":1200}),
+            json!({"Level":50}),
+            json!({"BitRate":61_000_000}),
+            json!({"RealFrameRate":120}),
+            json!({"AverageFrameRate":120}),
+        ];
+        for limit in limits {
+            assert!(!copied(json!({}), with(h264(), limit.clone())), "{limit}");
+        }
+        // 4K at an unknown rate may be 60 pictures a second.
+        let slow = json!({"hevc10":{"level":153,"width":3840,"height":2160,"bitrate":100_000_000,
+            "pixels":3840.0 * 2160.0 * 30.0}});
+        assert!(!copied(slow.clone(), hevc("HDR10")));
+        assert!(copied(
+            slow,
+            with(hevc("HDR10"), json!({"RealFrameRate":23.976}))
+        ));
+    }
+
+    #[test]
+    fn a_tv_gets_only_the_hdr_its_screen_shows() {
+        for (range, hdr10, hlg) in [
+            ("SDR", true, true),
+            ("HDR10", true, false),
+            ("HDR10Plus", true, false),
+            ("DOVIWithHDR10", true, false),
+            ("DOVIWithEL", true, false),
+            ("HLG", false, true),
+            ("DOVIWithHLG", false, true),
+        ] {
+            for (screen, expected) in [("hdr10", hdr10), ("hlg", hlg)] {
+                let mut screens = json!({"hdr10":false,"hlg":false});
+                screens[screen] = true.into();
+                let format = on(&a_box(screens), hevc(range), audio("aac", 2));
+                assert_eq!(format.copies_video, expected, "{range} on {screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tv_gets_only_the_sound_it_or_its_receiver_plays() {
+        let query = |codec, channels| on(&a_box(json!({})), h264(), audio(codec, channels)).query;
+        let stereo = "&AudioCodec=aac&AudioBitrate=192000&MaxAudioChannels=2";
+        assert!(query("ac3", 6).ends_with("&AudioCodec=ac3&MaxAudioChannels=8"));
+        assert!(query("aac", 8).ends_with("&AudioCodec=aac&MaxAudioChannels=8"));
+        for (codec, channels) in [("eac3", 6), ("ac3", 8), ("dts", 6)] {
+            assert!(query(codec, channels).ends_with(stereo), "{codec}");
+        }
     }
 }
