@@ -2,6 +2,7 @@
 //! claim and final rename belong to the session. Only a worker probes media,
 //! which may be on a sleeping or disconnected volume.
 use super::*;
+use crate::protocol::PlaylistState;
 use okp_core::queue_resume::{self, ResumeQueue, Slot};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -65,6 +66,16 @@ pub(super) struct Relaunch {
     // The YouTube page of the last launch, current in Up Next, and where it starts. It opens
     // when the viewer presses Play or picks it, and its document stays until it plays.
     page: Option<(PlaylistItem, f64)>,
+    // The saved queue being read is one around such a page.
+    reads_page: bool,
+    // A private session took the page. It does not wait in this run any more, but its document
+    // is from before that session and stays for the next launch.
+    kept: bool,
+    private: bool,
+    // Up Next as a private session found it around the page.
+    public_rows: Option<(Vec<PlaylistItem>, Option<usize>)>,
+    // The place of the page in the last playlist the shell was sent.
+    announced: Option<u64>,
     rows: Option<Receiver<AuthorizedRows>>,
     // Bumped under its lock when the put-back document is dropped. A worker
     // publishes that document under the same lock only if the count is
@@ -103,6 +114,13 @@ impl Relaunch {
         self.waiting.is_some()
     }
 
+    /// A slow read of a queue around a YouTube page. The test sends what it found.
+    #[cfg(test)]
+    pub(super) fn start_reading_page(&mut self) -> mpsc::Sender<Read> {
+        self.reads_page = true;
+        self.start_read()
+    }
+
     pub(super) fn start_read(&mut self) -> mpsc::Sender<Read> {
         let (send, receive) = mpsc::channel();
         self.pending = Some(receive);
@@ -115,13 +133,21 @@ impl Relaunch {
         self.waiting = None;
         self.shown = false;
         self.page = None;
+        self.reads_page = false;
+        self.public_rows = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// A new open replaces a queue that was waiting for an authorizer, so
     /// the document put back for it must not come back on the next launch.
+    ///
+    /// What opens in a private session leaves the document of a page alone.
     pub(super) fn supersede(&mut self) {
-        if self.waiting.is_some() || self.page.is_some() {
+        let page = self.page.is_some() || self.kept;
+        if page && self.private {
+            self.cancel();
+            self.kept = true;
+        } else if self.waiting.is_some() || page {
             self.discard();
         } else {
             self.cancel();
@@ -139,7 +165,31 @@ impl Relaunch {
         }
     }
 
+    /// A link opens nothing yet: it may be refused, or only add to Up Next. The page goes on
+    /// waiting until the link opens something. Any other saved queue gives way at once.
+    pub(super) fn link_arrives(&mut self) {
+        if self.page.is_none() && !self.is_reading_page() {
+            self.supersede();
+        }
+    }
+
+    pub(super) fn is_reading_page(&self) -> bool {
+        self.reads_page && self.pending.is_some()
+    }
+
+    pub(super) fn has_page(&self) -> bool {
+        self.page.is_some()
+    }
+
+    /// The private session closed what was open.
+    pub(super) fn closed_in_private(&mut self) {
+        let page = self.page.is_some() || self.kept;
+        self.cancel();
+        self.kept = page;
+    }
+
     pub(super) fn discard(&mut self) {
+        self.kept = false;
         self.cancel();
         self.clear_kept();
     }
@@ -169,15 +219,27 @@ impl State {
                 // of the privacy boundary. Invalidate it without joining it.
                 self.user_open_serial = self.user_open_serial.wrapping_add(1);
                 self.relaunch.privacy_serial = self.user_open_serial;
+                self.relaunch.private = *enabled;
                 if *enabled {
+                    // The page is from before this session and goes on waiting.
+                    let page = self.relaunch.page.take();
+                    self.relaunch.kept |= self.relaunch.is_reading_page();
                     self.relaunch.cancel();
                     self.relaunch.rows = None;
+                    self.relaunch.public_rows = page.is_some().then(|| self.rows_now());
+                    self.relaunch.page = page;
                     self.playlist.set_guest(true);
                     if !self.playlist.list().is_empty()
-                        && let Some(playlist) = self.playlist.take_changed()
+                        && let Some(playlist) = self.changed_playlist()
                     {
                         self.queue.set_playlist(playlist);
                     }
+                } else if let Some(rows) = self.relaunch.public_rows.take()
+                    && self.relaunch.page.is_some()
+                    && rows == self.rows_now()
+                {
+                    // Nothing was played or added in it, so Up Next is the public one again.
+                    self.playlist.set_guest(false);
                 }
             }
             HistoryAction::Clear {} => {
@@ -250,6 +312,7 @@ impl State {
             let Ok(Some(stored)) = queue_resume::waiting(profile, Slot::YouTube) else {
                 return DispatchResult::NoOp {};
             };
+            self.relaunch.reads_page = true;
             Box::new(move || stored.read())
         } else {
             let Ok(Some(claim)) = queue_resume::claim(profile) else {
@@ -356,8 +419,51 @@ impl State {
             && core.snapshot().source.as_ref() == Some(row)
         {
             self.relaunch.page = None;
-            self.relaunch.clear_kept();
+            if self.relaunch.private {
+                self.relaunch.kept = true;
+            } else {
+                self.relaunch.clear_kept();
+            }
         }
+    }
+
+    fn rows_now(&self) -> (Vec<PlaylistItem>, Option<usize>) {
+        let list = self.playlist.list();
+        (list.items().to_vec(), list.current_index())
+    }
+
+    /// Where Play starts the page that waits, in whole seconds, for the shell to show.
+    fn waiting_at(&self) -> Option<u64> {
+        let place = self.page_to_play(&Command::TogglePause {})?;
+        Some(place.max(0.0) as u64)
+    }
+
+    /// The page that waits with nothing open. Up Next goes on behind it, as behind what plays.
+    pub(super) fn waiting_row(&self) -> Option<PlaylistItem> {
+        self.waiting_at()?;
+        let open = self.machine.machine().snapshot().source.is_some();
+        self.playlist.list().current().filter(|_| !open).cloned()
+    }
+
+    pub(super) fn playlist_state(&self) -> PlaylistState {
+        PlaylistState {
+            waiting_at: self.waiting_at(),
+            ..self.playlist.state()
+        }
+    }
+
+    /// The playlist for the shell, if it changed, or if its page began or ceased to wait.
+    pub(super) fn changed_playlist(&mut self) -> Option<PlaylistState> {
+        let waiting_at = self.waiting_at();
+        let changed = self.playlist.take_changed();
+        if changed.is_none() && waiting_at == self.relaunch.announced {
+            return None;
+        }
+        self.relaunch.announced = waiting_at;
+        Some(PlaylistState {
+            waiting_at,
+            ..changed.unwrap_or_else(|| self.playlist.state())
+        })
     }
 
     /// Whether `command` starts the page that waits, and where: Play with nothing open, its row
@@ -648,6 +754,9 @@ impl Session {
             let forgotten = state.relaunch.forgotten;
             let waiting = state.relaunch.waiting.clone().filter(|_| !forgotten);
             let page = state.capture_page();
+            // A quit does not drop a page that did not have its turn, also when Up Next
+            // around it cannot be saved. Its document is still the one of the last launch.
+            let keeps_page = !forgotten && (state.relaunch.has_page() || state.relaunch.kept);
             state.relaunch.cancel();
             state.refresh(engine, Instant::now());
             // A queue that still waits for Jellyfin authorization is saved
@@ -658,8 +767,11 @@ impl Session {
                 .or(page);
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
-            let result =
-                state.dispatch_player_with_resume(engine, &Command::Close {}, capture.is_some());
+            let result = state.dispatch_player_with_resume(
+                engine,
+                &Command::Close {},
+                capture.is_some() || keeps_page,
+            );
             (
                 capture,
                 state.relaunch.generation,

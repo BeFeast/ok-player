@@ -1211,6 +1211,36 @@ fn a_new_queue_whose_first_video_is_refused_is_not_kept_out_for_the_one_before()
 
 impl Run {
     fn a_song_comes_and_goes(&self, folder: &Folder) {
+        self.play_a_song(folder);
+        let _ = crate::music_lane::swap_lanes(&self.state);
+    }
+}
+
+impl Run {
+    fn history_has_it_at(&self, position: f64) {
+        self.state.borrow_mut().history.record_source_with_title(
+            &PlaylistItem::Url(PAGE.to_owned()),
+            position,
+            3600.0,
+            false,
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Set("A long video".into()),
+        );
+    }
+
+    fn in_history(&self) -> Option<f64> {
+        let page = PlaylistItem::Url(PAGE.to_owned());
+        self.state
+            .borrow()
+            .history
+            .resume_position_for_source(&page)
+    }
+
+    fn private(&self, on: bool) {
+        set_private_session(&mut self.state.borrow_mut(), on);
+    }
+
+    fn play_a_song(&self, folder: &Folder) {
         let song = vec![folder.item(3)];
         assert!(crate::music_lane::start_lane(
             &self.state,
@@ -1220,6 +1250,141 @@ impl Run {
             0.0
         ));
         self.until_loaded();
-        let _ = crate::music_lane::swap_lanes(&self.state);
     }
+}
+
+#[test]
+fn retry_after_a_private_session_goes_on_from_history_and_the_queue_comes_back() {
+    // Refused at once, and broken off at a place reached in private.
+    for reached in [None, Some(2400.0)] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.history_has_it_at(1200.0);
+        run.answer_with(&folder, "exit 1");
+        run.private(true);
+        load_media_url(&run.state, PAGE.to_owned());
+        run.until_refused();
+        assert_eq!(run.place(), Some(0.0));
+        if let Some(reached) = reached {
+            let page = PlaylistItem::Url(PAGE.to_owned());
+            let mut state = run.state.borrow_mut();
+            state.queue_resume.plays(&page, reached);
+        }
+        run.private(false);
+        run.answer_with(&folder, NEVER);
+        assert!(crate::queue_resume::retry(&run.state, PAGE));
+        assert_eq!(run.place(), Some(1200.0));
+        run.stop();
+        let run = folder.start();
+        run.until_a_video_waits();
+        assert_eq!(run.place(), Some(1200.0));
+    }
+}
+
+#[test]
+fn retry_after_a_private_session_does_not_keep_the_rest_of_a_private_queue() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.answer_with(&folder, "exit 1");
+    run.private(true);
+    run.choose_the_video_in_a_queue(&folder);
+    run.until_refused();
+    run.private(false);
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    assert_eq!(run.items().len(), 3);
+    run.until_refused();
+    run.stop();
+    assert!(!folder.page_document().exists());
+}
+
+#[test]
+fn a_video_watched_in_private_comes_back_from_under_a_song_without_reaching_history() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.history_has_it_at(20.0);
+    let copy = run.save_a_copy(&folder);
+    assert!(load_history_url(&run.state, PAGE.to_owned()));
+    assert_eq!(run.state.borrow().replay_engine_path.as_ref(), Some(&copy));
+    run.until_loaded();
+    try_pending_resume(&run.state, 120.0);
+    run.private(true);
+    let before = run.in_history();
+    seek_absolute(&run.state, 77.0);
+    run.until("it is watched further", |run| run.position() >= 77.5);
+    run.play_a_song(&folder);
+    run.private(false);
+    run.answer_with(&folder, NEVER);
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    assert_eq!(
+        current_history_source(&run.state.borrow()),
+        Some(page.clone())
+    );
+    assert!(run.state.borrow().history.is_source_suppressed(&page));
+    assert_eq!(run.in_history(), before);
+    // Once the viewer opens it anew it is a video like any other.
+    load_media_url(&run.state, PAGE.to_owned());
+    assert!(!run.state.borrow().history.is_source_suppressed(&page));
+}
+
+#[test]
+fn a_cleared_history_forgets_the_video_under_a_song() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.history_has_it_at(1200.0);
+    run.answer_with(&folder, NEVER);
+    run.choose_the_video_in_a_queue(&folder);
+    run.play_a_song(&folder);
+    clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    assert_eq!(run.place(), Some(0.0));
+    assert!(run.state.borrow().history.is_source_suppressed(&page));
+}
+
+#[test]
+fn a_waiting_video_removed_from_history_begins_at_its_start() {
+    for under_a_song in [false, true] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(77.0);
+        let run = folder.start();
+        run.until_the_video_waits();
+        if under_a_song {
+            run.play_a_song(&folder);
+        }
+        // Another address of the same video.
+        let page = PlaylistItem::Url("https://youtu.be/SameVideo01".to_owned());
+        forget_source(&mut run.state.borrow_mut(), &page);
+        if under_a_song {
+            let _ = crate::music_lane::swap_lanes(&run.state);
+        }
+        run.until_the_video_waits();
+        assert_eq!(run.place(), Some(0.0));
+        assert!(!run.card().contains("01:17"), "{}", run.card());
+    }
+}
+
+#[test]
+fn a_list_opened_in_private_whose_first_video_is_refused_leaves_no_document() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    run.private(true);
+    // Something played before it and was closed.
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    clear_loaded_media_state(&run.state);
+    let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(4)];
+    let _ = play_list(&run.state, rows.clone());
+    assert_eq!(run.items(), rows);
+    run.private(false);
+    run.stop();
+    assert!(!folder.page_document().exists());
+    assert!(!folder.document().exists());
 }

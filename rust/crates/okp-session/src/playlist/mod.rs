@@ -178,6 +178,10 @@ pub struct PlaylistState {
     /// A folder is being listed, or an open's folders and playlist files are
     /// being read; the items change when it finishes.
     pub scanning: bool,
+    /// The current item is the YouTube video of the last launch. It waits for Play, which
+    /// starts it at this second. The session fills it in: the playlist does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_at: Option<u64>,
 }
 
 /// One item of the playlist.
@@ -611,6 +615,7 @@ impl SessionPlaylist {
             repeat: self.list.repeat().into(),
             shuffle: self.list.shuffle(),
             scanning: self.active.is_some(),
+            waiting_at: None,
         }
     }
 

@@ -265,7 +265,7 @@ final class SystemIntegration: NSObject {
             canNext: album?.canStepMusic(.next) ?? playlist?.canStep(.next) ?? false,
             canPrevious: album?.canStepMusic(.previous) ?? playlist?.canStep(.previous) ?? false,
             albumPaused: album?.musicPaused,
-            waits: !privateSession && (playlist as? SessionPlaylist)?.state.currentIndex != nil)
+            waits: (playlist as? SessionPlaylist)?.state.waitingAt != nil)
         for entry in entries {
             let item = NSMenuItem(title: entry.title, action: #selector(dockMenuItemChosen(_:)), keyEquivalent: "")
             item.target = self

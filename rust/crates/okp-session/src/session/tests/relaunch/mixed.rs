@@ -1,5 +1,7 @@
 use super::*;
 
+mod waiting;
+
 const PAGE: &str = "https://www.youtube.com/watch?v=SameVideo01";
 const SHARE: &str = "https://youtu.be/OtherVid_-2?si=ignored#t=30";
 const CANONICAL: &str = "https://www.youtube.com/watch?v=OtherVid_-2";
