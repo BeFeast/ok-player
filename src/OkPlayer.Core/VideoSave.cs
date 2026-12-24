@@ -45,6 +45,7 @@ public sealed class VideoSave : IDisposable
     private const string NoFfmpeg = "ffmpeg is required to save this video.";
 
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan CloseLimit = TimeSpan.FromSeconds(6);
 
     private readonly Func<SaveTools> _tools;
     private readonly Func<bool> _isPrivate;
@@ -127,17 +128,23 @@ public sealed class VideoSave : IDisposable
         }
     }
 
-    /// <summary>The player closes: stop the download and wait until its unfinished files are gone.</summary>
+    /// <summary>The player closes: stop the download and wait, for a few seconds at most, until its unfinished files are
+    /// gone.</summary>
     public void Dispose()
     {
         if (_closed)
             return;
         _closed = true;
-        if (_core.Result is not { } core) // never needs this thread
-            return;
-        try { core.Ask(new CloseSave()); }
-        catch (OkpCoreException) { /* nothing more can be done */ }
-        core.Dispose();
+        // On another thread, because a sleeping network folder may hold the clean-up for long.
+        Task closing = Task.Run(async () =>
+        {
+            if (await _core.ConfigureAwait(false) is not { } core)
+                return;
+            core.Ask(new CloseSave());
+            core.Dispose();
+        });
+        try { closing.Wait(CloseLimit); }
+        catch (AggregateException e) { _log($"save video: {e.InnerException!.GetType().Name} while closing"); }
     }
 
     private async Task SaveAsync(VideoToSave video, DestinationPicker pick)
@@ -264,10 +271,11 @@ public sealed class VideoSave : IDisposable
         {
             return new SaveVideoCore(directory);
         }
-        catch (Exception e) when (e is OkpCoreException or DllNotFoundException or EntryPointNotFoundException)
+        catch (Exception e) when (e is OkpCoreException or DllNotFoundException or EntryPointNotFoundException
+            or ArgumentException)
         {
-            // Missing, damaged, or older than these functions.
-            _log($"save video: not available ({e.Message})");
+            // Missing, damaged, or older than these functions; or there is no settings directory.
+            _log($"save video: not available ({e.GetType().Name})");
             return null;
         }
     }
