@@ -137,6 +137,8 @@ public sealed class Playlist
         return selected.Count;
     }
 
+    public bool Contains(string path) => IndexOf(path) >= 0;
+
     /// <summary>Move the item at <paramref name="from"/> so it sits at <paramref name="to"/> after removal,
     /// keeping the cursor on the same item.</summary>
     public bool Reorder(int from, int to)

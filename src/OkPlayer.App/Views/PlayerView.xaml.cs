@@ -1538,6 +1538,7 @@ public sealed partial class PlayerView : UserControl
         }
         _opens.CancelLookup();
         _jellyfinQueue.Cancel();
+        _chosenOpens++;
         SaveProgress();          // persist the outgoing file's position before we unload it
         _jellyfin?.StopWatching();
         if (_panelOpen)
@@ -1943,6 +1944,7 @@ public sealed partial class PlayerView : UserControl
     {
         _history.Private = PrivateModeToggle.IsChecked;
         _queueResume.PrivateChanged(_history.Private);
+        _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
         if (_history.Private)
@@ -2904,7 +2906,8 @@ public sealed partial class PlayerView : UserControl
 
     /// <summary>Load a local path or URL into the engine. Never throws to the caller — a failed open
     /// surfaces a toast (a genuine decode/format failure later arrives as an EndFile(Error) toast).</summary>
-    public void OpenMedia(string pathOrUrl, bool fromStart = false)
+    /// <param name="lane">Where it was chosen, when that decides which queue waits; see <see cref="MediaLanes.Open"/>.</param>
+    public void OpenMedia(string pathOrUrl, bool fromStart = false, MediaLane? lane = null)
     {
         if (_viewUnloaded) return;
         _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
@@ -2914,6 +2917,8 @@ public sealed partial class PlayerView : UserControl
             ShowToast("This YouTube link is not a single video");
             return;
         }
+        if (!_keepPage)
+            _chosenOpens++;
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
@@ -2934,10 +2939,11 @@ public sealed partial class PlayerView : UserControl
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
-            _jellyfinQueue.Cancel();
+            _jellyfinQueue.Cancel(keep: _keepPage ? _lanes.Parked?.Source : null);
             if (_awaitingPlay)
             {
                 _awaitingPlay = false;
@@ -3032,7 +3038,8 @@ public sealed partial class PlayerView : UserControl
 
     private void UpdatePlaylist(string pathOrUrl)
     {
-        SetPlaylistFor(pathOrUrl);
+        if (_returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
+            SetPlaylistFor(pathOrUrl);
         RebuildUpNext();
     }
 
@@ -3247,18 +3254,21 @@ public sealed partial class PlayerView : UserControl
             return;
         }
 
-        _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
-        _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
-        _queueResume.QueueOpened(_history.Private);
-        _queueResume.OpenedSince(switches);
         // A playlist launch (OkPlayer.exe playlist.m3u --resume <s>) parks its exact resume in _resume.Exact
         // after the outer OpenMedia(m3u) returned — but that resume targets the playlist's FIRST entry, and the
         // inner OpenMedia below resets per-open state (clearing _resume.Exact). Capture it across the open so
         // the first entry still honours the launch resume. Null in every other open: OpenMedia(m3u) has dropped what an
         // earlier open left.
         double? launchResume = _resume.Exact;
-        OpenMedia(valid[0]); // plays; UpdatePlaylist's SetCurrent keeps this list rather than the folder
+        OpenMedia(valid[0]); // before the list is replaced: a song in front is parked with its own
         _resume.Exact = launchResume;
+        if (_currentPath != valid[0])
+            return; // it did not open, and the user has been told
+        _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
+        _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
+        _queueResume.QueueOpened(_history.Private);
+        _queueResume.OpenedSince(switches);
+        RebuildUpNext();
         Vm.Play();
     }
 
