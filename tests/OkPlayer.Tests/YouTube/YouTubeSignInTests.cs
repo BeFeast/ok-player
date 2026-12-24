@@ -593,6 +593,159 @@ public class YouTubeAccountTests
         Assert.True((await signOut).Complete);
     }
 
+    /// <summary>Keeps a file from being deleted, as a virus scan does for a moment: on Windows with the file held
+    /// open, elsewhere with its folder closed to writing.</summary>
+    private sealed class HeldFile : IDisposable
+    {
+        private readonly FileStream? _open;
+        private readonly string? _folder;
+
+        public HeldFile(string path)
+        {
+            if (OperatingSystem.IsWindows())
+                _open = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            else
+                File.SetUnixFileMode(_folder = Path.GetDirectoryName(path)!, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+
+        public void Dispose()
+        {
+            _open?.Dispose();
+            if (_folder is not null && !OperatingSystem.IsWindows())
+                File.SetUnixFileMode(_folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    private static bool RootIgnoresFolderRights => !OperatingSystem.IsWindows() && Environment.UserName == "root";
+
+    [Fact]
+    public async Task A_sign_out_that_could_not_delete_at_first_leaves_a_sign_in_made_meanwhile()
+    {
+        if (RootIgnoresFolderRights)
+            return;
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun run = account.Begin()!;
+        Task<YouTubeSignOutResult> signOut;
+        using (new HeldFile(Saved))
+        {
+            signOut = await SignOutThatWaitsFor(account, run);
+            Assert.True(File.Exists(Saved)); // it could not be deleted yet
+            Assert.Null(account.Begin());    // and still nobody is handed it
+            Assert.False(account.SignedIn);
+        }
+        Assert.True(account.Save(Other())); // the file is free again, and the viewer signs in anew
+        run.Dispose();
+
+        YouTubeSignOutResult result = await signOut;
+
+        Assert.True(result.AccountGone); // the old sign-in is: the new one replaced it
+        Assert.Equal("other-account", Held(account)![0].Value);
+    }
+
+    [Fact]
+    public async Task Of_two_sign_outs_the_first_does_not_take_the_second_for_a_new_sign_in()
+    {
+        if (RootIgnoresFolderRights)
+            return;
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun run = account.Begin()!;
+        YouTubeSignOutResult first, second;
+        using (new HeldFile(Saved))
+        {
+            Task<YouTubeSignOutResult> waiting = await SignOutThatWaitsFor(account, run);
+            second = account.SignOut(Briefly); // Settings was closed and opened, and Sign out chosen again
+            run.Dispose();
+            first = await waiting;
+            Assert.True(File.Exists(Saved)); // nobody could delete it
+        }
+
+        Assert.False(second.AccountGone);
+        Assert.False(first.AccountGone); // so neither says the viewer is signed out
+        Assert.True(account.SignOut().Complete);
+    }
+
+    [Fact]
+    public async Task A_sign_out_leaves_the_cookies_file_of_a_video_opened_with_a_new_sign_in()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        YouTubeSignInRun old = account.Begin()!;
+
+        Task<YouTubeSignOutResult> signOut = await SignOutThatWaitsFor(account, old);
+        Assert.True(account.Save(Other()));                       // the viewer signs in again
+        using YouTubeSignInRun current = account.Begin()!;       // and a video is looked up with that sign-in
+        using YouTubeCookieFile file = YouTubeCookieFile.Write(account.CookieFolder, current.Cookies);
+        old.Dispose();
+        YouTubeSignOutResult result = await signOut;
+
+        Assert.True(File.Exists(file.Path)); // not the sign-out's to clear
+        Assert.True(current.Allowed);
+        Assert.True(result.FilesGone);       // what it stopped has ended and removed its own
+        Assert.True(result.AccountGone);
+    }
+
+    [Fact]
+    public void A_folder_that_cannot_be_listed_is_not_taken_for_an_empty_one()
+    {
+        if (OperatingSystem.IsWindows() || RootIgnoresFolderRights)
+            return; // the stand-in for a failing disk is a folder that may not be read
+        YouTubeAccount account = Open();
+        Assert.False(account.HasData);
+        File.SetUnixFileMode(_folder, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.True(account.HasData); // a half-done save may be there
+            YouTubeSignOutResult result = account.SignOut();
+            Assert.False(result.FilesGone);
+            Assert.False(result.Complete);
+        }
+        finally
+        {
+            File.SetUnixFileMode(_folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        Assert.True(account.SignOut().Complete);
+    }
+
+    [Fact]
+    public void A_folder_that_cannot_be_made_is_not_called_another_player()
+    {
+        string file = Path.Combine(_folder, "not-a-folder");
+        File.WriteAllText(file, "x");
+
+        using var account = new YouTubeAccount(Path.Combine(file, "OkPlayer"), _flip, () => _now, () => _private);
+
+        Assert.False(account.Available);
+        Assert.Equal(YouTubeAccountState.StorageUnavailable, account.State());
+        Assert.Null(account.BeginSignIn());
+
+        // A folder that another player holds is something else.
+        YouTubeAccount first = Open();
+        using var second = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        Assert.True(first.Available);
+        Assert.Equal(YouTubeAccountState.OtherPlayer, second.State());
+    }
+
+    [Fact]
+    public void A_half_done_save_that_cannot_be_removed_is_not_reported_as_removed()
+    {
+        if (RootIgnoresFolderRights)
+            return;
+        YouTubeAccount account = Open();
+        string staged = Saved + ".0123456789abcdef.tmp";
+        File.WriteAllText(staged, "an earlier sign-in, encrypted");
+        YouTubeSignOutResult result;
+        using (new HeldFile(staged))
+            result = account.SignOut();
+
+        Assert.False(result.FilesGone);
+        Assert.False(result.Complete);
+        Assert.True(account.HasData); // so the button to remove it stays
+        Assert.True(account.SignOut().Complete);
+        Assert.False(File.Exists(staged));
+    }
+
     [Fact]
     public async Task A_sign_in_made_while_a_sign_out_waits_for_a_run_stays()
     {
@@ -680,6 +833,7 @@ public class YouTubeAccountTests
         Assert.Null(second.BeginSignIn());
         Assert.False(second.Save(Other()));
         Assert.False(second.SignOut().Complete);
+        Assert.True(second.Shutdown(Briefly)); // closing it clears nothing either
 
         Assert.True(File.Exists(file.Path)); // its start cleared nothing, and neither did asking
         Assert.True(Directory.Exists(profile));
@@ -829,6 +983,7 @@ public class YouTubeSignInResolveTests
         public int Asked;
         public int Ended;
         public bool Allowed = true;
+        public bool Available { get; set; } = true;
         public CancellationTokenSource Stop { get; } = new();
         public List<IReadOnlyList<YouTubeCookie>> Kept { get; } = new();
         public string CookieFolder { get; } = Path.Combine(SignInSamples.NewFolder(), "cookies");
@@ -964,6 +1119,19 @@ public class YouTubeSignInResolveTests
         Assert.Equal(YouTubeSignInOffer.Offered, error.Offer);
         Assert.Contains("Sign in to YouTube in OK Player", error.Message);
         Assert.Equal(1, signIn.Asked);
+    }
+
+    [Fact]
+    public async Task A_player_that_cannot_open_the_sign_in_window_does_not_offer_to()
+    {
+        // A second player: the first has the sign-in, and its own window would never open.
+        var signIn = new FakeSignIn(null) { Available = false };
+
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() =>
+            Resolver((_, _, _, _) => Refuse(BotCheck), signIn).ResolveAsync(Link(), privateSession: false));
+
+        Assert.Equal(YouTubeSignInOffer.Unavailable, error.Offer);
+        Assert.DoesNotContain("Sign in to YouTube in OK Player", error.Message);
     }
 
     [Fact]
@@ -1189,22 +1357,15 @@ public class YouTubeSignInResolveTests
     [Fact]
     public async Task A_run_that_was_called_off_does_not_start()
     {
-        string marker = Path.Combine(SignInSamples.NewFolder(), "started");
-        (string shell, string[] arguments) = OperatingSystem.IsWindows()
-            ? (Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe", new[] { "/c", "echo started>" + marker }) // the temp path has no spaces
-            : ("/bin/sh", new[] { "-c", "echo started > '" + marker + "'" });
-
-        // The program does run when nobody called it off.
-        await BoundedProcess.RunAsync(shell, arguments, Soon, CancellationToken.None);
-        Assert.True(File.Exists(marker));
-        File.Delete(marker);
+        // A program that is not there: starting it would say so, and a run that is called off never gets that far.
+        string missing = Path.Combine(SignInSamples.NewFolder(), "no-such-program");
+        await Assert.ThrowsAnyAsync<Win32Exception>(
+            () => BoundedProcess.RunAsync(missing, ["x"], Soon, CancellationToken.None));
 
         using var calledOff = new CancellationTokenSource();
         calledOff.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => BoundedProcess.RunAsync(shell, arguments, Soon, calledOff.Token));
-        await Task.Delay(500);
-        Assert.False(File.Exists(marker));
+            () => BoundedProcess.RunAsync(missing, ["x"], Soon, calledOff.Token));
     }
 
     [Fact]

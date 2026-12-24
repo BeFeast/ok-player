@@ -208,7 +208,7 @@ public sealed class YouTubeResolver
         YouTubeToolset tools, YouTubeLink link, YouTubeErrorKind refusal, Access? access, CancellationToken cancellation)
     {
         YouTubeSignInOffer Offer(bool used) => YouTubeCookies.Offer(
-            canSignIn: access is not null, privateSession: access?.Private() ?? false,
+            canSignIn: access is not null && access.SignIn.Available, privateSession: access?.Private() ?? false,
             ownTool: tools.Own && (access?.Eligible ?? false), usedSignIn: used);
 
         // A private session does not even look whether there is a sign-in.

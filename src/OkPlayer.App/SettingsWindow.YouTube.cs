@@ -43,7 +43,8 @@ public sealed partial class SettingsWindow
         if (_closed)
             return;
         bool signedIn = state == OkPlayer.Core.YouTubeAccountState.SignedIn;
-        bool other = state == OkPlayer.Core.YouTubeAccountState.OtherPlayer;
+        bool other = state is OkPlayer.Core.YouTubeAccountState.OtherPlayer
+            or OkPlayer.Core.YouTubeAccountState.StorageUnavailable;
         bool isPrivate = YouTubeSignIn.IsPrivate;
         YouTubeAccountStatus.Text = state switch
         {
@@ -56,6 +57,8 @@ public sealed partial class SettingsWindow
                 "Private session: a YouTube sign-in is not used. To sign in, turn Private session off first.",
             OkPlayer.Core.YouTubeAccountState.OtherPlayer =>
                 "Another OK Player that is already running has the YouTube sign-in. Use Settings there.",
+            OkPlayer.Core.YouTubeAccountState.StorageUnavailable =>
+                "The YouTube sign-in cannot be used: OK Player cannot write to its folder.",
             _ => "Not signed in.",
         };
         YouTubeSignInButton.Content = signedIn ? "Sign in again\u2026" : "Sign in to YouTube\u2026";
@@ -94,11 +97,22 @@ public sealed partial class SettingsWindow
         {
             Log.Warn("youtube sign-out: " + ex.GetType().Name);
         }
+        // The viewer may have signed in again while this sign-out was still under way.
+        bool signedInAgain = false;
+        try
+        {
+            signedInAgain = result is { AccountGone: true } && await Task.Run(() => YouTubeSignIn.Account.SignedIn);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("youtube sign-out: " + ex.GetType().Name);
+        }
         _youTubeBusy = false;
         if (_closed)
             return;
         YouTubeAccountNote.Text = result switch
         {
+            _ when signedInAgain => "", // the line above says "Signed in."
             { Complete: true } => "Signed out. The cookies and the sign-in profile were removed from this computer.",
             { AccountGone: true } =>
                 "Signed out. A file of the sign-in is still in use and was not removed; choose Remove sign-in files in a moment.",

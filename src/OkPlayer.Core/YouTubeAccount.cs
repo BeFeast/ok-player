@@ -20,6 +20,9 @@ public interface IYouTubeSignIn
 
     /// <summary>Where the cookies file of a run is written.</summary>
     string CookieFolder { get; }
+
+    /// <summary>The viewer can sign in here at all. False in a second player, whose sign-in window never opens.</summary>
+    bool Available { get; }
 }
 
 /// <summary>The sign-in as it was handed out for one yt-dlp run. It belongs to one version of the saved sign-in:
@@ -120,6 +123,9 @@ public enum YouTubeAccountState
 
     /// <summary>Another OK Player that runs already holds the sign-in. This one neither uses nor changes it.</summary>
     OtherPlayer,
+
+    /// <summary>The player cannot write to its own folder, so it cannot keep a sign-in.</summary>
+    StorageUnavailable,
 }
 
 /// <summary>The YouTube sign-in the viewer made in the player's own window. Between starts it is one file that only
@@ -150,6 +156,8 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     private readonly List<ActiveRun> _runs = new();
     private FileStream? _owner; // held for as long as this player runs; null while another player has it
     private bool _disposed;
+    private bool _storageBroken; // the last try at taking the sign-in failed on the folder itself, not on another player
+    private long _committed = -1; // the version the last sign-in made
     private YouTubeSignInAttempt? _attempt;
     private long _version;
     private bool _hidden; // a sign-out could not delete the saved sign-in yet: until it ends there is none
@@ -198,17 +206,34 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     /// and mix up what the two write.</summary>
     private FileStream? TakeOwnership()
     {
+        _storageBroken = true;
         try
         {
             Directory.CreateDirectory(_directory);
-            return new FileStream(
-                Path.Combine(_directory, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
         catch (Exception e) when (IsStorageFailure(e))
         {
+            return null; // no folder to keep anything in
+        }
+        try
+        {
+            var owner = new FileStream(
+                Path.Combine(_directory, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            _storageBroken = false;
+            return owner;
+        }
+        catch (IOException e) when (!IsDiskFull(e))
+        {
+            _storageBroken = false; // the file is there and somebody has it open: another player
             return null;
         }
+        catch (Exception e) when (IsStorageFailure(e))
+        {
+            return null; // no access, or no room
+        }
     }
+
+    private static bool IsDiskFull(IOException e) => (e.HResult & 0xFFFF) is 0x70 or 0x27; // disk full, handle disk full
 
     /// <summary>This player has the sign-in. False while another OK Player that runs holds it.</summary>
     public bool Available
@@ -230,7 +255,8 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
         }
     }
 
-    private string[] Staged()
+    /// <returns>Null when the folder cannot be listed: then one may be there.</returns>
+    private string[]? Staged()
     {
         try
         {
@@ -238,15 +264,17 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
         }
         catch (Exception e) when (IsStorageFailure(e))
         {
-            return [];
+            return null;
         }
     }
 
     // What a save left when the player ended in the middle of it. Encrypted, and still nobody's to keep.
     private bool RemoveStaged()
     {
+        if (Staged() is not { } left)
+            return false; // not known to be gone
         bool gone = true;
-        foreach (string staged in Staged())
+        foreach (string staged in left)
             gone &= Delete(staged);
         return gone;
     }
@@ -255,7 +283,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     public YouTubeAccountState State()
     {
         if (!Available)
-            return YouTubeAccountState.OtherPlayer;
+            return _storageBroken ? YouTubeAccountState.StorageUnavailable : YouTubeAccountState.OtherPlayer;
         if (_isPrivate())
             return HasData ? YouTubeAccountState.PrivateSaved : YouTubeAccountState.PrivateNothing;
         if (SignedIn)
@@ -290,7 +318,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
         {
             try
             {
-                return Path.Exists(FilePath) || Staged().Length > 0 || YouTubeCookieFile.AnyLeft(CookieFolder)
+                return Path.Exists(FilePath) || Staged() is not { Length: 0 } || YouTubeCookieFile.AnyLeft(CookieFolder)
                     || (Directory.Exists(ProfilesFolder) && Directory.EnumerateFileSystemEntries(ProfilesFolder).Any());
             }
             catch (Exception e) when (IsStorageFailure(e))
@@ -405,7 +433,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
                 return false;
             _hidden = false; // a sign-out that is still under way finds a newer sign-in and leaves it alone
             _attempt = null;
-            _version++; // another sign-in: what earlier runs bring back is not for it
+            _committed = ++_version; // another sign-in: what earlier runs bring back is not for it
             runs = Withdraw();
         }
         Stop(runs);
@@ -500,6 +528,10 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
         ActiveRun[] runs;
         lock (_gate)
         {
+            // A player without the sign-in has no runs with it, and the cookies files there are another player's.
+            // Closing does not take the sign-in either.
+            if (_owner is null)
+                return true;
             _attempt = null;
             runs = Withdraw();
         }
@@ -542,15 +574,27 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
                 if (!account)
                     account = Delete(FilePath) && !Path.Exists(FilePath);
                 _hidden = false; // gone, or it could not be deleted and the viewer is told they are still signed in
-                RemoveStaged();
             }
             else
             {
-                account = true; // the file there now is a newer sign-in, which replaced the old one
+                // Either the viewer signed in again meanwhile, and the file there is that sign-in, which replaced
+                // the old one; or a second sign-out overtook this one, and then only the disk can say.
+                account = _committed > mine || !Path.Exists(FilePath);
             }
-            // A run that has not ended can still write its cookies file again.
-            files = ended && YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero)
-                && !YouTubeCookieFile.AnyLeft(CookieFolder);
+            // What a save left half-done holds an earlier sign-in, encrypted. None is under way under this lock.
+            bool staged = RemoveStaged();
+            if (_runs.Any(run => !run.Withdrawn))
+            {
+                // A run of a sign-in made meanwhile is looking up a video: its cookies file is not this sign-out's
+                // to clear. The runs it stopped remove their own, so it is enough that they have ended.
+                files = ended && staged;
+            }
+            else
+            {
+                // A run that has not ended can still write its cookies file again.
+                files = ended && staged && YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero)
+                    && !YouTubeCookieFile.AnyLeft(CookieFolder);
+            }
         }
         bool profilesGone = profiles is not null && RemoveProfiles(profiles);
         Changed?.Invoke();
