@@ -690,6 +690,13 @@ mod tests {
         assert!(locked.width <= max.width, "width {}", locked.width);
         assert!(locked.height <= max.height, "height {}", locked.height);
         assert_eq!(locked, size(1200, 675));
+
+        // A straight edge is held to the workarea too.
+        for edge in [ResizeEdge::Right, ResizeEdge::Bottom] {
+            let locked =
+                lock_client_size(size(1280, 720), size(9000, 9000), edge, WIDE, NO_MIN, max);
+            assert_eq!(locked, size(1200, 675), "{edge:?}");
+        }
     }
 
     #[test]

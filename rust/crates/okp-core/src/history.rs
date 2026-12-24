@@ -1301,8 +1301,36 @@ mod tests {
                 .set_hidden(&"a".repeat(64), 1_700_000_000, true, true)
         );
 
-        let json = serde_json::to_string(&history).expect("serialize");
-        assert_eq!(History::load(&json).expect("reload"), history);
+        // The names on disk: users have files with them.
+        let document = serde_json::json!({
+            "version": 2,
+            "files": { "/media/clip.mkv": {
+                "position": 42.0, "duration": 600.0, "finished": true,
+                "updated_at_unix": 1_700_000_000, "preview_from": 30.0,
+                "view": {
+                    "category": "concert", "hidden_from_continue": true,
+                    "hidden_from_history": true, "device": "Mac"
+                },
+                "title": "Clip", "poster_path": "/posters/clip.jpg",
+                "bookmarks": [7.0, 100.0],
+                "bookmark_labels": [{ "time": 7.0, "title": "Solo" }],
+                "chapters": [{ "time": 12.0, "title": "Intro" }],
+                "preferences": {
+                    "audio_enabled": true, "audio_track_id": 2,
+                    "subtitle_enabled": true, "subtitle_track_id": 3,
+                    "secondary_subtitle_enabled": true, "secondary_subtitle_track_id": 4,
+                    "subtitle_delay": 0.25, "subtitle_scale": 1.2, "audio_delay": -0.12,
+                    "speed": 1.5, "volume": 80.0,
+                    "video_geometry": {
+                        "aspect": "auto", "zoom": 1.5, "pan_x": 0.0, "pan_y": 0.0,
+                        "rotation_degrees": 0, "fill_screen": false, "deinterlace": false
+                    }
+                }
+            } },
+            "remote_dismissals": { "history": { "a".repeat(64): 1_700_000_000 }, "shelf": {} }
+        });
+        assert_eq!(serde_json::to_value(&history).expect("serialize"), document);
+        assert_eq!(History::load(&document.to_string()), Some(history));
     }
 
     #[test]

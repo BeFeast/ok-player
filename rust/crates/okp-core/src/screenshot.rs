@@ -976,7 +976,7 @@ mod tests {
         // Orange over blue, and white padding that must not get into the picture.
         const ORANGE: [u8; 3] = [0xe0, 0x80, 0x20];
         const BLUE: [u8; 3] = [0x20, 0x40, 0xe0];
-        let (width, height) = (32u32, 32u32);
+        let (width, height) = (48u32, 32u32);
         let mut bgr0 = Vec::new();
         for y in 0..height {
             let [r, g, b] = if y < height / 2 { ORANGE } else { BLUE };
