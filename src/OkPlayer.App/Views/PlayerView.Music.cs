@@ -15,7 +15,6 @@ public sealed partial class PlayerView
     // Outlives its window, so opening it again does not start from nothing.
     private MusicCatalog? _music;
     private MusicLibraryWindow? _musicWindow;
-    private int _musicPick; // the latest choice wins while an earlier one still waits for its disk
 
     private void OnMusicLibraryClick(object sender, RoutedEventArgs e) => OpenMusicLibrary();
 
@@ -59,16 +58,16 @@ public sealed partial class PlayerView
     private async void PlayMusic(MusicQueue queue)
     {
         _queueResume.Cancel();
-        int pick = ++_musicPick, open = _openGeneration, switches = _queueResume.PrivateSwitches;
+        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches; // the latest choice wins
         bool there = await Task.Run(() => File.Exists(queue.First)); // a drive or server that is away takes its time
-        if (_viewUnloaded || pick != _musicPick || open != _openGeneration)
-            return; // something else was opened meanwhile
+        if (_viewUnloaded || chosen != _chosenOpens)
+            return; // something else was chosen meanwhile
         if (!there)
         {
             _musicWindow?.Notify("This song cannot be opened. Its folder may be away, or the file was moved.");
             return;
         }
-        OpenMedia(queue.First, fromStart: queue.FromStart);
+        OpenMedia(queue.First, fromStart: queue.FromStart, MediaLane.Music); // a film waits with its queue
         if (_currentPath != queue.First)
             return; // it did not open, and the user has been told
         // In place of the list of the file's folder that OpenMedia made. An album has an order, so it is not shuffled.

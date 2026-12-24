@@ -75,6 +75,9 @@ pub struct MediaDownloadRequest {
     pub max_bytes: u64,
     #[serde(default)]
     pub format_selector: Option<String>,
+    /// The ffmpeg that joins video and audio, when it is not one the extractor finds itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg_location: Option<PathBuf>,
 }
 
 impl MediaDownloadRequest {
@@ -103,6 +106,7 @@ impl MediaDownloadRequest {
             container,
             max_bytes,
             format_selector: None,
+            ffmpeg_location: None,
         })
     }
 }

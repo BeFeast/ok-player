@@ -149,6 +149,13 @@ public class YouTubeResolverTests
         Assert.Empty(YouTubeResolver.Toolsets(null, null, Bundled.Deno));
     }
 
+    [Fact]
+    public void A_video_is_saved_with_the_tools_that_playback_tries_first()
+    {
+        Assert.Equal(new SaveTools(Updated.YtDlp, Updated.Deno, "ffmpeg"), SaveTools.Best([Updated, Bundled], "ffmpeg"));
+        Assert.Equal(new SaveTools(null, null, "ffmpeg"), SaveTools.Best([], "ffmpeg"));
+    }
+
     /// <summary>Resolve with both copies. The updated one does what is given, the bundled one works.</summary>
     private static async Task<(List<string> Runs, YouTubeVideo Video)> WithUpdatedAsync(Func<ToolOutput> updated)
     {

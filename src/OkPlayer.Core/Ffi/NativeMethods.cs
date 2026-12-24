@@ -172,6 +172,19 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     [return: MarshalAs(UnmanagedType.U1)]
     internal static unsafe partial bool okp_url_start_time(byte* url, double* seconds);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial SaveVideoHandle okp_save_video_new(
+        byte* directory, [MarshalAs(UnmanagedType.U1)] bool privateSession);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_save_video_request(SaveVideoHandle save, byte* request);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void okp_save_video_free(nint save);
 }
 
 internal enum OkpCommandKind

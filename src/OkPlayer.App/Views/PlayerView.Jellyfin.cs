@@ -47,7 +47,7 @@ public sealed partial class PlayerView
         new JellyfinSessionFile(AppFolder(Environment.SpecialFolder.LocalApplicationData)),
         () => _history.Private, Log.Step,
         new JellyfinHistoryPlace( // next to history.json
-            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.Current.HistoryRetentionDays));
+            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays));
 
     private static string AppFolder(Environment.SpecialFolder folder) =>
         Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");
@@ -120,6 +120,7 @@ public sealed partial class PlayerView
     private void OnHistoryCleared() // on the UI thread: Settings asks for it
     {
         _queueResume.HistoryCleared();
+        _lanes.Withhold();
         _ = Jellyfin.ClearViewingAsync().ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);

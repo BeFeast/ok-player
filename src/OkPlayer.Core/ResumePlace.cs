@@ -15,18 +15,33 @@ public sealed class ResumePlace
     /// <summary>The media goes away, and its place with it.</summary>
     public void Clear() => Exact = Remembered = null;
 
+    /// <summary>The second the media is left at. One it has still to go to comes first; null when that is the place in
+    /// History.</summary>
+    public double? Left(bool loaded, double position, double duration) =>
+        Exact is > 0 ? Exact
+        : Remembered is not null ? null
+        : !loaded ? 0
+        : duration > 0 ? Math.Clamp(position, 0, duration) // libmpv can report a little past the end
+        : Math.Max(0, position);
+
     /// <summary>The second to go to now, or null. Ask again whenever an argument changes.</summary>
     /// <param name="loaded">The media that was opened last is loaded. Before that, a duration can still be the one of
     /// the media it replaced (#1592).</param>
     /// <param name="duration">Seconds. A stream can report a smaller number first.</param>
-    public double? Take(bool loaded, string path, double duration)
+    /// <param name="position">Seconds into it. A live stream starts anew each time and only ever grows: once it plays, a
+    /// place beyond its length belongs to an earlier visit.</param>
+    public double? Take(bool loaded, string path, double duration, double position = 0)
     {
         if (!loaded || !(duration > 0))
             return null;
         if (Exact is { } exact)
         {
             if (exact > duration)
+            {
+                if (position > 5)
+                    Clear();
                 return null; // a later, larger duration may cover it
+            }
             Clear();
             return Math.Min(exact, Math.Max(0, duration - 0.5)); // not onto the end, which would count as watched
         }

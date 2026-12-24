@@ -88,6 +88,38 @@ public sealed class QueueResumeTests : IDisposable
         Assert.Null(Taken(third));
     }
 
+    [Theory]
+    [InlineData(MediaLane.Music)]
+    [InlineData(MediaLane.Video)]
+    public void The_next_start_knows_an_album_from_a_film(MediaLane lane)
+    {
+        Quit(Start(), Playing(Queue()) with { Lane = lane });
+
+        using var next = Start();
+        Assert.Equal(lane, Taken(next)!.Lane);
+    }
+
+    [Fact]
+    public void A_queue_that_was_parked_is_kept_or_not_as_it_was_before()
+    {
+        var player = Start();
+        player.QueueOpened(privateSession: true);
+        bool film = player.Withheld;
+        player.QueueOpened(privateSession: false); // a song
+        bool song = player.Withheld;
+        Assert.Equal((true, false), (film, song));
+
+        player.QueueReturned(film);
+        Quit(player, Playing(Queue()));
+        Assert.False(Saved);
+
+        player = Start();
+        player.QueueOpened(privateSession: true);
+        player.QueueReturned(song);
+        Quit(player, Playing(Queue()));
+        Assert.True(Saved);
+    }
+
     [Fact]
     public void A_file_whose_folder_is_still_listed_comes_back_alone()
     {

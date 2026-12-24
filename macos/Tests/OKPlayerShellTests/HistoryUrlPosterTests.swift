@@ -49,6 +49,17 @@ final class HistoryUrlPosterTests: XCTestCase {
 
         let other = await posters.image(for: entry("https://youtu.be/other"), privateSession: false)
         XCTAssertNil(other)
+
+        // The session stores a better frame, then the entry leaves History.
+        let file = root.appendingPathComponent(path)
+        try writeJPEG(to: file, width: 128, height: 72)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 60)],
+                                              ofItemAtPath: file.path)
+        let replaced = await posters.image(for: entry(url), privateSession: false)
+        XCTAssertEqual(replaced?.width, 128)
+        try FileManager.default.removeItem(at: file)
+        let removed = await posters.image(for: entry(url), privateSession: false)
+        XCTAssertNil(removed)
     }
 
     func testOfflineLookupRecoversLegacyYouTubePosterAndSharesItAcrossLinks() async throws {

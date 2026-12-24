@@ -1,0 +1,114 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using OkPlayer.Core.Ffi;
+
+namespace OkPlayer.Core;
+
+/// <summary>Which queue a source belongs to: what was chosen in Music, or everything else.</summary>
+public enum MediaLane { Video, Music }
+
+/// <summary>A queue that waits while the other one plays: everything needed to go on with it.</summary>
+/// <param name="path">What was open in it.</param>
+/// <param name="queue">Null while the folder of the file was still being listed; it is listed again then.</param>
+public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
+{
+    public MediaLane Lane => lane;
+
+    public Playlist? Queue => queue;
+
+    /// <summary>What to open. The queue knows better: a Jellyfin title gets a new location there.</summary>
+    public string Source => queue?.Current ?? path;
+
+    /// <summary>Seconds into it. Null when it had still to go to its place in History.</summary>
+    public double? Position { get; init; }
+
+    public bool Paused { get; init; }
+
+    /// <summary>It came back from the last start and has not played since.</summary>
+    public bool AwaitingPlay { get; init; }
+
+    /// <summary>It has played to its end, and more of the queue follows.</summary>
+    public bool Ended { get; init; }
+
+    public RepeatMode Repeat { get; init; }
+
+    public bool Shuffle { get; init; }
+
+    public string Title { get; init; } = string.Empty;
+
+    /// <summary>The next start must not bring it back, also when it is in front again by then.</summary>
+    public bool Withheld { get; set; }
+
+    /// <summary>"Interstellar.mp4" is "Interstellar": the way back names the film, not its file.</summary>
+    public static string DisplayTitle(string title)
+    {
+        title = title.Trim();
+        return MediaFormats.IsMedia(title) ? Path.GetFileNameWithoutExtension(title) : title;
+    }
+}
+
+/// <summary>
+/// The two queues of the player, Video and Music. One is in front, the other can wait. The rules are the shared core's
+/// (<c>okp_core::media_lanes</c>); <c>tests/fixtures/media_lanes.json</c> holds both to the same cases. What is in front
+/// stays with the shell, which hands it in when it changes: null when nothing is loaded, or when it has played to its
+/// end. Not thread-safe.
+/// </summary>
+public sealed class MediaLanes
+{
+    /// <summary>The lane in front, or the last one that was.</summary>
+    public MediaLane Active { get; private set; }
+
+    /// <summary>What waits, always of the other lane.</summary>
+    public ParkedLane? Parked { get; private set; }
+
+    /// <summary>Something is opened. Returns whether it begins another lane, so that the queue in front is not its
+    /// queue.</summary>
+    /// <param name="chosen">The lane it was chosen in. Null for an open from elsewhere, such as a file, a link or
+    /// History: that belongs to Video, unless it is a step within the queue in front.</param>
+    /// <param name="inQueue">The queue in front has it.</param>
+    public bool Open(MediaLane? chosen, bool inQueue, ParkedLane? front)
+    {
+        if (chosen is null && inQueue)
+            return false;
+        MediaLane lane = chosen ?? MediaLane.Video;
+        if (lane == Active)
+            return false;
+        Parked = front; // what waited was of this lane, and is replaced
+        Active = lane;
+        return true;
+    }
+
+    /// <summary>What waits comes to the front, and <paramref name="front"/> waits in its place.</summary>
+    public ParkedLane? Return(ParkedLane? front)
+    {
+        if (Parked is not { } back)
+            return null;
+        Parked = front;
+        Active = back.Lane;
+        return back;
+    }
+
+    /// <summary>The private session was switched, or History was cleared: see <see cref="QueueResume"/>, which does the
+    /// same for the queue in front.</summary>
+    public void Withhold()
+    {
+        if (Parked is { } parked)
+            parked.Withheld = true;
+    }
+
+    /// <summary>The viewer removed files from History.</summary>
+    public void HistoryRemoved(IReadOnlyCollection<string> paths)
+    {
+        if (Parked is { } parked)
+            parked.Withheld |= QueueResume.MayHold(parked.Queue, paths);
+    }
+
+    /// <summary>What the way back is called, as on Linux.</summary>
+    public static string ReturnLabel(MediaLane lane) =>
+        lane == MediaLane.Music ? "Return to Now Playing" : "Return to video";
+
+    /// <summary>The same, with more room.</summary>
+    public static string ReturnHint(MediaLane lane) =>
+        lane == MediaLane.Music ? "Return to Now Playing" : "Return to the video where it stopped";
+}

@@ -1,19 +1,23 @@
 //! Posters of online History entries.
 //!
 //! An online source has no local file to sample, so its History poster is either
-//! a frame captured while it played (Linux) or the page thumbnail `yt-dlp`
-//! reported when it resolved the page, with a public preview as a fallback
-//! for a verified YouTube video. All land in one cache, keyed by
+//! the page thumbnail `yt-dlp` reported when it resolved the page, with a public
+//! preview as a fallback for a verified YouTube video, or else a frame captured
+//! while it played, picked by the score of local posters. All land in one cache, keyed by
 //! [`crate::poster_frame::url_poster_cache_key`] of the original URL, as a JPEG
 //! every shell can decode: `<cache dir>/`[`url_poster_relative_path`].
 //!
-//! Shells only look posters up there; the session fetches thumbnails.
+//! Shells only look posters up there; the session fetches thumbnails and stores
+//! frames. A poster goes with its History entry ([`remove_url_poster`]).
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::poster_frame::{exact_url_poster_cache_key, url_poster_cache_key};
+use crate::image_luma::{DEFAULT_STRIDE, mean_bgra};
+use crate::poster_frame::{
+    POSTER_MIN_USABLE_LUMA, exact_url_poster_cache_key, url_poster_cache_key,
+};
 use crate::youtube_access::{self, YoutubeVideo};
 
 /// Directory under the application cache directory that holds URL posters.
@@ -26,8 +30,7 @@ pub const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
 pub const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bounding box a stored poster is scaled down into.
-const POSTER_MAX_WIDTH: u32 = 640;
-const POSTER_MAX_HEIGHT: u32 = 360;
+pub const POSTER_MAX_SIZE: (u32, u32) = (640, 360);
 /// Largest decoded image accepted, so a tiny file cannot expand into gigabytes.
 const MAX_DECODED_PIXELS: u64 = 40_000_000;
 
@@ -435,17 +438,111 @@ pub(crate) fn decode_image(image_bytes: &[u8]) -> io::Result<image::DynamicImage
 pub(crate) fn encode_poster_jpeg(image_bytes: &[u8]) -> io::Result<Vec<u8>> {
     let invalid = |message: String| io::Error::new(ErrorKind::InvalidData, message);
     let decoded = decode_image(image_bytes)?;
-    let scaled = if decoded.width() > POSTER_MAX_WIDTH || decoded.height() > POSTER_MAX_HEIGHT {
-        decoded.thumbnail(POSTER_MAX_WIDTH, POSTER_MAX_HEIGHT)
+    encode_jpeg(&scaled_into(decoded, POSTER_MAX_SIZE)).map_err(|error| invalid(error.to_string()))
+}
+
+fn scaled_into(image: image::DynamicImage, (width, height): (u32, u32)) -> image::RgbImage {
+    if image.width() > width || image.height() > height {
+        image.thumbnail(width, height).into_rgb8()
     } else {
-        decoded
-    };
-    let rgb = scaled.to_rgb8();
+        image.into_rgb8()
+    }
+}
+
+fn encode_jpeg(rgb: &image::RgbImage) -> image::ImageResult<Vec<u8>> {
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
-        .encode_image(&rgb)
-        .map_err(|error| invalid(error.to_string()))?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(rgb)?;
     Ok(out)
+}
+
+fn mean_luma(rgb: &image::RgbImage) -> f64 {
+    let bgra: Vec<u8> = rgb
+        .pixels()
+        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
+        .collect();
+    mean_bgra(&bgra, DEFAULT_STRIDE)
+}
+
+/// A captured frame, scored and ready to be stored as a poster.
+pub struct PosterFrame {
+    jpeg: Vec<u8>,
+    pub luma: f64,
+}
+
+impl PosterFrame {
+    /// Scale a `bgr0` frame with rows of `stride` bytes into `max_size`. Touches no file.
+    pub fn from_bgr0(
+        bgr0: &[u8],
+        (width, height): (u32, u32),
+        stride: usize,
+        max_size: (u32, u32),
+    ) -> io::Result<Self> {
+        let invalid = || io::Error::new(ErrorKind::InvalidData, "the captured frame is incomplete");
+        let row = width as usize * 4;
+        if row == 0 || height == 0 || stride < row {
+            return Err(invalid());
+        }
+        let rgb: Vec<u8> = bgr0
+            .chunks(stride)
+            .take(height as usize)
+            .filter_map(|line| line.get(..row))
+            .flat_map(|line| line.as_chunks::<4>().0)
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
+            .collect();
+        let frame = image::RgbImage::from_raw(width, height, rgb).ok_or_else(invalid)?;
+        let frame = scaled_into(frame.into(), max_size);
+        Ok(Self {
+            luma: mean_luma(&frame),
+            jpeg: encode_jpeg(&frame).map_err(io::Error::other)?,
+        })
+    }
+
+    /// Write the frame next to the poster of `original_url`, ready to be published.
+    pub fn stage(&self, cache_dir: &Path, original_url: &str) -> io::Result<PendingPoster> {
+        stage_poster(&self.jpeg, url_poster_path(cache_dir, original_url))
+    }
+}
+
+/// Whether `original_url` has a poster worth keeping. A black one, as earlier versions stored
+/// from the first frame, counts as missing.
+#[must_use]
+pub fn has_usable_poster(cache_dir: &Path, original_url: &str) -> bool {
+    read_cached_jpeg(&url_poster_path(cache_dir, original_url))
+        .and_then(|bytes| decode_image(&bytes).ok())
+        .is_some_and(|image| mean_luma(&image.into_rgb8()) >= POSTER_MIN_USABLE_LUMA)
+}
+
+/// Delete the poster of `original_url` under every name it may have been stored.
+pub fn remove_url_poster(cache_dir: &Path, original_url: &str) {
+    if is_real_directory(&cache_dir.join(URL_POSTER_DIR)) {
+        for relative in (0..).map_while(|index| url_poster_relative_path_at(original_url, index)) {
+            let _ = std::fs::remove_file(cache_dir.join(relative));
+        }
+    }
+}
+
+/// Delete every URL poster, including those of entries that left History earlier. Other files
+/// in the directory stay.
+pub fn clear_url_posters(cache_dir: &Path) {
+    let directory = cache_dir.join(URL_POSTER_DIR);
+    if !is_real_directory(&directory) {
+        return;
+    }
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let is_poster = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("url-")?.strip_suffix(".jpg"))
+            .is_some_and(|key| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()));
+        if is_poster {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
 }
 
 #[cfg(test)]
@@ -823,6 +920,48 @@ mod tests {
             let poster = image::load_from_memory(&bytes).expect("decodes");
             assert_eq!((poster.width(), poster.height()), (640, 360), "{format:?}");
         }
+    }
+
+    #[test]
+    fn a_padded_frame_keeps_its_colours_and_an_incomplete_one_is_refused() {
+        // Two rows of 2 px (blue, red) with 4 bytes of white padding each.
+        let row = [255, 0, 0, 0, 0, 0, 255, 0, 255, 255, 255, 255];
+        let frame = PosterFrame::from_bgr0(&row.repeat(2), (2, 2), 12, (640, 360)).unwrap();
+        // Only the first pixel is sampled in so small a frame: blue.
+        assert!((frame.luma - 0.114 * 255.0).abs() < 0.1, "{}", frame.luma);
+        for (bytes, size, stride) in [
+            (row.to_vec(), (2, 2), 12),
+            (row.repeat(2), (4, 2), 12),
+            (Vec::new(), (0, 0), 0),
+        ] {
+            assert!(PosterFrame::from_bgr0(&bytes, size, stride, (640, 360)).is_err());
+        }
+        let large =
+            PosterFrame::from_bgr0(&vec![200; 1280 * 720 * 4], (1280, 720), 5120, (640, 360));
+        let stored = decode_image(&large.unwrap().jpeg).unwrap();
+        assert_eq!((stored.width(), stored.height()), (640, 360));
+    }
+
+    #[test]
+    fn removal_takes_every_name_of_one_video_and_clear_takes_only_url_posters() {
+        let cache = tempfile::tempdir().unwrap();
+        let jpeg = sample(image::ImageFormat::Jpeg, 16, 9);
+        let shared = store_url_poster(&jpeg, cache.path(), WATCH).unwrap();
+        let legacy = cache
+            .path()
+            .join(url_poster_relative_path_at(SHORTS, 1).unwrap());
+        std::fs::write(&legacy, &jpeg).unwrap();
+        let other = store_url_poster(&jpeg, cache.path(), "https://example.com/v").unwrap();
+        let local = other.with_file_name("0123456789abcdef.p1600.jpg");
+        std::fs::write(&local, &jpeg).unwrap();
+
+        remove_url_poster(cache.path(), SHORTS);
+        assert!(!shared.exists() && !legacy.exists());
+        assert!(other.is_file());
+
+        clear_url_posters(cache.path());
+        assert!(!other.exists());
+        assert!(local.is_file());
     }
 
     #[test]

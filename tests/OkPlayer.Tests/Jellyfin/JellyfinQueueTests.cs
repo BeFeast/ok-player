@@ -174,6 +174,54 @@ public sealed class JellyfinQueueTests : IDisposable
     }
 
     [Fact]
+    public async Task A_parked_film_comes_back_under_a_new_location_and_stays_parked_until_there_is_one()
+    {
+        string film = await PlayedAsync();
+        _queue!.SetCurrent(film);
+        var lanes = new MediaLanes();
+        var left = new ParkedLane(MediaLane.Video, film, _queue) { Position = 1834.5 };
+        Assert.True(lanes.Open(MediaLane.Music, inQueue: false, left));
+        Task<JellyfinReopened> AskAsync() => _titles.ReopenAsync(lanes.Parked!.Source, () => lanes.Parked?.Queue);
+
+        Core["play"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        Assert.Contains("Could not reach", (await AskAsync()).Problem);
+        Assert.Same(left, lanes.Parked);
+        Assert.Equal((MediaLane.Music, film), (lanes.Active, lanes.Parked!.Source));
+
+        Core["play"] = _ => Stream(resumeAt: 0);
+        string fresh = (await AskAsync()).Playback!.Stream;
+        Assert.NotEqual(film, fresh);
+        Assert.Equal(fresh, lanes.Parked.Source); // what is asked for the next time, if this one is not opened
+        Assert.Equal([fresh, Song], lanes.Parked.Queue!.Items);
+        Assert.Equal(1834.5, lanes.Return(null)!.Position);
+        Assert.NotNull((await _titles.ReopenAsync(fresh, () => _queue)).Playback);
+    }
+
+    [Fact]
+    public async Task The_next_song_does_not_cancel_a_parked_film_on_its_way_back()
+    {
+        string film = await PlayedAsync();
+        using var release = new ManualResetEventSlim();
+        Core["play"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return Stream(resumeAt: 0);
+        };
+
+        var back = ReopenAsync(film);
+        _titles.Cancel(keep: film);
+        Assert.Equal(film, _titles.Opening);
+        release.Set();
+        Assert.NotNull((await back).Playback);
+
+        release.Reset();
+        back = ReopenAsync(_queue!.Items[0]);
+        _titles.Cancel(keep: film); // another title is on its way
+        release.Set();
+        Assert.Equal(new JellyfinReopened(null, null), await back);
+    }
+
+    [Fact]
     public async Task A_title_removed_from_the_queue_meanwhile_does_not_play()
     {
         string film = await PlayedAsync();

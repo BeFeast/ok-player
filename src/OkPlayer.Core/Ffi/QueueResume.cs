@@ -5,13 +5,15 @@ namespace OkPlayer.Core.Ffi;
 /// <summary>The queue an earlier start left. Open its current entry paused at <see cref="Position"/>.</summary>
 /// <param name="Position">Seconds into the current entry.</param>
 /// <param name="AutoAdvance">Whether the next entry plays by itself.</param>
-public sealed record ResumedQueue(Playlist Playlist, double Position, bool AutoAdvance);
+public sealed record ResumedQueue(
+    Playlist Playlist, double Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video);
 
 /// <summary>What the player holds when it closes.</summary>
 /// <param name="Playlist">Null while the folder of the file is still being listed.</param>
 /// <param name="Source">What the engine opens or plays, or null.</param>
 /// <param name="Position">Seconds into it, or null while that is not known.</param>
-public sealed record FrontQueue(Playlist? Playlist, string? Source, double? Position, bool AutoAdvance);
+public sealed record FrontQueue(
+    Playlist? Playlist, string? Source, double? Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video);
 
 /// <summary>
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
@@ -26,6 +28,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     private QueueResumeHandle? _handle;
     private bool _unusable;
     private bool _withheld; // the queue in front stays away from the next start
+
+    /// <summary>The next start must not bring back the queue in front. It takes this along when it is
+    /// parked.</summary>
+    public bool Withheld => _withheld;
 
     /// <summary>A saved queue may still come back, so <see cref="Take"/> is worth asking again.</summary>
     public bool Reading { get; private set; }
@@ -48,7 +54,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
             return null;
         _withheld = false;
         return new ResumedQueue(
-            Playlist.Restore(queue.Items, queue.Index, queue.Order, queue.Repeat), reply.Position, queue.AutoAdvance);
+            Playlist.Restore(queue.Items, queue.Index, queue.Order, queue.Repeat), reply.Position, queue.AutoAdvance,
+            queue.Lane);
     }
 
     /// <summary>Something else is opened or closed: the saved queue does not come back.</summary>
@@ -60,6 +67,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
 
     /// <summary>A new queue replaced the one in front.</summary>
     public void QueueOpened(bool privateSession) => _withheld = privateSession;
+
+    /// <summary>A parked queue is in front again.</summary>
+    /// <param name="withheld">What <see cref="Withheld"/> is for it.</param>
+    public void QueueReturned(bool withheld) => _withheld = withheld;
 
     /// <summary>The queue in front was chosen when <see cref="PrivateSwitches"/> was <paramref name="switches"/> and
     /// had to be read first. When the private session was switched meanwhile, the queue stays private.</summary>
@@ -86,9 +97,12 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <param name="queue">The queue in front, or null when it is not known yet.</param>
     public void HistoryRemoved(IReadOnlyCollection<string> paths, Playlist? queue)
     {
-        _withheld |= queue is null || queue.Items.Any(item => paths.Contains(item, StringComparer.OrdinalIgnoreCase));
+        _withheld |= MayHold(queue, paths);
         DiscardUnread();
     }
+
+    internal static bool MayHold(Playlist? queue, IReadOnlyCollection<string> paths) =>
+        queue is null || queue.Items.Any(item => paths.Contains(item, StringComparer.OrdinalIgnoreCase));
 
     private void DiscardUnread()
     {
@@ -132,9 +146,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         if (!source.Contains("://", StringComparison.Ordinal))
             source = Path.GetFullPath(source); // as the entries of a playlist
         if (front.Playlist is not { } list)
-            return new QueueDocument([source], 0, RepeatMode.Off, front.AutoAdvance, []);
+            return new QueueDocument([source], 0, RepeatMode.Off, front.AutoAdvance, [], front.Lane);
         return string.Equals(list.Current, source, StringComparison.OrdinalIgnoreCase)
-            ? new QueueDocument(list.Items, list.CurrentIndex, list.Repeat, front.AutoAdvance, list.ShuffledOrder)
+            ? new QueueDocument(
+                list.Items, list.CurrentIndex, list.Repeat, front.AutoAdvance, list.ShuffledOrder, front.Lane)
             : null;
     }
 
@@ -167,7 +182,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
 }
 
 internal sealed record QueueDocument(
-    IReadOnlyList<string> Items, int Index, RepeatMode Repeat, bool AutoAdvance, IReadOnlyList<int> Order);
+    IReadOnlyList<string> Items, int Index, RepeatMode Repeat, bool AutoAdvance, IReadOnlyList<int> Order,
+    MediaLane Lane = MediaLane.Video);
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "op")]
 [JsonDerivedType(typeof(LaunchQueueResume), "launch")]
@@ -201,7 +217,12 @@ internal sealed record QueueResumeReply(QueueDocument? Queue, double Position, b
     GenerationMode = JsonSourceGenerationMode.Metadata,
     RespectNullableAnnotations = true,
     RespectRequiredConstructorParameters = true,
-    Converters = [typeof(StrictStringConverter), typeof(SnakeCaseEnumConverter<RepeatMode>)])]
+    Converters =
+    [
+        typeof(StrictStringConverter),
+        typeof(SnakeCaseEnumConverter<RepeatMode>),
+        typeof(SnakeCaseEnumConverter<MediaLane>),
+    ])]
 [JsonSerializable(typeof(QueueResumeRequest))]
 [JsonSerializable(typeof(QueueResumeReply))]
 internal sealed partial class QueueResumeJson : JsonSerializerContext;

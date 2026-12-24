@@ -85,7 +85,7 @@ public class HistoryServiceTests : IDisposable
         Assert.Equal(800, h.Get("https://youtu.be/abcdefghijk")?.Position);
         Assert.Single(h.Recents(10));
         Assert.DoesNotContain("SECRET", File.ReadAllText(_path));
-        Assert.True(h.Remove("https://youtu.be/abcdefghijk"));
+        Assert.Equal(HistoryEditResult.Done, h.Remove("https://youtu.be/abcdefghijk"));
         Assert.Empty(New().All());
     }
 
@@ -404,14 +404,14 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void Remove_DropsRecord_ReturnsTrue_FiresChanged_AndPersists()
+    public void Remove_DropsRecord_SaysDone_FiresChanged_AndPersists()
     {
         var h = New();
         h.Record(Movie, 10, 100);
         int changed = 0;
         h.Changed += () => changed++;
 
-        Assert.True(h.Remove(Movie));
+        Assert.Equal(HistoryEditResult.Done, h.Remove(Movie));
         Assert.Null(h.Get(Movie));
         Assert.Equal(1, changed);
 
@@ -434,14 +434,14 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
-    public void Remove_AbsentOrEmptyPath_ReturnsFalse_AndDoesNotFireChanged()
+    public void Remove_AbsentOrEmptyPath_SaysUnchanged_AndDoesNotFireChanged()
     {
         var h = New();
         int changed = 0;
         h.Changed += () => changed++;
 
-        Assert.False(h.Remove(Movie)); // never recorded
-        Assert.False(h.Remove(""));
+        Assert.Equal(HistoryEditResult.Unchanged, h.Remove(Movie)); // never recorded
+        Assert.Equal(HistoryEditResult.Unchanged, h.Remove(""));
         Assert.Equal(0, changed);
     }
 
@@ -505,6 +505,50 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
+    public void AnEntryNamedWithParentSteps_IsFoundUnderThePlainName_AndIsOneRow()
+    {
+        var before = New();
+        before.Record(@"C:\media\lists\..\movie.mkv", 1800, 5000, subtitleId: 2);
+        before.AddBookmark(@"C:\media\lists\..\movie.mkv", 30);
+        before.AddUserChapter(@"C:\media\lists\..\movie.mkv", 40, "Old name");
+        before.Record(Movie, 90, 5000);
+        before.AddBookmark(Movie, 60);
+        before.AddUserChapter(Movie, 20, "Plain name");
+        before.Record(@"\\nas\films\lists\..\other.mkv", 700, 5000);
+
+        var h = New();
+        Assert.Equal((1800, 2), (h.Get(Movie)!.Position, h.Get(Movie)!.SubtitleId));
+        Assert.Equal(new[] { 30.0, 60.0 }, h.GetBookmarks(Movie));
+        Assert.Equal(new[] { "Plain name", "Old name" }, h.GetUserChapters(Movie).Select(c => c.Title));
+        Assert.Equal(700, h.Get(@"\\nas\films\other.mkv")!.Position);
+        Assert.Equal(2, h.All().Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OfTwoNamesOfOneFilm_TheOneOpenedLaterSaysWhetherItIsFinished(bool startedAgain)
+    {
+        const string old = @"C:\media\lists\..\movie.mkv";
+        var before = New();
+        if (startedAgain)
+        {
+            before.Record(old, 0, 5000, finished: true);
+            Thread.Sleep(5);
+            before.Record(Movie, 3000, 5000);
+        }
+        else
+        {
+            before.Record(Movie, 3000, 5000);
+            Thread.Sleep(5);
+            before.Record(old, 0, 5000, finished: true);
+        }
+
+        FileRecord film = New().Get(Movie)!;
+        Assert.Equal(startedAgain ? (3000, false) : (0, true), (film.Position, film.Finished));
+    }
+
+    [Fact]
     public void ThePlaceSavedLast_Wins_AndMarksOfBothStay()
     {
         var h = New();
@@ -534,7 +578,7 @@ public class HistoryServiceTests : IDisposable
         h.Record(Movie, 700, 5000);
         h.AlsoKnownAs([(Movie, Linked)]);
 
-        Assert.True(h.Remove(Movie));
+        Assert.Equal(HistoryEditResult.Done, h.Remove(Movie));
         Assert.Null(h.Get(Movie));
     }
 }

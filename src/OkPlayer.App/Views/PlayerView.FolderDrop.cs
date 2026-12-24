@@ -22,15 +22,16 @@ public sealed partial class PlayerView
     /// are.</summary>
     private async Task OpenDroppedAsPlaylist(IReadOnlyList<string> paths)
     {
-        // Claim a generation: anything the user opens while the scan runs wins over it. (_openGeneration is
-        // UI-thread-only and bumped by OpenMedia/CloseFile; the continuations resume on the UI thread.)
+        // Whatever the viewer chooses while the scan runs wins over it, and this wins over what was chosen before and is
+        // still on its way: some of that watches the generation, some _chosenOpens. (All on the UI thread.)
         _queueResume.Cancel();
-        int gen = _opens.NextGeneration(), switches = _queueResume.PrivateSwitches;
+        _opens.NextGeneration();
+        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches;
         var cancel = new CancellationTokenSource();
         Task<FolderScanResult?> scan = _folderDrop.ScanAsync(paths, cancel.Token);
         for (int waits = 1; await Task.WhenAny(scan, Task.Delay(250)) != scan; waits++)
         {
-            if (gen != _openGeneration)
+            if (_viewUnloaded || chosen != _chosenOpens)
             {
                 cancel.Cancel();
                 return;
@@ -38,7 +39,7 @@ public sealed partial class PlayerView
             if (waits == 4)
                 ShowToast("Reading folders…");
         }
-        if (await scan is not { } result || gen != _openGeneration)
+        if (await scan is not { } result || _viewUnloaded || chosen != _chosenOpens)
             return;
 
         string? left = FolderDrop.Describe(result);
@@ -49,7 +50,8 @@ public sealed partial class PlayerView
         }
         // Files are opened by their real path now; what was saved for the path through a link still counts.
         _history.AlsoKnownAs(result.Media.Select(item => (item.Path, item.ShownPath)));
-        OpenMedia(first.Path); // builds the immediate-folder playlist and handles a failed open via its own catch
+        // A song in front is parked with its queue, also when that one has this file. One file alone can be a step in it.
+        OpenMedia(first.Path, lane: result.Media.Count > 1 ? MediaLane.Video : null); // handles a failed open via its own catch
         if (_currentPath != first.Path)
             return; // the file wouldn't open (OpenMedia toasted) — don't show a playlist rooted on it
         _folderDrop.Use();

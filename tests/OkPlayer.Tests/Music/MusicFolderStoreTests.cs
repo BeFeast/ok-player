@@ -109,7 +109,19 @@ public sealed class MusicFolderStoreTests : MusicFiles
         _private = false;
         Assert.Equal(MusicFolderEdit.Done, Open().Add(At("A")));
         Assert.Equal([At("A")], Open().Folders);
-        Assert.StartsWith("{ \"folders\": [\"C:", File.ReadAllText(StorePath + ".unreadable"));
+        Assert.StartsWith("{ \"folders\": [\"C:", File.ReadAllText(Assert.Single(Directory.GetFiles(At("appdata"), "*.unreadable-*"))));
+    }
+
+    [Fact]
+    public void A_file_that_breaks_twice_leaves_two_copies()
+    {
+        foreach (string broken in new[] { "{ \"folders\": [1", "{ \"folders\": [2" })
+        {
+            Write("appdata/music-folders.json", System.Text.Encoding.UTF8.GetBytes(broken));
+            Assert.Equal(MusicFolderEdit.Done, Open().Add(At("A")));
+        }
+        Assert.Equal(["{ \"folders\": [1", "{ \"folders\": [2"],
+            Directory.GetFiles(At("appdata"), "*.unreadable-*").Select(File.ReadAllText).Order());
     }
 
     [Fact]
@@ -181,7 +193,7 @@ public sealed class MusicFolderStoreTests : MusicFiles
         File.WriteAllText(StorePath, "{ \"folders\": [");
         Assert.Equal(MusicFolderEdit.Done, store.Add(At("B")));
         Assert.Equal([At("A"), At("B")], Open().Folders);
-        Assert.Equal("{ \"folders\": [", File.ReadAllText(StorePath + ".unreadable"));
+        Assert.Equal("{ \"folders\": [", File.ReadAllText(Assert.Single(Directory.GetFiles(At("appdata"), "*.unreadable-*"))));
 
         File.Delete(StorePath);
         Assert.Equal(MusicFolderEdit.Done, store.Add(At("C")));

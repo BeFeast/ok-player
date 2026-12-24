@@ -64,7 +64,7 @@ fn lead_cover(poster: &Path) -> Option<gdk::Texture> {
     thread_local! {
         static LAST: RefCell<Option<LastCover>> = const { RefCell::new(None) };
     }
-    let modified = fs::metadata(poster).and_then(|meta| meta.modified()).ok();
+    let modified = crate::thumbnails::poster_modified(poster);
     LAST.with_borrow_mut(|last| {
         if let Some((path, when, texture)) = last
             && path == poster
@@ -123,7 +123,8 @@ struct CachedSlotTexture {
 
 const SLOT_THUMB_CACHE_MAX: usize = 256;
 
-type SlotThumbKey = (PathBuf, i32, i32, bool);
+/// A file, when it was written, the slot and whether it is a cover.
+type SlotThumbKey = (PathBuf, Option<std::time::SystemTime>, i32, i32, bool);
 
 struct ThumbDecodeJob {
     target_id: u64,
@@ -207,7 +208,7 @@ fn drain_decoded_thumbs() {
             texture,
             audio_cover,
         };
-        let height = result.key.2;
+        let height = result.key.3;
         slot_thumb_cache_put(result.key, cached.clone());
         if let Some(slot) = weak.and_then(|w| w.upgrade()) {
             while let Some(child) = slot.first_child() {
@@ -267,7 +268,7 @@ fn ensure_thumb_workers_started() {
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                             }
                         };
-                        let decoded = decode_slot_rgba(&job.key.0, job.key.1, job.key.2, job.key.3);
+                        let decoded = decode_slot_rgba(&job.key.0, job.key.2, job.key.3, job.key.4);
                         {
                             let mut out = pool
                                 .results
@@ -323,7 +324,8 @@ fn build_slot_picture_widget(cached: &CachedSlotTexture, height: i32) -> gtk::Wi
 pub(crate) fn slot_picture(item_path: &str, poster: &Path, width: i32, height: i32) -> gtk::Widget {
     let audio = okp_core::poster_frame::classify_source(item_path)
         == okp_core::poster_frame::PosterSource::Audio;
-    let key = (poster.to_path_buf(), width, height, audio);
+    let modified = crate::thumbnails::poster_modified(poster);
+    let key = (poster.to_path_buf(), modified, width, height, audio);
     if let Some(cached) = slot_thumb_cache_get(&key) {
         return build_slot_picture_widget(&cached, height);
     }
@@ -461,8 +463,8 @@ fn is_active_item(item: &HistoryItem, state: &PlayerState) -> bool {
 /// What the lead shows beside or behind its text.
 #[derive(Clone, PartialEq)]
 pub(crate) enum LeadArt {
-    /// A still of the film: it fills the band.
-    Poster(PathBuf),
+    /// A still of the film, and when it was written: it fills the band.
+    Poster(PathBuf, Option<std::time::SystemTime>),
     /// A backdrop the media server composed for a wide crop: it fills the band too.
     Backdrop(gdk::Texture),
     /// An album cover: a square card beside the text, its colours washed behind it.
@@ -542,7 +544,7 @@ impl LeadModel {
             Some(path) if is_audio => lead_cover(&path)
                 .map(LeadArt::Cover)
                 .unwrap_or(LeadArt::Glyph { audio: true }),
-            Some(path) => LeadArt::Poster(path),
+            Some(path) => LeadArt::Poster(path, item.poster_modified),
             None => LeadArt::Glyph { audio: is_audio },
         };
         let source_label = humanize_location(&item.path, &item.location);
@@ -1316,6 +1318,23 @@ fn card_content(item: &HistoryItem, pictures: bool) -> gtk::Box {
     }
 }
 
+/// A Home shelf with the card of `item`, updated as the page updates it.
+#[cfg(test)]
+pub(crate) fn shelf_card_for_test(item: &HistoryItem) -> impl Fn(&HistoryItem) -> gtk::Widget {
+    let shelf = HomeShelf::new("Recent", gtk::FlowBox::new(), true);
+    let path = item.path.clone();
+    move |item| {
+        shelf.update(&[item], |item| {
+            let button = gtk::Button::new();
+            button.set_child(Some(&card_content(item, true)));
+            let card = gtk::Overlay::new();
+            card.set_child(Some(&button));
+            card
+        });
+        shelf.card(&path).unwrap().upcast()
+    }
+}
+
 /// One item to continue, with its picture: the progress runs along the picture's lower
 /// edge, the time left is the second line.
 fn picture_card_content(item: &HistoryItem) -> gtk::Box {
@@ -1464,7 +1483,7 @@ pub(crate) fn home_lead(
     // A still is cropped on its upper third (`fit` below sizes it): faces and title cards
     // sit there, and a centred crop of a 16:9 frame to the band cuts them.
     let still = match &model.art {
-        LeadArt::Poster(path) => Some(gtk::Picture::for_filename(path)),
+        LeadArt::Poster(path, _) => Some(gtk::Picture::for_filename(path)),
         LeadArt::Backdrop(texture) => Some(gtk::Picture::for_paintable(texture)),
         _ => None,
     };
@@ -1479,7 +1498,7 @@ pub(crate) fn home_lead(
         lead.add_css_class("has-art");
     }
     match &model.art {
-        LeadArt::Poster(_) | LeadArt::Backdrop(_) => {}
+        LeadArt::Poster(..) | LeadArt::Backdrop(_) => {}
         LeadArt::Cover(texture) => {
             // The cover's own colours, out of focus, tint the band behind the sharp card.
             let ambient = gtk::Picture::for_paintable(texture);
@@ -1509,7 +1528,7 @@ pub(crate) fn home_lead(
     // A still is read from its lower-left corner, like a title card; a cover and its text
     // sit on one centre line.
     row.set_valign(
-        if matches!(model.art, LeadArt::Poster(_) | LeadArt::Backdrop(_)) {
+        if matches!(model.art, LeadArt::Poster(..) | LeadArt::Backdrop(_)) {
             gtk::Align::End
         } else {
             gtk::Align::Center

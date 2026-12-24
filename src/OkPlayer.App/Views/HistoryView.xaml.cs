@@ -33,6 +33,7 @@ public sealed partial class HistoryView : UserControl
     public event EventHandler? CloseRequested;
     public event EventHandler? SettingsRequested;
     public event EventHandler<string>? ToastRequested;
+    public event Action<HistoryRow>? SaveVideoRequested;
 
     private readonly HistoryService _history = App.History;
     private readonly List<(HistoryRow Row, HistoryBucket Bucket)> _allRows = new();
@@ -51,10 +52,12 @@ public sealed partial class HistoryView : UserControl
         // Reflect out-of-band history changes (Settings "Clear history" / retention prune) while open.
         _history.Changed += OnHistoryChanged;
         _history.AvailabilityChanged += OnAvailabilityChanged;
+        App.Settings.Changed += OnSettingsChanged; // how long history is kept
         Unloaded += (_, _) => // shared instance outlives the view
         {
             _history.Changed -= OnHistoryChanged;
             _history.AvailabilityChanged -= OnAvailabilityChanged;
+            App.Settings.Changed -= OnSettingsChanged;
         };
     }
 
@@ -62,6 +65,15 @@ public sealed partial class HistoryView : UserControl
     internal double BottomInset
     {
         set => Scroll.Margin = new Thickness(0, 0, 0, value);
+    }
+
+    private void OnSettingsChanged() => DispatcherQueue.TryEnqueue(() => RefreshFooter(_history.Private));
+
+    /// <summary>The private session began or ended while History is shown.</summary>
+    internal void PrivateChanged()
+    {
+        if (Visibility == Visibility.Visible)
+            Refresh();
     }
 
     private void OnHistoryChanged()
@@ -268,7 +280,10 @@ public sealed partial class HistoryView : UserControl
 
     private void RefreshFooter(bool isPrivate)
     {
-        FooterPill.Text = isPrivate ? "Private mode" : "Recording history";
+        string kept = HistoryFormat.RetentionLabel(App.Settings.SavedRetentionDays);
+        RetentionText.Text = kept;
+        EndCapText.Text = $"End of history · {kept}";
+        FooterPill.Text = HistoryFormat.RecordingLabel(isPrivate);
         FooterDot.Opacity = isPrivate ? 0.4 : 1.0;
     }
 
@@ -405,7 +420,9 @@ public sealed partial class HistoryView : UserControl
         menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
 
         menu.Items.Add(new MenuFlyoutSeparator());
-        if (!row.IsOnline)
+        if (row.IsOnline)
+            menu.Items.Add(MenuItem("Save Video…", (_, _) => SaveVideoRequested?.Invoke(row)));
+        else
             menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
         menu.Items.Add(MenuItem(row.IsOnline ? "Copy link" : "Copy path", (_, _) => CopyPath(row)));
         menu.Items.Add(new MenuFlyoutSeparator());
@@ -453,12 +470,20 @@ public sealed partial class HistoryView : UserControl
 
     private void Remove(HistoryRow row)
     {
-        _allRows.RemoveAll(x => ReferenceEquals(x.Row, row));
         _reloading = true;
-        _history.Remove(row.Path); // persists + fires Changed so the welcome recents refresh too
-        _reloading = false;        // ...but our own Changed shouldn't trigger a full reload (we updated in place)
+        HistoryEditResult result = _history.Remove(row.Path); // fires Changed so the welcome recents refresh too
+        _reloading = false;        // ...but our own Changed shouldn't trigger a full reload (we update in place)
+        if (result == HistoryEditResult.NotSaved)
+        {
+            ToastRequested?.Invoke(this, "Not removed: the history could not be saved. Try again");
+            return;
+        }
+        _allRows.RemoveAll(x => ReferenceEquals(x.Row, row));
         _sawItems = true;          // a removal that empties the list reads as "cleared", not "first run"
-        Rebuild();
+        if (_history.All().Count == _allRows.Count)
+            Rebuild();
+        else
+            Refresh();             // the file was read only now, and there is more in it
         ToastRequested?.Invoke(this, "Removed from history");
     }
 

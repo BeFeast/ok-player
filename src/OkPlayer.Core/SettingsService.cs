@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -98,7 +100,7 @@ public sealed class SettingsService
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    private readonly string? _path; // null when AppData is unreachable — runs without persistence
+    private readonly ViewerFile? _file; // null when AppData is unreachable — runs without persistence
     private readonly object _lock = new();
     private JsonObject _document = NewCanonicalDocument();
 
@@ -113,88 +115,120 @@ public sealed class SettingsService
         {
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OkPlayer");
             Directory.CreateDirectory(dir);
-            _path = Path.Combine(dir, "settings.json");
+            _file = new ViewerFile(Path.Combine(dir, "settings.json"));
         }
-        catch { _path = null; } // can't reach AppData: run with in-memory defaults rather than failing
+        catch { _file = null; } // can't reach AppData: run with in-memory defaults rather than failing
         Load();
     }
 
     /// <summary>Test seam: persist to a caller-supplied path instead of %APPDATA%.</summary>
     internal SettingsService(string? path)
     {
-        _path = path;
+        _file = path is null ? null : new ViewerFile(path);
         Load();
     }
 
     private void Load()
     {
-        try
-        {
-            if (_path is null || !File.Exists(_path))
-                return;
-            string raw = File.ReadAllText(_path);
-            JsonObject? document = JsonNode.Parse(raw) as JsonObject;
-            if (document is null)
-                return;
-
-            if (document.ContainsKey("version"))
-            {
-                int version = ReadInt(document, "version") ?? 0;
-                if (version is < 1 or > SchemaVersion)
-                    return;
-                _document = document;
-                Current = ReadCanonical(document);
-            }
-            else if (document.ContainsKey("SchemaVersion"))
-            {
-                // Legacy Windows settings were flat PascalCase. Read them once, then Save writes the
-                // canonical v2 shape so Linux and Windows can share this file without losing fields.
-                var legacy = JsonSerializer.Deserialize<AppSettings>(raw, JsonOpts);
-                if (legacy is not null)
-                {
-                    Current = legacy;
-                    _document = NewCanonicalDocument();
-                }
-            }
-        }
-        catch { /* corrupt/unreadable settings are non-fatal — keep defaults */ }
+        _seen = Flat(Current);
+        if (_file is null)
+            return;
+        _busyNotice = !_file.Read(Parse);
+        _damagedNotice = _file.Damaged;
+        SavedRetentionDays = Current.HistoryRetentionDays;
     }
 
-    /// <summary>Persist the current settings and notify listeners to re-apply.</summary>
-    public void Save()
+    // While the file cannot be read: the settings as of the last save, and the names of those changed since the start.
+    // A setting that was changed and then put back to its default is a choice too.
+    private JsonObject _seen = new();
+    private readonly HashSet<string> _chosen = new();
+
+    /// <summary>How long history is kept, as the file has it. 0, for ever, as long as that is not known: nothing may be
+    /// deleted for a choice that was not saved.</summary>
+    public int SavedRetentionDays { get; private set; }
+
+    private bool _busyNotice, _damagedNotice; // the viewer has yet to be told
+
+    /// <summary>What the viewer has to be told about the file, once, or null.</summary>
+    public string? TakeNotice()
     {
-        if (_path is not null)
+        string? notice = _damagedNotice ? "Your settings file is damaged. A copy is kept, and defaults are used"
+            : _busyNotice && _file is { Unread: true } ? "Your settings can't be read right now. They are kept; defaults are used for now"
+            : null;
+        _busyNotice = _damagedNotice = false;
+        return notice;
+    }
+
+    /// <summary>Take the settings out of the text of the file. Throws when they are not in it, and then changes
+    /// nothing.</summary>
+    private void Parse(string raw)
+    {
+        var document = JsonNode.Parse(raw) as JsonObject ?? throw new JsonException();
+        if (document.ContainsKey("version"))
         {
-            string json;
+            if ((ReadInt(document, "version") ?? 0) is < 1 or > SchemaVersion)
+                throw new JsonException(); // of a later version, maybe: the copy is worth keeping
+            Current = ReadCanonical(document);
+            _document = document;
+        }
+        else if (document.ContainsKey("SchemaVersion"))
+        {
+            // Legacy Windows settings were flat PascalCase. Read them once, then Save writes the
+            // canonical v2 shape so Linux and Windows can share this file without losing fields.
+            Current = JsonSerializer.Deserialize<AppSettings>(raw, JsonOpts) ?? throw new JsonException();
+            _document = NewCanonicalDocument();
+        }
+        else
+            throw new JsonException();
+    }
+
+    /// <summary>Read a file that was in use at the start. What the viewer has changed since then is kept; everything
+    /// else is as in the file.</summary>
+    /// <returns>False while it still cannot be read. It must not be replaced then.</returns>
+    private bool CatchUp()
+    {
+        if (!_file!.Unread)
+            return true;
+        JsonObject here = Flat(Current);
+        foreach (string name in here.Concat(_seen).Select(setting => setting.Key))
+            if (!JsonNode.DeepEquals(here[name], _seen[name]))
+                _chosen.Add(name);
+        _seen = here;
+        if (!_file.Read(Parse))
+            return false;
+        _damagedNotice |= _file.Damaged;
+        JsonObject both = Flat(Current);
+        foreach (string name in _chosen)
+            if (here[name] is { } value)
+                both[name] = value.DeepClone();
+            else
+                both.Remove(name); // null is not written down
+        Current = both.Deserialize<AppSettings>(JsonOpts)!;
+        return true;
+    }
+
+    private static JsonObject Flat(AppSettings settings) => JsonSerializer.SerializeToNode(settings, JsonOpts)!.AsObject();
+
+    /// <summary>Write the current settings to disk and notify listeners.</summary>
+    /// <returns>False when they could not be written. They hold until the player closes, and the next save tries
+    /// again.</returns>
+    public bool Save()
+    {
+        bool saved = true;
+        if (_file is not null)
             lock (_lock)
             {
-                UpdateCanonical(_document, Current);
-                json = _document.ToJsonString(JsonOpts);
-            }
-            string tmp = _path + ".tmp";
-            // Files under %APPDATA% take brief shared locks from Defender and the Search indexer, which scan
-            // each newly written file. That made the atomic replace throw a sharing violation and — because
-            // the failure was swallowed — silently drop the save, which looked like "the System accent
-            // reverts to teal after a restart". Retry across the transient lock so the save actually lands.
-            for (int attempt = 0; ; attempt++)
-            {
-                try
+                saved = CatchUp();
+                if (saved)
                 {
-                    File.WriteAllText(tmp, json);
-                    File.Move(tmp, _path, overwrite: true); // replace in one step so a crash can't truncate
-                    break;
-                }
-                catch (Exception ex) when (attempt < 8 && ex is IOException or UnauthorizedAccessException)
-                {
-                    System.Threading.Thread.Sleep(30); // up to ~240ms; the scanner's lock clears well within this
-                }
-                catch
-                {
-                    break; // give up after the retries (or an unexpected error) — Save stays best-effort, never throws
+                    UpdateCanonical(_document, Current);
+                    saved = _file.Write(_document.ToJsonString(JsonOpts));
                 }
             }
-        }
+        if (saved)
+            SavedRetentionDays = Current.HistoryRetentionDays;
         Changed?.Invoke();
+        return saved;
     }
 
     private static JsonObject NewCanonicalDocument() => new()

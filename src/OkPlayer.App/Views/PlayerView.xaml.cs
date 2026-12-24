@@ -167,9 +167,16 @@ public sealed partial class PlayerView : UserControl
         _idleTimer.Tick += (_, _) => HideChrome();
 
         _toastTimer = DispatcherQueue.CreateTimer();
-        _toastTimer.Interval = TimeSpan.FromMilliseconds(1700);
+        _toastTimer.Interval = ToastTime;
         _toastTimer.IsRepeating = false;
-        _toastTimer.Tick += (_, _) => ToastHideSb.Begin();
+        _toastTimer.Tick += (_, _) =>
+        {
+            _noticeShown = false;
+            if (_heldToast is { } held)
+                ShowToast(held);
+            else
+                ToastHideSb.Begin();
+        };
 
         _loadWatchdog = DispatcherQueue.CreateTimer();
         _loadWatchdog.Interval = TimeSpan.FromSeconds(30); // generous: a real load (even a slow stream) starts well within this
@@ -191,6 +198,7 @@ public sealed partial class PlayerView : UserControl
         HistorySurface.CloseRequested += (_, _) => CloseHistory();
         HistorySurface.SettingsRequested += (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.ToastRequested += (_, msg) => ShowToast(msg);
+        WireSaveVideo();
         VolumeCtl.Vm = Vm;
         Seek.SeekRequested += OnSeekRequested;
         Seek.ScrubStateChanged += scrubbing => Vm.IsScrubbing = scrubbing;
@@ -277,6 +285,7 @@ public sealed partial class PlayerView : UserControl
         _lyricsCts?.Dispose();
         _lyricsCts = null;
         _clipDialog?.Stop();
+        CloseSaveVideo();
         CloseInFocus();
 
         FinishQueueSave();
@@ -296,6 +305,18 @@ public sealed partial class PlayerView : UserControl
         Focus(FocusState.Programmatic);
         SyncSubDelayBox(force: true);
         ApplyMediaPresence();
+        ShowFileNotices();
+    }
+
+    /// <summary>Say once that the viewer's history or settings could not be read.</summary>
+    private void ShowFileNotices()
+    {
+        string notice = string.Join(". ", new[] { _history.TakeNotice(), App.Settings.TakeNotice() }.OfType<string>());
+        if (notice.Length == 0)
+            return;
+        _noticeShown = false; // a newer one may take the place of the last
+        ShowToast(notice, TimeSpan.FromSeconds(7)); // more to read than usual
+        _noticeShown = true;
     }
 
     // Light-first shell: over Mica show the Welcome card with no video plane / no over-video chrome;
@@ -1395,6 +1416,15 @@ public sealed partial class PlayerView : UserControl
             ShowToast($"Bookmark added at {FormatPreviewTime(Vm.Position)}");
             LoadBookmarks();
         }
+        else if (Vm.HasMedia)
+            SayNotAdded("bookmark");
+    }
+
+    /// <summary>The viewer asked for a mark and History takes none now: say why, where there is a reason to give.</summary>
+    private void SayNotAdded(string mark)
+    {
+        if (_currentPath is { } path && HistoryFormat.NotAddedLabel(_history.Private, _history.IsRemoved(path), mark) is { } why)
+            ShowToast(why);
     }
 
     private void LoadBookmarks()
@@ -1417,7 +1447,8 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: BookmarkEntry b } && _currentPath is { } path)
         {
-            _history.RemoveBookmark(path, b.Time);
+            if (!_history.RemoveBookmark(path, b.Time))
+                ShowToast("Bookmark not removed: the history could not be saved");
             LoadBookmarks();
         }
     }
@@ -1432,6 +1463,8 @@ public sealed partial class PlayerView : UserControl
             ShowToast($"Chapter added at {FormatPreviewTime(Vm.Position)}");
             LoadUserChapters();
         }
+        else if (Vm.HasMedia)
+            SayNotAdded("chapter");
     }
 
     private void LoadUserChapters()
@@ -1447,7 +1480,8 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: ChapterInfo c } && _currentPath is { } path)
         {
-            _history.RemoveUserChapter(path, c.Time);
+            if (!_history.RemoveUserChapter(path, c.Time))
+                ShowToast("Chapter not removed: the history could not be saved");
             LoadUserChapters();
         }
     }
@@ -1509,12 +1543,14 @@ public sealed partial class PlayerView : UserControl
         }
         _opens.CancelLookup();
         _jellyfinQueue.Cancel();
+        _chosenOpens++;
         SaveProgress();          // persist the outgoing file's position before we unload it
         _jellyfin?.StopWatching();
         if (_panelOpen)
             TogglePanel();       // collapse the side panel — its chapters/bookmarks/up-next are now empty
         Vm.CloseFile();          // stop mpv + clear title/tracks/chapters; flips HasMedia → ApplyMediaPresence → Welcome
         _currentPath = null;
+        _history.Closed();
         _reachedEnd = false;
         _resume.Clear();
         _resumeSubId = _resumeAudioId = null;
@@ -1588,7 +1624,7 @@ public sealed partial class PlayerView : UserControl
     /// not in the opening part or within 30s of the end (PRD §12.1).</summary>
     private void TryResume()
     {
-        if (_resume.Take(Vm.HasMedia, _currentPath ?? string.Empty, Vm.Duration) is not { } place)
+        if (_resume.Take(Vm.HasMedia, _currentPath ?? string.Empty, Vm.Duration, Vm.Position) is not { } place)
             return;
         Vm.SeekToSeconds(place);
         ShowToast($"Resumed at {FormatPreviewTime(place)}");
@@ -1621,6 +1657,7 @@ public sealed partial class PlayerView : UserControl
                 break;
         }
         RefreshHomeLead();
+        RefreshRecordingLabel();
         // Two welcome layouts: recents-forward Home when there is any history,
         // else the centred first-run hero.
         bool hasRecents = Recents.Count > 0;
@@ -1715,7 +1752,7 @@ public sealed partial class PlayerView : UserControl
                 if (!OkPlayer.Core.HomeLead.CanMakePicture(entry.Path, Vm.HasMedia ? _currentPath : null))
                     continue;
                 var rec = _history.Get(entry.Path);
-                string poster = System.IO.Path.Combine(dir, PosterHash(entry.Path) + ".png");
+                string poster = System.IO.Path.Combine(dir, OkPlayer.Core.PosterFiles.NameFor(entry.Path) + ".png");
                 if (IsYouTube(entry.Path))
                     continue; // a watch page is not a stream the poster engine can decode
                 if (OkPlayer.Core.MediaFormats.IsAudio(entry.Path))
@@ -1870,12 +1907,6 @@ public sealed partial class PlayerView : UserControl
         catch { return null; }
     }
 
-    private static string PosterHash(string path)
-    {
-        byte[] hash = System.Security.Cryptography.SHA1.HashData(System.Text.Encoding.UTF8.GetBytes(path));
-        return System.Convert.ToHexString(hash);
-    }
-
     // ---- media info (design band 13: Streams) ----
 
     private MediaInfoWindow? _mediaInfoWindow; // the open inspector window (single instance), or null
@@ -1893,10 +1924,30 @@ public sealed partial class PlayerView : UserControl
         catch (Exception ex) { Log.Warn($"feedback: the dialog did not open ({ex.GetType().Name})"); } // e.g. another dialog is open
     }
 
+    private bool _openedBeforeHistory; // what is open was opened while History could not be read, so its place was not known
+
+    /// <summary>History was in use at the start and is read now: go to the place it has for what is open, unless the
+    /// viewer is well into it already. Otherwise the next save would write the beginning over that place.</summary>
+    private void ResumeFromLateHistory()
+    {
+        if (!_openedBeforeHistory || _history.Unread)
+            return;
+        _openedBeforeHistory = false;
+        if (_currentPath is not { } path || _history.Get(path) is not { } record || (Vm.HasMedia && Vm.Position > 30))
+            return;
+        if (App.Settings.Current.ResumePlayback)
+            _resume.Remembered = record.Position;
+        (_resumeSubId, _resumeAudioId) = (record.SubtitleId, record.AudioId);
+        ApplyRememberedTracks();
+        TryResume();
+    }
+
     /// <summary>History was cleared or pruned out-of-band (from the Settings window). Refresh the
     /// welcome recents and, if a file is open, its now-stale bookmarks/user-chapters too.</summary>
     private void OnHistoryChanged() => DispatcherQueue.TryEnqueue(() =>
     {
+        ShowFileNotices(); // it may have been read only now, and be damaged
+        ResumeFromLateHistory();
         LoadRecents();
         if (_currentPath is not null)
         {
@@ -1905,12 +1956,21 @@ public sealed partial class PlayerView : UserControl
         }
     });
 
+    private void RefreshRecordingLabel()
+    {
+        RecordingText.Text = HistoryFormat.RecordingLabel(_history.Private);
+        RecordingDot.Opacity = _history.Private ? 0.4 : 1.0;
+    }
+
     /// <summary>Toggle the incognito session: while on, nothing is written to history (no resume
     /// position, no recents). Session-scoped — resets off on restart. Existing recents stay visible.</summary>
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
         _queueResume.PrivateChanged(_history.Private);
+        _lanes.Withhold();
+        RefreshRecordingLabel();
+        HistorySurface.PrivateChanged();
         if (_history.Private)
             _scribeWindow?.CancelSending();
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
@@ -2727,12 +2787,23 @@ public sealed partial class PlayerView : UserControl
 
     // ---- toasts ----
 
-    private void ShowToast(string message)
+    private static readonly TimeSpan ToastTime = TimeSpan.FromMilliseconds(1700);
+
+    private bool _noticeShown;  // about the viewer's own files, and said only once: nothing else takes its place
+    private string? _heldToast; // the latest message meanwhile, shown after it
+
+    private void ShowToast(string message) => ShowToast(message, ToastTime);
+
+    private void ShowToast(string message, TimeSpan time)
     {
         if (_viewUnloaded) return;
+        _heldToast = _noticeShown ? message : null;
+        if (_noticeShown)
+            return;
         ToastText.Text = message;
         ToastShowSb.Begin();
         _toastTimer.Stop();
+        _toastTimer.Interval = time;
         _toastTimer.Start();
     }
 
@@ -2866,8 +2937,9 @@ public sealed partial class PlayerView : UserControl
 
     /// <summary>Load a local path or URL into the engine. Never throws to the caller — a failed open
     /// surfaces a toast (a genuine decode/format failure later arrives as an EndFile(Error) toast).</summary>
+    /// <param name="lane">Where it was chosen, when that decides which queue waits; see <see cref="MediaLanes.Open"/>.</param>
     /// <param name="startAt">The second a launch names. It counts for the file, or for the first entry of a playlist.</param>
-    public void OpenMedia(string pathOrUrl, bool fromStart = false, double? startAt = null)
+    public void OpenMedia(string pathOrUrl, bool fromStart = false, MediaLane? lane = null, double? startAt = null)
     {
         if (_viewUnloaded) return;
         _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
@@ -2877,6 +2949,8 @@ public sealed partial class PlayerView : UserControl
             ShowToast("This YouTube link is not a single video");
             return;
         }
+        if (!_keepPage)
+            _chosenOpens++;
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
@@ -2896,10 +2970,11 @@ public sealed partial class PlayerView : UserControl
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
-            _jellyfinQueue.Cancel();
+            _jellyfinQueue.Cancel(keep: _keepPage ? _lanes.Parked?.Source : null);
             if (_awaitingPlay)
             {
                 _awaitingPlay = false;
@@ -2907,6 +2982,7 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             _currentPath = pathOrUrl;
+            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn); // after the outgoing file, maybe this very one, was saved
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
@@ -2927,6 +3003,7 @@ public sealed partial class PlayerView : UserControl
             // (History's "Play from start"); applied on the first Duration
             var record = _history.Get(pathOrUrl);
             _resume.Remembered = !fromStart && App.Settings.Current.ResumePlayback ? record?.Position : null;
+            _openedBeforeHistory = _history.Unread && !fromStart && _resume.Exact is null;
             // Remember the per-file subtitle/audio track choice from a previous viewing. Independent of the
             // resume position (and of ResumePlayback / "Play from start"): null = none recorded -> leave mpv's
             // default. Applied right after open, mirroring the launch preselect; a launch --sub/--audio override
@@ -2992,7 +3069,8 @@ public sealed partial class PlayerView : UserControl
 
     private void UpdatePlaylist(string pathOrUrl)
     {
-        SetPlaylistFor(pathOrUrl);
+        if (_returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
+            SetPlaylistFor(pathOrUrl);
         RebuildUpNext();
     }
 
@@ -3207,11 +3285,15 @@ public sealed partial class PlayerView : UserControl
             return;
         }
 
+        // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
+        OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt);
+        if (_currentPath != valid[0])
+            return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
         _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
         _queueResume.QueueOpened(_history.Private);
         _queueResume.OpenedSince(switches);
-        OpenMedia(valid[0], startAt: startAt); // plays; UpdatePlaylist's SetCurrent keeps this list rather than the folder
+        RebuildUpNext();
         Vm.Play();
     }
 
@@ -3473,7 +3555,9 @@ public sealed partial class PlayerView : UserControl
             else
             {
                 ShowToast("Up next… " + UpNext.TitleOf(next));
-                PlayFromPlaylist(next, keepPage: true);
+                _queueMovesOn = true;
+                try { PlayFromPlaylist(next, keepPage: true); }
+                finally { _queueMovesOn = false; }
             }
         }
     }

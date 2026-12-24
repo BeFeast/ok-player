@@ -115,8 +115,12 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
     }
 
     /// <summary>Something else was opened or closed: an answer still on its way does not count.</summary>
-    public void Cancel()
+    /// <param name="keep">The parked title: its answer still counts when the song in front only gives way to the next
+    /// one.</param>
+    public void Cancel(string? keep = null)
     {
+        if (keep is not null && Opening == keep)
+            return;
         _request++;
         Opening = null;
     }

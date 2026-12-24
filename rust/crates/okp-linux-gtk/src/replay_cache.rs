@@ -466,9 +466,6 @@ mod tests {
             history,
             settings,
             replay_cache: ReplayCacheRuntime::without_tool_for_tests(root.path().to_path_buf()),
-            screenshot_jobs: screenshots::ScreenshotJobs::with_poster_directory(
-                root.path().join("posters"),
-            ),
             ..PlayerState::default()
         }));
         remember_loaded_url(&state, "https://example.com/previous".into());
@@ -484,9 +481,9 @@ mod tests {
         state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
         history_media_loaded(&state);
         record_ready_url_poster(&state, Some("https://example.com/previous"));
-        assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 0);
+        assert!(!may_capture_url_poster(&state.borrow()));
         record_ready_url_poster(&state, path.to_str());
-        assert_eq!(state.borrow().screenshot_jobs.poster_request_count(), 1);
+        assert!(may_capture_url_poster(&state.borrow()));
         state.borrow_mut().history.written();
         let history = fs::read_to_string(history_path).unwrap();
         assert!(history.contains(url));

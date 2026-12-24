@@ -178,6 +178,9 @@
                 <MenuFlyoutItem x:Name="ExportClipItem" Text="Export clip/GIF&#x2026;" Click="OnExportClipClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8C6;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem Text="Save Video&#x2026;" Click="OnSaveVideoClick" IsEnabled="{x:Bind CanSaveVideo(Vm.HasMedia), Mode=OneWay}">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE896;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Add bookmark here" Click="OnAddBookmarkClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE840;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -234,6 +237,9 @@
                 </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE711;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="ReturnMenuItem" Text="Return to video" Click="OnReturnToParkedClick" Visibility="Collapsed">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE72B;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Home" Click="OnHomeClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE80F;" /></MenuFlyoutItem.Icon>
@@ -579,8 +585,8 @@
                         </Button>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <Ellipse Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
-                        <TextBlock Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        <Ellipse x:Name="RecordingDot" Width="6" Height="6" Fill="{ThemeResource OkOverVideoAccentBrush}" />
+                        <TextBlock x:Name="RecordingText" Text="Recording history" FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                     </StackPanel>
                     <Button Grid.Column="2" Click="OnSettingsClick" Background="Transparent" BorderThickness="0" Padding="6"
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="Settings">
@@ -601,8 +607,26 @@
         <views:HistoryView x:Name="HistorySurface" Visibility="Collapsed" />
 
         <!-- ===== media that plays on while Home or History is shown, and the way back ===== -->
-        <Border x:Name="ActiveVideoBar" Visibility="Collapsed" VerticalAlignment="Bottom" HorizontalAlignment="Center"
-                Margin="24,0,24,50" MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
+        <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="24,0,24,50" Spacing="8">
+        <!-- the film a song parked, or the album a film did -->
+        <Border x:Name="ParkedBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
+                BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10" MinHeight="34">
+                <FontIcon x:Name="ParkedIcon" Grid.Column="0" FontSize="15" Margin="9,0" VerticalAlignment="Center"
+                          Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="ParkedTitle" Grid.Column="1" FontSize="13" FontWeight="Medium" MaxLines="1"
+                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                <TextBlock x:Name="ParkedTime" Grid.Column="2" FontSize="12" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Button x:Name="ParkedButton" Grid.Column="3" Click="OnReturnToParkedClick" CornerRadius="7" Padding="14,7">
+                    <TextBlock x:Name="ParkedButtonText" FontSize="12.5" FontWeight="SemiBold" />
+                </Button>
+            </Grid>
+        </Border>
+        <Border x:Name="ActiveVideoBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
                 BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" AutomationProperties.Name="Now playing">
             <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
                 <Button Grid.Column="0" Click="OnReturnBarPlayClick" Width="34" Height="34" Padding="0" CornerRadius="7"
@@ -614,13 +638,14 @@
                            TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                            Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                 <TextBlock Grid.Column="2" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" FontSize="12" VerticalAlignment="Center"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                           Typography.NumeralAlignment="Tabular" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 <Button Grid.Column="3" Click="OnReturnToVideoClick" Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
                         CornerRadius="7" Padding="14,7" BorderThickness="0">
                     <TextBlock x:Name="ReturnButtonText" Text="Return to video" FontSize="12.5" FontWeight="SemiBold" />
                 </Button>
             </Grid>
         </Border>
+        </StackPanel>
 
         <!-- ===== top chrome: drag region + scrim/title (fade) + custom caption buttons ===== -->
         <!-- TitleChrome is the SetTitleBar drag region and the caption host (kept opacity 1); the scrim+title
@@ -698,7 +723,7 @@
                         <FontIcon Glyph="&#xE893;" FontSize="17" Foreground="White" />
                     </Button>
                     <TextBlock Grid.Column="3" Text="{x:Bind Vm.CurrentTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="54" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
+                               Typography.NumeralAlignment="Tabular" MinWidth="54" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium" Tapped="OnTrailingTimeTapped" />
 
                     <ctl:SeekBar x:Name="Seek" Grid.Column="4" VerticalAlignment="Center"
                                  Fraction="{x:Bind Vm.PositionFraction, Mode=OneWay}"
@@ -709,7 +734,7 @@
                                  AbLoopB="{x:Bind Vm.AbLoopBFraction, Mode=OneWay}" />
 
                     <TextBlock Grid.Column="5" Text="{x:Bind Vm.TrailingTimeText, Mode=OneWay}" VerticalAlignment="Center"
-                               MinWidth="62" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium"
+                               Typography.NumeralAlignment="Tabular" MinWidth="62" TextAlignment="Right" Foreground="#D9FFFFFF" FontSize="12.5" FontWeight="Medium"
                                Tapped="OnTrailingTimeTapped" />
 
                     <!-- volume: mute icon + inline bar + readout (scroll to adjust, click % to type; boost reads amber) -->
@@ -872,7 +897,9 @@
                                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
                                 <MenuFlyoutItem Text="Export clip/GIF&#x2026;" Click="OnExportClipClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
+                                <MenuFlyoutItem Text="Save Video&#x2026;" Click="OnSaveVideoClick" IsEnabled="{x:Bind CanSaveVideo(Vm.HasMedia), Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Fit window to video" Click="OnFitToVideoClick" />
+                                <MenuFlyoutItem x:Name="ReturnMoreItem" Text="Return to video" Click="OnReturnToParkedClick" Visibility="Collapsed" />
                                 <MenuFlyoutItem Text="Home" Click="OnHomeClick" />
                                 <MenuFlyoutItem Text="History" Click="OnHistoryClick" />
                                 <MenuFlyoutSeparator />
@@ -906,7 +933,8 @@
                         <Image x:Name="PreviewImage" Stretch="UniformToFill" />
                     </Border>
                     <StackPanel Padding="9,6">
-                        <TextBlock x:Name="PreviewTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                        <TextBlock x:Name="PreviewTime" Text="0:00" FontSize="12" FontWeight="SemiBold" Foreground="White"
+                                   Typography.NumeralAlignment="Tabular" />
                         <TextBlock x:Name="PreviewChapter" FontSize="10" Foreground="#A6FFFFFF" Margin="0,1,0,0"
                                    TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
                     </StackPanel>
@@ -1175,6 +1203,10 @@
                            Foreground="{ThemeResource OkOverVideoTextFaintBrush}" TextTrimming="CharacterEllipsis" MaxWidth="440" />
             </StackPanel>
         </Grid>
+
+        <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. -->
+        <views:SaveVideoCard x:Name="SaveVideoHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top"
+                             MaxWidth="340" Margin="14,56,14,0" />
 
         <!-- ===== OSD toast (top-center, shared scrim style) ===== -->
         <Border x:Name="ToastHost" VerticalAlignment="Top" HorizontalAlignment="Center"

@@ -26,6 +26,13 @@ struct Queue {
     auto_advance: bool,
     /// The play order when shuffled, otherwise empty.
     order: Vec<usize>,
+    /// Left out for Video, as in the document.
+    #[serde(default, skip_serializing_if = "is_video")]
+    lane: MediaLane,
+}
+
+fn is_video(lane: &MediaLane) -> bool {
+    *lane == MediaLane::Video
 }
 
 impl Queue {
@@ -46,7 +53,7 @@ impl Queue {
         list
     }
 
-    fn of(list: &Playlist) -> Option<Self> {
+    fn of(list: &Playlist, lane: MediaLane) -> Option<Self> {
         let text = |item: &PlaylistItem| match item {
             PlaylistItem::Local(path) => path.to_str().map(str::to_owned),
             PlaylistItem::Url(url) => Some(url.clone()),
@@ -57,6 +64,7 @@ impl Queue {
             repeat: list.repeat(),
             auto_advance: list.auto_advance(),
             order: list.shuffled_order().unwrap_or_default().to_vec(),
+            lane,
         })
     }
 }
@@ -129,13 +137,14 @@ impl State {
                 resume,
                 grace_ms,
             } => {
+                let lane = queue.as_ref().map(|queue| queue.lane).unwrap_or_default();
                 let list = queue.map(Queue::into_list);
                 let source = list.as_ref().filter(|_| playing);
                 let grace = Duration::from_millis(grace_ms.into());
                 let deadline = Instant::now() + grace;
                 let front = FrontQueue {
                     playlist: list.as_ref(),
-                    lane: MediaLane::Video,
+                    lane,
                     source: source.and_then(Playlist::current),
                     position,
                     private_session: private,
@@ -161,12 +170,12 @@ impl State {
 /// Nothing authorizes the Jellyfin rows again yet: they stay in the queue as
 /// locations that open nothing, and the next quit keeps them again.
 fn restored(queue: ResumeQueue) -> Option<(Queue, f64)> {
-    let position = queue.position;
+    let (position, lane) = (queue.position, queue.lane());
     let rows = queue.unavailable_jellyfin_rows();
     let mut list = Playlist::default();
     queue
         .restore_with_jellyfin(&mut list, rows)
-        .then(|| Queue::of(&list))?
+        .then(|| Queue::of(&list, lane))?
         .map(|queue| (queue, position))
 }
 
@@ -195,9 +204,9 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// Only `finish` waits, so the other steps may run on the UI thread. The reply is
 /// `{"queue", "position", "reading"}`: `queue` is null except after a successful
 /// `take`, and `reading` says that asking again is worth it. A queue is `items`
-/// (paths or addresses), `index`, `repeat` (`off`, `one`, `all`), `autoAdvance` and
-/// `order` (the play order when shuffled, otherwise empty). Null for a request that
-/// is not valid. Never log a request or a reply. Release a reply with
+/// (paths or addresses), `index`, `repeat` (`off`, `one`, `all`), `autoAdvance`,
+/// `order` (the play order when shuffled, otherwise empty) and, only when it is
+/// `music`, `lane`. Null for a request that is not valid. Never log a request or a reply. Release a reply with
 /// `okp_string_free`.
 ///
 /// # Safety
@@ -342,6 +351,17 @@ mod tests {
         assert!(!saved(profile.path()));
         let reply = Shell::start(profile.path(), json!({})).taken();
         assert_eq!(reply["queue"], Value::Null);
+    }
+
+    #[test]
+    fn an_album_comes_back_as_music() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut left = queue(profile.path());
+        left["lane"] = json!("music");
+        Shell::start(profile.path(), json!({"explicit": true})).quit(&left, json!({}));
+
+        let reply = Shell::start(profile.path(), json!({})).taken();
+        assert_eq!(reply["queue"], left);
     }
 
     #[test]

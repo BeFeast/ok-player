@@ -46,7 +46,7 @@ public sealed partial class PlayerView
             || !App.Settings.Current.ResumePlayback)
             return;
         Vm.Pause(); // the engine takes commands in order: before the file is there, so that it never starts
-        OpenMedia(current, fromStart: true); // from the place in the queue, not the one in History
+        OpenMedia(current, fromStart: true, queue.Lane); // from the place in the queue, not the one in History
         if (_currentPath != current)
         {
             Vm.Play(); // it did not open, and the viewer has been told
@@ -68,7 +68,11 @@ public sealed partial class PlayerView
             _awaitingPlay = false;
     }
 
-    private void OnHistoryRemoved(IReadOnlyCollection<string> paths) => _queueResume.HistoryRemoved(paths, _playlist);
+    private void OnHistoryRemoved(IReadOnlyCollection<string> paths)
+    {
+        _queueResume.HistoryRemoved(paths, _playlist);
+        _lanes.HistoryRemoved(paths);
+    }
 
     private void SaveQueueForNextStart()
     {
@@ -82,7 +86,7 @@ public sealed partial class PlayerView
             else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
             _queueResume.Quit(
-                new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance),
+                new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active),
                 _history.Private, App.Settings.Current.ResumePlayback, QueueSaveLimit);
         }
         catch (Exception ex) { Log.Exception("player shutdown: save the queue", ex); }

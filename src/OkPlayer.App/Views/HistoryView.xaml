@@ -87,7 +87,7 @@
                 <TextBlock Margin="0,8,0,0" FontSize="13.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            TextWrapping="Wrap">
                     <Run Text="Everything you&#x2019;ve opened &#x00B7; " /><Hyperlink Click="OnRetentionClick"
-                        Foreground="{ThemeResource OkAccentTextBrush}" UnderlineStyle="Single">keeping last 90 days</Hyperlink>
+                        Foreground="{ThemeResource OkAccentTextBrush}" UnderlineStyle="Single"><Run x:Name="RetentionText" /></Hyperlink>
                 </TextBlock>
 
                 <!-- offered only while there are files to find or remove -->
@@ -316,7 +316,7 @@
                         </ItemsControl>
                         <Border x:Name="EndCap" Margin="0,26,0,0" Padding="0,18,0,0"
                                 BorderThickness="0,1,0,0" BorderBrush="{ThemeResource OkStrokeBrush}">
-                            <TextBlock Text="End of history &#x00B7; keeping last 90 days" TextAlignment="Center"
+                            <TextBlock x:Name="EndCapText" Text="End of history" TextAlignment="Center"
                                        FontSize="11" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                         </Border>
                     </StackPanel>

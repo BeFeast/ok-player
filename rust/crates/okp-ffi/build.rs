@@ -35,6 +35,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/queue_resume.rs");
     println!("cargo:rerun-if-changed=src/music.rs");
     println!("cargo:rerun-if-changed=src/local_catalog.rs");
+    println!("cargo:rerun-if-changed=src/save_video.rs");
     println!("cargo:rerun-if-changed=src/scene_context.rs");
     println!("cargo:rerun-if-changed=src/subtitle_services.rs");
     println!("cargo:rerun-if-changed=src/visual_search.rs");

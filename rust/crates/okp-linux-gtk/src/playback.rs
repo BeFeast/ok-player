@@ -267,27 +267,6 @@ pub(crate) fn drain_screenshot_jobs(state: &Rc<RefCell<PlayerState>>, status_toa
     for event in events {
         present_screenshot_event(state, status_toast, event);
     }
-
-    let results = state.borrow().screenshot_jobs.drain();
-    for result in results {
-        match result {
-            screenshots::ScreenshotJobResult::UrlPosterPrepared(Ok(Some(target))) => {
-                dispatch_screenshot_capture(
-                    state,
-                    status_toast,
-                    screenshots::PendingCapture::UrlPoster(target),
-                );
-            }
-            screenshots::ScreenshotJobResult::UrlPosterPrepared(Ok(None)) => {}
-            screenshots::ScreenshotJobResult::UrlPosterPublished(Ok(path)) => {
-                eprintln!("History poster cached at {}", path.display());
-            }
-            screenshots::ScreenshotJobResult::UrlPosterPrepared(Err(error))
-            | screenshots::ScreenshotJobResult::UrlPosterPublished(Err(error)) => {
-                eprintln!("Failed to cache History poster: {error}");
-            }
-        }
-    }
 }
 
 /// What the screenshot coordinator checks a capture against: the loaded media's source and
@@ -369,6 +348,13 @@ pub(crate) fn complete_raw_screenshot(
     let Some(frame) = crate::feedback::take_frame(state, request_id, Some(frame)) else {
         return;
     };
+    let frame = match &state.borrow().url_posters {
+        Some(posters) => posters.take_frame(request_id, frame),
+        None => Some(frame),
+    };
+    let Some(frame) = frame else {
+        return;
+    };
     let context = current_screenshot_context(state);
     let outcome = state
         .borrow_mut()
@@ -379,54 +365,8 @@ pub(crate) fn complete_raw_screenshot(
     }
 }
 
-fn dispatch_screenshot_capture(
-    state: &Rc<RefCell<PlayerState>>,
-    _status_toast: &StatusToast,
-    capture: screenshots::PendingCapture,
-) {
-    let screenshots::PendingCapture::UrlPoster(target) = &capture;
-    let is_current_successful_public_load = {
-        let state = state.borrow();
-        state.source_generation == target.source_generation
-            && !state.private_session
-            && state.media_load_state == network_media::MediaLoadState::Playing
-            && state.current_url.as_deref() == Some(target.original_url.as_str())
-    };
-    if !is_current_successful_public_load {
-        screenshots::remove_temporary_capture(&target.temp_path);
-        return;
-    }
-
-    let request = {
-        let state = state.borrow();
-        state
-            .mpv
-            .as_ref()
-            .ok_or_else(|| "media closed".to_owned())
-            .and_then(|mpv| {
-                mpv.screenshot_to_file_async(&target.temp_path, false)
-                    .map_err(|error| error.to_string())
-            })
-    };
-
-    match request {
-        Ok(request_id) => {
-            let mut state = state.borrow_mut();
-            state.screenshot_jobs.insert_pending(request_id, capture);
-            if let Some(render_loop) = state.native_render_loop.as_ref() {
-                render_loop.render_for_screenshot();
-            }
-            crate::mpv_bridge::request_video_redraw(&state);
-        }
-        Err(error) => {
-            screenshots::remove_temporary_capture(&target.temp_path);
-            eprintln!("Failed to start History poster capture: {error}");
-        }
-    }
-}
-
 /// A libmpv command reply: a saved or clipboard screenshot that failed goes to the session
-/// coordinator; a History poster capture finishes here.
+/// coordinator, a History poster capture to the session's URL posters.
 pub(crate) fn complete_screenshot_capture(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
@@ -436,38 +376,21 @@ pub(crate) fn complete_screenshot_capture(
     if crate::feedback::fail_frame(state, request_id) {
         return;
     }
+    if state
+        .borrow()
+        .url_posters
+        .as_ref()
+        .is_some_and(|posters| posters.fail_frame(request_id))
+    {
+        return;
+    }
     let context = current_screenshot_context(state);
-    let session = state
+    let event = state
         .borrow_mut()
         .screenshots
         .handle_command_reply(request_id, error, context);
-    if let Some(event) = session {
-        if let Some(event) = event {
-            present_screenshot_event(state, status_toast, event);
-        }
-        return;
-    }
-
-    let capture = state.borrow_mut().screenshot_jobs.take_pending(request_id);
-    let Some(screenshots::PendingCapture::UrlPoster(target)) = capture else {
-        return;
-    };
-
-    if error < 0 {
-        screenshots::remove_temporary_capture(&target.temp_path);
-        let detail = okp_mpv::error_description(error);
-        eprintln!("History poster capture failed with code {error}: {detail}");
-        return;
-    }
-
-    let still_bound_to_source = {
-        let state = state.borrow();
-        state.source_generation == target.source_generation && !state.private_session
-    };
-    if still_bound_to_source {
-        state.borrow().screenshot_jobs.publish_url_poster(target);
-    } else {
-        screenshots::remove_temporary_capture(&target.temp_path);
+    if let Some(Some(event)) = event {
+        present_screenshot_event(state, status_toast, event);
     }
 }
 
@@ -1119,6 +1042,11 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
+    let posters = url_posters(state);
+    posters.history_cleared();
+    if let Some(cache_dir) = posters.cache_dir() {
+        thumbnails::clear_local_posters(cache_dir);
+    }
     crate::queue_resume::forget_queues(state, |_| true);
     // The places in Jellyfin films are part of the history (#1584).
     if let Some(library) = state.library.upgrade() {

@@ -38,6 +38,16 @@ public class ResumePlaceTests
     }
 
     [Fact]
+    public void A_place_beyond_a_live_stream_is_given_up_once_that_plays()
+    {
+        _place.Exact = 300;
+        Assert.Null(_place.Take(loaded: true, Film, duration: 8, position: 0.2));
+        Assert.Equal(300, _place.Exact);
+        Assert.Null(_place.Take(loaded: true, Film, duration: 14, position: 6));
+        Assert.Null(_place.Take(loaded: true, Film, duration: 301, position: 293)); // no jump five minutes later
+    }
+
+    [Fact]
     public void The_start_and_the_end_are_places_too_when_they_are_named()
     {
         _place.Exact = 0;
@@ -54,5 +64,17 @@ public class ResumePlaceTests
         _place.Remembered = place;
         Assert.Null(_place.Take(loaded: true, Film, duration: 7200));
         Assert.Null(_place.Remembered);
+    }
+
+    [Fact]
+    public void Media_is_left_where_it_is_or_where_it_has_still_to_go()
+    {
+        Assert.Equal(1800, _place.Left(loaded: true, 1800, 7200));
+        Assert.Equal(7200, _place.Left(loaded: true, 7200.3, 7200));
+        Assert.Equal(0, _place.Left(loaded: false, 1800, 7200)); // the numbers of the media before
+        _place.Remembered = 1200;
+        Assert.Null(_place.Left(loaded: false, 0, 0)); // History knows it
+        _place.Exact = 90;
+        Assert.Equal(90, _place.Left(loaded: true, 0, 7200));
     }
 }

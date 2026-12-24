@@ -14,10 +14,12 @@ public sealed partial class PlayerView
 {
     private const double HomeButtonWidth = 46;
     private const double CaptionStripWidth = 138;
-    private const double ReturnBarInset = 62; // what the bar covers above the footer
+    private const double ReturnBarInset = 62; // what a bar covers above the footer
+    private const double SecondBarInset = 56; // the other one above it
 
     private readonly HomeNavigation _navigation = new();
     private bool _keepPage; // the playlist, not the user, opens the next item
+    private bool _queueMovesOn; // an item has ended and the next one opens without anybody asking for it
 
     /// <summary>The card Home leads with; empty when there is no history. A list so that the template binds it.</summary>
     public ObservableCollection<HomeLeadEntry> HomeLeads { get; } = new();
@@ -43,7 +45,9 @@ public sealed partial class PlayerView
 
         ActiveVideoBar.Visibility = VisIf(canReturn);
         ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);
-        double inset = canReturn ? ReturnBarInset : 0; // the bar must not cover the end of the page
+        bool parked = ShowParked(page is PlayerPage.Home or PlayerPage.History);
+        // The bars must not cover the end of the page.
+        double inset = canReturn && parked ? ReturnBarInset + SecondBarInset : canReturn || parked ? ReturnBarInset : 0;
         VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
         HistorySurface.BottomInset = inset;
 
@@ -87,12 +91,17 @@ public sealed partial class PlayerView
             MiniPlayerRequested?.Invoke(this, EventArgs.Empty);
     }
 
-    /// <summary>Open an item of Home or History. The one that is loaded already is shown where it is, unless the
-    /// user asked for its start.</summary>
+    /// <summary>Open an item of Home or History. The one that is loaded already is shown where it is, and the one
+    /// that is parked comes back, unless the user asked for its start.</summary>
     private void OpenFromHome(string path, bool fromStart = false)
     {
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
+        {
+            _history.Opened(path, byViewer: true); // chosen again, also when it was removed from History meanwhile
             ReturnToVideo();
+        }
+        else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))
+            _ = ReturnToParkedAsync(); // with its queue
         else
             OpenMedia(path, fromStart);
     }
