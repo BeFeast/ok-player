@@ -74,6 +74,7 @@ use crate::local_handoff::{
 use crate::lyrics::{LyricsAction, SessionLyrics};
 use crate::machine::SessionMachine;
 use crate::open_paths::{self, OpenFormats};
+use crate::page_details::PageDetailsStore;
 use crate::playlist::{Background, PlannedOpen, SessionPlaylist, Step};
 use crate::protocol::{
     AudioMetadata, Command, CommandEnvelope, DispatchReply, DispatchResult, ErrorKind, Event,
@@ -248,6 +249,15 @@ struct State {
     partial_continuation: Option<PartialContinuation>,
     /// The open that continues a partial copy, owed to the next refresh.
     pending_partial_exit: Option<PartialExit>,
+    /// What the pages read in this run say about their videos.
+    page_details: PageDetailsStore,
+    /// The chapters of a page read earlier, while its partial copy plays and while the
+    /// opens that continue it do. They stand in where the engine reports none. The
+    /// page's frames stay with them, also when it has no chapters.
+    kept_chapters: Option<Vec<ResolvedChapter>>,
+    /// The page is not opened by the viewer but goes on by itself from a partial copy
+    /// that was playing: while it is `Opening`, it counts as playing at its place.
+    continues_playback: bool,
     /// Suppresses one history video geometry overwrite right after rollback restoration.
     suppress_history_geometry_once: bool,
     /// Queued switch actions/seeks carried into rollback when handoff recovery opens streaming.
@@ -400,6 +410,9 @@ struct ForwardLoadOptions {
     same_page: bool,
     /// The open continues a partial copy at its boundary.
     continues_partial: bool,
+    /// The open goes on with the page that is playing, with a stream in place of a copy
+    /// that failed.
+    replaces_copy: bool,
 }
 
 /// Why a clip cannot be cut while a copy that is still downloading plays.
@@ -974,6 +987,9 @@ impl Session {
                 partial_seek_target: None,
                 partial_continuation: None,
                 pending_partial_exit: None,
+                page_details: PageDetailsStore::default(),
+                kept_chapters: None,
+                continues_playback: false,
                 suppress_history_geometry_once: false,
                 pending_rollback_seeks: Vec::new(),
                 pending_rollback_actions: Vec::new(),
@@ -4600,6 +4616,44 @@ impl State {
         }
     }
 
+    /// Whether the chapter frames shown for a continued partial copy stay: a page read
+    /// again brings the same ones and must not make them load anew.
+    fn keeps_chapter_frames(&self) -> bool {
+        self.kept_chapters.is_some() && self.chapter_frames.has_plan()
+    }
+
+    /// Show what the page of a partial copy said when it was read earlier in this run:
+    /// the copy itself has no chapters and no storyboard.
+    fn restore_page_details(&mut self, url: &str) {
+        let Some(details) = self.page_details.get(url) else {
+            return;
+        };
+        self.kept_chapters = Some(details.chapters);
+        self.chapter_frames.reset(details.storyboard);
+        self.preview_storyboard = details.timeline.map(|timeline| (url.to_owned(), timeline));
+        // Another source is synced when the session observes it.
+        if self
+            .preview_media
+            .as_ref()
+            .is_some_and(|media| media.location == url)
+        {
+            self.resync_preview_source();
+        }
+    }
+
+    fn kept_chapter_infos(&self) -> Vec<ChapterInfo> {
+        self.kept_chapters
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, chapter)| ChapterInfo {
+                index: i64::try_from(index).unwrap_or(i64::MAX),
+                time: chapter.start,
+                title: chapter.title.clone(),
+            })
+            .collect()
+    }
+
     /// Keep the hover storyboard of a public page. The first one stays, so a
     /// later extractor reply does not reset frames already shown.
     fn offer_preview_storyboard(
@@ -4718,6 +4772,8 @@ impl State {
         self.pending_commit_handoff = None;
         self.chapter_frames.reset(None);
         self.preview_storyboard = None;
+        self.kept_chapters = None;
+        self.continues_playback = false;
         self.public_chapter_replay = None;
         self.resolved_engine_url = None;
         self.clip_stream = None;
@@ -4811,20 +4867,26 @@ impl State {
         {
             if let Some(title) = metadata
                 .title
+                .clone()
                 .filter(|s| okp_core::youtube_access::is_video_title(s))
             {
                 self.resolved_title = Some(title);
             }
-            if let (Some(current), Some(full)) = (&mut self.resolved_youtube, metadata.youtube) {
+            if let (Some(current), Some(full)) =
+                (&mut self.resolved_youtube, metadata.youtube.clone())
+            {
                 current.update_details(full);
+            }
+            if !self.is_replay_policy_isolated(Some(&metadata.original_url)) {
+                self.page_details.record(&metadata.original_url, &metadata);
             }
             if !self.history.is_private() && !self.playlist.is_guest() {
                 self.offer_preview_storyboard(
                     &metadata.original_url,
                     metadata.storyboard_timeline.as_ref(),
                 );
-                if metadata.storyboard.is_some() {
-                    self.chapter_frames.reset(metadata.storyboard);
+                if metadata.storyboard.is_some() && !self.keeps_chapter_frames() {
+                    self.chapter_frames.reset(metadata.storyboard.clone());
                     self.queue.push_once(Event::ChapterFramesChanged {});
                 }
             }
@@ -4938,7 +5000,9 @@ impl State {
                         self.url_posters
                             .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
                     }
-                    self.chapter_frames.reset(resolved.storyboard.clone());
+                    if !self.keeps_chapter_frames() {
+                        self.chapter_frames.reset(resolved.storyboard.clone());
+                    }
                 }
                 if !okp_core::youtube_open::is_youtube_url(&completion.original_url)
                     || resolved
@@ -4968,6 +5032,10 @@ impl State {
                     .is_replay_policy_isolated(Some(&completion.original_url))
                     || resolved.is_live
                     || completion.signed_in;
+                if !policy_isolated {
+                    self.page_details
+                        .record(&completion.original_url, &resolved);
+                }
                 let engine_private = stream_private
                     || self.webview_cookies_isolated
                     || self.url_resolver.has_session_po_token()
@@ -5827,6 +5895,7 @@ impl State {
                 disarm_replay_cache: false,
                 same_page: true,
                 continues_partial: true,
+                ..ForwardLoadOptions::default()
             },
             None,
         );
@@ -7347,6 +7416,7 @@ impl State {
                 paused: false,
                 bypass_replay_cache: true,
                 disarm_replay_cache: true,
+                replaces_copy: true,
                 ..ForwardLoadOptions::default()
             },
             None,
@@ -8434,7 +8504,35 @@ impl State {
             self.cue_sync = None;
             self.dialogue.source_changed();
             self.pending_speed = None;
+            // An open that goes on with the page of a partial copy goes on with its
+            // chapters and frames, and with the state of having played.
+            let same_page =
+                (load_options.same_page || load_options.replaces_copy) && engine_result.is_ok();
+            let continues_playback = same_page
+                && match prior_status {
+                    PlaybackStatus::Opening => self.continues_playback,
+                    status => load_options.continues_partial && status.is_active(),
+                };
+            let kept = self
+                .kept_chapters
+                .take()
+                .filter(|_| same_page)
+                .map(|chapters| {
+                    (
+                        chapters,
+                        self.chapter_frames.take(),
+                        self.preview_storyboard.take(),
+                    )
+                });
             self.clear_resolved_url();
+            self.continues_playback = continues_playback;
+            if let Some((chapters, frames, storyboard)) = kept {
+                self.kept_chapters = Some(chapters);
+                self.chapter_frames = frames;
+                self.preview_storyboard = storyboard;
+                self.machine
+                    .apply_event(PlayerEvent::Chapters(self.kept_chapter_infos()));
+            }
             self.replay_cache_pin = None;
             self.replay_engine_path = None;
             self.partial_replay = None;
@@ -8514,6 +8612,11 @@ impl State {
                 okp_core::open_trace::mark("partial replay from disk");
                 self.replay_engine_path = Some(partial.video.clone());
                 self.partial_replay = Some(partial);
+                if self.kept_chapters.is_none()
+                    && let Command::Open { source, .. } = &*command
+                {
+                    self.restore_page_details(&source.location);
+                }
                 self.queue.push_once(Event::ReplayCacheChanged {});
             }
             if engine_result.is_ok() {
@@ -9083,6 +9186,13 @@ impl State {
                 .then_some(observation.playback.duration)
                 .flatten(),
         });
+        // Media Information counts the chapters the engine knows.
+        if let Some(chapters) = self.kept_chapters.as_deref()
+            && !chapters.is_empty()
+            && observation.chapters.is_empty()
+        {
+            engine.apply_resolved_chapters(chapters);
+        }
         // Pause persists across loads in the engine; take its current
         // value for the new media whatever it was before.
         self.observed_paused = None;
@@ -9863,17 +9973,23 @@ impl State {
         self.machine.apply_event(PlayerEvent::Tracks(
             observation.tracks.iter().map(core_track).collect(),
         ));
-        self.machine.apply_event(PlayerEvent::Chapters(
-            observation
-                .chapters
-                .iter()
-                .map(|chapter| ChapterInfo {
-                    index: chapter.index,
-                    time: chapter.time,
-                    title: chapter.title.clone(),
-                })
-                .collect(),
-        ));
+        // The engine has no chapters of a partial copy until the session hands them over,
+        // and drops them before it reports the end of a file.
+        let chapters =
+            if observation.chapters.is_empty() && self.machine.machine().status().is_active() {
+                self.kept_chapter_infos()
+            } else {
+                observation
+                    .chapters
+                    .iter()
+                    .map(|chapter| ChapterInfo {
+                        index: chapter.index,
+                        time: chapter.time,
+                        title: chapter.title.clone(),
+                    })
+                    .collect()
+            };
+        self.machine.apply_event(PlayerEvent::Chapters(chapters));
     }
 
     fn is_unseekable_live(&self, playback: &okp_mpv::PlaybackState) -> bool {
@@ -10244,6 +10360,8 @@ mod tests {
         supports_partial_replay: AtomicBool,
         /// The partial copies loaded: video, audio, start and end.
         partial_loads: Mutex<Vec<PartialLoad>>,
+        /// The chapter lists handed to the engine for the loaded file.
+        applied_chapters: Mutex<Vec<Vec<ResolvedChapter>>>,
         staged_snapshot: Mutex<Option<crate::engine::StagedHandoffSnapshot>>,
         staged_selection_poll: Mutex<Option<StagedSelectionPoll>>,
         staged_aborted: AtomicUsize,
@@ -10312,6 +10430,10 @@ mod tests {
     struct FakeEngine(Arc<FakeState>);
 
     impl Engine for FakeEngine {
+        fn apply_resolved_chapters(&self, chapters: &[ResolvedChapter]) {
+            lock(&self.0.applied_chapters).push(chapters.to_vec());
+        }
+
         fn supports_partial_replay(&self) -> bool {
             self.0.supports_partial_replay.load(Ordering::SeqCst)
         }
@@ -14370,6 +14492,10 @@ printf '{{"title":"Timed","duration":4000,"url":"http://127.0.0.1:9009/v.mp4"}}'
         use crate::replay_cache::ReplayCacheSourceState;
         #[cfg(unix)]
         use crate::replay_cache::ReplayCacheStatusKind;
+
+        /// The chapters, the frames and Up Next while a partial copy plays (#1600).
+        #[cfg(unix)]
+        mod partial_copy_page;
 
         struct TestDir(PathBuf);
 
