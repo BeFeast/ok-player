@@ -27,7 +27,8 @@ public sealed record SaveTools(string? YtDlp, string? Deno, string? Ffmpeg)
 /// <summary>The online video to save.</summary>
 /// <param name="Url">The address of its page, never the signed address of a stream.</param>
 /// <param name="Title">Names the file.</param>
-public sealed record VideoToSave(string Url, string? Title, bool Live);
+/// <param name="Page">What playback has read about it, for the chapters in the file. Null when it was not opened.</param>
+public sealed record VideoToSave(string Url, string? Title, bool Live, YouTubeVideo? Page = null);
 
 public enum VideoSavePhase { Running, Saved, Failed }
 
@@ -191,6 +192,8 @@ public sealed class VideoSave : IDisposable
             return;
         }
         bool isPrivate = _isPrivate();
+        if (SavePage.From(video.Page) is { } page)
+            await Task.Run(() => SaveVideoCore.Remember(page));
         var prepared = await Task.Run(() => core.Ask(
             new PrepareSave(video.Url, video.Title, video.Live, isPrivate, tools.YtDlp is not null)));
         if (prepared.Result?.Prepared is not { } destination)

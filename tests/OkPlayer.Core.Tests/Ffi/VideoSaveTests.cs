@@ -63,6 +63,54 @@ public sealed class VideoSaveTests : IDisposable
         Assert.True(File.Exists(Path.Combine(_data, "saved-videos.json")));
     }
 
+    /// <summary>A script stands in for ffmpeg: it describes both files, and keeps the page it was given.</summary>
+    [UnixFact]
+    public async Task The_chapters_playback_has_read_reach_the_file_without_another_question()
+    {
+        string page = Path.Combine(_data, "page");
+        string ffmpeg = WriteTool("ffmpeg", $$"""
+            for out; do :; done
+            case " $* " in *" -xerror "*)
+              while [ $# -gt 0 ]; do case "$1" in file:*page.txt) cat "${1#file:}" > '{{page}}' ;; esac; shift; done
+              printf chaptered > "${out#file:}"; exit 0 ;; esac
+            echo '  Duration: 00:01:00.00, start: 0.000000' >&2
+            case "$out" in *.partial) echo '    Chapter #0:0: start 0.000000, end 60.000000' >&2 ;; esac
+            echo '  Stream #0:0: Video: h264' >&2
+            exit 1
+            """);
+        // The address of no YouTube video, so that no picture is asked for.
+        const string url = "https://example.test/chaptered-film";
+        var video = new YouTubeVideo
+        {
+            WatchUrl = url, MediaUrl = "https://example.test/stream?sig=secret", Title = "A film", Channel = "A channel",
+            Published = new DateOnly(2024, 3, 2), Description = "About it",
+            Chapters = [new YouTubeChapter(0, "One"), new YouTubeChapter(30.5, null)],
+        };
+        using var save = Open(null, new SaveTools(WriteTool("yt-dlp", Film), null, ffmpeg));
+
+        await save.RunAsync(new VideoToSave(url, "Film", Live: false, video), (_, _, _) => Target);
+
+        Assert.Equal("chaptered", File.ReadAllText(Target));
+        Assert.Equal(
+            ";FFMETADATA1\ntitle=A film\nartist=A channel\ndate=2024-03-02\ndescription=About it\n"
+            + "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=30500\ntitle=One\n"
+            + "[CHAPTER]\nTIMEBASE=1/1000\nSTART=30500\nEND=60000\n",
+            File.ReadAllText(page));
+        Assert.Equal([Target], Directory.GetFileSystemEntries(_videos));
+        Assert.Contains(_states, state => state?.Text == "Saving with chapters…");
+    }
+
+    [Fact]
+    public void A_page_that_is_not_the_videos_own_is_not_passed_on()
+    {
+        var video = new YouTubeVideo { WatchUrl = Page, MediaUrl = "https://example.test/stream", Title = "A film" };
+
+        Assert.Equal("A film", SavePage.From(video)?.Title);
+        Assert.Null(SavePage.From(video with { IsLive = true }));
+        Assert.Null(SavePage.From(video with { IsSubstitute = true }));
+        Assert.Null(SavePage.From(null));
+    }
+
     [UnixFact]
     public async Task A_private_session_saves_the_video_and_does_not_remember_it()
     {
@@ -217,9 +265,11 @@ public sealed class VideoSaveTests : IDisposable
         return save;
     }
 
-    private string WriteTool(string script)
+    private string WriteTool(string script) => WriteTool("yt-dlp", script);
+
+    private string WriteTool(string name, string script)
     {
-        string tool = Path.Combine(_data, "yt-dlp");
+        string tool = Path.Combine(_data, name);
         if (!OperatingSystem.IsWindows())
         {
             File.WriteAllText(tool, "#!/bin/sh\n" + script.ReplaceLineEndings("\n") + "\n");

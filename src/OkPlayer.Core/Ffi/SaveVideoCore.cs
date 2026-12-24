@@ -1,3 +1,6 @@
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Text.Json.Serialization;
 
 namespace OkPlayer.Core.Ffi;
@@ -32,6 +35,14 @@ internal sealed class SaveVideoCore : IDisposable
         }
     }
 
+    /// <summary>Tell the core what playback has read about a page, so that a save writes its chapters without asking
+    /// the site again.</summary>
+    public static unsafe void Remember(SavePage page)
+    {
+        fixed (byte* json = CoreJson.Encode(page, SaveVideoJson.Default.SavePage, nameof(page)))
+            NativeMethods.okp_save_video_page(json);
+    }
+
     public void Dispose() => _handle.Dispose();
 }
 
@@ -55,6 +66,26 @@ internal sealed record CancelSave(ulong JobId) : SaveVideoRequest;
 internal sealed record PollSave(bool Private) : SaveVideoRequest;
 
 internal sealed record CloseSave : SaveVideoRequest;
+
+/// <summary>The public facts of a page. Never a stream address.</summary>
+/// <param name="Published">As <c>yyyy-MM-dd</c>.</param>
+/// <param name="ChaptersKnown">An empty list means that the video has no chapters.</param>
+internal sealed record SavePage(
+    string Url, string? Title, string? Channel, string? Published, string? Description, string? ThumbnailUrl,
+    IReadOnlyList<SavePageChapter> Chapters, bool ChaptersKnown)
+{
+    /// <summary>Null for a video whose page says nothing about it: a live stream, or another one that YouTube gave in
+    /// its place.</summary>
+    public static SavePage? From(YouTubeVideo? video) => video is null or { IsLive: true } or { IsSubstitute: true }
+        ? null
+        : new SavePage(
+            video.WatchUrl, video.Title, video.Channel,
+            video.Published?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), video.Description, video.ThumbnailUrl,
+            video.Chapters.Select(chapter => new SavePageChapter(chapter.Start, chapter.Title)).ToArray(),
+            ChaptersKnown: true);
+}
+
+internal sealed record SavePageChapter(double Start, string? Title);
 
 /// <summary>What a step returned and what happened since the last one.</summary>
 internal sealed record SaveVideoReply(SaveVideoResult? Result, IReadOnlyList<SaveVideoEvent> Events);
@@ -86,4 +117,5 @@ internal sealed record SaveProgress(string TargetPath, string StageLabel, double
     Converters = [typeof(StrictStringConverter)])]
 [JsonSerializable(typeof(SaveVideoRequest))]
 [JsonSerializable(typeof(SaveVideoReply))]
+[JsonSerializable(typeof(SavePage))]
 internal sealed partial class SaveVideoJson : JsonSerializerContext;

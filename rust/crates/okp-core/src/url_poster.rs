@@ -435,6 +435,33 @@ pub(crate) fn decode_image(image_bytes: &[u8]) -> io::Result<image::DynamicImage
     Ok(decoded)
 }
 
+/// The picture of the page `original` as a JPEG no larger than `max_size`. For a YouTube video
+/// only its own pictures are asked for. Blocks for up to twice [`THUMBNAIL_TIMEOUT`].
+pub(crate) fn fetch_page_picture(
+    original: &str,
+    thumbnail: Option<&str>,
+    max_size: (u32, u32),
+) -> Option<Vec<u8>> {
+    let thumbnail = thumbnail.and_then(fetchable_thumbnail_url);
+    let sources: Vec<(String, u32)> = match poster_video_id(original) {
+        Some(id) => thumbnail
+            .and_then(|url| youtube_rendition(url, &id))
+            .map(str::to_owned)
+            .into_iter()
+            .chain([format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")])
+            .map(|url| (url, 0))
+            .collect(),
+        None => thumbnail
+            .map(|url| (url.to_owned(), 3))
+            .into_iter()
+            .collect(),
+    };
+    sources.into_iter().find_map(|(url, redirects)| {
+        let image = decode_image(&fetch_image(&url, redirects).ok()?).ok()?;
+        encode_jpeg(&scaled_into(image, max_size)).ok()
+    })
+}
+
 pub(crate) fn encode_poster_jpeg(image_bytes: &[u8]) -> io::Result<Vec<u8>> {
     let invalid = |message: String| io::Error::new(ErrorKind::InvalidData, message);
     let decoded = decode_image(image_bytes)?;

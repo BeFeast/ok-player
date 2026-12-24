@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::page_facts::{self, PageFacts};
 use crate::url_resolver::{ResolveControl, ResolvedChapter, ResolvedUrlStream};
 use crate::youtube_access::{self, WebCookie, youtube_video_id};
 use crate::youtube_direct::{
@@ -1413,11 +1414,23 @@ fn fetch_next_metadata(origin: &str, video_id: &str, timeout: Duration) -> Optio
     let value = serde_json::from_slice::<Value>(&bytes).ok()?;
     let (title, chapters) = extract_next_metadata(&value);
     let page_url = format!("{ORIGIN}/watch?v={video_id}");
+    let page = crate::youtube_watch_page::from_next_reply(&page_url, video_id, &value);
+    if title.is_some() || page.is_some() {
+        let facts = PageFacts::from_watch_page(title.clone(), &chapters, page.as_ref());
+        page_facts::remember(&page_url, facts);
+    }
     Some(NextMetadata {
         title,
         chapters,
-        page: crate::youtube_watch_page::from_next_reply(&page_url, video_id, &value),
+        page,
     })
+}
+
+/// Read the public page of the YouTube video `url` into [`crate::page_facts`], without cookies.
+/// Blocks for up to [`WATCH_PAGE_WAIT`].
+pub(crate) fn fetch_page_facts(url: &str) -> Option<()> {
+    let metadata = fetch_next_metadata(ORIGIN, &youtube_video_id(url)?, WATCH_PAGE_WAIT)?;
+    (metadata.title.is_some() || metadata.page.is_some()).then_some(())
 }
 
 /// The public description, channel, date and counts of a YouTube page, read
@@ -1529,7 +1542,7 @@ fn build_resolved_stream(
             Some(parsed.duration),
         )
         .map(std::sync::Arc::new);
-    ResolvedUrlStream {
+    let resolved = ResolvedUrlStream {
         original_url: original_url.to_owned(),
         media_url: video_url,
         audio_url: Some(audio_url),
@@ -1549,7 +1562,10 @@ fn build_resolved_stream(
         media_ext: parsed.video.ext,
         audio_ext: parsed.audio.ext,
         video_height: parsed.video.height,
-    }
+    };
+    // Often without the chapters, which the watch page then names.
+    crate::page_facts::remember_stream(&resolved, false);
+    resolved
 }
 
 #[cfg(test)]
