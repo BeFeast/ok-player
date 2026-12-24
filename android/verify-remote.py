@@ -398,7 +398,6 @@ def main():
                        capture_output=True)
         emulator.settle()
         emulator.roomy_logs()
-        emulator.run("logcat", "-c")
         emulator.connect()
         phone = tv.Phone(emulator.port)
         try:
