@@ -510,13 +510,16 @@ public class HistoryServiceTests : IDisposable
         var before = New();
         before.Record(@"C:\media\lists\..\movie.mkv", 1800, 5000, subtitleId: 2);
         before.AddBookmark(@"C:\media\lists\..\movie.mkv", 30);
+        before.AddUserChapter(@"C:\media\lists\..\movie.mkv", 40, "Old name");
         before.Record(Movie, 90, 5000);
         before.AddBookmark(Movie, 60);
+        before.AddUserChapter(Movie, 20, "Plain name");
         before.Record(@"\\nas\films\lists\..\other.mkv", 700, 5000);
 
         var h = New();
         Assert.Equal((1800, 2), (h.Get(Movie)!.Position, h.Get(Movie)!.SubtitleId));
         Assert.Equal(new[] { 30.0, 60.0 }, h.GetBookmarks(Movie));
+        Assert.Equal(new[] { "Plain name", "Old name" }, h.GetUserChapters(Movie).Select(c => c.Title));
         Assert.Equal(700, h.Get(@"\\nas\films\other.mkv")!.Position);
         Assert.Equal(2, h.All().Count);
     }

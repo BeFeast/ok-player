@@ -225,14 +225,11 @@ public sealed class HistoryService
     /// counts.</summary>
     private static FileRecord AfterReading(FileRecord recorded, FileRecord stored)
     {
-        FileRecord both = Merge(recorded, stored);
+        FileRecord both = MergeAll(recorded, stored);
         if (stored.Finished && recorded.Duration > 0)
             (both.Position, both.Duration, both.Finished) = (recorded.Position, recorded.Duration, recorded.Finished);
         if (recorded.Title == UntitledVideo)
             both.Title = stored.Title ?? recorded.Title;
-        both.UserChapters = recorded.UserChapters
-            .Concat(stored.UserChapters.Where(c => !recorded.UserChapters.Any(r => Math.Abs(r.Time - c.Time) < 0.5)))
-            .OrderBy(c => c.Time).ToList();
         return both;
     }
 
@@ -331,7 +328,7 @@ public sealed class HistoryService
             record.UserChapters.RemoveAll(chapter => chapter is null);
             records.TryAdd(Key(key), record);
         }
-        return HistoryNames.OnePerFile(records, Merge);
+        return HistoryNames.OnePerFile(records, MergeAll);
     }
 
     /// <summary>Say that files were reached through links before (or from Explorer still are). What was saved under
@@ -711,6 +708,18 @@ public sealed class HistoryService
             Bookmarks = bookmarks,
             UserChapters = (record.UserChapters.Count > 0 ? record : other).UserChapters.ToList(),
         };
+    }
+
+    /// <summary><see cref="Merge"/> for two entries that were one file all along: the chapters the viewer added to either
+    /// stay as well.</summary>
+    private static FileRecord MergeAll(FileRecord record, FileRecord? other)
+    {
+        FileRecord both = Merge(record, other);
+        if (other is not null)
+            both.UserChapters = record.UserChapters
+                .Concat(other.UserChapters.Where(c => !record.UserChapters.Any(r => Math.Abs(r.Time - c.Time) < 0.5)))
+                .OrderBy(c => c.Time).ToList();
+        return both;
     }
 
     /// <summary>Whether a tracked path should still be listed in recents. Local files are listed only
