@@ -740,8 +740,7 @@ public sealed partial class PlayerView : UserControl
         if (_pendingInitialPath is { } path)
         {
             _pendingInitialPath = null;
-            OpenMedia(path); // a command-line file queued before the engine was ready
-            _resume.Exact = _pendingInitialResume ?? _resume.Exact; // after OpenMedia (it resets per-open state)
+            OpenMedia(path, startAt: _pendingInitialResume); // a command-line file queued before the engine was ready
             _pendingInitialResume = null;
             ApplyLaunchTracks(_pendingInitialSub, _pendingInitialAudio);
             _pendingInitialSub = _pendingInitialAudio = null;
@@ -2853,8 +2852,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (Video.Engine is not null)
         {
-            OpenMedia(path);
-            _resume.Exact = resumeSeconds ?? _resume.Exact; // set after OpenMedia, which resets per-open state; applied on first Duration
+            OpenMedia(path, startAt: resumeSeconds);
             ApplyLaunchTracks(subTrack, audioTrack);
         }
         else
@@ -2907,7 +2905,8 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Load a local path or URL into the engine. Never throws to the caller — a failed open
     /// surfaces a toast (a genuine decode/format failure later arrives as an EndFile(Error) toast).</summary>
     /// <param name="lane">Where it was chosen, when that decides which queue waits; see <see cref="MediaLanes.Open"/>.</param>
-    public void OpenMedia(string pathOrUrl, bool fromStart = false, MediaLane? lane = null)
+    /// <param name="startAt">The second a launch names. It counts for the file, or for the first entry of a playlist.</param>
+    public void OpenMedia(string pathOrUrl, bool fromStart = false, MediaLane? lane = null, double? startAt = null)
     {
         if (_viewUnloaded) return;
         _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
@@ -2927,8 +2926,7 @@ public sealed partial class PlayerView : UserControl
             (pathOrUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ||
              pathOrUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)))
         {
-            _resume.Exact = null; // it was for a link or a queue that has not loaded, not for the first entry of this list
-            OpenM3u(pathOrUrl); // a LOCAL .m3u playlist file (an HLS .m3u8 URL is a live stream — mpv plays it)
+            OpenM3u(pathOrUrl, startAt); // a LOCAL .m3u playlist file (an HLS .m3u8 URL is a live stream — mpv plays it)
             return;
         }
         try
@@ -2962,10 +2960,9 @@ public sealed partial class PlayerView : UserControl
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
             ApplyMediaPresence();
             _reachedEnd = false;   // fresh file: not finished until it plays through to its own EOF
-            _resume.Exact = null; // a launch resume belongs only to its launch file (the two launch paths set it
-                                    // again right after this call); clearing here drops a stale value if that file
-                                    // never reported a Duration, so the next normal open isn't force-seeked.
-            _resume.Exact = linkStart; // the second a YouTube link names comes before the place in History
+            // The second a launch or a YouTube link names comes before the place in History. Nothing named: drop what an
+            // open that never loaded has left.
+            _resume.Exact = startAt ?? linkStart;
             _opens.NextGeneration(); // invalidate any in-flight chapter-warm pass for the previous file
             _panelTabUserChosen = false; // a new file re-defaults the panel tab (audio -> Up Next, video -> Chapters)
             ResetLyricsData();     // drop the prior file's lyrics; an open overlay reloads when the new tags arrive
@@ -3211,7 +3208,7 @@ public sealed partial class PlayerView : UserControl
     /// UI thread: a playlist of network (NFS/SMB) paths would otherwise block the dispatcher on each stat and
     /// freeze the app — the exact hang reported when opening a saved .m3u of network files. While the entries
     /// are validated we show the loading spinner so the click gives feedback.</summary>
-    private async void OpenM3u(string m3uPath)
+    private async void OpenM3u(string m3uPath, double? startAt)
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
@@ -3254,14 +3251,8 @@ public sealed partial class PlayerView : UserControl
             return;
         }
 
-        // A playlist launch (OkPlayer.exe playlist.m3u --resume <s>) parks its exact resume in _resume.Exact
-        // after the outer OpenMedia(m3u) returned — but that resume targets the playlist's FIRST entry, and the
-        // inner OpenMedia below resets per-open state (clearing _resume.Exact). Capture it across the open so
-        // the first entry still honours the launch resume. Null in every other open: OpenMedia(m3u) has dropped what an
-        // earlier open left.
-        double? launchResume = _resume.Exact;
-        OpenMedia(valid[0]); // before the list is replaced: a song in front is parked with its own
-        _resume.Exact = launchResume;
+        // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
+        OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt);
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
