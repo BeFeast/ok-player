@@ -223,4 +223,19 @@ public class PlaylistTests
     {
         Assert.Equal(expected, Playlist.DropTargetIndex(source, row, after));
     }
+
+    [Fact]
+    public void Rename_KeepsThePlaceInTheListAndInTheShuffledOrder()
+    {
+        var pl = new Playlist(new[] { "a", "b", "c", "d" }, "a", new Random(1), sort: false) { Shuffle = true };
+        string next = pl.PeekNext!;
+
+        Assert.True(pl.Rename(next, "new"));
+        Assert.Equal("new", pl.PeekNext);
+        Assert.Equal("a", pl.Current);
+        Assert.Equal(new[] { "a", "b", "c", "d" }.Select(p => p == next ? "new" : p), pl.Items);
+        Assert.False(pl.Rename(next, "other"));
+        Assert.True(pl.Rename("a", "a2"));
+        Assert.Equal("a2", pl.Current);
+    }
 }

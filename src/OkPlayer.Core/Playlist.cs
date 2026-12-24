@@ -156,6 +156,17 @@ public sealed class Playlist
         return true;
     }
 
+    /// <summary>Give an entry another address. It stays where it is, in the play order too. False when it is not in
+    /// the list.</summary>
+    public bool Rename(string from, string to)
+    {
+        int index = IndexOf(from);
+        if (index < 0)
+            return false;
+        _items[index] = to;
+        return true;
+    }
+
     /// <summary>Remove every queued item except the playing item.</summary>
     public bool ClearQueue()
     {

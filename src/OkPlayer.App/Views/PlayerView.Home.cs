@@ -4,6 +4,7 @@ using System.Linq;
 using Microsoft.UI.Xaml;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
+using OkPlayer.Core.Jellyfin;
 
 namespace OkPlayer.App.Views;
 
@@ -94,6 +95,22 @@ public sealed partial class PlayerView
             ReturnToVideo();
         else
             OpenMedia(path, fromStart);
+    }
+
+    /// <summary>Play an item of the playlist, also after a file that has played out and left the player paused.</summary>
+    /// <param name="keepPage">The playlist chose it, not a click on it.</param>
+    private void PlayFromPlaylist(string path, bool keepPage)
+    {
+        if (JellyfinPlayback.IsStream(path))
+        {
+            _ = ReopenJellyfinAsync(path, keepPage); // the address opened once already
+            return;
+        }
+        if (keepPage)
+            OpenFromPlaylist(path);
+        else
+            OpenMedia(path);
+        Vm.Play();
     }
 
     /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>

@@ -64,16 +64,45 @@ public sealed partial class PlayerView
         _jellyfinWindow.Activate();
     }
 
-    private void PlayJellyfin(JellyfinPlayback playback)
+    private readonly JellyfinQueue _jellyfinQueue;
+
+    private void PlayJellyfin(JellyfinPlayback playback) => PlayJellyfin(playback, keepPage: false);
+
+    private void PlayJellyfin(JellyfinPlayback playback, bool keepPage)
     {
-        OpenMedia(playback.Stream);
+        _jellyfinQueue.Remember(playback); // before the queue shows it
+        if (keepPage)
+            OpenFromPlaylist(playback.Stream);
+        else
+            OpenMedia(playback.Stream);
         if (_currentPath != playback.Stream)
             return; // it did not open, and the viewer has been told
-        LoadingName.Text = playback.Title; // instead of the location
         Vm.ApplyNfoTitle(playback.Title);
         if (playback.Start > 0 && App.Settings.Current.ResumePlayback)
             _explicitResume = playback.Start; // the core has decided: no second opinion near the start or the end
         _jellyfin?.Watch(playback);
+    }
+
+    /// <summary>Open a title of the queue again. What plays now goes on until the server has answered, and when it
+    /// says no, the queue stays and the viewer is told why.</summary>
+    private async Task ReopenJellyfinAsync(string location, bool keepPage)
+    {
+        string title = UpNext.TitleOf(location);
+        int open = _openGeneration;
+        if (_jellyfinQueue.Opening != location)
+            ShowToast($"Opening \u201C{title}\u201D\u2026");
+        var (playback, problem) = await _jellyfinQueue.ReopenAsync(location, () => _playlist);
+        if (_viewUnloaded || open != _openGeneration)
+            return; // something else was opened meanwhile
+        if (playback is not null)
+        {
+            PlayJellyfin(playback, keepPage);
+            Vm.Play();
+        }
+        else if (problem is not null)
+        {
+            await ShowProblemAsync($"Couldn't open \u201C{title}\u201D", problem);
+        }
     }
 
     private void OnHistoryCleared() // on the UI thread: Settings asks for it

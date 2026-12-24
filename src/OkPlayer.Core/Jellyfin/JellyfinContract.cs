@@ -10,6 +10,9 @@ internal static class JellyfinRequests
     /// <summary>The core takes at most this many posters at once.</summary>
     public const int ArtworkBatch = 6;
 
+    /// <summary>What the core answers to a request it cannot follow, such as one to play what it has not listed.</summary>
+    public const string Refused = "Check the Jellyfin request and try again.";
+
     public const string Credential = """{"action":"credential"}""";
     public const string Logout = """{"action":"logout"}""";
     public const string Resume = """{"action":"resume","browse":true}""";

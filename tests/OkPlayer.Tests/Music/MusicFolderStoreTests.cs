@@ -140,4 +140,67 @@ public sealed class MusicFolderStoreTests : MusicFiles
         Assert.Equal(MusicFolderEdit.Done, store.Add(At("B"))); // reads what is there first
         Assert.Equal([At("A"), At("B")], Open().Folders);
     }
+
+    // ---- two running copies of the player ----
+
+    [Fact]
+    public void A_change_keeps_what_another_copy_saved_meanwhile()
+    {
+        Open().Add(At("Old"));
+        MusicFolderStore first = Open(), second = Open();
+        Assert.Equal(MusicFolderEdit.Done, first.Add(At("A")));
+        Assert.Equal(MusicFolderEdit.Done, second.Add(At("B")));
+        Assert.Equal([At("Old"), At("A"), At("B")], Open().Folders);
+        Assert.Equal([At("Old"), At("A"), At("B")], second.Folders);
+
+        Assert.Equal(MusicFolderEdit.Done, first.Remove(At("Old")));
+        Assert.Equal([At("A"), At("B")], Open().Folders);
+        Assert.Equal(MusicFolderEdit.Done, second.Add(At("C"))); // does not bring the removed one back
+        Assert.Equal([At("A"), At("B"), At("C")], Open().Folders);
+    }
+
+    [Fact]
+    public void A_change_the_other_copy_made_already_counts_as_done_here_once()
+    {
+        MusicFolderStore first = Open(), second = Open();
+        first.Add(At("A"));
+        Assert.Equal(MusicFolderEdit.Done, second.Add(At("A"))); // so that its songs are looked for here too
+        Assert.Equal(MusicFolderEdit.Unchanged, second.Add(At("A")));
+
+        first.Remove(At("A"));
+        Assert.Equal(MusicFolderEdit.Done, second.Remove(At("A")));
+        Assert.Equal(MusicFolderEdit.Unchanged, second.Remove(At("A")));
+        Assert.Empty(second.Folders);
+    }
+
+    [Fact]
+    public void A_file_that_broke_or_went_away_meanwhile_does_not_cost_the_folders_known_here()
+    {
+        var store = Open();
+        store.Add(At("A"));
+        File.WriteAllText(StorePath, "{ \"folders\": [");
+        Assert.Equal(MusicFolderEdit.Done, store.Add(At("B")));
+        Assert.Equal([At("A"), At("B")], Open().Folders);
+        Assert.Equal("{ \"folders\": [", File.ReadAllText(StorePath + ".unreadable"));
+
+        File.Delete(StorePath);
+        Assert.Equal(MusicFolderEdit.Done, store.Add(At("C")));
+        Assert.Equal([At("A"), At("B"), At("C")], Open().Folders);
+    }
+
+    [Fact]
+    public void A_list_that_is_locked_is_not_replaced_from_memory()
+    {
+        if (!OperatingSystem.IsWindows())
+            return; // elsewhere a lock does not keep readers out
+        var store = Open();
+        store.Add(At("A"));
+        using (new FileStream(StorePath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(MusicFolderEdit.NotSaved, store.Add(At("B")));
+            Assert.Equal(MusicFolderEdit.NotSaved, store.Remove(At("A")));
+        }
+        Assert.Equal([At("A")], store.Folders);
+        Assert.Equal([At("A")], Open().Folders);
+    }
 }

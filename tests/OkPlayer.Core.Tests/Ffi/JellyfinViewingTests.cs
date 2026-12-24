@@ -92,6 +92,43 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.Empty(Reports);
     }
 
+    /// <summary>Previous or Up Next. A search and a private session make the core forget what it has listed.</summary>
+    [Fact]
+    public async Task A_film_of_the_queue_opens_again_at_its_place_whatever_was_listed_since()
+    {
+        var player = await StartAsync();
+        var titles = new JellyfinQueue(() => player, () => true);
+        var film = await OpenAsync(player);
+        titles.Remember(film);
+        player.Observe(1800, Length, playing: true);
+        player.Observe(1834.5, Length, playing: true);
+        player.StopWatching(); // a song is next
+        var queue = new Playlist([film.Stream, "song.flac"], "song.flac", sort: false);
+
+        async Task<JellyfinPlayback> AgainAsync()
+        {
+            var (playback, problem) = await titles.ReopenAsync(queue.Items[0], () => queue);
+            Assert.Null(problem);
+            Assert.Equal(playback!.Stream, queue.Items[0]);
+            return playback;
+        }
+
+        var again = await AgainAsync();
+        Assert.NotEqual(film.Stream, again.Stream);
+        Assert.Equal(("Night", 1834.5), (again.Title, again.Start));
+
+        await player.RefreshAsync(); // lists nothing but the libraries
+        Assert.Equal(1834.5, (await AgainAsync()).Start);
+        _private = true;
+        await player.PrivateChangedAsync();
+        Assert.Equal(0, (await AgainAsync()).Start);
+        _private = false;
+        await player.PrivateChangedAsync();
+        Assert.Equal(1834.5, (await AgainAsync()).Start);
+        Assert.Empty(Reports);
+        Assert.All(_server.Calls.Where(call => call.Target.Contains("Items")), call => Assert.Equal("GET", call.Method));
+    }
+
     [Fact]
     public async Task With_consent_the_server_is_told_and_the_consent_is_remembered()
     {
