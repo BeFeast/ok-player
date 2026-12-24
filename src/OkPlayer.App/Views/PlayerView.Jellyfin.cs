@@ -152,11 +152,12 @@ public sealed partial class PlayerView
     /// the server has answered.</summary>
     private async Task OpenJellyfinFilmAsync(JellyfinVideo film)
     {
-        int chosen = Choose(), open = _openGeneration;
+        _queueResume.Cancel(); // else the queue of the last session would come over it
+        int chosen = Choose(); // the next song of what plays is no later choice
         ShowToast($"Opening \u201C{film.Title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.OpenAsync(
             film, versions => JellyfinVersionDialog.PickAsync(film.Title, versions, XamlRoot, ActualTheme));
-        if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
+        if (_viewUnloaded || chosen != _opens.Choice)
             return; // something else was opened meanwhile
         if (playback is not null)
             PlayJellyfin(playback);

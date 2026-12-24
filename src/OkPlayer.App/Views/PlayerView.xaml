@@ -657,11 +657,10 @@
                             <TextBlock Text="Continue on Jellyfin" FontSize="15" FontWeight="SemiBold"
                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                             <Grid>
-                                <StackPanel Spacing="7" Width="110" HorizontalAlignment="Left" Opacity="0" IsHitTestVisible="False"
-                                            AutomationProperties.AccessibilityView="Raw">
+                                <StackPanel Spacing="7" Width="110" HorizontalAlignment="Left" Opacity="0" IsHitTestVisible="False">
                                     <Border Height="165" />
-                                    <TextBlock Text="A" FontSize="13" FontWeight="Medium" MaxLines="1" />
-                                    <TextBlock Text="A" FontSize="11.5" Margin="0,-3,0,0" MaxLines="1" />
+                                    <TextBlock Text="A" FontSize="13" FontWeight="Medium" MaxLines="1" AutomationProperties.AccessibilityView="Raw" />
+                                    <TextBlock Text="A" FontSize="11.5" Margin="0,-3,0,0" MaxLines="1" AutomationProperties.AccessibilityView="Raw" />
                                 </StackPanel>
                                 <TextBlock x:Name="JellyfinShelfMessage" FontSize="12.5" TextWrapping="Wrap" MaxLines="4"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />

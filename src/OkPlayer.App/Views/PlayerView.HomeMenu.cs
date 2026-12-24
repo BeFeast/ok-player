@@ -103,7 +103,7 @@ public sealed partial class PlayerView
         bool privateFile = parked is { Queue: null, Withheld: true }; // its folder was still being listed
         Playlist? front = MediaActive && _currentPath is { } current
             ? _playlist ?? new Playlist(new[] { current }, current, sort: false) { Repeat = _repeat, Shuffle = _shuffle } : null;
-        var insertion = NextInsertion.Insert(_lanes, front, path, title);
+        var insertion = NextInsertion.Insert(_lanes, front, _currentPath, path, title);
         if (insertion.Outcome == NextInsertionOutcome.Queued)
         {
             if (IsYouTube(path))
@@ -112,17 +112,25 @@ public sealed partial class PlayerView
             {
                 if (privateFile)
                     _privateQueues.Keep(parked!.Queue);
+                NameInQueue(parked!.Source, parked.Title);
             }
             else
             {
-                if (_currentPath is { } plays && IsYouTube(plays) && QueueName(plays) is { } name)
-                    _playlistTitles[plays] = name; // so far it was alone, and Up Next did not show it
+                NameInQueue(_currentPath);
                 if (_playlist is null) // its folder was still being listed: the queue is what the viewer has chosen
                     _privateQueues.Listed(_playlist = front!);
                 RebuildUpNext();
             }
         }
         ShowToast(insertion.Message);
+    }
+
+    /// <summary>An online video that was alone in its queue gets company. Up Next, which was hidden, has no name for it
+    /// but its address.</summary>
+    private void NameInQueue(string? path, string? otherwise = null)
+    {
+        if (path is not null && IsYouTube(path) && (QueueName(path) ?? otherwise) is { Length: > 0 } name)
+            _playlistTitles[path] = name;
     }
 
     /// <summary>Forget it. The file stays, and when it plays, it plays on.</summary>

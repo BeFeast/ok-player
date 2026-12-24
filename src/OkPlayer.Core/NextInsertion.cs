@@ -20,12 +20,15 @@ public enum NextInsertionOutcome
 public sealed record NextInsertion(NextInsertionOutcome Outcome, bool Waits, string Message)
 {
     /// <param name="front">The queue in front, or null when nothing is open.</param>
-    public static NextInsertion Insert(MediaLanes lanes, Playlist? front, string path, string title)
+    /// <param name="playing">What is open. The list of its folder lacks it when its extension is not a known one; it is
+    /// put there with the insertion.</param>
+    public static NextInsertion Insert(MediaLanes lanes, Playlist? front, string? playing, string path, string title)
     {
+        string? inFront = front is null ? null : front.Current ?? playing;
         bool song = MediaFormats.IsAudio(path);
-        bool waits = !Takes(lanes.Active, front?.Current);
+        bool waits = !Takes(lanes.Active, inFront);
         Playlist? queue = !waits ? front : lanes.Parked is { } parked && Takes(parked.Lane, parked.Source) ? parked.MakeQueue() : null;
-        if (queue?.Current is not { } current)
+        if (queue is null || (waits ? lanes.Parked!.Source : inFront) is not { } current)
             return new(NextInsertionOutcome.NoQueue, false, song
                 ? "No music is playing. Play something first, then choose what comes next."
                 : "No video is playing. Play something first, then choose what comes next.");

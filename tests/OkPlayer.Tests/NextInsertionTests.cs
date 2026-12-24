@@ -35,7 +35,7 @@ public sealed class NextInsertionTests
     public void A_video_plays_after_the_one_that_plays(string video)
     {
         Playlist films = Films();
-        var insertion = NextInsertion.Insert(new MediaLanes(), films, video, "New");
+        var insertion = NextInsertion.Insert(new MediaLanes(), films, Film, video, "New");
         Assert.Equal(new NextInsertion(NextInsertionOutcome.Queued, Waits: false, "\u201CNew\u201D plays next."), insertion);
         Assert.Equal([Film, video, Later], films.Items);
         Assert.Equal(Film, films.Current);
@@ -46,7 +46,7 @@ public sealed class NextInsertionTests
     public void One_that_is_in_the_queue_moves_up()
     {
         Playlist films = new([Film, Later, New], Film, sort: false);
-        Assert.Equal(NextInsertionOutcome.Queued, NextInsertion.Insert(new MediaLanes(), films, New, "New").Outcome);
+        Assert.Equal(NextInsertionOutcome.Queued, NextInsertion.Insert(new MediaLanes(), films, Film, New, "New").Outcome);
         Assert.Equal([Film, New, Later], films.Items);
     }
 
@@ -54,12 +54,12 @@ public sealed class NextInsertionTests
     public void A_song_goes_into_the_music_that_waits_and_never_after_a_film()
     {
         Playlist films = Films(), songs = Songs();
-        var insertion = NextInsertion.Insert(MusicBehind(songs), films, NewSong, "New");
+        var insertion = NextInsertion.Insert(MusicBehind(songs), films, Film, NewSong, "New");
         Assert.Equal((true, "\u201CNew\u201D plays next when you return to the music."), (insertion.Waits, insertion.Message));
         Assert.Equal([Song, NewSong, Next], songs.Items);
         Assert.Equal([Film, Later], films.Items);
 
-        insertion = NextInsertion.Insert(new MediaLanes(), films, NewSong, "New");
+        insertion = NextInsertion.Insert(new MediaLanes(), films, Film, NewSong, "New");
         Assert.Equal(NextInsertionOutcome.NoQueue, insertion.Outcome);
         Assert.StartsWith("No music is playing.", insertion.Message);
         Assert.Equal([Film, Later], films.Items);
@@ -69,12 +69,12 @@ public sealed class NextInsertionTests
     public void A_film_goes_into_the_video_that_waits_and_never_after_a_song()
     {
         Playlist films = Films(), songs = Songs();
-        var insertion = NextInsertion.Insert(MusicInFront(films), songs, New, "New");
+        var insertion = NextInsertion.Insert(MusicInFront(films), songs, Song, New, "New");
         Assert.Equal((true, "\u201CNew\u201D plays next when you return to the video."), (insertion.Waits, insertion.Message));
         Assert.Equal([Film, New, Later], films.Items);
         Assert.Equal([Song, Next], songs.Items);
 
-        insertion = NextInsertion.Insert(MusicInFront(), songs, New, "New");
+        insertion = NextInsertion.Insert(MusicInFront(), songs, Song, New, "New");
         Assert.Equal(NextInsertionOutcome.NoQueue, insertion.Outcome);
         Assert.StartsWith("No video is playing.", insertion.Message);
         Assert.Equal([Song, Next], songs.Items);
@@ -85,19 +85,36 @@ public sealed class NextInsertionTests
     {
         var lanes = new MediaLanes();
         lanes.Open(MediaLane.Music, inQueue: false, new ParkedLane(MediaLane.Video, Film, null) { Repeat = RepeatMode.All });
-        Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(lanes, null, NewSong, "New").Outcome);
+        Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(lanes, null, null, NewSong, "New").Outcome);
         Assert.Null(lanes.Parked!.Queue);
 
-        Assert.True(NextInsertion.Insert(lanes, Songs(), New, "New") is { Outcome: NextInsertionOutcome.Queued, Waits: true });
+        Assert.True(NextInsertion.Insert(lanes, Songs(), Song, New, "New") is { Outcome: NextInsertionOutcome.Queued, Waits: true });
         Assert.Equal([Film, New], lanes.Parked.Queue!.Items);
         Assert.Equal((Film, RepeatMode.All), (lanes.Parked.Source, lanes.Parked.Queue.Repeat));
+    }
+
+    [Fact]
+    public void A_video_whose_folder_list_lacks_it_still_plays()
+    {
+        const string Odd = "/films/clip.m2v";
+        var folder = new Playlist([Film, Later], Odd);
+        var insertion = NextInsertion.Insert(new MediaLanes(), folder, Odd, New, "New");
+        Assert.Equal((NextInsertionOutcome.Queued, false), (insertion.Outcome, insertion.Waits));
+        Assert.Equal((Odd, New), (folder.Current, folder.PeekNext));
+
+        folder = new Playlist([Film, Later], Odd);
+        var lanes = new MediaLanes();
+        lanes.Open(MediaLane.Music, inQueue: false, new ParkedLane(MediaLane.Video, Odd, folder));
+        insertion = NextInsertion.Insert(lanes, Songs(), Song, New, "New");
+        Assert.Equal((NextInsertionOutcome.Queued, true), (insertion.Outcome, insertion.Waits));
+        Assert.Equal((Odd, New), (lanes.Parked!.Source, folder.PeekNext));
     }
 
     [Fact]
     public void A_song_opened_from_a_folder_or_from_history_is_music_too()
     {
         Playlist songs = Songs(); // in the video lane, as everything that was not chosen in Music
-        Assert.Equal(NextInsertionOutcome.Queued, NextInsertion.Insert(new MediaLanes(), songs, NewSong, "New").Outcome);
+        Assert.Equal(NextInsertionOutcome.Queued, NextInsertion.Insert(new MediaLanes(), songs, Song, NewSong, "New").Outcome);
         Assert.Equal([Song, NewSong, Next], songs.Items);
     }
 
@@ -106,16 +123,16 @@ public sealed class NextInsertionTests
     {
         Playlist films = Films(), songs = Songs();
         Assert.Equal(new NextInsertion(NextInsertionOutcome.Current, false, "\u201CA\u201D is playing already."),
-            NextInsertion.Insert(new MediaLanes(), films, Film, "A"));
+            NextInsertion.Insert(new MediaLanes(), films, Film, Film, "A"));
         Assert.Equal(new NextInsertion(NextInsertionOutcome.Current, true, "\u201CA\u201D is waiting already."),
-            NextInsertion.Insert(MusicInFront(films), songs, Film, "A"));
+            NextInsertion.Insert(MusicInFront(films), songs, Song, Film, "A"));
         Assert.Equal([Film, Later], films.Items);
     }
 
     [Fact]
     public void With_nothing_open_nothing_starts()
     {
-        Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(new MediaLanes(), null, New, "New").Outcome);
-        Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(new MediaLanes(), null, NewSong, "New").Outcome);
+        Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(new MediaLanes(), null, null, New, "New").Outcome);
+        Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(new MediaLanes(), null, null, NewSong, "New").Outcome);
     }
 }

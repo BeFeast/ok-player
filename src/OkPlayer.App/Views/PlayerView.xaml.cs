@@ -2681,7 +2681,10 @@ public sealed partial class PlayerView : UserControl
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
-            _jellyfinQueue.Cancel(keep: _keepPage ? _lanes.Parked?.Source : null);
+            if (_keepPage)
+                _jellyfinQueue.MovesOn(_lanes.Parked?.Source);
+            else
+                _jellyfinQueue.Cancel();
             if (_awaitingPlay)
             {
                 _awaitingPlay = false;
@@ -2882,6 +2885,7 @@ public sealed partial class PlayerView : UserControl
             ShowToast("Already in queue");
             return;
         }
+        NameInQueue(current);
         RebuildUpNext();
         ShowToast(mode == OkPlayer.Core.QueueInsertMode.PlayNext
             ? $"Will play next: {count} item{(count == 1 ? "" : "s")}"
