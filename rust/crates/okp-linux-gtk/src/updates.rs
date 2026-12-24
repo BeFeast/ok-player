@@ -52,11 +52,7 @@ pub(crate) fn settings_raw_mpv_section(
     scroller.set_child(Some(&editor));
     section.append(&scroller);
 
-    let startup_problem = state.borrow().mpv_conf_startup_problem.clone();
-    let status =
-        gtk::Label::new(Some(startup_problem.as_deref().unwrap_or(
-            "Managed by OK Player: config, terminal, idle, force-window, vo.",
-        )));
+    let status = gtk::Label::new(Some(&saved_mpv_config_status(&state.borrow())));
     status.add_css_class("okp-update-status");
     status.set_xalign(0.0);
     status.set_width_chars(1);
@@ -99,6 +95,13 @@ pub(crate) fn settings_raw_mpv_section(
 
     section.append(&actions);
     section
+}
+
+/// What the line under the editor says about the saved text.
+pub(crate) fn saved_mpv_config_status(state: &PlayerState) -> String {
+    state.mpv_conf_startup_problem.clone().unwrap_or_else(|| {
+        "Managed by OK Player: config, terminal, idle, force-window, vo.".to_owned()
+    })
 }
 
 /// Returns whether the text is saved.
@@ -145,6 +148,7 @@ pub(crate) fn apply_raw_mpv_config_setting(
             status_toast.show("mpv.conf saved");
         }
     }
+    state.borrow_mut().mpv_conf_startup_problem = None; // it was about the text before
     true
 }
 

@@ -31,8 +31,13 @@ impl MpvConfEdit {
     }
 
     fn give_up(&self, state: &Rc<RefCell<PlayerState>>) {
-        let saved = state.borrow().settings.raw_mpv_config().to_owned();
+        let (saved, status) = {
+            let state = state.borrow();
+            let saved = state.settings.raw_mpv_config().to_owned();
+            (saved, saved_mpv_config_status(&state))
+        };
         self.buffer.set_text(&saved);
+        self.status.set_text(&status); // not the error of the text that goes
     }
 }
 
@@ -250,6 +255,38 @@ mod tests {
             settings.close();
             assert!(!settings.is_visible(), "a question without an edit");
             assert!(open_question(QUESTION).is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn an_edited_mpv_conf_that_is_given_up_takes_its_error_along() {
+        on_gtk_thread(|| {
+            let player = Player::new();
+            let edit = player.state.borrow().mpv_conf_edit.clone().unwrap();
+            let give_up_after_an_error = || {
+                player.editor.set_text("no option\n");
+                player.settings.close();
+                player.answer("Save");
+                let error = edit.status.text();
+                player.settings.close();
+                player.answer("Don't Save");
+                player.settings.present();
+                (error, edit.status.text())
+            };
+            let first = edit.status.text();
+            let (error, status) = give_up_after_an_error();
+            assert_ne!(error, first);
+            assert_eq!((player.text().as_str(), status), (SAVED, first.clone()));
+
+            // A problem that the start had with the saved text goes with that text.
+            player.state.borrow_mut().mpv_conf_startup_problem = Some("cache".to_owned());
+            assert_eq!(give_up_after_an_error().1, "cache");
+            player.editor.set_text(EDITED);
+            player.settings.close();
+            player.answer("Save");
+            player.settings.present();
+            assert_eq!(give_up_after_an_error().1, first);
         });
     }
 
