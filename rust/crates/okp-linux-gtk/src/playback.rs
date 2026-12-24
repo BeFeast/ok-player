@@ -989,9 +989,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
     }
-    if enabled {
-        state.queue_resume.cancel();
-    }
+    state.queue_resume.set_private(enabled);
     state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);
     if let Some(posters) = &state.url_posters {

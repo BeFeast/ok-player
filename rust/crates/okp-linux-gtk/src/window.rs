@@ -3999,6 +3999,7 @@ pub(crate) fn build_empty_surface(
                 priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));
                 if !desired {
                     priv_surface.library.auto_restore_and_fetch_home_movies();
+                    priv_surface.library.resume_queue(None);
                 }
             }
         })

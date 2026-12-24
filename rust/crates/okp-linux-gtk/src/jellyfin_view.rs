@@ -617,6 +617,10 @@ pub(crate) struct LibrarySurface {
     returning: RefCell<Option<Returning>>,
     /// The signed-in account as the core names it, opaque; none in a private session.
     account: RefCell<Option<String>>,
+    /// Whose rows of the last start's queue may open, as the core names it.
+    playlist_profile: RefCell<Option<String>>,
+    /// Bumps when the queue is asked for again: an answer to an earlier request is void.
+    resume_turn: Cell<u64>,
     /// The account whose sign-in expired while its film was parked.
     parked_account: RefCell<Option<String>>,
     /// Changes when shelf replies on their way are void.
@@ -866,6 +870,8 @@ impl LibrarySurface {
             playing: RefCell::new(None),
             returning: RefCell::new(None),
             account: RefCell::new(None),
+            playlist_profile: RefCell::new(None),
+            resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
             shelf_turn: Cell::new(0),
             shelves_private: Cell::new(false),
@@ -1400,6 +1406,7 @@ impl LibrarySurface {
                 if me.epoch.get() != epoch {
                     return;
                 }
+                me.queue_still_waits(&reply);
                 if reply["expired"] == true {
                     forget_saved_session();
                     me.restored.set(false);
@@ -1467,6 +1474,7 @@ impl LibrarySurface {
                 if me.epoch.get() != epoch {
                     return;
                 }
+                me.queue_still_waits(&reply);
                 if reply["expired"] == true {
                     forget_saved_session();
                     me.content.set_visible_child_name("signin");
@@ -1765,6 +1773,7 @@ impl LibrarySurface {
                 .set(crate::jellyfin_viewing::keeps_places(&reply, private));
             if reply["error"].is_string() || reply["expired"] == true {
                 me.restored.set(false);
+                me.queue_still_waits(&reply);
                 if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
                     if me.model.borrow().user.is_none() {
                         me.content.set_visible_child_name("signin");
@@ -1779,6 +1788,8 @@ impl LibrarySurface {
             }
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
             me.accept_account(reply["preferenceProfile"].as_str());
+            *me.playlist_profile.borrow_mut() =
+                reply["playlistProfile"].as_str().map(str::to_owned);
             {
                 let mut model = me.model.borrow_mut();
                 model.user = Some(user.clone());
@@ -1794,6 +1805,7 @@ impl LibrarySurface {
             me.toolbar.set_account(&user);
             me.content.set_visible_child_name("browse");
             me.render_collections();
+            me.resume_queue(None);
             me.fetch_music_albums_for_shell();
             me.fetch_home_movies_fallback();
             let pending = me.pending_collection.borrow_mut().take();
@@ -1861,6 +1873,8 @@ impl LibrarySurface {
         self.toolbar.set_account("");
         self.notify_home_movies();
         self.notify_music_albums();
+        self.playlist_profile.take();
+        self.queue_still_waits(&Value::Null);
         self.set_busy(false);
         self.content.set_visible_child_name("signin");
         self.set_notice(None);
@@ -4197,6 +4211,7 @@ pub(crate) fn visibility_request(
     request
 }
 
+mod resumed_queue;
 #[cfg(test)]
 mod shelf_tests;
 

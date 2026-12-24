@@ -3,6 +3,8 @@
 //! built from real widgets, so these run on the virtual display of
 //! scripts/smoke-linux-toast-behaviour.sh.
 
+mod resumed_queue;
+
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -216,6 +218,10 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         items
             .into_iter()
             .filter(|item| query.contains(&id(item)))
+            .map(|mut item| {
+                item["MediaSources"] = json!([{"Id":"edit1","Protocol":"File","Container":"wav"}]);
+                item
+            })
             .collect()
     } else if route.ends_with("/Items") && query.contains("DateCreated") {
         let listed = |item: &Value| item["Unlisted"] != true;
@@ -252,6 +258,16 @@ impl Player {
         state: Rc<RefCell<PlayerState>>,
         library: Rc<LibrarySurface>,
     ) -> Self {
+        let player = Self::signed_out(folder, state, library);
+        player.sign_in(server);
+        player
+    }
+
+    fn signed_out(
+        folder: &Path,
+        state: Rc<RefCell<PlayerState>>,
+        library: Rc<LibrarySurface>,
+    ) -> Self {
         state.borrow_mut().library = Rc::downgrade(&library);
         *library.viewing_directory.borrow_mut() = Some(folder.to_owned());
         let toast = Rc::new(crate::StatusToast::new());
@@ -264,15 +280,13 @@ impl Player {
         }
         library.set_status_toast(toast);
         let played = Rc::new(Cell::new(0));
-        let player = Self {
+        Self {
             state,
             library,
             folder: folder.to_owned(),
             toasts,
             played,
-        };
-        player.sign_in(server);
-        player
+        }
     }
 
     fn sign_in(&self, server: &Server) {

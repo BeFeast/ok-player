@@ -1659,7 +1659,9 @@ impl MediaStateOverlay {
             let source = retry_state.borrow().retry_load_source.clone();
             match source {
                 Some(network_media::LoadFailureSource::Url(url)) => {
-                    load_media_url(&retry_state, url)
+                    if !queue_resume::retry(&retry_state, &url) {
+                        load_media_url(&retry_state, url)
+                    }
                 }
                 Some(network_media::LoadFailureSource::Local(path)) => {
                     load_media_path(&retry_state, path)

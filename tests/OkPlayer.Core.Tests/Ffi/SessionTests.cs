@@ -324,7 +324,7 @@ public sealed class SessionTests : IDisposable
             .GetProperty("rows") is var rows && rows.GetArrayLength() > 1 ? rows[1].GetProperty("title").GetString() : null;
         Eventually.True(() => Status(session) == "paused"
             && Snapshot(session).GetProperty("time_pos").ValueKind == JsonValueKind.Number, "the restored queue opens");
-        Assert.Equal("Jellyfin item unavailable", Row());
+        Assert.Equal("Jellyfin title: needs its sign-in and server", Row());
 
         var later = SignIn(out _);
         session.SetJellyfin(later);
