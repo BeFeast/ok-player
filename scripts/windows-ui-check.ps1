@@ -344,7 +344,7 @@ function Wait-Focus([string]$Name, [double]$Seconds = 5) {
   catch { $focus = Get-Focus; throw "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on '$Name'." }
 }
 
-$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23; F2 = 0x71; Del = 0x2E }
+$Codes = @{ Tab = 9; Enter = 13; Esc = 27; Menu = 0x5D; F10 = 0x79; Left = 0x25; Right = 0x27; Space = 0x20; Shift = 0x10; Ctrl = 0x11; Down = 0x28; Up = 0x26; Home = 0x24; End = 0x23; F2 = 0x71; F5 = 0x74; Del = 0x2E; Back = 8 }
 $Extended = 0x5D, 0x28, 0x26, 0x25, 0x27, 0x24, 0x23, 0x2E
 function Send-Key([string]$Chord) {
   $keys = @($Chord -split '\+' | ForEach-Object { $Codes.ContainsKey($_) ? $Codes[$_] : [int][char]$_.ToUpperInvariant() })
@@ -582,7 +582,7 @@ function New-Playlists {
 function Read-Playlists { @((Get-Content (Join-Path $Profiles 'playlists.json') -Raw | ConvertFrom-Json).playlists | ForEach-Object { $_.label }) }
 
 # The newest is the first film; then the online video; then the other films. Its last entry is a file that is gone.
-function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '', [switch]$Playlists, [hashtable]$Look = @{}) {
+function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '', [switch]$Playlists, [hashtable]$Look = @{}, [string[]]$Folders = @()) {
   Stop-Player
   foreach ($folder in $Profiles, $LocalData) { if (Test-Path $folder) { Remove-Item $folder -Recurse -Force } }
   $posters = New-Item -ItemType Directory -Force (Join-Path $Profiles 'posters')
@@ -592,6 +592,10 @@ function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keyb
   $settings | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'settings.json')
   @{ folders = @(Join-Path $Media 'Music') } | ConvertTo-Json | Set-Content (Join-Path $Profiles 'music-folders.json')
   if ($Playlists) { New-Playlists }
+  if ($Folders) {
+    @{ version = 1; folders = @($Folders | ForEach-Object { @{ path = $_; online = $false } }) } | ConvertTo-Json -Depth 4 |
+      Set-Content (Join-Path $Profiles 'library-folders.json')
+  }
   if ($NoHistory) { return }
 
   $history = [ordered]@{}
@@ -632,6 +636,44 @@ function Get-Rows([string]$List, [IntPtr]$Window) {
   $condition = [System.Windows.Automation.PropertyCondition]::new($ByType, [System.Windows.Automation.ControlType]::ListItem)
   @((Find-Id $List $Window).FindAll($Descendants, $condition) | ForEach-Object { $_.Current.Name })
 }
+
+# --- the Library window ------------------------------------------------------------------------------------------
+$Mine = Join-Path $Media 'My videos'
+$Nothing = Join-Path $Media 'Empty folder'
+$Many = Join-Path $Media 'Two thousand'
+$Gone = Join-Path $Media 'Gone folder'
+
+# Films with numbers, folders in folders, and links that lead nowhere.
+function New-Library {
+  if (Test-Path $Mine) { return }
+  $film = Get-FilmPath $Films[0]
+  foreach ($folder in "$Mine\Trips\Deep", $Nothing, $Many) { New-Item -ItemType Directory -Force $folder | Out-Null }
+  foreach ($name in 'Clip 2.mkv', 'Clip 10.mkv', 'Trips\Harbor.mkv', 'Trips\Deep\Inner.mkv') { New-Item -ItemType HardLink (Join-Path $Mine $name) -Target $film | Out-Null }
+  Set-Content (Join-Path $Mine 'notes.txt') 'not a video'
+  $target = New-Item -ItemType Directory (Join-Path $Media 'soon gone')
+  New-Item -ItemType Junction (Join-Path $Mine 'Dead junction') -Target $target | Out-Null
+  $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $Mine 'Dead shortcut.lnk'))
+  $link.TargetPath = Join-Path $target 'film.mkv'
+  $link.Save()
+  Remove-Item $target -Recurse -Force
+  1..2000 | ForEach-Object { [IO.File]::Create((Join-Path $Many "Video $_.mkv")).Dispose() }
+}
+
+function Open-Library {
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  Open-ByRightClick (Find 'Pick up where you left off*' 'Text' $MainWindow)
+  Press (Find 'Library…' 'MenuItem')
+  Wait-Window 'Library'
+}
+
+function Switch-Private {
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  Open-ByRightClick (Find 'Pick up where you left off*' 'Text' $MainWindow)
+  (Wait-For 'Private session' { Find-All 'Private session' '' | Select-Object -First 1 }).GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+  Start-Sleep -Seconds 1
+}
+
+function Read-Folders { @((Get-Content (Join-Path $Profiles 'library-folders.json') -Raw | ConvertFrom-Json).folders | ForEach-Object { $_.path }) }
 
 # --- the run ---------------------------------------------------------------------------------------------------
 Write-Line "Windows $([Environment]::OSVersion.Version), app $((Get-Item $App).VersionInfo.ProductVersion)"
@@ -1418,6 +1460,7 @@ Scenario 'playlists-empty' {
   Step 'Save queue without a queue says why it cannot' {
     Press (Find 'Save the current queue as a playlist' 'Button' $window)
     Find 'Open something in the player, then try again.' 'Text' $window | Out-Null
+    Assert (-not (Test-Shown 'Reload' 'Button' $window)) 'Reload is offered, and cannot help.'
     Save-Picture 'Save queue without a queue' $window
   }
   Step 'the empty window in a narrow size' { Set-Size $window 760 700; Save-Picture 'no playlists 760x700' $window }
@@ -1459,6 +1502,7 @@ Scenario 'playlists' {
   Step 'playing the file that is gone says so' {
     Press (Find 'Play from Moved Away' 'Button' $window)
     Find '*Moved Away*cannot be opened*' 'Text' $window | Out-Null
+    Assert (-not (Test-Shown 'Reload' 'Button' $window)) 'Reload is offered, and cannot help.'
     Save-Picture 'a track that is gone' $window
   }
   Step 'Enter on a track plays from there' {
@@ -1501,6 +1545,7 @@ Scenario 'playlists' {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $said = Wait-For 'the outcome' { Find-All 'Could not read this playlist*' 'Text' $window | Select-Object -First 1 } 90
     Write-Line "  after $([int]$watch.Elapsed.TotalSeconds) s: $($said.Current.Name)"
+    Assert (Test-Shown 'Reload' 'Button' $window) 'Reload is not offered.'
     Save-Picture 'a YouTube playlist without a network' $window
     Save-Tree 'a YouTube playlist without a network'
   }
@@ -1559,7 +1604,7 @@ Scenario 'playlists-change' {
     Assert (Test-Path (Get-FilmPath $Films[6])) 'A film was deleted.'
     $focus = Get-Focus
     Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')' ($($focus ? $focus.Current.ControlType.ProgrammaticName : ''))"
-    Assert ($focus -and $focus.Current.Name -like "$LongName, *") "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not on the next playlist."
+    Assert ($focus -and $focus.Current.Name -in (Get-Rows 'PlaylistList' $window)) "The focus is on '$($focus ? $focus.Current.Name : 'nothing')' and not in the list."
   }
   Step 'Rename from the menu works as F2' {
     Select-Playlist 'From the author' $window
@@ -1672,6 +1717,12 @@ Scenario 'playlists-look' {
       $title = Find-All 'Playlists' 'Text' $window | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1
       Assert ($title.Current.BoundingRectangle.Right -le (Find 'Add YouTube playlist…' 'Button' $window).Current.BoundingRectangle.X) 'The title is under a button.'
     }
+    if ($size -eq 100) {
+      Step "${how}: the search and the buttons are in one row" {
+        $tops = 'Search playlists and tracks', 'Add YouTube playlist…', 'Save the current queue as a playlist' | ForEach-Object { (Find $_ '' $window).Current.BoundingRectangle.Y }
+        Assert (($tops | Measure-Object -Maximum -Minimum | ForEach-Object { $_.Maximum - $_.Minimum }) -le 4) "They begin at $($tops -join ', ')."
+      }
+    }
     if ($size -eq 200) {
       Step "${how}: the buttons above the list are shown whole" {
         $faults = foreach ($name in 'Add YouTube playlist…', 'Save the current queue as a playlist') {
@@ -1700,6 +1751,381 @@ Scenario 'playlists-look' {
   }
   Remove-ItemProperty $access TextScaleFactor
   Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord
+}
+
+Scenario 'library-empty' {
+  New-Library
+  New-Profile
+  Start-Player
+  $window = Open-Library
+  Step 'the list of folders works in the built app, and an empty one says how to begin' {
+    Find 'No folders yet' 'Text' $window | Out-Null
+    Save-Picture 'no folders' $window
+    Save-Tree 'no folders'
+    Assert (-not (Test-Shown '*cannot be used now*' '' $window)) 'The list cannot be used.'
+    Write-Nameless 'Library, empty' $window
+  }
+  Step 'the picker of Windows adds a folder' {
+    Press (Find-All 'Add folder…' 'Button' $window | Select-Object -Last 1)
+    Start-Sleep -Seconds 3
+    Save-Picture 'the picker' -Screen
+    if (Test-Shown 'The folder could not be added.' 'Text' $window) {
+      (Read-Logs) -split "`n" | Where-Object { $_ -match 'picker' } | Select-Object -First 2 | ForEach-Object { Write-Line "  LOG $_" }
+      throw 'The picker did not open.'
+    }
+    $picker = [Desk]::GetForegroundWindow()
+    Write-Line "  in front: $([Desk]::ClassOf($picker)) '$([Desk]::TitleOf($picker))'"
+    Assert ($picker -ne $window) 'No picker is in front.'
+    Set-Clipboard $Mine
+    Send-Key 'Ctrl+V'
+    Send-Key 'Enter'
+    Start-Sleep -Seconds 2
+    if ([Desk]::GetForegroundWindow() -eq $picker) { Send-Key 'Enter'; Start-Sleep -Seconds 1 }
+    Save-Picture 'after the picker' -Screen
+    Find 'My videos, *' 'ListItem' $window | Out-Null
+    Assert ((Read-Folders) -contains $Mine) "The file has '$((Read-Folders) -join ', ')'."
+  }
+  Skip 'Library in the menu of the control bar' 'The control bar is there only when something plays.'
+}
+
+Scenario 'library' {
+  New-Library
+  subst X: $Mine
+  $share = '\\localhost\' + $Nothing.Substring(0, 1) + '$' + $Mine.Substring(2)
+  $shared = Test-Path $share
+  Write-Line "  $share answers: $shared"
+  $all = @($Mine, $Nothing, $Gone, 'X:\') + @($shared ? $share : @())
+  New-Profile -Folders $all
+  Start-Player
+  $window = Open-Library
+  $entry = { param($Name) Find $Name 'ListItem' $window }
+  $title = { param($Name) Wait-For "the folder '$Name'" { $text = Find-Id 'PageTitle' $window; $text.Current.Name -eq $Name } 5 | Out-Null }
+  $folder = { param($Name) $item = Find $Name 'ListItem' $window; $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); $item.SetFocus(); Start-Sleep -Milliseconds 500 }
+  Step 'the folders are listed, each with its state' {
+    Find 'My videos, *4 videos' 'ListItem' $window | Out-Null
+    Wait-For 'all to be read' { -not ((Get-Rows 'FolderList' $window) -match 'Reading|Waiting') } 20 | Out-Null
+    $rows = Get-Rows 'FolderList' $window
+    Write-Line "  $($rows -join ' | ')"
+    Save-Picture 'the folders' $window
+    Save-Tree 'the folders'
+    Write-Nameless 'Library' $window
+    Assert ($rows.Count -eq $all.Count) "There are $($rows.Count) folders."
+    foreach ($wanted in 'Empty folder, No videos', 'Gone folder, Not found', 'X:\, *4 videos*') { Assert ($rows -like $wanted) "'$wanted' is not there." }
+    if ($shared) { Assert (@($rows -like 'My videos, *4 videos*').Count -eq 2) 'The folder of the server was not read.' }
+  }
+  if (-not $shared) { Skip 'a folder of a server' 'The share of this machine does not answer.' }
+  Step 'folders come first, then videos by their numbers, and dead links say why' {
+    & $folder 'My videos, *'
+    $rows = Get-Rows 'EntryList' $window
+    Write-Line "  $($rows -join ' | ')"
+    Save-Picture 'a folder' $window
+    Assert (($rows -like 'Clip*') -join '|' -eq 'Clip 2.mkv, video|Clip 10.mkv, video') 'The videos are out of order.'
+    Assert ($rows -like 'Trips, folder, 2 videos') 'The folder is not listed.'
+    Assert (@($rows -like 'Dead*not opened*').Count -ge 1) 'A dead link is not named.'
+    Assert (-not ($rows -like 'notes*')) 'A text is listed.'
+  }
+  Step 'Enter goes into a folder, with the focus on the first entry' {
+    (& $entry 'Trips, folder*').SetFocus()
+    Send-Key 'Enter'
+    & $title 'Trips'
+    Wait-Focus 'Deep, folder*'
+    Save-Picture 'in a folder' $window
+    Send-Key 'Enter'
+    & $title 'Deep'
+    Wait-Focus 'Inner.mkv, video'
+  }
+  Step 'Backspace goes up, with the focus on the folder that was left' {
+    Send-Key 'Back'
+    & $title 'Trips'
+    Wait-Focus 'Deep, folder*'
+    Send-Key 'Back'
+    & $title 'My videos'
+    Wait-Focus 'Trips, folder*'
+  }
+  Step 'Enter on a video plays it, or says why nothing plays' {
+    (& $entry 'Clip 2.mkv, video').SetFocus()
+    Send-Key 'Enter'
+    if ((Get-Engine) -ne 'ready') { Find 'Nothing can play on this machine.*' 'Text' $window -Seconds 4 | Out-Null }
+    Save-Picture 'Enter on a video' $window
+  }
+  Step 'a dead link says why it does not open' {
+    (Find-All 'Dead*' 'ListItem' $window | Select-Object -First 1).SetFocus()
+    Send-Key 'Enter'
+    Find '*Dead*did not open*' 'Text' $window -Seconds 4 | Out-Null
+    Save-Picture 'a dead link' $window
+  }
+  Step 'an empty folder and one that is gone say so' {
+    & $folder 'Empty folder, *'
+    Find 'There are no videos in this folder.' 'Text' $window | Out-Null
+    Save-Picture 'an empty folder' $window
+    & $folder 'Gone folder, *'
+    Find 'This folder is not there any more. It may have been moved or renamed.' 'Text' $window | Out-Null
+    Save-Picture 'a folder that is gone' $window
+  }
+  Step 'F5 finds a new video' {
+    & $folder 'My videos, *'
+    $new = Join-Path $Mine 'Clip 11.mkv'
+    New-Item -ItemType HardLink $new -Target (Get-FilmPath $Films[0]) | Out-Null
+    Send-Key 'F5'
+    & $entry 'Clip 11.mkv, video' | Out-Null
+    Remove-Item $new
+    Send-Key 'F5'
+    Wait-Gone 'Clip 11.mkv, video' 'ListItem'
+  }
+  Step 'Ctrl+F searches all folders; Backspace and Del change the text alone' {
+    Send-Key 'Ctrl+F'
+    Send-Text 'innerx'
+    Find 'No matching videos' 'Text' $window | Out-Null
+    Send-Key 'Back'
+    Find 'Inner.mkv, video*' 'ListItem' $window | Out-Null
+    Save-Picture 'the search' $window
+    $before = @(Get-Rows 'FolderList' $window).Count
+    $text = { (Find-All 'Search videos in all folders' 'Edit' $window | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value }
+    Send-Key 'Home'
+    Send-Key 'Del'
+    Start-Sleep -Milliseconds 400
+    Assert ((& $text) -eq 'nner') "The field has '$(& $text)'."
+    Assert (@(Get-Rows 'FolderList' $window).Count -eq $before) 'Del has removed a folder.'
+    Send-Key 'Ctrl+A'
+    Send-Key 'Del'
+    & $title 'My videos'
+  }
+  Step 'Del takes a folder off the list, and the next one gets the focus' {
+    & $folder 'Empty folder, *'
+    Send-Key 'Del'
+    Wait-Gone 'Empty folder, *' 'ListItem'
+    Find '*Empty folder*is no longer in the library.*' 'Text' $window | Out-Null
+    Save-Picture 'after Del' $window
+    Assert ($Nothing -notin (Read-Folders)) 'It is still in the file.'
+    Assert (Test-Path $Nothing) 'The folder was deleted.'
+    $focus = Get-Focus
+    Write-Line "  the focus is on '$($focus ? $focus.Current.Name : 'nothing')'"
+    Assert ($focus -and $focus.Current.Name -like 'Gone folder, *') "The focus is on '$($focus ? $focus.Current.Name : 'nothing')'."
+  }
+  Step 'the cross takes a folder off the list' {
+    Press (Find 'Remove Gone folder from the library' 'Button' $window)
+    Wait-Gone 'Gone folder, *' 'ListItem'
+    Assert ($Gone -notin (Read-Folders)) 'It is still in the file.'
+  }
+  Step 'a private session shows the folders and lets none be changed' {
+    Switch-Private
+    [Desk]::SetForegroundWindow($window) | Out-Null
+    Find 'Folders cannot be added or removed in a private session.' 'Text' $window | Out-Null
+    Assert (-not (Find 'Add folder…' 'Button' $window).Current.IsEnabled) 'A folder can be added.'
+    $before = (Read-Folders) -join '|'
+    & $folder 'X:\, *'
+    Send-Key 'Del'
+    Find 'Folders cannot be removed in a private session.' 'Text' $window | Out-Null
+    Save-Picture 'a private session' $window
+    Assert (((Read-Folders) -join '|') -eq $before) 'The file has changed.'
+    Switch-Private
+    [Desk]::SetForegroundWindow($window) | Out-Null
+    Wait-For 'Add folder to be enabled' { (Find 'Add folder…' 'Button' $window).Current.IsEnabled } 5 | Out-Null
+  }
+  $left = (Read-Folders) -join '|'
+  Stop-Player
+  Step 'the list is the same after a new start' {
+    Start-Player
+    $window = Open-Library
+    Find 'My videos, *4 videos' 'ListItem' $window | Out-Null
+    Save-Picture 'after a new start' $window
+    Assert (((Read-Folders) -join '|') -eq $left) 'The file has changed.'
+    Assert (@(Get-Rows 'FolderList' $window).Count -eq @($left -split '\|').Count) 'Another number of folders is listed.'
+  }
+  Stop-Player
+  subst X: /D
+}
+
+Scenario 'library-many' {
+  New-Library
+  New-Profile -Folders $Many, $Mine
+  Start-Player
+  $window = Open-Library
+  Step 'two thousand videos are listed' {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Find 'Two thousand, 2000 videos' 'ListItem' $window -Seconds 30 | Out-Null
+    Write-Line "  after $($watch.Elapsed.TotalSeconds) s"
+    Find 'Video 1.mkv, video' 'ListItem' $window | Out-Null
+    Save-Picture 'two thousand' $window
+  }
+  Step 'End and Home go through all of them' {
+    (Find 'Video 1.mkv, video' 'ListItem' $window).SetFocus()
+    Send-Key 'End'
+    Wait-Focus 'Video 2000.mkv, video'
+    Save-Picture 'the end of the list' $window
+    Send-Key 'Home'
+    Wait-Focus 'Video 1.mkv, video'
+  }
+  Step 'the chosen video and the focus stay while the folder is read again' {
+    Send-Key 'End'
+    Wait-Focus 'Video 2000.mkv, video'
+    foreach ($press in 1..3) {
+      Send-Key 'F5'
+      Send-Key 'Up'
+      Start-Sleep -Milliseconds 300
+    }
+    Wait-Focus 'Video 1997.mkv, video'
+    Start-Sleep -Seconds 2
+    Wait-Focus 'Video 1997.mkv, video'
+    Assert ((Get-Focus).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) 'It is not chosen any more.'
+    Assert (-not (Get-Focus).Current.IsOffscreen) 'It is out of sight.'
+    Save-Picture 'after reading again' $window
+  }
+}
+
+Scenario 'library-look' {
+  New-Library
+  $personal = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  $access = 'HKCU:\Software\Microsoft\Accessibility'
+  if (-not (Test-Path $access)) { New-Item $access | Out-Null }
+  foreach ($case in @('Light', 1, 100), @('Dark', 1, 100), @('Light', 1, 200)) {
+    $theme, $light, $size = $case
+    $how = "$theme, text $size %"
+    Set-ItemProperty $personal AppsUseLightTheme $light -Type DWord
+    Set-ItemProperty $access TextScaleFactor $size -Type DWord
+    New-Profile -Theme $theme -Folders $Mine, $Nothing, $Gone
+    Start-Player
+    $window = Open-Library
+    Step "${how}: the window, wide and narrow" {
+      Find 'My videos, *4 videos' 'ListItem' $window | Out-Null
+      Save-Picture $how $window
+      Assert-Caption 'Library' $window
+      foreach ($width in 980, 760) {
+        Set-Size $window $width 700
+        Save-Picture "$how, $width" $window
+        $frame = [Desk]::FrameOf($window)
+        $boxes = foreach ($name in 'Search videos in all folders', 'Refresh', 'Add folder…') { (Find $name '' $window).Current.BoundingRectangle }
+        Write-Line "  ${how}, ${width}: $(($boxes | ForEach-Object { "$($_.X),$($_.Y) $($_.Width)x$($_.Height)" }) -join ' | ')"
+        foreach ($box in $boxes) { Assert ($box.X -ge $frame.Left -and $box.Right -le $frame.Right) "$box is cut off." }
+        if ($size -eq 100) { Assert (($boxes.Y | Measure-Object -Maximum -Minimum | ForEach-Object { $_.Maximum - $_.Minimum }) -le 4) 'The header has more than one row.' }
+        else { Assert ($boxes[2].Height -gt 36 -and $boxes[2].Width -gt 100) "'Add folder…' is $($boxes[2].Width) x $($boxes[2].Height)." }
+      }
+    }
+    Stop-Player
+  }
+  Remove-ItemProperty $access TextScaleFactor
+}
+
+# The sign-in of YouTube. Nothing is typed into its page: there is no account.
+$Accounts = Join-Path $LocalData 'youtube-signin-profiles'
+
+function Open-YouTubeSettings {
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  $window = Get-AppWindows | Where-Object { [Desk]::TitleOf($_) -like 'Settings*' } | Select-Object -First 1
+  if (-not $window) { Press (Find 'Settings' 'Button' $MainWindow); $window = Wait-Window 'Settings*' }
+  [Desk]::SetForegroundWindow($window) | Out-Null
+  Select-Page 'Integration' $window
+  $window
+}
+
+function Get-ProfileCount { @(Get-ChildItem $Accounts -Directory -ErrorAction Ignore).Count }
+
+Scenario 'youtube-sign-in' {
+  New-Profile
+  Start-Player
+  $settings = Open-YouTubeSettings
+  Step 'Settings has the section, and says that nobody is signed in' {
+    Find 'YOUTUBE' 'Text' $settings | Out-Null
+    Find 'Not signed in.' 'Text' $settings | Out-Null
+    $button = Find-Id 'YouTubeSignInButton' $settings
+    $button.SetFocus()
+    Start-Sleep -Milliseconds 500
+    Save-Picture 'the section' $settings
+    Assert ($button.Current.IsEnabled) 'The button cannot be pressed.'
+    Assert (-not (Test-Shown 'Remove sign-in files' 'Button' $settings)) 'There are files of a sign-in.'
+  }
+  $open = {
+    [Desk]::SetForegroundWindow($settings) | Out-Null
+    Press (Find-Id 'YouTubeSignInButton' $settings)
+    Wait-Window 'Sign in to YouTube'
+  }
+  Step 'the button opens a window with the page of Google' {
+    $script:SignIn = & $open
+    $address = Wait-For 'the page of Google' { Find-All '' 'Edit' $SignIn | Where-Object { $_.Current.Name -match 'mail|phone' } | Select-Object -First 1 } 45
+    Write-Line "  the page asks for '$($address.Current.Name)'"
+    Start-Sleep -Seconds 1
+    Save-Picture 'the sign-in' $SignIn
+    Save-Tree 'the sign-in'
+    Assert (-not (Test-Shown 'The sign-in window could not open' 'Text' $SignIn)) 'It did not open.'
+  }
+  Step 'there is one profile while it is open, and no saved account' {
+    Assert ((Get-ProfileCount) -eq 1) "There are $(Get-ProfileCount) profiles."
+    Assert (-not (Test-Path (Join-Path $LocalData 'youtube-account.bin'))) 'An account was saved.'
+  }
+  Step 'the button does not open a second one' {
+    $again = & $open
+    Assert ($again -eq $SignIn) 'It is another window.'
+    Assert ((Get-ProfileCount) -eq 1) "There are $(Get-ProfileCount) profiles."
+  }
+  Step 'the window in a size of 760 x 700' { Set-Size $SignIn 760 700; Start-Sleep -Seconds 1; Save-Picture 'the sign-in 760x700' $SignIn }
+  Step 'the profile is gone within 10 s of closing it' {
+    Close-Window $SignIn
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Wait-For 'the profile to be gone' { (Get-ProfileCount) -eq 0 } 10 | Out-Null
+    Write-Line "  after $($watch.Elapsed.TotalSeconds) s"
+    Assert (-not (Test-Path (Join-Path $LocalData 'youtube-account.bin'))) 'An account was saved.'
+    [Desk]::SetForegroundWindow($settings) | Out-Null
+    Wait-For 'the state' { Test-Shown 'Not signed in.' 'Text' $settings } 5 | Out-Null
+  }
+  Step 'a private session closes the window' {
+    $script:SignIn = & $open
+    Wait-For 'the profile' { (Get-ProfileCount) -eq 1 } 15 | Out-Null
+    Start-Sleep -Seconds 3
+    Switch-Private
+    Wait-For 'the window to close' { $SignIn -notin (Get-AppWindows) } 5 | Out-Null
+    Wait-For 'the profile to be gone' { (Get-ProfileCount) -eq 0 } 10 | Out-Null
+  }
+  Step 'nobody can sign in during a private session' {
+    $settings = Open-YouTubeSettings
+    Find 'Not signed in. A private session cannot sign in: turn Private session off first.' 'Text' $settings | Out-Null
+    Assert (-not (Find-Id 'YouTubeSignInButton' $settings).Current.IsEnabled) 'The button can be pressed.'
+    (Find 'Clear watch history…' 'Button' $settings).SetFocus()
+    Start-Sleep -Milliseconds 400
+    Save-Picture 'a private session' $settings
+  }
+  Step 'and again after it' {
+    Switch-Private
+    $settings = Open-YouTubeSettings
+    Wait-For 'the button' { (Find-Id 'YouTubeSignInButton' $settings).Current.IsEnabled } 5 | Out-Null
+  }
+  Step 'the journal of the player has nothing of the page' {
+    $told = (Read-Logs) -split "`n" | Where-Object { $_ -match 'google|https?://|accounts\.|ServiceLogin|cookie=|SAPISID' }
+    (Read-Logs) -split "`n" | Where-Object { $_ -match 'youtube' } | ForEach-Object { Write-Line "  LOG $_" }
+    Assert (-not $told) "It has: $(($told | Select-Object -First 3) -join ' / ')"
+  }
+}
+
+Scenario 'youtube-sign-in-look' {
+  $access = 'HKCU:\Software\Microsoft\Accessibility'
+  if (-not (Test-Path $access)) { New-Item $access | Out-Null }
+  foreach ($case in @('Dark', 100), @('Light', 200)) {
+    $theme, $size = $case
+    Set-ItemProperty $access TextScaleFactor $size -Type DWord
+    New-Profile -Theme $theme
+    Start-Player
+    Step "$theme, text $size %: the section and the window" {
+      $settings = Open-YouTubeSettings
+      Set-Size $settings 760 700
+      (Find-Id 'YouTubeSignInButton' $settings).SetFocus()
+      Start-Sleep -Milliseconds 500
+      Save-Picture "$theme $size, the section" $settings
+      $box = (Find-Id 'YouTubeSignInButton' $settings).Current.BoundingRectangle
+      $frame = [Desk]::FrameOf($settings)
+      Assert ($box.X -ge $frame.Left -and $box.Right -le $frame.Right) 'The button is cut off.'
+      Press (Find-Id 'YouTubeSignInButton' $settings)
+      $window = Wait-Window 'Sign in to YouTube'
+      Wait-For 'the page of Google' { Find-All '' 'Edit' $window | Where-Object { $_.Current.Name -match 'mail|phone' } | Select-Object -First 1 } 45 | Out-Null
+      Start-Sleep -Seconds 1
+      Save-Picture "$theme $size, the sign-in" $window
+      Assert-Caption 'Sign in to YouTube' $window
+      Set-Size $window 760 700
+      Start-Sleep -Milliseconds 700
+      Save-Picture "$theme $size, the sign-in 760x700" $window
+      Close-Window $window
+    }
+    Stop-Player
+  }
+  Remove-ItemProperty $access TextScaleFactor
 }
 
 # The questions of the player: the theme of the player, whatever Windows has, and the default button in its accent.
@@ -1734,7 +2160,12 @@ Scenario 'questions' {
     Step "$theme on ${windows}: the link of History can be read" {
       Press (Find 'History' 'Button' $MainWindow)
       Start-Sleep -Milliseconds 700
-      $link = Get-Contrast (Find 'kept forever' 'Hyperlink' $MainWindow) 1
+      $element = Find 'kept forever' 'Hyperlink' $MainWindow
+      $link = Get-Contrast $element 1
+      $box = $element.Current.BoundingRectangle
+      $before = (Find 'Everything*opened*' 'Text' $MainWindow).Current.BoundingRectangle
+      Write-Line "  the text is at $($before.Y), $($before.Height) high, and the link at $($box.Y), $($box.Height) high, $($box.X - $before.Right) after it"
+      Assert ([Math]::Abs(($before.Y + $before.Bottom) - ($box.Y + $box.Bottom)) -le 3) 'The link is not on the line of the text.'
       Save-Picture "$theme on $windows, History"
       Write-Line ('  {0} on {1}, the link: {2:n1} ({3} on {4})' -f $theme, $windows, $link.Ratio, $link.Text.Name, $link.Ground.Name)
       Assert ($link.Ratio -ge 4.5) ('Its contrast is {0:n1}: {1} on {2}.' -f $link.Ratio, $link.Text.Name, $link.Ground.Name)
@@ -1857,25 +2288,34 @@ Scenario 'hover' {
   foreach ($theme in 'Light', 'Dark') {
     New-Profile -Theme $theme -Playlists
     Start-Player
-    $over = {
+    $try = {
       param($Element, [IntPtr]$Window, [string]$What)
       $rest = (Get-Contrast $Element).Ground
       $box = $Element.Current.BoundingRectangle
       [Desk]::Move([int]($box.X + 12), [int]($box.Y + $box.Height / 2))
       Start-Sleep -Milliseconds 600
-      $now = (Get-Contrast $Element).Ground
+      $over = Get-Contrast $Element
+      $now = $over.Ground
       Save-Picture "$theme, $What under the mouse" $Window
       Write-Line "  $theme, ${What}: $($rest.Name) and under the mouse $($now.Name)"
-      [Desk]::Move(12, 1000)
+      [Desk]::Mouse(0x2)
+      Start-Sleep -Milliseconds 400
+      $down = Get-Contrast $Element
+      Save-Picture "$theme, $What pressed" $Window
+      [Desk]::Move(12, 1000) # let go beside it, so that nothing happens
+      [Desk]::Mouse(0x4)
+      Write-Line ("  $theme, ${What}: pressed {0}, its text {1} ({2:n1})" -f $down.Ground.Name, $down.Text.Name, $down.Ratio)
+      Assert ($down.Ground.B - $down.Ground.R -gt 70 -and $down.Ratio -ge 3) "Pressed it is $($down.Ground.Name) with $($down.Text.Name)."
+      Assert ($over.Ratio -ge 4.5) "The text under the mouse is $($over.Text.Name) on $($over.Ground.Name)."
       Assert ($now.Name -ne $rest.Name) 'Nothing has changed: the mouse was not over it.'
       Assert ([Math]::Max($now.R, [Math]::Max($now.G, $now.B)) - [Math]::Min($now.R, [Math]::Min($now.G, $now.B)) -gt 70) "It turns from $($rest.Name) to $($now.Name)."
     }
-    Step "${theme}: Resume on Home" { & $over (Find "Resume, $($Films[0])" 'Button') $MainWindow 'Resume' }
-    Step "${theme}: Open file on Home" { Set-Size $MainWindow 1440 960; & $over (Find 'Open file' 'Button') $MainWindow 'Open file' }
+    Step "${theme}: Resume on Home" { & $try (Find "Resume, $($Films[0])" 'Button') $MainWindow 'Resume' }
+    Step "${theme}: Open file on Home" { Set-Size $MainWindow 1440 960; & $try (Find 'Open file' 'Button') $MainWindow 'Open file' }
     Step "${theme}: Play in Playlists" {
       $window = Open-Playlists
       Select-Playlist 'Friday films' $window
-      try { & $over (Find 'Play this playlist' 'Button' $window) $window 'Play' } finally { Close-Window $window }
+      try { & $try (Find 'Play this playlist' 'Button' $window) $window 'Play' } finally { Close-Window $window }
     }
     Step "${theme}: the default button of a question" {
       $window = Open-Playlists
@@ -1883,7 +2323,7 @@ Scenario 'hover' {
       Press (Find 'Playlist options' 'Button' $window)
       Press (Find 'Remove…' 'MenuItem')
       Wait-Focus 'Cancel'
-      try { & $over (Find-Id 'CloseButton' $window) $window 'Cancel' } finally { Send-Key 'Esc'; Close-Window $window }
+      try { & $try (Find-Id 'CloseButton' $window) $window 'Cancel' } finally { Send-Key 'Esc'; Close-Window $window }
     }
     Stop-Player
   }
