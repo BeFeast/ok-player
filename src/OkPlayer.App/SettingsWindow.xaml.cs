@@ -47,6 +47,7 @@ public sealed partial class SettingsWindow : Window
         ResizeForDpi();
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;
+        App.Settings.Changed += OnSettingsChanged;
         App.MpvVersionChanged += OnMpvVersionChanged;
         App.Updates.Changed += OnUpdatesChanged; // a background check finishing while About is open refreshes the card
         InitYouTubeAccount();
@@ -56,6 +57,7 @@ public sealed partial class SettingsWindow : Window
         {
             _closed = true; // a Changed callback already queued must not touch the torn-down window's elements
             App.Settings.Changed -= ApplyTheme;
+            App.Settings.Changed -= OnSettingsChanged;
             App.MpvVersionChanged -= OnMpvVersionChanged;
             App.Updates.Changed -= OnUpdatesChanged;
             KaraokeService.Close();
@@ -400,6 +402,59 @@ public sealed partial class SettingsWindow : Window
 
     private void ApplyTheme() => AccentManager.ApplyTo(this);
 
+    // ── The settings file is not read: in use, or of a newer player ────
+
+    private void ShowUnreadNotice()
+    {
+        SettingsNotice? notice = App.Settings.UnreadNotice(shortcuts: ShortcutsPanel.Visibility == Visibility.Visible);
+        if (notice is not null)
+        {
+            UnreadNotice.Message = notice.Text;
+            ReadSettingsAgain.Visibility = notice.CanTryAgain ? Visibility.Visible : Visibility.Collapsed;
+        }
+        UnreadNotice.IsOpen = notice is not null;
+        UnreadNotice.Visibility = notice is not null ? Visibility.Visible : Visibility.Collapsed; // or its margin stays
+    }
+
+    private void OnReadSettingsAgain(object sender, RoutedEventArgs e)
+    {
+        App.Settings.TryRead(); // raises Changed when it worked
+        ShowUnreadNotice();     // or the reason is another one now
+    }
+
+    private void OnSettingsChanged()
+    {
+        bool wasUnread = UnreadNotice.IsOpen;
+        ShowUnreadNotice();
+        if (wasUnread && !UnreadNotice.IsOpen)
+            ShowValuesAgain();
+    }
+
+    /// <summary>The page was filled with defaults, and the viewer's own settings are known now. What is typed into
+    /// fields that are not from the settings file stays.</summary>
+    private void ShowValuesAgain()
+    {
+        if (AppearancePanel.Visibility == Visibility.Visible)
+            LoadAppearance();
+        else if (PlaybackPanel.Visibility == Visibility.Visible)
+            LoadPlayback();
+        else if (SubtitlesPanel.Visibility == Visibility.Visible)
+            LoadSubtitles();
+        else if (VideoPanel.Visibility == Visibility.Visible)
+            LoadVideo();
+        else if (AudioPanel.Visibility == Visibility.Visible)
+            LoadAudio();
+        else if (ShortcutsPanel.Visibility == Visibility.Visible)
+            LoadShortcuts();
+        else if (IntegrationPanel.Visibility == Visibility.Visible)
+            LoadRetention();
+        else if (AboutPanel.Visibility == Visibility.Visible)
+        {
+            RefreshHwdec();
+            LoadUpdates();
+        }
+    }
+
     // The segment pills and shortcut editor rows bake theme-dependent colors when they are built.
     // ActualThemeChanged fires whenever the effective theme flips — by setting change or
     // a system light/dark switch while on Auto — and the new theme is already in effect, so rebuild the
@@ -468,6 +523,7 @@ public sealed partial class SettingsWindow : Window
         bool integration = i == 6;
         bool advanced = i == 7;
         bool about = i == 8;
+        App.Settings.TryRead(); // another look at a file that was in use
         AppearancePanel.Visibility = appearance ? Visibility.Visible : Visibility.Collapsed;
         PlaybackPanel.Visibility = playback ? Visibility.Visible : Visibility.Collapsed;
         SubtitlesPanel.Visibility = subtitles ? Visibility.Visible : Visibility.Collapsed;
@@ -477,6 +533,8 @@ public sealed partial class SettingsWindow : Window
         IntegrationPanel.Visibility = integration ? Visibility.Visible : Visibility.Collapsed;
         AdvancedPanel.Visibility = advanced ? Visibility.Visible : Visibility.Collapsed;
         AboutPanel.Visibility = about ? Visibility.Visible : Visibility.Collapsed;
+        ShowUnreadNotice();
+        Pages.ChangeView(null, 0, null, disableAnimation: true); // a page starts at its top, where the notice is
         if (advanced)
         {
             LoadMpvConf();
@@ -487,6 +545,8 @@ public sealed partial class SettingsWindow : Window
             RefreshEngineVersion(); // engine version may have been captured after this window opened
             LoadUpdates();          // reflect the persisted auto-check pref + the live update state
         }
+        else if (appearance)
+            LoadAppearance();
         else if (integration)
             LoadIntegration();
         else if (playback)
@@ -528,7 +588,7 @@ public sealed partial class SettingsWindow : Window
 
     private void LoadShortcuts()
     {
-        bool read = App.Settings.TryRead(); // may change the theme, which drops the rows or makes them
+        bool read = App.Settings.UnreadNotice(shortcuts: true) is null;
         if (_shortcutsBuilt && read && !_shortcutsUnread && _shownKeybindings == App.Settings.Current.Keybindings)
             return;
 
@@ -561,13 +621,10 @@ public sealed partial class SettingsWindow : Window
         _shortcutsBuilt = true;
         RefreshAllShortcutRows();
         FilterShortcutRows();
-        ShortcutsUnreadNotice.IsOpen = _shortcutsUnread;
         if (_shortcutsUnread)
             foreach (ShortcutEditorRow row in _shortcutRows)
                 row.PrimaryButton.IsEnabled = row.SecondaryButton.IsEnabled = false;
     }
-
-    private void OnReadShortcutsAgain(object sender, RoutedEventArgs e) => LoadShortcuts();
 
     private ShortcutEditorRow BuildShortcutEditorRow(
         OkPlayer.Core.ShortcutAction action,
@@ -825,7 +882,8 @@ public sealed partial class SettingsWindow : Window
                 SetShortcutStatus("The shortcuts could not be saved. They hold until the player closes.", error: true);
                 break;
             case ShortcutSave.Unread:
-                LoadShortcuts(); // takes the change back and says why
+                LoadShortcuts(); // takes the change back
+                ShowUnreadNotice();
                 break;
             case ShortcutSave.Outdated:
                 LoadShortcuts();
@@ -1124,7 +1182,7 @@ public sealed partial class SettingsWindow : Window
     private static readonly int[] RetentionDays = { 0, 7, 30, 90, 365 };
     private bool _retentionReady; // suppress the SelectionChanged that fires while we set the initial index
 
-    private void LoadIntegration()
+    private void LoadRetention()
     {
         // Reflect the persisted retention window without firing OnRetentionChanged.
         _retentionReady = false;
@@ -1132,7 +1190,11 @@ public sealed partial class SettingsWindow : Window
         int idx = Array.IndexOf(RetentionDays, days);
         RetentionCombo.SelectedIndex = idx >= 0 ? idx : 0; // unknown value falls back to "Forever"
         _retentionReady = true;
+    }
 
+    private void LoadIntegration()
+    {
+        LoadRetention();
         LoadScribe();
         if (_assocBuilt)
         {

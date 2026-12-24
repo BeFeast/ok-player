@@ -97,6 +97,10 @@ public enum ShortcutSave
     NotWritten,
 }
 
+/// <summary>Why the settings on the screen are not the ones in the file.</summary>
+/// <param name="CanTryAgain">Another look at the file may help.</param>
+public sealed record SettingsNotice(string Text, bool CanTryAgain);
+
 /// <summary>
 /// App settings persisted as the shared, human-readable canonical JSON document at
 /// %APPDATA%/OkPlayer/settings.json (no database). The public <see cref="AppSettings"/> facade keeps
@@ -171,6 +175,25 @@ public sealed class SettingsService
             : null;
         _busyNotice = _damagedNotice = false;
         return notice;
+    }
+
+    /// <summary>What the Settings window says for as long as the file is not read, or null.</summary>
+    /// <param name="shortcuts">For the page of the shortcuts, where nothing can be changed meanwhile.</param>
+    public SettingsNotice? UnreadNotice(bool shortcuts)
+    {
+        lock (_lock)
+            return _file switch
+            {
+                { Newer: true } => new(shortcuts
+                    ? "Your settings are from a newer OK Player, so your shortcuts can't be shown or changed here. They are kept."
+                    : "Your settings are from a newer OK Player and are kept as they are. Changes to them last until the player closes and are not saved.",
+                    CanTryAgain: false),
+                { Unread: true } => new(shortcuts
+                    ? "Your settings file is in use, so your shortcuts can't be shown or changed right now. They are kept."
+                    : "Your settings can't be read right now and are kept as they are. Changes to them last until the player closes, and are saved only once the file can be read.",
+                    CanTryAgain: true),
+                _ => null,
+            };
     }
 
     /// <summary>Take the settings out of the text of the file. Throws when they are not in it, and then changes

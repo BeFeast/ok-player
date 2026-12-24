@@ -194,8 +194,16 @@
                 </Grid>
             </Border>
 
-            <ScrollViewer Grid.Column="1" Padding="24,70,44,28" VerticalScrollBarVisibility="Auto">
-                <Grid>
+            <ScrollViewer x:Name="Pages" Grid.Column="1" Padding="24,70,44,28" VerticalScrollBarVisibility="Auto">
+                <Grid RowDefinitions="Auto,*">
+                <!-- Above every page for as long as the settings file is not read. -->
+                <InfoBar x:Name="UnreadNotice" IsOpen="False" Visibility="Collapsed" IsClosable="False"
+                         Severity="Informational" Margin="0,0,0,20" MaxWidth="560" HorizontalAlignment="Left">
+                    <InfoBar.ActionButton>
+                        <Button x:Name="ReadSettingsAgain" Content="Try again" Click="OnReadSettingsAgain" />
+                    </InfoBar.ActionButton>
+                </InfoBar>
+                <Grid Grid.Row="1">
                     <!-- Appearance (real) -->
                     <StackPanel x:Name="AppearancePanel">
                         <TextBlock Text="Appearance" Style="{StaticResource OkSettingsTitleTextStyle}" />
@@ -472,13 +480,6 @@
                     <!-- Shortcuts — interactive editor over the shared shortcut model/schema. -->
                     <StackPanel x:Name="ShortcutsPanel" Visibility="Collapsed">
                         <TextBlock Text="Shortcuts" Style="{StaticResource OkSettingsTitleTextStyle}" />
-                        <InfoBar x:Name="ShortcutsUnreadNotice" IsOpen="False" IsClosable="False" Severity="Warning"
-                                 Margin="0,16,0,0" MaxWidth="560" HorizontalAlignment="Left"
-                                 Message="Your settings file is in use, so your shortcuts can't be shown or changed right now. They are kept.">
-                            <InfoBar.ActionButton>
-                                <Button Content="Try again" Click="OnReadShortcutsAgain" />
-                            </InfoBar.ActionButton>
-                        </InfoBar>
                         <Border Margin="0,16,0,0" MaxWidth="560" HorizontalAlignment="Left"
                                 Background="{ThemeResource OkSurfaceCardBrush}" BorderBrush="{ThemeResource OkCardStrokeBrush}"
                                 BorderThickness="1" CornerRadius="8" Padding="16,14">
@@ -979,6 +980,7 @@
                         </StackPanel>
                     </StackPanel>
 
+                </Grid>
                 </Grid>
             </ScrollViewer>
         </Grid>
