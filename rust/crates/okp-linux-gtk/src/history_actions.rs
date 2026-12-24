@@ -186,15 +186,21 @@ async fn trash_history_source(
     look: impl FnOnce(&Path) -> Vec<String> + Send + 'static,
     trash: &impl NativeTrash,
 ) -> TrashHistoryResult {
-    let PlaylistItem::Local(path) = source.clone() else {
+    let PlaylistItem::Local(path) = source else {
         return TrashHistoryResult::NotLocal;
     };
+    // Confirmed again while its volume wakes up: the first one says how it ended.
+    if !state.borrow_mut().trashing.insert(path.clone()) {
+        return TrashHistoryResult::Cancelled;
+    }
+    let asked = path.clone();
     // Without names the poster stays until History is cleared, as for a file already gone.
-    let posters = gtk::gio::spawn_blocking(move || look(&path))
+    let posters = gtk::gio::spawn_blocking(move || look(&asked))
         .await
         .unwrap_or_default();
 
     let mut state = state.borrow_mut();
+    state.trashing.remove(path);
     let current = current_history_source(&state);
     let result =
         move_history_source_to_trash(&mut state.history, source, current.as_ref(), true, trash);
@@ -609,6 +615,61 @@ mod tests {
         assert!(!film.exists());
         assert!(own.iter().all(|file| !file.exists()), "a poster stayed");
         assert!(other.is_file());
+    }
+
+    #[test]
+    fn a_file_on_its_way_to_the_trash_is_not_sent_there_again() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let trash = root.path().join("trash");
+        fs::create_dir(&trash).unwrap();
+        let film = root.path().join("film.mkv");
+        fs::write(&film, b"fixture").unwrap();
+        let local = PlaylistItem::Local(film.clone());
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: seeded_store(root.path().join("history.json"), &local),
+            ..PlayerState::default()
+        }));
+        let context = glib::MainContext::new();
+
+        // Confirmed twice while the volume wakes up.
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let mut volume = Vec::new();
+        for _ in 0..2 {
+            let (answer, answered) = mpsc::channel::<()>();
+            volume.push(answer);
+            let look = move |_: &Path| {
+                let _ = answered.recv_timeout(Duration::from_secs(5));
+                Vec::new()
+            };
+            let (state, results) = (Rc::clone(&state), Rc::clone(&results));
+            let (local, trash) = (local.clone(), FolderTrash(trash.clone()));
+            context.spawn_local(async move {
+                let result = trash_history_source(&state, &local, look, &trash).await;
+                results.borrow_mut().push(result);
+            });
+        }
+        while context.iteration(false) {}
+        assert!(film.is_file(), "the volume has not answered yet");
+
+        drop(volume);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while results.borrow().len() < 2 {
+            assert!(Instant::now() < deadline, "the film was never moved");
+            context.iteration(false);
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Only the move itself is told: the second one has nothing to report.
+        assert_eq!(
+            results.take(),
+            [
+                TrashHistoryResult::Cancelled,
+                TrashHistoryResult::Moved {
+                    unload_current: false,
+                    history_removed: true,
+                }
+            ]
+        );
+        assert!(!film.exists());
     }
 
     #[test]
