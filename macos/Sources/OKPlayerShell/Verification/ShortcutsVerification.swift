@@ -66,7 +66,7 @@ extension VerifyRun {
         case .shortcutsRoute:
             try await verifyShortcutRoutes()
         case .shortcutsReset:
-            try resetShortcutBindings()
+            try await resetShortcutBindings()
         case .capture:
             guard let name = step.name else { throw VerifyError("Missing Shortcuts checkpoint name") }
             switch step.expect {
@@ -181,7 +181,7 @@ extension VerifyRun {
         }
     }
 
-    private func resetShortcutBindings() throws {
+    private func resetShortcutBindings() async throws {
         let (window, pane) = try shortcutsPage()
         guard let reset = pane.resetButton(for: playPauseID) else { throw VerifyError("No row reset") }
         reset.performClick(nil)
@@ -190,6 +190,11 @@ extension VerifyRun {
                       && app.commands.keys.match(KeyPress(key: "k")) == .run(playPauseID), "reset_row")
         try recordShortcut(.primary, "r", code: 15, modifiers: .command, window: window, pane: pane)
         pane.resetAllButton.performClick(nil)
+        try await wait("Reset All asks first") { window.attachedSheet != nil && pane.resetAlert != nil }
+        checkShortcut(app.commands.keys.match(KeyPress(key: "r", modifiers: ShortcutModifiers(cmd: true)),
+                                              includeCommand: true) == .run(playPauseID), "reset_all_asks")
+        pane.resetAlert?.buttons.last?.performClick(nil)
+        try await wait("Reset All confirmed") { window.attachedSheet == nil && pane.resetAlert == nil }
         checkShortcut(item.keyEquivalent.isEmpty && app.commands.keys.match(KeyPress(key: "space")) == .run(playPauseID)
                       && app.commands.keys.match(KeyPress(key: "r", modifiers: ShortcutModifiers(cmd: true)),
                                                  includeCommand: true) == nil, "reset_all")

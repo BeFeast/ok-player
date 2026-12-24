@@ -1004,3 +1004,113 @@ fn a_film_with_several_editions_seen_to_the_end_here_has_no_place_on_home() {
     assert!(home["recent"][0].get("edition").is_none());
     never_reported(calls);
 }
+
+/// The one stream of a saved row, prepared and activated.
+fn saved_film(client: &mut Jellyfin, profile: &Value) -> Value {
+    let source = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"edit"});
+    let batch = request(
+        client,
+        json!({"action":"prepareplaylist","sources":[source]}),
+    );
+    request(
+        client,
+        json!({"action":"activateplaylist","batch":batch["playlistBatch"]}),
+    );
+    batch["playlistStreams"][0].clone()
+}
+
+#[test]
+fn a_film_of_a_saved_row_keeps_its_place_once_it_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows, ""),
+        (503, vec![], ""),
+        (200, original(&["edit"]), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+
+    // Shown paused, or stopped at once: nobody watched it, and nothing is asked.
+    let mut paused = observe(&stream, 600.0, false);
+    paused["playing"] = false.into();
+    assert!(request(&mut client, paused)["error"].is_string());
+    assert!(request(&mut client, observe(&stream, 600.0, true))["error"].is_string());
+
+    // The server is away for the first sample. The shell may go on.
+    assert_eq!(
+        request(&mut client, observe(&stream, 600.0, false))["watching"],
+        true
+    );
+    assert_eq!(
+        request(&mut client, observe(&stream, 601.0, false))["saved"],
+        true
+    );
+    assert_eq!(
+        request(&mut client, observe(&stream, 3000.0, true))["saved"],
+        true
+    );
+    let kept: String = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    assert!(kept.contains("3000"), "{kept}");
+
+    let calls = calls.join().unwrap();
+    assert!(calls[3].line.contains("PlaybackInfo"));
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.line.starts_with("POST /Sessions"))
+    );
+}
+
+#[test]
+fn a_film_that_was_open_when_the_places_were_cleared_is_not_followed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows, ""),
+        (200, original(&["edit"]), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+    request(&mut client, observe(&stream, 600.0, false));
+    request(&mut client, json!({"action":"clearviewing"}));
+    let later = request(&mut client, observe(&stream, 700.0, false));
+    assert!(later["error"].is_string());
+    assert!(later["saved"].is_null());
+    // The core refuses it by itself. It did not ask a server that is gone by now.
+    assert!(later["watching"].is_null());
+    calls.join().unwrap();
+}
+
+#[test]
+fn a_song_of_a_saved_row_has_no_place_and_says_so_quietly() {
+    let dir = tempfile::tempdir().unwrap();
+    let row = json!({"Id":ID,"Name":"A Song","Type":"Audio","MediaSources":[
+        {"Id":"edit","Protocol":"File","SupportsDirectPlay":true,"Container":"mp3"}]});
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![(200, account(1), ""), (200, rows, "")]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+    assert_eq!(
+        request(&mut client, observe(&stream, 60.0, false)),
+        json!({})
+    );
+    calls.join().unwrap();
+}

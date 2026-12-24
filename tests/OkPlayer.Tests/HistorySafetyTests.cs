@@ -92,6 +92,80 @@ public sealed class HistorySafetyTests : IDisposable
     }
 
     [Fact]
+    public void AFileReadWhenTheViewerIsWellIntoTheFilm_KeepsItsPlaceUntilTheViewerHasComeThatFar()
+    {
+        Seed();
+        HistoryService h;
+        using (Lock())
+        {
+            h = New();
+            h.Opened(Film, byViewer: true);
+            h.Record(Film, 31, 6000);
+        }
+        h.Record(Film, 41, 6000); // reads the file
+        double place = h.Get(Film)!.Position;
+        Assert.Equal(3000, place);
+        Assert.False(ResumePlace.GoesToLate(place, 41, found: false)); // the picture does not jump away
+
+        if (ResumePlace.StaysInHistory(place, 41, found: false, resume: true))
+            h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        Assert.Equal(3000, New().Get(Film)!.Position); // the next start goes there
+
+        h.Record(Film, 3010, 6000);
+        Assert.Equal(3010, New().Get(Film)!.Position);
+    }
+
+    [Fact]
+    public void AKeptPlace_IsWhereTheNextStartGoes()
+    {
+        Seed();
+        var h = New();
+        Assert.Null(h.KeptPlace);
+        h.Opened(Film, byViewer: true);
+        Assert.Null(h.KeptPlace);
+        h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        Assert.Equal(3000, h.KeptPlace);
+
+        h.Record(Film, 3010, 6000); // from here on the next start goes to where the viewer is
+        Assert.Null(h.KeptPlace);
+    }
+
+    [Fact]
+    public void AKeptPlace_GoesWhenTheViewerIsInTheFinalStretch()
+    {
+        Seed();
+        var h = New();
+        h.Opened(Film, byViewer: true);
+        h.KeepPlace();
+        h.Record(Film, 0, 6000); // back at the start, which is not the end
+        Assert.Equal(3000, h.KeptPlace);
+
+        h.Record(Film, 0, 6000, atEnd: true);
+        Assert.Null(h.KeptPlace);
+        Assert.Equal((0, false), (New().Get(Film)!.Position, New().Get(Film)!.Finished));
+    }
+
+    [Fact]
+    public void AKeptPlace_StaysWhileTheFilmWaitsForTheMusic()
+    {
+        Seed();
+        var h = New();
+        h.Opened(Film, byViewer: true);
+        h.KeepPlace();
+        h.Record(Film, 51, 6000);
+        h.Opened(Other, byViewer: true); // the film is parked
+        Assert.Null(h.KeptPlace);
+        h.Record(Other, 20, 6000);
+        h.Opened(Film, byViewer: true, again: true); // and comes back
+        h.Record(Film, 61, 6000);
+
+        var saved = New();
+        Assert.Equal((3000, 20), (saved.Get(Film)!.Position, saved.Get(Other)!.Position));
+    }
+
+    [Fact]
     public void AnOldNameWithParentSteps_InAFileThatIsReadLate_IsStillTheSameFilm()
     {
         const string small = "https://www.youtube.com/watch?v=abcdefghijk", large = "https://www.youtube.com/watch?v=ABCDEFGHIJK";

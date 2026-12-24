@@ -3,6 +3,8 @@
 //! built from real widgets, so these run on the virtual display of
 //! scripts/smoke-linux-toast-behaviour.sh.
 
+mod resumed_queue;
+
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -205,6 +207,9 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
                     "Size":host.media.len()})
             })
             .collect();
+        if item.is_some_and(|item| item["Unplayable"] == true) {
+            sources.clear();
+        }
         if item.is_some_and(|item| item["LastEditionFirst"] == true) {
             sources.reverse();
         }
@@ -216,6 +221,10 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         items
             .into_iter()
             .filter(|item| query.contains(&id(item)))
+            .map(|mut item| {
+                item["MediaSources"] = json!([{"Id":"edit1","Protocol":"File","Container":"wav"}]);
+                item
+            })
             .collect()
     } else if route.ends_with("/Items") && query.contains("DateCreated") {
         let listed = |item: &Value| item["Unlisted"] != true;
@@ -252,6 +261,16 @@ impl Player {
         state: Rc<RefCell<PlayerState>>,
         library: Rc<LibrarySurface>,
     ) -> Self {
+        let player = Self::signed_out(folder, state, library);
+        player.sign_in(server);
+        player
+    }
+
+    fn signed_out(
+        folder: &Path,
+        state: Rc<RefCell<PlayerState>>,
+        library: Rc<LibrarySurface>,
+    ) -> Self {
         state.borrow_mut().library = Rc::downgrade(&library);
         *library.viewing_directory.borrow_mut() = Some(folder.to_owned());
         let toast = Rc::new(crate::StatusToast::new());
@@ -264,15 +283,13 @@ impl Player {
         }
         library.set_status_toast(toast);
         let played = Rc::new(Cell::new(0));
-        let player = Self {
+        Self {
             state,
             library,
             folder: folder.to_owned(),
             toasts,
             played,
-        };
-        player.sign_in(server);
-        player
+        }
     }
 
     fn sign_in(&self, server: &Server) {
@@ -308,6 +325,23 @@ impl Player {
         self.library.play_home_movie(id.to_owned(), 0.0);
         self.settle();
         self.stream()
+    }
+
+    /// Open the page of `id` and press the button there that ends in `label`.
+    fn press_on_page(&self, id: &str, label: &str) {
+        let home = self.on_home();
+        let place = home.iter().find(|(film, _)| film == id);
+        let place = place.map_or(0.0, |(_, at)| *at as f64);
+        let entry = json!({"id":id,"title":"A film"});
+        self.library.open_details(entry, id.to_owned(), place);
+        self.settle();
+        let page = self.library.details_box.upcast_ref();
+        let button = crate::tests::descendants_with_class(page, "okp-library-secondary-btn")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().is_some_and(|text| text.ends_with(label)));
+        button.expect(label).emit_clicked();
+        self.settle();
     }
 
     fn stream(&self) -> String {
@@ -465,7 +499,7 @@ fn a_library_film_comes_back_after_music_where_it_was_and_is_followed_again() {
         player.until("the film is back at its place", || {
             (position() - left).abs() < 1.0 && playback().paused
         });
-        assert_eq!(player.library.viewing.tracked(), Some(second.clone()));
+        assert_eq!(player.library.viewing.followed(), Some(second.clone()));
         assert_eq!(
             player.library.playing_item(&second).as_deref(),
             Some(FILM),
@@ -531,7 +565,7 @@ fn a_film_whose_server_is_away_stays_parked_for_another_try() {
         player.settle();
         assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
         assert_ne!(player.stream(), first);
-        assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+        assert_eq!(player.library.viewing.followed(), Some(player.stream()));
         assert_eq!(player.played.get(), 1, "the film is on screen");
         server.never_heard_of_playback();
     });
@@ -570,7 +604,7 @@ fn a_film_parked_under_an_expired_sign_in_comes_back_for_its_own_account_only() 
                 player.return_to_film();
                 player.settle();
                 assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
-                assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+                assert_eq!(player.library.viewing.followed(), Some(player.stream()));
             } else {
                 assert_eq!(player.lanes(), (MediaLane::Music, None));
             }
@@ -599,7 +633,7 @@ fn a_film_the_client_no_longer_lists_comes_back_in_the_same_edition() {
         player.return_to_film();
         player.settle();
         assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
-        assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+        assert_eq!(player.library.viewing.followed(), Some(player.stream()));
         let lines = server.host.lines.lock().unwrap().join("\n");
         assert!(
             lines.contains("edit1") && !lines.contains("edit2"),
@@ -775,6 +809,74 @@ fn a_film_goes_on_in_its_edition_when_the_server_lists_another_one_first() {
             lines.contains("edit1") && !lines.contains("edit2"),
             "{lines}"
         );
+        // Also when it is started over on its page.
+        server.host.lines.lock().unwrap().clear();
+        player.press_on_page(FILM, "Play from beginning");
+        let lines = server.host.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("edit1") && !lines.contains("edit2"),
+            "{lines}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_film_page_opens_the_chapter_or_the_beginning_and_not_the_kept_place() {
+    on_gtk_thread(|| {
+        let mut sea = film(FILM, "A Night at Sea");
+        sea["Chapters"] = json!([
+            {"Name":"Harbour","StartPositionTicks":0},
+            {"Name":"Storm","StartPositionTicks":(20.0 * TICKS) as u64}
+        ]);
+        let server = Server::start(vec![sea]);
+        let folder = tempfile::tempdir().unwrap();
+        for (button, from, private) in [
+            ("Play from beginning", 0.0, false),
+            ("Storm", 20.0, false),
+            ("Storm", 20.0, true),
+        ] {
+            Player::start(&server, folder.path()).leave_at(FILM, 60.0);
+            let player = Player::start(&server, folder.path());
+            player.continues(&[(FILM, 60)]);
+            let silent = [("ao".to_owned(), "null".to_owned())];
+            let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+            mpv.start_event_pump();
+            player.state.borrow_mut().mpv = Some(mpv);
+            if private {
+                crate::playback::set_private_session(&mut player.state.borrow_mut(), true);
+                player.poll();
+            }
+
+            player.press_on_page(FILM, button);
+            let position = || {
+                let state = player.state.borrow();
+                let mpv = state.mpv.as_ref().unwrap();
+                mpv.observed_playback_state().time_pos
+            };
+            player.until("the film opens", || position().is_some());
+            let first = position().unwrap();
+            player.until("the film plays", || position().is_some_and(|at| at > first));
+            let at = position().unwrap();
+            assert!(
+                (from..from + 15.0).contains(&at),
+                "{button}, private {private}: opened at {at}"
+            );
+
+            // The place kept afterwards is where the film was left, and none in private.
+            player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            player.poll();
+            player.open_local("other.mkv");
+            player.poll();
+            let kept = Player::start(&server, folder.path()).on_home();
+            let kept = kept.first().map_or(0.0, |(_, at)| *at as f64);
+            let left = if private { 60.0 } else { from };
+            assert!(
+                (left..left + 30.0).contains(&kept),
+                "{button}, private {private}: kept {kept}"
+            );
+        }
+        server.never_heard_of_playback();
     });
 }
 

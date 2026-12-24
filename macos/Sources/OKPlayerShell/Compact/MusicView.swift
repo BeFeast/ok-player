@@ -196,7 +196,7 @@ final class MusicView: NSView {
         seek.progress = transport.progress
         seek.buffered = transport.buffered
         seek.ticks = transport.chapterTicks
-        seek.setAccessibilityValue(NSNumber(value: transport.progress))
+        seek.showAccessibilityPosition(transport)
         volume.volume = transport.volume
         volume.setAccessibilityValue(transport.volume.readout)
         previous.isEnabled = canStep

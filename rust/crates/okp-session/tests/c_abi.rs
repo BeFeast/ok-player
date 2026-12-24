@@ -388,7 +388,10 @@ fn a_shell_hands_its_jellyfin_client_to_a_session_that_already_restored_the_queu
                 if snapshot.status == Status::Paused && snapshot.time_pos.is_some()
         )
     }));
-    assert_eq!(row_titles(session)[1], "Jellyfin item unavailable");
+    assert_eq!(
+        row_titles(session)[1],
+        "Jellyfin title: needs its sign-in and server"
+    );
     let (client, _) = signed_in(&server, &viewing);
     unsafe {
         okp_session_set_jellyfin(ptr::null(), client);

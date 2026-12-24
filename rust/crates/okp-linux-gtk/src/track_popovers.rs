@@ -879,7 +879,7 @@ pub(crate) fn dispatch_player_command_action(
         }
         Id::OpenUrl => {
             popover.popdown();
-            open_url_dialog(parent, Rc::clone(state), Rc::clone(status_toast));
+            open_url_dialog(parent, Rc::clone(state));
         }
         Id::OpenFolder => {
             popover.popdown();

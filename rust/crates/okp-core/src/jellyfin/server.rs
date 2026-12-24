@@ -22,6 +22,7 @@ const MAX_PREVIEW_BODY: u64 = 4 * 1024 * 1024;
 #[derive(Debug)]
 pub(super) enum Failure {
     InvalidRequest,
+    OtherProfile,
     InvalidServer,
     SavedServerChanged,
     Unavailable,
@@ -48,6 +49,9 @@ impl Failure {
     pub(super) fn message(&self) -> &'static str {
         match self {
             Self::InvalidRequest => "Check the Jellyfin request and try again.",
+            Self::OtherProfile => {
+                "A title in the queue is from another Jellyfin account or other library settings. Switch back or remove it, then save again."
+            }
             Self::SavedServerChanged => {
                 "The server identity changed. Check the address and sign in again."
             }

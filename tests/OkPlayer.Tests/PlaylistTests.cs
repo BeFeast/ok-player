@@ -143,6 +143,33 @@ public class PlaylistTests
     }
 
     [Fact]
+    public void AutoAdvance_GoesOverWhatCannotOpen_AndEndsWhenNothingElseCan()
+    {
+        Playlist At(string current, RepeatMode repeat) => new(["a", "x", "y", "b"], current, sort: false) { Repeat = repeat };
+        bool Gone(string item) => item is "x" or "y";
+
+        Assert.Equal("b", At("a", RepeatMode.Off).AutoAdvanceOver(Gone));
+        Assert.Equal("x", At("a", RepeatMode.Off).PeekNext); // the viewer may still ask for it
+        Assert.Null(At("b", RepeatMode.Off).AutoAdvanceOver(Gone));
+        Assert.Null(At("a", RepeatMode.Off).AutoAdvanceOver(_ => true));
+        Assert.Equal("a", At("b", RepeatMode.All).AutoAdvanceOver(Gone));
+        Assert.Equal("a", At("a", RepeatMode.All).AutoAdvanceOver(_ => true));
+        Assert.Equal("x", At("x", RepeatMode.One).AutoAdvanceOver(Gone));
+    }
+
+    [Fact]
+    public void AutoAdvance_KeepsTheShuffledOrder_WhenItGoesOverSomething()
+    {
+        string[] items = [.. Enumerable.Range(0, 40).Select(i => $"{i}")];
+        int[] order = [.. Enumerable.Range(0, 40).Reverse()];
+        var p = Playlist.Restore(items, 39, order, RepeatMode.Off);
+        string next = p.AutoAdvanceOver(item => item is "38" or "37")!;
+        Assert.Equal("36", next);
+        Assert.True(p.SetCurrent(next));
+        Assert.Equal(order, p.ShuffledOrder); // else what has played would play again
+    }
+
+    [Fact]
     public void Shuffle_VisitsEveryFileOnce_StartingFromCurrent()
     {
         var p = new Playlist(Folder, @"C:\v\ep2.mkv") { Repeat = RepeatMode.All, Shuffle = true };

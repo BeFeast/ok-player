@@ -87,11 +87,12 @@ extension VerifyRun {
         if options.scenarioID != "queue-single" {
             if queueNames != episodes || queuePanel.headingLabel.stringValue != "FROM THIS FOLDER · 3" ||
                 queuePanel.tableView.numberOfRows != 3 || queuePanel.list.rows.map(\.state) != [.current, .next, .upcoming] ||
-                queuePanel.nowPlayingTitle.stringValue != episodes[0] || queuePanel.nowPlayingCard.isHidden {
+                !queuePanel.nowPlayingCard.isHidden {
                 failures.append("queue_show:projection")
             }
         } else if queuePanel.emptyLabel.isHidden || queuePanel.emptyLabel.stringValue != "Just this file" ||
                     queuePanel.addFilesButton.isHidden || queuePanel.tableView.numberOfRows != 0 ||
+                    queuePanel.nowPlayingCard.isHidden ||
                     queuePanel.list.nowPlaying?.source != snapshot.source {
             failures.append("queue_single:empty")
         }

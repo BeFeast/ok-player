@@ -35,6 +35,7 @@ public sealed partial class JellyfinService(
 
     private volatile Session? _session;
     private bool _ready;
+    private Task<bool>? _restoring;
 
     /// <summary>The account or its libraries changed: everything listed before is void.</summary>
     public event Action? Changed;
@@ -85,10 +86,28 @@ public sealed partial class JellyfinService(
             await RememberAsync(session, remember);
     }
 
-    /// <summary>Use the saved sign-in. False when there is none, or in a private session.</summary>
+    /// <summary>Use the saved sign-in. False when there is none, or in a private session. Whoever asks while it is on its
+    /// way gets the same outcome.</summary>
     public async Task<bool> RestoreAsync()
     {
-        if (isPrivate() || _session is not null)
+        if (isPrivate())
+            return false;
+        if (_restoring is { } running)
+            return await running;
+        var restoring = _restoring = RestoreSavedAsync();
+        try
+        {
+            return await restoring;
+        }
+        finally
+        {
+            _restoring = null;
+        }
+    }
+
+    private async Task<bool> RestoreSavedAsync()
+    {
+        if (_session is not null)
             return false;
         if (await Task.Run(store.Load) is not { } saved || isPrivate() || _session is not null)
             return false;
@@ -144,12 +163,14 @@ public sealed partial class JellyfinService(
 
     /// <summary>One page of a folder. An offset other than 0 has to be the one the page before gave.</summary>
     /// <param name="root">The library the folder was reached through.</param>
-    public async Task<(IReadOnlyList<JellyfinEntry> Entries, long? Next)> ChildrenAsync(string root, string parent, long offset)
+    /// <param name="music">The albums of a Music library, or the songs of one of them.</param>
+    public async Task<(IReadOnlyList<JellyfinEntry> Entries, long? Next)> ChildrenAsync(
+        string root, string parent, long offset, bool music = false)
     {
         try
         {
             var page = await AskAsync(
-                JellyfinRequests.Children(root, parent, offset), JellyfinContract.Default.JellyfinChildrenReply);
+                JellyfinRequests.Children(root, parent, offset, music), JellyfinContract.Default.JellyfinChildrenReply);
             return (page.Entries, page.NextOffset);
         }
         catch (JellyfinException e) when (e.Kind == JellyfinFailureKind.AccessDenied)
@@ -160,6 +181,8 @@ public sealed partial class JellyfinService(
                 await ApplyPolicyAsync(Current());
             else
                 _policyDue = true;
+            _viewing?.PlaylistStreams.Clear(); // these are withdrawn as well
+            _viewing?.SongStreams.Clear();
             throw;
         }
     }
@@ -258,7 +281,7 @@ public sealed partial class JellyfinService(
             while (session.Private != isPrivate()); // switched while the server was answering
             Libraries = reply.Libraries;
             _viewing = new Viewing(reply.Viewing, reply.Viewing && reply.Writable, reply.Sync, reply.RevokePending,
-                reply.PlaylistProfile, []);
+                reply.PlaylistProfile, [], [], session.Private);
             _ready = true;
         }
         catch (JellyfinException e) when (_session == session && _ready)

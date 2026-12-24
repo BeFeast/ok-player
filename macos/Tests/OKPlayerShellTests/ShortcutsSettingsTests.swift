@@ -133,4 +133,40 @@ final class ShortcutsSettingsTests: XCTestCase {
         XCTAssertEqual(playPause.keyEquivalent, "r")
         XCTAssertEqual(playPause.keyEquivalentModifierMask, .command)
     }
+
+    @MainActor
+    func testResetAllAsksBeforeItChangesAnyShortcut() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400), styleMask: [.titled],
+                              backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let pane = ShortcutsSettingsPane(rows: [])
+        window.contentView = pane
+        var edits: [ShortcutEdit] = []
+        pane.onEdit = { edits.append($0) }
+        var questions: [NSAlert] = []
+        var answer: ((NSApplication.ModalResponse) -> Void)?
+        pane.answerReset = { alert, done in
+            questions.append(alert)
+            answer = done
+        }
+
+        pane.resetAllButton.performClick(nil)
+        XCTAssertEqual(edits, [])
+        let question = try XCTUnwrap(questions.first)
+        XCTAssertEqual(question.messageText, "Reset all shortcuts?")
+        XCTAssertEqual(question.informativeText, "Every shortcut goes back to its default.")
+        XCTAssertEqual(question.buttons.map(\.title), ["Cancel", "Reset All"])
+        XCTAssertTrue(question.buttons[1].hasDestructiveAction)
+        pane.resetAllButton.performClick(nil)
+        XCTAssertEqual(questions.count, 1, "asked once at a time")
+        try XCTUnwrap(answer)(.alertFirstButtonReturn)
+        XCTAssertEqual(edits, [], "Cancel keeps every shortcut")
+
+        pane.resetAllButton.performClick(nil)
+        XCTAssertEqual(questions.count, 2)
+        try XCTUnwrap(answer)(.alertSecondButtonReturn)
+        XCTAssertEqual(edits, [.resetAll])
+    }
 }

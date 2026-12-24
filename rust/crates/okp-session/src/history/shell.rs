@@ -164,8 +164,15 @@ impl ShellHistory {
         queue: ResumeQueue,
         jellyfin_rows: Vec<String>,
     ) {
-        self.history.defer_restored_open();
+        self.restored_item_loads();
         playlist.restored(queue, jellyfin_rows, &self.history);
+    }
+
+    /// The current item of a restored queue was loaded paused only now, when its
+    /// account was there. It counts as opened once it plays, as in
+    /// [`ShellHistory::restored`].
+    pub fn restored_item_loads(&mut self) {
+        self.history.defer_restored_open();
     }
 
     /// Whether the open media came back with the queue of the last start and

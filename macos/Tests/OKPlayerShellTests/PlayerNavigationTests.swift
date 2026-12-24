@@ -48,4 +48,19 @@ final class PlayerNavigationTests: XCTestCase {
         window.clear()
         XCTAssertEqual(window.section, .home)
     }
+
+    /// Closing the window quits the app, but Settings stops the quit to ask about an
+    /// unsaved edit: the window would go away under the question.
+    func testTheWindowOfAFinderFileStaysAtTheEndWhileSettingsHoldsAnUnsavedEdit() {
+        let window = PlayerNavigation()
+        window.opening()
+        XCTAssertFalse(window.closesWindowAtEnd(unsavedEdit: false), "opened from the player's own pages")
+        window.ended()
+        window.finderLaunchPending = true
+        window.opening()
+        XCTAssertTrue(window.closesWindowAtEnd(unsavedEdit: false))
+        XCTAssertFalse(window.closesWindowAtEnd(unsavedEdit: true))
+        window.browse(.library)
+        XCTAssertFalse(window.closesWindowAtEnd(unsavedEdit: false), "the viewer is on another page")
+    }
 }

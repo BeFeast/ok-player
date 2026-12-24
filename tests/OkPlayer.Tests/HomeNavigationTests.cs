@@ -124,6 +124,14 @@ public class HomeNavigationTests
     }
 
     [Fact]
+    public void EveryBarThatLeadsBack_HasRoomBelowThePage()
+    {
+        double[] insets = [.. Enumerable.Range(0, 4).Select(HomeNavigation.InsetFor)];
+        Assert.Equal(0, insets[0]);
+        Assert.All(insets.Skip(1).Zip(insets), pair => Assert.True(pair.First >= pair.Second + 50)); // the height of a bar
+    }
+
+    [Fact]
     public void ClosedOrFailedMedia_TakesTheWayBackAlong()
     {
         Play();

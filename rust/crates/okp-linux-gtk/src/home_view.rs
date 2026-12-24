@@ -1939,9 +1939,8 @@ pub(crate) fn start_page(
     {
         let parent = parent.clone();
         let state = Rc::clone(&state);
-        let status_toast = Rc::clone(&status_toast);
         open_link.connect_clicked(move |_| {
-            open_url_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast));
+            open_url_dialog(&parent, Rc::clone(&state));
         });
     }
     buttons.append(&open_link);

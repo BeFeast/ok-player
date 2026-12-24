@@ -165,38 +165,71 @@ pub(crate) fn open_move_to_trash_dialog(
 
     dialog.connect_response(move |dialog, response| {
         if response == gtk::ResponseType::Accept {
-            apply_confirmed_trash(&surface, &state, &status_toast, &source, &GioNativeTrash);
+            glib::spawn_future_local(apply_confirmed_trash(
+                surface.clone(),
+                Rc::clone(&state),
+                Rc::clone(&status_toast),
+                source.clone(),
+            ));
         }
         dialog.close();
     });
     dialog.present();
 }
 
-fn apply_confirmed_trash(
-    surface: &EmptySurface,
-    state: &Rc<RefCell<PlayerState>>,
-    status_toast: &Rc<StatusToast>,
+/// Move `source` to the Trash and drop its poster and its place in a saved queue. `look` names
+/// the posters while the file is still there. The file may be on a volume that does not answer,
+/// so a thread asks for it and the window does not wait.
+async fn trash_history_source(
+    state: &RefCell<PlayerState>,
     source: &PlaylistItem,
+    look: impl FnOnce(&Path) -> Vec<String> + Send + 'static,
     trash: &impl NativeTrash,
-) {
-    let result = {
-        let mut state = state.borrow_mut();
-        let current = current_history_source(&state);
-        move_history_source_to_trash(&mut state.history, source, current.as_ref(), true, trash)
+) -> TrashHistoryResult {
+    let PlaylistItem::Local(path) = source else {
+        return TrashHistoryResult::NotLocal;
     };
+    // Confirmed again while its volume wakes up: the first one says how it ended.
+    if !state.borrow_mut().trashing.insert(path.clone()) {
+        return TrashHistoryResult::Cancelled;
+    }
+    let asked = path.clone();
+    // Without names the poster stays until History is cleared, as for a file already gone.
+    let posters = gtk::gio::spawn_blocking(move || look(&asked))
+        .await
+        .unwrap_or_default();
+
+    let mut state = state.borrow_mut();
+    state.trashing.remove(path);
+    let current = current_history_source(&state);
+    let result =
+        move_history_source_to_trash(&mut state.history, source, current.as_ref(), true, trash);
     if matches!(
         result,
         TrashHistoryResult::Moved { .. } | TrashHistoryResult::MovedButHistorySaveFailed { .. }
     ) {
-        crate::queue_resume::forget_source(&mut state.borrow_mut(), source);
+        if let Some(cache_dir) = url_posters(&mut state).cache_dir() {
+            crate::thumbnails::forget_posters(cache_dir, &posters);
+        }
+        crate::queue_resume::forget_source(&mut state, source);
     }
+    result
+}
 
+async fn apply_confirmed_trash(
+    surface: EmptySurface,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+    source: PlaylistItem,
+) {
+    let look = crate::thumbnails::local_poster_keys;
+    let result = trash_history_source(&state, &source, look, &GioNativeTrash).await;
     match result {
         TrashHistoryResult::Moved {
             unload_current,
             history_removed,
         } => {
-            reconcile_player_after_trash(state, source, unload_current);
+            reconcile_player_after_trash(&state, &source, unload_current);
             // A removed entry comes back as the history's `changed` event; a file that left
             // for the Trash without one is shown missing on the next rebuild.
             surface.mark_stale();
@@ -206,7 +239,7 @@ fn apply_confirmed_trash(
             unload_current,
             error,
         } => {
-            reconcile_player_after_trash(state, source, unload_current);
+            reconcile_player_after_trash(&state, &source, unload_current);
             surface.mark_stale();
             eprintln!("File moved to Trash, but History persistence failed: {error}");
             status_toast.show("Moved to Trash, but could not save History");
@@ -488,6 +521,155 @@ mod tests {
         clear_history_state(&mut state).unwrap();
         assert!(!url_poster.exists() && !other.exists());
         assert!(foreign.is_file());
+    }
+
+    /// Takes the file out of its folder, as the desktop's Trash does.
+    struct FolderTrash(PathBuf);
+
+    impl NativeTrash for FolderTrash {
+        fn move_to_trash(&self, path: &Path) -> Result<(), String> {
+            let name = path.file_name().expect("a file");
+            fs::rename(path, self.0.join(name)).map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn a_film_moved_to_the_trash_takes_its_poster_along_and_the_window_does_not_wait() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let [posters, trash] =
+            [okp_core::url_poster::URL_POSTER_DIR, "trash"].map(|name| root.path().join(name));
+        fs::create_dir(&posters).unwrap();
+        fs::create_dir(&trash).unwrap();
+        let film = root.path().join("film.mkv");
+        fs::write(&film, b"fixture").unwrap();
+        let local = PlaylistItem::Local(film.clone());
+        let modified = fs::metadata(&film).unwrap().modified().unwrap();
+        let modified = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let key = okp_core::poster_frame::poster_cache_key(
+            &local.history_key(),
+            7,
+            modified.as_secs(),
+            modified.subsec_nanos(),
+        );
+        let own =
+            [format!("{key}.p1600.jpg"), format!("{key}.none")].map(|name| posters.join(name));
+        let other = posters.join("0123456789abcdef.p1600.jpg");
+        for file in own.iter().chain([&other]) {
+            fs::write(file, b"fixture").unwrap();
+        }
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: seeded_store(root.path().join("history.json"), &local),
+            url_posters: Some(okp_session::url_poster::SessionUrlPosters::new(Some(
+                root.path().to_owned(),
+            ))),
+            ..PlayerState::default()
+        }));
+        let context = glib::MainContext::new();
+
+        // A file that stays keeps its poster.
+        let refuses = FakeTrash {
+            calls: &Cell::new(0),
+            result: Err("trash unavailable"),
+        };
+        let look = crate::thumbnails::local_poster_keys;
+        let kept = context.block_on(trash_history_source(&state, &local, look, &refuses));
+        assert_eq!(
+            kept,
+            TrashHistoryResult::TrashFailed("trash unavailable".to_owned())
+        );
+        assert!(own.iter().all(|file| file.is_file()));
+
+        let (answer, answered) = mpsc::channel::<()>();
+        let look = move |path: &Path| {
+            let _ = answered.recv_timeout(Duration::from_secs(5));
+            crate::thumbnails::local_poster_keys(path)
+        };
+        let result = Rc::new(RefCell::new(None));
+        {
+            let (state, result) = (Rc::clone(&state), Rc::clone(&result));
+            context.spawn_local(async move {
+                let moved = trash_history_source(&state, &local, look, &FolderTrash(trash)).await;
+                *result.borrow_mut() = Some(moved);
+            });
+        }
+        while context.iteration(false) {}
+        assert!(
+            result.borrow().is_none() && film.is_file(),
+            "the volume has not answered yet"
+        );
+
+        answer.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while result.borrow().is_none() {
+            assert!(Instant::now() < deadline, "the film was never moved");
+            context.iteration(false);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            result.take(),
+            Some(TrashHistoryResult::Moved {
+                unload_current: false,
+                history_removed: true,
+            })
+        );
+        assert!(!film.exists());
+        assert!(own.iter().all(|file| !file.exists()), "a poster stayed");
+        assert!(other.is_file());
+    }
+
+    #[test]
+    fn a_file_on_its_way_to_the_trash_is_not_sent_there_again() {
+        let root = tempfile::tempdir().expect("temporary history directory");
+        let trash = root.path().join("trash");
+        fs::create_dir(&trash).unwrap();
+        let film = root.path().join("film.mkv");
+        fs::write(&film, b"fixture").unwrap();
+        let local = PlaylistItem::Local(film.clone());
+        let state = Rc::new(RefCell::new(PlayerState {
+            history: seeded_store(root.path().join("history.json"), &local),
+            ..PlayerState::default()
+        }));
+        let context = glib::MainContext::new();
+
+        // Confirmed twice while the volume wakes up.
+        let results = Rc::new(RefCell::new(Vec::new()));
+        let mut volume = Vec::new();
+        for _ in 0..2 {
+            let (answer, answered) = mpsc::channel::<()>();
+            volume.push(answer);
+            let look = move |_: &Path| {
+                let _ = answered.recv_timeout(Duration::from_secs(5));
+                Vec::new()
+            };
+            let (state, results) = (Rc::clone(&state), Rc::clone(&results));
+            let (local, trash) = (local.clone(), FolderTrash(trash.clone()));
+            context.spawn_local(async move {
+                let result = trash_history_source(&state, &local, look, &trash).await;
+                results.borrow_mut().push(result);
+            });
+        }
+        while context.iteration(false) {}
+        assert!(film.is_file(), "the volume has not answered yet");
+
+        drop(volume);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while results.borrow().len() < 2 {
+            assert!(Instant::now() < deadline, "the film was never moved");
+            context.iteration(false);
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Only the move itself is told: the second one has nothing to report.
+        assert_eq!(
+            results.take(),
+            [
+                TrashHistoryResult::Cancelled,
+                TrashHistoryResult::Moved {
+                    unload_current: false,
+                    history_removed: true,
+                }
+            ]
+        );
+        assert!(!film.exists());
     }
 
     #[test]

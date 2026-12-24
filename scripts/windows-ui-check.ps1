@@ -683,8 +683,8 @@ foreach ($program in 'OkPlayer.exe', 'yt-dlp.exe', 'deno.exe', 'ffmpeg.exe') {
   New-NetFirewallRule -DisplayName "OK Player UI check, $program" -Direction Outbound -Program (Join-Path (Split-Path $App) $program) -Action Block | Out-Null
 }
 New-Media
-$FilmMenu = 'Resume', 'Play from start', 'Show in History', 'Remove from history'
-$OnlineMenu = 'Resume', 'Play from start', 'Save Video…', 'Show in History', 'Remove from history'
+$FilmMenu = 'Resume', 'Play from start', 'Play Next', 'Show in History', 'Remove from history'
+$OnlineMenu = 'Resume', 'Play from start', 'Play Next', 'Save Video…', 'Show in History', 'Remove from history'
 
 Scenario 'first-run' {
   New-Profile -NoHistory

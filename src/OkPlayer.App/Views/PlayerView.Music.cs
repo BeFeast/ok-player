@@ -69,7 +69,7 @@ public sealed partial class PlayerView
     /// there.</summary>
     private async void PlayMusic(MusicQueue queue)
     {
-        _queueResume.Cancel();
+        _queueReturn.Choosing();
         int chosen = Choose(), switches = _queueResume.PrivateSwitches; // the latest choice wins
         bool there = await Task.Run(() => File.Exists(queue.First)); // a drive or server that is away takes its time
         if (_viewUnloaded || chosen != _opens.Choice)
