@@ -14,6 +14,10 @@ const OTHER: &str = "http://127.0.0.1:9/other.mp4";
 /// Twenty seconds, two chapters, and a storyboard with a cell for every two seconds.
 const PAGE_REPLY: &str = r#"{"title":"Fixture YouTube","duration":20,"is_live":false,"chapters":[{"start_time":0,"title":"Intro"},{"start_time":12,"title":"Main"}],"requested_formats":[{"url":"http://127.0.0.1:9001/video.mp4","vcodec":"avc1","acodec":"none"},{"url":"http://127.0.0.1:9001/audio.m4a","vcodec":"none","acodec":"mp4a"}],"formats":[{"format_id":"sb0","protocol":"mhtml","width":160,"height":90,"columns":5,"rows":5,"fps":0.5,"fragments":[{"url":"https://i.ytimg.com/sb/fixture0001/storyboard3_L2/M0.jpg?sigh=x"}]}]}"#;
 
+/// The same video from a page that names no chapters and no storyboard, as a direct
+/// stream does at its start.
+const BARE_REPLY: &str = r#"{"title":"Fixture YouTube","duration":20,"is_live":false,"requested_formats":[{"url":"http://127.0.0.1:9001/video.mp4","vcodec":"avc1","acodec":"none"},{"url":"http://127.0.0.1:9001/audio.m4a","vcodec":"none","acodec":"mp4a"}]}"#;
+
 type Decoded = Arc<Mutex<Vec<f64>>>;
 
 fn session_in(root: &TestDir) -> (Session, Arc<FakeState>, Decoded) {
@@ -38,9 +42,9 @@ fn session_in(root: &TestDir) -> (Session, Arc<FakeState>, Decoded) {
     (session, handle, decoded)
 }
 
-fn use_fake_extractor(session: &Session, root: &TestDir) {
+fn use_fake_extractor(session: &Session, root: &TestDir, reply: &str) {
     let path = root.path().join("fake-yt-dlp");
-    okp_test_fixtures::write_executable(&path, format!("#!/bin/sh\nprintf '%s' '{PAGE_REPLY}'\n"));
+    okp_test_fixtures::write_executable(&path, format!("#!/bin/sh\nprintf '%s' '{reply}'\n"));
     assert_eq!(
         session.dispatch(&Command::ConfigureUrlResolver {
             mode: UrlResolverMode::Executable,
@@ -52,12 +56,12 @@ fn use_fake_extractor(session: &Session, root: &TestDir) {
 }
 
 /// A copy of `url` in the middle of its download: ten of its twenty seconds are on disk.
-struct Copy {
+struct HalfCopy {
     growing: PathBuf,
     video: Vec<u8>,
 }
 
-fn half_a_copy(session: &Session, url: &str) -> Copy {
+fn half_a_copy(session: &Session, url: &str) -> HalfCopy {
     let (video, first_fragment) = crate::replay_cache::partial_fixtures::fragmented_video_of(4);
     let mut state = lock(&session.shared.state);
     let selector = state.url_resolver.replay_format_for(url);
@@ -67,13 +71,24 @@ fn half_a_copy(session: &Session, url: &str) -> Copy {
     fs::write(directory.join("media.f251.webm"), b"finished audio").unwrap();
     let growing = directory.join("media.f401.mp4.part");
     fs::write(&growing, &video[..first_fragment + 2500]).unwrap();
-    Copy { growing, video }
+    HalfCopy { growing, video }
 }
 
 /// The page of `url` was read earlier in this run.
 fn page_was_read(session: &Session, url: &str) {
     let page = parse_yt_dlp_json(PAGE_REPLY, url).unwrap();
     lock(&session.shared.state).page_details.record(url, &page);
+}
+
+/// The full reply of the page arrives while its stream plays.
+fn page_reply_arrives(session: &Session, handle: &FakeState, url: &str) {
+    let page = parse_yt_dlp_json(PAGE_REPLY, url).unwrap();
+    let applied = lock(&handle.applied_chapters).len();
+    lock(&session.shared.state)
+        .url_resolver
+        .set_guest_metadata(page);
+    handle.publish(|_| {}, vec![]);
+    assert!(wait_for(|| lock(&handle.applied_chapters).len() > applied));
 }
 
 fn open(session: &Session, url: &str) {
@@ -107,7 +122,7 @@ fn load(session: &Session, handle: &FakeState, position: f64) {
     }));
 }
 
-fn play_copy(session: &Session, handle: &FakeState, url: &str) -> Copy {
+fn play_copy(session: &Session, handle: &FakeState, url: &str) -> HalfCopy {
     let copy = half_a_copy(session, url);
     let before = lock(&handle.partial_loads).len();
     open(session, url);
@@ -133,7 +148,7 @@ fn unload(session: &Session, handle: &FakeState) {
     assert!(wait_for(|| session.snapshot().time_pos.is_none()));
 }
 
-fn end_file(handle: &FakeState, copy: &Copy, reason: EndFileReason) {
+fn end_file(handle: &FakeState, copy: &HalfCopy, reason: EndFileReason) {
     let entry = handle.loads.load(Ordering::SeqCst);
     handle.publish_for_loads(
         |_| {},
@@ -150,7 +165,7 @@ fn end_file(handle: &FakeState, copy: &Copy, reason: EndFileReason) {
 }
 
 /// The copy runs out at its tenth second, and its page is opened again.
-fn run_out(session: &Session, handle: &FakeState, copy: &Copy) {
+fn run_out(session: &Session, handle: &FakeState, copy: &HalfCopy) {
     handle.publish(|obs| obs.playback.time_pos = Some(10.0), vec![]);
     assert!(wait_for(|| session.snapshot().time_pos == Some(10.0)));
     unload(session, handle);
@@ -193,14 +208,14 @@ fn announced(events: &[Event]) -> Vec<usize> {
 fn a_video_opened_again_shows_the_chapters_and_frames_its_page_had() {
     let root = TestDir::new();
     let (session, handle, _) = session_in(&root);
-    use_fake_extractor(&session, &root);
+    use_fake_extractor(&session, &root, PAGE_REPLY);
     open(&session, PAGE);
     assert!(wait_for(|| lock(&handle.resolved_opens).len() == 1));
     load(&session, &handle, 1.0);
 
     // Another video in between has none of them, also from disk.
     let _other = play_copy(&session, &handle, OTHER);
-    assert_eq!(chapters(&session), []);
+    assert!(chapters(&session).is_empty());
     assert_eq!(hover(&session).capability, PreviewCapability::TimeOnly);
     assert!(!lock(&session.shared.state).chapter_frames.has_plan());
     assert!(lock(&handle.applied_chapters).is_empty());
@@ -223,10 +238,22 @@ fn a_video_opened_again_shows_the_chapters_and_frames_its_page_had() {
 }
 
 #[test]
+fn a_page_reply_that_came_during_playback_counts_as_read() {
+    let root = TestDir::new();
+    let (session, handle, _) = session_in(&root);
+    open(&session, DIRECT);
+    load(&session, &handle, 1.0);
+    page_reply_arrives(&session, &handle, DIRECT);
+    let _copy = play_copy(&session, &handle, DIRECT);
+    assert_eq!(chapters(&session), page_chapters());
+    assert!(wait_for(|| hover(&session).thumbnail_ready));
+}
+
+#[test]
 fn chapters_and_frames_stay_while_a_partial_copy_goes_on_from_the_network() {
     let root = TestDir::new();
     let (session, handle, decoded) = session_in(&root);
-    use_fake_extractor(&session, &root);
+    use_fake_extractor(&session, &root, BARE_REPLY);
     page_was_read(&session, PAGE);
     let copy = play_copy(&session, &handle, PAGE);
     assert!(wait_for(|| hover(&session).thumbnail_ready));
@@ -236,12 +263,10 @@ fn chapters_and_frames_stay_while_a_partial_copy_goes_on_from_the_network() {
     run_out(&session, &handle, &copy);
     assert_eq!(chapters(&session), page_chapters(), "while it opens");
     assert!(wait_for(|| lock(&handle.resolved_opens).len() == 1));
-    // A stream that names no chapters, as a direct one does at its start.
     load(&session, &handle, 10.0);
     assert_eq!(chapters(&session), page_chapters());
-    assert_eq!(
-        announced(&session.drain_events()),
-        [] as [usize; 0],
+    assert!(
+        announced(&session.drain_events()).is_empty(),
         "the list never changed on the way"
     );
     let after = hover(&session);
@@ -254,7 +279,7 @@ fn chapters_and_frames_stay_while_a_partial_copy_goes_on_from_the_network() {
 fn chapter_images_already_shown_stay_when_the_page_is_read_again() {
     let root = TestDir::new();
     let (session, handle, _) = session_in(&root);
-    use_fake_extractor(&session, &root);
+    use_fake_extractor(&session, &root, PAGE_REPLY);
     page_was_read(&session, PAGE);
     let copy = play_copy(&session, &handle, PAGE);
     let image = okp_core::youtube_storyboard::ChapterFrame {
@@ -268,8 +293,10 @@ fn chapter_images_already_shown_stay_when_the_page_is_read_again() {
     assert!(wait_for(|| lock(&handle.resolved_opens).len() == 1));
     load(&session, &handle, 10.0);
     // As if a finished copy were there, so the query starts no request.
-    let shown = lock(&session.shared.state).chapter_frames.images(true);
-    assert_eq!(shown, [image]);
+    let shown = || lock(&session.shared.state).chapter_frames.images(true);
+    assert_eq!(shown(), [image.clone()]);
+    page_reply_arrives(&session, &handle, PAGE);
+    assert_eq!(shown(), [image]);
 }
 
 #[test]
@@ -285,7 +312,7 @@ fn chapters_stay_when_a_partial_copy_goes_on_from_disk() {
     assert_eq!(lock(&handle.partial_loads).len(), 2);
     load(&session, &handle, 10.0);
     assert_eq!(chapters(&session), page_chapters());
-    assert_eq!(announced(&session.drain_events()), [] as [usize; 0]);
+    assert!(announced(&session.drain_events()).is_empty());
 }
 
 #[test]
@@ -296,17 +323,21 @@ fn chapters_of_a_continued_page_end_with_the_next_open() {
     let copy = play_copy(&session, &handle, DIRECT);
     run_out(&session, &handle, &copy);
     open(&session, OTHER);
-    assert_eq!(chapters(&session), []);
+    assert!(chapters(&session).is_empty());
     load(&session, &handle, 1.0);
-    assert_eq!(chapters(&session), []);
+    assert!(chapters(&session).is_empty());
     // The viewer opens the first page again, now from the network: as it always was.
-    lock(&session.shared.state)
-        .replay_cache
-        .mark_rejected(DIRECT, None);
+    {
+        let mut state = lock(&session.shared.state);
+        let selector = state.url_resolver.replay_format_for(DIRECT);
+        state
+            .replay_cache
+            .mark_rejected(DIRECT, selector.as_deref());
+    }
     open(&session, DIRECT);
     load(&session, &handle, 1.0);
     assert_eq!(lock(&handle.partial_loads).len(), 1);
-    assert_eq!(chapters(&session), []);
+    assert!(chapters(&session).is_empty());
 }
 
 #[test]
@@ -314,10 +345,10 @@ fn a_partial_copy_whose_page_was_not_read_in_this_run_plays_without_chapters() {
     let root = TestDir::new();
     let (session, handle, _) = session_in(&root);
     let copy = play_copy(&session, &handle, DIRECT);
-    assert_eq!(chapters(&session), []);
+    assert!(chapters(&session).is_empty());
     run_out(&session, &handle, &copy);
     load(&session, &handle, 10.0);
-    assert_eq!(chapters(&session), []);
+    assert!(chapters(&session).is_empty());
     assert!(lock(&handle.applied_chapters).is_empty());
 }
 
@@ -325,7 +356,7 @@ fn a_partial_copy_whose_page_was_not_read_in_this_run_plays_without_chapters() {
 fn a_private_session_keeps_nothing_of_the_pages_it_reads() {
     let root = TestDir::new();
     let (session, handle, _) = session_in(&root);
-    use_fake_extractor(&session, &root);
+    use_fake_extractor(&session, &root, PAGE_REPLY);
     let private = |enabled| {
         session.dispatch(&Command::History {
             action: HistoryAction::SetPrivate { enabled },
