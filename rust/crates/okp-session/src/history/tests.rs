@@ -1121,6 +1121,46 @@ fn a_remembered_track_the_file_lacks_is_left_to_the_engine() {
 }
 
 #[test]
+fn what_the_viewer_forgets_before_the_file_loads_is_not_applied() {
+    let source = MediaSource {
+        kind: SourceKind::Local,
+        location: "/media/film.mkv".to_owned(),
+        path_bytes: None,
+    };
+    for forget in [
+        HistoryAction::SetPrivate { enabled: true },
+        HistoryAction::Clear {},
+        HistoryAction::Remove { source },
+    ] {
+        let root = unique_temp_dir("okp-session-history-forgotten");
+        let first = playing(root.path(), "/media/film.mkv");
+        first.publish(|observation| observation.tracks = two_of_each(), vec![]);
+        assert!(matches!(
+            first.dispatch(Command::SelectTrack {
+                kind: TrackKind::Audio,
+                id: Some(2),
+            }),
+            DispatchResult::Accepted { .. }
+        ));
+        drop(first);
+
+        let second = Harness::new(root.path());
+        second.open("/media/film.mkv");
+        assert_eq!(resume_of(&second.last_open()), Some(120.0));
+        assert_eq!(second.act(forget.clone()), HistoryActionResult::Done {});
+        second.load(600.0, two_of_each());
+        assert_eq!(second.forwarded().len(), 1, "{forget:?}");
+        assert!(
+            !second
+                .history_events()
+                .iter()
+                .any(|event| matches!(event, HistoryEvent::Resumed { .. })),
+            "{forget:?}"
+        );
+    }
+}
+
+#[test]
 fn an_opens_own_track_wins_over_the_remembered_one() {
     let root = unique_temp_dir("okp-session-history-explicit-track");
     let first = Harness::new(root.path());
@@ -1175,7 +1215,11 @@ fn a_private_session_leaves_the_history_file_byte_identical() {
     let watched_key = watched.to_string_lossy().into_owned();
     let fresh_key = fresh.to_string_lossy().into_owned();
     let data = root.path().join("data");
-    seed(&data, &[(&watched_key, 120.0, 600.0)]);
+    let deleted_key = media.join("deleted.mkv").to_string_lossy().into_owned();
+    seed(
+        &data,
+        &[(&watched_key, 120.0, 600.0), (&deleted_key, 60.0, 600.0)],
+    );
     let before = fs::read(history_path(&data)).expect("seeded history");
 
     let harness = Harness::new(&data);
@@ -1198,6 +1242,25 @@ fn a_private_session_leaves_the_history_file_byte_identical() {
         None,
         "nothing remembered is applied"
     );
+    for edit in [
+        HistoryAction::SetHistoryHidden {
+            source: MediaSource::local(&watched),
+            hidden: true,
+        },
+        HistoryAction::Relocate {
+            source: MediaSource::local(&watched),
+            to: MediaSource::local(&fresh),
+        },
+        HistoryAction::RemoveMissing {
+            sources: vec![MediaSource::local(&media.join("deleted.mkv"))],
+        },
+    ] {
+        assert_eq!(
+            harness.act(edit.clone()),
+            HistoryActionResult::Unchanged {},
+            "{edit:?}"
+        );
+    }
     harness.load(600.0, two_of_each());
     for command in [
         Command::SetVolume { volume: 30.0 },
