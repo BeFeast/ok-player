@@ -1,4 +1,5 @@
 use super::*;
+use okp_core::description_text::DescriptionPart;
 
 pub(crate) const MEDIA_INFO_IDENTITY_BADGE_SIZE: i32 = 38;
 pub(crate) const MEDIA_INFO_IDENTITY_VIEWBOX_SIZE: f64 = 20.0;
@@ -14,17 +15,19 @@ pub(crate) enum MediaInfoTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct YoutubeAboutViewModel {
     pub(crate) title: String,
+    pub(crate) site: String,
     pub(crate) page_url: String,
     pub(crate) channel: Option<String>,
+    pub(crate) channel_url: Option<String>,
     pub(crate) facts: Vec<(String, String)>,
     pub(crate) categories: Vec<String>,
     pub(crate) tags: Vec<String>,
-    pub(crate) description: Option<String>,
+    pub(crate) description: Vec<DescriptionPart>,
 }
 
 impl YoutubeAboutViewModel {
     pub(crate) fn from_sheet(sheet: &MediaInfoSheet) -> Option<Self> {
-        let video = sheet.verified_youtube()?;
+        let video = sheet.public_page()?;
         let mut facts = Vec::new();
         if let Some(published) = video
             .details
@@ -52,12 +55,14 @@ impl YoutubeAboutViewModel {
         }
         Some(Self {
             title: sheet.title.clone(),
-            page_url: video.page_url.clone(),
+            site: video.site.to_owned(),
+            page_url: video.page_url.to_owned(),
             channel: video.details.channel.clone(),
+            channel_url: video.details.channel_url.clone(),
             facts,
             categories: video.details.categories.clone(),
             tags: video.details.tags.clone(),
-            description: video.description.clone(),
+            description: sheet.description_parts.clone(),
         })
     }
 }
@@ -121,71 +126,63 @@ fn escape_pango_markup(text: &str) -> String {
     escaped
 }
 
-/// Convert plain YouTube description text into Pango markup with clickable
-/// `http://` and `https://` links. Non-HTTP(S) schemes remain plain text.
-pub(crate) fn description_to_pango_markup(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 32);
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let rest = &text[cursor..];
-        let next_https = rest.find("https://");
-        let next_http = rest.find("http://");
-        let offset = match (next_https, next_http) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => {
-                out.push_str(&escape_pango_markup(rest));
-                break;
-            }
-        };
-        let url_start = cursor + offset;
-        let preceded_by_word = text[..url_start]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'));
-        if preceded_by_word {
-            let advance = url_start + 4;
-            out.push_str(&escape_pango_markup(&text[cursor..advance]));
-            cursor = advance;
-            continue;
-        }
-        out.push_str(&escape_pango_markup(&text[cursor..url_start]));
-        let url_tail = &text[url_start..];
-        let raw_end = url_tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
-            .unwrap_or(url_tail.len());
-        let mut candidate = &url_tail[..raw_end];
-        while let Some(last) = candidate.chars().next_back() {
-            let strip = match last {
-                '.' | ',' | ';' | ':' | '!' | '?' => true,
-                ')' => candidate.matches(')').count() > candidate.matches('(').count(),
-                ']' => candidate.matches(']').count() > candidate.matches('[').count(),
-                '}' => candidate.matches('}').count() > candidate.matches('{').count(),
-                _ => false,
+/// The address a time code has inside the description label. It never leaves
+/// the window: only [`description_to_pango_markup`] writes it.
+const TIME_LINK: &str = "okp-time:";
+
+/// Draw the session's pieces. Every text is escaped, so nothing in the
+/// description is read as markup.
+pub(crate) fn description_to_pango_markup(parts: &[DescriptionPart]) -> String {
+    parts
+        .iter()
+        .map(|part| {
+            let text = escape_pango_markup(&part.text);
+            let target = match (&part.url, part.seconds) {
+                (Some(url), _) if is_safe_external_http_url(url) => escape_pango_markup(url),
+                (None, Some(seconds)) => format!("{TIME_LINK}{seconds}"),
+                _ => return text,
             };
-            if strip {
-                candidate = &candidate[..candidate.len() - last.len_utf8()];
-            } else {
-                break;
+            format!("<a href=\"{target}\">{text}</a>")
+        })
+        .collect()
+}
+
+/// Follow a link of the About tab: seek for a time code, or open the browser.
+fn follow_about_link(target: &str, seek: &dyn Fn(u32)) {
+    match target.strip_prefix(TIME_LINK) {
+        Some(seconds) => {
+            if let Ok(seconds) = seconds.parse() {
+                seek(seconds);
             }
         }
-        let has_host = candidate
-            .split_once("://")
-            .is_some_and(|(_, after)| !after.is_empty());
-        if has_host && is_safe_external_http_url(candidate) {
-            let escaped = escape_pango_markup(candidate);
-            out.push_str("<a href=\"");
-            out.push_str(&escaped);
-            out.push_str("\">");
-            out.push_str(&escaped);
-            out.push_str("</a>");
-            cursor = url_start + candidate.len();
-        } else {
-            out.push_str(&escape_pango_markup(&url_tail[..raw_end]));
-            cursor = url_start + raw_end;
-        }
+        None => open_external_http_url(target),
     }
-    out
+}
+
+/// Seek the video the window was opened for. The window stays open when the
+/// player moves on, and its time codes must not move another video.
+pub(crate) fn description_seek(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+) -> Rc<dyn Fn(u32)> {
+    let shown = state.borrow().current_url.clone();
+    let state = Rc::downgrade(state);
+    Rc::new(move |seconds| {
+        let Some(state) = state.upgrade() else { return };
+        if state.borrow().current_url != shown {
+            status_toast.show("This video is no longer playing");
+        } else if !seek_to_time(&state, f64::from(seconds)) {
+            status_toast.show("Could not seek in this video");
+        }
+    })
+}
+
+/// The length time codes are checked against: none for a live stream.
+fn description_length(state: &PlayerState) -> Option<f64> {
+    let playback = state.mpv.as_ref()?.observed_playback_state();
+    playback
+        .duration
+        .filter(|_| playback.seekable != Some(false))
 }
 
 pub(crate) fn open_external_http_url(url: &str) {
@@ -260,12 +257,29 @@ pub(crate) fn media_info_sheet_for_state(
                 }
             },
         );
-        media_info.path = youtube.as_ref().map(|video| video.page_url.clone());
+        let web_page = okp_core::web_page::WebPage::from_page(url).and_then(|page| {
+            if state.replay_engine_path.is_some() {
+                let cached = (!state.private_session)
+                    .then(|| state.url_resolver.replay_web_page(url))
+                    .flatten();
+                return Some(cached.cloned().unwrap_or(page));
+            }
+            state
+                .resolved_web_page
+                .clone()
+                .filter(|resolved| resolved.page_url == page.page_url)
+        });
+        media_info.path = youtube
+            .as_ref()
+            .map(|video| video.page_url.clone())
+            .or_else(|| web_page.as_ref().map(|page| page.page_url.clone()));
         okp_session::media_info::remove_network_addresses(&mut media_info);
         let fallback = if youtube.is_some() {
             "YouTube"
         } else {
-            "Network media"
+            web_page
+                .as_ref()
+                .map_or("Network media", |page| page.site.as_str())
         };
         let playlist_title = state
             .playlist
@@ -280,6 +294,8 @@ pub(crate) fn media_info_sheet_for_state(
         let display_title = okp_core::nfo_metadata::display_title(None, name, fallback);
         let mut sheet = media_info_sheet(&media_info, Some(&display_title));
         sheet.youtube = youtube;
+        sheet.web_page = web_page;
+        sheet.describe(description_length(state));
         return sheet;
     }
 
@@ -389,12 +405,15 @@ pub(crate) fn show_media_info_window(
     tab_row.append(&tab_strip);
     card.append(&tab_row);
 
+    let seek = description_seek(state, Rc::clone(&status_toast));
     let about_scroller = about_model.as_ref().map(|about| {
-        let missing = about.description.is_none() || about.channel.is_none();
+        let missing =
+            sheet.youtube.is_some() && (about.description.is_empty() || about.channel.is_none());
         let scroller = media_info_scroller(&media_info_about_content(
             about,
             missing.then_some("Loading…"),
             Rc::clone(&status_toast),
+            Rc::clone(&seek),
         ));
         if missing {
             load_youtube_page(
@@ -438,7 +457,10 @@ pub(crate) fn show_media_info_window(
     if let Some(about) = about_model.as_ref() {
         let open_button = media_info_action_button("Open in Browser", "okp-insert-link-symbolic");
         open_button.add_css_class("okp-media-info-open-browser");
-        open_button.set_tooltip_text(Some("Open this video on YouTube in the default browser"));
+        open_button.set_tooltip_text(Some(&format!(
+            "Open this video on {} in the default browser",
+            about.site
+        )));
         let page_url = about.page_url.clone();
         open_button.connect_clicked(move |_| {
             open_external_http_url(&page_url);
@@ -651,6 +673,7 @@ pub(crate) fn load_youtube_page(
         let _ = sender.send(fetch(&page_url));
     });
     let scroller = scroller.downgrade();
+    let seek = description_seek(state, Rc::clone(&status_toast));
     let state = Rc::downgrade(state);
     let mut sheet = sheet.clone();
     glib::timeout_add_local(Duration::from_millis(50), move || {
@@ -670,6 +693,7 @@ pub(crate) fn load_youtube_page(
         {
             // What the player already knew stays as it was.
             page.update_details(known);
+            let mut length = None;
             if let Some(state) = state.upgrade() {
                 let mut state = state.borrow_mut();
                 let playing = state.current_url.as_deref().and_then(|url| {
@@ -681,15 +705,18 @@ pub(crate) fn load_youtube_page(
                         page.update_details(current);
                     }
                     state.resolved_youtube = Some(page.clone());
+                    length = description_length(&state);
                 }
             }
             sheet.youtube = Some(page);
+            sheet.describe(length);
         }
         if let Some(about) = YoutubeAboutViewModel::from_sheet(&sheet) {
             scroller.set_child(Some(&media_info_about_content(
                 &about,
                 status,
                 Rc::clone(&status_toast),
+                Rc::clone(&seek),
             )));
         }
         glib::ControlFlow::Break
@@ -801,10 +828,11 @@ fn media_info_initial_tab(has_about: bool) -> MediaInfoTab {
     }
 }
 
-fn media_info_about_content(
+pub(crate) fn media_info_about_content(
     about: &YoutubeAboutViewModel,
     description_status: Option<&str>,
     status_toast: Rc<StatusToast>,
+    seek: Rc<dyn Fn(u32)>,
 ) -> gtk::Box {
     let content = media_info_content_box();
 
@@ -825,6 +853,18 @@ fn media_info_about_content(
         channel_label.set_wrap(true);
         channel_label.set_wrap_mode(pango::WrapMode::WordChar);
         channel_label.set_selectable(true);
+        if let Some(url) = about.channel_url.as_deref() {
+            channel_label.set_markup(&description_to_pango_markup(&[DescriptionPart {
+                text: channel.to_owned(),
+                seconds: None,
+                url: Some(url.to_owned()),
+            }]));
+            channel_label.set_tooltip_text(Some(url));
+            channel_label.connect_activate_link(|_, uri| {
+                open_external_http_url(uri);
+                glib::Propagation::Stop
+            });
+        }
         header_card.append(&channel_label);
     }
 
@@ -850,10 +890,11 @@ fn media_info_about_content(
     copy_link.add_css_class("okp-media-info-copy-link");
     let link_to_copy = about.page_url.clone();
     let link_toast = Rc::clone(&status_toast);
+    let copied = format!("{} link copied", about.site);
     copy_link.connect_clicked(move |_| {
         if let Some(display) = gdk::Display::default() {
             display.clipboard().set_text(&link_to_copy);
-            link_toast.show("YouTube link copied");
+            link_toast.show(&copied);
         }
     });
     link_row.append(&copy_link);
@@ -894,7 +935,7 @@ fn media_info_about_content(
     desc_heading.add_css_class("okp-info-section-title");
     desc_heading.set_xalign(0.0);
     desc_card.append(&desc_heading);
-    if let Some(description) = about.description.as_deref() {
+    if !about.description.is_empty() {
         let desc_label = gtk::Label::new(None);
         desc_label.add_css_class("okp-media-info-about-description");
         desc_label.set_xalign(0.0);
@@ -902,9 +943,9 @@ fn media_info_about_content(
         desc_label.set_wrap_mode(pango::WrapMode::WordChar);
         desc_label.set_selectable(true);
         desc_label.set_use_markup(true);
-        desc_label.set_markup(&description_to_pango_markup(description));
-        desc_label.connect_activate_link(|_, uri| {
-            open_external_http_url(uri);
+        desc_label.set_markup(&description_to_pango_markup(&about.description));
+        desc_label.connect_activate_link(move |_, uri| {
+            follow_about_link(uri, &*seek);
             glib::Propagation::Stop
         });
         desc_card.append(&desc_label);

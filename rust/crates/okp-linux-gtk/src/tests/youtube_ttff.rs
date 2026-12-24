@@ -199,6 +199,7 @@ fn guest_start_metadata_arrival_in_poll_url_resolution_does_not_double_borrow_st
         chapters: Vec::new(),
         thumbnail_url: None,
         youtube: None,
+        web_page: None,
         storyboard: None,
         storyboard_timeline: None,
         media_content_length: None,

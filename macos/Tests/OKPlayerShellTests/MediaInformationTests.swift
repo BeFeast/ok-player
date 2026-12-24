@@ -4,7 +4,8 @@ import XCTest
 
 final class MediaInformationTests: XCTestCase {
     static let fixtures = ["media_information/query.json", "media_information/reply.json",
-                           "media_information/youtube.json", "media_information/query-with-page.json"]
+                           "media_information/youtube.json", "media_information/query-with-page.json",
+                           "media_information/web-page.json"]
 
     func testHeadlinesKeepDuplicateTagsAndPartialMeasurementsInTheirOwnSections() {
         let tag = MediaInfoSheet.Row(label: "Resolution", value: "custom tag", highlight: false)
@@ -79,7 +80,7 @@ final class MediaInformationTests: XCTestCase {
         panel.tabs.selectedSegment = tab
         let select = try XCTUnwrap(panel.tabs.action)
         XCTAssertTrue(NSApp.sendAction(select, to: panel.tabs.target, from: panel.tabs))
-        XCTAssertEqual(panel.displayedDescription, "First line\n\n第二行")
+        XCTAssertEqual(panel.displayedDescription, "First line\n\n第二行 1:20 https://example.org/a")
         XCTAssertTrue(panel.browserButton.isEnabled)
         XCTAssertFalse(panel.browserButton.isHidden)
         let open = try XCTUnwrap(panel.browserButton.action)
@@ -141,7 +142,7 @@ final class MediaInformationTests: XCTestCase {
         XCTAssertEqual(about.channel, "Fixture Channel")
         XCTAssertEqual(about.facts.map(\.label), ["Published", "Views", "Likes", "Duration"])
         XCTAssertEqual(about.facts.map(\.value), ["December 20, 2026", "1,234,567", "890", "01:02:03"])
-        XCTAssertEqual(about.description, "First line\n\n第二行")
+        XCTAssertEqual(about.description, "First line\n\n第二行 1:20 https://example.org/a")
 
         let panel = MediaInformationPanel {
             MediaInformationPresentation(generation: generation, status: status, information: info)
@@ -152,7 +153,7 @@ final class MediaInformationTests: XCTestCase {
         XCTAssertEqual(panel.tabs.selectedSegment, MediaInformationTab.videoDescription.rawValue)
         XCTAssertEqual(panel.displayedAbout?.title, title)
         XCTAssertEqual(panel.displayedAbout?.facts.count, 4)
-        XCTAssertEqual(panel.displayedDescription, "First line\n\n第二行")
+        XCTAssertEqual(panel.displayedDescription, "First line\n\n第二行 1:20 https://example.org/a")
     }
 
     @MainActor
@@ -182,14 +183,86 @@ final class MediaInformationTests: XCTestCase {
                                     youtube: .init(pageUrl: page, description: "Elsewhere")).videoAbout)
     }
 
-    func testDescriptionLinksOnlyWebAddressesAndKeepsTheTextIntact() {
-        let text = "Tour dates: https://example.com/tour?city=1 and mailto:fan@example.com\nMerch www.example.com"
-        let linked = VideoAbout.linked(text)
-        XCTAssertEqual(String(linked.characters), text)
-        let links = linked.runs.compactMap { run in run.link.map { ($0, String(linked[run.range].characters)) } }
-        XCTAssertEqual(links.map(\.1), ["https://example.com/tour?city=1", "www.example.com"])
-        XCTAssertTrue(links.allSatisfy { ["http", "https"].contains($0.0.scheme ?? "") })
-        XCTAssertEqual(String(VideoAbout.linked("No links here").characters), "No links here")
+    func testDescriptionDrawsTheCoresPiecesAndKeepsTheTextIntact() {
+        let drawn = VideoAbout.attributed([
+            .init(text: "Intro "), .init(text: "1:20", seconds: 80), .init(text: " <b>é</b> "),
+            .init(text: "example.com", url: "https://example.com"),
+            .init(text: " file", url: "file:///etc/passwd"),
+        ])
+        XCTAssertEqual(String(drawn.characters), "Intro 1:20 <b>é</b> example.com file")
+        let links = drawn.runs.compactMap { run in run.link.map { ($0, String(drawn[run.range].characters)) } }
+        XCTAssertEqual(links.map(\.1), ["1:20", "example.com"])
+        XCTAssertEqual(links.first.flatMap { VideoAbout.seconds(from: $0.0) }, 80)
+        XCTAssertEqual(links.last?.0.absoluteString, "https://example.com")
+        XCTAssertNil(links.last.flatMap { VideoAbout.seconds(from: $0.0) })
+    }
+
+    @MainActor
+    func testTimeCodesSeekTheShownVideoAndOnlyWebLinksReachTheBrowser() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, Self.fixtures[2])
+        guard case .mediaInformationWithPage(let generation, let status, let info?) = reply.result else {
+            return XCTFail("Expected YouTube media information")
+        }
+        let about = try XCTUnwrap(info.videoAbout)
+        XCTAssertEqual(about.channelPage?.absoluteString, "https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa")
+        let links = VideoAbout.attributed(about.parts).runs.compactMap { $0.link }
+        XCTAssertEqual(links.count, 2)
+
+        var next = MediaInformationPresentation(generation: generation, status: status, information: info)
+        let panel = MediaInformationPanel { next }
+        defer { panel.close() }
+        var opened: [String] = []
+        var sought: [Double] = []
+        panel.openInBrowser = { opened.append($0.absoluteString) }
+        panel.seek = { sought.append($0) }
+        panel.refresh()
+        for link in links { panel.follow(link) }
+        XCTAssertEqual(sought, [80])
+        XCTAssertEqual(opened, ["https://example.org/a"])
+        for address in ["file:///etc/passwd", "javascript:alert(1)", "okplayer://open"] {
+            panel.follow(try XCTUnwrap(URL(string: address)))
+        }
+        XCTAssertEqual(opened.count, 1)
+
+        // The next video loaded between the last timer tick and the click.
+        next = .init(generation: generation + 1, status: .playing, information: info)
+        for link in links { panel.follow(link) }
+        XCTAssertEqual(sought, [80])
+    }
+
+    @MainActor
+    func testAFacebookVideoHasItsAboutTabAndBrowserAction() throws {
+        _ = NSApplication.shared
+        let reply = try GoldenFixtures.decode(QueryReply.self, Self.fixtures[4])
+        XCTAssertEqual(try GoldenFixtures.encodedObject(reply), try GoldenFixtures.object(Self.fixtures[4]))
+        guard case .mediaInformationWithPage(let generation, let status, let info?) = reply.result else {
+            return XCTFail("Expected Facebook media information")
+        }
+        let panel = MediaInformationPanel { .init(generation: generation, status: status, information: info) }
+        defer { panel.close() }
+        var opened: [String] = []
+        panel.openInBrowser = { opened.append($0.absoluteString) }
+        panel.refresh()
+        XCTAssertEqual(panel.tabs.segmentCount, 3)
+        XCTAssertFalse(panel.browserButton.isHidden)
+        XCTAssertEqual(panel.browserButton.toolTip, "Open this video on Facebook in the default browser")
+        let open = try XCTUnwrap(panel.browserButton.action)
+        XCTAssertTrue(NSApp.sendAction(open, to: panel.browserButton.target, from: panel.browserButton))
+        XCTAssertEqual(opened, ["https://www.facebook.com/reel/123"])
+        let about = try XCTUnwrap(info.videoAbout)
+        XCTAssertEqual(about.channel, "Some Page")
+        XCTAssertEqual(about.channelPage?.absoluteString, "https://www.facebook.com/100")
+        XCTAssertEqual(about.facts.map(\.label), ["Published"])
+        XCTAssertEqual(about.parts.last?.seconds, 5)
+
+        for address in ["https://www.facebook.com.evil.test/reel/1", "https://user@www.facebook.com/reel/1",
+                        "http://www.facebook.com/reel/1", "https://www.instagram.com/p/a?next=//evil.test"] {
+            let other = MediaInfoSheet(title: "Video", path: address, streams: [], trackGroups: [], streamsEmpty: nil,
+                                       stats: [], statsEmpty: nil, clipboardText: "",
+                                       webPage: .init(site: "Facebook", pageUrl: address, description: nil))
+            XCTAssertNil(other.publicPage, address)
+        }
     }
 
     func testPublishedDateIsTheSameCalendarDayInEveryTimeZone() {

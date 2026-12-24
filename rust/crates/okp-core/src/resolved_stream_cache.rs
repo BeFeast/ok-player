@@ -148,12 +148,20 @@ impl ResolvedStreamCache {
         format: &str,
         now: u64,
     ) -> Option<&youtube_access::YoutubeVideo> {
+        self.peek(url, format, now)?.youtube.as_ref()
+    }
+
+    /// The same for a Facebook or Instagram video.
+    #[must_use]
+    pub fn web_page(&self, url: &str, format: &str, now: u64) -> Option<&crate::web_page::WebPage> {
+        self.peek(url, format, now)?.web_page.as_ref()
+    }
+
+    fn peek(&self, url: &str, format: &str, now: u64) -> Option<&ResolvedUrlStream> {
         self.entries
             .get(&(page_key(url), format.to_owned()))
-            .filter(|entry| entry.usable_until > now)?
-            .stream
-            .youtube
-            .as_ref()
+            .filter(|entry| entry.usable_until > now)
+            .map(|entry| &entry.stream)
     }
 
     /// Forget the stream kept for `url` and `format` (YouTube refused it).
@@ -190,6 +198,7 @@ mod tests {
             audio_url: audio.map(str::to_owned),
             title: Some("Kept".to_owned()),
             youtube: None,
+            web_page: None,
             duration: Some(600.0),
             is_live: false,
             user_agent: None,

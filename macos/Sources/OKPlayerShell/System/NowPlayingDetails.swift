@@ -33,7 +33,7 @@ final class YouTubeChannelLookup {
         self.clock = clock
     }
 
-    func channel(for snapshot: SessionSnapshot, page: () -> MediaInfoSheet.YouTube?) -> String? {
+    func channel(for snapshot: SessionSnapshot, page: () -> MediaInfoSheet.VideoPage?) -> String? {
         guard let open = snapshot.source, open.isYouTubeVideoPage else {
             source = nil
             channel = nil

@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// A YouTube page adds its About tab (the watch page's facts and full
-/// description, #1328) after the two diagnostics tabs.
+/// A YouTube, Facebook or Instagram video adds its About tab (the page's facts
+/// and full description, #1328, #1128) after the two diagnostics tabs.
 enum MediaInformationTab: Int, CaseIterable {
     case streams, stats, videoDescription
 
@@ -20,10 +20,10 @@ struct MediaInformationPresentation: Equatable {
     let status: Status
     let information: MediaInfoSheet?
 
-    var youtubePage: URL? {
+    var publicPage: URL? {
         switch status {
         case .idle, .opening: nil
-        case .playing, .paused, .ended: information?.youtubePage
+        case .playing, .paused, .ended: information?.publicPage
         }
     }
 }
@@ -36,6 +36,8 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     let copyButton = NSButton(title: "Copy All", target: nil, action: nil)
     let browserButton = NSButton(title: "Open in Browser", target: nil, action: nil)
     var openInBrowser: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Seek the playing video to a time code of its description.
+    var seek: (Double) -> Void = { _ in }
     private let sourceLabel = NSTextField(labelWithString: "")
     /// The footer path, as the Linux window shows it.
     let pathLabel = NSTextField(labelWithString: "")
@@ -67,7 +69,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("Use init(readInformation:)") }
 
     /// `tab` is shown when the current media has it; About exists only for a
-    /// YouTube page, so another item keeps the tab the reader last chose.
+    /// video's public page, so another item keeps the tab the reader last chose.
     func present(selecting tab: MediaInformationTab? = nil) {
         refresh()
         if let tab, tab.rawValue < tabs.segmentCount, model.tab != tab {
@@ -98,9 +100,10 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         pathLabel.stringValue = next?.information?.path ?? ""
         pathLabel.toolTip = next?.information?.path
         copyButton.isEnabled = next?.information != nil
-        let hasPage = next?.youtubePage != nil
+        let hasPage = next?.publicPage != nil
         browserButton.isHidden = !hasPage
         browserButton.isEnabled = hasPage
+        browserButton.toolTip = "Open this video on \(next?.information?.publicSite ?? "the web") in the default browser"
         let descriptionTab = MediaInformationTab.videoDescription
         let count = descriptionTab.rawValue + (hasPage ? 1 : 0)
         if tabs.segmentCount != count {
@@ -115,10 +118,23 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
     @objc private func openVideo() {
         // A new item can load between a refresh and the click. Do not send
         // either video to the browser if the displayed item has changed.
-        guard let shown = presentation, let page = shown.youtubePage else { return }
+        guard let shown = presentation, let page = shown.publicPage else { return }
         refresh()
-        guard presentation?.generation == shown.generation, presentation?.youtubePage == page else { return }
+        guard presentation?.generation == shown.generation, presentation?.publicPage == page else { return }
         openInBrowser(page)
+    }
+
+    /// A click on a link of the About tab. A time code moves only the video it
+    /// was shown for, which may have been replaced since the last refresh.
+    func follow(_ url: URL) {
+        guard let seconds = VideoAbout.seconds(from: url) else {
+            if VideoAbout.isWeb(url) { openInBrowser(url) }
+            return
+        }
+        guard let shown = presentation else { return }
+        refresh()
+        guard presentation?.generation == shown.generation, presentation?.publicPage == shown.publicPage else { return }
+        seek(seconds)
     }
 
     @objc private func changeTab() {
@@ -187,7 +203,7 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         tabs.action = #selector(changeTab)
         tabs.setAccessibilityLabel("Media information tabs")
 
-        let body = NSHostingView(rootView: MediaInformationBody(model: model))
+        let body = NSHostingView(rootView: MediaInformationBody(model: model) { [weak self] in self?.follow($0) })
         body.sizingOptions = []
         let done = NSButton(title: "Done", target: self, action: #selector(performClose(_:)))
         done.bezelStyle = .rounded
@@ -201,7 +217,6 @@ final class MediaInformationPanel: NSPanel, NSWindowDelegate {
         browserButton.bezelStyle = .rounded
         browserButton.target = self
         browserButton.action = #selector(openVideo)
-        browserButton.toolTip = "Open this video on YouTube in the default browser"
         browserButton.isHidden = true
         browserButton.isEnabled = false
         let footer = NSStackView(views: [browserButton, copyButton, done])
@@ -291,13 +306,14 @@ private final class MediaInformationModel: ObservableObject {
 
 private struct MediaInformationBody: View {
     @ObservedObject var model: MediaInformationModel
+    let follow: (URL) -> Void
 
     var body: some View {
         let readings = model.content.readings
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let about = model.content.about {
-                    VideoAboutView(about: about)
+                    VideoAboutView(about: about, follow: follow)
                 } else if !readings.headline.isEmpty {
                     summary(readings.headline)
                 } else if readings.details.isEmpty && model.content.tracks.isEmpty {
@@ -428,6 +444,9 @@ extension PlayerApp {
                 guard case .mediaInformationWithPage(let generation, let status, let information)? =
                         self?.client?.query(query) else { return nil }
                 return MediaInformationPresentation(generation: generation, status: status, information: information)
+            }
+            mediaInformationPanel?.seek = { [weak self] seconds in
+                _ = self?.client?.dispatch(.seek(seconds: seconds, mode: .absolute, precision: .exact))
             }
         }
         mediaInformationPanel?.present(selecting: tab)

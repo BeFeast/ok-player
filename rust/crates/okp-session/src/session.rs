@@ -48,6 +48,7 @@ use okp_core::url_resolver::youtube_playlist::{self, FlatPlaylist, PlaylistPage}
 use okp_core::url_resolver::{self, ResolvedChapter, UrlResolveError};
 use okp_core::video_click::{ClickAction, ClickArbiter};
 use okp_core::video_geometry::{VideoGeometry as VideoTransform, VideoGeometryAction};
+use okp_core::web_page::WebPage;
 use okp_core::youtube_access::YoutubeVideo;
 use okp_mpv::{EndFileReason, EntryEvent, MpvEvent, error_description};
 
@@ -207,6 +208,7 @@ struct State {
     /// Title reported by this open's resolver or public page preview.
     resolved_title: Option<String>,
     resolved_youtube: Option<YoutubeVideo>,
+    resolved_web_page: Option<WebPage>,
     resolved_resume_from: Option<f64>,
     /// An already loaded guest stream failed. Only its racing extractor may
     /// replace the active stream, at the last position before libmpv unloaded it.
@@ -890,6 +892,7 @@ impl Session {
                 resolved_engine_url: None,
                 resolved_title: None,
                 resolved_youtube: None,
+                resolved_web_page: None,
                 resolved_resume_from: None,
                 pending_guest_resume: None,
                 resolved_is_live: false,
@@ -1706,6 +1709,8 @@ impl Session {
                 }
                 if let Some(sheet) = &mut information {
                     sheet.youtube = None;
+                    sheet.web_page = None;
+                    sheet.description_parts.clear();
                 }
                 QueryResult::MediaInformation {
                     source_generation: state.source_generation,
@@ -4587,6 +4592,7 @@ impl State {
         self.clip_stream = None;
         self.resolved_title = None;
         self.resolved_youtube = None;
+        self.resolved_web_page = None;
         self.resolved_resume_from = None;
         self.pending_guest_resume = None;
         self.resolved_is_live = false;
@@ -4808,6 +4814,7 @@ impl State {
                     self.resolved_title = resolved.title.clone();
                 }
                 self.resolved_youtube = resolved.youtube.clone();
+                self.resolved_web_page = resolved.web_page.clone();
                 self.resolved_resume_from = completion.resume_from;
                 self.resolved_is_live = resolved.is_live;
                 if !self.history.is_private() && !self.playlist.is_guest() {
@@ -9537,14 +9544,14 @@ fn media_info_sheet(
     app_build: &str,
     platform: &str,
 ) -> crate::media_info::MediaInfoSheet {
-    let (title, youtube) = if let Some(path) = source.local_path() {
+    let (title, youtube, web_page) = if let Some(path) = source.local_path() {
         info.path = Some(path.to_string_lossy().into_owned());
         let title = okp_core::nfo_metadata::display_title(
             None,
             Some(snapshot.title.as_deref().unwrap_or(&info.title)),
             &PlaylistItem::Local(path).display_name(),
         );
-        (title, None)
+        (title, None, None)
     } else {
         let youtube = YoutubeVideo::from_page(&source.location, None, None).and_then(|mut page| {
             if state.replay_engine_path.is_some() {
@@ -9564,14 +9571,31 @@ fn media_info_sheet(
                     .cloned()
             }
         });
-        info.path = youtube.as_ref().map(|video| video.page_url.clone());
+        let web_page = WebPage::from_page(&source.location).and_then(|page| {
+            if state.replay_engine_path.is_some() {
+                let cached = (!state.playlist.is_guest())
+                    .then(|| state.url_resolver.replay_web_page(&source.location))
+                    .flatten();
+                return Some(cached.cloned().unwrap_or(page));
+            }
+            state
+                .resolved_web_page
+                .clone()
+                .filter(|resolved| resolved.page_url == page.page_url)
+        });
+        info.path = youtube
+            .as_ref()
+            .map(|video| video.page_url.clone())
+            .or_else(|| web_page.as_ref().map(|page| page.page_url.clone()));
         // libmpv can repeat its path as a File row, the title or an
         // external audio track. Remove it before building clipboard text.
         crate::media_info::remove_network_addresses(&mut info);
         let fallback = if youtube.is_some() {
             "YouTube"
         } else {
-            "Network media"
+            web_page
+                .as_ref()
+                .map_or("Network media", |page| page.site.as_str())
         };
         let name = state
             .resolved_title
@@ -9581,6 +9605,7 @@ fn media_info_sheet(
         (
             okp_core::nfo_metadata::display_title(None, name, fallback),
             youtube,
+            web_page,
         )
     };
     let mut sheet =
@@ -9592,6 +9617,8 @@ fn media_info_sheet(
             platform,
         });
     sheet.youtube = youtube;
+    sheet.web_page = web_page;
+    sheet.describe(snapshot.duration.filter(|_| !state.resolved_is_live));
     sheet
 }
 

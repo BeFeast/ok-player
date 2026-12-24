@@ -51,7 +51,7 @@ fn youtube_media_information_follows_the_current_load_without_resolving_again() 
         tmp.path(),
         r#"echo 1 >> "$0.calls"
 case "$*" in
-  *fixture0001*) printf '%s\n' '{"id":"fixture0001","title":"First","description":"  First line\n\n第二行  ","channel":"Fixture Channel","upload_date":"20261220","view_count":1234567,"like_count":890,"categories":["Music"],"tags":["live","encore"],"url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
+  *fixture0001*) printf '%s\n' '{"id":"fixture0001","title":"First","description":"  First line\n\n第二行 1:20 https://example.org/a  ","channel":"Fixture Channel","channel_id":"UCaaaaaaaaaaaaaaaaaaaaaa","upload_date":"20261220","view_count":1234567,"like_count":890,"categories":["Music"],"tags":["live","encore"],"url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
   *) printf '%s\n' '{"id":"fixture0002","description":"  ","url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
 esac"#,
     );
@@ -64,7 +64,10 @@ esac"#,
             || lock(&engine.resolved_opens).len() == entry as usize
         ));
         assert!(query(&session)["result"]["media_information_with_page"]["information"].is_null());
-        engine.publish_for_loads(|_| {}, vec![(file_loaded(), Some(entry))]);
+        engine.publish_for_loads(
+            |obs| obs.playback.duration = Some(600.0),
+            vec![(file_loaded(), Some(entry))],
+        );
         assert!(wait_for(|| session.snapshot().status == Status::Playing));
         assert!(query(&session)["result"]["media_information_with_page"]["information"].is_null());
         inspect(&engine, entry);
@@ -85,6 +88,7 @@ esac"#,
     let sheet = &legacy["result"]["media_information"]["information"];
     assert_eq!(sheet["title"], "First");
     assert!(sheet.get("youtube").is_none());
+    assert!(sheet.get("description_parts").is_none());
 
     load(
         "https://www.youtube.com/watch?v=fixture0002&token=private",
@@ -109,6 +113,56 @@ esac"#,
     assert!(info.get("youtube").is_none());
     let calls = fs::read_to_string(tmp.path().join("fake-yt-dlp.calls")).unwrap();
     assert_eq!(calls.lines().count(), 2);
+}
+
+#[test]
+fn a_facebook_video_shows_its_page_and_leaves_nothing_behind() {
+    let tmp = TestDir::new();
+    let fake = write_fake_yt_dlp(
+        tmp.path(),
+        r#"echo 1 >> "$0.calls"
+case "$*" in
+  *reel/123*) printf '%s\n' '{"id":"123","title":"A reel","description":"Drop at 0:05","uploader":"Some Page","uploader_id":"100","upload_date":"20261220","url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
+  *) printf '%s\n' '{"id":"9","title":"Elsewhere","description":"Other 0:05","url":"http://127.0.0.1:9/video.mp4?sig=private"}' ;;
+esac"#,
+    );
+    let (session, engine) = fake_session();
+    engine.report_loads.store(true, Ordering::SeqCst);
+    configure_fake(&session, fake);
+    // A Private Session shows what the open brought and keeps none of it.
+    session.dispatch(&Command::History {
+        action: HistoryAction::SetPrivate { enabled: true },
+    });
+    let load = |url, entry| {
+        session.dispatch(&open_url_cmd(url));
+        assert!(wait_for(
+            || lock(&engine.resolved_opens).len() == entry as usize
+        ));
+        engine.publish_for_loads(
+            |obs| obs.playback.duration = Some(20.0),
+            vec![(file_loaded(), Some(entry))],
+        );
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        inspect(&engine, entry);
+    };
+    load("https://m.facebook.com/reel/123/?mibextid=private", 1);
+    let mut expected: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/media_information/web-page.json"
+    ))
+    .unwrap();
+    let first = query(&session);
+    expected["result"]["media_information_with_page"]["source_generation"] =
+        first["result"]["media_information_with_page"]["source_generation"].clone();
+    assert_eq!(first, expected);
+    assert_eq!(lock(&session.shared.state).url_resolver.cached_streams(), 0);
+
+    load("https://example.test/video", 2);
+    let second = query(&session);
+    let info = &second["result"]["media_information_with_page"]["information"];
+    assert!(info.get("web_page").is_none() && info.get("description_parts").is_none());
+    assert!(!second.to_string().contains("facebook"));
+    let calls = fs::read_to_string(tmp.path().join("fake-yt-dlp.calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "the page costs no extra run");
 }
 
 #[test]

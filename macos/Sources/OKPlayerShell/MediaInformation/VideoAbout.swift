@@ -1,9 +1,9 @@
 import Foundation
 import SwiftUI
 
-/// What the About tab of Media Information shows for a YouTube watch page
-/// (#1328): the whole title, the channel, the publication date, the counts,
-/// the category and tags, and the full description. Comments stay on YouTube.
+/// What the About tab of Media Information shows for a YouTube, Facebook or
+/// Instagram video (#1328, #1128): the whole title, the channel, the publication date, the counts,
+/// the category and tags, and the full description. Comments stay on the site.
 struct VideoAbout: Equatable {
     struct Fact: Equatable {
         let label: String
@@ -13,15 +13,19 @@ struct VideoAbout: Equatable {
 
     let title: String
     let channel: String?
+    let channelPage: URL?
     let facts: [Fact]
     let categories: [String]
     let tags: [String]
     let description: String?
+    /// The description as the core cut it, ready to draw.
+    let parts: [MediaInfoSheet.DescriptionPart]
 
-    init(title: String, page: MediaInfoSheet.YouTube, duration: String?,
+    init(title: String, page: MediaInfoSheet.VideoPage, parts: [MediaInfoSheet.DescriptionPart] = [], duration: String?,
          locale: Locale = .autoupdatingCurrent) {
         self.title = title
         channel = page.channel
+        channelPage = page.channelUrl.flatMap(Self.webAddress)
         var facts: [Fact] = []
         if let published = page.published.flatMap({ Self.publishedDate($0, locale: locale) }) {
             facts.append(.init(label: "Published", value: published, symbol: "calendar"))
@@ -39,6 +43,11 @@ struct VideoAbout: Equatable {
         categories = page.categories ?? []
         tags = page.tags ?? []
         description = page.description
+        if parts.isEmpty, let text = page.description {
+            self.parts = [MediaInfoSheet.DescriptionPart(text: text)]
+        } else {
+            self.parts = parts
+        }
     }
 
     /// The session sends a calendar date (`YYYY-MM-DD`) with no time of day:
@@ -55,30 +64,43 @@ struct VideoAbout: Equatable {
                                                calendar: calendar, timeZone: utc))
     }
 
-    /// The description with each web address it contains made followable.
-    /// Only `http` and `https` links become links; the text is never altered.
-    static func linked(_ text: String) -> AttributedString {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
-            return AttributedString(text)
+    /// The address a time code has inside the text. It never leaves the panel:
+    /// only `attributed` writes it, and only for a part with `seconds`.
+    private static let timeScheme = "okp-time"
+
+    /// Draw the core's pieces. The text is never altered or read as markup.
+    static func attributed(_ parts: [MediaInfoSheet.DescriptionPart]) -> AttributedString {
+        parts.reduce(into: AttributedString()) { result, part in
+            var run = AttributedString(part.text)
+            if let url = part.url {
+                run.link = webAddress(url)
+            } else if let seconds = part.seconds {
+                run.link = URL(string: "\(timeScheme):\(seconds)")
+            }
+            result += run
         }
-        var result = AttributedString()
-        var cursor = text.startIndex
-        for match in detector.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-            guard let url = match.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-                  let range = Range(match.range, in: text), range.lowerBound >= cursor else { continue }
-            result += AttributedString(text[cursor..<range.lowerBound])
-            var link = AttributedString(text[range])
-            link.link = url
-            result += link
-            cursor = range.upperBound
-        }
-        result += AttributedString(text[cursor...])
-        return result
+    }
+
+    /// `text` as an address the browser may be given: `http` or `https` only.
+    static func webAddress(_ text: String) -> URL? {
+        URL(string: text).flatMap { isWeb($0) ? $0 : nil }
+    }
+
+    static func isWeb(_ url: URL) -> Bool {
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+    }
+
+    /// Where a click on a time code goes, or `nil` for any other link.
+    static func seconds(from url: URL) -> Double? {
+        guard url.scheme == timeScheme else { return nil }
+        return Double(url.absoluteString.dropFirst(timeScheme.count + 1))
     }
 }
 
 struct VideoAboutView: View {
     let about: VideoAbout
+    /// Take a clicked link: the panel seeks or opens the browser.
+    let follow: (URL) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -89,11 +111,20 @@ struct VideoAboutView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                 if let channel = about.channel {
-                    Label(channel, systemImage: "person.crop.circle")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .accessibilityLabel("Channel: \(channel)")
+                    Label {
+                        Text(channelText(channel))
+                    } icon: {
+                        Image(systemName: "person.crop.circle")
+                    }
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .help(about.channelPage?.absoluteString ?? "")
+                    .accessibilityLabel("Channel: \(channel)")
+                    .accessibilityAddTraits(about.channelPage == nil ? [] : .isLink)
+                    .accessibilityAction {
+                        if let page = about.channelPage { follow(page) }
+                    }
                 }
             }
             if !about.facts.isEmpty {
@@ -109,20 +140,27 @@ struct VideoAboutView: View {
             Label("Description", systemImage: "text.alignleft")
                 .font(.system(size: 15, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
-            if let description = about.description {
-                Text(VideoAbout.linked(description))
+            if !about.parts.isEmpty {
+                Text(VideoAbout.attributed(about.parts))
                     .textSelection(.enabled)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .environment(\.openURL, OpenURLAction { url in
-                        ["http", "https"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
-                    })
             } else {
                 Text("No description available.").foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.openURL, OpenURLAction { url in
+            follow(url)
+            return .handled
+        })
+    }
+
+    private func channelText(_ channel: String) -> AttributedString {
+        var text = AttributedString(channel)
+        text.link = about.channelPage
+        return text
     }
 
     private var facts: some View {

@@ -391,6 +391,20 @@ existing playback resolver and may arrive after playback starts. Recheck
 both the generation and the page before opening it in the default browser.
 Never use engine addresses, free-form text or a path as a browser target.
 
+A Facebook or Instagram video has `information.web_page` instead: the same
+fields plus `site` (`Facebook` or `Instagram`), with `page_url` the page the
+viewer opened without its tracking parameters. Both objects may carry
+`channel_url`, the `https` address of the channel's or author's own page.
+
+`information.description_parts` is the description cut into runs, in order;
+their `text` joined together is the description. A run with `seconds` is a time
+code: a click seeks this source there. A run with `url` is a web link: a click
+opens it in the default browser. A run has at most one of the two, and one with
+neither is plain text. A shell draws the runs, reads no markup in them and looks
+for no links or times of its own. The rule for what counts as a time code or a
+link is in `okp_core::description_text`. A time at or past the end stays text,
+and a live stream has no time codes. The field is absent without a description.
+
 The engine samples the current entry on its observation thread. A visible
 utility can repeat the query to request another statistics sample. When the
 source generation changes, the utility can reset its scroll position and

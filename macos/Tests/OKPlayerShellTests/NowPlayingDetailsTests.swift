@@ -140,7 +140,7 @@ final class NowPlayingDetailsTests: XCTestCase {
         var asked = 0
         let lookup = YouTubeChannelLookup { now }
         var video = Snapshots.media(.playing, path: "https://youtu.be/fixture0001", kind: .url, title: "Winter")
-        var page: MediaInfoSheet.YouTube?
+        var page: MediaInfoSheet.VideoPage?
         func channel() -> String? { lookup.channel(for: video) { asked += 1; return page } }
         XCTAssertNil(channel())
         XCTAssertNil(channel())

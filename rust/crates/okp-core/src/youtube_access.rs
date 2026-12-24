@@ -532,6 +532,9 @@ pub struct YoutubeVideo {
 pub struct YoutubeVideoDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// The channel's (or author's) own page, always `https`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_url: Option<String>,
     /// `YYYY-MM-DD`, from the extractor's `YYYYMMDD` upload or release date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<String>,
@@ -560,6 +563,10 @@ impl YoutubeVideoDetails {
                 .channel
                 .as_deref()
                 .and_then(|text| label(text, MAX_CHANNEL_CHARS)),
+            channel_url: self
+                .channel_url
+                .as_deref()
+                .and_then(|raw| channel_page(raw).or_else(|| crate::web_page::author_page(raw))),
             published: self.published.as_deref().and_then(published_date),
             view_count: self.view_count,
             like_count: self.like_count,
@@ -574,9 +581,12 @@ impl YoutubeVideoDetails {
     }
 
     /// Take every fact `newer` knows, keeping what it does not.
-    fn merge(&mut self, newer: Self) {
+    pub(crate) fn merge(&mut self, newer: Self) {
         if newer.channel.is_some() {
             self.channel = newer.channel;
+        }
+        if newer.channel_url.is_some() {
+            self.channel_url = newer.channel_url;
         }
         if newer.published.is_some() {
             self.published = newer.published;
@@ -594,6 +604,55 @@ impl YoutubeVideoDetails {
             self.tags = newer.tags;
         }
     }
+}
+
+/// A channel id (`UC…`) or a channel's address as its `www.youtube.com` page.
+fn channel_page(raw: &str) -> Option<String> {
+    let is_id = |id: &str| id.len() == 24 && id.starts_with("UC") && is_name(id);
+    if is_id(raw) {
+        return Some(format!("https://www.youtube.com/channel/{raw}"));
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    if !matches!(scheme, "http" | "https")
+        || !matches!(host, "www.youtube.com" | "youtube.com" | "m.youtube.com")
+    {
+        return None;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let known = match path.split_once('/') {
+        Some(("channel", id)) => is_id(id),
+        Some(("user" | "c", name)) => is_name(name),
+        Some(_) => false,
+        None => path.strip_prefix('@').is_some_and(is_name),
+    };
+    known.then(|| format!("https://www.youtube.com/{path}"))
+}
+
+/// A path segment with nothing in it that could change where it leads.
+fn is_name(text: &str) -> bool {
+    !matches!(text, "" | "." | "..")
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%'))
+}
+
+/// The creator's text, trimmed and at most `limit` characters long. A longer
+/// text ends at a space, so that no address or time code is cut in half.
+/// `None` when it is empty or echoes a private address.
+pub(crate) fn public_text(text: &str, limit: usize) -> Option<String> {
+    let text = text.trim();
+    let mut kept = text;
+    if let Some((end, _)) = text.char_indices().nth(limit) {
+        kept = &text[..end];
+        if !text[end..].starts_with(char::is_whitespace)
+            && let Some(space) = kept.rfind(char::is_whitespace)
+        {
+            kept = &kept[..space];
+        }
+        kept = kept.trim_end();
+    }
+    (!kept.is_empty() && !contains_private_locator(kept)).then(|| kept.to_owned())
 }
 
 /// One line of public text: whitespace runs (including line breaks and other
@@ -695,11 +754,7 @@ impl YoutubeVideo {
             page_url: format!("https://www.youtube.com/watch?v={id}"),
             // YouTube descriptions are limited to 5,000 characters. Bound the
             // amount retained in memory and sent on every sheet refresh.
-            description: description
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(|text| text.chars().take(5000).collect::<String>())
-                .filter(|text| !contains_private_locator(text)),
+            description: description.and_then(|text| public_text(text, 5000)),
             details: YoutubeVideoDetails::default(),
         })
     }
