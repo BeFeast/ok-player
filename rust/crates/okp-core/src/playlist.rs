@@ -629,6 +629,12 @@ impl Playlist {
                 }
 
                 let count = additions.len();
+                if self.shuffle && selected.is_some() && items.len() == self.items.len() {
+                    // What has played does not come again: the additions go behind the rest.
+                    let mut order = self.order.clone();
+                    order.extend(items.len()..items.len() + count);
+                    shuffled = Some(order);
+                }
                 items.extend(additions);
                 count
             }
@@ -1474,6 +1480,32 @@ mod tests {
             playlist.peek_next(),
             Some(&url("https://clips.example/C0001.MP4"))
         );
+    }
+
+    #[test]
+    fn queue_append_keeps_the_shuffled_order() {
+        let files = ["a", "b", "c", "d", "e", "f"].map(|name| local(&format!("/media/{name}.mkv")));
+        let mut playlist = Playlist::from_items(files.to_vec(), Some(&files[0]), false);
+        playlist.set_shuffle(true);
+        let next = playlist.peek_next().cloned().unwrap();
+        assert!(playlist.set_current(&next));
+        let mut order = playlist.shuffled_order().unwrap().to_vec();
+
+        let PlaylistItem::Local(playing) = &next else {
+            unreachable!()
+        };
+        let added = local("/media/new.mkv");
+        assert_eq!(
+            playlist.queue_insert(
+                Some(playing.as_path()),
+                None,
+                vec![added],
+                QueueInsertMode::Append
+            ),
+            Some(1)
+        );
+        order.push(6);
+        assert_eq!(playlist.shuffled_order(), Some(order.as_slice()));
     }
 
     #[test]

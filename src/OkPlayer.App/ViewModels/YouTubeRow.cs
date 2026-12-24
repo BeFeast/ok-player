@@ -74,6 +74,7 @@ public sealed partial class YouTubeSideRow : ObservableObject
     public string Glyph => Link switch
     {
         { Id: YouTubeBrowser.Home } => "\uE80F",
+        { Id: YouTubeBrowser.Subscriptions } => "\uE8F1",
         { Id: "watch_later" } => "\uE823",
         { Id: "favorites" } => "\uE734",
         { Section: "groups" } => "\uE8B7",

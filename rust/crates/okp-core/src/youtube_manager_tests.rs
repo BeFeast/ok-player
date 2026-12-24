@@ -824,3 +824,50 @@ fn stopping_past_the_completion_mark_leaves_the_unwatched_list() {
     assert!(manager.state().is_completed(&item.video_id));
     assert_eq!(watch_status(&item, manager.state()), WatchStatus::Viewed);
 }
+
+#[test]
+fn a_marked_video_does_not_keep_the_accounts_progress() {
+    let mut manager = YoutubeManager::new(YoutubeUserState::default(), false);
+    let video = FeedVideo {
+        video_id: "vidLegacy01".into(),
+        yt_watched_percent: Some(40),
+        ..FeedVideo::default()
+    };
+    let later = TriageAction::WatchLater {
+        video: video.clone(),
+        present: true,
+        index: None,
+    };
+    let star = TriageAction::Favorite {
+        video,
+        starred: true,
+    };
+    assert_eq!(manager.apply(later, NOW), Ok(true));
+    assert_eq!(manager.apply(star, NOW), Ok(true));
+    assert!(!export_state_json(manager.state()).contains("yt_watched_percent"));
+}
+
+#[test]
+fn a_page_of_channels_changes_the_list_only_with_the_last_one() {
+    let page = |id: &str, next: Option<&str>| BrowsePage {
+        channels: vec![FeedChannel {
+            channel_id: id.into(),
+            ..FeedChannel::default()
+        }],
+        continuation: next.map(str::to_owned),
+        ..BrowsePage::default()
+    };
+    let mut cache = FeedCache::default();
+    cache.store_channels(&page("a", None), true, NOW);
+    cache.store_channels(&page("b", Some("next")), true, NOW + 10);
+    assert_eq!(cache.channels[0].channel_id, "a");
+    assert_eq!(cache.channels_fetched_at_unix, Some(NOW));
+    cache.store_channels(&page("c", None), false, NOW + 20);
+    let ids: Vec<&str> = cache
+        .channels
+        .iter()
+        .map(|c| c.channel_id.as_str())
+        .collect();
+    assert_eq!(ids, ["b", "c"]);
+    assert_eq!(cache.channels_fetched_at_unix, Some(NOW + 20));
+}

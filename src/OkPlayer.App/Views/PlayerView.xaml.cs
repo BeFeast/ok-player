@@ -142,6 +142,7 @@ public sealed partial class PlayerView : UserControl
     {
         _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools, YouTubeSignIn.Account);
         _youTubePlaylists = new OkPlayer.Core.YouTubePlaylistOpener(_youTubeTools);
+        YouTubeSignIn.Account.Replaced += OnYouTubeAccountReplaced;
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
@@ -270,6 +271,7 @@ public sealed partial class PlayerView : UserControl
         Vm.LoadFailed -= OnLoadFailed;
         try { SaveProgress(); }
         catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
+        YouTubeSignIn.Account.Replaced -= OnYouTubeAccountReplaced;
         _youTubeWatch.Finish(YouTubeWatchLimit);
         SaveQueueForNextStart(); // before Jellyfin closes: its rows are named by the account
         _jellyfin?.StopWatching(); // saved while the engine stops; CloseJellyfin waits for it

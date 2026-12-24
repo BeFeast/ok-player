@@ -1056,7 +1056,14 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
 }
 
 pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    match clear_history_state(&mut state.borrow_mut()) {
+    let result = clear_history_state(&mut state.borrow_mut());
+    // What was watched on the YouTube page is part of the history too.
+    let youtube = state.borrow().youtube.upgrade();
+    let youtube_cleared = result.is_err() || youtube.is_none_or(|view| view.clear_watched());
+    match result {
+        Ok(_) if !youtube_cleared => {
+            status_toast.show("History cleared, but not what you watched on YouTube");
+        }
         Ok(removed) => {
             status_toast.show(if removed == 0 {
                 "History was already empty"

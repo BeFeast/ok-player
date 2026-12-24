@@ -323,6 +323,9 @@ pub struct YoutubeUserState {
     pub hidden_videos: BTreeMap<String, KeywordMark>,
     pub hidden_keywords: BTreeMap<String, KeywordMark>,
     pub watch_metrics: BTreeMap<String, VideoWatchMetrics>,
+    /// When the user last cleared what was watched. Older records in another copy
+    /// of the state do not come back with a merge.
+    pub watched_cleared_at_unix: i64,
     pub view_prefs: ViewPrefs,
 }
 
@@ -369,6 +372,7 @@ impl Default for YoutubeUserState {
             hidden_videos: BTreeMap::new(),
             hidden_keywords: BTreeMap::new(),
             watch_metrics: BTreeMap::new(),
+            watched_cleared_at_unix: 0,
             view_prefs: ViewPrefs::default(),
         }
     }
@@ -738,6 +742,27 @@ impl YoutubeUserState {
         changed
     }
 
+    /// Forget what was watched: how far each video got and the user's viewed
+    /// verdicts. Lists, tastes and filters stay. `false` when there was nothing.
+    pub fn clear_watched(&mut self, now: i64) -> bool {
+        let had = !self.watch_metrics.is_empty() || !self.manual_viewed.is_empty();
+        self.watched_cleared_at_unix = self.watched_cleared_at_unix.max(now);
+        self.drop_cleared();
+        // A record from a clock that ran ahead goes too.
+        self.watch_metrics.clear();
+        self.manual_viewed.clear();
+        had
+    }
+
+    /// Drop the watch records from before the last clearing.
+    fn drop_cleared(&mut self) {
+        let cleared = self.watched_cleared_at_unix;
+        self.watch_metrics
+            .retain(|_, metrics| metrics.last_watched_at_unix > cleared);
+        self.manual_viewed
+            .retain(|_, mark| mark.updated_at_unix > cleared);
+    }
+
     pub fn set_view_prefs(&mut self, prefs: ViewPrefs, now: i64) {
         self.view_prefs = ViewPrefs {
             updated_at_unix: now,
@@ -747,8 +772,18 @@ impl YoutubeUserState {
 
     /// Merge another copy of the state into this one, record by record; the
     /// record with the newer `updated_at_unix` wins (this copy on a tie).
-    pub fn merge_from(&mut self, other: Self) -> MergeSummary {
+    pub fn merge_from(&mut self, mut other: Self) -> MergeSummary {
         let mut summary = MergeSummary::default();
+
+        if self.watched_cleared_at_unix != other.watched_cleared_at_unix {
+            let cleared = self
+                .watched_cleared_at_unix
+                .max(other.watched_cleared_at_unix);
+            for state in [&mut *self, &mut other] {
+                state.watched_cleared_at_unix = cleared;
+                state.drop_cleared();
+            }
+        }
 
         for group in other.groups {
             match self.groups.iter_mut().find(|g| g.id == group.id) {
@@ -940,6 +975,17 @@ impl YoutubeUserState {
         self.watch_later
             .retain(|e| is_video_id(&e.video.video_id) && seen.insert(e.video.video_id.clone()));
         self.favorite_videos.retain(|id, _| is_video_id(id));
+        // Earlier versions kept the account's progress with the card.
+        for entry in &mut self.watch_later {
+            entry.video.yt_watched_percent = None;
+        }
+        for video in self
+            .favorite_videos
+            .values_mut()
+            .filter_map(|mark| mark.video.as_mut())
+        {
+            video.yt_watched_percent = None;
+        }
         self.manual_viewed.retain(|id, _| is_video_id(id));
         let mut signals: Vec<TasteSignal> = Vec::with_capacity(self.taste_signals.len());
         for mut signal in std::mem::take(&mut self.taste_signals) {
@@ -1337,6 +1383,15 @@ impl YoutubeManager {
         }
     }
 
+    /// Forget what was watched ([`YoutubeUserState::clear_watched`]), in a private
+    /// session too. An undo does not bring a verdict back. The caller clears the
+    /// files with [`YoutubeManagerStore::clear_watched`].
+    pub fn clear_watched(&mut self, now: i64) {
+        self.state.clear_watched(now);
+        self.undo
+            .retain(|action| !matches!(action, TriageAction::MarkViewed { .. }));
+    }
+
     /// Record a playback observation. Refused in a private session.
     pub fn record_playback(
         &mut self,
@@ -1407,13 +1462,15 @@ impl YoutubeManager {
                 }))
             }
             TriageAction::WatchLater {
-                video,
+                mut video,
                 present,
                 index,
             } => {
                 if !is_video_id(&video.video_id) {
                     return Err(TriageError::Invalid);
                 }
+                // The list outlives the account, so its progress does not go in.
+                video.yt_watched_percent = None;
                 let current = state.watch_later_index(&video.video_id);
                 if current.is_some() == present {
                     return Ok(None);
@@ -1454,10 +1511,11 @@ impl YoutubeManager {
                     index: current,
                 }))
             }
-            TriageAction::Favorite { video, starred } => {
+            TriageAction::Favorite { mut video, starred } => {
                 if !is_video_id(&video.video_id) {
                     return Err(TriageError::Invalid);
                 }
+                video.yt_watched_percent = None;
                 let previous = state.favorite_videos.get(&video.video_id).cloned();
                 if previous.as_ref().is_some_and(|m| m.starred) == starred {
                     return Ok(None);
@@ -1692,6 +1750,9 @@ pub struct FeedCache {
     pub feeds: BTreeMap<String, CachedFeed>,
     pub channels: Vec<FeedChannel>,
     pub channels_fetched_at_unix: Option<i64>,
+    /// The subscribed-channels list while its pages still come in.
+    #[serde(skip)]
+    incoming_channels: Vec<FeedChannel>,
 }
 
 impl Default for FeedCache {
@@ -1701,6 +1762,7 @@ impl Default for FeedCache {
             feeds: BTreeMap::new(),
             channels: Vec::new(),
             channels_fetched_at_unix: None,
+            incoming_channels: Vec::new(),
         }
     }
 }
@@ -1731,21 +1793,35 @@ impl FeedCache {
         self.prune(now);
     }
 
-    /// Store a page of the subscribed-channels list.
+    /// Store a page of the subscribed-channels list. The list and its time change
+    /// with the last page only: a read that breaks off leaves the earlier list, and
+    /// the next visit reads again.
     pub fn store_channels(&mut self, page: &BrowsePage, first_page: bool, now: i64) {
         if first_page {
-            self.channels.clear();
-            self.channels_fetched_at_unix = Some(now);
+            self.incoming_channels.clear();
         }
         for channel in &page.channels {
             if !self
-                .channels
+                .incoming_channels
                 .iter()
                 .any(|c| c.channel_id == channel.channel_id)
             {
-                self.channels.push(channel.clone());
+                self.incoming_channels.push(channel.clone());
             }
         }
+        if page.continuation.is_none() {
+            self.channels = std::mem::take(&mut self.incoming_channels);
+            self.channels_fetched_at_unix = Some(now);
+        }
+    }
+
+    /// Drop the account's own progress from the cards. `false` when none had any.
+    pub fn forget_progress(&mut self) -> bool {
+        let mut had = false;
+        for video in self.feeds.values_mut().flat_map(|feed| &mut feed.videos) {
+            had |= video.yt_watched_percent.take().is_some();
+        }
+        had
     }
 
     #[must_use]
@@ -1886,6 +1962,33 @@ impl YoutubeManagerStore {
             export_state_json(state).as_bytes(),
         )?;
         Ok(StoreWrite::Written)
+    }
+
+    /// Whether the saved user state still has progress of the account, as earlier
+    /// versions wrote it. Loading drops it; the file keeps it until the next save.
+    #[must_use]
+    pub fn holds_account_progress(&self) -> bool {
+        read_optional(&self.user_state_path(), MAX_STATE_BYTES)
+            .ok()
+            .flatten()
+            .is_some_and(|text| text.contains("\"yt_watched_percent\""))
+    }
+
+    /// Forget what was watched in both files: the user state
+    /// ([`YoutubeUserState::clear_watched`]) and the progress in the cached cards.
+    /// A state file that cannot be read is an error and stays as it is.
+    pub fn clear_watched(&self, now: i64) -> io::Result<()> {
+        let state = self.load_user_state().and_then(|mut state| {
+            if state.clear_watched(now) {
+                self.save_user_state(&state, false)?;
+            }
+            Ok(())
+        });
+        let mut cache = self.load_feed_cache();
+        if cache.forget_progress() {
+            self.save_feed_cache(&cache, false)?;
+        }
+        state
     }
 
     /// The cached feeds; empty when the file is missing, damaged or of another

@@ -18,6 +18,7 @@ fn reply_with(id: &str) -> Value {
 }
 
 /// Serves replies one by one. Each waits for a permit and reports the request it got.
+/// `set_cookie` in a reply is sent as a header too, and `status` as the status line.
 fn server(replies: Vec<Value>) -> (String, Sender<()>, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -46,9 +47,14 @@ fn server(replies: Vec<Value>) -> (String, Sender<()>, Receiver<String>) {
                 .unwrap();
             wait.recv().unwrap();
             let body = reply.to_string();
+            let cookie = reply["set_cookie"]
+                .as_str()
+                .map(|cookie| format!("Set-Cookie: {cookie}\r\n"))
+                .unwrap_or_default();
+            let status = reply["status"].as_str().unwrap_or("200 OK");
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -187,6 +193,237 @@ fn a_reply_that_arrives_after_going_private_is_dropped() {
     assert_eq!(read.join().unwrap(), json!({}));
     assert_eq!(view(&page, "subscriptions")["total"], 0);
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn cookies_rotated_by_a_dropped_reply_are_handed_back_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reply = reply_with("vidLegacy01");
+    reply["set_cookie"] = "SIDCC=rotated-fixture; Domain=.youtube.com; Path=/; Secure".into();
+    let (origin, permit, requests) = server(vec![reply]);
+    let page = Arc::new(page(dir.path(), false, &origin));
+    let reader = page.clone();
+    let read = std::thread::spawn(move || {
+        ask(
+            &reader,
+            json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
+        )
+    });
+    requests.recv().unwrap();
+    ask(&page, json!({"op": "forget", "session": 1}));
+    permit.send(()).unwrap();
+    let reply = read.join().unwrap();
+    assert_eq!(reply.as_object().unwrap().len(), 1);
+    assert_eq!(reply["rotated"][0]["name"], "SIDCC");
+    assert_eq!(reply["rotated"][0]["value"], "rotated-fixture");
+    for page in [&*page, &YoutubePage::new(dir.path(), false)] {
+        assert_eq!(view(page, "subscriptions")["total"], 0);
+    }
+}
+
+#[test]
+fn cookies_rotated_by_a_refusal_are_handed_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, permit, _requests) = server(vec![json!({
+        "status": "429 Too Many Requests",
+        "set_cookie": "SIDCC=rotated-fixture; Domain=.youtube.com; Path=/; Secure",
+    })]);
+    let page = page(dir.path(), false, &origin);
+    permit.send(()).unwrap();
+    let reply = ask(
+        &page,
+        json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
+    );
+    assert_eq!(reply["error"], BrowseError::RateLimited.user_message());
+    assert_eq!(reply["signed_out"], false);
+    assert_eq!(reply["rotated"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["rotated"][0]["value"], "rotated-fixture");
+}
+
+fn channels_page(id: &str, next: Option<&str>) -> Value {
+    json!({"contents": {"sectionListRenderer": {"contents": [
+        {"itemSectionRenderer": {"contents": [{"channelRenderer": {
+            "channelId": id,
+            "title": {"simpleText": "Channel"}
+        }}]}},
+        next.map(|token| json!({"continuationItemRenderer": {"continuationEndpoint": {
+            "continuationCommand": {"token": token}
+        }}}))
+    ]}}})
+}
+
+#[test]
+fn a_channel_list_that_breaks_off_leaves_the_earlier_one() {
+    const OTHER: &str = "UC_x5XG1OV2P6uZZ5FSM9Ttx";
+    let refused = || json!({"status": "500 Internal Server Error"});
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, permit, _requests) = server(vec![
+        channels_page(CHANNEL, Some("next")),
+        refused(),
+        channels_page(CHANNEL, Some("next")),
+        channels_page(OTHER, None),
+        channels_page(CHANNEL, Some("next")),
+        refused(),
+    ]);
+    let page = page(dir.path(), false, &origin);
+    let read = || {
+        permit.send(()).unwrap();
+        permit.send(()).unwrap();
+        let reply = ask(
+            &page,
+            json!({"op": "fetch", "feed": "channels", "session": 0, "cookies": account()}),
+        );
+        let shown = view(&page, "subscriptions");
+        let ids: Vec<String> = shown["navigation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["section"] == "channels")
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        (
+            reply["error"].is_null(),
+            ids,
+            shown["channels_fresh"] == true,
+        )
+    };
+    assert_eq!(read(), (false, vec![], false));
+    let both = vec![format!("channel:{CHANNEL}"), format!("channel:{OTHER}")];
+    assert_eq!(read(), (true, both.clone(), true));
+    assert_eq!(read(), (false, both, true));
+}
+
+#[test]
+fn clearing_the_history_forgets_what_was_watched_and_keeps_the_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reply = reply_with("vidLegacy01");
+    let card = concat!(
+        "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content",
+        "/richGridRenderer/contents/0/richItemRenderer/content/videoRenderer",
+    );
+    reply.pointer_mut(card).unwrap()["thumbnailOverlays"] =
+        json!([{"thumbnailOverlayResumePlaybackRenderer": {"percentDurationWatched": 40}}]);
+    let (origin, permit, _requests) = server(vec![reply]);
+    let page = page(dir.path(), false, &origin);
+    let other = YoutubePage::new(dir.path(), false);
+    permit.send(()).unwrap();
+    ask(
+        &page,
+        json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
+    );
+    assert_eq!(view(&page, "subscriptions")["items"][0]["percent"], 40);
+    let progress = |page: &YoutubePage, id: &str| {
+        ask(
+            page,
+            json!({"op": "progress", "url": format!("https://www.youtube.com/watch?v={id}"),
+                   "position": 750.0, "duration": 750.0, "finished": true}),
+        )
+    };
+    let mark = |action: &str| {
+        ask(
+            &page,
+            json!({"op": "triage", "action": action, "video_id": "vidLegacy01"}),
+        )
+    };
+    mark("later");
+    mark("viewed");
+    progress(&other, "vidOther001");
+
+    assert_eq!(ask(&page, json!({"op": "clear_watched"})), json!({}));
+
+    let shown = view(&page, "subscriptions");
+    assert_eq!(shown["items"][0]["id"], "vidLegacy01");
+    assert_eq!(shown["items"][0]["percent"], Value::Null);
+    assert_eq!(view(&page, "watch_later")["total"], 1);
+    // An undo goes over the verdict to what was done before it.
+    ask(&page, json!({"op": "undo"}));
+    assert_eq!(view(&page, "watch_later")["total"], 0);
+    // Another copy of the player that still remembers does not bring it back.
+    ask(&other, json!({"op": "topic", "query": "jazz"}));
+    let saved = YoutubeManagerStore::new(dir.path());
+    let state = saved.load_user_state().unwrap();
+    assert!(state.watch_metrics.is_empty() && state.manual_viewed.is_empty());
+    assert_eq!(state.active_saved_topics().count(), 1);
+    assert!(!saved.load_feed_cache().forget_progress());
+
+    // In a private session the files are cleared as well.
+    let private = YoutubePage::new(dir.path(), true);
+    std::thread::sleep(std::time::Duration::from_millis(1100)); // a later second than the clearing
+    progress(&page, "vidLegacy01");
+    assert_eq!(saved.load_user_state().unwrap().watch_metrics.len(), 1);
+    assert_eq!(ask(&private, json!({"op": "clear_watched"})), json!({}));
+    assert!(saved.load_user_state().unwrap().watch_metrics.is_empty());
+}
+
+#[test]
+fn a_video_that_goes_on_in_another_copy_starts_anew_after_a_clearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = YoutubePage::new(dir.path(), false);
+    let other = YoutubePage::new(dir.path(), false);
+    let watch = |page: &YoutubePage, position: f64, finished: bool| {
+        ask(
+            page,
+            json!({"op": "progress", "url": "https://www.youtube.com/watch?v=vidLegacy01",
+                   "position": position, "duration": 100.0, "finished": finished}),
+        )
+    };
+    watch(&other, 100.0, true);
+    assert_eq!(ask(&page, json!({"op": "clear_watched"})), json!({}));
+    assert_eq!(watch(&other, 10.0, false)["changed"], true);
+    let state = YoutubeManagerStore::new(dir.path())
+        .load_user_state()
+        .unwrap();
+    let metrics = &state.watch_metrics["vidLegacy01"];
+    assert_eq!((metrics.completed, metrics.completion_ratio), (false, 0.1));
+}
+
+#[test]
+fn a_state_that_cannot_be_read_does_not_keep_the_progress_in_the_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = YoutubeManagerStore::new(dir.path());
+    let mut cache = FeedCache::default();
+    let video = FeedVideo {
+        video_id: "vidLegacy01".into(),
+        yt_watched_percent: Some(40),
+        ..FeedVideo::default()
+    };
+    let page = BrowsePage {
+        videos: vec![video],
+        ..BrowsePage::default()
+    };
+    cache.store_page(&FeedKey::Subscriptions, &page, true, unix_now());
+    store.save_feed_cache(&cache, false).unwrap();
+    let file = dir.path().join("youtube-manager.json");
+    std::fs::write(&file, "{\"version\": 99}").unwrap();
+
+    let page = YoutubePage::new(dir.path(), false);
+    let reply = ask(&page, json!({"op": "clear_watched"}));
+    assert!(reply["error"].is_string());
+    assert!(!store.load_feed_cache().forget_progress());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"version\": 99}");
+}
+
+#[test]
+fn the_accounts_progress_is_taken_out_of_the_saved_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("youtube-manager.json");
+    let video = json!({"video_id": "vidLegacy01", "title": "Kernel", "yt_watched_percent": 40});
+    let old = json!({"version": 1,
+        "watch_later": [{"video": video, "added_at_unix": 1}],
+        "favorite_videos": {"vidLegacy01": {"starred": true, "video": video}}});
+    std::fs::write(&file, old.to_string()).unwrap();
+    // A private session writes nothing.
+    let _private = YoutubePage::new(dir.path(), true);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old.to_string());
+
+    let page = YoutubePage::new(dir.path(), false);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("yt_watched_percent"));
+    for feed in ["watch_later", "favorites"] {
+        let shown = view(&page, feed);
+        assert_eq!(shown["items"][0]["id"], "vidLegacy01");
+        assert_eq!(shown["items"][0]["percent"], Value::Null);
+    }
 }
 
 #[test]
