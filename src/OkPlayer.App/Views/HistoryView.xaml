@@ -60,7 +60,8 @@
                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             <TextBox x:Name="SearchBox" Grid.Column="1" PlaceholderText="Search&#x2026;"
                                      BorderThickness="0" Background="Transparent" Padding="0" MinHeight="0"
-                                     FontSize="13" TextChanged="OnSearchChanged" KeyDown="OnSearchKeyDown">
+                                     FontSize="13" TextChanged="OnSearchChanged" KeyDown="OnSearchKeyDown"
+                                     GotFocus="OnSearchFocusChanged" LostFocus="OnSearchFocusChanged">
                                 <TextBox.Resources>
                                     <!-- The rounded SearchWrap Border is the only search chrome. Neutralise the stock
                                          TextBox visuals in every state: no accent focus underline, no per-state fill —

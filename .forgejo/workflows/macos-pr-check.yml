@@ -52,11 +52,11 @@ jobs:
     # PR and main builds can use a dedicated polling runner. Manual Beta
     # publication still needs the standard image and its package manager.
     runs-on: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) || 'ubuntu-latest' }}
-    # The polling runner allows 160 minutes. There mac-ci-bridge.py waits up to 140, so
-    # that a build, a verify shard GitHub refused a runner and its rerun all fit. On the
+    # The polling runner allows 160 minutes. There mac-ci-bridge.py waits up to 150, so
+    # that a build GitHub refused a runner once and one without any helper both fit. On the
     # standard runner, which stops a job after 90 minutes, it waits up to 82. The rest is
     # for checkout, artifact download, optional beta publish and Forgejo artifact upload.
-    timeout-minutes: 150
+    timeout-minutes: 158
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.beta_source || github.sha }}
       # Empty for a manual run, which builds without the path check.
@@ -101,11 +101,10 @@ jobs:
         env:
           MAC_CI_GITHUB_TOKEN: ${{ secrets.MAC_CI_GITHUB_TOKEN }}
           # The same condition as runs-on: the polling runner or the standard one.
-          MAX_WAIT_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '140' || '82' }}
-          # Time the jobs may run, without the queue: the sum of their own limits and 15
-          # minutes for a shard that waits for a Mac while another runs, or what fits under
-          # the ceiling of the standard runner.
-          ACTIVE_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '105' || '75' }}
+          MAX_WAIT_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '150' || '82' }}
+          # Time the jobs may run, without the queue: the limit of the Mac that builds and
+          # verifies, or what fits under the ceiling of the standard runner.
+          ACTIVE_MINUTES: ${{ (github.event_name != 'workflow_dispatch' && vars.MAC_CI_BRIDGE_RUNNER) && '145' || '75' }}
         run: |
           ref="mac-ci/$BRANCH"
           if [ "$EVENT_NAME" = pull_request ]; then ref="mac-ci/pr-$PR_NUMBER"; fi

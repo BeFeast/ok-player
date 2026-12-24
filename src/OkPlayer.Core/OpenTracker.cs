@@ -23,13 +23,42 @@ public sealed class OpenTracker
 
     /// <summary>An open begins. Call it before the engine is told, so that no event of the new media has the old
     /// number.</summary>
-    public void Begin() => Interlocked.Increment(ref _current);
+    public void Begin()
+    {
+        Interlocked.Increment(ref _current);
+        _list = null; // the spinner belongs to this open
+    }
 
     public bool LookupInFlight => _lookup is not null;
 
-    /// <summary>Make background passes for the current media stale. It does not end a lookup: a folder scan
-    /// starts here too, and the folder may turn out to hold no media.</summary>
+    /// <summary>Make background passes for the current media stale. Only for what really replaces or closes it: something
+    /// that still has to be read may come to nothing, and then what plays goes on with all it has.</summary>
     public int NextGeneration() => ++Generation;
+
+    /// <summary>The number of the newest thing somebody chose to open or close. What has to be read first takes it along,
+    /// and opens only while it is still the newest: the latest choice wins. The next item of a queue does not
+    /// count.</summary>
+    public int Choice { get; private set; }
+
+    /// <summary>Somebody chose something. It ends neither a lookup nor anything else of the current media: a folder may
+    /// turn out to hold no media, and a playlist may not be readable.</summary>
+    public int Choose() => ++Choice;
+
+    private bool? _list;
+
+    /// <summary>A playlist file is being read behind the loading spinner.</summary>
+    /// <param name="loading">The spinner was there already.</param>
+    public void BeginList(bool loading) => _list = loading && !EngineIsWaiting; // else a lookup that has just ended had it
+
+    /// <summary>Nobody waits for the playlist file any more, or it cannot be opened.</summary>
+    /// <returns>Null when the spinner is not its: something was opened since, or there was no playlist file. Otherwise
+    /// whether a file is still loading, which keeps the spinner.</returns>
+    public bool? EndList()
+    {
+        bool? list = _list;
+        _list = null;
+        return list;
+    }
 
     /// <summary>A new open was accepted. <paramref name="engineIsWaiting"/> is true when its stream has to be
     /// looked up first.</summary>

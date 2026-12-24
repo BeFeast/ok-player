@@ -1207,6 +1207,7 @@ public sealed partial class SettingsWindow : Window
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Content.XamlRoot,
+            RequestedTheme = ((FrameworkElement)Content).ActualTheme,
         };
         try
         {
@@ -1446,7 +1447,16 @@ public sealed partial class SettingsWindow : Window
         BrandAccentSwatch.Background = new SolidColorBrush(
             AccentManager.ToColor(AppearancePalettes.Colors(appearance.Active).Accent));
         BrandAccentText.Text = AppearancePalettes.AccentLabel(appearance.Active);
+        NameChoice(AccentBrandBtn, BrandAccentText.Text, brand);
+        NameChoice(AccentSystemBtn, "System accent", !brand);
         SystemAccentSwatch.Background = new SolidColorBrush(_ui.GetColorValue(Windows.UI.ViewManagement.UIColorType.Accent));
+    }
+
+    /// <summary>What a screen reader says for a card made of a swatch and a text.</summary>
+    private static void NameChoice(Button card, string name, bool selected)
+    {
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, name);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(card, selected ? "Selected" : string.Empty);
     }
 
     /// <summary>One palette card: a swatch of the light and dark canvas with an accent dot, outlined when chosen.</summary>
@@ -1478,15 +1488,21 @@ public sealed partial class SettingsWindow : Window
         // The selected "pill" must lift off the track in both themes: a light card on light Mica, a
         // translucent-white pill on dark (the system card fill is too faint there). Pair it with the
         // theme-aware accent text so the label stays readable (the light-theme accent text is too dark on dark).
-        bool dark = IsDark;
+        b.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
+        if (HighContrast)
+        {
+            b.Background = selected ? Res("OkAccentBrush", Accent) : Transparent;
+            b.Foreground = Res(selected ? "OkOnAccentBrush" : "OkTextBodyBrush", AccentText);
+            return;
+        }
+        // More white than this would take the contrast of the accent text below 4.5.
         b.Background = selected
-            ? (dark ? new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
+            ? (IsDark ? new SolidColorBrush(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF))
                     : Res("CardBackgroundFillColorDefaultBrush", new SolidColorBrush(Colors.White)))
             : Transparent;
         b.Foreground = selected
             ? Res("OkAccentTextBrush", AccentText)
             : Res("OkTextBodyBrush", new SolidColorBrush(Color.FromArgb(0xDE, 0, 0, 0)));
-        b.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
     }
 
     private void StyleCard(Button b, bool selected)
@@ -1546,13 +1562,15 @@ public sealed partial class SettingsWindow : Window
         _ => (Content as FrameworkElement)?.ActualTheme == ElementTheme.Dark,
     };
 
+    private bool HighContrast =>
+        (_themeSettings ??= Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id)).HighContrast;
+
     /// <summary>The brush for the theme this window shows. The application's own lookup answers for the light or dark
     /// mode of Windows: a dark player on a light Windows got the dark text of the light theme on its dark buttons. It is
     /// right in high contrast, which only Windows turns on, and for a key that no theme has.</summary>
     private Brush Res(string key, Brush fallback)
     {
-        _themeSettings ??= Microsoft.UI.System.ThemeSettings.CreateForWindowId(AppWindow.Id);
-        if (!_themeSettings.HighContrast
+        if (!HighContrast
             && AccentManager.ThemedBrush(key, IsDark ? ElementTheme.Dark : ElementTheme.Light) is { } themed)
             return themed;
         return Application.Current.Resources.TryGetValue(key, out var found) && found is Brush brush ? brush : fallback;

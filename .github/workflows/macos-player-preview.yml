@@ -21,17 +21,21 @@ name: macOS player preview
 #
 # Structure:
 #   1. `build` (macos-26): builds the app once, runs Rust and Swift unit tests, checks
-#      rpaths/signature/document-types and bounded smoke, plans the 2x verify shards,
-#      and uploads the intermediate `macos-build-*` receipt.
-#   2. `verify` (macos-26 matrix): downloads the built ZIP once per shard and runs its
-#      deterministic duration-balanced subset of scenarios + negative controls in
-#      parallel, uploading per-shard `macos-verify-shard-*` evidence.
-#   3. `aggregate` (ubuntu-latest): first names why an earlier job failed (no hosted
-#      runner, a failed step, or a failed upload; #1226), then merges the build receipt
-#      and all shard outputs into the canonical evidence layout, fails if any shard or
-#      scenario is missing,
-#      duplicated or failed, and publishes the single `macos-player-<sha>-<run_id>`
+#      rpaths/signature/document-types and bounded smoke, and uploads the intermediate
+#      `macos-build-*` receipt. The same Mac then starts the 2x verification of the ZIP.
+#   2. `gate` (ubuntu-latest): waits until the receipt is there, so that no Mac is asked
+#      for before it has work.
+#   3. `helpers` (up to two more macos-26 Macs): join the verification when GitHub has them.
+#      The verification is cut into parts. Every Mac claims a part, runs its scenarios and
+#      negative controls, uploads `macos-verify-shard-*` and claims the next one, until none
+#      is left (.github/actions/verify-macos-part). A Mac that never comes costs only its help.
+#   4. `aggregate` (ubuntu-latest): starts when the build Mac finds no part to take, and
+#      waits only for parts a helper is still running. It names why an earlier job failed
+#      (no hosted runner, a failed step, or a failed upload; #1226), then merges the build
+#      receipt and all evidence into the canonical layout, fails if any part or scenario is
+#      missing, duplicated or failed, and publishes the single `macos-player-<sha>-<run_id>`
 #      artifact that scripts/mac-ci-bridge.py and scripts/publish-macos-beta.py expect.
+#      Its result is the verdict: the run itself is red when a helper got no Mac.
 #
 # It runs on pull requests that touch the macOS shell, its build inputs or the Rust crates
 # it links, on demand, and on pushes to mac-ci/** branches. Those branches are how Forgejo
@@ -70,6 +74,7 @@ on:
       - 'scripts/mac-ci-bridge.py'
       - 'scripts/verify'
       - 'scripts/verify-macos*'
+      - '.github/actions/verify-macos-part/**'
       - 'brand/**'
       - 'rust/Cargo.toml'
       - 'rust/Cargo.lock'
@@ -101,14 +106,17 @@ jobs:
   build:
     name: Build Apple Silicon app (GitHub-hosted)
     runs-on: macos-26
-    # Usually 23 to 32 minutes; a slow hosted Mac needed more than 35. The limits in
-    # scripts/mac-ci-bridge.py and macos-pr-check.yml have to leave room for this one.
-    timeout-minutes: 50
+    # The build takes 23 to 38 minutes, the verification after it 27 to 33 with two helpers
+    # and about 85 with none. The limits in scripts/mac-ci-bridge.py and macos-pr-check.yml
+    # have to leave room for this one.
+    timeout-minutes: 135
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      run_verify: ${{ steps.plan.outputs.run_verify }}
       verify_mode: ${{ steps.plan.outputs.mode }}
       shard_count: ${{ steps.plan.outputs.shard_count }}
-      matrix: ${{ steps.plan.outputs.matrix }}
+      archive: ${{ steps.handover.outputs.archive }}
     env:
       RUST_TOOLCHAIN: 1.98.1
       RUNTIME_URL: https://github.com/media-kit/libmpv-darwin-build/releases/download/v0.7.2/libmpv-libs_v0.7.2_macos-arm64-video-full.tar.gz
@@ -274,6 +282,7 @@ jobs:
           bash scripts/macos-signing-identity.sh import "$RUNNER_TEMP/signing" | tee -a "$GITHUB_ENV"
 
       - name: Build app
+        timeout-minutes: 50
         shell: bash
         env:
           OKP_MACOS_BUILD_NUMBER: ${{ github.run_number }}
@@ -385,11 +394,6 @@ jobs:
             echo "Signed ad hoc: the MACOS_SIGNING_P12_BASE64 and MACOS_SIGNING_P12_PASSWORD secrets are not set, so macOS treats this build as a new app and asks for folder and network access again." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Remove the temporary signing keychain
-        if: always()
-        shell: bash
-        run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
-
       - name: Upload build receipt for verification shards
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -403,15 +407,178 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
-  verify:
-    name: Verify relocated ZIP at 2× (shard ${{ matrix.shard }}/${{ matrix.total }})
-    needs: build
-    if: needs.build.outputs.run_verify == 'true'
+      # `gate` waits for this step by its name (HANDOVER_STEP in scripts/verify-macos-shards.py).
+      - name: Hand the app over to the verification
+        id: handover
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/build-artifact"
+          cp "$OKP_MACOS_OUTPUT/ok-player-macos-arm64.zip" "$OKP_MACOS_OUTPUT/SHA256SUMS.txt" "$RUNNER_TEMP/build-artifact/"
+          (cd "$RUNNER_TEMP/build-artifact" && shasum -a 256 -c SHA256SUMS.txt)
+          echo "archive=$(cut -c1-12 "$RUNNER_TEMP/build-artifact/SHA256SUMS.txt")" >> "$GITHUB_OUTPUT"
+
+      # From here this Mac is what a helper is: the ZIP and nothing the build left behind.
+      # The app has to run without the runtime it was linked against, and Launch Services
+      # must not know a second copy of it.
+      - name: Leave only the packaged app on this Mac
+        if: steps.plan.outputs.run_verify == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          for app in "$OKP_MACOS_OUTPUT/OK Player.app" "$RUNNER_TEMP"/okp-relocated.*/"OK Player.app"; do
+            test ! -d "$app" || { "$lsregister" -u "$app" || true; rm -rf "$app"; }
+          done
+          rm -rf "$OKP_MPV_PREFIX" "$CARGO_TARGET_DIR"
+          printf '%s=\n' OKP_MPV_PREFIX OKP_MACOS_OUTPUT OKP_MACOS_SUBTITLE_FIXTURES >> "$GITHUB_ENV"
+          command -v gpg >/dev/null || brew install gnupg
+
+      # One step per part, and one to spare. A claim that is lost or breaks off is tried again
+      # inside the step.
+      - name: Verify a part (1)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (2)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (3)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (4)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (5)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (6)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Verify a part (7)
+        if: steps.plan.outputs.run_verify == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ steps.plan.outputs.shard_count }}
+          worker: 0
+          token: ${{ github.token }}
+
+      - name: Remove the temporary signing keychain
+        if: always()
+        shell: bash
+        run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
+
+      # Red, so that a rerun of the failed jobs has a Mac to start.
+      - name: Upload of a claim failed and left a part to nobody
+        if: steps.plan.outputs.run_verify == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TOTAL: ${{ steps.plan.outputs.shard_count }}
+        run: |
+          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" \
+            --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip"
+
+      - name: Upload of the evidence failed
+        if: always() && env.OKP_EVIDENCE_LOST == 'true'
+        shell: bash
+        run: |
+          echo "::error::The evidence of a part did not reach GitHub."
+          exit 1
+
+      - name: A scenario or negative control failed
+        if: always() && env.OKP_SCENARIO_FAILED == 'true'
+        shell: bash
+        run: |
+          echo "::error::A scenario or negative control of a part this Mac ran did not end as expected."
+          exit 1
+
+  gate:
+    name: Wait for the built app
+    runs-on: ubuntu-latest
+    # Up to 20 minutes until the build has a Mac, and the build.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Plan the verification
+        id: plan
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/verify-macos-shards.py plan \
+            --run-smoke "$RUN_SMOKE" \
+            --ref-name "$GITHUB_REF_NAME" \
+            --github-output "$GITHUB_OUTPUT"
+
+      # Fails when the build stores no app, so that a rerun of the failed jobs starts here too.
+      - name: Wait until the build has stored the app
+        if: steps.plan.outputs.mode == 'matrix'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/verify-macos-shards.py wait-for-build
+
+  helpers:
+    name: Help verify the app at 2× (${{ matrix.helper }})
+    needs: gate
+    if: needs.gate.outputs.mode == 'matrix'
     runs-on: macos-26
-    timeout-minutes: 30
+    # Four parts of 14 minutes at most, because the build Mac works too.
+    timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
-      matrix: ${{ fromJson(needs.build.outputs.matrix) }}
+      matrix:
+        helper: [1, 2]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -433,7 +600,20 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           (cd "$RUNNER_TEMP/build-artifact" && shasum -a 256 -c SHA256SUMS.txt)
 
+      # The others may have taken everything while this one waited for its Mac.
+      - name: Is there still work?
+        id: work
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TOTAL: ${{ needs.gate.outputs.shard_count }}
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/verify-macos-shards.py open-parts --total "$TOTAL" \
+            --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip" --github-output "$GITHUB_OUTPUT"
+
       - name: Fetch pinned ffmpeg for scenario fixtures
+        if: steps.work.outputs.open == 'true'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -447,9 +627,11 @@ jobs:
           echo "OKP_VERIFY_FFMPEG=$ffmpeg" >> "$GITHUB_ENV"
 
       - name: Make GnuPG available to the isolated update fixture
+        if: steps.work.outputs.open == 'true'
         run: command -v gpg >/dev/null || brew install gnupg
 
       - name: Import the stable signing identity, if configured
+        if: steps.work.outputs.open == 'true'
         shell: bash
         env:
           OKP_MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
@@ -458,77 +640,106 @@ jobs:
           set -Eeuo pipefail
           bash scripts/macos-signing-identity.sh import "$RUNNER_TEMP/signing" | tee -a "$GITHUB_ENV"
 
-      - name: Run assigned 2× verification shard
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python3 scripts/verify-macos-shards.py run-shard \
-            --shard "${{ matrix.shard }}" \
-            --total "${{ matrix.total }}" \
-            --source-sha "$SOURCE_SHA" \
-            --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip" \
-            --output "$RUNNER_TEMP/shard-output" \
-            --ref-name "$GITHUB_REF_NAME"
+      - name: Verify a part (1)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ needs.gate.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (2)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ needs.gate.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (3)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ needs.gate.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (4)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ needs.gate.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (5)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ needs.gate.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (6)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ needs.gate.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
+
+      - name: Verify a part (7)
+        if: steps.work.outputs.open == 'true'
+        timeout-minutes: 40
+        uses: ./.github/actions/verify-macos-part
+        with:
+          total: ${{ needs.gate.outputs.shard_count }}
+          worker: ${{ matrix.helper }}
+          token: ${{ github.token }}
 
       - name: Remove the temporary signing keychain
         if: always()
         shell: bash
         run: bash scripts/macos-signing-identity.sh cleanup "${OKP_CODESIGN_KEYCHAIN:-}"
 
-      # Artifact creation can time out on GitHub's side after the shard has already
-      # verified everything (#1157). Retry only the upload, under the same name, so a
-      # transient timeout does not discard finished verification or force a rerun.
-      # A permanent failure still fails this job, and the aggregate keeps rejecting
-      # a missing, stale or incomplete shard.
-      - name: Upload shard verification evidence
-        id: upload_evidence
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: macos-verify-shard-${{ matrix.shard }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/shard-output
-          if-no-files-found: warn
-          retention-days: 1
-
-      - name: Wait before retrying the shard evidence upload
-        if: always() && steps.upload_evidence.outcome == 'failure'
+      # Red, so that a rerun of the failed jobs has a Mac to start.
+      - name: Upload of a claim failed and left a part to nobody
+        if: steps.work.outputs.open == 'true'
         shell: bash
-        run: sleep 30
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TOTAL: ${{ needs.gate.outputs.shard_count }}
+        run: |
+          python3 scripts/verify-macos-shards.py open-parts --fail --total "$TOTAL" \
+            --zip "$RUNNER_TEMP/build-artifact/ok-player-macos-arm64.zip"
 
-      - name: Retry the shard evidence upload
-        id: upload_evidence_retry
-        if: always() && steps.upload_evidence.outcome == 'failure'
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: macos-verify-shard-${{ matrix.shard }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/shard-output
-          if-no-files-found: warn
-          retention-days: 1
-          overwrite: true
-
-      - name: Wait before the last shard evidence upload
-        if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
+      - name: Upload of the evidence failed
+        if: always() && env.OKP_EVIDENCE_LOST == 'true'
         shell: bash
-        run: sleep 90
+        run: |
+          echo "::error::The evidence of a part did not reach GitHub."
+          exit 1
 
-      - name: Upload the shard evidence a last time
-        if: always() && steps.upload_evidence.outcome == 'failure' && steps.upload_evidence_retry.outcome == 'failure'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: macos-verify-shard-${{ matrix.shard }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/shard-output
-          if-no-files-found: warn
-          retention-days: 1
-          overwrite: true
+      - name: A scenario or negative control failed
+        if: always() && env.OKP_SCENARIO_FAILED == 'true'
+        shell: bash
+        run: |
+          echo "::error::A scenario or negative control of a part this Mac ran did not end as expected."
+          exit 1
 
   aggregate:
     name: Aggregate macOS build and verification
-    needs: [build, verify]
+    # Not on the helpers: one that waits for a Mac would hold the result back for 20 minutes.
+    needs: build
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 65
     # actions/checks read: the jobs of this run and GitHub's notes on a job it never
     # placed on a hosted runner (#1226).
     permissions:
@@ -541,6 +752,17 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 1
           persist-credentials: false
+
+      # A failed build job is red whatever the helpers find.
+      - name: Wait for the parts a helper still runs
+        if: needs.build.result == 'success' && needs.build.outputs.verify_mode == 'matrix'
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TOTAL: ${{ needs.build.outputs.shard_count }}
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+        run: python3 scripts/verify-macos-shards.py wait-for-evidence --total "$TOTAL" --archive "$ARCHIVE"
 
       # Before any download: a build or shard that never got a macos-26 runner has no
       # artifact, and the summary says so instead of reporting only a missing ZIP.
@@ -568,7 +790,7 @@ jobs:
           path: ${{ runner.temp }}/build-artifact
 
       - name: Download verification shard artifacts
-        if: needs.build.outputs.run_verify == 'true'
+        if: needs.build.outputs.archive != '' && needs.build.outputs.verify_mode != 'skip'
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -580,16 +802,18 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          # The build job also verifies: with an app handed over, its result is about that.
           python3 scripts/verify-macos-shards.py aggregate \
             --mode "${{ needs.build.outputs.verify_mode }}" \
             --expected-shards "${{ needs.build.outputs.shard_count || 0 }}" \
             --source-sha "$SOURCE_SHA" \
+            --archive "${{ needs.build.outputs.archive }}" \
             --build-dir "$RUNNER_TEMP/build-artifact" \
             --shards-dir "$RUNNER_TEMP/shards" \
             --output "$RUNNER_TEMP/merged" \
             --summary "$GITHUB_STEP_SUMMARY" \
-            --build-result "${{ needs.build.result }}" \
-            --verify-result "${{ needs.verify.result }}" \
+            --build-result "${{ needs.build.outputs.archive != '' && 'success' || needs.build.result }}" \
+            --verify-result "${{ needs.build.result }}" \
             --jobs-json "$RUNNER_TEMP/run-jobs.json"
 
       - name: Upload player and native evidence

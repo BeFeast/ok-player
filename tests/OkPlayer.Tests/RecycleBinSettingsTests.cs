@@ -134,7 +134,7 @@ public sealed class RecycleBinSettingsTests(Xunit.Abstractions.ITestOutputHelper
         File.Move(film, _disk["aside.mkv"]);
         string second = Sum(Film(film));
 
-        Assert.NotEqual(RecycleResult.InBin, Recycle(film, asked));
+        Assert.Equal(RecycleResult.NotMoved, Recycle(film, asked)); // also when only the last look finds it out
 
         Assert.Equal((first, second), (Sum(_disk["aside.mkv"]), Sum(film)));
     }

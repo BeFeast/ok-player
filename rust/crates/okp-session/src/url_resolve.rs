@@ -5872,6 +5872,7 @@ def log(msg):
 def send(rid, obj):
     print(f"OKP_EJS_FRAME:{{nonce}}:{{rid}}:" + json.dumps(obj), flush=True)
 send(0, {{"ok": True, "ready": True}})
+log("READY")
 for ln in sys.stdin:
     ln = ln.strip()
     if not ln:
@@ -6281,6 +6282,15 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             .broker
             .shim_path()
             .to_path_buf();
+        let logged = |text: &str| {
+            wait_for(|| {
+                let log = fs::read_to_string(&worker_log).unwrap_or_default();
+                log.contains(text).then_some(())
+            });
+        };
+        // A request that comes before the worker has started is given up after two seconds and
+        // goes to Deno itself. On a loaded machine the start of Python takes longer.
+        logged("READY");
         let hang_script = format!(
             "{lib_js}\n{core_js}\nconsole.log(JSON.stringify(jsc.default({{\"type\":\"player\",\"player\":\"HANG_FOREVER\",\"requests\":[{{\"type\":\"n\",\"challenges\":[\"h1\"]}}]}})));\n"
         );
@@ -6305,11 +6315,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             child.wait_with_output().unwrap()
         });
 
-        let got_hang = wait_for(|| {
-            let text = fs::read_to_string(&worker_log).unwrap_or_default();
-            text.contains("GOT_HANG").then_some(true)
-        });
-        assert!(got_hang);
+        logged("GOT_HANG");
 
         let drop_start = Instant::now();
         resolver.set_private(true);

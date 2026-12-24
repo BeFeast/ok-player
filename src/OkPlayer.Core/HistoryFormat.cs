@@ -101,9 +101,18 @@ public static class HistoryFormat
             int minIn = Math.Max(1, (int)Math.Round(position / 60));
             return new HistoryRowState(HistoryStateKind.Barely, pct, $"{minIn}m in · {(int)Math.Round(pct * 100)}%");
         }
-        int leftMin = Math.Max(1, (int)Math.Ceiling((duration - position) / 60));
-        return new HistoryRowState(HistoryStateKind.Progress, pct, $"{leftMin}m left");
+        return new HistoryRowState(HistoryStateKind.Progress, pct, $"{MinutesLeft(duration - position)}m left");
     }
+
+    /// <summary>The same for a card of Home, with the hours by themselves: "1h 52m left". Home and History round alike, so
+    /// one film never has two times.</summary>
+    public static string TimeLeft(double seconds)
+    {
+        int minutes = MinutesLeft(seconds);
+        return minutes >= 60 ? $"{minutes / 60}h {minutes % 60}m left" : $"{minutes}m left";
+    }
+
+    private static int MinutesLeft(double seconds) => Math.Max(1, (int)Math.Ceiling(seconds / 60));
 
     /// <summary>A short location breadcrumb for the row's secondary line: the last two folder segments
     /// of the file's directory joined with " › " (e.g. "Severance › Season 02"). Bare drive roots

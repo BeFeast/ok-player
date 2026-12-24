@@ -141,12 +141,13 @@ public sealed partial class PlayerView : UserControl
     public PlayerView()
     {
         _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools);
+        _youTubePlaylists = new OkPlayer.Core.YouTubePlaylistOpener(_youTubeTools);
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
-            (text, path) => _folderDrop.Matches(text, path, _jellyfinQueue!.TitleOf(path)));
+            (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin);
-        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, _jellyfinQueue.TitleOf,
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         _posters = NewPosters();
         InitializeComponent();
@@ -246,6 +247,7 @@ public sealed partial class PlayerView : UserControl
         if (_viewUnloaded) return;
         _viewUnloaded = true;
         _opens.CancelLookup();
+        _youTubePlaylists.Cancel();
         Log.Step("player shutdown: stopping timers and saving progress");
         _opens.NextGeneration();
         _previewToken++;
@@ -275,6 +277,7 @@ public sealed partial class PlayerView : UserControl
         _scribeWindow?.Shutdown();
         CloseMusicLibrary();
         _lyrics.Dispose();
+        ClosePlaylists();
         _clipDialog?.Stop();
         CloseSaveVideo();
         CloseInFocus();
@@ -459,6 +462,7 @@ public sealed partial class PlayerView : UserControl
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         // Pre-fill from the clipboard when it holds a link, so "Open URL" doubles as paste-a-URL: copy a link in
         // the browser, click here, press Enter. Fire-and-forget so a slow/large clipboard provider can't delay
@@ -539,7 +543,30 @@ public sealed partial class PlayerView : UserControl
             : "The playback engine could not start, so media will not play. " +
               "(" + FirstLine(ex.Message) + ")")
             + " Details are in the log folder: %LOCALAPPDATA%\\OkPlayer\\logs";
+        EngineNotice.Visibility = Visibility.Visible;
         EngineNotice.IsOpen = true;
+    }
+
+    /// <summary>What was chosen in another window did not open. This window has said why, but it is behind that
+    /// one.</summary>
+    private string NotOpenedNotice => Video.EngineInitFailure is null
+        ? "It could not be opened."
+        : "Nothing can play on this machine. The main window of OK Player says why.";
+
+    /// <summary>The notice takes a row of its own above Home. The short messages appear at the same height, so they move
+    /// below it.</summary>
+    private void OnEngineNoticeSizeChanged(object sender, SizeChangedEventArgs e) => PlaceToast();
+
+    private void OnEngineNoticeClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        EngineNotice.Visibility = Visibility.Collapsed; // its margin goes too
+        PlaceToast();
+    }
+
+    private void PlaceToast()
+    {
+        bool notice = EngineNotice.Visibility == Visibility.Visible;
+        ToastHost.Margin = new Thickness(0, notice ? EngineNotice.Margin.Top + EngineNotice.ActualHeight + 12 : 64, 0, 0);
     }
 
     private static string FirstLine(string s)
@@ -1188,6 +1215,7 @@ public sealed partial class PlayerView : UserControl
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         try
         {
@@ -1319,6 +1347,7 @@ public sealed partial class PlayerView : UserControl
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         try
         {
@@ -1356,14 +1385,13 @@ public sealed partial class PlayerView : UserControl
     private void CloseFile()
     {
         _queueResume.Cancel();
+        Choose(); // also when nothing is open yet: a playlist may still be on its way
         if (!Vm.HasMedia)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
         }
         _opens.CancelLookup();
-        _jellyfinQueue.Cancel();
-        _chosenOpens++;
         SaveProgress();          // persist the outgoing file's position before we unload it
         _jellyfin?.StopWatching();
         if (_panelOpen)
@@ -1461,7 +1489,7 @@ public sealed partial class PlayerView : UserControl
             // time-left chip, and reopen from zero (resume skips finished records — #767). Unfinished
             // entries keep their time-left chip and resume behaviour unchanged.
             var (chip, progress) = OkPlayer.Core.RecentsShelf.CardState(
-                rec.Position, rec.Duration, rec.Finished, FormatTimeLeft(rec.Duration - rec.Position));
+                rec.Position, rec.Duration, rec.Finished, HistoryFormat.TimeLeft(rec.Duration - rec.Position));
             var entry = new RecentEntry
             {
                 Path = path,
@@ -1544,13 +1572,6 @@ public sealed partial class PlayerView : UserControl
         return h > 0 ? $"{h}h {m}m" : $"{m}m";
     }
 
-    private static string FormatTimeLeft(double seconds)
-    {
-        int total = (int)Math.Max(0, seconds);
-        int h = total / 3600, m = total % 3600 / 60;
-        return h > 0 ? $"{h}h {m}m left" : $"{Math.Max(1, m)}m left";
-    }
-
     // ---- media info (design band 13: Streams) ----
 
     private MediaInfoWindow? _mediaInfoWindow; // the open inspector window (single instance), or null
@@ -1625,6 +1646,7 @@ public sealed partial class PlayerView : UserControl
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
         _youTubeWindow?.PrivateChanged(_history.Private);
+        PlaylistsPrivateChanged();
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
@@ -2529,13 +2551,15 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>Open a file given on the command line ("Open with"). If the engine isn't up yet, hold it
-    /// and open on EngineReady.</summary>
+    /// and open on EngineReady. If it could not start, open it now: that tries the engine again and says what is
+    /// wrong, and nothing else would ever open what is held.</summary>
     public void QueueInitialFile(string path, double? resumeSeconds = null, int? subTrack = null, int? audioTrack = null)
     {
-        if (Video.Engine is not null)
+        if (Video.Engine is not null || Video.EngineInitFailure is not null)
         {
             OpenMedia(path, startAt: resumeSeconds);
-            ApplyLaunchTracks(subTrack, audioTrack);
+            if (Video.Engine is not null)
+                ApplyLaunchTracks(subTrack, audioTrack);
         }
         else
         {
@@ -2550,6 +2574,11 @@ public sealed partial class PlayerView : UserControl
     /// file loads, so this is set once right after open — no per-open latch needed. -1 means "none"/off.</summary>
     private void ApplyLaunchTracks(int? subTrack, int? audioTrack)
     {
+        if (_youTubePlaylists.Reading)
+        {
+            _playlistTracks = (subTrack, audioTrack); // for its first video, not for what still plays
+            return;
+        }
         // -1 = explicit off; >= 1 = a real (1-based) mpv track. 0 would mean "auto" to mpv, so ignore it —
         // LaunchArgs already rejects 0, this just keeps the apply site self-defending.
         if (subTrack is int s)
@@ -2595,11 +2624,14 @@ public sealed partial class PlayerView : UserControl
         var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {
-            ShowToast("This YouTube link is not a single video");
+            if (OkPlayer.Core.YouTubePlaylistOpener.PageOf(pathOrUrl) is { } playlist)
+                _ = OpenYouTubePlaylistAsync(playlist, startAt);
+            else
+                ShowToast("This YouTube link is not a video or a playlist");
             return;
         }
         if (!_keepPage)
-            _chosenOpens++;
+            Choose();
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
         if (youTube is not null)
             pathOrUrl = youTube.WatchUrl; // one address per video for history, bookmarks and the playlist
@@ -2700,7 +2732,7 @@ public sealed partial class PlayerView : UserControl
     /// or just the file name for a local path.</summary>
     private string DisplayNameFor(string pathOrUrl)
     {
-        if (_jellyfinQueue.TitleOf(pathOrUrl) is { } title)
+        if (TitleOf(pathOrUrl) is { } title)
             return title;
         if (pathOrUrl.Contains("://", StringComparison.Ordinal))
             return pathOrUrl;
@@ -2738,6 +2770,7 @@ public sealed partial class PlayerView : UserControl
         if (_playlist?.SetCurrent(key) == true)
             return;
         _queueResume.QueueOpened(_history.Private);
+        _privateQueues.Opened();
         if (isUrl)
         {
             _playlist = new OkPlayer.Core.Playlist(new[] { key }, key, sort: false)
@@ -2752,7 +2785,7 @@ public sealed partial class PlayerView : UserControl
         // so the file would never actually start (the loading spinner would hang forever). Scan off the UI
         // thread instead; the playlist fills in a moment later. Until then, treat playback as single-file.
         _playlist = null;
-        _ = BuildFolderPlaylistAsync(key, _openGeneration);
+        _folderListing = BuildFolderPlaylistAsync(key, _openGeneration);
     }
 
     /// <summary>Enumerate the file's folder off the UI thread and build the folder-as-playlist around it, then
@@ -2778,6 +2811,7 @@ public sealed partial class PlayerView : UserControl
         if (gen != _openGeneration || siblings is null || _playlist is not null)
             return; // superseded by a newer open, unreadable, or another path already set the playlist
         _playlist = new OkPlayer.Core.Playlist(siblings, key) { Repeat = _repeat, Shuffle = _shuffle };
+        _privateQueues.Listed(_playlist);
         RebuildUpNext();
     }
 
@@ -2813,6 +2847,7 @@ public sealed partial class PlayerView : UserControl
             Repeat = _repeat,
             Shuffle = _shuffle,
         };
+        _privateQueues.Listed(_playlist); // it may be new
         int? count = _playlist.QueueInsert(current, paths, mode);
         if (count is null)
         {
@@ -2894,12 +2929,13 @@ public sealed partial class PlayerView : UserControl
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
+        _opens.BeginList(_loading);
         _loading = true;
         LoadingName.Text = DisplayNameFor(m3uPath);
         _loadWatchdog.Stop();
         _loadWatchdog.Start();
         ApplyMediaPresence();
-        int gen = _opens.NextGeneration(); // a newer open (file/folder/another playlist) supersedes this load
+        int chosen = _opens.Choice; // OpenMedia has just counted this one; whatever is chosen meanwhile wins over it
         int switches = _queueResume.PrivateSwitches;
 
         System.Collections.Generic.List<string> valid;
@@ -2919,13 +2955,12 @@ public sealed partial class PlayerView : UserControl
         }
         catch
         {
-            if (gen == _openGeneration) FailPlaylistOpen("Couldn't open this playlist");
+            if (!_viewUnloaded && chosen == _opens.Choice) FailPlaylistOpen("Couldn't open this playlist");
             return;
         }
 
-        if (gen != _openGeneration)
-            return; // superseded by a newer open/close while we were validating — that generation now owns the
-                    // loading state (OpenMedia re-armed it, CloseFile cleared it), so we must NOT touch it here
+        if (_viewUnloaded || chosen != _opens.Choice)
+            return; // something else was chosen while we were validating, and Choose has given the spinner back
 
         if (valid.Count == 0)
         {
@@ -2940,7 +2975,7 @@ public sealed partial class PlayerView : UserControl
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
         _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
         _queueResume.QueueOpened(_history.Private);
-        _queueResume.OpenedSince(switches);
+        OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
     }
@@ -2948,9 +2983,23 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Tear down the loading spinner and surface a toast when a playlist open can't proceed.</summary>
     private void FailPlaylistOpen(string message)
     {
+        EndPlaylistFile();
+        ShowToast(message);
+    }
+
+    /// <summary>The .m3u that is being read gives the loading spinner back, unless something was opened since. A file that
+    /// was loading before it goes on, and so does its spinner.</summary>
+    private void EndPlaylistFile()
+    {
+        if (_opens.EndList() is not { } fileLoads)
+            return;
+        if (fileLoads && _currentPath is { } path)
+        {
+            LoadingName.Text = DisplayNameFor(path);
+            return;
+        }
         _loading = false;
         _loadWatchdog.Stop();
-        ShowToast(message);
         ApplyMediaPresence();
     }
 
