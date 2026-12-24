@@ -987,14 +987,16 @@ mod tests {
 
         let mut machine = playing();
         machine.apply_event(PlayerEvent::Property(PropertyChange::Volume(Some(64.0))));
+        machine.apply_event(PlayerEvent::Property(PropertyChange::Speed(Some(1.5))));
         assert!(matches!(
             machine.apply_command(&PlayerCommand::Close),
             CommandOutcome::Accepted { .. }
         ));
         assert_eq!(machine.status(), PlaybackStatus::Idle);
         assert_eq!(machine.snapshot().source, None);
-        // Volume is engine-global and survives the unload.
+        // Volume and speed are engine-global and survive the unload.
         assert_eq!(machine.snapshot().volume, Some(64.0));
+        assert_eq!(machine.snapshot().speed, Some(1.5));
     }
 
     #[test]
@@ -1054,11 +1056,10 @@ mod tests {
         assert_eq!(machine.snapshot().end_reason, Some(EndReason::Error));
     }
 
-    #[test]
-    fn tracks_and_chapters_events_replace_the_lists() {
-        let mut machine = playing();
+    /// The engine's lists, each with the one entry `n`.
+    fn report_track_and_chapter(machine: &mut PlayerMachine, n: u8) {
         machine.apply_event(PlayerEvent::Tracks(vec![TrackInfo {
-            id: 1,
+            id: n.into(),
             kind: TrackKind::Audio,
             selected: true,
             external: false,
@@ -1067,13 +1068,25 @@ mod tests {
             lang: Some("eng".to_owned()),
         }]));
         machine.apply_event(PlayerEvent::Chapters(vec![ChapterInfo {
-            index: 0,
+            index: n.into(),
             time: 0.0,
             title: Some("Intro".to_owned()),
         }]));
+    }
 
-        assert_eq!(machine.snapshot().tracks.len(), 1);
-        assert_eq!(machine.snapshot().chapters.len(), 1);
+    #[test]
+    fn tracks_and_chapters_events_replace_the_lists() {
+        let mut machine = playing();
+        report_track_and_chapter(&mut machine, 1);
+        report_track_and_chapter(&mut machine, 2);
+
+        let snapshot = machine.snapshot();
+        assert_eq!(
+            snapshot.tracks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [2]
+        );
+        let chapters: Vec<_> = snapshot.chapters.iter().map(|c| c.index).collect();
+        assert_eq!(chapters, [2]);
     }
 
     #[test]
@@ -1107,11 +1120,20 @@ mod tests {
     #[test]
     fn ok_reply_does_not_touch_last_error() {
         let mut machine = playing();
-        machine.apply_event(PlayerEvent::Reply(CommandReply {
+        let ok = PlayerEvent::Reply(CommandReply {
             request_id: 1,
             result: CommandResult::Ok,
-        }));
+        });
+        machine.apply_event(ok.clone());
         assert_eq!(machine.snapshot().last_error, None);
+
+        let error = PlayerError {
+            kind: PlayerErrorKind::LoadFailed,
+            message: "no such file".to_owned(),
+        };
+        machine.apply_event(PlayerEvent::Error(error.clone()));
+        machine.apply_event(ok);
+        assert_eq!(machine.snapshot().last_error, Some(error));
     }
 
     #[test]
@@ -1164,9 +1186,17 @@ mod tests {
         ))));
         assert_eq!(machine.snapshot().volume, Some(70.0));
         assert_eq!(machine.snapshot().speed, Some(1.5));
-        // A fresh open clears per-file state.
+
+        // The next open clears what belonged to the file before it.
+        machine.apply_event(PlayerEvent::Loaded { duration: None });
+        machine.apply_event(PlayerEvent::Property(PropertyChange::SubtitleDelay(0.5)));
+        report_track_and_chapter(&mut machine, 1);
+        let _ = machine.apply_command(&PlayerCommand::Open(OpenRequest::new(local(
+            "/media/b.mkv",
+        ))));
         assert_eq!(machine.snapshot().subtitle_delay, 0.0);
         assert!(machine.snapshot().tracks.is_empty());
+        assert!(machine.snapshot().chapters.is_empty());
     }
 
     #[test]
