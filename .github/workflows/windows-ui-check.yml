@@ -50,7 +50,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $url = gh api 'repos/BtbN/FFmpeg-Builds/releases?per_page=10' `
-            --jq '[.[].assets[] | select(.name | test("^ffmpeg-N-.*-win64-gpl\.zip$")) | .browser_download_url][0]'
+            --jq '[.[].assets[] | select(.name | test("^ffmpeg-N-.*-win64-gpl[.]zip$")) | .browser_download_url][0]'
           if (-not $url) { throw 'No release of ffmpeg was found.' }
           Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP/ffmpeg.zip"
           7z e "$env:RUNNER_TEMP/ffmpeg.zip" -onative/ffmpeg ffmpeg.exe -r -y | Out-Null
