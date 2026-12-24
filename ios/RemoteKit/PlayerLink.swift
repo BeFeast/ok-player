@@ -30,8 +30,14 @@ public enum LinkPhase: Equatable, Sendable {
 /// Whether what the phone and the player say to each other can be read or faked on the way.
 public enum Protection: Equatable, Sendable {
     case protected
-    /// Version 1. `canPair`: the player says that it can do better after one new pairing.
-    case open(canPair: Bool)
+    /// Version 1. `canPair`: the player says that it can do better after one new pairing. Nil until it was asked.
+    case open(canPair: Bool?)
+}
+
+/// A line that stays with the player's name, and whether a new pairing is the way out.
+public struct Advice: Equatable, Sendable {
+    public var text: String
+    public var canPair: Bool
 }
 
 /// The connection to the chosen player: finds it, follows its state once a
@@ -44,7 +50,7 @@ public final class PlayerLink {
     public private(set) var phase = LinkPhase.noPlayer
     public private(set) var info: PlayerInfo?
     public private(set) var clock: PlaybackClock?
-    /// Nil until the first connection to this player.
+    /// Nil without a chosen player.
     public private(set) var protection: Protection?
     /// Grows with every new connection, so screens know when to load again.
     public private(set) var connections = 0
@@ -77,6 +83,12 @@ public final class PlayerLink {
     }
 
     public var state: PlayerState? { clock?.state }
+    /// Never for a protected player that is simply away.
+    public var advice: Advice? {
+        if case .lost(.anotherDevice(let name)) = phase { return Advice(text: RemoteProblem.anotherDevice(name).title, canPair: true) }
+        guard let player, phase != .needsPairing, case .open(let canPair)? = protection else { return nil }
+        return Advice(text: canPair == false ? "Not protected. Update OK Player on \(player.name)." : "Not protected", canPair: canPair == true)
+    }
     public var volume: Int { volumeDraft ?? Int((state?.volume ?? 0).rounded()) }
     /// Where playback is now. It stands still while the player is lost, because nobody knows whether it goes on.
     public func position(at now: Date) -> Double { clock?.position(at: lostAt.map { min($0, now) } ?? now) ?? 0 }
@@ -93,9 +105,15 @@ public final class PlayerLink {
         if player?.id != self.player?.id {
             clock = nil
             info = nil
-            protection = nil
             lostAt = nil
             notice = nil
+        }
+        if player?.id != self.player?.id || protection == nil {
+            switch player.flatMap({ secrets.credential(for: $0.id) }) {
+            case .token?: protection = .open(canPair: nil)
+            case .key?: protection = .protected
+            case nil: protection = nil
+            }
         }
         memory.chosenID = player?.id
         self.player = player

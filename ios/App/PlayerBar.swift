@@ -12,6 +12,7 @@ struct PlayerBar: View {
                 Divider().overlay(Color(.borderSubtle))
             }
             playerButton
+            if let advice = model.link.advice { note(advice) }
         }
         .background(Color(.surfaceRaised), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color(.borderSubtle)) }
@@ -59,6 +60,23 @@ struct PlayerBar: View {
         case .opening: return "Opening…"
         default: return item.subtitle ?? ""
         }
+    }
+
+    private func note(_ advice: Advice) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.open").accessibilityHidden(true)
+            Text(advice.text).frame(maxWidth: .infinity, alignment: .leading)
+            if advice.canPair {
+                Button("Pair again") { model.sheet = .pairAgain }.fontWeight(.semibold).foregroundStyle(Color(.link)).frame(minHeight: 44)
+                    .accessibilityIdentifier("pair-again")
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(Color(.warning))
+        .padding(.horizontal, 12)
+        .padding(.bottom, advice.canPair ? 0 : 10)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("not-protected")
     }
 
     private var playerButton: some View {

@@ -320,6 +320,7 @@ final class PairingTests: XCTestCase {
         let connected = await eventually { link.phase == .connected }
         XCTAssertTrue(connected, "\(link.phase)")
         XCTAssertEqual(link.protection, .protected)
+        XCTAssertNil(link.advice)
         XCTAssertTrue(impostor.paths.isEmpty)
         XCTAssertTrue(transport.requests.isEmpty, "no plain HTTP while the player is there")
         link.suspend()
@@ -344,6 +345,7 @@ final class PairingTests: XCTestCase {
             let link = connect(transport)
             let told = await eventually { link.phase == .lost(problem) }
             XCTAssertTrue(told, "\(what): \(link.phase)")
+            XCTAssertEqual(link.advice, problem == .anotherDevice("Desk") ? Advice(text: "Another device answers as Desk", canPair: true) : nil, what)
             link.suspend()
             XCTAssertTrue(impostor.paths.isEmpty, what)
             for (request, _) in transport.requests {
@@ -409,9 +411,16 @@ final class PairingTests: XCTestCase {
                 request.target == "/v1/info" ? json(infoJSON(paired: isSigned(request), secure: secure)) : json(stateJSON())
             }
             let link = connect(transport)
+            XCTAssertEqual(link.advice, Advice(text: "Not protected", canPair: false), "before the first answer too")
             let connected = await eventually { link.phase == .connected }
             XCTAssertTrue(connected, "\(link.phase)")
             XCTAssertEqual(link.protection, .open(canPair: secure))
+            XCTAssertEqual(link.advice, secure ? Advice(text: "Not protected", canPair: true)
+                : Advice(text: "Not protected. Update OK Player on Desk.", canPair: false))
+            transport.change { _, _ in throw ConnectionFailure.timedOut }
+            let lost = await eventually { link.phase == .lost(.unreachable("Desk")) }
+            XCTAssertTrue(lost)
+            XCTAssertNotNil(link.advice, "it stays while the player is away")
             XCTAssertTrue(transport.secured.isEmpty)
             link.suspend()
         }

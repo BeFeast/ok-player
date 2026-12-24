@@ -86,7 +86,10 @@ final class AppModel {
     }
 
     private func isPaired(_ id: String) -> Bool {
-        if link.player?.id == id, link.phase == .needsPairing { return false }
+        if link.player?.id == id {
+            if link.phase == .needsPairing { return false }
+            if case .lost(.anotherDevice) = link.phase { return false }
+        }
         return remembered.contains { $0.id == id } && secrets.credential(for: id) != nil
     }
 
