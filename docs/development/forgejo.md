@@ -8,7 +8,17 @@ check: repository gates, formatting, Clippy and the workspace tests. "Linux smok
 the packaging policy tests, the virtual display smokes and the longest playback test on
 `main`, and on pull requests that touch what they cover. The repository variable
 `RUST_CHECK_RUNNER` names the runner label of the required job; without it the job runs on
-`ubuntu-latest`. A push to `main` reuses the green check of the pull request it merged when
+`ubuntu-latest`. Two more variables send Clippy and the tests to the build queue:
+`RUST_QUEUE_RUNNER`, the label of a permanent machine with the queue client, and
+`RUST_QUEUE_AUTHORS`, the logins whose pull requests from this repository may use it,
+separated by spaces. Without either one the job stays in its container; deleting one is the
+rollback. Pushes to `main`, forks and other authors always stay in the container. This
+choice is made by the workflow file, which a pull request can change, so it is routing and
+not protection: the runner itself must refuse work that is not allowed on that machine.
+The machine needs what `scripts/ci-rust-requirements.sh runner` lists. The two tasks ask the
+queue for a machine it deletes afterwards, and install there what
+`scripts/ci-rust-requirements.sh workspace` lists. They never run on a permanent machine of the
+queue: a task that finds itself on one stops and names what is missing. A push to `main` reuses the green check of the pull request it merged when
 both have the same git tree. A title or body edit never builds a head that another run has
 built or is building: it reuses the finished build, or fails at once and leaves the result
 to the building run, which reads the declaration again in its last step. Pull request declarations are read live from Forgejo so
