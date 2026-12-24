@@ -10,6 +10,8 @@ final class PlayerSettings {
     var jellyfinLibrary: JellyfinLibrary?
     var remoteControl: RemoteControl?
     private var theme: AppearanceTheme = .auto
+    /// Why this launch runs with default settings although there is a settings file.
+    private(set) var fileNotice: String?
     private let appearanceDefaults: UserDefaults
     private(set) var privateSession = false
     private(set) var retention: HistoryRetention = .forever
@@ -66,7 +68,10 @@ final class PlayerSettings {
 
     func connect(_ client: SessionClient) {
         self.client = client
-        if case .settings(let state)? = client.query(.settings) { theme = state.theme }
+        if case .settings(let state)? = client.query(.settings) {
+            theme = state.theme
+            fileNotice = state.notice
+        }
         if case .playbackSettings(let state)? = client.query(.playbackSettings) { playback = state }
         applyAppearance()
         window?.showTheme(theme, problem: nil)

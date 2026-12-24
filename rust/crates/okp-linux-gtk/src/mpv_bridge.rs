@@ -1757,6 +1757,15 @@ pub(crate) fn configured_raw_mpv_options(
     okp_core::raw_mpv_config::screen_raw_mpv_config(settings.raw_mpv_config(), |_| Ok(())).options()
 }
 
+/// What the viewer is told once after the start: about a settings file that could not be used,
+/// or else about its mpv.conf.
+pub(crate) fn take_startup_notice(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
+    let notice = state.borrow_mut().settings.take_notice();
+    notice
+        .map(str::to_owned)
+        .or_else(|| take_mpv_conf_notice(state))
+}
+
 /// Show the mpv.conf startup notice once.
 pub(crate) fn take_mpv_conf_notice(state: &Rc<RefCell<PlayerState>>) -> Option<String> {
     state.borrow_mut().pending_mpv_conf_notice.take()
@@ -2043,7 +2052,7 @@ pub(crate) fn connect_state_poll(
             status_toast.show(&message);
         }
         poll_replay_cache(&state, &status_toast);
-        if let Some(message) = take_mpv_conf_notice(&state) {
+        if let Some(message) = take_startup_notice(&state) {
             status_toast.show(&message);
         }
         refresh_history(&state);
@@ -3237,6 +3246,19 @@ mod gtk_gl_tests {
             create_regular_mpv_with(&plan, engine_refusing(refused)).expect("an engine starts");
         let player = Rc::try_unwrap(state).ok().unwrap().into_inner();
         (options, player)
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_used_is_told_once() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, "{ half").unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(path),
+            ..PlayerState::default()
+        }));
+        assert!(take_startup_notice(&state).unwrap().contains("damaged"));
+        assert_eq!(take_startup_notice(&state), None);
     }
 
     #[test]

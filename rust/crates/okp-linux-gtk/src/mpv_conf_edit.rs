@@ -9,6 +9,8 @@ pub(crate) struct MpvConfEdit {
     status: gtk::Label,
     status_toast: Rc<StatusToast>,
     question: RefCell<Option<gtk::Window>>,
+    /// The saved text that the editor was filled with.
+    shown: RefCell<String>,
 }
 
 impl MpvConfEdit {
@@ -16,13 +18,23 @@ impl MpvConfEdit {
         buffer: gtk::TextBuffer,
         status: gtk::Label,
         status_toast: Rc<StatusToast>,
+        shown: String,
     ) -> Rc<Self> {
         Rc::new(Self {
             buffer,
             status,
             status_toast,
             question: RefCell::new(None),
+            shown: RefCell::new(shown),
         })
+    }
+
+    pub(crate) fn shown(&self) -> String {
+        self.shown.borrow().clone()
+    }
+
+    pub(crate) fn set_shown(&self, saved: &str) {
+        saved.clone_into(&mut self.shown.borrow_mut());
     }
 
     fn save(&self, state: &Rc<RefCell<PlayerState>>) -> bool {
@@ -37,6 +49,7 @@ impl MpvConfEdit {
             (saved, saved_mpv_config_status(&state))
         };
         self.buffer.set_text(&saved);
+        self.set_shown(&saved);
         self.status.set_text(&status); // not the error of the text that goes
     }
 }
@@ -52,7 +65,7 @@ pub(crate) fn asks_about_mpv_conf_edits(
         return false;
     };
     let text = text_buffer_string(&edit.buffer);
-    if !state.borrow().settings.changes_raw_mpv_config(&text) {
+    if text == edit.shown() || !state.borrow().settings.changes_raw_mpv_config(&text) {
         return false;
     }
     let settings = existing_companion_window(state, CompanionWindowKind::Settings);

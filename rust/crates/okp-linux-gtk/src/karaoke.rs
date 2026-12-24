@@ -169,12 +169,12 @@ pub(crate) fn set_karaoke_vocal_level(state: &Rc<RefCell<PlayerState>>, level: u
     if matches!(reply, DispatchResult::Rejected { .. }) {
         return;
     }
-    let path = state.borrow().settings.path().to_path_buf();
-    if let Ok((updated, _)) =
-        okp_core::settings_store::SettingsStore::edit_karaoke_vocal_level_at(path, clamped)
     {
         let mut st = state.borrow_mut();
-        st.settings = settings::SettingsStore::open_at(updated.path().to_path_buf());
+        st.settings.set_karaoke_vocal_level(clamped);
+        if let Err(error) = st.settings.save() {
+            eprintln!("Failed to save the vocal level: {error}");
+        }
     }
     sync_karaoke_engine(state);
 }
@@ -206,12 +206,15 @@ pub(crate) fn save_karaoke_service(
     service_url: &str,
     token: KaraokeTokenEdit,
 ) -> Result<(), String> {
-    let path = state.borrow().settings.path().to_path_buf();
-    let (updated, _) =
-        okp_core::settings_store::SettingsStore::edit_karaoke_service_at(path, service_url, &token)
-            .map_err(|error| error.to_string())?;
     let mut st = state.borrow_mut();
-    st.settings = settings::SettingsStore::open_at(updated.path().to_path_buf());
+    st.settings
+        .ensure_karaoke_service_seen()
+        .map_err(|error| error.to_string())?;
+    let path = st.settings.path_for_edit();
+    okp_core::settings_store::SettingsStore::edit_karaoke_service_at(path, service_url, &token)
+        .map_err(|error| error.to_string())?;
+    // Read again, not replaced: it may have changes that could not be written until now.
+    st.settings.refresh().map_err(|error| error.to_string())?;
     let (reply, _) = st.karaoke.dispatch(&KaraokeAction::SaveService {
         service_url: service_url.to_owned(),
         token,
