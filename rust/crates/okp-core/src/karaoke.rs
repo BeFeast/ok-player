@@ -1809,6 +1809,13 @@ mod tests {
         let (_dir, media, _cache, key) = fixture();
         assert_eq!(key.len(), 32);
         assert_eq!(cache_key(&media).unwrap(), key);
+        // An edited song may keep its length: then only its time tells.
+        let file = File::options().write(true).open(&media).unwrap();
+        let time = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(time + Duration::from_secs(1)).unwrap();
+        assert_ne!(cache_key(&media).unwrap(), key);
+        file.set_modified(time).unwrap();
+        assert_eq!(cache_key(&media).unwrap(), key);
         fs::write(&media, b"a longer replacement audio body").unwrap();
         assert_ne!(cache_key(&media).unwrap(), key);
     }

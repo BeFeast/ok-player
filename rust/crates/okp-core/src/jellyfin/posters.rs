@@ -229,11 +229,16 @@ mod tests {
         let path = |n| dir.path().join(format!("{n:064x}.jpg"));
         for n in 0..5 {
             fs::write(path(n), [0; 10]).unwrap();
+            // The higher the number, the older the picture.
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * n);
+            let file = fs::File::options().write(true).open(path(n)).unwrap();
+            file.set_modified(time).unwrap();
         }
         make_room(dir.path(), 3, 100).unwrap();
-        assert_eq!((0..5).filter(|&n| path(n).exists()).count(), 3);
+        let kept = || (0..5).filter(|&n| path(n).exists()).collect::<Vec<_>>();
+        assert_eq!(kept(), [0, 1, 2], "the oldest go first");
         make_room(dir.path(), 3, 11).unwrap();
-        assert_eq!((0..5).filter(|&n| path(n).exists()).count(), 1);
+        assert_eq!(kept(), [0]);
         assert_eq!(fs::read(other).unwrap(), b"preserve");
     }
 

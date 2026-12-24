@@ -929,6 +929,17 @@ mod tests {
         let frame = PosterFrame::from_bgr0(&row.repeat(2), (2, 2), 12, (640, 360)).unwrap();
         // Only the first pixel is sampled in so small a frame: blue.
         assert!((frame.luma - 0.114 * 255.0).abs() < 0.1, "{}", frame.luma);
+        // A blue frame stays blue all over: no red, and nothing of the white padding.
+        let row = [[255, 0, 0, 0].repeat(16), vec![255; 8]].concat();
+        let blue = PosterFrame::from_bgr0(&row.repeat(16), (16, 16), row.len(), (640, 360));
+        let blue = decode_image(&blue.unwrap().jpeg).unwrap().into_rgb8();
+        for pixel in blue.pixels() {
+            assert!(
+                pixel[2] > 240 && pixel[0] < 15 && pixel[1] < 15,
+                "{pixel:?}"
+            );
+        }
+        let row = [255, 0, 0, 0, 0, 0, 255, 0, 255, 255, 255, 255];
         for (bytes, size, stride) in [
             (row.to_vec(), (2, 2), 12),
             (row.repeat(2), (4, 2), 12),
