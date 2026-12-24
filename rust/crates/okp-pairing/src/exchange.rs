@@ -46,6 +46,7 @@ pub struct Exchange<'a> {
     pub response: &'a [u8],
 }
 
+#[derive(Clone)]
 struct Binding {
     client_id: String,
     player_id: String,
@@ -182,7 +183,9 @@ impl PlayerPairing {
     /// Checks KE3. Only now has a phone proved that it knows the code. Whatever
     /// the result, this KE2 is spent; after a success the whole pairing is.
     pub fn finish(&mut self, ke3: &[u8]) -> Result<SigningKey, PairingError> {
-        let login = self.login.take().ok_or(PairingError::OutOfOrder)?;
+        // Not `take`: that leaves the bytes of what it moved out in this place.
+        let login = self.login.clone().ok_or(PairingError::OutOfOrder)?;
+        self.login = None;
         let finalization = exactly::<KE3_LEN>(ke3).and_then(|ke3| {
             CredentialFinalization::deserialize(ke3).map_err(|_| PairingError::BadInput)
         })?;
@@ -242,6 +245,17 @@ impl PhoneLogin {
             login: started.state,
         };
         Ok((login, ke1))
+    }
+
+    /// Empties `slot` and wipes its place, which `Option::take` does not do.
+    pub(crate) fn take_from(slot: &mut Option<Self>) -> Option<Self> {
+        let login = slot.as_ref().map(|login| Self {
+            binding: login.binding.clone(),
+            code: login.code.clone(),
+            login: login.login.clone(),
+        });
+        *slot = None;
+        login
     }
 
     /// Checks KE2. On an error nothing may be sent to this player but a
@@ -458,6 +472,48 @@ mod tests {
             phone.key.as_bytes(),
             SigningKey::derive(&finished.session_key).as_bytes()
         );
+    }
+
+    /// Whether the memory of `place` holds `secret`, also where no value is left.
+    fn holds<T>(place: &T, secret: &[u8]) -> bool {
+        let start = std::ptr::from_ref(place).cast::<u8>();
+        let memory: Vec<u8> = (0..size_of::<T>())
+            .map(|at| unsafe { start.add(at).read_volatile() })
+            .collect();
+        memory.windows(secret.len()).any(|bytes| bytes == secret)
+    }
+
+    #[test]
+    fn a_player_that_checked_a_ke3_keeps_nothing_of_the_login() {
+        let code = PairingCode::parse_bytes(CODE).unwrap();
+        let mut player = PlayerPairing::start(&code, PAIRING_ID, &exchange()).unwrap();
+        let (login, ke1) = PhoneLogin::start(&code, &exchange()).unwrap();
+        let ke2 = player.respond(&ke1).unwrap();
+        let ke3 = login.finish(&ke2).unwrap().ke3;
+
+        let state = player.login.as_ref().unwrap().serialize();
+        let session_key = &state[..64];
+        assert!(holds(&player.login, session_key));
+        player.finish(&ke3).unwrap();
+        assert!(!holds(&player.login, session_key));
+    }
+
+    #[test]
+    fn a_phone_login_that_was_taken_leaves_nothing_in_its_place() {
+        let code = PairingCode::parse_bytes(CODE).unwrap();
+        let mut slot = Some(PhoneLogin::start(&code, &exchange()).unwrap().0);
+        // The blind comes first; the ephemeral key and its nonce last.
+        let state = slot.as_ref().unwrap().login.serialize();
+        let blind = &state[..32];
+        let ephemeral = &state[state.len() - 64..state.len() - 32];
+        for secret in [CODE, blind, ephemeral] {
+            assert!(holds(&slot, secret));
+        }
+        assert!(PhoneLogin::take_from(&mut slot).is_some());
+        for secret in [CODE, blind, ephemeral] {
+            assert!(!holds(&slot, secret));
+        }
+        assert!(PhoneLogin::take_from(&mut slot).is_none());
     }
 
     #[test]
