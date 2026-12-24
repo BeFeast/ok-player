@@ -1,0 +1,39 @@
+[
+  {"name": "a song parks the film, and each return swaps them", "steps": [
+    {"do": "choose", "lane": "video", "queue": "Film", "front": "Film", "active": "video", "parked": null},
+    {"do": "choose", "lane": "music", "queue": "Album", "left": 4320, "front": "Album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 4320}},
+    {"do": "return", "left": 79, "front": "Film", "active": "video", "parked": {"queue": "Album", "lane": "music", "position": 79}},
+    {"do": "return", "left": 4400, "front": "Album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 4400}}
+  ]},
+  {"name": "another album keeps the parked film", "steps": [
+    {"do": "choose", "lane": "video", "queue": "Film", "front": "Film", "active": "video", "parked": null},
+    {"do": "choose", "lane": "music", "queue": "Album", "left": 10, "front": "Album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "choose", "lane": "music", "queue": "Other album", "left": 20, "front": "Other album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}}
+  ]},
+  {"name": "another film over a song parks the song and replaces the parked film", "steps": [
+    {"do": "choose", "lane": "video", "queue": "Film", "front": "Film", "active": "video", "parked": null},
+    {"do": "choose", "lane": "music", "queue": "Album", "left": 10, "front": "Album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "choose", "lane": "video", "queue": "Other film", "left": 20, "front": "Other film", "active": "video", "parked": {"queue": "Album", "lane": "music", "position": 20}},
+    {"do": "choose", "lane": "video", "queue": "Third film", "left": 30, "front": "Third film", "active": "video", "parked": {"queue": "Album", "lane": "music", "position": 20}},
+    {"do": "choose", "lane": "music", "queue": "Other album", "left": 40, "front": "Other album", "active": "music", "parked": {"queue": "Third film", "lane": "video", "position": 40}}
+  ]},
+  {"name": "a closed song leaves the film parked, and it comes back alone", "steps": [
+    {"do": "choose", "lane": "video", "queue": "Film", "front": "Film", "active": "video", "parked": null},
+    {"do": "choose", "lane": "music", "queue": "Album", "left": 10, "front": "Album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "close", "front": null, "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "return", "front": "Film", "active": "video", "parked": null}
+  ]},
+  {"name": "after a closed song, another song keeps the parked film and another film replaces it", "steps": [
+    {"do": "choose", "lane": "video", "queue": "Film", "front": "Film", "active": "video", "parked": null},
+    {"do": "choose", "lane": "music", "queue": "Album", "left": 10, "front": "Album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "close", "front": null, "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "choose", "lane": "music", "queue": "Other album", "front": "Other album", "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "close", "front": null, "active": "music", "parked": {"queue": "Film", "lane": "video", "position": 10}},
+    {"do": "choose", "lane": "video", "queue": "Other film", "front": "Other film", "active": "video", "parked": null}
+  ]},
+  {"name": "a closed film is not parked", "steps": [
+    {"do": "choose", "lane": "video", "queue": "Film", "front": "Film", "active": "video", "parked": null},
+    {"do": "close", "front": null, "active": "video", "parked": null},
+    {"do": "choose", "lane": "music", "queue": "Album", "front": "Album", "active": "music", "parked": null}
+  ]}
+]

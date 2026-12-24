@@ -15,6 +15,15 @@ public sealed class ResumePlace
     /// <summary>The media goes away, and its place with it.</summary>
     public void Clear() => Exact = Remembered = null;
 
+    /// <summary>The second the media is left at. One it has still to go to comes first; null when that is the place in
+    /// History.</summary>
+    public double? Left(bool loaded, double position, double duration) =>
+        Exact is > 0 ? Exact
+        : Remembered is not null ? null
+        : !loaded ? 0
+        : duration > 0 ? Math.Clamp(position, 0, duration) // libmpv can report a little past the end
+        : Math.Max(0, position);
+
     /// <summary>The second to go to now, or null. Ask again whenever an argument changes.</summary>
     /// <param name="loaded">The media that was opened last is loaded. Before that, a duration can still be the one of
     /// the media it replaced (#1592).</param>

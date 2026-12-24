@@ -235,6 +235,9 @@
                 <MenuFlyoutItem Text="Close file" Click="OnCloseFileClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE711;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
+                <MenuFlyoutItem x:Name="ReturnMenuItem" Text="Return to video" Click="OnReturnToParkedClick" Visibility="Collapsed">
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE72B;" /></MenuFlyoutItem.Icon>
+                </MenuFlyoutItem>
                 <MenuFlyoutItem Text="Home" Click="OnHomeClick">
                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE80F;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
@@ -601,8 +604,26 @@
         <views:HistoryView x:Name="HistorySurface" Visibility="Collapsed" />
 
         <!-- ===== media that plays on while Home or History is shown, and the way back ===== -->
-        <Border x:Name="ActiveVideoBar" Visibility="Collapsed" VerticalAlignment="Bottom" HorizontalAlignment="Center"
-                Margin="24,0,24,50" MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
+        <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="24,0,24,50" Spacing="8">
+        <!-- the film a song parked, or the album a film did -->
+        <Border x:Name="ParkedBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
+                BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10" MinHeight="34">
+                <FontIcon x:Name="ParkedIcon" Grid.Column="0" FontSize="15" Margin="9,0" VerticalAlignment="Center"
+                          Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="ParkedTitle" Grid.Column="1" FontSize="13" FontWeight="Medium" MaxLines="1"
+                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                <TextBlock x:Name="ParkedTime" Grid.Column="2" FontSize="12" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Button x:Name="ParkedButton" Grid.Column="3" Click="OnReturnToParkedClick" CornerRadius="7" Padding="14,7">
+                    <TextBlock x:Name="ParkedButtonText" FontSize="12.5" FontWeight="SemiBold" />
+                </Button>
+            </Grid>
+        </Border>
+        <Border x:Name="ActiveVideoBar" Visibility="Collapsed" HorizontalAlignment="Center"
+                MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
                 BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" AutomationProperties.Name="Now playing">
             <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
                 <Button Grid.Column="0" Click="OnReturnBarPlayClick" Width="34" Height="34" Padding="0" CornerRadius="7"
@@ -621,6 +642,7 @@
                 </Button>
             </Grid>
         </Border>
+        </StackPanel>
 
         <!-- ===== top chrome: drag region + scrim/title (fade) + custom caption buttons ===== -->
         <!-- TitleChrome is the SetTitleBar drag region and the caption host (kept opacity 1); the scrim+title
@@ -873,6 +895,7 @@
                                 <MenuFlyoutItem Text="A&#x2013;B loop" Click="OnAbLoopClick" />
                                 <MenuFlyoutItem Text="Export clip/GIF&#x2026;" Click="OnExportClipClick" IsEnabled="{x:Bind Vm.HasMedia, Mode=OneWay}" />
                                 <MenuFlyoutItem Text="Fit window to video" Click="OnFitToVideoClick" />
+                                <MenuFlyoutItem x:Name="ReturnMoreItem" Text="Return to video" Click="OnReturnToParkedClick" Visibility="Collapsed" />
                                 <MenuFlyoutItem Text="Home" Click="OnHomeClick" />
                                 <MenuFlyoutItem Text="History" Click="OnHistoryClick" />
                                 <MenuFlyoutSeparator />
