@@ -434,7 +434,7 @@ public sealed partial class JellyfinWindow : Window
         _browser.DismissNotice();
     }
 
-    private void ApplyTheme() => Root.RequestedTheme = AccentManager.RequestedTheme;
+    private void ApplyTheme() => AccentManager.ApplyTo(this);
 
     private static Visibility Show(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
 
