@@ -462,6 +462,7 @@ public sealed partial class PlayerView : UserControl
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         // Pre-fill from the clipboard when it holds a link, so "Open URL" doubles as paste-a-URL: copy a link in
         // the browser, click here, press Enter. Fire-and-forget so a slow/large clipboard provider can't delay
@@ -542,7 +543,30 @@ public sealed partial class PlayerView : UserControl
             : "The playback engine could not start, so media will not play. " +
               "(" + FirstLine(ex.Message) + ")")
             + " Details are in the log folder: %LOCALAPPDATA%\\OkPlayer\\logs";
+        EngineNotice.Visibility = Visibility.Visible;
         EngineNotice.IsOpen = true;
+    }
+
+    /// <summary>What was chosen in another window did not open. This window has said why, but it is behind that
+    /// one.</summary>
+    private string NotOpenedNotice => Video.EngineInitFailure is null
+        ? "It could not be opened."
+        : "Nothing can play on this machine. The main window of OK Player says why.";
+
+    /// <summary>The notice takes a row of its own above Home. The short messages appear at the same height, so they move
+    /// below it.</summary>
+    private void OnEngineNoticeSizeChanged(object sender, SizeChangedEventArgs e) => PlaceToast();
+
+    private void OnEngineNoticeClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        EngineNotice.Visibility = Visibility.Collapsed; // its margin goes too
+        PlaceToast();
+    }
+
+    private void PlaceToast()
+    {
+        bool notice = EngineNotice.Visibility == Visibility.Visible;
+        ToastHost.Margin = new Thickness(0, notice ? EngineNotice.Margin.Top + EngineNotice.ActualHeight + 12 : 64, 0, 0);
     }
 
     private static string FirstLine(string s)
@@ -1191,6 +1215,7 @@ public sealed partial class PlayerView : UserControl
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         try
         {
@@ -1322,6 +1347,7 @@ public sealed partial class PlayerView : UserControl
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         try
         {
@@ -1463,7 +1489,7 @@ public sealed partial class PlayerView : UserControl
             // time-left chip, and reopen from zero (resume skips finished records — #767). Unfinished
             // entries keep their time-left chip and resume behaviour unchanged.
             var (chip, progress) = OkPlayer.Core.RecentsShelf.CardState(
-                rec.Position, rec.Duration, rec.Finished, FormatTimeLeft(rec.Duration - rec.Position));
+                rec.Position, rec.Duration, rec.Finished, HistoryFormat.TimeLeft(rec.Duration - rec.Position));
             var entry = new RecentEntry
             {
                 Path = path,
@@ -1544,13 +1570,6 @@ public sealed partial class PlayerView : UserControl
         int total = (int)seconds;
         int h = total / 3600, m = total % 3600 / 60;
         return h > 0 ? $"{h}h {m}m" : $"{m}m";
-    }
-
-    private static string FormatTimeLeft(double seconds)
-    {
-        int total = (int)Math.Max(0, seconds);
-        int h = total / 3600, m = total % 3600 / 60;
-        return h > 0 ? $"{h}h {m}m left" : $"{Math.Max(1, m)}m left";
     }
 
     // ---- media info (design band 13: Streams) ----
@@ -2532,13 +2551,15 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>Open a file given on the command line ("Open with"). If the engine isn't up yet, hold it
-    /// and open on EngineReady.</summary>
+    /// and open on EngineReady. If it could not start, open it now: that tries the engine again and says what is
+    /// wrong, and nothing else would ever open what is held.</summary>
     public void QueueInitialFile(string path, double? resumeSeconds = null, int? subTrack = null, int? audioTrack = null)
     {
-        if (Video.Engine is not null)
+        if (Video.Engine is not null || Video.EngineInitFailure is not null)
         {
             OpenMedia(path, startAt: resumeSeconds);
-            ApplyLaunchTracks(subTrack, audioTrack);
+            if (Video.Engine is not null)
+                ApplyLaunchTracks(subTrack, audioTrack);
         }
         else
         {

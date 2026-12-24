@@ -225,6 +225,7 @@ public sealed partial class PlayerView
             CloseButtonText = "Close",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         try { await dialog.ShowAsync(); }
         catch { ShowToast(title); } // another dialog is already open

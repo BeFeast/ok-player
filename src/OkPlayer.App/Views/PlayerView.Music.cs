@@ -81,7 +81,10 @@ public sealed partial class PlayerView
         }
         OpenMedia(queue.First, fromStart: queue.FromStart, MediaLane.Music); // a film waits with its queue
         if (_currentPath != queue.First)
-            return; // it did not open, and the user has been told
+        {
+            _musicWindow?.Notify(NotOpenedNotice);
+            return;
+        }
         // In place of the list of the file's folder that OpenMedia made. An album has an order, so it is not shuffled.
         _shuffle = false;
         _playlist = queue.ToPlaylist();

@@ -421,11 +421,11 @@
              clips the title) when the recents shelf makes it tall. -->
         <!-- light-first empty / welcome state (over Mica). Two layouts (design 2.2): a recents-forward
              "Continue watching" view when there are recents, and a centred first-run hero when there aren't. -->
-        <Grid x:Name="WelcomeCard">
+        <Grid x:Name="WelcomeCard" RowDefinitions="Auto,*">
 
             <!-- FIRST RUN / no recents: centred hero. Scrollable + min-height-locked to the viewport so the
                  hero centres when the window is tall and scrolls (never clips) when it is short. -->
-            <ScrollViewer x:Name="WelcomeFirstRun" Visibility="Collapsed"
+            <ScrollViewer x:Name="WelcomeFirstRun" Grid.Row="1" Visibility="Collapsed"
                           VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" ZoomMode="Disabled">
                 <Grid MinHeight="{Binding ViewportHeight, ElementName=WelcomeFirstRun}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="13" Padding="24">
@@ -506,7 +506,7 @@
             </ScrollViewer>
 
             <!-- VARIATION A / has recents: recents-forward, left-aligned, footer pinned bottom -->
-            <Grid x:Name="WelcomeVariationA" Visibility="Collapsed" RowDefinitions="*,Auto">
+            <Grid x:Name="WelcomeVariationA" Grid.Row="1" Visibility="Collapsed" RowDefinitions="*,Auto">
                 <ScrollViewer x:Name="VariationAScroll" Grid.Row="0" VerticalScrollBarVisibility="Auto"
                               HorizontalScrollMode="Disabled" ZoomMode="Disabled"
                               SizeChanged="OnRecentsViewportSizeChanged">
@@ -723,7 +723,8 @@
             <!-- Engine-unavailable notice (#653): the machine has no usable OpenGL / WGL_NV_DX_interop, so
                  video output cannot initialise. The welcome shell stays fully usable; this states why
                  playback won't work instead of the app crashing or going silently video-less. -->
-            <InfoBar x:Name="EngineNotice" IsOpen="False" Severity="Warning" IsClosable="True"
+            <InfoBar x:Name="EngineNotice" Grid.Row="0" Visibility="Collapsed" IsOpen="False" Severity="Warning" IsClosable="True"
+                     Closed="OnEngineNoticeClosed" SizeChanged="OnEngineNoticeSizeChanged"
                      VerticalAlignment="Top" HorizontalAlignment="Stretch" Margin="16,52,16,0"
                      Title="Video output is unavailable on this machine" />
         </Grid>

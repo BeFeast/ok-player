@@ -86,7 +86,10 @@ public sealed partial class PlayerView
         string first = play.First.Path;
         OpenMedia(first, lane: MediaLane.Video);
         if (_currentPath != first)
-            return; // it did not open, and the viewer has been told
+        {
+            _playlistsWindow?.Notify(NotOpenedNotice);
+            return;
+        }
         if (play.Jellyfin is { } titles)
             _ = RunJellyfinAsync(jellyfin => jellyfin.ActivatePlaylistAsync(titles));
         if (JellyfinPlayback.IsStream(first))

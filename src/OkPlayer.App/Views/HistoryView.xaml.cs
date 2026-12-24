@@ -131,13 +131,34 @@ public sealed partial class HistoryView : UserControl
         // Once the page is laid out, and what led here has let go of the focus.
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
-            if (Visibility != Visibility.Visible || _allRows.FirstOrDefault(x => x.Row.Revealed).Row is not { } row
-                || ElementOf(row) is not { } element)
-                return;
-            (FocusManager.FindFirstFocusableElement(element) as Control)?.Focus(FocusState.Programmatic);
-            element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = 0.5 });
+            if (FocusRow(_allRows.FirstOrDefault(x => x.Row.Revealed).Row) is { } element)
+                element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false, VerticalAlignmentRatio = 0.5 });
         });
     }
+
+    /// <returns>What shows the row, or null when nothing does.</returns>
+    private FrameworkElement? FocusRow(HistoryRow? row)
+    {
+        if (Visibility != Visibility.Visible || row is null || ElementOf(row) is not { } element)
+            return null;
+        (FocusManager.FindFirstFocusableElement(element) as Control)?.Focus(FocusState.Programmatic);
+        return element;
+    }
+
+    /// <summary>The entries on the page, in their order.</summary>
+    private List<HistoryRow> ShownRows() =>
+        ListPanel.Visibility == Visibility.Visible ? _groups.SelectMany(group => group.Rows).ToList() : [];
+
+    /// <summary>An entry went, and the focus with it. Its neighbour gets it, not whatever comes first in the
+    /// window.</summary>
+    /// <param name="before">The entries that were on the page.</param>
+    private void FocusNeighbourOf(string removed, IReadOnlyList<string> before) =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => // the list is rebuilt first
+        {
+            List<HistoryRow> after = ShownRows();
+            string? next = HomeMenu.NeighbourOf(removed, before, after.Select(row => row.Path).ToList());
+            FocusRow(after.FirstOrDefault(row => row.Path == next));
+        });
 
     /// <summary>What shows a row, in the list or among the cards. The cards are made only near the visible part, so
     /// this one is made now.</summary>
@@ -370,9 +391,15 @@ public sealed partial class HistoryView : UserControl
         if (_suppressSearch)
             return;
         _selection.Query = SearchBox.Text;
-        SearchClear.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Collapsed : Visibility.Visible;
+        ShowSearchClear();
         Rebuild();
     }
+
+    private void OnSearchFocusChanged(object sender, RoutedEventArgs e) => ShowSearchClear();
+
+    /// <summary>The text box has a cross of its own while it is focused.</summary>
+    private void ShowSearchClear() => SearchClear.Visibility =
+        SearchBox.Text.Length > 0 && SearchBox.FocusState == FocusState.Unfocused ? Visibility.Visible : Visibility.Collapsed;
 
     private void OnSearchKeyDown(object sender, KeyRoutedEventArgs e)
     {
@@ -549,6 +576,7 @@ public sealed partial class HistoryView : UserControl
 
     private void Remove(HistoryRow row)
     {
+        var before = ShownRows().Select(shown => shown.Path).ToList();
         _reloading = true;
         HistoryEditResult result = _history.Remove(row.Path); // fires Changed so the welcome recents refresh too
         _reloading = false;        // ...but our own Changed shouldn't trigger a full reload (we update in place)
@@ -563,6 +591,7 @@ public sealed partial class HistoryView : UserControl
             Rebuild();
         else
             Refresh();             // the file was read only now, and there is more in it
+        FocusNeighbourOf(row.Path, before);
         ToastRequested?.Invoke(this, HistoryFormat.RemovalLabel(result));
     }
 
@@ -579,9 +608,18 @@ public sealed partial class HistoryView : UserControl
             void Failed(Exception ex) => Log.Exception("history: move to Trash", ex);
             var trash = new HistoryTrash(new RecycleBin(Failed), _history.Remove,
                 path => ClosePlayback?.Invoke(path), DropFromQueues, Failed);
-            TrashOutcome outcome = await trash.MoveAsync(row.Path, () => ConfirmTrashAsync(row.Path));
+            IReadOnlyList<string> before = [];
+            TrashOutcome outcome = await trash.MoveAsync(row.Path, async () =>
+            {
+                bool move = await ConfirmTrashAsync(row.Path);
+                before = ShownRows().Select(shown => shown.Path).ToList();
+                return move;
+            });
             if (outcome.End is TrashEnd.Moved)
+            {
                 _sawItems = true;
+                FocusNeighbourOf(row.Path, before);
+            }
             if (HistoryTrash.Say(outcome, name) is { } message)
             {
                 if (HistoryTrash.ToastTime(outcome) is { } time)
@@ -612,6 +650,7 @@ public sealed partial class HistoryView : UserControl
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme,
         };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
@@ -677,6 +716,7 @@ public sealed partial class HistoryView : UserControl
                 CloseButtonText = "Cancel",
                 DefaultButton = ContentDialogButton.Close,
                 XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
                 return;
