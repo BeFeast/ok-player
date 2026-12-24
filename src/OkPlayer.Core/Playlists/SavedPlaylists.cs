@@ -234,10 +234,12 @@ public sealed class SavedPlaylists : IDisposable
         Changed?.Invoke();
     }
 
-    /// <summary>Does not wait for a lookup that was cancelled: its program can take a while to end.</summary>
+    /// <summary>On a thread of its own, because it waits for a program. A lookup that was cancelled is not waited for:
+    /// that program can take a while to end.</summary>
     private async Task<IReadOnlyList<PlaylistEntry>> PageAsync(string url, CancellationToken cancel)
     {
-        var entries = await Task.Run(() => _readPage(url, cancel), cancel).WaitAsync(cancel);
+        var entries = await Task.Factory.StartNew(
+            () => _readPage(url, cancel), cancel, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(cancel);
         cancel.ThrowIfCancellationRequested();
         return entries;
     }
