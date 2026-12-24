@@ -111,6 +111,8 @@ jobs:
           - { name: playlists-look, scenarios: "'playlists-look'" }
           - { name: library, scenarios: "'library'" }
           - { name: library-empty, scenarios: "'library-empty', 'library-many'" }
+          - { name: library-remove-all, scenarios: "'library-remove-all'" }
+          - { name: large-headers, scenarios: "'large-headers'" }
           - { name: library-look, scenarios: "'library-look'" }
           - { name: youtube-sign-in, scenarios: "'youtube-sign-in'" }
           - { name: youtube-sign-in-look, scenarios: "'youtube-sign-in-look'" }
