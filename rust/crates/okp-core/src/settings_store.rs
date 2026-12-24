@@ -170,8 +170,10 @@ pub struct SettingsStore {
     /// its default is a choice too, so the names are kept and not only the difference.
     chosen: BTreeSet<SettingPath>,
     /// Why `open_at` took the defaults although the file is there.
+    /// None again once the file was read, or written by this store.
     problem: Option<FileProblem>,
-    told: bool,
+    /// The same, for as long as the viewer has to be told.
+    untold: Option<FileProblem>,
     /// What the file had when it could be read at last. Forms were filled without it.
     late: Option<Settings>,
 }
@@ -189,6 +191,7 @@ impl SettingsStore {
         };
         Self {
             problem,
+            untold: problem,
             ..Self::new(path, data)
         }
     }
@@ -201,7 +204,7 @@ impl SettingsStore {
             dirty: false,
             chosen: BTreeSet::new(),
             problem: None,
-            told: false,
+            untold: None,
             late: None,
         }
     }
@@ -213,7 +216,7 @@ impl SettingsStore {
 
     /// What the viewer has to be told about the settings file.
     pub fn notice(&self) -> Option<&'static str> {
-        Some(match self.problem? {
+        Some(match self.untold? {
             FileProblem::Unread => {
                 "Your settings can't be read right now. They are kept; using defaults"
             }
@@ -226,10 +229,9 @@ impl SettingsStore {
 
     /// [`Self::notice`], once.
     pub fn take_notice(&mut self) -> Option<&'static str> {
-        if std::mem::replace(&mut self.told, true) {
-            return None;
-        }
-        self.notice()
+        let notice = self.notice();
+        self.untold = None;
+        notice
     }
 
     pub fn volume(&self) -> f64 {
@@ -571,6 +573,11 @@ impl SettingsStore {
         if self.chosen.iter().any(|path| *path == unsaved) {
             return HistoryRetention::Forever;
         }
+        self.chosen_history_retention()
+    }
+
+    /// What the viewer chose, saved or not. Only for showing the choice.
+    pub fn chosen_history_retention(&self) -> HistoryRetention {
         HistoryRetention::from_days(self.data.privacy.history_retention_days)
     }
 
@@ -903,7 +910,7 @@ impl SettingsStore {
     }
 
     pub fn set_history_retention(&mut self, retention: HistoryRetention) {
-        if HistoryRetention::from_days(self.data.privacy.history_retention_days) != retention {
+        if self.chosen_history_retention() != retention {
             self.data.privacy.history_retention_days = Some(retention.days());
             self.dirty = true;
         }
@@ -1035,20 +1042,28 @@ impl SettingsStore {
         let ours = serde_json::to_value(&self.data).map_err(io::Error::other)?;
         note_changes(&self.seen, &ours, &mut Vec::new(), &mut self.chosen);
         self.seen = ours;
-        let mut document = match read_document(&self.path)? {
+        let found = read_document(&self.path)?;
+        if !matches!(found, Found::Newer) && self.untold != Some(FileProblem::Damaged) {
+            self.untold = None;
+        }
+        let mut document = match found {
             Found::Newer => return Err(viewer_file::written_by_a_newer_player()),
             Found::Known((_, document)) => document,
-            Found::Missing | Found::Damaged => {
+            found @ (Found::Missing | Found::Damaged) => {
+                if matches!(found, Found::Missing) {
+                    self.problem = None;
+                }
                 // Nothing to join with. What this store has is all there is.
                 if self.dirty || !self.chosen.is_empty() {
                     Self::write_document(&self.path, &self.data)?;
+                    self.problem = None;
                     self.chosen.clear();
                     self.dirty = false;
                 }
                 return Ok(());
             }
         };
-        if matches!(self.problem, Some(FileProblem::Unread | FileProblem::Newer)) {
+        if self.problem.take().is_some() {
             self.late = Some(known_settings(&document));
         }
         for path in &self.chosen {
@@ -1060,9 +1075,6 @@ impl SettingsStore {
         }
         self.data = known_settings(&document);
         self.seen = serde_json::to_value(&self.data).map_err(io::Error::other)?;
-        if self.problem != Some(FileProblem::Damaged) {
-            self.problem = None;
-        }
         if !self.chosen.is_empty() {
             document["version"] = SETTINGS_VERSION.into();
             Self::write_document(&self.path, &document)?;
@@ -1083,8 +1095,8 @@ impl SettingsStore {
     /// Take the result of one of the `edit_*_at` functions.
     pub fn adopt(&mut self, updated: Self) {
         let late = match self.problem {
-            Some(FileProblem::Unread | FileProblem::Newer) => Some(updated.data.clone()),
-            _ => self.late.take(),
+            Some(_) => Some(updated.data.clone()),
+            None => self.late.take(),
         };
         *self = Self { late, ..updated };
     }
@@ -1116,12 +1128,16 @@ impl SettingsStore {
     /// The path for one of the `edit_*_at` functions. They refuse a damaged file, so one that was
     /// damaged when this store was opened is copied and written anew first.
     pub fn path_for_edit(&mut self) -> PathBuf {
-        if self.problem == Some(FileProblem::Damaged)
-            && matches!(read_document(&self.path), Ok(Found::Damaged))
-            && let Err(error) = Self::write_document(&self.path, &self.data)
-        {
-            // The edit that follows is refused, and the viewer is told so.
-            eprintln!("Failed to replace the damaged settings file: {error}");
+        match (self.problem, read_document(&self.path)) {
+            (Some(_), Ok(Found::Missing)) => self.problem = None,
+            (Some(FileProblem::Damaged), Ok(Found::Damaged)) => {
+                match Self::write_document(&self.path, &self.data) {
+                    Ok(()) => self.problem = None,
+                    // The edit that follows is refused, and the viewer is told so.
+                    Err(error) => eprintln!("Failed to replace the damaged settings: {error}"),
+                }
+            }
+            _ => {}
         }
         self.path.clone()
     }

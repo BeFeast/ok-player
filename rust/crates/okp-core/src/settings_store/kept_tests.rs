@@ -292,6 +292,7 @@ fn history_is_not_shortened_by_a_choice_that_was_not_saved() {
     store.set_history_retention(HistoryRetention::Days7);
     assert!(store.save().is_err());
     assert_eq!(store.history_retention(), HistoryRetention::Forever);
+    assert_eq!(store.chosen_history_retention(), HistoryRetention::Days7);
 
     profile.becomes_readable(&viewers_own());
     store.save().unwrap();
@@ -313,4 +314,33 @@ fn a_form_filled_before_the_file_could_be_read_does_not_replace_what_is_in_it() 
     // There is no mpv.conf in the file, so nothing is lost by a new one.
     store.ensure_mpv_config_seen().unwrap();
     profile.open().ensure_karaoke_service_seen().unwrap();
+}
+
+#[test]
+fn a_damaged_file_that_was_repaired_meanwhile_is_not_replaced_by_an_empty_form() {
+    let profile = Profile::with("{ half");
+    let mut store = profile.open();
+    fs::write(&profile.path, viewers_own().to_string()).unwrap();
+    assert!(store.ensure_karaoke_service_seen().is_err());
+    assert_eq!(profile.document(), viewers_own());
+}
+
+#[test]
+fn what_the_viewer_saved_after_a_bad_start_can_be_changed_again() {
+    let save = |store: &mut SettingsStore| {
+        store.ensure_mpv_config_seen().unwrap();
+        let path = store.path_for_edit();
+        store.adopt(
+            SettingsStore::edit_raw_mpv_config_at(path, "cache=yes")
+                .unwrap()
+                .0,
+        );
+        store.ensure_mpv_config_seen().unwrap();
+    };
+    save(&mut Profile::with("{ half").open());
+
+    let gone = Profile::unreadable();
+    let mut store = gone.open();
+    fs::remove_dir(&gone.path).unwrap();
+    save(&mut store);
 }

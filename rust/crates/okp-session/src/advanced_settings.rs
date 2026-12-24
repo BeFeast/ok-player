@@ -339,6 +339,14 @@ mod tests {
             session.dispatch(&Command::SetAppearanceTheme { theme }),
             DispatchResult::Applied {}
         );
+        let edit = okp_core::settings_store::VideoSettingsEdit::SetPictureAdjustment {
+            adjustment: okp_core::settings_store::PictureAdjustment::Brightness,
+            value: 10.0,
+        };
+        assert_eq!(
+            session.dispatch(&Command::VideoSettings { edit }),
+            DispatchResult::Applied {}
+        );
         for _ in 0..2 {
             let refused = session.dispatch(&Command::SetMpvConfig {
                 text: "deband=yes".to_owned(),

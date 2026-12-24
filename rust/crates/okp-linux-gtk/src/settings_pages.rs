@@ -2895,7 +2895,7 @@ pub(crate) fn settings_history_retention_row(
     dropdown.update_property(&[gtk::accessible::Property::Label("Keep history for")]);
     let selected = HistoryRetention::ALL
         .iter()
-        .position(|retention| *retention == state.borrow().settings.history_retention())
+        .position(|retention| *retention == state.borrow().settings.chosen_history_retention())
         .unwrap_or_default();
     dropdown.set_selected(selected as u32);
     dropdown.connect_selected_notify(move |dropdown| {

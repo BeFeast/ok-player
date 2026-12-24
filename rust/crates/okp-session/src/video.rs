@@ -153,7 +153,7 @@ impl DecoderPolicy {
         }
         match SettingsStore::edit_video_at(store.path_for_edit(), edit) {
             Ok((saved, _)) => {
-                *store = saved;
+                store.adopt(saved);
                 VideoEditOutcome {
                     result: DispatchResult::Applied {},
                     refresh: true,

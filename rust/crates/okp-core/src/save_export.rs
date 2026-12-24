@@ -804,8 +804,10 @@ impl SavedVideoStore {
         };
         for (url, record) in &self.pending {
             let there = &mut document["videos"][url.as_str()];
-            // Another player may have saved the same video after this one.
-            if there["saved_at_unix"].as_i64() <= record["saved_at_unix"].as_i64() {
+            // Another player may have saved the same video after an earlier one of these.
+            if *url == saved.original_url
+                || there["saved_at_unix"].as_i64() <= record["saved_at_unix"].as_i64()
+            {
                 *there = record.clone();
             }
         }
@@ -1814,6 +1816,13 @@ mod tests {
         assert_eq!(list, expected);
         assert!(store.saved_path("https://example.test/old").is_some());
         assert!(store.saved_path(&first.original_url).is_some());
+
+        // The video saved now counts, whatever the clock said before.
+        assert!(store.record_completed(&again, 3, false, false).unwrap());
+        assert_eq!(
+            store.saved_path(&again.original_url),
+            Some(again.path.as_path())
+        );
     }
 
     #[test]
