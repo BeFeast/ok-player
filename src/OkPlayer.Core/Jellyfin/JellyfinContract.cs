@@ -120,7 +120,8 @@ public sealed record JellyfinHome(IReadOnlyList<JellyfinVideo> Continuing, IRead
 internal sealed record JellyfinHistoryReply(JellyfinHome Home);
 
 /// <param name="Reported">False when the server was not told, because the file or its place there changed.</param>
-internal sealed record JellyfinObserveReply(bool Saved = false, bool? Reported = null);
+/// <param name="Watching">With an error: this place was not saved, but the core still follows the film.</param>
+internal sealed record JellyfinObserveReply(bool Saved = false, bool? Reported = null, bool Watching = false);
 
 internal sealed record JellyfinConsentReply(bool Sync = false, bool RevokePending = false);
 

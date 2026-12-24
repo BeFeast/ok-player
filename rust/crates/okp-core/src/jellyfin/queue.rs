@@ -59,15 +59,9 @@ impl Queue {
             (Some(version), Some(selection)) => (version, selection),
             (None, None) => {
                 let item = Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
-                let (versions, multiple) = options::details(server, item)?;
-                let [source] = versions.as_slice() else {
-                    return Err(Failure::NoDirectPlay);
-                };
-                if multiple {
-                    return Err(Failure::NoDirectPlay);
-                }
-                let pin = Selection::pin(field(source, "revision")?.to_owned());
-                (field(source, "id")?.to_owned(), pin)
+                let source = options::only_edition(server, item)?;
+                let pin = Selection::pin(field(&source, "revision")?.to_owned());
+                (field(&source, "id")?.to_owned(), pin)
             }
             _ => return Err(Failure::InvalidRequest),
         };

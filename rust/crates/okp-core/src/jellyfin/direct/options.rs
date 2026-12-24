@@ -127,10 +127,31 @@ pub(in crate::jellyfin) fn details(
     server: &Server,
     item: Uuid,
 ) -> Result<(Vec<Value>, bool), Failure> {
-    let reply = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
-    let sources = reply["MediaSources"]
-        .as_array()
-        .ok_or(Failure::InvalidReply)?;
+    describe(&media_sources(server, item)?)
+}
+
+/// The edition that plays when nobody chose one.
+pub(in crate::jellyfin) fn only_edition(server: &Server, item: Uuid) -> Result<Value, Failure> {
+    let sources = media_sources(server, item)?;
+    let (mut versions, _) = describe(&sources)?;
+    if versions.is_empty() {
+        return Err(refusal(&sources));
+    }
+    if !one_file(&sources) {
+        return Err(Failure::NoDirectPlay);
+    }
+    versions.pop().ok_or(Failure::NoDirectPlay)
+}
+
+fn media_sources(server: &Server, item: Uuid) -> Result<Vec<Value>, Failure> {
+    let mut reply = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    match reply.get_mut("MediaSources").map(Value::take) {
+        Some(Value::Array(sources)) => Ok(sources),
+        _ => Err(Failure::InvalidReply),
+    }
+}
+
+fn describe(sources: &[Value]) -> Result<(Vec<Value>, bool), Failure> {
     let multiple = sources.len() > 1;
     let mut versions = Vec::new();
     for source in sources {

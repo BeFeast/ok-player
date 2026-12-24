@@ -108,6 +108,7 @@ mod history_view;
 mod home_view;
 mod integration;
 mod jellyfin_view;
+mod jellyfin_viewing;
 mod jump_ahead;
 mod karaoke;
 mod keyboard;
@@ -1310,6 +1311,8 @@ struct EmptySurface {
     stack: gtk::Stack,
     youtube: Rc<youtube_view::YoutubeView>,
     welcome_host: gtk::Box,
+    /// Home as it is built, unless it is the start page: it takes new content in place.
+    home_page: Rc<RefCell<Option<Rc<home_view::HomePage>>>>,
     history_host: gtk::Box,
     /// OK Player III Library: Jellyfin sign-in, libraries and Direct Play.
     library: Rc<jellyfin_view::LibrarySurface>,
@@ -1477,7 +1480,8 @@ impl EmptySurface {
     ) {
         self.browsing_overlay.set(true);
         self.mark_stale();
-        self.refresh(parent, &state, Rc::clone(&status_toast));
+        // Coming to Home: other content is shown from its top.
+        self.refresh_pages(parent, &state, Rc::clone(&status_toast), false);
         match page {
             IdlePage::Welcome => self.show_welcome(),
             IdlePage::History => self.show_history(parent, state, status_toast),

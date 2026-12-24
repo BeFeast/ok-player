@@ -9,7 +9,7 @@
 //! ```text
 //! update-surface-probe setup-commands <suite>
 //!     Print the repository instructions the app shows a machine on that channel, so the
-//!     script can prove they are the README's and that following them works.
+//!     script can prove they are the documented ones and that following them works.
 //!
 //! update-surface-probe describe <running> <announced> [--packaged-suite <suite>]
 //!                               [--sources <file>...] < apt-cache-policy-output

@@ -259,14 +259,14 @@ impl Viewing {
                 sample.position.min(sample.duration)
             };
             if position > sample.duration {
-                return Err(Failure::InvalidRequest);
+                return self.missed(playback, &sample, Failure::InvalidRequest);
             }
             if !protected {
                 playback.guard = PreviewGuard::new(Some(position));
             }
             playback.main = position;
             playback.last_save = Some(now);
-            profile.record(Mark {
+            let mark = Mark {
                 item: playback.item,
                 revision: playback.revision.clone(),
                 when: store::now(),
@@ -274,7 +274,10 @@ impl Viewing {
                 duration: sample.duration,
                 finished: sample.finished,
                 preview: protected.then_some(sample.position),
-            })?;
+            };
+            if let Err(error) = profile.record(mark) {
+                return self.missed(playback, &sample, error);
+            }
             reply["saved"] = true.into();
             if sample.stopped
                 && playback.sync
@@ -291,6 +294,21 @@ impl Viewing {
             self.active.push(playback);
         }
         Ok(reply)
+    }
+
+    /// A checkpoint that failed says nothing about the film. Follow it further,
+    /// so that the next one can save the place, and let the shell do the same.
+    fn missed(
+        &mut self,
+        playback: Playback,
+        sample: &Sample,
+        error: Failure,
+    ) -> Result<Value, Failure> {
+        if sample.stopped {
+            return Err(error);
+        }
+        self.active.push(playback);
+        Ok(json!({"error": error.message(), "expired": error.expired(), "watching": true}))
     }
 }
 

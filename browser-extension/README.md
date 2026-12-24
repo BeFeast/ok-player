@@ -30,11 +30,26 @@ for opening the URL and recording it in player history. This integration does
 not add a local server, downloader, browser-cookie access, remote-control
 commands, or a global HTTP/HTTPS handler.
 
-The extension does not use `ok-player://` links. It starts the player directly
-through native messaging, so it needs neither the scheme handler nor the
-browser's external-app prompt. A page that should start OK Player without the
-extension can use an `ok-player://` link instead; see
-[`docs/ok-player-links.md`](../docs/ok-player-links.md) (Linux, v1).
+The browser always talks to the native host. On Linux the host starts the
+configured executable directly; on macOS it opens an `ok-player://` link with
+the configured app. A page that should start OK Player without the extension
+can use such a link itself; see
+[`docs/ok-player-links.md`](../docs/ok-player-links.md).
+
+## Update
+
+Get the current `browser-extension` directory and run the same install command
+again, for example `python3 browser-extension/install.py --user-home "$HOME" --browser chrome --apply`.
+Then open `chrome://extensions` in each browser profile and click **Reload** on
+**Open in OK Player**: the browser does not pick up the new files by itself.
+
+The extension keeps its directory and ID, so the browser keeps its settings and
+permissions. The player and browser directory chosen at the first install stay
+too; add `--player` to choose another player. If you changed an installed file
+that the new version also changes, the installer names it and updates nothing:
+move your copy elsewhere and run the command again. An update that fails puts
+the previous files back; if the installer was killed, run it again. A package
+that is the same or older than the installed one changes nothing.
 
 ## Install
 
@@ -95,7 +110,8 @@ flags file, and `--player /absolute/path/to/ok-player` for another installed
 launcher. Only the Helium mode accepts `--load-extension`.
 
 The installer records prior contents before replacing any managed file. It
-refuses symbolic links, oversized backups, and later-modified managed files.
+refuses symbolic links and oversized backups, and never overwrites a managed
+file you modified later.
 Uninstall restores pre-existing files. If the Helium flags file changed after
 installation, uninstall removes only the exact line it added and leaves other
 lines alone.
@@ -147,7 +163,8 @@ the YouTube player shows the browser menu.
 
 ## Remove or roll back
 
-Either command restores the files recorded by the last apply:
+Both commands restore the files from before the first installation, however many
+updates followed. They do not switch to the previous extension version.
 
 ```sh
 python3 browser-extension/install.py \

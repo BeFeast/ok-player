@@ -3711,6 +3711,7 @@ pub(crate) fn build_empty_surface(
         stack,
         youtube,
         welcome_host,
+        home_page: Rc::default(),
         history_host,
         library: Rc::clone(&library),
         music: Rc::clone(&music),

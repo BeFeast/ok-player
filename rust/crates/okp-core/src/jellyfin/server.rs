@@ -35,6 +35,7 @@ pub(super) enum Failure {
     RateLimited,
     Redirect,
     NoDirectPlay,
+    DiscImage,
     InvalidRange,
     HistoryStore,
 }
@@ -72,6 +73,7 @@ impl Failure {
             Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
+            Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {
                 "The server did not return the requested media bytes. Direct Play requires HTTP range support."

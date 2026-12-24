@@ -5,6 +5,8 @@ use okp_core::update_lifecycle::VersionClaim;
 use okp_test_fixtures::unique_temp_dir;
 
 mod first_minutes;
+mod history_in_place;
+mod home_scroll;
 mod karaoke;
 mod resting_pointer;
 mod seek_hover_storyboard;
@@ -12548,8 +12550,9 @@ fn a_newer_history_replaces_only_the_rows_that_changed() {
         let state_of = |row: &gtk::Widget| label_text_with_class(row, "okp-history-progress-label");
         let first = rows();
         assert_eq!(titles(&first), ["One", "Two", "Three"]);
+        let before = state_of(&first[0]);
 
-        // The playing video moves on: its row changes, the others keep their widgets.
+        // The playing video moves on: its row shows it, and every row keeps its widgets.
         state.borrow_mut().history = store(
             "b",
             &[("One", 1800.0, 3), ("Two", 900.0, 2), ("Three", 900.0, 1)],
@@ -12559,8 +12562,8 @@ fn a_newer_history_replaces_only_the_rows_that_changed() {
         settle_main_loop(10);
         let second = rows();
         assert_eq!(titles(&second), ["One", "Two", "Three"]);
-        assert_ne!(state_of(&second[0]), state_of(&first[0]));
-        assert_eq!(second[1..], first[1..], "unchanged rows are not rebuilt");
+        assert_ne!(state_of(&second[0]), before);
+        assert_eq!(second, first, "no row is rebuilt");
 
         // Another file was opened and one was removed: the rest stays.
         state.borrow_mut().history = store(
