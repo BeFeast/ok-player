@@ -675,6 +675,191 @@ function Switch-Private {
 
 function Read-Folders { @((Get-Content (Join-Path $Profiles 'library-folders.json') -Raw | ConvertFrom-Json).folders | ForEach-Object { $_.path }) }
 
+# --- servers on this computer --------------------------------------------------------------------------------------
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+/// <summary>A small web server on 127.0.0.1. The first rule whose pattern fits "METHOD target|authorization" answers.</summary>
+public sealed class FakeServer : IDisposable
+{
+    public sealed class Rule { public string Pattern; public int Status; public string Type; public byte[] Body; }
+    readonly TcpListener _listener = new TcpListener(IPAddress.Loopback, 0);
+    public readonly List<Rule> Rules = new List<Rule>();
+    public readonly ConcurrentQueue<string> Calls = new ConcurrentQueue<string>();
+    /// <summary>Connections are taken, and nothing is ever said.</summary>
+    public volatile bool Silent;
+    public int Port { get { return ((IPEndPoint)_listener.LocalEndpoint).Port; } }
+
+    public FakeServer()
+    {
+        _listener.Start();
+        new Thread(() =>
+        {
+            try { while (true) { var client = _listener.AcceptTcpClient(); new Thread(() => Serve(client)) { IsBackground = true }.Start(); } }
+            catch (SocketException) { } catch (ObjectDisposedException) { }
+        }) { IsBackground = true }.Start();
+    }
+
+    public void Json(string pattern, string body, int status = 200) { Bytes(pattern, "application/json", Encoding.UTF8.GetBytes(body), status); }
+    public void Bytes(string pattern, string type, byte[] body, int status = 200)
+    {
+        lock (Rules) Rules.Add(new Rule { Pattern = pattern, Status = status, Type = type, Body = body });
+    }
+
+    void Serve(TcpClient client)
+    {
+        try
+        {
+            using (client)
+            {
+                var stream = client.GetStream();
+                if (Silent) { Calls.Enqueue("(a connection, no answer)"); while (Silent) Thread.Sleep(100); return; }
+                var head = new StringBuilder();
+                while (!head.ToString().EndsWith("\r\n\r\n")) { int b = stream.ReadByte(); if (b < 0) return; head.Append((char)b); }
+                var length = Regex.Match(head.ToString(), @"(?im)^content-length:\s*(\d+)");
+                for (int left = length.Success ? int.Parse(length.Groups[1].Value) : 0; left > 0; left--) if (stream.ReadByte() < 0) return;
+                var line = head.ToString().Split('\r')[0].Split(' ');
+                string call = line[0] + " " + line[1];
+                Calls.Enqueue(call);
+                string asked = call + "|" + Regex.Match(head.ToString(), @"(?im)^authorization:\s*(.*?)\r").Groups[1].Value;
+                Rule rule;
+                lock (Rules) rule = Rules.Find(r => Regex.IsMatch(asked, r.Pattern)) ?? new Rule { Status = 404, Type = "application/json", Body = Encoding.UTF8.GetBytes("{\"detail\":\"Not Found\"}") };
+                while (Silent) Thread.Sleep(100);
+                var answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + rule.Status + " X\r\nContent-Type: " + rule.Type + "\r\nContent-Length: " + rule.Body.Length + "\r\nConnection: close\r\n\r\n");
+                stream.Write(answer, 0, answer.Length);
+                stream.Write(rule.Body, 0, rule.Body.Length);
+            }
+        }
+        catch (IOException) { } catch (SocketException) { }
+    }
+
+    public void Dispose() { Silent = false; _listener.Stop(); }
+}
+'@
+
+function Get-Item32([int]$Number) { '{0:d32}' -f $Number }
+
+# A Jellyfin server with one library of films and two of music, one of them empty.
+function New-JellyfinServer {
+  $server = [FakeServer]::new()
+  $id = { param($n) Get-Item32 $n }
+  $json = { param($value) ConvertTo-Json $value -Depth 8 -Compress }
+  $page = { param($rows) & $json @{ Items = @($rows); TotalRecordCount = @($rows).Count } }
+  $film = {
+    param($n, $name, $minutes, $at, $more = @{})
+    $row = @{ Id = (& $id $n); Name = $name; Type = 'Movie'; MediaType = 'Video'; ParentId = (& $id 1); ProductionYear = 2020 + $n % 6; RunTimeTicks = $minutes * 600000000L
+      ImageTags = @{ Primary = "t$n" }; MediaSourceCount = 1; Container = 'mkv'
+      UserData = @{ ItemId = (& $id $n); PlaybackPositionTicks = $at * 600000000L; PlayedPercentage = 100 * $at / $minutes; PlayCount = 1; Played = $false; LastPlayedDate = '2026-12-20T20:00:00Z' } }
+    foreach ($key in $more.Keys) { $row[$key] = $more[$key] }
+    $row
+  }
+  $films = @(
+    & $film 101 'Northern Harbour' 104 41
+    & $film 102 'The Astonishingly Long Voyage of the Good Ship Meridian' 131 12
+    & $film 103 'Pilot' 48 30 @{ Type = 'Episode'; SeriesName = 'Tidewater'; ParentIndexNumber = 1; IndexNumber = 1 }
+    & $film 104 'Lanterns' 92 60
+    & $film 105 'Second Snow' 88 5
+    & $film 106 'The Orchard Wall' 110 70
+    & $film 107 'Cold Front' 97 20
+    & $film 108 'Marram' 101 33
+    & $film 109 'Slack Water' 99 44
+  )
+  $view = { param($n, $name, $kind) @{ Id = (& $id $n); Name = $name; Type = 'CollectionFolder'; CollectionType = $kind; IsFolder = $true } }
+  $album = { param($n, $name, $artist, $year) @{ Id = (& $id $n); Name = $name; Type = 'MusicAlbum'; IsFolder = $true; ParentId = (& $id 2); AlbumArtists = @(@{ Name = $artist }); AlbumArtist = $artist; ProductionYear = $year; ImageTags = @{ Primary = "t$n" } } }
+  $song = { param($n, $in, $number, $name, $artist, $seconds) @{ Id = (& $id $n); Name = $name; Type = 'Audio'; MediaType = 'Audio'; ParentId = (& $id $in); IndexNumber = $number; Artists = @($artist); RunTimeTicks = $seconds * 10000000L } }
+  $views = @((& $view 1 'Films' 'movies'), (& $view 2 'Records' 'music'), (& $view 3 'Empty shelf' 'music'))
+  $albums = @(
+    & $album 201 'Evening Tide' 'The Harbor Trio' 2019
+    & $album 202 'A Collection of Songs Recorded at the Old Lighthouse, Complete Edition' 'The Municipal Chamber Orchestra and Friends' 2021
+    & $album 203 'Untitled' 'Ida Marsh' 2024
+  )
+  $songs = @(
+    & $song 301 201 1 'First Light' 'The Harbor Trio' 184
+    & $song 302 201 2 'Slow Water' 'The Harbor Trio' 241
+    & $song 303 201 3 'A Very Long Name of a Song That Does Not End Before the Window Does, in Four Movements' 'The Harbor Trio' 1265
+  )
+  $user = '"User":{"Name":"Ada","Id":"' + (& $id 9) + '"}'
+  $server.Json('^POST /Users/AuthenticateByName', "{$user,`"AccessToken`":`"token`",`"ServerId`":`"$(& $id 8)`"}")
+  $server.Json('^GET /System/Info/Public', "{`"Id`":`"$(& $id 8)`",`"ServerName`":`"Shelf`",`"Version`":`"10.11.0`"}")
+  $server.Json('^GET /UserViews', (& $page $views))
+  $server.Json('^GET /UserItems/Resume', (& $page $films))
+  foreach ($root in 1, 2) { # what is in which library
+    $inside = $root -eq 1 ? '1\d\d' : '[23]\d\d'
+    $server.Json("^GET /Items/0+$inside/Ancestors", (ConvertTo-Json -InputObject @($views[$root - 1]) -Depth 5 -Compress))
+  }
+  foreach ($n in 101..109 + 201..203) {
+    $server.Bytes("^GET /Items/$(& $id $n)/Images/", 'image/jpeg', [IO.File]::ReadAllBytes((Join-Path $Media "poster-$($n % 14).jpg")))
+  }
+  $server.Json("^GET /Items\?.*parentId=$(& $id 3)\b", (& $page @()))
+  $server.Json("^GET /Items\?.*parentId=$(& $id 2)\b.*MusicAlbum", (& $page $albums))
+  $server.Json("^GET /Items\?.*parentId=$(& $id 201)\b", (& $page $songs))
+  $server.Json("^GET /Items\?.*parentId=0+20\d\b", (& $page @()))
+  $server.Json("^GET /Items\?.*searchTerm=tide", (& $page @($films[2])))
+  $server.Json('^GET /Items\?', (& $page $films))
+  $server.Json('^POST /Sessions/Logout', '', 204)
+  $server
+}
+
+# What the player keeps of a sign-in. The address is of this computer, and nothing there speaks TLS.
+function Save-JellyfinSignIn([int]$Port) {
+  Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
+  $address = "https://127.0.0.1:$Port"
+  $record = @{ version = 1; server = $address; server_id = [guid]::NewGuid(); user_id = [guid]::NewGuid(); device_id = [guid]::NewGuid(); token = 'token' } | ConvertTo-Json -Compress
+  $session = @{ server = $address; credential = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($record)) } | ConvertTo-Json -Compress
+  New-Item -ItemType Directory -Force $LocalData | Out-Null
+  [IO.File]::WriteAllBytes((Join-Path $LocalData 'jellyfin-session.bin'),
+    [System.Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($session), $null, 'CurrentUser'))
+}
+
+function Set-Field([string]$Id, [string]$Text, [IntPtr]$Window) {
+  (Find-Id $Id $Window).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
+}
+
+# The Jellyfin window, signed in to the server.
+function Open-JellyfinSignedIn($Server) {
+  $window = Open-Other 'Jellyfin'
+  Set-Field 'ServerBox' "http://127.0.0.1:$($Server.Port)" $window
+  Set-Field 'UserBox' 'Ada' $window
+  Set-Field 'PasswordInput' 'p' $window
+  Press (Find-Id 'SignInButton' $window)
+  Find 'Libraries' 'Text' $window -Seconds 20 | Out-Null
+  $window
+}
+
+function Write-Calls($Server) { $Server.Calls | Group-Object | ForEach-Object { Write-Line "  asked $($_.Count) x $($_.Name)" } }
+
+# Each look of a page: both themes, both sizes of text, a wide and a narrow window.
+$Looks = @(
+  @{ Theme = 'Light'; Size = 100; Width = 1280; Height = 800 }, @{ Theme = 'Dark'; Size = 100; Width = 760; Height = 700 }
+  @{ Theme = 'Light'; Size = 200; Width = 760; Height = 700 }, @{ Theme = 'Dark'; Size = 200; Width = 1280; Height = 800 })
+$Access = 'HKCU:\Software\Microsoft\Accessibility'
+function Set-TextSize([int]$Percent) {
+  if (-not (Test-Path $Access)) { New-Item $Access | Out-Null }
+  Set-ItemProperty $Access TextScaleFactor $Percent -Type DWord
+}
+function Get-LookName($Look) { "$($Look.Theme), text $($Look.Size) %, $($Look.Width)" }
+
+function Get-Box([string]$Name, [string]$Type, [IntPtr]$Window) { (Find $Name $Type $Window).Current.BoundingRectangle }
+
+# The scroll bar of Home at its end.
+function Move-HomeToEnd {
+  $scroll = (Find-Id 'VariationAScroll' $MainWindow).GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+  if ($scroll.Current.VerticallyScrollable) { $scroll.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100); Start-Sleep -Milliseconds 500 }
+}
+
+function Assert-Apart([string]$What, [System.Windows.Rect]$One, [System.Windows.Rect]$Other) {
+  $both = [System.Windows.Rect]::Intersect($One, $Other)
+  Assert ($both.IsEmpty -or $both.Width -le 1 -or $both.Height -le 1) "$What is covered: $One and $Other."
+}
+
 # --- the run ---------------------------------------------------------------------------------------------------
 Write-Line "Windows $([Environment]::OSVersion.Version), app $((Get-Item $App).VersionInfo.ProductVersion)"
 Write-Line "Screen: $([Desk]::Resolution(1920, 1080)); now $([System.Windows.Forms.SystemInformation]::VirtualScreen)"
@@ -2783,6 +2968,345 @@ Scenario 'captions' {
     Stop-Player
   }
   Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord
+}
+
+# The bar of a queue that was left in a Jellyfin title. It comes with the engine, so a machine without one never shows it.
+$Waits = 'You stopped in a Jellyfin title'
+function Save-WaitingQueue {
+  @{ version = 3; index = 1; position = 2460.0; playback = @{ repeat = 'off'; auto_advance = $true; order = @() }
+    paths = @((Get-FilmPath $Films[2]), @{ jellyfin = @{ profile = 'a' * 64; item = [guid]::NewGuid(); edition = 'e1' } }, (Get-FilmPath $Films[4])) } |
+    ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'queue-resume-jellyfin.json')
+}
+
+Scenario 'waiting-title' {
+  $silent = [FakeServer]::new()
+  $silent.Silent = $true
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      New-Profile -Theme $look.Theme
+      Save-WaitingQueue
+      $answers = $look.Width -eq 1280 # else a sign-in is saved, and its server says nothing
+      if (-not $answers) { Save-JellyfinSignIn $silent.Port }
+      Start-Player
+      $engine = Get-Engine
+      if ($engine -ne 'ready' -and -not (Test-Shown $Waits 'Text' $MainWindow)) {
+        Start-Sleep -Seconds 3
+        if (-not (Test-Shown $Waits 'Text' $MainWindow)) { Skip 'the bar of a Jellyfin title that waits' $engine; return }
+      }
+      Set-Size $MainWindow $look.Width $look.Height
+      Step "${where}: the bar is there and says why it waits" {
+        Find $Waits 'Text' $MainWindow | Out-Null
+        $reason = (Find-Id 'WaitingReason' $MainWindow).Current.Name
+        Write-Line "  '$reason', at $((Find-Id 'WaitingTime' $MainWindow).Current.Name)"
+        Save-Picture "$where, waits" $MainWindow
+        Assert ($reason -eq ($answers ? 'Sign in to Jellyfin to go on where you stopped.' : "Connecting to Jellyfin$([char]0x2026)")) "It says '$reason'."
+      }
+      Step "${where}: Up Next and Retry by keyboard, while the window answers" {
+        $button = Find-Id 'WaitingUpNextButton' $MainWindow
+        $open = { Test-Shown 'Search Up Next' 'Edit' $MainWindow }
+        $before = & $open
+        $button.SetFocus(); Send-Key 'Enter'; Start-Sleep -Milliseconds 700
+        Save-Picture "$where, Up Next pressed" $MainWindow
+        Assert ((& $open) -ne $before) "Up Next was $before and is still so."
+        if (& $open) { (Find-Id 'WaitingUpNextButton' $MainWindow).SetFocus(); Send-Key 'Enter'; Start-Sleep -Milliseconds 700 }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        (Find 'Retry' 'Button' $MainWindow).SetFocus(); Send-Key 'Enter'
+        Find $Waits 'Text' $MainWindow | Out-Null
+        Write-Line "  after Retry the window answered in $($watch.ElapsedMilliseconds) ms"
+        Assert ($watch.ElapsedMilliseconds -lt 2500) 'The window waited.'
+      }
+      if (-not $answers) {
+        Step "${where}: a server that does not answer is named" {
+          Wait-For 'another reason' { (Find-Id 'WaitingReason' $MainWindow).Current.Name -notlike 'Connecting*' } 30 | Out-Null
+          Write-Line "  '$((Find-Id 'WaitingReason' $MainWindow).Current.Name)'"
+          Save-Picture "$where, no answer" $MainWindow
+        }
+      }
+      Step "${where}: the bar does not cover the end of Home" {
+        Move-HomeToEnd
+        Save-Picture "$where, the end of Home" $MainWindow
+        $bar = Get-Box 'Retry' 'Button' $MainWindow
+        $bar = [System.Windows.Rect]::Union($bar, (Get-Box $Waits 'Text' $MainWindow))
+        foreach ($name in 'Open file', 'Open URL') { Assert-Apart $name (Get-Box $name 'Button' $MainWindow) $bar }
+      }
+      Step "${where}: Play Next goes into the queue that waits" {
+        $card = Find "$($Films[1])*" 'Button' $MainWindow
+        $card.SetFocus(); Send-Key 'Menu'
+        Press (Find 'Play Next' 'MenuItem')
+        Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next." 'Text' $MainWindow | Out-Null
+        Save-Picture "$where, Play Next" $MainWindow
+      }
+      Step "${where}: the bar does not cover the end of History" {
+        Press (Find 'History' 'Button' $MainWindow)
+        Press (Find 'Show as list' 'Button' $MainWindow)
+        Start-Sleep -Milliseconds 700
+        $last = Wait-For 'the last row' { Find-All "More, $($Films[-1])" 'Button' $MainWindow | Select-Object -First 1 }
+        Show-Element $last
+        Save-Picture "$where, the end of History" $MainWindow
+        Assert-Apart 'The last row' $last.Current.BoundingRectangle (Get-Box 'Retry' 'Button' $MainWindow)
+      }
+      Stop-Player
+      Step "${where}: the queue is kept for the next start" {
+        $kept = Get-Content (Join-Path $Profiles 'queue-resume-jellyfin.json') -Raw | ConvertFrom-Json
+        Write-Line "  $($kept.paths.Count) entries, at $($kept.position)"
+        Assert ($kept.paths.Count -eq 4 -and $kept.position -eq 2460) 'It has changed.'
+      }
+    }
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; $silent.Dispose() }
+}
+
+# "Continue on Jellyfin" while the server is silent or gone.
+Scenario 'jellyfin-shelf' {
+  $silent = [FakeServer]::new()
+  $silent.Silent = $true
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      New-Profile -Theme $look.Theme
+      Save-JellyfinSignIn $silent.Port
+      Start-Player
+      Set-Size $MainWindow $look.Width $look.Height
+      $script:Asking = $null
+      $places = {
+        $rows = [ordered]@{}
+        foreach ($name in 'Continue on Jellyfin') { $rows[$name] = (Get-Box $name 'Text' $MainWindow) }
+        foreach ($name in 'Open file', 'Open URL') { $rows[$name] = (Get-Box $name 'Button' $MainWindow) }
+        $rows
+      }
+      Step "${where}: the row has its place while the server is asked" {
+        Find 'Continue on Jellyfin' 'Text' $MainWindow | Out-Null
+        $message = (Find-Id 'JellyfinShelfMessage' $MainWindow).Current.Name
+        Assert ($message -eq "Asking Jellyfin$([char]0x2026)") "It says '$message'."
+        $script:Asking = & $places
+        Save-Picture "$where, asking" $MainWindow
+      }
+      Step "${where}: a screen reader hears nothing of the card that holds the place" {
+        Assert (-not (Test-Shown 'A' '' $MainWindow)) "There is an element 'A'."
+      }
+      Step "${where}: the reason is in the row, and nothing has moved" {
+        Wait-For 'the reason' { (Find-Id 'JellyfinShelfMessage' $MainWindow).Current.Name -notlike 'Asking*' } 30 | Out-Null
+        $message = (Find-Id 'JellyfinShelfMessage' $MainWindow).Current
+        $now = & $places
+        Write-Line "  '$($message.Name)', $($message.BoundingRectangle)"
+        Save-Picture "$where, no answer" $MainWindow
+        Assert ($message.Name -like 'Could not reach Jellyfin.*') "It says '$($message.Name)'."
+        foreach ($name in $now.Keys) { Assert ([Math]::Abs($now[$name].Y - $Asking[$name].Y) -lt 1) "'$name' went from $($Asking[$name].Y) to $($now[$name].Y)." }
+        Assert-Apart 'The button below' $message.BoundingRectangle $now['Open file']
+      }
+      Step "${where}: the end of Home can be reached" {
+        Move-HomeToEnd
+        Save-Picture "$where, the end of Home" $MainWindow
+        Assert (-not (Find 'Open URL' 'Button' $MainWindow).Current.IsOffscreen) 'Open URL is out of sight.'
+      }
+      Stop-Player
+    }
+    Step 'a computer without a sign-in has no row' {
+      Set-TextSize 100
+      New-Profile
+      Start-Player
+      Assert (-not (Test-Shown 'Continue on Jellyfin' 'Text' $MainWindow)) 'There is a row.'
+      Stop-Player
+    }
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; $silent.Dispose() }
+}
+
+# The same row with films, and the libraries of a server, music too.
+Scenario 'jellyfin-server' {
+  $server = New-JellyfinServer
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      New-Profile -Theme $look.Theme
+      Start-Player
+      $window = [IntPtr]::Zero
+      Step "${where}: the libraries of the server" {
+        $script:JellyfinBrowser = Open-JellyfinSignedIn $server
+        Set-Size $JellyfinBrowser ($look.Width -eq 760 ? 760 : 980) 700
+        Find 'Records*' 'ListItem' $JellyfinBrowser | Out-Null
+        Wait-For 'the shelves' { Test-Shown 'Recently added' 'Text' $JellyfinBrowser } 15 | Out-Null
+        Save-Picture "$where, the libraries" $JellyfinBrowser
+      }
+      $window = $JellyfinBrowser
+      Step "${where}: the albums of a music library" {
+        $row = Find 'Records*' 'ListItem' $window
+        $row.SetFocus(); Send-Key 'Enter'
+        Find 'Evening Tide, The Harbor Trio*2019' 'ListItem' $window | Out-Null
+        Start-Sleep -Milliseconds 800
+        Save-Picture "$where, albums" $window
+      }
+      Step "${where}: the songs of an album" {
+        $row = Find 'Evening Tide*' 'ListItem' $window
+        $row.SetFocus(); Send-Key 'Enter'
+        Find 'Slow Water, The Harbor Trio*4:01' 'ListItem' $window | Out-Null
+        Save-Picture "$where, songs" $window
+      }
+      Step "${where}: a song that cannot play says so" {
+        if ((Get-Engine) -eq 'ready') { return }
+        $row = Find 'Slow Water*' 'ListItem' $window
+        $row.SetFocus(); Send-Key 'Enter'
+        Start-Sleep -Seconds 1
+        Save-Picture "$where, a song without an engine" $window
+        $said = @(Find-All '*' 'Text' $window | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match 'cannot play|Nothing can play' })
+        Write-Line "  '$($said -join ' / ')'"
+        Assert $said 'Nothing is said.'
+      }
+      Step "${where}: back, and a library with nothing in it" {
+        foreach ($press in 1..2) { Press (Find 'Back' 'Button' $window); Start-Sleep -Milliseconds 400 }
+        $row = Find 'Empty shelf*' 'ListItem' $window
+        $row.SetFocus(); Send-Key 'Enter'
+        Find 'There is nothing here.' 'Text' $window | Out-Null
+        Save-Picture "$where, an empty library" $window
+      }
+      Close-Window $window
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Set-Size $MainWindow $look.Width $look.Height
+      Step "${where}: the films are on Home, as many as fit" {
+        Find 'Continue on Jellyfin' 'Text' $MainWindow | Out-Null
+        $cards = @(Wait-For 'the cards' { Find-All 'Northern Harbour*' 'Button' $MainWindow } 15)
+        Start-Sleep -Seconds 1
+        Save-Picture "$where, films on Home" $MainWindow
+        $frame = [Desk]::FrameOf($MainWindow)
+        $shown = @(Find-All '*' 'Button' $MainWindow | Where-Object { $_.Current.Name -match '^(Northern Harbour|The Astonishingly|Pilot|Lanterns|Second Snow|The Orchard Wall|Cold Front|Marram|Slack Water)\b' })
+        $shown | ForEach-Object { Write-Line "  '$($_.Current.Name)' $($_.Current.BoundingRectangle)" }
+        Assert ($shown.Count -ge 3) "There are $($shown.Count) cards."
+        foreach ($card in $shown) { Assert ($card.Current.BoundingRectangle.Right -le $frame.Right - 16) "'$($card.Current.Name)' is cut off." }
+      }
+      Step "${where}: a card by keyboard, without an engine" {
+        $card = Find 'Northern Harbour*' 'Button' $MainWindow
+        $card.SetFocus(); Send-Key 'Enter'
+        Start-Sleep -Seconds 1
+        Save-Picture "$where, a film without an engine" $MainWindow
+        Assert (-not $Player.HasExited) 'The player is gone.'
+      }
+      Step "${where}: a private session hides the films, and the row keeps its place" {
+        $before = (Get-Box 'Open URL' 'Button' $MainWindow).Y
+        Switch-Private
+        Wait-For 'the films to be gone' { -not (Test-Shown 'Northern Harbour*' 'Button' $MainWindow) } 5 | Out-Null
+        $message = (Find-Id 'JellyfinShelfMessage' $MainWindow).Current.Name
+        Save-Picture "$where, a private session" $MainWindow
+        Assert ($message -eq 'Not shown in a private session.') "It says '$message'."
+        $after = (Get-Box 'Open URL' 'Button' $MainWindow).Y
+        Assert ([Math]::Abs($before - $after) -lt 1) "Open URL went from $before to $after."
+      }
+      Stop-Player
+    }
+    Write-Calls $server
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; $server.Dispose() }
+}
+
+Scenario 'play-next' {
+  foreach ($look in $Looks) {
+    $where = Get-LookName $look
+    try {
+      Set-TextSize $look.Size
+      New-Profile -Theme $look.Theme
+      Start-Player
+      Set-Size $MainWindow $look.Width $look.Height
+      $none = 'No video is playing. Play something first, then choose what comes next.'
+      foreach ($case in @('the first card', "Resume, $($Films[0])"), @('Recent', "$($Films[1])*"), @('an online video', 'A walk by the sea*')) {
+        Step "${where}: Play Next of $($case[0]), while nothing plays" {
+          (Find $case[1] 'Button' $MainWindow).SetFocus()
+          Send-Key 'Menu'
+          Press (Find 'Play Next' 'MenuItem')
+          Find $none 'Text' $MainWindow | Out-Null
+          Save-Picture "$where, $($case[0])" $MainWindow
+          Wait-Gone $none 'Text' 15
+        }
+      }
+      Step "${where}: Play Next of a row of History" {
+        Press (Find 'History' 'Button' $MainWindow)
+        Press (Find "More, $($Films[1])" 'Button' $MainWindow)
+        Wait-For 'the menu' { Test-Shown 'Play Next' 'MenuItem' } | Out-Null
+        Start-Sleep -Milliseconds 400
+        Save-Picture "$where, the menu of a row" $MainWindow
+        Write-Line "  $((Get-MenuTexts) -join ', ')"
+        Press (Find 'Play Next' 'MenuItem')
+        Find $none 'Text' $MainWindow | Out-Null
+        Save-Picture "$where, a row of History" $MainWindow
+      }
+      Step "${where}: a film whose folder has gone meanwhile" {
+        $film = Get-FilmPath $Films[1]
+        Rename-Item $film "$film.away"
+        try {
+          Wait-Gone $none 'Text' 15
+          Press (Find "More, $($Films[1])" 'Button' $MainWindow)
+          Press (Find 'Play Next' 'MenuItem')
+          Find "*$($Films[1])*cannot be opened. Its folder may be away, or the file was moved." 'Text' $MainWindow | Out-Null
+          Save-Picture "$where, a film that is gone" $MainWindow
+        } finally { Rename-Item "$film.away" $film }
+      }
+      Stop-Player
+    } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
+  }
+}
+
+# The service that separates the voice: its address, its token, and what the test of the connection says.
+Scenario 'karaoke' {
+  $service = [FakeServer]::new()
+  $service.Json('^GET /me\|Bearer good-token', '{"subject":"m","state":"machine_bearer"}')
+  $service.Json('^GET /me', '{"detail":"authentication required"}', 401)
+  $web = [FakeServer]::new() # something else at that address
+  $web.Json('^GET ', '<html>router</html>')
+  $gone = [FakeServer]::new(); $closed = $gone.Port; $gone.Dispose()
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      New-Profile -Theme $look.Theme
+      Start-Player
+      $window = Open-YouTubeSettings
+      Set-Size $window ($look.Width -eq 760 ? 760 : 1000) 760
+      $says = { (Find-Id 'ServiceText' $window).Current.Name }
+      $try = {
+        param([string]$Address, [string]$Token, [string]$Button, [string]$Wanted, [string]$Picture)
+        Set-Field 'UrlBox' $Address $window
+        if ($Token) { Set-Field 'TokenBox' $Token $window }
+        Press (Find-Id $Button $window)
+        try { Wait-For "'$Wanted'" { (& $says) -like $Wanted } 20 | Out-Null } finally { Write-Line "  '$(& $says)'"; Show-Element (Find-Id 'ServiceText' $window); Save-Picture "$where, $Picture" $window }
+      }
+      Step "${where}: the section, before a service is set up" {
+        Show-Element (Find-Id 'ClearButton' $window)
+        Save-Picture "$where, not set up" $window
+        Find 'KARAOKE SERVICE' 'Text' $window | Out-Null
+        Assert ((& $says) -eq 'Karaoke service is not set up. Enter the service URL to turn karaoke on') "It says '$(& $says)'."
+        Assert (-not (Find-Id 'RemoveTokenButton' $window).Current.IsEnabled) 'A token can be removed.'
+        $frame = [Desk]::FrameOf($window)
+        foreach ($id in 'UrlBox', 'TokenBox', 'SaveButton', 'TestButton', 'RemoveTokenButton', 'ClearButton') {
+          $box = (Find-Id $id $window).Current.BoundingRectangle
+          Write-Line "  ${id}: $box"
+          Assert ($box.Right -le $frame.Right - 8) "$id is cut off."
+        }
+      }
+      Step "${where}: an address that is none is refused" { & $try 'example' '' 'SaveButton' 'Karaoke service URL must start with http*' 'not an address' }
+      Step "${where}: a service that wants a token" { & $try "http://127.0.0.1:$($service.Port)" '' 'SaveButton' '*' 'saved'; & $try "http://127.0.0.1:$($service.Port)" '' 'TestButton' 'Karaoke service refused access. This network is not trusted*' 'no token' }
+      Step "${where}: a token it takes" { & $try "http://127.0.0.1:$($service.Port)" 'good-token' 'TestButton' 'Connected*Service token*' 'connected'; Assert ((Find-Id 'RemoveTokenButton' $window).Current.IsEnabled) 'The token cannot be removed.' }
+      Step "${where}: the token is not shown" {
+        $names = @(Find-All '*' '' $window | ForEach-Object { $_.Current.Name })
+        Assert (-not ($names -like '*good-token*')) 'It can be read.'
+      }
+      Step "${where}: something else at that address" { & $try "http://127.0.0.1:$($web.Port)" '' 'TestButton' 'This address did not answer like a karaoke service*' 'another server' }
+      Step "${where}: nothing at that address" { & $try "http://127.0.0.1:$closed" '' 'TestButton' 'Karaoke service is unreachable*' 'unreachable' }
+      Step "${where}: the token goes, and the cache is empty" {
+        Press (Find-Id 'RemoveTokenButton' $window)
+        Wait-For 'the token to be gone' { -not (Find-Id 'RemoveTokenButton' $window).Current.IsEnabled } | Out-Null
+        Press (Find-Id 'ClearButton' $window)
+        Find 'No karaoke tracks to remove' 'Text' $window | Out-Null
+        Show-Element (Find-Id 'CacheText' $window)
+        Save-Picture "$where, the cache" $window
+      }
+      Step "${where}: an empty address switches it off" { & $try '' '' 'SaveButton' 'Karaoke service is not set up*' 'switched off' }
+      Stop-Player
+    }
+    Step 'the journal of the player has neither the token nor the address' {
+      # The journals of the scenario are still there: they are moved when it ends.
+      Assert (-not ((Read-Logs) -match 'good-token|127\.0\.0\.1')) 'It has.'
+    }
+    if ($engine = Get-Engine) { if ($engine -ne 'ready') { Skip 'Karaoke in the panel of the lyrics' "It is there only while a song plays. $engine" } }
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; foreach ($one in $service, $web) { $one.Dispose() } }
 }
 
 Scenario 'lyrics' {
