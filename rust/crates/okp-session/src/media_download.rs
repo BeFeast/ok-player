@@ -1531,13 +1531,67 @@ type DownloadChildOutput = (
     Option<DownloadTrackSpec>,
 );
 
+/// The same selection with the audio of every `video+audio` pair named first.
+///
+/// `yt-dlp` downloads the tracks of a pair in the order they are named. The audio is a
+/// hundredth of the download; named first it is whole on disk within seconds, and a
+/// partial copy needs it whole. Every other selection is returned as it is.
+fn audio_first_format(selector: &str) -> String {
+    if selector.contains(['(', ')']) {
+        return selector.to_owned();
+    }
+    // Only a pair that is plainly one video-only and one audio-only selection. A name
+    // with `*` may carry sound, `best` does, and a format id says nothing: with the
+    // audio first `yt-dlp` would drop such a format and keep the sound alone.
+    let one_of = |part: &str, names: &[&str]| {
+        names.iter().any(|name| {
+            part.strip_prefix(*name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['[', '.']))
+        })
+    };
+    let video = |part: &str| one_of(part, &["bestvideo", "worstvideo", "bv", "wv"]);
+    let audio = |part: &str| one_of(part, &["bestaudio", "worstaudio", "ba", "wa"]);
+    split_outside_filters(selector, '/')
+        .into_iter()
+        .map(
+            |alternative| match split_outside_filters(alternative, '+').as_slice() {
+                [first, second] if video(first.trim()) && audio(second.trim()) => {
+                    format!("{second}+{first}")
+                }
+                _ => alternative.to_owned(),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Split at `separator` wherever it is not inside a `[filter]`.
+fn split_outside_filters(text: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        match character {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            found if found == separator && depth == 0 => {
+                parts.push(&text[start..index]);
+                start = index + found.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
 /// The selection `yt-dlp` downloads. A replay names the audio of a pair first: that
 /// track is small and whole within seconds, and a copy that is still downloading plays
 /// from disk only beside its whole audio (#1130). A saved video keeps the order asked.
 fn download_format(request: &MediaDownloadRequest) -> String {
     let selector = request.format_selector.as_deref().unwrap_or(DEFAULT_FORMAT);
     match request.purpose {
-        DownloadPurpose::ReplayCache => crate::replay_cache::audio_first_format(selector),
+        DownloadPurpose::ReplayCache => audio_first_format(selector),
         DownloadPurpose::UserSave => selector.to_owned(),
     }
 }
@@ -2282,6 +2336,40 @@ fn retain_only_paths(directory: &Path, keep: &[&Path]) -> io::Result<()> {
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    #[test]
+    fn audio_first_format_names_the_audio_of_each_pair_first() {
+        for (selector, expected) in [
+            ("bestvideo+bestaudio/best", "bestaudio+bestvideo/best"),
+            (
+                "bestvideo[height<=2160][vcodec^=av01]+bestaudio[acodec=opus]/best[height<=2160]",
+                "bestaudio[acodec=opus]+bestvideo[height<=2160][vcodec^=av01]/best[height<=2160]",
+            ),
+            // A pair whose first part may carry sound, or says nothing of what it is:
+            // with the audio first the download would keep the sound alone.
+            ("bestvideo*+bestaudio/best", "bestvideo*+bestaudio/best"),
+            ("bv*+ba/b", "bv*+ba/b"),
+            ("best+bestaudio", "best+bestaudio"),
+            ("401+251", "401+251"),
+            ("bestvideo+251", "bestvideo+251"),
+            ("bestvideo+bestaudio*", "bestvideo+bestaudio*"),
+            ("wv.2+wa[abr<64]", "wa[abr<64]+wv.2"),
+            // A filter may hold the separators.
+            (
+                "bv[format_note!*=a/b+c]+ba/b",
+                "ba+bv[format_note!*=a/b+c]/b",
+            ),
+            // Already audio first, not a pair, or not safe to read: unchanged.
+            ("bestaudio+bestvideo", "bestaudio+bestvideo"),
+            ("ba[acodec=opus]+bv", "ba[acodec=opus]+bv"),
+            ("best", "best"),
+            ("bv+ba+ba", "bv+ba+ba"),
+            ("(bv+ba)/b", "(bv+ba)/b"),
+            ("", ""),
+        ] {
+            assert_eq!(audio_first_format(selector), expected, "{selector}");
+        }
+    }
 
     #[test]
     fn a_line_in_another_encoding_does_not_fail_a_finished_download() {
