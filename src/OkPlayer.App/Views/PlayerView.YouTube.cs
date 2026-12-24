@@ -1,9 +1,11 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using OkPlayer.App.Services;
 using OkPlayer.Core;
+using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.App.Views;
 
@@ -13,6 +15,30 @@ public sealed partial class PlayerView
 {
     private readonly YouTubeResolver _youTubeResolver = new();
     private YouTubeVideo? _youTubeVideo; // the video the engine was last given, or null
+
+    private YouTubeWindow? _youTubeWindow;
+
+    private void OnYouTubeClick(object sender, RoutedEventArgs e)
+    {
+        if (_youTubeWindow is null)
+        {
+            var window = new YouTubeWindow(AppFolder(Environment.SpecialFolder.ApplicationData), _history.Private);
+            window.PlayRequested += PlayFromYouTubeWindow;
+            window.Closed += (_, _) => _youTubeWindow = null;
+            _youTubeWindow = window;
+        }
+        _youTubeWindow.Activate();
+    }
+
+    private void PlayFromYouTubeWindow(YouTubeCard card)
+    {
+        OpenFromHome(card.Url); // the video that is on already goes on where it is
+        if (HomeLead.IsSameMedia(card.Url, _currentPath))
+            Vm.Play(); // a pause carries over from what played before
+    }
+
+    /// <summary>The main window closes, and this one must not outlive it.</summary>
+    internal void CloseYouTubeWindow() => _youTubeWindow?.Close();
 
     private static bool IsYouTube(string path) => YouTubeLink.Classify(path, out _) != YouTubeLinkKind.NotYouTube;
 

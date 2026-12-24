@@ -1936,6 +1936,7 @@ public sealed partial class PlayerView : UserControl
             _scribeWindow?.CancelSending();
         _ = RunJellyfinAsync(jellyfin => jellyfin.PrivateChangedAsync()); // the window may be closed
         _jellyfinWindow?.PrivateChanged();
+        _youTubeWindow?.PrivateChanged(_history.Private);
         ShowToast(_history.Private ? "Private session on — not saving history" : "Private session off");
     }
 
