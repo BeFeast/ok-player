@@ -494,6 +494,59 @@ pub fn fit_physical_video_to_work_area(
     })
 }
 
+/// Which axes of a fit the desktop does not keep on `monitor` by itself: `(horizontal, vertical)`.
+///
+/// On Wayland a window grows right and down from its corner, and only the compositor can move
+/// it. A compositor pushes a grown window back from the edge of the whole desktop, but it may let
+/// it run over the edge between two monitors (Mutter does). So only an axis on which the desktop
+/// continues past this monitor needs the room measured.
+pub fn fit_axes_open_to_another_monitor(monitor: WindowRect, desktop: WindowRect) -> (bool, bool) {
+    let end = |origin: i32, length: i32| i64::from(origin) + i64::from(length);
+    (
+        end(desktop.x, desktop.width) > end(monitor.x, monitor.width),
+        end(desktop.y, desktop.height) > end(monitor.y, monitor.height),
+    )
+}
+
+/// Shrink a fitted size to the room between the window's fixed corner and the monitor's far edges.
+///
+/// `shift` is how far a rectangle of the `wanted` size at that corner has to move to be inside the
+/// monitor: negative when it would run over the right or bottom edge. Only `open_axes` (see
+/// [`fit_axes_open_to_another_monitor`]) are limited. The aspect is kept, and a window the viewer
+/// left partly outside is never made smaller than it already is on that account.
+pub fn fit_from_fixed_corner(
+    wanted: WindowSize,
+    current: WindowSize,
+    shift: WindowPoint,
+    open_axes: (bool, bool),
+) -> WindowSize {
+    let available = |open: bool, wanted: i32, current: i32, shift: i32| {
+        if open {
+            wanted
+                .saturating_add(shift.min(0))
+                .max(current.min(wanted))
+                .max(1)
+        } else {
+            wanted
+        }
+    };
+    let width = available(open_axes.0, wanted.width, current.width, shift.x);
+    let height = available(open_axes.1, wanted.height, current.height, shift.y);
+    let scale = (f64::from(width) / f64::from(wanted.width.max(1)))
+        .min(f64::from(height) / f64::from(wanted.height.max(1)));
+    if scale >= 1.0 {
+        return wanted;
+    }
+    // The limiting axis takes its room exactly; the other is rounded down like the fit itself.
+    let scaled = |wanted: i32, room: i32| {
+        ((f64::from(wanted) * scale + 1e-6).floor() as i32).clamp(1, room.max(1))
+    };
+    WindowSize {
+        width: scaled(wanted.width, width),
+        height: scaled(wanted.height, height),
+    }
+}
+
 /// The largest whole-window size available after the standard edge and chrome
 /// reservations have been applied.
 pub fn work_area_budget(work_width: i32, work_height: i32) -> Option<WindowSize> {
@@ -1147,6 +1200,137 @@ mod tests {
                 position: WindowPoint { x: 1951, y: -7 },
             })
         );
+    }
+
+    const LEFT_HEAD: WindowRect = WindowRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    const TWO_HEADS: WindowRect = WindowRect {
+        x: 0,
+        y: 0,
+        width: 3072,
+        height: 1080,
+    };
+
+    /// The fit a Wayland window at `corner` gets on the left head.
+    fn fit_at(
+        corner: WindowPoint,
+        current: WindowSize,
+        video: WindowSize,
+        desktop: WindowRect,
+    ) -> WindowSize {
+        let work_area = WindowRect {
+            y: 32,
+            height: 1016,
+            ..LEFT_HEAD
+        };
+        let wanted = fit_physical_video_to_work_area(video.width, video.height, 2.0, work_area)
+            .unwrap()
+            .size;
+        // How a compositor slides a rectangle of that size back onto the monitor.
+        let shift = WindowPoint {
+            x: (1920 - wanted.width - corner.x).min(0),
+            y: (1080 - wanted.height - corner.y).min(0),
+        };
+        fit_from_fixed_corner(
+            wanted,
+            current,
+            shift,
+            fit_axes_open_to_another_monitor(LEFT_HEAD, desktop),
+        )
+    }
+
+    const FOUR_K: WindowSize = WindowSize {
+        width: 3840,
+        height: 2160,
+    };
+
+    #[test]
+    fn a_four_k_fit_stays_on_its_monitor_from_wherever_the_window_was_put() {
+        let current = WindowSize {
+            width: 1120,
+            height: 680,
+        };
+        // Centered (#781: 1623 wide from x=400 ended at 2023), and beside another window.
+        for x in [0, 50, 400, 800] {
+            let size = fit_at(WindowPoint { x, y: 100 }, current, FOUR_K, TWO_HEADS);
+            assert!(x + size.width <= 1920, "{size:?} at {x}");
+            assert!(size.width >= current.width, "{size:?} at {x}");
+            let aspect = f64::from(size.width) / f64::from(size.height);
+            assert!((aspect - 16.0 / 9.0).abs() < 0.01, "{size:?} at {x}");
+        }
+        assert_eq!(
+            fit_at(WindowPoint { x: 400, y: 216 }, current, FOUR_K, TWO_HEADS),
+            WindowSize {
+                width: 1520,
+                height: 855
+            }
+        );
+    }
+
+    #[test]
+    fn a_fit_with_room_or_without_a_further_monitor_is_unchanged() {
+        let current = WindowSize {
+            width: 1280,
+            height: 800,
+        };
+        let full = WindowSize {
+            width: 1623,
+            height: 913,
+        };
+        let corner = WindowPoint { x: 320, y: 156 };
+        assert_eq!(fit_at(corner, current, FOUR_K, LEFT_HEAD), full);
+        assert_eq!(
+            fit_at(WindowPoint { x: 100, y: 156 }, current, FOUR_K, TWO_HEADS),
+            full
+        );
+        let full_hd = WindowSize {
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            fit_at(corner, current, full_hd, TWO_HEADS),
+            WindowSize {
+                width: 960,
+                height: 540
+            }
+        );
+    }
+
+    #[test]
+    fn a_window_left_partly_outside_does_not_collapse() {
+        let current = WindowSize {
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            fit_at(WindowPoint { x: 1700, y: 100 }, current, FOUR_K, TWO_HEADS),
+            WindowSize {
+                width: 1280,
+                height: 720
+            }
+        );
+    }
+
+    #[test]
+    fn a_monitor_below_limits_the_height() {
+        let below = WindowRect {
+            height: 2160,
+            ..LEFT_HEAD
+        };
+        assert_eq!(
+            fit_axes_open_to_another_monitor(LEFT_HEAD, below),
+            (false, true)
+        );
+        let current = WindowSize {
+            width: 1280,
+            height: 600,
+        };
+        let size = fit_at(WindowPoint { x: 0, y: 380 }, current, FOUR_K, below);
+        assert_eq!(size.height, 700);
     }
 
     #[test]
