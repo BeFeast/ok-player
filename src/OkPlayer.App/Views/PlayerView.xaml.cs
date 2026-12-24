@@ -199,6 +199,7 @@ public sealed partial class PlayerView : UserControl
         HistorySurface.SettingsRequested += (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty);
         HistorySurface.ToastRequested += (_, msg) => ShowToast(msg);
         WireSaveVideo();
+        WireTrash();
         VolumeCtl.Vm = Vm;
         Seek.SeekRequested += OnSeekRequested;
         Seek.ScrubStateChanged += scrubbing => Vm.IsScrubbing = scrubbing;

@@ -183,6 +183,15 @@ public sealed class Playlist
         return true;
     }
 
+    /// <summary>Remove every entry of a file that is gone, except the playing one and the last remaining one.</summary>
+    public bool RemoveMedia(string path)
+    {
+        bool removed = false;
+        for (int index = _items.Count - 1; index >= 0; index--)
+            removed |= SamePath(_items[index], path) && Remove(index);
+        return removed;
+    }
+
     /// <summary>Give an entry another address. It stays where it is, in the play order too. False when it is not in
     /// the list.</summary>
     public bool Rename(string from, string to)

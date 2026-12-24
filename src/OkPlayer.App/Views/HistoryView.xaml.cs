@@ -35,6 +35,12 @@ public sealed partial class HistoryView : UserControl
     public event EventHandler<string>? ToastRequested;
     public event Action<HistoryRow>? SaveVideoRequested;
 
+    /// <summary>Closes the file at this path if it plays. True when it did.</summary>
+    internal Func<string, bool>? ClosePlayback { get; set; }
+
+    /// <summary>The file at this path is in the Recycle Bin.</summary>
+    internal event Action<string>? Trashed;
+
     private readonly HistoryService _history = App.History;
     private readonly List<(HistoryRow Row, HistoryBucket Bucket)> _allRows = new();
     private readonly HistorySelection _selection = new(); // the filter and the search
@@ -484,6 +490,8 @@ public sealed partial class HistoryView : UserControl
         menu.Items.Add(MenuItem(row.IsOnline ? "Copy link" : "Copy path", (_, _) => CopyPath(row)));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(MenuItem("Remove from history", (_, _) => Remove(row)));
+        if (!row.IsOnline)
+            menu.Items.Add(MenuItem("Move to Trash…", (_, _) => _ = MoveToTrashAsync(row), row.IsAvailable));
 
         if (at is { } pt)
             menu.ShowAt(target, new FlyoutShowOptions { Position = pt });
@@ -550,6 +558,58 @@ public sealed partial class HistoryView : UserControl
         else
             Refresh();             // the file was read only now, and there is more in it
         ToastRequested?.Invoke(this, HistoryFormat.RemovalLabel(result));
+    }
+
+    /// <summary>Ask, then move the file to the Recycle Bin and forget it. The steps are those of
+    /// <see cref="HistoryTrash"/>.</summary>
+    private async Task MoveToTrashAsync(HistoryRow row)
+    {
+        if (_dialogOpen)
+            return;
+        _dialogOpen = true;
+        string name = Path.GetFileName(row.Path);
+        try
+        {
+            var bin = new RecycleBin(ex => Log.Exception("history: move to the Recycle Bin", ex));
+            var trash = new HistoryTrash(bin, _history.Remove, path => ClosePlayback?.Invoke(path) == true);
+            TrashOutcome outcome = await trash.MoveAsync(row.Path, () => ConfirmTrashAsync(name));
+            if (outcome.End is TrashEnd.Moved or TrashEnd.MovedHistoryNotSaved)
+            {
+                _sawItems = true;
+                Trashed?.Invoke(row.Path);
+            }
+            if (HistoryTrash.Say(outcome, name) is { } message)
+                ToastRequested?.Invoke(this, message);
+            _history.CheckFiles(); // an entry that stayed may have lost its file
+        }
+        catch (Exception ex)
+        {
+            Log.Exception("history: move to Trash", ex);
+            ToastRequested?.Invoke(this, $"Something went wrong with “{name}”. Look for it in its folder and in the Recycle Bin");
+        }
+        finally { _dialogOpen = false; }
+    }
+
+    private async Task<bool> ConfirmTrashAsync(string name)
+    {
+        if (Visibility != Visibility.Visible || XamlRoot is null)
+            return false; // History was left while the disk was looked at
+        var dialog = new ContentDialog
+        {
+            Title = $"Move “{name}” to Trash?",
+            Content = new TextBlock
+            {
+                Text = "You can restore the file from the Recycle Bin. Its history entry goes too, with the saved position and "
+                    + "bookmarks, and those don’t come back.\n\n"
+                    + "If it is playing, it is closed. Subtitles and other files beside it stay where they are.",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = "Move to Trash",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
     private void OnRowFindClick(object sender, RoutedEventArgs e)
