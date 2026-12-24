@@ -323,7 +323,6 @@ public class AppearancePalettesTests : IDisposable
         BrandThemeColors expected = AppearancePalettes.Colors(palette);
         Assert.Equal(expected.Accent, brushes["AccentFillColorDefaultBrush"]);
         Assert.Equal(expected.Accent, brushes["TextControlBorderBrushFocused"]);
-        Assert.Equal(expected.Accent, brushes["AccentFillColorSelectedTextBackgroundBrush"]);
         Assert.Equal(expected.Accent, brushes["ToggleSwitchFillOn"]);
         Assert.Equal(expected.Accent, brushes["CheckBoxCheckBackgroundFillChecked"]);
         Assert.Equal(expected.Accent, brushes["RadioButtonOuterEllipseCheckedStroke"]);
@@ -336,7 +335,7 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(expected.Accent, brushes["ProgressBarForeground"]);
         Assert.Equal(expected.Accent, brushes["ProgressRingForegroundThemeBrush"]);
         Assert.Equal(expected.Accent, brushes["ComboBoxItemPillFillBrush"]);
-        Assert.Equal(expected.Accent, brushes["TextControlSelectionHighlightColor"]);
+        AssertReadableSelection(brushes, palette.ToString());
         Assert.Equal(expected.OnAccent, brushes["ToggleButtonForegroundChecked"]);
         Assert.Equal(expected.Link, brushes["HyperlinkButtonForeground"]);
         Assert.Equal(expected.OnAccent, brushes["TextOnAccentFillColorPrimaryBrush"]);
@@ -372,6 +371,19 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(sysLight2, dark["AccentFillColorDefaultBrush"]);
         Assert.Equal(sysLight2, dark["TextControlBorderBrushFocused"]);
         Assert.Equal(sysDark3, dark["TextOnAccentFillColorPrimaryBrush"]);
+        AssertReadableSelection(light, "light");
+        AssertReadableSelection(dark, "dark");
+        Assert.Equal(sysBase, light["TextControlSelectionHighlightColor"]); // dark enough as it is
+    }
+
+    /// <summary>Windows writes selected text in white, whatever the colour behind it.</summary>
+    private static void AssertReadableSelection(Dictionary<string, AccentRgb> brushes, string what)
+    {
+        foreach (string key in new[] { "AccentFillColorSelectedTextBackgroundBrush", "TextControlSelectionHighlightColor" })
+        {
+            Assert.Equal(0xFF, brushes[key].A);
+            AtLeast(4.5, new AccentRgb(0xFF, 0xFF, 0xFF, 0xFF), brushes[key], $"{key} in {what}");
+        }
     }
 
     /// <summary>The appearance in which <paramref name="active"/> is on screen.</summary>

@@ -820,6 +820,13 @@ public sealed class HistoryService
         return RemoveWhere((key, _) => MediaPathComparer.Instance.Equals(key, path), byViewer: true, out int _);
     }
 
+    /// <summary>What a file may be open as when its entry is <paramref name="path"/>: see <see cref="AlsoKnownAs"/>.</summary>
+    public IReadOnlyList<string> NamesOf(string path)
+    {
+        lock (_lock)
+            return Names(Key(path));
+    }
+
     /// <summary>The path of an entry, and the real paths of files that were reached through it.</summary>
     private List<string> Names(string path) =>
         _alsoKnownAs.Where(other => string.Equals(other.Value, path, StringComparison.OrdinalIgnoreCase))

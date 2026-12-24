@@ -21,7 +21,7 @@ public sealed partial class PlayerView
         if (!Vm.HasMedia || !HomeLead.IsSameMedia(path, _currentPath))
             return null;
         ParkedLane? closed = FrontLane(evenAtTheEnd: true);
-        CloseFile();
+        Unload(); // the viewer chose this in History, so what was chosen to play next still comes
         int chosen = _opens.Choice;
         return () => closed is not null && !_viewUnloaded && !MediaActive && chosen == _opens.Choice && Reopen(closed);
     }

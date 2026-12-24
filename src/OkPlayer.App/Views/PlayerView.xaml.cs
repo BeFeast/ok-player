@@ -531,6 +531,9 @@ public sealed partial class PlayerView : UserControl
     private void OnEngineInitFailed(Exception ex)
     {
         if (_viewUnloaded) return;
+        // The notice speaks for the file of the launch too: it must not open in the middle of a later one that brings
+        // the engine up after all.
+        (_pendingInitialPath, _pendingInitialResume, _pendingInitialTracks) = (null, null, default);
         // The lane assertion in windows-package.yml keys on this exact literal: a green run must show
         // the failure handled, not merely a zero exit code.
         Log.Step("engine init failure handled: video output unavailable — " + ex.Message);
@@ -578,6 +581,7 @@ public sealed partial class PlayerView : UserControl
     private void OnEngineReady(object? sender, EventArgs e)
     {
         if (_viewUnloaded) return;
+        EngineNotice.IsOpen = false; // it works now, after an attempt that failed
         if (Video.Engine is { } engine)
         {
             Vm.Attach(engine, DispatcherQueue);
@@ -589,11 +593,9 @@ public sealed partial class PlayerView : UserControl
         }
         if (_pendingInitialPath is { } path)
         {
-            _pendingInitialPath = null;
-            OpenMedia(path, startAt: _pendingInitialResume); // a command-line file queued before the engine was ready
-            _pendingInitialResume = null;
-            ApplyLaunchTracks(_pendingInitialSub, _pendingInitialAudio);
-            _pendingInitialSub = _pendingInitialAudio = null;
+            var (resume, tracks) = (_pendingInitialResume, _pendingInitialTracks);
+            (_pendingInitialPath, _pendingInitialResume, _pendingInitialTracks) = (null, null, default);
+            OpenMedia(path, startAt: resume, tracks: tracks); // a command-line file queued before the engine was ready
         }
         AwaitSavedQueue();
         RevealChrome();
@@ -1391,6 +1393,13 @@ public sealed partial class PlayerView : UserControl
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
             return;
         }
+        Unload();
+    }
+
+    /// <summary>The part of <see cref="CloseFile"/> after the viewer's choice. By itself it leaves a playlist that is
+    /// still being read on its way.</summary>
+    private void Unload()
+    {
         _opens.CancelLookup();
         SaveProgress();          // persist the outgoing file's position before we unload it
         _jellyfin?.StopWatching();
@@ -1403,6 +1412,7 @@ public sealed partial class PlayerView : UserControl
         _resume.Clear();
         _resumeSubId = _resumeAudioId = null;
         _opens.NextGeneration(); // invalidate any in-flight chapter/thumbnail warm for the closed file
+        _thumbReady = _thumbs.CloseAsync(); // the previews hold the file too: one in the Recycle Bin could not be freed
         CloseLyrics();
         ForgetLyrics();
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
@@ -2482,7 +2492,7 @@ public sealed partial class PlayerView : UserControl
 
     private string? _pendingInitialPath; // a launch-time file held until the engine is ready
     private double? _pendingInitialResume; // explicit resume paired with _pendingInitialPath
-    private int? _pendingInitialSub, _pendingInitialAudio; // launch-time track preselection paired with _pendingInitialPath
+    private (int? Subtitle, int? Audio) _pendingInitialTracks; // launch-time preselection paired with _pendingInitialPath
 
     private readonly OkPlayer.Core.SubtitleDefaults _subtitleDefaults = new(App.Settings.Current);
 
@@ -2556,29 +2566,17 @@ public sealed partial class PlayerView : UserControl
     public void QueueInitialFile(string path, double? resumeSeconds = null, int? subTrack = null, int? audioTrack = null)
     {
         if (Video.Engine is not null || Video.EngineInitFailure is not null)
-        {
-            OpenMedia(path, startAt: resumeSeconds);
-            if (Video.Engine is not null)
-                ApplyLaunchTracks(subTrack, audioTrack);
-        }
+            OpenMedia(path, startAt: resumeSeconds, tracks: (subTrack, audioTrack));
         else
-        {
-            _pendingInitialPath = path;
-            _pendingInitialResume = resumeSeconds;
-            _pendingInitialSub = subTrack;
-            _pendingInitialAudio = audioTrack;
-        }
+            (_pendingInitialPath, _pendingInitialResume, _pendingInitialTracks) = (path, resumeSeconds, (subTrack, audioTrack));
     }
 
     /// <summary>Apply a launch-time subtitle/audio track preselection (PRD §13.1). mpv honours sid/aid as the
-    /// file loads, so this is set once right after open — no per-open latch needed. -1 means "none"/off.</summary>
-    private void ApplyLaunchTracks(int? subTrack, int? audioTrack)
+    /// file loads, so this is set once by the open itself: while a playlist is still being read, another film may play.
+    /// -1 means "none"/off.</summary>
+    private void ApplyLaunchTracks((int? Subtitle, int? Audio) tracks)
     {
-        if (_youTubePlaylists.Reading)
-        {
-            _playlistTracks = (subTrack, audioTrack); // for its first video, not for what still plays
-            return;
-        }
+        var (subTrack, audioTrack) = tracks;
         // -1 = explicit off; >= 1 = a real (1-based) mpv track. 0 would mean "auto" to mpv, so ignore it —
         // LaunchArgs already rejects 0, this just keeps the apply site self-defending.
         if (subTrack is int s)
@@ -2595,7 +2593,7 @@ public sealed partial class PlayerView : UserControl
 
     /// <summary>Restore the subtitle/audio track the user last chose for this file (captured into
     /// <see cref="_resumeSubId"/>/<see cref="_resumeAudioId"/> from history in <see cref="OpenMedia"/>). Same
-    /// shape and lifecycle as <see cref="ApplyLaunchTracks"/> — set once right after open, since mpv applies
+    /// shape and lifecycle as <see cref="ApplyLaunchTracks"/> — set once by the open, since mpv applies
     /// sid/aid as the file loads. Same value convention: -1 = off/none, &gt;= 1 = a real mpv track, null =
     /// nothing remembered -> leave mpv's default. A launch preselect runs after this and overrides it.</summary>
     private void ApplyRememberedTracks()
@@ -2617,7 +2615,9 @@ public sealed partial class PlayerView : UserControl
     /// surfaces a toast (a genuine decode/format failure later arrives as an EndFile(Error) toast).</summary>
     /// <param name="lane">Where it was chosen, when that decides which queue waits; see <see cref="MediaLanes.Open"/>.</param>
     /// <param name="startAt">The second a launch names. It counts for the file, or for the first entry of a playlist.</param>
-    public void OpenMedia(string pathOrUrl, bool fromStart = false, MediaLane? lane = null, double? startAt = null)
+    /// <param name="tracks">The tracks a launch names, for the same one as <paramref name="startAt"/>.</param>
+    public void OpenMedia(string pathOrUrl, bool fromStart = false, MediaLane? lane = null, double? startAt = null,
+        (int? Subtitle, int? Audio) tracks = default)
     {
         if (_viewUnloaded) return;
         _queueResume.Cancel(); // whatever is opened wins over a queue that is still coming back
@@ -2625,7 +2625,7 @@ public sealed partial class PlayerView : UserControl
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {
             if (OkPlayer.Core.YouTubePlaylistOpener.PageOf(pathOrUrl) is { } playlist)
-                _ = OpenYouTubePlaylistAsync(playlist, startAt);
+                _ = OpenYouTubePlaylistAsync(playlist, startAt, tracks);
             else
                 ShowToast("This YouTube link is not a video or a playlist");
             return;
@@ -2640,7 +2640,7 @@ public sealed partial class PlayerView : UserControl
             (pathOrUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) ||
              pathOrUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)))
         {
-            OpenM3u(pathOrUrl, startAt); // a LOCAL .m3u playlist file (an HLS .m3u8 URL is a live stream — mpv plays it)
+            OpenM3u(pathOrUrl, startAt, tracks); // a LOCAL .m3u playlist file (an HLS .m3u8 URL is a live stream — mpv plays it)
             return;
         }
         try
@@ -2688,7 +2688,7 @@ public sealed partial class PlayerView : UserControl
             // Remember the per-file subtitle/audio track choice from a previous viewing. Independent of the
             // resume position (and of ResumePlayback / "Play from start"): null = none recorded -> leave mpv's
             // default. Applied right after open, mirroring the launch preselect; a launch --sub/--audio override
-            // (ApplyLaunchTracks, called after OpenMedia returns) still wins by running last.
+            // (ApplyLaunchTracks) still wins by running last.
             _resumeSubId = record?.SubtitleId;
             _resumeAudioId = record?.AudioId;
             Vm.SetSpeed(App.Settings.Current.DefaultSpeed); // every file starts at the default speed, incl. 1x
@@ -2696,6 +2696,7 @@ public sealed partial class PlayerView : UserControl
             ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges.All); // default sub size/position (Settings -> Subtitles)
             ApplyAudioDefaults();    // loudness normalization (Settings -> Audio)
             ApplyRememberedTracks(); // reselect the remembered sub/audio track (mpv honours sid/aid as the file loads)
+            ApplyLaunchTracks(tracks);
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
             LoadUserChapters();    // feed the file's user-added chapters in (merge with the file's own)
             RevealChrome();        // show the controls when a file opens (drag-drop / picker)
@@ -2925,7 +2926,7 @@ public sealed partial class PlayerView : UserControl
     /// UI thread: a playlist of network (NFS/SMB) paths would otherwise block the dispatcher on each stat and
     /// freeze the app — the exact hang reported when opening a saved .m3u of network files. While the entries
     /// are validated we show the loading spinner so the click gives feedback.</summary>
-    private async void OpenM3u(string m3uPath, double? startAt)
+    private async void OpenM3u(string m3uPath, double? startAt, (int? Subtitle, int? Audio) tracks)
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
@@ -2969,7 +2970,7 @@ public sealed partial class PlayerView : UserControl
         }
 
         // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
-        OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt);
+        OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks);
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away

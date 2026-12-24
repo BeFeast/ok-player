@@ -21,7 +21,6 @@ public sealed partial class PlayerView
         new(AppFolder(Environment.SpecialFolder.LocalApplicationData), Log.Warn);
     private readonly YouTubeResolver _youTubeResolver;
     private readonly YouTubePlaylistOpener _youTubePlaylists;
-    private (int? Subtitle, int? Audio) _playlistTracks; // what a launch named together with the playlist
     private YouTubeVideo? _youTubeVideo; // the video the engine was last given, or null
 
     private YouTubeWindow? _youTubeWindow;
@@ -155,12 +154,12 @@ public sealed partial class PlayerView
     /// <summary>Read a playlist and open it as the queue. Until then, and when it cannot be read, what plays goes
     /// on.</summary>
     /// <param name="startAt">The second a launch names, for the first video.</param>
-    private async Task OpenYouTubePlaylistAsync(string page, double? startAt)
+    /// <param name="tracks">The tracks a launch names, for the same one.</param>
+    private async Task OpenYouTubePlaylistAsync(string page, double? startAt, (int? Subtitle, int? Audio) tracks)
     {
         // As a dropped folder: this wins over what was chosen before, and whatever is chosen meanwhile wins over it.
         _queueResume.Cancel();
         int chosen = Choose(), switches = _queueResume.PrivateSwitches;
-        _playlistTracks = default;
         Task<YouTubePlaylistAnswer?> reading = _youTubePlaylists.ReadAsync(
             page, () => _viewUnloaded || chosen != _opens.Choice, () => _repeat);
         ShowPlaylistBar();
@@ -176,7 +175,7 @@ public sealed partial class PlayerView
         if (answer?.Queue is not { Current: { } first } queue)
             return;
         // A song in front is parked with its queue.
-        OpenMedia(first, lane: MediaLane.Video, startAt: startAt);
+        OpenMedia(first, lane: MediaLane.Video, startAt: startAt, tracks: tracks);
         if (_currentPath != first)
             return; // it did not open, and the viewer has been told
         _shuffle = false; // a playlist has an order
@@ -185,7 +184,6 @@ public sealed partial class PlayerView
         _queueResume.QueueOpened(_history.Private);
         OpenedSince(switches);
         RebuildUpNext();
-        ApplyLaunchTracks(_playlistTracks.Subtitle, _playlistTracks.Audio);
         Vm.Play();
         if (answer.Notice is { } notice)
             ShowToast(notice, TimeSpan.FromSeconds(7)); // more to read than usual

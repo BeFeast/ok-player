@@ -607,7 +607,12 @@ public sealed partial class HistoryView : UserControl
         {
             void Failed(Exception ex) => Log.Exception("history: move to Trash", ex);
             var trash = new HistoryTrash(new RecycleBin(Failed), _history.Remove,
-                path => ClosePlayback?.Invoke(path), DropFromQueues, Failed);
+                path => _history.NamesOf(path).Select(of => ClosePlayback?.Invoke(of)).FirstOrDefault(back => back is not null),
+                path =>
+                {
+                    foreach (string of in _history.NamesOf(path))
+                        DropFromQueues?.Invoke(of);
+                }, Failed);
             IReadOnlyList<string> before = [];
             TrashOutcome outcome = await trash.MoveAsync(row.Path, async () =>
             {
@@ -618,7 +623,8 @@ public sealed partial class HistoryView : UserControl
             if (outcome.End is TrashEnd.Moved)
             {
                 _sawItems = true;
-                FocusNeighbourOf(row.Path, before);
+                if (SearchBox.FocusState == FocusState.Unfocused) // a file in use takes a while: the viewer may type by now
+                    FocusNeighbourOf(row.Path, before);
             }
             if (HistoryTrash.Say(outcome, name) is { } message)
             {
