@@ -41,9 +41,8 @@ pub(crate) fn settings_raw_mpv_section(
     editor.set_monospace(true);
     editor.set_wrap_mode(gtk::WrapMode::None);
     editor.set_accepts_tab(true);
-    editor
-        .buffer()
-        .set_text(state.borrow().settings.raw_mpv_config());
+    let saved = state.borrow().settings.raw_mpv_config().to_owned();
+    editor.buffer().set_text(&saved);
 
     let scroller = gtk::ScrolledWindow::new();
     scroller.add_css_class("okp-mpv-conf-scroller");
@@ -63,6 +62,7 @@ pub(crate) fn settings_raw_mpv_section(
         editor.buffer(),
         status.clone(),
         Rc::clone(&status_toast),
+        saved,
     ));
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -115,10 +115,34 @@ pub(crate) fn apply_raw_mpv_config_setting(
 
     let result = {
         let mut state = state.borrow_mut();
-        let PlayerState { mpv, settings, .. } = &mut *state;
-        edit_linux_mpv_config(settings, mpv.as_ref(), text)
+        let PlayerState {
+            mpv,
+            settings,
+            mpv_conf_edit,
+            ..
+        } = &mut *state;
+        let shown = mpv_conf_edit
+            .as_ref()
+            .map_or_else(|| settings.raw_mpv_config().to_owned(), |edit| edit.shown());
+        let result = edit_linux_mpv_config(settings, mpv.as_ref(), &shown, text);
+        if let Some(edit) = mpv_conf_edit
+            && !matches!(
+                result,
+                LinuxMpvConfigEdit::Invalid(_)
+                    | LinuxMpvConfigEdit::SaveFailed(_)
+                    | LinuxMpvConfigEdit::Outdated
+            )
+        {
+            edit.set_shown(settings.raw_mpv_config());
+        }
+        result
     };
     match result {
+        LinuxMpvConfigEdit::Outdated => {
+            status.set_text("Not saved: this is not your saved mpv.conf. Open Settings again.");
+            status_toast.show("Open Settings again to change mpv.conf");
+            return false;
+        }
         LinuxMpvConfigEdit::Invalid(message) => {
             status.set_text(&message);
             status_toast.show("mpv.conf has an error");

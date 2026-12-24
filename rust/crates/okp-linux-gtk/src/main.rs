@@ -526,6 +526,8 @@ struct PlayerState {
     last_load_diagnostic: Option<okp_core::playback_failure::PlaybackFailureDiagnostic>,
     settings_page_switcher: Option<Rc<dyn Fn(SettingsPage)>>,
     mpv_conf_edit: Option<Rc<MpvConfEdit>>,
+    /// The saved shortcuts that the list in Settings was made from.
+    shortcuts_shown: String,
     appearance_refresh: Option<Rc<dyn Fn(okp_core::settings::ResolvedAppearance)>>,
     /// Intended fullscreen state for the double-click contract. The window's own
     /// `is_fullscreen` lags the Wayland compositor, so every toggle path decides

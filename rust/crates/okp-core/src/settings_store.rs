@@ -1,16 +1,21 @@
 //! Portable settings persistence. Each shell supplies its own profile path.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
 
 use crate::gapless::{GaplessPlaybackCapability, effective_gapless_enabled};
 use crate::hwdec_policy::{self, HwdecPlan};
 use crate::settings::{
     AppearancePalette, AppearanceTheme, HistoryRetention, ResolvedAppearance, ResolvedPalette,
-    ScreenshotFormat, Settings, SkippedUpdateVersions, UpdateChannel, YoutubeCookiesSource,
+    SETTINGS_VERSION, ScreenshotFormat, Settings, SkippedUpdateVersions, UpdateChannel,
+    YoutubeCookiesSource,
 };
 use crate::subtitle_style::{self, SubtitleStyle};
+use crate::viewer_file::{self, FileProblem, Found};
 use crate::youtube_access::{ExternalCookies, is_safe_browser_spec};
 
 const DEFAULT_VOLUME: f64 = 100.0;
@@ -151,26 +156,77 @@ pub struct SubtitleSettingsPatch {
     pub auto_load_external: Option<bool>,
 }
 
+/// Where a setting is in the document, such as `["playback", "volume"]`.
+type SettingPath = Vec<String>;
+
 #[derive(Debug)]
 pub struct SettingsStore {
     path: PathBuf,
     data: Settings,
     dirty: bool,
+    /// `data` as of the last look at the file. What differs since is the viewer's.
+    seen: Value,
+    /// What the viewer changed and the file does not have yet. A setting that was put back to
+    /// its default is a choice too, so the names are kept and not only the difference.
+    chosen: BTreeSet<SettingPath>,
+    /// Why `open_at` took the defaults although the file is there.
+    problem: Option<FileProblem>,
+    told: bool,
 }
 
 impl SettingsStore {
-    /// The settings document at `path`; a missing or unreadable file reads as the defaults.
+    /// The settings document at `path`. A missing file is a first start. One that cannot be read
+    /// or understood gives the defaults, stays where it is, and [`Self::notice`] says so.
     pub fn open_at(path: PathBuf) -> Self {
-        let data = fs::read_to_string(&path)
-            .ok()
-            .and_then(|json| Settings::load(&json))
-            .unwrap_or_default();
+        let (data, problem) = match read_document(&path) {
+            Ok(Found::Known((data, _))) => (data, None),
+            Ok(Found::Missing) => (Settings::default(), None),
+            Ok(Found::Damaged) => (Settings::default(), Some(FileProblem::Damaged)),
+            Ok(Found::Newer) => (Settings::default(), Some(FileProblem::Newer)),
+            Err(_) => (Settings::default(), Some(FileProblem::Unread)),
+        };
+        Self {
+            problem,
+            ..Self::new(path, data)
+        }
+    }
 
+    fn new(path: PathBuf, data: Settings) -> Self {
         Self {
             path,
+            seen: serde_json::to_value(&data).unwrap_or_default(),
             data,
             dirty: false,
+            chosen: BTreeSet::new(),
+            problem: None,
+            told: false,
         }
+    }
+
+    /// Why the defaults hold although there is a settings file.
+    pub fn problem(&self) -> Option<FileProblem> {
+        self.problem
+    }
+
+    /// What the viewer has to be told about the settings file.
+    pub fn notice(&self) -> Option<&'static str> {
+        Some(match self.problem? {
+            FileProblem::Unread => {
+                "Your settings can't be read right now. They are kept; using defaults"
+            }
+            FileProblem::Damaged => "Your settings file is damaged. It is kept; using defaults",
+            FileProblem::Newer => {
+                "Your settings are from a newer OK Player. They are kept; using defaults"
+            }
+        })
+    }
+
+    /// [`Self::notice`], once.
+    pub fn take_notice(&mut self) -> Option<&'static str> {
+        if std::mem::replace(&mut self.told, true) {
+            return None;
+        }
+        self.notice()
     }
 
     pub fn volume(&self) -> f64 {
@@ -277,6 +333,15 @@ impl SettingsStore {
             .karaoke_vocal_level
             .unwrap_or(0)
             .min(crate::karaoke::MAX_VOCAL_LEVEL)
+    }
+
+    /// 0 is the default and is not written down.
+    pub fn set_karaoke_vocal_level(&mut self, level: u8) {
+        let level = level.min(crate::karaoke::MAX_VOCAL_LEVEL);
+        if self.karaoke_vocal_level() != level {
+            self.data.lyrics.karaoke_vocal_level = (level > 0).then_some(level);
+            self.dirty = true;
+        }
     }
 
     pub fn auto_check_updates(&self) -> bool {
@@ -951,37 +1016,90 @@ impl SettingsStore {
     }
 
     pub fn save(&mut self) -> io::Result<()> {
-        if !self.dirty {
-            return Ok(());
-        }
+        if self.dirty { self.refresh() } else { Ok(()) }
+    }
 
-        Self::write_document(&self.path, &self.data)?;
+    /// Read the file again and write down what the viewer changed since the last time. All else
+    /// in it stays as it is and holds from now on. An error means that nothing was written: the
+    /// changes hold until the player closes, and the next call tries again.
+    pub fn refresh(&mut self) -> io::Result<()> {
+        let ours = serde_json::to_value(&self.data).map_err(io::Error::other)?;
+        note_changes(&self.seen, &ours, &mut Vec::new(), &mut self.chosen);
+        self.seen = ours;
+        let mut document = match read_document(&self.path)? {
+            Found::Newer => return Err(viewer_file::written_by_a_newer_player()),
+            Found::Known((_, document)) => document,
+            Found::Missing | Found::Damaged => {
+                // Nothing to join with. What this store has is all there is.
+                if self.dirty || !self.chosen.is_empty() {
+                    Self::write_document(&self.path, &self.data)?;
+                    self.chosen.clear();
+                    self.dirty = false;
+                }
+                return Ok(());
+            }
+        };
+        for path in &self.chosen {
+            let value = value_at(&self.seen, path);
+            // Nobody takes a skipped version back; the shell does when it could not be saved.
+            if !(value.is_null() && path.iter().any(|name| name == "skipped_versions")) {
+                put(&mut document, path, value);
+            }
+        }
+        self.data = known_settings(&document);
+        self.seen = serde_json::to_value(&self.data).map_err(io::Error::other)?;
+        if self.problem != Some(FileProblem::Damaged) {
+            self.problem = None;
+        }
+        if !self.chosen.is_empty() {
+            document["version"] = SETTINGS_VERSION.into();
+            Self::write_document(&self.path, &document)?;
+            self.chosen.clear();
+        }
         self.dirty = false;
         Ok(())
+    }
+
+    /// Before a text that the viewer edited as a whole replaces the one in the file: whether the
+    /// editor was filled with what is there now. It was not when the file could not be read then,
+    /// and saving would lose what the viewer has not seen.
+    pub fn still_has(&mut self, text: fn(&Self) -> &str, shown: &str) -> io::Result<bool> {
+        self.refresh()?;
+        Ok(text(self) == shown)
+    }
+
+    /// The path for one of the `edit_*_at` functions. They refuse a damaged file, so one that was
+    /// damaged when this store was opened is copied and written anew first.
+    pub fn path_for_edit(&mut self) -> PathBuf {
+        if self.problem == Some(FileProblem::Damaged)
+            && matches!(read_document(&self.path), Ok(Found::Damaged))
+            && let Err(error) = Self::write_document(&self.path, &self.data)
+        {
+            // The edit that follows is refused, and the viewer is told so.
+            eprintln!("Failed to replace the damaged settings file: {error}");
+        }
+        self.path.clone()
+    }
+
+    /// The latest document for an edit of one section: the settings, and all of it as it is on
+    /// disk, or null when there is none yet.
+    fn read_for_edit(path: &Path) -> io::Result<(Settings, Value)> {
+        match read_document(path)? {
+            Found::Known(known) => Ok(known),
+            Found::Missing => Ok((Settings::default(), Value::Null)),
+            Found::Damaged => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unrecognized settings document",
+            )),
+            Found::Newer => Err(viewer_file::written_by_a_newer_player()),
+        }
     }
 
     /// Apply one audio preference against the latest document, retaining unknown
     /// keys and every other section. Failed writes leave the caller's store intact.
     pub fn edit_audio_at(path: PathBuf, edit: AudioSettingsEdit) -> io::Result<Self> {
-        let (data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
-        let mut store = Self {
-            path,
-            data,
-            dirty: false,
-        };
+        let (data, mut raw) = Self::read_for_edit(&path)?;
+        let mut store = Self::new(path, data);
         let (key, value) = match edit {
             AudioSettingsEdit::Device(device) => {
                 store.set_audio_device(&device);
@@ -1035,20 +1153,7 @@ impl SettingsStore {
     /// Other members of a canonical document are preserved, including fields
     /// from other shells. An existing store is untouched on error.
     pub fn edit_appearance_at(path: PathBuf, theme: AppearanceTheme) -> io::Result<(Self, bool)> {
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
         let changed = AppearanceTheme::from_setting(data.appearance.theme.as_deref()) != theme;
         if changed {
             data.appearance.theme = Some(theme.as_setting().to_owned());
@@ -1062,14 +1167,7 @@ impl SettingsStore {
                 Self::write_document(&path, &data)?;
             }
         }
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Edit only the on-disk history retention and return a new, clean view of
@@ -1079,20 +1177,7 @@ impl SettingsStore {
         path: PathBuf,
         retention: HistoryRetention,
     ) -> io::Result<(Self, bool)> {
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
         let changed = HistoryRetention::from_days(data.privacy.history_retention_days) != retention;
         if changed {
             data.privacy.history_retention_days = Some(retention.days());
@@ -1107,14 +1192,7 @@ impl SettingsStore {
                 Self::write_document(&path, &data)?;
             }
         }
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Write only the validated snippet, preserving sibling Advanced settings
@@ -1143,23 +1221,8 @@ impl SettingsStore {
         key: &str,
         edit: impl FnOnce(&mut Self) -> io::Result<Option<&str>>,
     ) -> io::Result<(Self, bool)> {
-        let (data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                (data, serde_json::from_str(&json).map_err(io::Error::other)?)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
-        let mut store = Self {
-            path,
-            data,
-            dirty: false,
-        };
+        let (data, mut raw) = Self::read_for_edit(&path)?;
+        let mut store = Self::new(path, data);
         let text = edit(&mut store)?.map(str::to_owned);
         let changed = store.dirty;
         if changed {
@@ -1186,23 +1249,8 @@ impl SettingsStore {
     /// Edit one video preference against the latest document. Keep the screenshot
     /// group, other video settings, and any fields from newer shells intact.
     pub fn edit_video_at(path: PathBuf, edit: VideoSettingsEdit) -> io::Result<(Self, bool)> {
-        let (data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                (data, serde_json::from_str(&json).map_err(io::Error::other)?)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
-        let mut store = Self {
-            path,
-            data,
-            dirty: false,
-        };
+        let (data, mut raw) = Self::read_for_edit(&path)?;
+        let mut store = Self::new(path, data);
         let key = match edit {
             VideoSettingsEdit::SetHardwareDecode { enabled } => {
                 store.set_hardware_decode_enabled(enabled);
@@ -1267,26 +1315,9 @@ impl SettingsStore {
             })?),
             None => None,
         };
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
         let mut changed = false;
-        let current = Self {
-            path: path.clone(),
-            data: data.clone(),
-            dirty: false,
-        };
+        let current = Self::new(path.clone(), data.clone());
         if let Some(resume) = patch.resume
             && current.resume_enabled() != resume
         {
@@ -1354,33 +1385,13 @@ impl SettingsStore {
                 Self::write_document(&path, &data)?;
             }
         }
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Edit only `integration.handle_uri_scheme` on disk, preserving unrelated
     /// sections and fields of the canonical settings document.
     pub fn edit_uri_scheme_handling_at(path: PathBuf, enabled: bool) -> io::Result<(Self, bool)> {
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
         let changed = data.integration.handle_uri_scheme.unwrap_or(true) != enabled;
         if changed {
             data.integration.handle_uri_scheme = Some(enabled);
@@ -1395,14 +1406,7 @@ impl SettingsStore {
                 Self::write_document(&path, &data)?;
             }
         }
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Edit only `remote_control` on disk, preserving unrelated sections and
@@ -1413,25 +1417,8 @@ impl SettingsStore {
         enabled: Option<bool>,
         name: Option<&str>,
     ) -> io::Result<(Self, bool)> {
-        let (data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
-        let mut store = Self {
-            path,
-            data,
-            dirty: false,
-        };
+        let (data, mut raw) = Self::read_for_edit(&path)?;
+        let mut store = Self::new(path, data);
         if let Some(enabled) = enabled {
             store.set_remote_control_enabled(enabled);
         }
@@ -1490,25 +1477,8 @@ impl SettingsStore {
                 "replay cache limit is out of bounds",
             ));
         }
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
-        let current = Self {
-            path: path.clone(),
-            data: data.clone(),
-            dirty: false,
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
+        let current = Self::new(path.clone(), data.clone());
         let mut changed = false;
         if let Some(enabled) = enabled
             && current.replay_cache_enabled() != enabled
@@ -1539,14 +1509,7 @@ impl SettingsStore {
                 Self::write_document(&path, &data)?;
             }
         }
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Save the karaoke vocal blend level (percent; 0 removes the key, the default), preserving
@@ -1558,20 +1521,7 @@ impl SettingsStore {
                 "the vocal level is a percentage from 0 to 100",
             ));
         }
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
         let next = (level > 0).then_some(level);
         let changed = data.lyrics.karaoke_vocal_level != next;
         data.lyrics.karaoke_vocal_level = next;
@@ -1600,14 +1550,7 @@ impl SettingsStore {
                 Self::write_document(&path, &data)?;
             }
         }
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Save the karaoke service URL (normalized; blank removes it) and apply `token` to the
@@ -1621,20 +1564,7 @@ impl SettingsStore {
         use crate::karaoke::KaraokeTokenEdit;
         let url = crate::karaoke::normalize_service_url(service_url)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
         let next_token = match token {
             KaraokeTokenEdit::Keep {} => data.lyrics.karaoke_service_token.clone(),
             KaraokeTokenEdit::Clear {} => None,
@@ -1676,14 +1606,7 @@ impl SettingsStore {
                 Self::write_document(&path, &data)?;
             }
         }
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Edit `screenshots.format` and/or `screenshots.directory` on disk,
@@ -1717,26 +1640,9 @@ impl SettingsStore {
             }
         };
 
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
 
-        let current = Self {
-            path: path.clone(),
-            data: data.clone(),
-            dirty: false,
-        };
+        let current = Self::new(path.clone(), data.clone());
         let mut changed = false;
         if let Some(format) = patch.format
             && current.screenshot_format() != format
@@ -1779,14 +1685,7 @@ impl SettingsStore {
             }
         }
 
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
     /// Edit only the on-disk subtitle defaults and return a new, clean view of
@@ -1818,26 +1717,9 @@ impl SettingsStore {
             .as_ref()
             .map(|choice| subtitle_style::normalize_language_preference(choice.as_deref()));
 
-        let (mut data, mut raw) = match fs::read_to_string(&path) {
-            Ok(json) => {
-                let data = Settings::load(&json).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unrecognized settings document")
-                })?;
-                let raw: serde_json::Value =
-                    serde_json::from_str(&json).map_err(io::Error::other)?;
-                (data, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (Settings::default(), serde_json::Value::Null)
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut data, mut raw) = Self::read_for_edit(&path)?;
 
-        let current = Self {
-            path: path.clone(),
-            data: data.clone(),
-            dirty: false,
-        };
+        let current = Self::new(path.clone(), data.clone());
         let mut changed = false;
         if let Some(scale) = normalized_scale
             && current.subtitle_scale() != scale
@@ -1904,17 +1786,17 @@ impl SettingsStore {
             }
         }
 
-        Ok((
-            Self {
-                path,
-                data,
-                dirty: false,
-            },
-            changed,
-        ))
+        Ok((Self::new(path, data), changed))
     }
 
+    /// Replace the document in one step. One that cannot be read, or that a newer player wrote,
+    /// stays; a damaged one is copied first.
     fn write_document(path: &Path, data: &impl serde::Serialize) -> io::Result<()> {
+        match read_document(path)? {
+            Found::Newer => return Err(viewer_file::written_by_a_newer_player()),
+            Found::Damaged => viewer_file::keep_copy(path)?,
+            Found::Missing | Found::Known(_) => {}
+        }
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -1935,6 +1817,110 @@ impl SettingsStore {
                 Err(refusal) => return Err(refusal.error),
             }
         }
+    }
+}
+
+/// The document at `path`: the settings this player knows, and all of it. A document of the old
+/// Windows player comes back in the shape of today.
+fn read_document(path: &Path) -> io::Result<Found<(Settings, Value)>> {
+    viewer_file::read(path, |bytes| {
+        let Ok(document @ Value::Object(_)) = serde_json::from_slice::<Value>(bytes) else {
+            return Found::Damaged;
+        };
+        if let Some(version) = document.get("version") {
+            return match version.as_u64() {
+                None | Some(0) => Found::Damaged,
+                Some(version) if version > SETTINGS_VERSION.into() => Found::Newer,
+                Some(_) => Found::Known((known_settings(&document), document)),
+            };
+        }
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(Settings::load)
+            .and_then(|data| Some((data.clone(), serde_json::to_value(data).ok()?)))
+            .map_or(Found::Damaged, Found::Known)
+    })
+}
+
+/// The settings of a document of this version or an older one. A member that makes no sense here,
+/// such as a choice only a newer player has, gives its default and takes nothing else with it.
+fn known_settings(document: &Value) -> Settings {
+    let read = |document: Value| {
+        let mut settings = serde_json::from_value::<Settings>(document).ok()?;
+        settings.version = SETTINGS_VERSION;
+        Some(settings)
+    };
+    read(document.clone()).unwrap_or_else(|| {
+        let mut known = serde_json::json!({ "version": SETTINGS_VERSION });
+        for (section, members) in document.as_object().into_iter().flatten() {
+            for (key, value) in members.as_object().into_iter().flatten() {
+                let mut with_it = known.clone();
+                with_it[section.as_str()][key.as_str()] = value.clone();
+                if read(with_it.clone()).is_some() {
+                    known = with_it;
+                }
+            }
+        }
+        read(known).unwrap_or_default()
+    })
+}
+
+/// Add the path of every setting that differs between two documents to `changed`.
+fn note_changes(
+    before: &Value,
+    after: &Value,
+    path: &mut SettingPath,
+    changed: &mut BTreeSet<SettingPath>,
+) {
+    if before == after {
+        return;
+    }
+    if !(before.is_object() || after.is_object()) {
+        changed.insert(path.clone());
+        return;
+    }
+    let none = Map::new();
+    let (before, after) = (
+        before.as_object().unwrap_or(&none),
+        after.as_object().unwrap_or(&none),
+    );
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for name in names {
+        path.push(name.clone());
+        let side = |members: &Map<String, Value>| members.get(name).cloned().unwrap_or_default();
+        note_changes(&side(before), &side(after), path, changed);
+        path.pop();
+    }
+}
+
+fn value_at(document: &Value, path: &[String]) -> Value {
+    path.iter()
+        .try_fold(document, |value, name| value.get(name))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Set one setting of `document`, or remove it when `value` is null, and with it a section that
+/// has nothing else.
+fn put(document: &mut Value, path: &[String], value: Value) {
+    let Some((name, rest)) = path.split_first() else {
+        *document = value;
+        return;
+    };
+    if !document.is_object() {
+        if value.is_null() {
+            return;
+        }
+        *document = Value::Object(Map::new());
+    }
+    let members = document.as_object_mut().expect("an object since above");
+    if value.is_null() && !members.contains_key(name) {
+        return;
+    }
+    let member = members.entry(name.clone()).or_default();
+    put(member, rest, value);
+    if member.is_null() || (!rest.is_empty() && member.as_object().is_some_and(Map::is_empty)) {
+        members.remove(name);
     }
 }
 
@@ -2013,16 +1999,15 @@ fn same_video_adjustment(current: Option<f64>, updated: f64) -> bool {
 }
 
 #[cfg(test)]
+mod kept_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use okp_test_fixtures::unique_temp_dir;
 
     fn store() -> SettingsStore {
-        SettingsStore {
-            path: PathBuf::from("unused.json"),
-            data: Settings::default(),
-            dirty: false,
-        }
+        SettingsStore::new(PathBuf::from("unused.json"), Settings::default())
     }
 
     /// A virus scanner opens a file that was just written, and Windows then does not replace it.
@@ -2210,11 +2195,7 @@ mod tests {
     fn history_retention_saves_as_human_readable_json_and_reloads() {
         let dir = unique_temp_dir("okp-history-retention-settings");
         let path = dir.path().join("settings.json");
-        let mut settings = SettingsStore {
-            path: path.clone(),
-            data: Settings::default(),
-            dirty: false,
-        };
+        let mut settings = SettingsStore::new(path.clone(), Settings::default());
 
         settings.set_history_retention(HistoryRetention::Days365);
         settings.save().expect("retention setting should save");
@@ -2311,22 +2292,14 @@ mod tests {
     fn replay_cache_setting_saves_and_reloads_through_the_portable_schema() {
         let dir = unique_temp_dir("okp-replay-cache-settings");
         let path = dir.path().join("settings.json");
-        let mut settings = SettingsStore {
-            path: path.clone(),
-            data: Settings::default(),
-            dirty: false,
-        };
+        let mut settings = SettingsStore::new(path.clone(), Settings::default());
 
         settings.set_replay_cache_enabled(false);
         settings.save().expect("replay-cache setting should save");
 
         let json = fs::read_to_string(&path).expect("settings should be readable");
         let data = Settings::load(&json).expect("portable settings should reload");
-        let reloaded = SettingsStore {
-            path,
-            data,
-            dirty: false,
-        };
+        let reloaded = SettingsStore::new(path, data);
         assert!(!reloaded.replay_cache_enabled());
         dir.close().expect("temp settings dir should be removed");
     }
@@ -2535,11 +2508,7 @@ mod tests {
     fn skipped_update_versions_save_and_reload_per_channel() {
         let dir = unique_temp_dir("okp-update-skip-settings");
         let path = dir.path().join("settings.json");
-        let mut settings = SettingsStore {
-            path: path.clone(),
-            data: Settings::default(),
-            dirty: false,
-        };
+        let mut settings = SettingsStore::new(path.clone(), Settings::default());
 
         settings
             .set_skipped_update_version(UpdateChannel::Public, Some("0.11.0-beta.2".to_owned()));
@@ -2812,11 +2781,7 @@ mod tests {
     fn subtitle_presentation_survives_save_and_reload() {
         let root = unique_temp_dir("okp-subtitle-settings");
         let path = root.path().join("missing-parent/settings.json");
-        let mut settings = SettingsStore {
-            path: path.clone(),
-            data: Settings::default(),
-            dirty: false,
-        };
+        let mut settings = SettingsStore::new(path.clone(), Settings::default());
 
         settings.set_subtitle_scale(1.4);
         settings.set_subtitle_position(90);
@@ -2940,11 +2905,7 @@ mod tests {
     fn screenshot_settings_persist_in_the_human_readable_document() {
         let directory = unique_temp_dir("okp-screenshot-settings");
         let path = directory.path().join("settings.json");
-        let mut settings = SettingsStore {
-            path: path.clone(),
-            data: Settings::default(),
-            dirty: false,
-        };
+        let mut settings = SettingsStore::new(path.clone(), Settings::default());
         settings.set_screenshot_format(ScreenshotFormat::Webp);
         assert!(settings.set_screenshot_directory(Some(directory.path())));
 

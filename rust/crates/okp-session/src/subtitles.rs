@@ -639,7 +639,7 @@ pub(crate) fn save_subtitle_settings(
     let Some(store) = store else {
         return Err("No settings profile is available.".to_owned());
     };
-    match SettingsStore::edit_subtitles_at(store.path().to_owned(), patch) {
+    match SettingsStore::edit_subtitles_at(store.path_for_edit(), patch) {
         Ok((updated, changed)) => {
             *store = updated;
             Ok(changed)

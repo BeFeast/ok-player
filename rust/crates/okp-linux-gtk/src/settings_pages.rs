@@ -1562,7 +1562,11 @@ pub(crate) fn settings_shortcut_editor_section(
 ) -> gtk::Box {
     let section = settings_section("Keyboard Shortcuts");
     let rows = Rc::new(RefCell::new(Vec::<Rc<ShortcutEditorRow>>::new()));
-    let bindings = shortcut_editor_initial_bindings(&state.borrow().settings);
+    let bindings = {
+        let mut state = state.borrow_mut();
+        state.shortcuts_shown = state.settings.raw_keybindings_config().to_owned();
+        shortcut_editor_initial_bindings(&state.settings)
+    };
 
     let search = gtk::Entry::new();
     search.add_css_class("okp-shortcuts-search");
@@ -1967,14 +1971,35 @@ pub(crate) fn save_shortcut_editor_rows(
     let text = shortcuts::config_text_from_bindings(&bindings);
     let save_result = {
         let mut state = state.borrow_mut();
-        state.settings.set_raw_keybindings_config(&text);
-        state.settings.save()
+        let PlayerState {
+            settings,
+            shortcuts_shown,
+            ..
+        } = &mut *state;
+        settings
+            .still_has(|store| store.raw_keybindings_config(), shortcuts_shown)
+            .and_then(|shown| {
+                if shown {
+                    settings.set_raw_keybindings_config(&text);
+                    settings.save()?;
+                    *shortcuts_shown = settings.raw_keybindings_config().to_owned();
+                }
+                Ok(shown)
+            })
     };
-    if let Err(error) = save_result {
-        eprintln!("Failed to save keybinding remap setting: {error}");
-        status.set_text("Could not save keybindings.");
-        status_toast.show("Could not save keybindings");
-        return;
+    match save_result {
+        Ok(true) => {}
+        Ok(false) => {
+            status.set_text("Not saved: these are not your saved shortcuts. Open Settings again.");
+            status_toast.show("Open Settings again to change shortcuts");
+            return;
+        }
+        Err(error) => {
+            eprintln!("Failed to save keybinding remap setting: {error}");
+            status.set_text("Could not save keybindings.");
+            status_toast.show("Could not save keybindings");
+            return;
+        }
     }
 
     status.set_text(success_message);
@@ -3067,6 +3092,36 @@ mod tests {
             press_button(&open_question(QUESTION).unwrap(), "Reset All");
             assert!(open_question(QUESTION).is_none());
             assert_eq!(saved(), "", "every shortcut is at its default");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn shortcuts_the_viewer_has_not_seen_are_not_replaced() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            std::fs::create_dir(&path).unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(path.clone()),
+                ..PlayerState::default()
+            }));
+            let window = gtk::Window::new();
+            window.set_child(Some(&settings_shortcut_editor_section(
+                Rc::clone(&state),
+                Rc::new(StatusToast::new()),
+            )));
+            window.present();
+            std::fs::remove_dir(&path).unwrap();
+            let own = r#"{"version":2,"advanced":{"keybindings":"play-pause=K\n"}}"#;
+            std::fs::write(&path, own).unwrap();
+            // Read by now, and the list still shows the defaults.
+            state.borrow_mut().settings.refresh().unwrap();
+
+            press_button(&window, "Reset All");
+            press_button(&open_question("Reset all shortcuts?").unwrap(), "Reset All");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
             window.destroy();
         });
     }

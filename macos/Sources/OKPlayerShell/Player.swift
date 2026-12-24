@@ -670,6 +670,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settings.updates.relaunchFailed(error)
             statusLayer.show(toast: error)
         }
+        if let notice = settings.fileNotice { statusLayer.show(toast: notice) }
         if !SessionConfig.isPreview && verification == nil && !smoke && PlayerUpdates.restartedFixture == nil {
             settings.updates.notice = { [weak self] text in self?.statusLayer.show(toast: text) }
             settings.updates.start()

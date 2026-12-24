@@ -132,6 +132,17 @@ impl AdvancedConfig {
                 };
             }
         };
+        let shown = store.raw_mpv_config().to_owned();
+        match store.still_has(SettingsStore::raw_mpv_config, &shown) {
+            Ok(true) => {}
+            Ok(false) => {
+                return unavailable(
+                    "Could not save mpv.conf: the saved one is not the one shown. Open Settings again."
+                        .to_owned(),
+                );
+            }
+            Err(error) => return unavailable(format!("Could not save mpv.conf: {error}")),
+        }
         let previous = self.active_deband.as_deref();
         let wanted = deband(&options).or(self.baseline_deband.as_deref());
         // Readback is required to roll back a failed save, even if the engine
@@ -147,7 +158,7 @@ impl AdvancedConfig {
         {
             return unavailable(format!("Could not apply debanding: {error}"));
         }
-        match SettingsStore::edit_raw_mpv_config_at(store.path().to_owned(), text) {
+        match SettingsStore::edit_raw_mpv_config_at(store.path_for_edit(), text) {
             Ok((updated, changed)) => {
                 *store = updated;
                 let applied_live = live_change.is_some();
@@ -188,12 +199,16 @@ pub enum LinuxMpvConfigEdit {
     RestartRequired(String),
     Invalid(String),
     SaveFailed(String),
+    /// The file has another text than the one the editor was filled with. Nothing changed.
+    Outdated,
 }
 
 /// Save the Linux escape hatch and attempt to apply the same options to an existing engine.
+/// `shown` is the saved text that the edited one was made from.
 pub fn edit_linux_mpv_config(
     store: &mut SettingsStore,
     mpv: Option<&Mpv>,
+    shown: &str,
     text: &str,
 ) -> LinuxMpvConfigEdit {
     use LinuxMpvConfigEdit::*;
@@ -201,9 +216,15 @@ pub fn edit_linux_mpv_config(
         Ok(options) => options,
         Err(error) => return Invalid(error.to_string()),
     };
-    match SettingsStore::edit_raw_mpv_config_at(store.path().to_owned(), text) {
-        Ok((updated, _)) => *store = updated,
+    match store.still_has(SettingsStore::raw_mpv_config, shown) {
+        Ok(true) => {}
+        Ok(false) => return Outdated,
         Err(error) => return SaveFailed(error.to_string()),
+    }
+    if let Err(error) = SettingsStore::edit_raw_mpv_config_at(store.path_for_edit(), text)
+        .and_then(|_| store.refresh())
+    {
+        return SaveFailed(error.to_string());
     }
     if options.is_empty() {
         return Reset;
@@ -248,16 +269,88 @@ mod tests {
         other.save().unwrap();
         let snippet = "# Linux startup option\nprofile=gpu-hq";
         assert_eq!(
-            edit_linux_mpv_config(&mut original, None, snippet),
+            edit_linux_mpv_config(&mut original, None, "", snippet),
             LinuxMpvConfigEdit::Saved,
         );
         assert!(matches!(
-            edit_linux_mpv_config(&mut original, None, "vo=gpu"),
+            edit_linux_mpv_config(&mut original, None, snippet, "vo=gpu"),
             LinuxMpvConfigEdit::Invalid(_),
         ));
         let saved = SettingsStore::open_at(path);
         assert!(!saved.hardware_decode_enabled());
         assert_eq!(saved.raw_mpv_config(), snippet);
+    }
+
+    /// A settings file with an mpv.conf that could not be read when the player started.
+    fn read_later(root: &tempfile::TempDir) -> SettingsStore {
+        let path = root.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut store = SettingsStore::open_at(path.clone());
+        store.set_volume(50.0);
+        assert!(store.save().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":2,"advanced":{"mpv_conf":"cache=yes"}}"#,
+        )
+        .unwrap();
+        store
+    }
+
+    #[test]
+    fn an_mpv_conf_the_viewer_has_not_seen_is_not_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = read_later(&root);
+        assert_eq!(
+            edit_linux_mpv_config(&mut store, None, "", "deband=yes"),
+            LinuxMpvConfigEdit::Outdated
+        );
+        let reopened = SettingsStore::open_at(store.path().to_owned());
+        assert_eq!(reopened.raw_mpv_config(), "cache=yes");
+        assert_eq!(reopened.volume(), 50.0, "the change made meanwhile");
+        assert_eq!(
+            edit_linux_mpv_config(&mut store, None, "cache=yes", "deband=yes"),
+            LinuxMpvConfigEdit::Saved
+        );
+        assert_eq!(store.raw_mpv_config(), "deband=yes");
+    }
+
+    #[test]
+    fn a_session_does_not_replace_an_mpv_conf_the_viewer_has_not_seen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        let session = Session::new(&SessionConfig {
+            schema_version: SCHEMA_VERSION,
+            app: AppIdentity::macos(),
+            data_dir: root.path().join("data"),
+            config_dir: root.path().to_owned(),
+            cache_dir: root.path().join("cache"),
+            hwdec: None,
+            mpv_options: ["ao", "vo"]
+                .map(|name| crate::protocol::MpvOption {
+                    name: name.to_owned(),
+                    value: "null".to_owned(),
+                })
+                .to_vec(),
+            shell_commands: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(view(&session).text, "");
+        std::fs::remove_dir(&path).unwrap();
+        let own = r#"{"version":2,"advanced":{"mpv_conf":"cache=yes"}}"#;
+        std::fs::write(&path, own).unwrap();
+
+        let refused = session.dispatch(&Command::SetMpvConfig {
+            text: "deband=yes".to_owned(),
+        });
+        assert!(
+            matches!(&refused, DispatchResult::Rejected { message, .. }
+                if message.contains("not the one shown")),
+            "{refused:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+        assert_eq!(view(&session).text, "cache=yes");
     }
 
     #[test]

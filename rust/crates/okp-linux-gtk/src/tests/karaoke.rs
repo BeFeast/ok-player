@@ -805,3 +805,33 @@ fn lyrics_up_next_button_always_lands_on_the_playback_list() {
         "a second press on an open Up Next closes the panel"
     );
 }
+
+#[test]
+fn a_vocal_level_chosen_while_the_settings_cannot_be_read_joins_them_later() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    std::fs::create_dir(&path).unwrap();
+    let state = Rc::new(RefCell::new(PlayerState {
+        settings: settings::SettingsStore::open_at(path.clone()),
+        ..PlayerState::default()
+    }));
+    set_karaoke_vocal_level(&state, 40);
+    std::fs::remove_dir(&path).unwrap();
+    let own = r#"{"version":2,"lyrics":{"karaoke_service_url":"https://old.example.test"},"subtitles":{"scale":1.5}}"#;
+    std::fs::write(&path, own).unwrap();
+
+    crate::karaoke::save_karaoke_service(
+        &state,
+        "https://new.example.test",
+        okp_core::karaoke::KaraokeTokenEdit::Keep {},
+    )
+    .unwrap();
+
+    let saved = settings::SettingsStore::open_at(path);
+    assert_eq!(saved.karaoke_vocal_level(), 40);
+    assert_eq!(saved.subtitle_scale(), 1.5);
+    assert_eq!(
+        saved.karaoke_service_url().as_deref(),
+        Some("https://new.example.test")
+    );
+}

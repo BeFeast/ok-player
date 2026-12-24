@@ -8,6 +8,7 @@ use okp_core::karaoke::{KaraokeCache, KaraokeTokenEdit, cache_key};
 use okp_core::playback_failure::is_audio_graph_failure;
 use okp_core::player::{EngineTrack, TrackKind};
 use okp_core::settings_store::SettingsStore;
+use okp_core::viewer_file::FileProblem;
 use okp_session::answer::{DispatchResult, MediaSource};
 use okp_session::karaoke::{
     KaraokeAction, KaraokeMode, KaraokeServiceView, KaraokeView, SessionKaraoke,
@@ -119,6 +120,8 @@ fn audio_tracks(json: &str) -> Option<Vec<EngineTrack>> {
 pub struct OkpKaraoke {
     karaoke: Mutex<SessionKaraoke>,
     settings: PathBuf,
+    /// Why the shell shows no settings although there is a file.
+    problem: Option<FileProblem>,
     cache: KaraokeCache,
 }
 
@@ -140,6 +143,7 @@ impl OkpKaraoke {
         Self {
             karaoke: Mutex::new(karaoke),
             settings,
+            problem: saved.problem(),
             cache: stems,
         }
     }
@@ -203,8 +207,7 @@ impl OkpKaraoke {
                 done = act(&mut karaoke, &KaraokeAction::SetVocalLevel { level });
                 if done.is_ok() {
                     // It holds until the player closes even when it cannot be saved.
-                    let _ =
-                        SettingsStore::edit_karaoke_vocal_level_at(self.settings.clone(), level);
+                    let _ = SettingsStore::edit_karaoke_vocal_level_at(self.settings_path(), level);
                 }
             }
             Request::EngineLog { line } => {
@@ -250,13 +253,28 @@ impl OkpKaraoke {
         }
     }
 
+    /// The settings file to edit. One that was damaged at the start is copied and replaced first.
+    fn settings_path(&self) -> PathBuf {
+        if self.problem == Some(FileProblem::Damaged) {
+            return SettingsStore::open_at(self.settings.clone()).path_for_edit();
+        }
+        self.settings.clone()
+    }
+
     fn save_service(
         &self,
         karaoke: &mut SessionKaraoke,
         service_url: String,
         token: KaraokeTokenEdit,
     ) -> Result<Option<String>, String> {
-        SettingsStore::edit_karaoke_service_at(self.settings.clone(), &service_url, &token)
+        if matches!(self.problem, Some(FileProblem::Unread | FileProblem::Newer)) {
+            // The address in the file is not the one the viewer saw and edited.
+            return Err(
+                "The karaoke settings could not be read. Restart OK Player and try again"
+                    .to_owned(),
+            );
+        }
+        SettingsStore::edit_karaoke_service_at(self.settings_path(), &service_url, &token)
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidInput => error.to_string(),
                 _ => format!("Could not save the karaoke service: {error}"),

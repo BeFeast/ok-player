@@ -90,6 +90,9 @@ pub struct SettingsView {
     pub theme: AppearanceTheme,
     pub sections: Vec<SettingsDestination>,
     pub about: SettingsDestination,
+    /// What to tell the viewer once about a settings file that could not be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 impl SettingsView {
@@ -98,6 +101,7 @@ impl SettingsView {
             theme: store.map_or(AppearanceTheme::Auto, SettingsStore::appearance_theme),
             sections: SETTINGS_RAIL_ORDER.into_iter().map(Into::into).collect(),
             about: SettingsPage::About.into(),
+            notice: store.and_then(SettingsStore::notice).map(str::to_owned),
         }
     }
 }
@@ -358,7 +362,7 @@ pub(crate) fn edit_shortcuts(
             message: "Shortcut editing is unavailable.".to_owned(),
         };
     };
-    match SettingsStore::edit_keybindings_at(store.path().to_owned(), |text| {
+    match SettingsStore::edit_keybindings_at(store.path_for_edit(), |text| {
         edit_mac_shortcuts(text, edit)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))
     }) {
@@ -392,7 +396,7 @@ pub(crate) fn save_theme(
             message: "No settings profile is available.".to_owned(),
         };
     };
-    match SettingsStore::edit_appearance_at(store.path().to_owned(), theme) {
+    match SettingsStore::edit_appearance_at(store.path_for_edit(), theme) {
         Ok((updated, changed)) => {
             *store = updated;
             if changed {
@@ -415,7 +419,7 @@ pub(crate) fn save_history_retention(
     let Some(store) = store else {
         return Ok(false);
     };
-    match SettingsStore::edit_history_retention_at(store.path().to_owned(), retention) {
+    match SettingsStore::edit_history_retention_at(store.path_for_edit(), retention) {
         Ok((updated, changed)) => {
             *store = updated;
             Ok(changed)
@@ -431,7 +435,7 @@ pub(crate) fn save_uri_scheme_handling(
     let Some(store) = store else {
         return Ok(false);
     };
-    match SettingsStore::edit_uri_scheme_handling_at(store.path().to_owned(), enabled) {
+    match SettingsStore::edit_uri_scheme_handling_at(store.path_for_edit(), enabled) {
         Ok((updated, changed)) => {
             *store = updated;
             Ok(changed)
@@ -450,7 +454,7 @@ pub(crate) fn save_replay_cache(
     let Some(store) = store else {
         return Ok(false);
     };
-    match SettingsStore::edit_replay_cache_at(store.path().to_owned(), enabled, max_bytes) {
+    match SettingsStore::edit_replay_cache_at(store.path_for_edit(), enabled, max_bytes) {
         Ok((updated, changed)) => {
             *store = updated;
             Ok(changed)
@@ -475,7 +479,7 @@ pub(crate) fn save_karaoke_service(
     let Some(store) = store else {
         return Ok(false);
     };
-    match SettingsStore::edit_karaoke_service_at(store.path().to_owned(), service_url, token) {
+    match SettingsStore::edit_karaoke_service_at(store.path_for_edit(), service_url, token) {
         Ok((updated, changed)) => {
             *store = updated;
             Ok(changed)
@@ -502,7 +506,7 @@ pub(crate) fn save_karaoke_vocal_level(
     let Some(store) = store else {
         return Ok(false);
     };
-    match SettingsStore::edit_karaoke_vocal_level_at(store.path().to_owned(), level) {
+    match SettingsStore::edit_karaoke_vocal_level_at(store.path_for_edit(), level) {
         Ok((updated, changed)) => {
             *store = updated;
             Ok(changed)
@@ -521,7 +525,7 @@ pub(crate) fn save_screenshots(
     let Some(store) = store else {
         return Err("No settings profile is available.".to_owned());
     };
-    match SettingsStore::edit_screenshots_at(store.path().to_owned(), patch) {
+    match SettingsStore::edit_screenshots_at(store.path_for_edit(), patch) {
         Ok((updated, changed)) => {
             *store = updated;
             Ok(changed)
@@ -554,11 +558,8 @@ pub(crate) fn save_playback(
             message: "No settings profile is available.".to_owned(),
         });
     };
-    match SettingsStore::edit_playback_at(
-        store.path().to_owned(),
-        patch,
-        SESSION_GAPLESS_CAPABILITY,
-    ) {
+    match SettingsStore::edit_playback_at(store.path_for_edit(), patch, SESSION_GAPLESS_CAPABILITY)
+    {
         Ok((updated, changed)) => {
             *store = updated;
             Ok((PlaybackSettingsView::new(Some(store)), changed))
@@ -606,6 +607,31 @@ mod tests {
             SettingsStore::open_at(path).appearance_theme(),
             AppearanceTheme::Dark
         );
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_told_copied_and_can_be_edited_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{ half").unwrap();
+        let mut store = SettingsStore::open_at(path.clone());
+        let notice = SettingsView::new(Some(&store)).notice.expect("a notice");
+        assert!(notice.contains("damaged"), "{notice}");
+        assert_eq!(
+            save_theme(Some(&mut store), AppearanceSelection::Light),
+            DispatchResult::Applied {}
+        );
+        assert_eq!(SettingsView::new(Some(&store)).notice, None);
+        assert_eq!(
+            SettingsStore::open_at(path.clone()).appearance_theme(),
+            AppearanceTheme::Light
+        );
+        let copy = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| *file != path)
+            .expect("a copy");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "{ half");
     }
 
     #[test]
