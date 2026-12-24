@@ -137,7 +137,7 @@ public sealed class HistoryService
                 return;
             var data = JsonSerializer.Deserialize<Dictionary<string, FileRecord>>(File.ReadAllText(_path), JsonOpts);
             if (data is not null)
-                _records = HistoryNames.OnePerFile(data, Merge);
+                _records = HistoryNames.OnePerFile(new Dictionary<string, FileRecord>(data, StringComparer.OrdinalIgnoreCase), Merge);
         }
         catch { /* corrupt/unreadable history is non-fatal — start fresh */ }
     }
