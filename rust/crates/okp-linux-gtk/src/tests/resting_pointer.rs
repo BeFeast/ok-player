@@ -77,6 +77,10 @@ fn repeated_motion_at_rest_lets_the_controls_hide_and_travel_brings_them_back() 
 
         emit_at(&pointer, "motion", 420.0, 300.0);
         assert!(chrome.is_revealed(), "a moved pointer shows the controls");
+        settle_main_loop(280);
+        assert!(!chrome.is_revealed(), "and they hide again");
+        emit_at(&pointer, "enter", 5.0, 300.0);
+        assert!(chrome.is_revealed(), "coming into the window shows them");
     });
 }
 
@@ -114,6 +118,37 @@ fn the_volume_readout_leaves_with_the_controls_under_a_resting_pointer() {
         controls.osc_bar.set_sensitive(true);
         emit_at(&capsule, "motion", 24.0, 10.0);
         assert!(readout.is_visible(), "the level is back with the controls");
+        window.destroy();
+    });
+}
+
+#[test]
+#[ignore = "requires GTK on Wayland or X11"]
+fn typing_an_exact_volume_keeps_the_controls_up_until_it_ends() {
+    on_gtk_thread(|| {
+        let chrome = Rc::new(ChromeVisibility::new());
+        let (window, host, _controls) = controls_in_window(&chrome);
+        let host = host.upcast::<gtk::Widget>();
+        emit_at(
+            &only_with_class(&host, "okp-volume-capsule"),
+            "enter",
+            20.0,
+            10.0,
+        );
+        settle_main_loop(10);
+        only_with_class(&host, "okp-volume-readout")
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        settle_main_loop(20);
+        assert_eq!(chrome.pin_count.get(), 1, "typing holds the controls");
+
+        only_with_class(&host, "okp-volume-readout-input")
+            .downcast::<gtk::Entry>()
+            .unwrap()
+            .emit_activate();
+        settle_main_loop(20);
+        assert_eq!(chrome.pin_count.get(), 0, "and lets them go");
         window.destroy();
     });
 }

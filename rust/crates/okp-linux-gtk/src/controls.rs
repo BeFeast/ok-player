@@ -1319,6 +1319,14 @@ impl VolumeControl {
         }
     }
 
+    /// Typing an exact level sends no pointer movement.
+    fn keep_chrome_while_typing(&self, chrome: &Rc<ChromeVisibility>) {
+        let shown = Rc::clone(chrome);
+        self.readout_input.connect_map(move |_| shown.pin());
+        let hidden = Rc::clone(chrome);
+        self.readout_input.connect_unmap(move |_| hidden.unpin());
+    }
+
     /// The controls went away, so the readout beside them goes at once. No grace
     /// and no pointer check: the pointer may well still rest where they were.
     fn close_with_controls(&self) {
@@ -1882,6 +1890,7 @@ pub(crate) fn build_controls(
     timeline.set_measure_overlay(&seek, true);
 
     let volume = VolumeControl::new(Rc::clone(&state), Rc::clone(&updating_volume));
+    volume.keep_chrome_while_typing(&chrome);
 
     let chapters_tab = side_panel_segment_button("Chapters", true);
     let up_next_tab = side_panel_segment_button("Up Next", false);
@@ -2466,18 +2475,24 @@ pub(crate) fn connect_chrome_activity(overlay: &gtk::Overlay, chrome: Rc<ChromeV
     // Capture: a slider that claims its drag must not hide the movement from the chrome.
     motion.set_propagation_phase(gtk::PropagationPhase::Capture);
     let moved = Rc::clone(&activity);
+    let moved_chrome = Rc::clone(&chrome);
     motion.connect_motion(move |motion, x, y| {
-        let button_held = motion.current_event_state().intersects(
-            gdk::ModifierType::BUTTON1_MASK
-                | gdk::ModifierType::BUTTON2_MASK
-                | gdk::ModifierType::BUTTON3_MASK,
-        );
+        let button_held = motion.current_event_state().intersects(POINTER_BUTTONS);
         let mut pointer = moved.get();
         let is_activity = pointer.moved(x, y, button_held);
         moved.set(pointer);
         if is_activity {
-            chrome.show_for_activity();
+            moved_chrome.show_for_activity();
         }
+    });
+    // Coming into the window may be the only event of a short movement.
+    let entered = Rc::clone(&activity);
+    let entered_chrome = Rc::clone(&chrome);
+    motion.connect_enter(move |_, x, y| {
+        let mut pointer = entered.get();
+        pointer.moved(x, y, false);
+        entered.set(pointer);
+        entered_chrome.show_for_activity();
     });
     motion.connect_leave(move |_| {
         let mut pointer = activity.get();
@@ -2485,6 +2500,23 @@ pub(crate) fn connect_chrome_activity(overlay: &gtk::Overlay, chrome: Rc<ChromeV
         activity.set(pointer);
     });
     overlay.add_controller(motion);
+
+    // Use that sends no motion. A finger always counts; a click or the wheel keeps
+    // shown controls up, but does not bring hidden ones back.
+    let input = gtk::EventControllerLegacy::new();
+    input.set_propagation_phase(gtk::PropagationPhase::Capture);
+    input.connect_event(move |_, event| {
+        let in_use = match event.event_type() {
+            gdk::EventType::TouchBegin | gdk::EventType::TouchUpdate => true,
+            gdk::EventType::ButtonPress | gdk::EventType::Scroll => chrome.is_revealed(),
+            _ => false,
+        };
+        if in_use {
+            chrome.show_for_activity();
+        }
+        glib::Propagation::Proceed
+    });
+    overlay.add_controller(input);
 }
 
 pub(crate) fn connect_popover_chrome_pin(popover: &gtk::Popover, chrome: Rc<ChromeVisibility>) {
