@@ -205,8 +205,11 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
     private const long MaxBytes = 1024 * 1024;
     private static readonly TimeSpan RunsEndWithin = TimeSpan.FromSeconds(15);
 
-    private sealed class ActiveRun
+    private sealed class ActiveRun(IReadOnlyList<YouTubeCookie> cookies)
     {
+        /// <summary>The cookies as the run knows them: those it was given, with those it has brought back.</summary>
+        public IReadOnlyList<YouTubeCookie> Known { get; set; } = cookies;
+
         public CancellationTokenSource Stop { get; } = new();
 
         /// <summary>Set under the lock: from then on the run may not use the sign-in.</summary>
@@ -481,7 +484,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             if (!Owns() || _isPrivate() || Load(out string? feeds) is not { } cookies || (feed && feeds is null))
                 return null;
             long version = _version;
-            var active = new ActiveRun();
+            var active = new ActiveRun(cookies);
             _runs.Add(active);
             return new YouTubeSignInRun(
                 cookies, active.Stop.Token,
@@ -654,8 +657,8 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             // private session. A run that a private session stopped stays stopped when that session ends.
             if (run.Withdrawn || version != _version || _isPrivate())
                 return;
-            if (Load(out string? feeds) is { } saved)
-                Store(YouTubeCookies.Merge(saved, changed), feeds);
+            if (Load(out string? feeds) is { } saved && Store(YouTubeCookies.Merge(saved, changed, run.Known), feeds))
+                run.Known = YouTubeCookies.Merge(run.Known, changed, run.Known);
         }
     }
 

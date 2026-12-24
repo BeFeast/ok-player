@@ -419,6 +419,35 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
     }
 
     [Fact]
+    public void A_late_answer_does_not_undo_a_newer_cookie()
+    {
+        var account = SignedIn();
+        using (var before = account.Begin()!)
+            before.Rotated([SignInSamples.Cookie("SIDCC", "first")]);
+        using var slow = account.BeginFeed()!;
+        using var quick = account.Begin()!;
+        quick.Rotated([SignInSamples.Cookie("SIDCC", "newer"), SignInSamples.Cookie("NEW", "newer")]);
+        slow.Rotated([SignInSamples.Cookie("SIDCC", "late"), SignInSamples.Cookie("NEW", "late"), SignInSamples.Cookie("LOGIN_INFO", "late")]);
+        string Value(string name) => Saved(account).Single(cookie => cookie.Name == name).Value;
+        Assert.Equal(("newer", "newer", "late"), (Value("SIDCC"), Value("NEW"), Value("LOGIN_INFO")));
+
+        // The same request goes on from what it brought itself, and of several answers the last one counts.
+        slow.Rotated([SignInSamples.Cookie("LOGIN_INFO", "second"), SignInSamples.Cookie("LOGIN_INFO", "third")]);
+        Assert.Equal("third", Value("LOGIN_INFO"));
+    }
+
+    [Fact]
+    public async Task Empty_subscriptions_name_the_limit_of_a_brand_account()
+    {
+        var browser = Window(SignedIn());
+        Answer();
+        await browser.OpenAsync(YouTubeBrowser.Subscriptions);
+        Assert.Contains("Brand Account", browser.Placeholder?.Hint);
+        await browser.OpenChannelAsync("UC1");
+        Assert.DoesNotContain("Brand Account", browser.Placeholder?.Hint);
+    }
+
+    [Fact]
     public async Task A_second_player_neither_reads_nor_changes_the_sign_in()
     {
         var first = SignedIn();

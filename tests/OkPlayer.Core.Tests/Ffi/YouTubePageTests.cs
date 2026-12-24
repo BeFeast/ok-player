@@ -175,6 +175,18 @@ public sealed class YouTubePageTests : IDisposable
         Assert.Contains("fixture0001", File.ReadAllText(Path.Combine(_profile, "youtube-manager.json")));
     }
 
+    [Fact]
+    public void Clearing_the_history_forgets_what_was_watched()
+    {
+        using var page = Open();
+        page.Progress("https://www.youtube.com/watch?v=fixture0001", 100, 100, finished: true);
+        page.ToggleTopic("jazz");
+        Assert.Equal(new YouTubeReply(), page.ClearWatched());
+        string saved = File.ReadAllText(Path.Combine(_profile, "youtube-manager.json"));
+        Assert.DoesNotContain("fixture0001", saved);
+        Assert.Contains("jazz", saved);
+    }
+
     /// <summary>The reply for a video, as <c>youtube_page.rs</c> writes it. One with a video needs the network.</summary>
     [Fact]
     public void A_video_is_understood()

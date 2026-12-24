@@ -389,6 +389,19 @@ impl YoutubeView {
         }
         self.render();
     }
+    /// The watch history was cleared. `false` when the files could not be changed.
+    pub fn clear_watched(self: &Rc<Self>) -> bool {
+        self.writer.invalidate(); // a feed still being written has the progress in it
+        let cleared = self.data.borrow_mut().clear_watched();
+        self.progress_changed.set(true);
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(v) = weak.upgrade().filter(|v| v.page.is_mapped()) {
+                v.refresh_if_changed();
+            }
+        });
+        cleared
+    }
     pub fn refresh_if_changed(self: &Rc<Self>) {
         if self.started.get() && self.progress_changed.replace(false) {
             // Only what a watched video changes: its card and the unwatched counts.

@@ -58,9 +58,35 @@ public sealed class YouTubeWatchTests
     }
 
     [Fact]
-    public void Without_the_core_nothing_happens()
+    public async Task Clearing_the_history_forgets_what_was_watched_once_and_starts_with_a_new_page()
+    {
+        _watch.Report(null, "a", 10, 100, finished: false);
+        Assert.True(await _watch.ClearedAsync(null).WaitAsync(Limit));
+        _watch.Report(null, "a", 10, 100, finished: false);
+        _watch.Finish(Limit);
+        Assert.Equal([["progress a 10/100"], ["clear watched", "progress a 10/100"]],
+            _opened.Select(page => page.Asked.ToArray()));
+    }
+
+    [Fact]
+    public async Task Clearing_the_history_reaches_an_open_window_also_in_a_private_session()
+    {
+        var core = new FakeYouTubePage();
+        using var window = new YouTubeBrowser(_ => core, isPrivate: true);
+        Assert.True(await _watch.ClearedAsync(window).WaitAsync(Limit));
+        Assert.Equal("clear watched", core.Asked.First());
+        Assert.StartsWith("view", core.Asked.Last());
+        Assert.Empty(_opened);
+
+        core.OnChange = () => new YouTubeReply(Error: "held");
+        Assert.False(await _watch.ClearedAsync(window).WaitAsync(Limit));
+    }
+
+    [Fact]
+    public async Task Without_the_core_nothing_happens()
     {
         var watch = new YouTubeWatch(() => throw new OkpCoreException(OkpCoreFailure.LibraryMissing, "x"));
+        Assert.False(await watch.ClearedAsync(null).WaitAsync(Limit));
         watch.Report(null, "a", 10, 100, finished: false);
         watch.Finish(Limit);
     }

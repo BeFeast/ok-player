@@ -8,7 +8,7 @@ public enum NextInsertionOutcome
     Queued,
     /// <summary>It is what plays, or what waits.</summary>
     Current,
-    /// <summary>It is in the queue, and where it is it stays.</summary>
+    /// <summary>It is still to come in the queue, and stays where it is.</summary>
     Listed,
     /// <summary>There is no queue of its kind.</summary>
     NoQueue,
@@ -40,9 +40,10 @@ public sealed record NextInsertion(NextInsertionOutcome Outcome, bool Waits, str
 
         string what = $"\u201C{title}\u201D";
         bool append = mode == QueueInsertMode.Append;
-        if (append && !HomeLead.IsSameMedia(path, current) && queue.Items.Contains(path, MediaPathComparer.Instance))
+        bool listed = append && !HomeLead.IsSameMedia(path, current) && queue.Items.Contains(path, MediaPathComparer.Instance);
+        if (listed && !queue.PlayAgainAtEnd(path))
             return new(NextInsertionOutcome.Listed, waits, $"{what} is in Up Next already.");
-        if (queue.QueueInsert(current, new List<string> { path }, mode) is null)
+        if (!listed && queue.QueueInsert(current, new List<string> { path }, mode) is null)
             return new(NextInsertionOutcome.Current, waits, waits ? $"{what} is waiting already." : $"{what} is playing already.");
         if (append)
             return new(NextInsertionOutcome.Queued, waits, !waits ? $"{what} was added to Up Next."

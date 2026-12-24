@@ -180,6 +180,7 @@ public sealed partial class PlayerView
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);
         _jellyfinShelf?.Clear();
+        ClearYouTubeWatched();
     }
 
     /// <summary>Something for the account to do that nobody waits for. It keeps its own notice for the window.</summary>

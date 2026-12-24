@@ -436,6 +436,7 @@ extension HistoryIntegration {
         onHistoryCleared = { [weak app] in
             app?.jellyfinLibrary.clearViewingHistory()
             app?.system.clearRecentDocuments()
+            app?.browser.chrome.youTube?.historyCleared()
         }
         onToast = { [weak app] text in app?.statusLayer.show(toast: text) }
         onNavigate = { [weak app] section in

@@ -162,6 +162,18 @@ public sealed class NextInsertionTests
     }
 
     [Fact]
+    public void Added_after_it_has_played_a_video_plays_once_more_at_the_end()
+    {
+        Playlist films = new([Online, Film, Later], Film, sort: false);
+        var insertion = NextInsertion.Insert(new MediaLanes(), films, Film, Online, "New", QueueInsertMode.Append);
+        Assert.Equal(new NextInsertion(NextInsertionOutcome.Queued, false, "\u201CNew\u201D was added to Up Next."), insertion);
+        Assert.Equal([Film, Later, Online], films.Items);
+        Assert.Equal((0, Film, Later), (films.CurrentIndex, films.Current, films.PeekNext));
+        Assert.Equal(NextInsertionOutcome.Listed,
+            NextInsertion.Insert(new MediaLanes(), films, Film, Online, "New", QueueInsertMode.Append).Outcome);
+    }
+
+    [Fact]
     public void With_nothing_open_nothing_starts()
     {
         Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(new MediaLanes(), null, null, New, "New").Outcome);

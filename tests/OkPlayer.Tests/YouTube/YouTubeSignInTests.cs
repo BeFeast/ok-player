@@ -90,7 +90,7 @@ public class YouTubeCookiesTests
         IReadOnlyList<YouTubeCookie> rotated = YouTubeCookies.Rotated(before, after);
 
         Assert.Equal(["SIDCC", "VISITOR"], rotated.Select(c => c.Name));
-        IReadOnlyList<YouTubeCookie> merged = YouTubeCookies.Merge(before, rotated);
+        IReadOnlyList<YouTubeCookie> merged = YouTubeCookies.Merge(before, rotated, before);
         Assert.Equal(["SAPISID", "SIDCC", "VISITOR"], merged.Select(c => c.Name));
         Assert.Equal("new", merged[1].Value);
     }

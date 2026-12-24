@@ -107,6 +107,10 @@ public interface IYouTubePage : IDisposable
 
     YouTubeReply Undo();
 
+    /// <summary>The watch history was cleared: forget how far each video got and what was marked viewed, here and on
+    /// the disk, also in a private session. The lists of the viewer stay.</summary>
+    YouTubeReply ClearWatched();
+
     /// <summary>A video was watched up to a place. It is kept here only; YouTube is not told.</summary>
     YouTubeReply Progress(string url, double position, double duration, bool finished);
 }
@@ -145,11 +149,16 @@ public sealed class YouTubePage : IYouTubePage
 
     /// <summary><see cref="IYouTubePage.Forget"/>, again for a while when the file is held, as by a virus scanner. Not
     /// for the UI thread.</summary>
-    internal static YouTubeReply Forget(IYouTubePage page, ulong session)
+    internal static YouTubeReply Forget(IYouTubePage page, ulong session) => Insist(() => page.Forget(session));
+
+    /// <summary><see cref="IYouTubePage.ClearWatched"/> in the same way.</summary>
+    internal static YouTubeReply ClearWatched(IYouTubePage page) => Insist(page.ClearWatched);
+
+    private static YouTubeReply Insist(Func<YouTubeReply> ask)
     {
         for (int attempt = 0; ; attempt++)
         {
-            var reply = page.Forget(session);
+            var reply = ask();
             if (reply.Error is null || attempt == 10)
                 return reply;
             Thread.Sleep(30);
@@ -191,6 +200,8 @@ public sealed class YouTubePage : IYouTubePage
 
     public YouTubeReply Undo() => Send(new UndoRequest(), "request");
 
+    public YouTubeReply ClearWatched() => Send(new ClearWatchedRequest(), "request");
+
     public YouTubeReply Progress(string url, double position, double duration, bool finished) =>
         Send(new ProgressRequest(url, position, duration, finished), nameof(url));
 
@@ -221,6 +232,7 @@ public sealed class YouTubePage : IYouTubePage
 [JsonDerivedType(typeof(HideKeywordRequest), "hide_keyword")]
 [JsonDerivedType(typeof(TopicRequest), "topic")]
 [JsonDerivedType(typeof(UndoRequest), "undo")]
+[JsonDerivedType(typeof(ClearWatchedRequest), "clear_watched")]
 [JsonDerivedType(typeof(ProgressRequest), "progress")]
 internal abstract record YouTubeRequest;
 
@@ -243,6 +255,8 @@ internal sealed record HideKeywordRequest(string Keyword) : YouTubeRequest;
 internal sealed record TopicRequest(string Query) : YouTubeRequest;
 
 internal sealed record UndoRequest : YouTubeRequest;
+
+internal sealed record ClearWatchedRequest : YouTubeRequest;
 
 internal sealed record ProgressRequest(string Url, double Position, double Duration, bool Finished) : YouTubeRequest;
 

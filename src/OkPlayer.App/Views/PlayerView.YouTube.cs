@@ -75,6 +75,13 @@ public sealed partial class PlayerView
         return true;
     }
 
+    /// <summary>The history was cleared, and what was watched on YouTube is part of it.</summary>
+    private async void ClearYouTubeWatched()
+    {
+        if (!await _youTubeWatch.ClearedAsync(_youTubeWindow?.Browser) && !_viewUnloaded)
+            ShowToast("What you watched on YouTube could not be cleared. Try again.");
+    }
+
     /// <summary>The second a link asks to start at. Without the shared core the video opens as if there were none.</summary>
     private static double? StartOf(string link)
     {
@@ -125,6 +132,11 @@ public sealed partial class PlayerView
             _youTubePlaylists.Found();
             engine.CommandAsync(YouTubeLoad.Command(video));
             _youTubeVideo = video;
+            if (_playlist?.Contains(video.WatchUrl) == true && TitleOf(video.WatchUrl) is null)
+            {
+                NameInQueue(video.WatchUrl); // others were put after it before its name was known
+                RebuildUpNext();
+            }
             if (!video.CanResume)
                 _resume.Clear(); // the place belongs to another video, or to none
             _loadWatchdog.Start();

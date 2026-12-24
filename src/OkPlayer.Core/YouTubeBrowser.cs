@@ -139,7 +139,9 @@ public sealed class YouTubeBrowser : IDisposable
                 return ("Discover videos", "Enter a topic above to search YouTube.");
             return ("No matching videos", Feed.StartsWith("group:", StringComparison.Ordinal)
                 ? "Add channels to this group from a video\u2019s menu."
-                : "Try another filter or refresh the list.");
+                : "Try another filter or refresh the list."
+                    + (Feed == Subscriptions ? " If you use YouTube with a Brand Account: OK Player can only read the "
+                        + "subscriptions of your personal channel so far." : ""));
         }
     }
 
@@ -266,6 +268,16 @@ public sealed class YouTubeBrowser : IDisposable
         var reply = await AskAsync(() => InOrder(core => core.Progress(url, position, duration, finished)));
         if (!_disposed && reply is { Changed: true })
             await RefreshAsync();
+    }
+
+    /// <summary>The watch history was cleared.</summary>
+    /// <returns>False when what was watched may still be saved.</returns>
+    public async Task<bool> ClearWatchedAsync()
+    {
+        var reply = await AskAsync(() => InOrder(core => YouTubePage.ClearWatched(core)));
+        if (!_disposed)
+            await RefreshAsync();
+        return reply is { Error: null };
     }
 
     /// <summary>The private session was switched on or off: start over, and let nothing asked before show up.</summary>

@@ -2233,7 +2233,8 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
             duration,
             false,
         );
-        (!private_session)
+        // A history cleared while this plays stays cleared, on the YouTube page too.
+        (!private_session && !state.history.is_source_suppressed(&source))
             .then(|| state.youtube.upgrade().map(|view| (view, duration)))
             .flatten()
     } else {
@@ -2478,7 +2479,7 @@ pub(crate) fn finish_current_progress(
                 true,
             );
         }
-        let youtube = (!private_session)
+        let youtube = (!private_session && !state.history.is_source_suppressed(&source))
             .then(|| state.youtube.upgrade())
             .flatten();
         (youtube, duration.unwrap_or_default())

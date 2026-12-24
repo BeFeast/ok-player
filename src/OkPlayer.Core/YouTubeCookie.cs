@@ -137,14 +137,20 @@ public static class YouTubeCookies
             || previous.Value != cookie.Value || (previous.Expires ?? 0) != (cookie.Expires ?? 0)).ToList();
     }
 
-    /// <summary>The saved cookies with the rotated ones in place of their earlier values.</summary>
+    /// <summary>The saved cookies with the rotated ones in place of their earlier values. A cookie that somebody else
+    /// changed since is newer and stays as it is.</summary>
+    /// <param name="started">The cookies as the run that brings the rotated ones was given them.</param>
     public static IReadOnlyList<YouTubeCookie> Merge(
-        IReadOnlyList<YouTubeCookie> saved, IReadOnlyList<YouTubeCookie> rotated)
+        IReadOnlyList<YouTubeCookie> saved, IReadOnlyList<YouTubeCookie> rotated, IReadOnlyList<YouTubeCookie> started)
     {
         var merged = saved.ToList();
-        foreach (YouTubeCookie cookie in rotated.Where(IsAccountCookie))
+        // A request of several answers can bring the same cookie more than once: the last one counts.
+        foreach (YouTubeCookie cookie in rotated.Where(IsAccountCookie).GroupBy(Key).Select(same => same.Last()))
         {
             int at = merged.FindIndex(known => Key(known) == Key(cookie));
+            string? now = at < 0 ? null : merged[at].Value;
+            if (now != started.FirstOrDefault(known => Key(known) == Key(cookie))?.Value)
+                continue;
             if (at < 0)
                 merged.Add(cookie);
             else

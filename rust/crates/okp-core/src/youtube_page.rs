@@ -86,6 +86,9 @@ enum Request {
         query: String,
     },
     Undo,
+    /// The watch history was cleared: forget how far each video got and what was
+    /// marked viewed, on the disk too and also in a private session.
+    ClearWatched,
     Progress {
         url: String,
         position: f64,
@@ -181,7 +184,7 @@ impl Model {
         let loaded = store.load_user_state();
         let damaged = loaded.is_err();
         let state = loaded.unwrap_or_default();
-        Self {
+        let mut model = Self {
             prefs: state.view_prefs.clone(),
             manager: YoutubeManager::new(state, private || damaged),
             cache: if private {
@@ -193,11 +196,43 @@ impl Model {
             damaged,
             epoch,
             revision,
+        };
+        if model.writable() && store.holds_account_progress() && model.manager.edit(|_| {}).is_ok()
+        {
+            model.save(store);
         }
+        model
     }
 
     fn writable(&self) -> bool {
         !self.private && !self.damaged
+    }
+
+    /// Another copy of the player or a restored backup changed the file: take its
+    /// records over, and never replace one this version cannot read. `false` when
+    /// it cannot be read.
+    fn catch_up(&mut self, store: &YoutubeManagerStore) -> bool {
+        let on_disk = revision(store);
+        if !self.writable() || on_disk == self.revision {
+            return true;
+        }
+        let merged = store.load_user_state().is_ok_and(|disk| {
+            if disk.watched_cleared_at_unix > self.manager.state().watched_cleared_at_unix {
+                self.cache.forget_progress();
+            }
+            self.manager
+                .edit(|state| {
+                    state.merge_from(disk);
+                })
+                .is_ok()
+        });
+        if merged {
+            self.revision = on_disk;
+        } else {
+            self.damaged = true;
+            self.manager.set_private_session(true);
+        }
+        merged
     }
 
     /// `false` only when a change could not be written.
@@ -205,21 +240,8 @@ impl Model {
         if !self.writable() || !self.manager.is_dirty() {
             return true;
         }
-        // Another copy of the player or a restored backup changed the file: keep
-        // its records too, and never replace one this version cannot read.
-        if revision(store) != self.revision {
-            let merged = store.load_user_state().is_ok_and(|disk| {
-                self.manager
-                    .edit(|state| {
-                        state.merge_from(disk);
-                    })
-                    .is_ok()
-            });
-            if !merged {
-                self.damaged = true;
-                self.manager.set_private_session(true);
-                return false;
-            }
+        if !self.catch_up(store) {
+            return false;
         }
         let saved = store.save_user_state(self.manager.state(), false).is_ok();
         if saved {
@@ -623,6 +645,16 @@ impl YoutubePage {
                     problem(NOT_SAVED)
                 }
             }
+            Request::ClearWatched => {
+                let mut model = self.model();
+                let now = unix_now();
+                model.manager.clear_watched(now);
+                model.cache.forget_progress();
+                match self.store.clear_watched(now) {
+                    Ok(()) => json!({}),
+                    Err(_) => problem("Could not clear what was watched on YouTube"),
+                }
+            }
             Request::Progress {
                 url,
                 position,
@@ -633,6 +665,10 @@ impl YoutubePage {
                     return json!({"changed": false});
                 };
                 let mut model = self.model();
+                // Before the record: what another copy has cleared must not go on in it.
+                if !model.catch_up(&self.store) {
+                    return problem("Could not save YouTube progress");
+                }
                 let channel = model.video(&id).and_then(|video| video.channel_id);
                 let changed = model.manager.record_playback(
                     &id,
@@ -752,11 +788,11 @@ impl YoutubePage {
         let mut token = token;
         let mut signed = false;
         let mut error = None;
+        let mut channels = Vec::new();
         for page_number in 0..MAX_CHANNEL_PAGES {
-            let first = page_number == 0 && !more;
             let reply = read(&client, &key, &name, token.as_deref(), private, &cookies);
             rotated.append(&mut collected.lock().unwrap_or_else(PoisonError::into_inner));
-            let page = match reply {
+            let mut page = match reply {
                 Ok(page) => page,
                 Err(failure) => {
                     error = Some(failure);
@@ -765,13 +801,23 @@ impl YoutubePage {
             };
             signed |= page.signed;
             apply_cookie_updates(&mut cookies, &page.rotated_cookies, unix_now() as u64);
-            if !self.keep(epoch, key.as_ref(), &page, first) {
+            if key.is_none() {
+                channels.append(&mut page.channels);
+                if page.continuation.is_some() && page_number + 1 < MAX_CHANNEL_PAGES {
+                    if self.model().epoch != epoch {
+                        return outdated(&rotated);
+                    }
+                    token = page.continuation;
+                    continue;
+                }
+                // Stored as one page: a read that breaks off changes nothing.
+                page.channels = std::mem::take(&mut channels);
+                page.continuation = None;
+            }
+            if !self.keep(epoch, key.as_ref(), &page, !more) {
                 return outdated(&rotated);
             }
-            token = page.continuation;
-            if key.is_some() || token.is_none() {
-                break;
-            }
+            break;
         }
         if self.model().epoch != epoch {
             return outdated(&rotated);
@@ -793,6 +839,8 @@ impl YoutubePage {
         if model.epoch != epoch {
             return false;
         }
+        // The whole cache is written, so what another copy has cleared goes first.
+        model.catch_up(&self.store);
         match key {
             Some(key) => model.cache.store_page(key, page, first, unix_now()),
             None => model.cache.store_channels(page, first, unix_now()),
