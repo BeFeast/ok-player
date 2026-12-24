@@ -151,6 +151,7 @@ impl Bench {
         self.save.set_download_tools(Vec::new(), Some(path));
     }
 
+    /// How often the script wrote to its log: once for every copy, unless it does more.
     fn copies(&self) -> usize {
         fs::read_to_string(self.root.path().join("log"))
             .map(|log| log.lines().count())
@@ -374,7 +375,7 @@ fn a_page_that_was_not_opened_is_read_once() {
 #[test]
 fn a_video_without_chapters_is_saved_as_it_is() {
     let mut known = Bench::new("none-known", "mkv");
-    known.tool("exec ffmpeg \"$@\"");
+    known.tool("echo asked >> \"$log\"\nexec ffmpeg \"$@\"");
     page_facts::remember(
         &known.url,
         PageFacts {
@@ -385,7 +386,7 @@ fn a_video_without_chapters_is_saved_as_it_is() {
     );
     known.save_as_saved();
     known.assert_saved_as_it_was();
-    assert_eq!(known.copies(), 0);
+    assert_eq!(known.copies(), 0, "ffmpeg is not even asked about the file");
 
     let mut unanswered = Bench::new("none-answered", "mkv");
     unanswered.save.pages.look_up = |_| None;
