@@ -430,14 +430,27 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
     let mut state = state.borrow_mut();
     state.lane_opening = false;
     state.lane_start = None;
+    let video = current_history_source(&state).filter(crate::queue_resume::is_video);
     if loaded {
-        state.pending_resume = None;
+        // The page is looked up first, so the engine is told the place once it plays.
+        state.pending_resume = video
+            .as_ref()
+            .filter(|_| start > 0.0)
+            .map(|_| PendingResume {
+                source_generation: state.source_generation,
+                target: launch_args::ResumeTarget {
+                    seconds: start,
+                    origin: launch_args::ResumeOrigin::ExplicitLaunch,
+                },
+            });
     }
     // A title of the last start keeps its place also when it does not open now.
     if crate::queue_resume::has_opened(&state)
         && let Some(row) = current_history_source(&state)
     {
         state.queue_resume.restoring(row, start.max(0.0));
+    } else if let Some(row) = video.filter(|_| loaded) {
+        state.queue_resume.opens(row, start.max(0.0));
     }
     loaded
 }
@@ -451,10 +464,15 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
         return None;
     }
     let playback = state.mpv.as_ref().map(Mpv::observed_playback_state);
+    // A video that is still looked up has a place, and the engine shows the one before.
+    let looked_up = current_history_source(state).filter(|row| {
+        state.media_load_state == network_media::MediaLoadState::Loading
+            && crate::queue_resume::is_video(row)
+    });
     // A film that did not open yet has a place, and the engine has nothing of it.
     let waits = current_history_source(state).filter(|_| crate::queue_resume::title_waits(state));
     let set_aside = waits.is_some();
-    let position = match waits {
+    let position = match waits.or(looked_up) {
         Some(row) => state.queue_resume.place_of(&row),
         None => playback.and_then(|playback| playback.time_pos),
     }

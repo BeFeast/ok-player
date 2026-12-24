@@ -97,4 +97,53 @@ public class ResumePlaceTests
         _place.Exact = 90;
         Assert.Equal(90, _place.Left(loaded: true, 0, 7200));
     }
+
+    // ---- a YouTube video when the player closes (#1313) ----
+
+    private static readonly YouTubeVideo Video = new()
+    {
+        WatchUrl = "https://www.youtube.com/watch?v=SameVideo01", MediaUrl = "https://example.com/v",
+    };
+
+    private double? Next(YouTubeVideo? video, bool loaded, double position = 0, bool reachedEnd = false,
+        double? inHistory = null, bool openedBeforeHistory = false) =>
+        _place.ForNextStart(video, loaded, position, loaded ? 600 : 0, reachedEnd, inHistory, openedBeforeHistory);
+
+    [Theory]
+    [InlineData(90.0, 300.0, 90)]  // the link names a second
+    [InlineData(0.0, 300.0, 0)]    // or the beginning
+    [InlineData(null, 300.0, 300)] // it goes on where History has it
+    [InlineData(null, null, 0)]    // "Play from start", though History has a place
+    public void A_video_that_is_still_opening_returns_where_it_is_about_to_start(double? exact, double? remembered, double place)
+    {
+        (_place.Exact, _place.Remembered) = (exact, remembered);
+        Assert.Equal(place, Next(video: null, loaded: false, inHistory: 300)); // looked up
+        Assert.Equal(place, Next(Video, loaded: false, inHistory: 300));       // loading
+    }
+
+    [Fact]
+    public void A_video_opened_before_History_was_read_returns_at_its_place_there()
+    {
+        Assert.Equal(300, Next(video: null, loaded: false, inHistory: 300, openedBeforeHistory: true));
+        Assert.Equal(0, Next(video: null, loaded: false, openedBeforeHistory: true));
+        Assert.Equal(40, Next(Video, loaded: true, position: 40, inHistory: 300, openedBeforeHistory: true));
+    }
+
+    [Fact]
+    public void A_video_watched_to_its_end_returns_at_its_beginning_unless_the_viewer_went_back()
+    {
+        Assert.Equal(0, Next(Video, loaded: true, position: 600.2, reachedEnd: true));
+        Assert.Equal(200, Next(Video, loaded: true, position: 200, reachedEnd: true));
+        Assert.Equal(200, Next(Video, loaded: true, position: 200));
+        _place.Exact = 600; // it was parked at its end and is opened again
+        Assert.Equal(0, Next(video: null, loaded: false, reachedEnd: true));
+    }
+
+    [Fact]
+    public void A_live_broadcast_has_no_place_and_a_trailer_does_not_change_the_one_of_its_film()
+    {
+        Assert.Equal(0, Next(Video with { IsLive = true }, loaded: true, position: 40));
+        Assert.Equal(300, Next(Video with { IsSubstitute = true }, loaded: true, position: 40, inHistory: 300));
+        Assert.Null(Next(Video with { IsSubstitute = true }, loaded: true, position: 40));
+    }
 }

@@ -896,3 +896,262 @@ fn a_refused_copy_does_not_put_a_removed_video_back_into_history() {
     assert_eq!(run.items().len(), 2, "its queue is kept");
     assert!(run.state.borrow().history.is_source_suppressed(&page));
 }
+
+impl Run {
+    /// What stands in for yt-dlp from now on. No test here contacts YouTube.
+    fn answer_with(&self, folder: &Folder, body: &str) {
+        let tool = folder.root.path().join("yt-dlp");
+        okp_test_fixtures::write_executable(&tool, format!("#!/bin/sh\n{body}\n"));
+        let mode = okp_core::url_resolver::UrlResolverMode::Executable;
+        let tool = Some(tool.to_string_lossy().into_owned());
+        let mut state = self.state.borrow_mut();
+        state
+            .url_resolver
+            .configure(mode, tool, Some(60_000))
+            .unwrap();
+    }
+
+    fn load_state(&self) -> network_media::MediaLoadState {
+        self.state.borrow().media_load_state
+    }
+
+    fn until_refused(&self) {
+        self.until("the video is refused", |run| {
+            poll_url_resolution(&run.state);
+            run.load_state() == network_media::MediaLoadState::Failed
+        });
+    }
+
+    /// A track, the video, a track; the video is the viewer's choice.
+    fn choose_the_video_in_a_queue(&self, folder: &Folder) {
+        let page = PlaylistItem::Url(PAGE.to_owned());
+        let rows = vec![folder.item(0), page, folder.item(1)];
+        assert!(play_list(&self.state, rows));
+        self.until_loaded();
+        assert!(jump_playlist_index(&self.state, 1));
+        assert_eq!(self.load_state(), network_media::MediaLoadState::Loading);
+    }
+
+    fn until_a_video_waits(&self) {
+        self.until("the queue is shown", |run| {
+            crate::queue_resume::page_waits(&run.state.borrow())
+        });
+    }
+}
+
+const NEVER: &str = "exec sleep 30";
+
+#[test]
+fn a_close_while_a_video_is_looked_up_keeps_the_place_history_has() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.state.borrow_mut().history.record_source_with_title(
+        &PlaylistItem::Url(PAGE.to_owned()),
+        1200.0,
+        3600.0,
+        false,
+        false,
+        okp_core::nfo_metadata::HistoryTitleUpdate::Set("A long video".into()),
+    );
+    run.answer_with(&folder, NEVER);
+    run.choose_the_video_in_a_queue(&folder);
+    run.stop();
+
+    let run = folder.start();
+    run.until_a_video_waits();
+    assert_eq!((run.items().len(), run.index()), (3, Some(1)));
+    assert_eq!(run.place(), Some(1200.0));
+}
+
+#[test]
+fn a_close_while_a_video_reconnects_keeps_the_place_it_reached() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let copy = run.save_a_copy(&folder);
+    assert!(load_history_url(&run.state, PAGE.to_owned()));
+    assert_eq!(run.state.borrow().replay_engine_path.as_ref(), Some(&copy));
+    run.until_loaded();
+    run.until("it plays", |run| run.position() >= 2.0);
+    run.poll();
+    run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Loading;
+    run.stop();
+
+    let run = folder.start();
+    run.until_a_video_waits();
+    assert!(run.place().unwrap() >= 1.5, "{:?}", run.place());
+}
+
+#[test]
+fn a_later_video_that_is_refused_keeps_the_queue_for_retry_and_the_next_start() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.answer_with(&folder, "exit 1");
+    run.choose_the_video_in_a_queue(&folder);
+    run.until_refused();
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    assert_eq!((run.items().len(), run.index()), (3, Some(1)));
+    run.until_refused();
+    run.stop();
+
+    let run = folder.start();
+    run.until_a_video_waits();
+    assert_eq!((run.items().len(), run.index()), (3, Some(1)));
+}
+
+#[test]
+fn a_later_video_without_yt_dlp_keeps_the_queue_and_a_forgotten_place_is_gone() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    run.state.borrow_mut().history.record_source_with_title(
+        &page,
+        1200.0,
+        3600.0,
+        false,
+        false,
+        okp_core::nfo_metadata::HistoryTitleUpdate::Set("A long video".into()),
+    );
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    let rows = vec![folder.item(0), page.clone(), folder.item(1)];
+    assert!(play_list(&run.state, rows));
+    run.until_loaded();
+    assert!(!jump_playlist_index(&run.state, 1));
+    assert_eq!((run.items().len(), run.index()), (3, Some(1)));
+    assert_eq!(run.place(), Some(1200.0));
+    assert!(crate::queue_resume::retry(&run.state, PAGE));
+    assert_eq!((run.items().len(), run.place()), (3, Some(1200.0)));
+    forget_source(&mut run.state.borrow_mut(), &page);
+    assert_eq!(run.place(), Some(0.0));
+}
+
+#[test]
+fn a_video_that_comes_back_from_under_a_song_goes_on_where_it_was() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let copy = run.save_a_copy(&folder);
+    toggle_play_pause(&run.state);
+    run.plays_the_copy(&copy);
+    run.answer_with(&folder, NEVER);
+    let song = vec![folder.item(3)];
+    assert!(crate::music_lane::start_lane(
+        &run.state,
+        MediaLane::Music,
+        song,
+        0,
+        0.0
+    ));
+    run.until_loaded();
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Loading);
+    let asked = run.state.borrow().pending_resume;
+    assert!(asked.expect("a place to go to").target.seconds >= 77.0);
+}
+
+#[test]
+fn a_second_click_while_the_video_is_looked_up_costs_nothing() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    run.answer_with(&folder, NEVER);
+    assert!(jump_playlist_index(&run.state, 0));
+    assert_eq!(run.load_state(), network_media::MediaLoadState::Loading);
+    let opened = run.state.borrow().source_generation;
+    set_playback_paused(&run.state, true);
+    assert!(jump_playlist_index(&run.state, 0));
+    run.until("it plays on", |run| !run.playback().paused);
+    assert!(load_history_url(&run.state, PAGE.to_owned()));
+    assert_eq!(run.state.borrow().source_generation, opened);
+    assert_eq!((run.items().len(), run.place()), (2, Some(77.0)));
+    assert!(folder.page_document().exists());
+}
+
+#[test]
+fn a_link_to_the_waiting_video_opens_it_with_its_queue_in_front_of_home() {
+    for start in [None, Some(30.0)] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(77.0);
+        let run = folder.start();
+        run.until_the_video_waits();
+        run.answer_with(&folder, NEVER);
+        let shown = run.state.borrow().player_open_serial;
+        run.state.borrow_mut().next_launch_directives = Some(LaunchDirectives {
+            resume_seconds: start,
+            ..LaunchDirectives::default()
+        });
+        load_link_url(&run.state, PAGE.to_owned());
+        assert_eq!(run.load_state(), network_media::MediaLoadState::Loading);
+        assert_eq!(run.items().len(), 2);
+        assert_eq!(run.place(), start.or(Some(77.0)));
+        assert_ne!(run.state.borrow().player_open_serial, shown);
+    }
+}
+
+#[test]
+fn the_video_under_a_song_waits_after_a_cleared_history_and_its_card_brings_its_queue() {
+    for cleared in [true, false] {
+        let folder = Folder::new();
+        folder.closed_in_a_video(77.0);
+        let run = folder.start();
+        run.until_the_video_waits();
+        run.answer_with(&folder, NEVER);
+        if cleared {
+            clear_history_state(&mut run.state.borrow_mut()).unwrap();
+        }
+        let song = vec![folder.item(3)];
+        assert!(crate::music_lane::start_lane(
+            &run.state,
+            MediaLane::Music,
+            song,
+            0,
+            0.0
+        ));
+        run.until_loaded();
+        if cleared {
+            let _ = crate::music_lane::swap_lanes(&run.state);
+            run.until_the_video_waits();
+            assert!(!run.state.borrow().url_resolver.is_resolving());
+        } else {
+            assert!(load_history_url(&run.state, PAGE.to_owned()));
+            assert_eq!(run.load_state(), network_media::MediaLoadState::Loading);
+            assert_eq!((run.items().len(), run.place()), (2, Some(77.0)));
+        }
+    }
+}
+
+#[test]
+fn a_video_that_waits_is_not_asked_about_while_the_engine_shows_the_song_before_it() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    run.until("the track plays", |run| run.position() > 0.0);
+    let mut state = run.state.borrow_mut();
+    state.current_file = None;
+    state.current_url = Some(PAGE.to_owned());
+    state.media_load_state = network_media::MediaLoadState::Failed;
+    assert_eq!(crate::jump_ahead::page_that_plays(&state), None);
+    state.media_load_state = network_media::MediaLoadState::Playing;
+    assert!(crate::jump_ahead::page_that_plays(&state).is_some());
+}
+
+#[test]
+fn a_video_watched_to_its_end_does_not_come_back() {
+    let folder = Folder::new();
+    folder.closed_in_a_video(77.0);
+    let run = folder.start();
+    run.until_the_video_waits();
+    let copy = run.save_a_copy(&folder);
+    toggle_play_pause(&run.state);
+    run.plays_the_copy(&copy);
+    assert!(move_playlist_item(&run.state, 0, 1));
+    assert!(!current_item_ended(&run.state, None, None, Some(120.0)));
+    run.stop();
+    assert!(!folder.page_document().exists());
+}

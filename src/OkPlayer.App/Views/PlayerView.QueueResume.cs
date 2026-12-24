@@ -95,9 +95,12 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         NotOpened = true,
         Repeat = _repeat,
         Shuffle = _shuffle,
-        Title = DisplayNameFor(waiting.Row),
+        Title = WaitingName(waiting.Row),
         Withheld = _queueResume.Withholds(_playlist),
     };
+
+    /// <summary>After a start only History knows what a YouTube video is called.</summary>
+    private string WaitingName(string row) => TitleOf(row) ?? _history.VideoTitle(row) ?? DisplayNameFor(row);
 
     /// <summary>Bring back a parked queue whose title still waits for its account. The song in front is parked.</summary>
     private void BringBackWaiting(ParkedLane parked, string row)
@@ -125,7 +128,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             return false;
         bool untried = waiting is { IsPage: true, Reason: "" }; // nothing went wrong: it waits for Play
         WaitingHeading.Text = waiting.IsPage ? "You stopped in a YouTube video" : "You stopped in a Jellyfin title";
-        WaitingReason.Text = untried ? DisplayNameFor(waiting.Row) : waiting.Reason;
+        WaitingReason.Text = untried ? WaitingName(waiting.Row) : waiting.Reason;
         WaitingButtonText.Text = untried ? "Play" : "Retry";
         WaitingTime.Text = FormatPreviewTime(waiting.Position);
         WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
@@ -173,8 +176,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     /// <summary>The playhead moved. While the title is still to go to its place, that is where it is.</summary>
     private void ObserveReturnedTitle()
     {
-        if (_resume.Exact is null)
-            _queueReturn.Plays(Vm.Position, Vm.Duration);
+        if (_resume is { Exact: null, Remembered: null })
+            _queueReturn.Plays(Vm.Position, Vm.Duration, keepsPlace: _youTubeVideo is not { CanResume: false });
     }
 
     Playlist? IQueueReturnPlayer.Queue => _playlist;
@@ -262,12 +265,16 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             double? position = null;
             if (_history.KeptPlace is { } kept)
                 position = kept; // what comes back starts from the place in the queue, not the one in History
+            else if (_currentPath is { } page && IsYouTube(page))
+                position = _resume.ForNextStart(_youTubeVideo, Vm.HasMedia, Vm.Position, Vm.Duration, _reachedEnd,
+                    _history.Get(page)?.Position, _openedBeforeHistory);
             else if (_resume.Exact is > 0)
                 position = _resume.Exact;
-            else if (Vm.HasMedia && _youTubeVideo is not { CanResume: false }) // the place in a live stream means nothing later
+            else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
             FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance,
-                _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null);
+                _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null,
+                startsAt: position, kept: _history.KeptPlace);
             _queueResume.Quit(
                 waiting ?? new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active),
                 _history.Private, App.Settings.Current.ResumePlayback, QueueSaveLimit);

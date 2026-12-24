@@ -120,6 +120,7 @@ public sealed class JellyfinQueueReturn(
     private string? _page;            // the YouTube video that came back and has not played
     private bool _pageOpens;
     private string _pageReason = "";  // why it did not, once it was tried
+    private (string Row, double Position)? _lastPlayed; // where what is open was last
     private Wish? _wish;
     private string _reason = SignIn;
     private int _choice; // of the viewer when the title in front, or the wish, was theirs
@@ -305,6 +306,7 @@ public sealed class JellyfinQueueReturn(
                 EndAside(front.Row, front.Position); // for a song that did not open
         }
         resume.Cancel();
+        _lastPlayed = null;
         if (!parks && !_pageOpens && IsPage(player.Shown))
             DropPage(); // one that is parked stays
     }
@@ -338,6 +340,7 @@ public sealed class JellyfinQueueReturn(
         string? loaded = front is null && player.Active ? player.Shown : null;
         double? at = loaded is null ? null : PlaceOf(loaded);
         _places.Clear();
+        _lastPlayed = null;
         if (front is not null)
         {
             _places[front.Row] = 0;
@@ -400,16 +403,20 @@ public sealed class JellyfinQueueReturn(
     /// on from here.</summary>
     /// <param name="position">0 says nothing: the player goes back there for the next file while this one is still
     /// <see cref="IQueueReturnPlayer.Shown"/>.</param>
-    public void Plays(double position, double duration)
+    /// <param name="keepsPlace">False for a live broadcast and the like: the place means nothing later.</param>
+    public void Plays(double position, double duration, bool keepsPlace = true)
     {
         if (!(position > 0) || !double.IsFinite(position) || player.Shown is not { } row)
             return;
         if (IsPage(row) && player.Active)
         {
             _page = null; // from here on its queue is one like any other
+            _lastPlayed = (row, PlaceOf(row) ?? 0);
             _places.Remove(row);
             resume.PagePlaying();
         }
+        if (keepsPlace && player.Active)
+            _lastPlayed = (row, duration > 0 && position >= duration - 1 ? 0 : position);
         if (!_opened.ContainsKey(row))
             return;
         _played.Add(row);
@@ -443,10 +450,13 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>The player closes. Nothing opens any more.</summary>
     /// <param name="remembered">The place in History of the parked entry, when it had still to go there.</param>
+    /// <param name="startsAt">Where a YouTube video in front was to start; see <see cref="ResumePlace.ForNextStart"/>.</param>
+    /// <param name="kept">A further place that History holds on to for it.</param>
     /// <returns>The queue to keep for the next start in place of the one in front: its title has not opened yet, also when a
     /// song plays over it, or what plays is an album of the server, which cannot be kept. Null when the one in front is to
     /// be kept as usual.</returns>
-    public FrontQueue? Close(ParkedLane? parked, MediaLane lane, bool autoAdvance, double? remembered = null)
+    public FrontQueue? Close(ParkedLane? parked, MediaLane lane, bool autoAdvance, double? remembered = null,
+        double? startsAt = null, double? kept = null)
     {
         _turn++;
         if (_account is { } account)
@@ -454,7 +464,8 @@ public sealed class JellyfinQueueReturn(
         bool unplayed = Unplayed(parked);
         if (parked is { Withheld: false } && (unplayed || player.Queue?.Items.Any(JellyfinPlayback.IsSong) == true))
         {
-            double place = parked.Position ?? remembered ?? 0;
+            bool watched = parked.Ended && YouTubeLink.Classify(parked.Source, out _) == YouTubeLinkKind.Video;
+            double place = watched ? 0 : parked.Position ?? remembered ?? 0;
             resume.QueueReturned(withheld: false);
             if (unplayed)
                 resume.Restoring(parked.Source, place);
@@ -463,8 +474,9 @@ public sealed class JellyfinQueueReturn(
         }
         if (Front is not { } front)
         {
-            if (player.Shown is { } open && PlaceOf(open) is { } last)
-                resume.Restoring(open, last); // it may still be loading, and a title the server did not offer has no other place
+            // It may still be loading or have failed, and a title the server did not offer has no other place.
+            if (player.Shown is { } open && (PlaceOf(open) ?? FailedAt(open, startsAt, kept)) is { } last)
+                resume.Restoring(open, last);
             return null;
         }
         resume.Restoring(front.Row, front.Position); // something may have been chosen that then did not open
@@ -752,6 +764,15 @@ public sealed class JellyfinQueueReturn(
             return;
         _choice = player.Choice; // opening it counts as one
         resume.Restoring(stream, start);
+    }
+
+    /// <summary>Where a YouTube video goes on that did not open or broke off, also one that did not come back from the last
+    /// start. Null for anything else. It does not wait here, so <see cref="Front"/> does not show it.</summary>
+    private double? FailedAt(string row, double? startsAt, double? kept)
+    {
+        if (player.Active || YouTubeLink.Classify(row, out _) != YouTubeLinkKind.Video)
+            return null;
+        return kept ?? (_lastPlayed is { } played && played.Row == row ? played.Position : startsAt ?? 0);
     }
 
     private double? PlaceOf(string row) => _places.TryGetValue(row, out double place) ? place : null;

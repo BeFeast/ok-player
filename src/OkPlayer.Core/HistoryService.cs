@@ -342,6 +342,11 @@ public sealed class HistoryService
             return Find(path);
     }
 
+    /// <summary>What a YouTube video is called, or null when that is not known. Null for a file too.</summary>
+    public string? VideoTitle(string path) =>
+        VideoAt(path) is not null && Get(path)?.Title is { } title && title != UntitledVideo && !string.IsNullOrWhiteSpace(title)
+            ? title : null;
+
     private const string UntitledVideo = "YouTube video";
 
     /// <summary>What an entry is kept under: the plain watch page of a YouTube video, otherwise the path itself.</summary>

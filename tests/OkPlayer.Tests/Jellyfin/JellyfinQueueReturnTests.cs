@@ -86,9 +86,10 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal((Left, true), (_player.Loads.Single().Start, _player.Loads.Single().Paused));
     }
 
-    private (string[] Items, string Current, double Position)? Quit(ParkedLane? parked = null, bool isPrivate = false)
+    private (string[] Items, string Current, double Position)? Quit(
+        ParkedLane? parked = null, bool isPrivate = false, double? startsAt = null, double? keptPlace = null)
     {
-        var front = _return.Close(parked, MediaLane.Video, autoAdvance: true)
+        var front = _return.Close(parked, MediaLane.Video, autoAdvance: true, startsAt: startsAt, kept: keptPlace)
             ?? new FrontQueue(_player.Queue, _player.Active ? _player.Shown : null, _player.Place, AutoAdvance: true);
         Resume.Quit(front, isPrivate, resume: true, TimeSpan.FromSeconds(1));
         return _core.Kept;
@@ -1237,6 +1238,85 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.False(_core.OnDisk);
         Assert.Equal([Page, File], _player.Queue!.Items);
     });
+
+    [Theory]
+    [InlineData(240, true, 240)]
+    [InlineData(600, true, 0)]     // at its end
+    [InlineData(240, false, Left)] // another video played in its place
+    public void A_video_that_played_on_and_broke_off_returns_where_it_was(double last, bool keepsPlace, double kept)
+    {
+        StartInAVideo();
+        _player.Choice++;
+        _return.Open(Page);
+        _return.Plays(Left, 600, keepsPlace);
+        _return.Plays(last, 600, keepsPlace);
+        _player.Active = false; // the engine gave up
+        Assert.Null(_return.Front); // it does not wait for Jellyfin
+        Assert.Equal((Page, kept), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+    }
+
+    /// <summary>The viewer opens a video, which did not come back from the last start.</summary>
+    private void OpenAVideo(params string[] queue) => _player.Opens(Page, new Playlist(queue, Page, sort: false));
+
+    [Theory]
+    [InlineData(90.0, 90)]
+    [InlineData(null, 0)] // it has no place anywhere
+    public void A_later_video_that_does_not_open_keeps_its_queue_and_place(double? startsAt, double kept)
+    {
+        OpenAVideo(File, Page, Song);
+        _player.Active = false; // YouTube refused it
+        var left = Quit(startsAt: startsAt)!.Value;
+        Assert.Equal([File, Page, Song], left.Items);
+        Assert.Equal((Page, kept), (left.Current, left.Position));
+
+        OpenAVideo(Page); // alone
+        _player.Active = false;
+        Assert.Equal((Page, kept), (Quit(startsAt: startsAt)!.Value.Current, _core.Kept!.Value.Position));
+    }
+
+    [Fact]
+    public void A_later_video_that_breaks_off_returns_where_it_was()
+    {
+        OpenAVideo(File, Page);
+        _return.Plays(240, 600);
+        _player.Active = false;
+        Assert.Equal((Page, 240.0), (Quit(startsAt: 0)!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal(300, Quit(startsAt: 300, keptPlace: 300)!.Value.Position); // History holds on to a further one
+
+        OpenAVideo(File, Page); // from its beginning, and it does not open
+        _player.Active = false;
+        Assert.Equal(0, Quit(startsAt: 0)!.Value.Position);
+    }
+
+    [Fact]
+    public void A_file_that_fails_and_a_video_nobody_may_know_of_do_not_come_back()
+    {
+        _player.Opens(File, new Playlist([File, Page], File, sort: false));
+        _player.Active = false;
+        Assert.Null(Quit(startsAt: 90));
+
+        OpenAVideo(File, Page);
+        _player.Active = false;
+        Assert.Null(Quit(isPrivate: true, startsAt: 90));
+        _return.HistoryRemoved([Page], null);
+        Assert.Null(Quit(startsAt: 90));
+        Resume.QueueOpened(privateSession: false); // another queue, and History is cleared
+        Assert.NotNull(Quit(startsAt: 90));
+        Resume.HistoryCleared();
+        _return.HistoryCleared(null);
+        Assert.Null(Quit(startsAt: 90));
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 600)]
+    public void A_video_that_ended_under_an_album_of_the_server_returns_at_its_beginning(bool ended, double kept)
+    {
+        var parked = new ParkedLane(MediaLane.Video, Page, new Playlist([Page, File], Page, sort: false)) { Position = 600, Ended = ended };
+        const string album = "okpjellyfin://song/Music.audio";
+        _player.Opens(album, new Playlist([album], album, sort: false), parks: true);
+        Assert.Equal((Page, kept), (Quit(parked)!.Value.Current, _core.Kept!.Value.Position));
+    }
 
     [Fact]
     public void A_video_that_waits_goes_when_something_else_opens()

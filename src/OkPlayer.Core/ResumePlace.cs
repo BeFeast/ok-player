@@ -39,6 +39,30 @@ public sealed class ResumePlace
         : duration > 0 ? Math.Clamp(position, 0, duration) // libmpv can report a little past the end
         : Math.Max(0, position);
 
+    /// <summary>Where the next start takes up the YouTube video that is open. One that is still looked up or loading counts
+    /// from where it is about to start.</summary>
+    /// <param name="video">What YouTube gave, or null before its answer.</param>
+    /// <param name="reachedEnd">It has played to its end, though the viewer may have gone back since.</param>
+    /// <param name="inHistory">Its place in History.</param>
+    /// <param name="openedBeforeHistory">It was opened while History could not be read, so <see cref="Remembered"/> may
+    /// lack that place.</param>
+    /// <returns>Null when nothing of the video itself is known.</returns>
+    public double? ForNextStart(YouTubeVideo? video, bool loaded, double position, double duration, bool reachedEnd,
+        double? inHistory, bool openedBeforeHistory)
+    {
+        if (video is { IsLive: true })
+            return 0;
+        if (video is { IsSubstitute: true })
+            return inHistory; // what plays is another video
+        if (reachedEnd && (!loaded || position >= duration - 1))
+            return 0; // watched, as in History
+        if ((Exact ?? Remembered) is { } start)
+            return start;
+        if (!loaded)
+            return openedBeforeHistory ? inHistory ?? 0 : 0; // else it starts at its beginning
+        return Left(loaded, position, duration);
+    }
+
     /// <summary>The second to go to now, or null. Ask again whenever an argument changes.</summary>
     /// <param name="loaded">The media that was opened last is loaded. Before that, a duration can still be the one of
     /// the media it replaced (#1592).</param>

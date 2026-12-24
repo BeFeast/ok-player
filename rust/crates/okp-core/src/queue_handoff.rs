@@ -29,6 +29,7 @@ use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
 use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot};
+use crate::url_start::url_identity;
 
 /// The queue in front when the shell closes.
 pub struct FrontQueue<'a> {
@@ -206,7 +207,9 @@ impl ShellQueueResume {
             return;
         }
         self.place = None;
-        if !self.aside {
+        // A parked page has not played, also when a cleared history took its document.
+        let parked = self.page.as_ref().is_some_and(|page| self.is_parked(page));
+        if !self.aside && !parked {
             self.page = None;
         }
         if !self.private_session {
@@ -266,11 +269,17 @@ impl ShellQueueResume {
         // A title that did not open is in front again, so what opens next replaces it.
         if self.is_parked(&row)
             || matches!(&row, PlaylistItem::Url(url) if jellyfin::is_resume_placeholder(url))
-            || self.page.as_ref() == Some(&row)
+            || self.waits_for_play(&row)
         {
             self.kept |= std::mem::take(&mut self.aside);
             self.parked = None;
         }
+        self.place = Some(Place { row, position });
+    }
+
+    /// The shell opens `row`, `position` seconds in. Until its source says where it is, and
+    /// also when it never loads, Retry and the next start go on from there.
+    pub fn opens(&mut self, row: PlaylistItem, position: f64) {
         self.place = Some(Place { row, position });
     }
 
@@ -286,7 +295,7 @@ impl ShellQueueResume {
     /// that waits for Play, or that failed to open. Its failure starts nothing else.
     #[must_use]
     pub fn waits_for_play(&self, row: &PlaylistItem) -> bool {
-        self.page.as_ref() == Some(row)
+        self.page.as_ref().is_some_and(|page| same_row(page, row))
     }
 
     /// The shell opens the page that waits, from `true` until it has handed it to the engine.
@@ -313,14 +322,16 @@ impl ShellQueueResume {
     /// Whether `row` was parked with [`Self::set_aside`]: it has not had its turn yet.
     #[must_use]
     pub fn is_parked(&self, row: &PlaylistItem) -> bool {
-        self.parked.as_ref() == Some(row)
+        self.parked
+            .as_ref()
+            .is_some_and(|parked| same_row(parked, row))
     }
 
     /// The engine plays `row` and is `position` seconds in. When its source breaks off
     /// later, Retry and the next start go on from there.
     pub fn plays(&mut self, row: &PlaylistItem, position: f64) {
         if let Some(place) = &mut self.place
-            && place.row == *row
+            && same_row(&place.row, row)
         {
             place.position = position;
         }
@@ -359,7 +370,8 @@ impl ShellQueueResume {
     /// back and was not replaced since.
     #[must_use]
     pub fn place_of(&self, row: &PlaylistItem) -> Option<f64> {
-        let place = self.place.as_ref().filter(|place| place.row == *row)?;
+        let place = self.place.as_ref();
+        let place = place.filter(|place| same_row(&place.row, row))?;
         Some(place.position)
     }
 
@@ -483,7 +495,9 @@ impl ShellQueueResume {
         self.place
             .as_ref()
             .zip(front.playlist)
-            .is_some_and(|(place, list)| list.current() != Some(&place.row))
+            .is_some_and(|(place, list)| {
+                !list.current().is_some_and(|row| same_row(row, &place.row))
+            })
     }
 
     fn capture(&self, front: &FrontQueue<'_>) -> Option<ResumeQueue> {
@@ -492,8 +506,7 @@ impl ShellQueueResume {
             return None;
         }
         let current = list.current()?;
-        let place = self.place.as_ref().filter(|place| place.row == *current);
-        let place = place.map(|place| place.position);
+        let place = self.place_of(current);
         let mut again = self.wait_again(list, false);
         again.extend(list.items().iter().filter_map(|row| {
             let PlaylistItem::Url(url) = row else {
@@ -513,7 +526,7 @@ impl ShellQueueResume {
             list.replace_item(&row, waits);
         }
         let queue = match front.source {
-            Some(source) if source != current => None,
+            Some(source) if !same_row(source, current) => None,
             // A live broadcast has no place, and a page that is still opening has none yet.
             Some(source) if is_youtube(source) => {
                 ResumeQueue::capture(&list, front.position.or(place).unwrap_or(0.0))
@@ -523,6 +536,17 @@ impl ShellQueueResume {
             None => ResumeQueue::capture_waiting(&list, place?),
         };
         Some(queue?.in_lane(front.lane))
+    }
+}
+
+/// Whether both are one row of Up Next. The engine opens an address without the time in it.
+#[must_use]
+pub fn same_row(one: &PlaylistItem, other: &PlaylistItem) -> bool {
+    match (one, other) {
+        (PlaylistItem::Url(one), PlaylistItem::Url(other)) => {
+            one == other || url_identity(one) == url_identity(other)
+        }
+        _ => one == other,
     }
 }
 
@@ -712,6 +736,56 @@ mod tests {
         let list = pages();
         quit(&mut side, &front(&list, list.current()));
         assert_eq!(start(dir.path()).1.unwrap().1, 0.0);
+    }
+
+    #[test]
+    fn a_page_under_a_song_still_waits_after_the_history_was_cleared() {
+        let dir = closed_in_a_page();
+        let (mut side, _) = start(dir.path());
+        side.discard_kept();
+        side.wait(url(PAGE), 0.0);
+        side.set_aside();
+        side.cancel(); // the song opens
+        side.cancel(); // and the next one
+        assert!(side.waits_for_play(&url(PAGE)));
+        side.restoring(url(PAGE), 0.0);
+        side.cancel(); // now something replaces it
+        assert!(!side.waits_for_play(&url(PAGE)));
+    }
+
+    #[test]
+    fn a_page_that_is_looked_up_or_refused_keeps_the_place_it_was_opened_at() {
+        for refused in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut side, _) = start(dir.path());
+            let mut list = pages();
+            list.set_current_index(1);
+            side.cancel();
+            side.opens(url(NEXT), 1200.0);
+            let source = list.current().filter(|_| !refused);
+            quit(&mut side, &front(&list, source));
+            let (list, position) = start(dir.path()).1.unwrap();
+            assert_eq!((position, list.current_index()), (1200.0, Some(1)));
+        }
+    }
+
+    #[test]
+    fn a_page_queued_with_a_start_time_keeps_its_queue_and_its_own_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut side, _) = start(dir.path());
+        let row = url(&format!("{PAGE}&t=90s"));
+        let list = Playlist::from_items(vec![row.clone(), url(NEXT)], Some(&row), false);
+        side.opens(url(PAGE), 90.0);
+        assert_eq!(side.place_of(&row), Some(90.0));
+        // The engine plays the address without the time.
+        let source = url(PAGE);
+        let playing = FrontQueue {
+            position: Some(300.0),
+            ..front(&list, Some(&source))
+        };
+        quit(&mut side, &playing);
+        let (list, position) = start(dir.path()).1.unwrap();
+        assert_eq!((position, list.len()), (300.0, 2));
     }
 
     #[test]
