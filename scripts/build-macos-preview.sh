@@ -118,11 +118,24 @@ background() {
   echo $! > "$work/$name.pid"
 }
 
-# Fails unless the command has ended with 0. One that was killed leaves no exit code.
+# Whether the process still runs. One that has ended keeps its number until its parent collects
+# it, and the first process of a container may never do that.
+runs() {
+  local state
+  kill -0 "$1" 2>/dev/null || return 1
+  if [[ -r "/proc/$1/stat" ]]; then
+    state="$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null)"
+  else
+    state="$(ps -o stat= -p "$1" 2>/dev/null)"
+  fi
+  [[ "$state" != Z* ]]
+}
+
+# Fails while the command runs. One that was killed leaves no exit code.
 ended() {
   local name="$1"
   test -s "$work/$name.exit" && return 0
-  kill -0 "$(cat "$work/$name.pid")" 2>/dev/null && return 1
+  runs "$(cat "$work/$name.pid")" && return 1
   sleep 1
   test -s "$work/$name.exit" || echo "killed" > "$work/$name.exit"
 }
