@@ -391,8 +391,8 @@ app, the runtime and the build tree, and verifies the packaged ZIP.
 The aggregate job starts when the build Mac is done, waits only for parts a helper is still
 running, and fails if any stage of the unit tests or any scenario has no result or a wrong one, or if the ZIP is not the one
 this attempt built. It does not wait when the build job has failed. Rerunning the failed
-jobs repeats the parts that have no passed result for the same archive or, for unit tests,
-the same commit.
+jobs repeats the parts that have no passed result for the same archive or, for the Rust
+tests, the same commit.
 
 ## Hosted scenario verification
 
