@@ -11249,6 +11249,7 @@ mod tests {
 
         let _ = session.dispatch(&open("/media/b.mkv"));
         engine.publish(|_| {}, vec![ended(EndFileReason::Stop)]);
+        assert_eq!(session.snapshot().status, Status::Opening);
         assert_eq!(statuses_of(&session.drain_events()), vec![Status::Opening]);
 
         // The new file failing still ends the load.
@@ -11437,6 +11438,7 @@ mod tests {
         loaded_with_video(&session, &engine, 1920, 800);
         // The shell has not asked yet when the next file opens.
         let _ = session.dispatch(&open("/media/portrait.mp4"));
+        assert_eq!(session.snapshot().status, Status::Opening);
         assert_eq!(initial_fit(&session), None);
         loaded_with_video(&session, &engine, 1080, 1920);
         assert_eq!(initial_fit(&session), fitted(1080, 1920));
@@ -12809,6 +12811,7 @@ printf '{{"title":"Recovered","url":"http://127.0.0.1:9004/v.mp4"}}'"#,
                     video_id: "yAOEZbQL2H0".to_owned()
                 }
             ));
+            assert_eq!(session.snapshot().status, Status::Opening);
             session.dispatch(&Command::YoutubeAccess {
                 action: YoutubeAccessAction::PoTokenUnavailable {
                     video_id: "yAOEZbQL2H0".to_owned(),
@@ -13010,6 +13013,7 @@ exit 1"#,
             ));
             assert!(wait_for(|| !engine.forwarded().is_empty()));
             assert_eq!(engine.forwarded(), vec![open_url_cmd(stream)]);
+            assert_eq!(session.snapshot().status, Status::Opening);
             assert!(lock(&engine.resolved_opens).is_empty());
 
             let login = "https://www.facebook.com/watch/?v=login";
