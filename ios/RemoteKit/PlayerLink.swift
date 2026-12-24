@@ -85,7 +85,15 @@ public final class PlayerLink {
     public var state: PlayerState? { clock?.state }
     /// Never for a protected player that is simply away.
     public var advice: Advice? {
-        if case .lost(.anotherDevice(let name)) = phase { return Advice(text: RemoteProblem.anotherDevice(name).title, canPair: true) }
+        switch phase {
+        case .lost(let problem):
+            switch problem {
+            case .anotherDevice: return Advice(text: problem.title, canPair: true)
+            case .updatePlayer, .busy: return Advice(text: problem.title, canPair: false)
+            default: break
+            }
+        default: break
+        }
         guard let player, phase != .needsPairing, case .open(let canPair)? = protection else { return nil }
         return Advice(text: canPair == false ? "Not protected. Update OK Player on \(player.name)." : "Not protected", canPair: canPair == true)
     }

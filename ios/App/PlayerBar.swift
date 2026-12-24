@@ -12,7 +12,8 @@ struct PlayerBar: View {
                 Divider().overlay(Color(.borderSubtle))
             }
             playerButton
-            if let advice = model.link.advice { note(advice) }
+            // Not twice: without a library the page above says it, with the same button.
+            if let advice = model.link.advice, !(model.tabs.isEmpty && model.obstacle?.title == advice.text) { note(advice) }
         }
         .background(Color(.surfaceRaised), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color(.borderSubtle)) }
@@ -64,7 +65,7 @@ struct PlayerBar: View {
 
     private func note(_ advice: Advice) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "lock.open").accessibilityHidden(true)
+            Image(systemName: model.link.phase == .connected ? "lock.open" : "exclamationmark.triangle").accessibilityHidden(true)
             Text(advice.text).frame(maxWidth: .infinity, alignment: .leading)
             if advice.canPair {
                 Button("Pair again") { model.sheet = .pairAgain }.fontWeight(.semibold).foregroundStyle(Color(.link)).frame(minHeight: 44)

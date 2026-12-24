@@ -102,6 +102,9 @@ public final class Pairing {
             await again(started, expires, "Wrong code.")
         } catch let failure as ConnectionFailure where failure != .otherCertificate {
             await again(started, expires, "No answer.")
+        } catch let fault as PlayerFault where ["wrong_code", "bad_request"].contains(fault.code) && (fault.attemptsLeft ?? 0) > 0 {
+            // The player did not take the last step, but lets the phone log in again.
+            await again(started, expires, "Wrong code.")
         } catch {
             guard case .checking = phase else { return }
             end(error)
@@ -202,6 +205,7 @@ public final class Pairing {
             case "wrong_code", "pairing_expired": (title, detail) = ("The code no longer works", "Ask the player for a new one.")
             case "pairing_busy": (title, detail) = ("Another phone is pairing", "Wait a minute, then try again.")
             case "pairing_locked": (title, detail) = ("Pairing is paused", "Too many codes were not used. Wait a few minutes. It can take up to an hour.")
+            case "busy": (title, detail) = ("The player is busy", "It has too many connections at the moment. Try again.")
             case "private_session": (title, detail) = ("The player is in a Private Session", "Pair when it ends.")
             default: (title, detail) = ("Pairing did not work", "The player refused. Try again.")
             }
@@ -216,6 +220,7 @@ public final class Pairing {
         case ConnectionFailure.localNetworkDenied, ConnectionFailure.refused:
             let problem = RemoteProblem(error, player: "the player")
             (title, detail) = (problem.title, problem.detail)
+        case RemoteProblem.busy: (title, detail) = ("The player is busy", "It has too many connections at the moment. Try again.")
         case RemoteProblem.privateSession: (title, detail) = ("The player is in a Private Session", "Pair when it ends.")
         case is ConnectionFailure: (title, detail) = ("Can’t reach the player", "It did not open a protected connection. Try again.")
         default: (title, detail) = ("Pairing did not work", "The player sent a reply this app can’t read.")

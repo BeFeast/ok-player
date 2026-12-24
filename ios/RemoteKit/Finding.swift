@@ -174,37 +174,30 @@ public enum PlayerRace {
     }
 }
 
-/// Why a player with a version 2 key was not found. Plain HTTP is asked once, without a signature or this phone's id,
-/// and its answer only chooses the words: anyone can give it.
+/// Why a player with a version 2 key was not found. One address is asked once in the clear, without a signature or this
+/// phone's id, and its answer only chooses the words: anyone can give it.
 enum Explanation {
     static func problem(_ failed: PlayerRace.AllFailed, player: RememberedPlayer, transport: Transport) async -> RemoteProblem {
         let errors = failed.failures.map(\.error)
         if errors.contains(where: { $0 as? ConnectionFailure == .localNetworkDenied }) { return .localNetworkDenied }
-        let others = failed.failures.filter { $0.error as? ConnectionFailure == .otherCertificate }.map(\.endpoint)
-        let asked = others.isEmpty ? failed.failures.map(\.endpoint) : others
-        let answers = await withTaskGroup(of: Result<PlayerInfo, Error>.self) { group in
-            for endpoint in asked {
-                group.addTask {
-                    do { return .success(try await PlayerClient(endpoint: endpoint, transport: transport).info().info) } catch { return .failure(error) }
-                }
+        // The address that did most: it showed another certificate, or at least it answered.
+        func rank(_ error: Error) -> Int { [.otherCertificate: 0, .notSecure: 1, .closed: 2][error as? ConnectionFailure] ?? 3 }
+        let otherCertificate = errors.contains { rank($0) == 0 }
+        guard let asked = failed.failures.min(by: { rank($0.error) < rank($1.error) })?.endpoint else { return .unreachable(player.name) }
+        do {
+            let info = try await PlayerClient(endpoint: asked, transport: transport).info().info
+            if info.id != player.id { return .wrongPlayer }
+            if otherCertificate { return .anotherDevice(player.name) }
+            return info.offersSecurePairing ? .busy(player.name) : .updatePlayer(player.name)
+        } catch {
+            if otherCertificate { return .anotherDevice(player.name) }
+            // The words of a fault come from the network too. Only its code counts.
+            switch (error as? PlayerFault)?.code {
+            case "private_session": return .privateSession(player.name)
+            case "busy": return .busy(player.name)
+            default: return .mostTelling(errors, player: player.name)
             }
-            return await group.reduce(into: []) { $0.append($1) }
         }
-        if let problem = choose(otherCertificate: !others.isEmpty, answers: answers.compactMap { try? $0.get() }, player: player) { return problem }
-        // The words of a fault come from the network too. Only its code counts.
-        if answers.contains(where: { if case .failure(let fault as PlayerFault) = $0 { return fault.code == "private_session" } else { return false } }) {
-            return .privateSession(player.name)
-        }
-        return .mostTelling(errors, player: player.name)
-    }
-
-    /// Nil when there is nothing to add to the errors themselves.
-    static func choose(otherCertificate: Bool, answers: [PlayerInfo], player: RememberedPlayer) -> RemoteProblem? {
-        let same = answers.filter { $0.id == player.id }
-        if same.isEmpty, !answers.isEmpty { return .wrongPlayer }
-        if otherCertificate { return .anotherDevice(player.name) }
-        if same.isEmpty { return nil }
-        return same.contains { $0.offersSecurePairing } ? .busy(player.name) : .updatePlayer(player.name)
     }
 }
 

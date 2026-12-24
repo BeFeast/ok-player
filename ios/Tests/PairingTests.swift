@@ -184,7 +184,7 @@ final class PairingTests: XCTestCase {
 
     /// Decision 7.
     func testNothingFromTheNetworkIsShownBeforeThePlayerHasProvenItself() async {
-        for code in ["pairing_busy", "pairing_locked", "pairing_expired", "bad_request", "update_needed", "private_session", "EVIL CODE"] {
+        for code in ["pairing_busy", "pairing_locked", "pairing_expired", "bad_request", "update_needed", "private_session", "busy", "EVIL CODE"] {
             let player = TestPlayer(), pairing = pairing(network([first: player]))
             player.name = "EVIL NAME"
             player.before = { _ in throw PlayerFault(status: 409, code: code, message: "EVIL WORDS", retryAfter: 86_400) }
@@ -194,6 +194,23 @@ final class PairingTests: XCTestCase {
             XCTAssertFalse((title + detail).contains("24"), "a number is from the network too")
         }
         XCTAssertEqual(Pairing.notice, "Enter the code from the player’s own screen. If it shows no code, stop.")
+    }
+
+    /// The protocol lets the phone log in again after a last step the player did not take.
+    func testARefusedLastStepLeavesTheOtherTries() async {
+        for (left, goesOn) in [(3, true), (0, false)] {
+            let player = TestPlayer(), pairing = pairing(network([first: player]))
+            player.before = { if $0.target == "/v2/pair/finish" { throw PlayerFault(status: 403, code: "wrong_code", message: "EVIL WORDS", attemptsLeft: left) } }
+            await pairing.start(clientName: "Phone")
+            await pairing.type(player.code)
+            XCTAssertNil(items.values["p1.pending"])
+            guard goesOn else { XCTAssertEqual(failure(pairing), "The code no longer works"); continue }
+            XCTAssertEqual(pairing.hint, "Wrong code. 4 tries left.")
+            player.before = { _ in }
+            await pairing.type(player.code)
+            guard case .done = pairing.phase else { return XCTFail("\(pairing.phase)") }
+            secrets.remove("p1")
+        }
     }
 
     // MARK: Storage and lost replies
@@ -345,15 +362,40 @@ final class PairingTests: XCTestCase {
             let link = connect(transport)
             let told = await eventually { link.phase == .lost(problem) }
             XCTAssertTrue(told, "\(what): \(link.phase)")
-            XCTAssertEqual(link.advice, problem == .anotherDevice("Desk") ? Advice(text: "Another device answers as Desk", canPair: true) : nil, what)
+            let advice: [String: Advice] = ["Another device answers as Desk": .init(text: "Another device answers as Desk", canPair: true),
+                                            "Update OK Player on Desk": .init(text: "Update OK Player on Desk", canPair: false),
+                                            "Desk is busy": .init(text: "Desk is busy", canPair: false)]
+            XCTAssertEqual(link.advice, advice[problem.title], what)
             link.suspend()
             XCTAssertTrue(impostor.paths.isEmpty, what)
+            XCTAssertLessThanOrEqual(Set(transport.requests.map(\.endpoint)).count, 1, what)
             for (request, _) in transport.requests {
                 XCTAssertEqual(request, HTTPRequest(target: "/v1/info"), "\(what): nothing signed, nothing that names this phone")
             }
             XCTAssertEqual(items.values, stored, what)
         }
         _ = player
+    }
+
+    /// One address only, and the one that says most.
+    func testOnlyOneAddressIsAskedInTheClear() async {
+        await paired()
+        let impostor = TestPlayer()
+        impostor.certificate = Data("another".utf8)
+        let known = RememberedPlayer(id: "p1", name: "Desk")
+        for (failures, asked, problem) in [
+            ([(first, ConnectionFailure.timedOut), (second, .otherCertificate)], second, RemoteProblem.anotherDevice("Desk")),
+            ([(first, .refused), (second, .notSecure)], second, .busy("Desk")),
+            ([(first, .notSecure), (second, .refused)], first, .busy("Desk")),
+        ] {
+            let transport = ScriptedTransport { _, _ in json(infoJSON(paired: false, secure: true)) }
+            let told = await Explanation.problem(.init(failures: failures.map { ($0.0, $0.1) }), player: known, transport: transport)
+            XCTAssertEqual(told, problem)
+            XCTAssertEqual(transport.requests.map(\.endpoint), [asked])
+        }
+        let full = ScriptedTransport { _, _ in json(#"{"error":{"code":"busy","message":"EVIL WORDS"}}"#, status: 503) }
+        let told = await Explanation.problem(.init(failures: [(first, ConnectionFailure.notSecure)]), player: known, transport: full)
+        XCTAssertEqual(told, .busy("Desk"))
     }
 
     /// Check 11.

@@ -61,7 +61,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
         case .updatePlayer:
             return "This phone talks to it only over a protected connection, and it did not offer one."
         case .busy:
-            return "It did not open a protected connection. The app keeps trying."
+            return "It has too many connections at the moment. The app keeps trying."
         }
     }
 
@@ -73,6 +73,7 @@ public enum RemoteProblem: Error, Equatable, Sendable {
             case "unpaired": self = .pairAgain(player)
             case "unavailable": self = .unavailable(fault.message)
             case "private_session": self = .privateSession(player)
+            case "busy": self = .busy(player)
             default: self = .other(fault.message)
             }
         case ConnectionFailure.localNetworkDenied: self = .localNetworkDenied
