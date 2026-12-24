@@ -18,6 +18,7 @@ fn reply_with(id: &str) -> Value {
 }
 
 /// Serves replies one by one. Each waits for a permit and reports the request it got.
+/// `set_cookie` in a reply is sent as a header too, and `status` as the status line.
 fn server(replies: Vec<Value>) -> (String, Sender<()>, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -46,9 +47,14 @@ fn server(replies: Vec<Value>) -> (String, Sender<()>, Receiver<String>) {
                 .unwrap();
             wait.recv().unwrap();
             let body = reply.to_string();
+            let cookie = reply["set_cookie"]
+                .as_str()
+                .map(|cookie| format!("Set-Cookie: {cookie}\r\n"))
+                .unwrap_or_default();
+            let status = reply["status"].as_str().unwrap_or("200 OK");
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -187,6 +193,51 @@ fn a_reply_that_arrives_after_going_private_is_dropped() {
     assert_eq!(read.join().unwrap(), json!({}));
     assert_eq!(view(&page, "subscriptions")["total"], 0);
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn cookies_rotated_by_a_dropped_reply_are_handed_back_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reply = reply_with("vidLegacy01");
+    reply["set_cookie"] = "SIDCC=rotated-fixture; Domain=.youtube.com; Path=/; Secure".into();
+    let (origin, permit, requests) = server(vec![reply]);
+    let page = Arc::new(page(dir.path(), false, &origin));
+    let reader = page.clone();
+    let read = std::thread::spawn(move || {
+        ask(
+            &reader,
+            json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
+        )
+    });
+    requests.recv().unwrap();
+    ask(&page, json!({"op": "forget", "session": 1}));
+    permit.send(()).unwrap();
+    let reply = read.join().unwrap();
+    assert_eq!(reply.as_object().unwrap().len(), 1);
+    assert_eq!(reply["rotated"][0]["name"], "SIDCC");
+    assert_eq!(reply["rotated"][0]["value"], "rotated-fixture");
+    for page in [&*page, &YoutubePage::new(dir.path(), false)] {
+        assert_eq!(view(page, "subscriptions")["total"], 0);
+    }
+}
+
+#[test]
+fn cookies_rotated_by_a_refusal_are_handed_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, permit, _requests) = server(vec![json!({
+        "status": "429 Too Many Requests",
+        "set_cookie": "SIDCC=rotated-fixture; Domain=.youtube.com; Path=/; Secure",
+    })]);
+    let page = page(dir.path(), false, &origin);
+    permit.send(()).unwrap();
+    let reply = ask(
+        &page,
+        json!({"op": "fetch", "feed": "subscriptions", "session": 0, "cookies": account()}),
+    );
+    assert_eq!(reply["error"], BrowseError::RateLimited.user_message());
+    assert_eq!(reply["signed_out"], false);
+    assert_eq!(reply["rotated"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["rotated"][0]["value"], "rotated-fixture");
 }
 
 #[test]

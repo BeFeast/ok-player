@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using OkPlayer.Core;
 using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Tests.YouTube;
@@ -12,6 +13,7 @@ internal sealed class FakeYouTubePage : IYouTubePage
     public readonly ConcurrentQueue<string> Asked = new();
     public readonly ConcurrentDictionary<string, YouTubeFeed> Feeds = new();
     public Func<string, bool, YouTubeReply> OnFetch = (_, _) => new YouTubeReply();
+    public readonly ConcurrentQueue<(string Feed, IReadOnlyList<YouTubeCookie> Account)> Sent = new();
     public Func<YouTubeReply> OnChange = () => new YouTubeReply();
     public YouTubePrefs Saved = Prefs;
     public volatile bool Disposed;
@@ -29,14 +31,21 @@ internal sealed class FakeYouTubePage : IYouTubePage
     public YouTubeFeed View(string feed, string text, int hour, int limit)
     {
         Asked.Enqueue($"view {feed} '{text}' {limit}");
-        var page = Feeds.GetValueOrDefault(feed) ?? Of();
+        var page = Feeds.GetValueOrDefault(feed) ?? Of() with { Loaded = false };
         return page with { Items = [.. page.Items.Take(limit)], Prefs = Saved };
     }
 
-    public YouTubeReply Fetch(string feed, bool more, ulong session)
+    public YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account)
     {
+        Sent.Enqueue((feed, account));
         Asked.Enqueue($"fetch {feed}{(more ? " more" : "")} #{session}");
         return OnFetch(feed, more);
+    }
+
+    public YouTubeReply Forget(ulong session)
+    {
+        Feeds.Clear();
+        return Change($"forget #{session}");
     }
 
     public YouTubeReply SetSession(bool privateSession, ulong session) => Change($"session {privateSession} #{session}");

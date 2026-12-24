@@ -33,6 +33,9 @@ public sealed class YouTubeWatch(Func<IYouTubePage> open)
         Then(() => (_page ??= open()).Progress(url, position, duration, finished));
     }
 
+    /// <summary>The account was signed out or replaced: let go of its lists, which the page read when it opened.</summary>
+    public void AccountReplaced() => Release();
+
     /// <summary>The player closes: wait for what is still being written, but not for long.</summary>
     public void Finish(TimeSpan limit)
     {

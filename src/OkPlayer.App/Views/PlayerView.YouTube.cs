@@ -32,6 +32,7 @@ public sealed partial class PlayerView
             var window = new YouTubeWindow(AppFolder(Environment.SpecialFolder.ApplicationData), _history.Private);
             window.PlayRequested += PlayFromYouTubeWindow;
             window.PlaylistRequested += page => OpenMedia(page);
+            window.QueueRequested += card => window.Notify(AddToQueue(card.Url, card.Title, QueueInsertMode.Append));
             window.Closed += (_, _) => _youTubeWindow = null;
             _youTubeWindow = window;
         }

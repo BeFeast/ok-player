@@ -47,6 +47,17 @@ public sealed class YouTubeWatchTests
     }
 
     [Fact]
+    public void A_page_that_read_the_lists_of_a_former_account_is_let_go()
+    {
+        _watch.Report(null, "a", 10, 100, finished: false);
+        _watch.AccountReplaced();
+        _watch.Report(null, "a", 30, 100, finished: false);
+        _watch.Finish(Limit);
+        Assert.Equal([["progress a 10/100"], ["progress a 30/100"]], _opened.Select(page => page.Asked.ToArray()));
+        Assert.True(_opened[0].Disposed);
+    }
+
+    [Fact]
     public void Without_the_core_nothing_happens()
     {
         var watch = new YouTubeWatch(() => throw new OkpCoreException(OkpCoreFailure.LibraryMissing, "x"));

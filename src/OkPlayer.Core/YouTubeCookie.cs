@@ -56,6 +56,14 @@ public static class YouTubeCookies
         return AccountDomains.Any(account => HostMatches(host, account));
     }
 
+    /// <summary>Whether a request to this address may carry the cookie.</summary>
+    public static bool BelongsTo(YouTubeCookie cookie, string host, string path)
+    {
+        string scope = cookie.Path.Length == 0 ? "/" : cookie.Path;
+        return HostMatches(host, Host(cookie.Domain))
+            && (path == scope || path.StartsWith(scope.EndsWith('/') ? scope : scope + "/", StringComparison.Ordinal));
+    }
+
     private static bool FieldOk(string value) => value.IndexOfAny(new[] { '\t', '\n', '\r' }) < 0;
 
     /// <summary>Whether the cookie may be written to a cookies file at all.</summary>

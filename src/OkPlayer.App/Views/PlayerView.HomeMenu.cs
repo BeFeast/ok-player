@@ -99,11 +99,18 @@ public sealed partial class PlayerView
                 return;
             }
         }
+        ShowToast(AddToQueue(path, title, QueueInsertMode.PlayNext));
+    }
+
+    /// <summary>Put a file or video into the queue of its kind.</summary>
+    /// <returns>What to tell the viewer.</returns>
+    private string AddToQueue(string path, string title, QueueInsertMode mode)
+    {
         ParkedLane? parked = _lanes.Parked;
         bool privateFile = parked is { Queue: null, Withheld: true }; // its folder was still being listed
         Playlist? front = MediaActive && _currentPath is { } current
             ? _playlist ?? new Playlist(new[] { current }, current, sort: false) { Repeat = _repeat, Shuffle = _shuffle } : null;
-        var insertion = NextInsertion.Insert(_lanes, front, _currentPath, path, title);
+        var insertion = NextInsertion.Insert(_lanes, front, _currentPath, path, title, mode);
         if (insertion.Outcome == NextInsertionOutcome.Queued)
         {
             if (IsYouTube(path))
@@ -122,7 +129,7 @@ public sealed partial class PlayerView
                 RebuildUpNext();
             }
         }
-        ShowToast(insertion.Message);
+        return insertion.Message;
     }
 
     /// <summary>An online video that was alone in its queue gets company. Up Next, which was hidden, has no name for it

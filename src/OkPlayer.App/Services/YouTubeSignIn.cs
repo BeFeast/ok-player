@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading.Tasks;
 using OkPlayer.Core;
+using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.App.Services;
 
@@ -10,11 +11,25 @@ internal static class YouTubeSignIn
 {
     private static YouTubeSignInWindow? _window;
 
+    // Where the YouTube window keeps its lists.
+    private static readonly string Lists =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OkPlayer");
+
     /// <summary>The saved sign-in, in the player's own folder of this Windows user. It asks the session itself
     /// whether it is private, every time the sign-in is touched.</summary>
     public static YouTubeAccount Account { get; } = new(
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OkPlayer"),
-        () => App.History.Private);
+        () => App.History.Private)
+    {
+        ListsFolder = Lists,
+        ForgetFeed = () =>
+        {
+            bool gone = YouTubePage.ForgetSaved(isPrivate => new YouTubePage(Lists, isPrivate));
+            if (!gone)
+                Log.Warn("youtube lists: could not be cleared");
+            return gone;
+        },
+    };
 
     /// <summary>A private session neither makes nor uses a sign-in.</summary>
     public static bool IsPrivate => App.History.Private;

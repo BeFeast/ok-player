@@ -1,3 +1,4 @@
+using OkPlayer.Core;
 using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core.Tests.Ffi;
@@ -93,7 +94,45 @@ public sealed class YouTubePageTests : IDisposable
     {
         using var page = Open(isPrivate: true);
         page.SetSession(privateSession: true, session: 2);
-        Assert.Equal(new YouTubeReply(), page.Fetch("search:secret", more: false, session: 1));
+        Assert.Equal(new YouTubeReply(), page.Fetch("search:secret", more: false, session: 1, []));
+    }
+
+    /// <summary>The core refuses a request it cannot read, so an empty answer also says that it knew the cookies.</summary>
+    [Fact]
+    public void The_core_reads_the_cookies_of_a_request()
+    {
+        using var page = Open();
+        page.SetSession(privateSession: false, session: 2);
+        YouTubeCookie[] account =
+        [
+            new("SAPISID", "fixture", ".youtube.com", "/", Secure: true, HttpOnly: false, Expires: 4_102_444_800),
+            new("LOGIN_INFO", "fixture", ".youtube.com", "/", Secure: true, HttpOnly: true, Expires: null),
+        ];
+        Assert.Equal(new YouTubeReply(), page.Fetch("subscriptions", more: false, session: 1, account));
+    }
+
+    [Fact]
+    public void Without_an_account_the_subscriptions_say_so()
+    {
+        using var page = Open();
+        var reply = page.Fetch("subscriptions", more: false, session: 0, []);
+        Assert.True(reply.SignedOut);
+        Assert.NotNull(reply.Error);
+    }
+
+    [Fact]
+    public void Forgetting_removes_the_saved_lists_also_when_no_page_is_open()
+    {
+        string file = Path.Combine(_profile, "youtube-feed-cache.json");
+        File.WriteAllText(file, "{\"left\": \"of the account before\"}");
+        Assert.True(YouTubePage.ForgetSaved(isPrivate => Open(isPrivate)));
+        Assert.DoesNotContain("of the account before", File.ReadAllText(file));
+
+        File.WriteAllText(file, "{\"left\": \"of the account before\"}");
+        using var page = Open();
+        Assert.Null(page.Forget(1).Error);
+        Assert.DoesNotContain("of the account before", File.ReadAllText(file));
+        Assert.Equal(new YouTubeReply(), page.Fetch("search:late", more: false, session: 0, []));
     }
 
     [Fact]
@@ -102,7 +141,7 @@ public sealed class YouTubePageTests : IDisposable
         using var page = Open();
         Assert.NotNull(page.Mark("unknownvid1", YouTubeMark.Later).Error);
         Assert.NotNull(page.Channel("not a channel", YouTubeChannelAction.Pin).Error);
-        Assert.NotNull(page.Fetch("watch_later", more: false, session: 0).Error);
+        Assert.NotNull(page.Fetch("watch_later", more: false, session: 0, []).Error);
         Assert.Throws<OkpCoreException>(() => View(page, "no such feed"));
         Assert.Throws<ArgumentException>("query", () => page.ToggleTopic("\ud800"));
         Assert.Throws<ArgumentException>("directory", () => new YouTubePage("relative", false));

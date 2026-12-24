@@ -130,6 +130,38 @@ public sealed class NextInsertionTests
     }
 
     [Fact]
+    public void Added_to_Up_Next_a_video_goes_to_the_end()
+    {
+        Playlist films = Films();
+        var insertion = NextInsertion.Insert(new MediaLanes(), films, Film, Online, "New", QueueInsertMode.Append);
+        Assert.Equal(new NextInsertion(NextInsertionOutcome.Queued, false, "\u201CNew\u201D was added to Up Next."), insertion);
+        Assert.Equal([Film, Later, Online], films.Items);
+        Assert.Equal((Film, Later), (films.Current, films.PeekNext));
+
+        insertion = NextInsertion.Insert(MusicInFront(films), Songs(), Song, New, "Next", QueueInsertMode.Append);
+        Assert.Equal((true, "\u201CNext\u201D was added to Up Next of the video that waits."), (insertion.Waits, insertion.Message));
+        Assert.Equal([Film, Later, Online, New], films.Items);
+        Assert.Equal(NextInsertionOutcome.NoQueue,
+            NextInsertion.Insert(new MediaLanes(), null, null, Online, "New", QueueInsertMode.Append).Outcome);
+    }
+
+    [Fact]
+    public void Added_twice_a_video_stays_where_it_is()
+    {
+        Playlist films = new([Film, Online, Later], Film, sort: false);
+        var insertion = NextInsertion.Insert(new MediaLanes(), films, Film, Online, "New", QueueInsertMode.Append);
+        Assert.Equal(new NextInsertion(NextInsertionOutcome.Listed, false, "\u201CNew\u201D is in Up Next already."), insertion);
+        Assert.Equal([Film, Online, Later], films.Items);
+        Assert.Equal(NextInsertionOutcome.Current,
+            NextInsertion.Insert(new MediaLanes(), films, Film, Film, "A", QueueInsertMode.Append).Outcome);
+
+        // The list of a folder can lack what plays. A video that is refused changes nothing in it.
+        var folder = new Playlist([Film, Later], "/films/clip.m2v");
+        NextInsertion.Insert(new MediaLanes(), folder, "/films/clip.m2v", Later, "B", QueueInsertMode.Append);
+        Assert.Equal([Film, Later], folder.Items);
+    }
+
+    [Fact]
     public void With_nothing_open_nothing_starts()
     {
         Assert.Equal(NextInsertionOutcome.NoQueue, NextInsertion.Insert(new MediaLanes(), null, null, New, "New").Outcome);

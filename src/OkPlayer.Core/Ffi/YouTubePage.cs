@@ -50,15 +50,20 @@ public sealed record YouTubeFeedLink(string Section, string Id, string Title, in
 /// <param name="Writable">Marks can be changed.</param>
 /// <param name="HasMore">YouTube has another page.</param>
 /// <param name="Loaded">The list was read from YouTube at some time.</param>
+/// <param name="ChannelsFresh">The channels the account subscribes to were read not long ago.</param>
 public sealed record YouTubeFeed(
     string Title, IReadOnlyList<YouTubeCard> Items, IReadOnlyList<YouTubeCard> Live, int Total,
     IReadOnlyList<YouTubeFeedLink> Navigation, YouTubePrefs Prefs, bool Private, bool Damaged, bool Writable,
-    bool CanUndo, bool HasMore, bool Loaded, bool SavedTopic);
+    bool CanUndo, bool HasMore, bool Loaded, bool SavedTopic, bool ChannelsFresh = false);
 
 /// <param name="Error">Why it failed, for the viewer.</param>
 /// <param name="Toast">What was done, for the viewer.</param>
 /// <param name="Changed">What was watched makes a difference to the lists.</param>
-public sealed record YouTubeReply(string? Error = null, string? Toast = null, bool Changed = false);
+/// <param name="SignedOut">YouTube did not accept the account, or it is none for a list of subscriptions.</param>
+/// <param name="Rotated">Cookies of the account that YouTube replaced. They belong into its store.</param>
+public sealed record YouTubeReply(
+    string? Error = null, string? Toast = null, bool Changed = false, bool SignedOut = false,
+    IReadOnlyList<YouTubeCookie>? Rotated = null);
 
 /// <summary>The core's YouTube page. Every call may wait for the disk, and <see cref="Fetch"/> for the network.</summary>
 public interface IYouTubePage : IDisposable
@@ -70,10 +75,18 @@ public interface IYouTubePage : IDisposable
     /// <param name="hour">The local hour, 0 to 23.</param>
     YouTubeFeed View(string feed, string text, int hour, int limit);
 
-    /// <summary>Read a channel or a search from YouTube, without an account.</summary>
+    /// <summary>Read a channel, a search or, with an account, <c>subscriptions</c> or their <c>channels</c> from
+    /// YouTube.</summary>
     /// <param name="more">The next page of it.</param>
     /// <param name="session">The number of <see cref="SetSession"/>. The core drops a request of an earlier one.</param>
-    YouTubeReply Fetch(string feed, bool more, ulong session);
+    /// <param name="account">The cookies of the sign-in for this one request, or none. The core sends those of
+    /// youtube.com to www.youtube.com only, keeps none, and uses none for a search or in a private session.</param>
+    YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account);
+
+    /// <summary>The account was signed out or replaced: drop every list, here and on the disk, and what is still being
+    /// read. The marks of the viewer stay.</summary>
+    /// <param name="session">The number from now on, as for <see cref="SetSession"/>.</param>
+    YouTubeReply Forget(ulong session);
 
     /// <summary>Enter or leave a private session.</summary>
     YouTubeReply SetSession(bool privateSession, ulong session);
@@ -125,7 +138,39 @@ public sealed class YouTubePage : IYouTubePage
         return CoreJson.Decode(reply, YouTubeJson.Default.YouTubeFeed);
     }
 
-    public YouTubeReply Fetch(string feed, bool more, ulong session) => Send(new FetchRequest(feed, more, session), nameof(feed));
+    public YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account) =>
+        Send(new FetchRequest(feed, more, session, account), nameof(feed));
+
+    public YouTubeReply Forget(ulong session) => Send(new ForgetRequest(session), nameof(session));
+
+    /// <summary><see cref="IYouTubePage.Forget"/>, again for a while when the file is held, as by a virus scanner. Not
+    /// for the UI thread.</summary>
+    internal static YouTubeReply Forget(IYouTubePage page, ulong session)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            var reply = page.Forget(session);
+            if (reply.Error is null || attempt == 10)
+                return reply;
+            Thread.Sleep(30);
+        }
+    }
+
+    /// <summary>Drop the lists saved in a directory, for when no page of it is open.</summary>
+    /// <param name="open">Opens the page; the argument says whether the session is private.</param>
+    /// <returns>False when they may still be there.</returns>
+    public static bool ForgetSaved(Func<bool, IYouTubePage> open)
+    {
+        try
+        {
+            using var page = open(true); // which reads no list first
+            return Forget(page, 0).Error is null;
+        }
+        catch (Exception e) when (e is OkpCoreException or ArgumentException)
+        {
+            return false;
+        }
+    }
 
     public YouTubeReply SetSession(bool privateSession, ulong session) =>
         Send(new SessionRequest(privateSession, session), nameof(session));
@@ -169,6 +214,7 @@ public sealed class YouTubePage : IYouTubePage
 [JsonDerivedType(typeof(SessionRequest), "session")]
 [JsonDerivedType(typeof(ViewRequest), "view")]
 [JsonDerivedType(typeof(FetchRequest), "fetch")]
+[JsonDerivedType(typeof(ForgetRequest), "forget")]
 [JsonDerivedType(typeof(PrefsRequest), "prefs")]
 [JsonDerivedType(typeof(TriageRequest), "triage")]
 [JsonDerivedType(typeof(ChannelRequest), "channel")]
@@ -182,7 +228,9 @@ internal sealed record SessionRequest(bool Private, ulong Session) : YouTubeRequ
 
 internal sealed record ViewRequest(string Feed, string Text, int Hour, int Limit) : YouTubeRequest;
 
-internal sealed record FetchRequest(string Feed, bool More, ulong Session) : YouTubeRequest;
+internal sealed record FetchRequest(string Feed, bool More, ulong Session, IReadOnlyList<YouTubeCookie> Cookies) : YouTubeRequest;
+
+internal sealed record ForgetRequest(ulong Session) : YouTubeRequest;
 
 internal sealed record PrefsRequest(YouTubePrefs Prefs) : YouTubeRequest;
 

@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -475,6 +475,41 @@ fn problem(text: &str) -> Value {
     json!({ "error": text })
 }
 
+/// The reply to a fetch whose session ended meanwhile. It shows nothing. Cookies
+/// YouTube rotated on the way are still handed back: closing a page ends its
+/// session and not the sign-in, and only the shell knows whether that is still
+/// the one it lent.
+fn outdated(rotated: &[WebCookie]) -> Value {
+    if rotated.is_empty() {
+        json!({})
+    } else {
+        json!({ "rotated": rotated })
+    }
+}
+
+fn read(
+    client: &YoutubeBrowseClient,
+    key: &Option<FeedKey>,
+    name: &str,
+    token: Option<&str>,
+    private: bool,
+    cookies: &[WebCookie],
+) -> Result<BrowsePage, BrowseError> {
+    let identity = if private {
+        BrowseIdentity::PrivateSession
+    } else if cookies.is_empty() {
+        BrowseIdentity::SignedOut
+    } else {
+        BrowseIdentity::Account(cookies)
+    };
+    match key {
+        None => client.fetch_channels(identity, token),
+        Some(FeedKey::Subscriptions) => client.fetch_subscriptions(identity, token),
+        Some(FeedKey::Search(query)) => client.search_youtube(identity, query, token),
+        Some(FeedKey::Channel(id)) => client.fetch_channel_videos(identity, id, token, Some(name)),
+    }
+}
+
 const NOT_SAVED: &str = "Could not save YouTube changes";
 const NOT_VALID: &str = "That YouTube request is not valid.";
 
@@ -711,27 +746,27 @@ impl YoutubePage {
         {
             cookies.clear();
         }
-        let mut rotated = Vec::new();
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let client = self.client.clone().collecting_rotated(collected.clone());
+        let mut rotated: Vec<WebCookie> = Vec::new();
         let mut token = token;
         let mut signed = false;
         let mut error = None;
         for page_number in 0..MAX_CHANNEL_PAGES {
             let first = page_number == 0 && !more;
-            let page = match self.read(&key, &name, token.as_deref(), private, &cookies) {
+            let reply = read(&client, &key, &name, token.as_deref(), private, &cookies);
+            rotated.append(&mut collected.lock().unwrap_or_else(PoisonError::into_inner));
+            let page = match reply {
                 Ok(page) => page,
                 Err(failure) => {
-                    if let BrowseError::SessionExpired { rotated_cookies } = &failure {
-                        rotated.extend(rotated_cookies.iter().cloned());
-                    }
                     error = Some(failure);
                     break;
                 }
             };
             signed |= page.signed;
             apply_cookie_updates(&mut cookies, &page.rotated_cookies, unix_now() as u64);
-            rotated.extend(page.rotated_cookies.iter().cloned());
             if !self.keep(epoch, key.as_ref(), &page, first) {
-                return json!({});
+                return outdated(&rotated);
             }
             token = page.continuation;
             if key.is_some() || token.is_none() {
@@ -739,7 +774,7 @@ impl YoutubePage {
             }
         }
         if self.model().epoch != epoch {
-            return json!({});
+            return outdated(&rotated);
         }
         json!({
             "signed": signed,
@@ -750,32 +785,6 @@ impl YoutubePage {
             ),
             "error": error.map(|error| error.user_message()),
         })
-    }
-
-    fn read(
-        &self,
-        key: &Option<FeedKey>,
-        name: &str,
-        token: Option<&str>,
-        private: bool,
-        cookies: &[WebCookie],
-    ) -> Result<BrowsePage, BrowseError> {
-        let identity = if private {
-            BrowseIdentity::PrivateSession
-        } else if cookies.is_empty() {
-            BrowseIdentity::SignedOut
-        } else {
-            BrowseIdentity::Account(cookies)
-        };
-        match key {
-            None => self.client.fetch_channels(identity, token),
-            Some(FeedKey::Subscriptions) => self.client.fetch_subscriptions(identity, token),
-            Some(FeedKey::Search(query)) => self.client.search_youtube(identity, query, token),
-            Some(FeedKey::Channel(id)) => {
-                self.client
-                    .fetch_channel_videos(identity, id, token, Some(name))
-            }
-        }
     }
 
     /// Store a reply. `false` when the session changed while it was read.
