@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{ResolveControl, UrlResolveError, diagnose_resolve_error, run_yt_dlp};
+use super::{ResolveControl, UrlResolveError, diagnose_resolve_error};
 use crate::playback_failure::PlaybackFailureDiagnostic;
 use crate::{media_download, youtube_access};
 
@@ -19,6 +19,8 @@ pub struct PlaylistPage(String);
 
 #[derive(Debug)]
 pub struct FlatPlaylist {
+    /// What the author calls the playlist.
+    pub title: Option<String>,
     pub entries: Vec<FlatEntry>,
     pub truncated: bool,
 }
@@ -85,9 +87,45 @@ impl PlaylistPage {
             &self.0,
         ]
         .map(str::to_owned);
-        let raw = run_yt_dlp(executable, &args, timeout, control, MAX_METADATA_BYTES)?;
+        let raw = run(executable, &args, timeout, control)?;
         parse_entries(&raw)
     }
+}
+
+#[cfg(not(windows))]
+fn run(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    control: &ResolveControl,
+) -> Result<String, UrlResolveError> {
+    super::run_yt_dlp(executable, args, timeout, control, MAX_METADATA_BYTES)
+}
+
+/// The single-file `yt-dlp.exe` unpacks itself into the temporary folder and cleans up
+/// only when it ends by itself. With a folder of its own, a stopped run leaves nothing.
+#[cfg(windows)]
+fn run(
+    executable: &Path,
+    args: &[String],
+    timeout: Duration,
+    control: &ResolveControl,
+) -> Result<String, UrlResolveError> {
+    let temp = tempfile::tempdir().map_err(|error| UrlResolveError::Failed {
+        detail: format!("yt-dlp could not be started: {error}"),
+    })?;
+    let folder = temp.path().as_os_str();
+    let env = [("TEMP", folder), ("TMP", folder)];
+    let result =
+        super::run_yt_dlp_with_env(executable, args, timeout, control, MAX_METADATA_BYTES, &env);
+    // Windows keeps the files of a stopped process until it is really gone.
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(temp.path()).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    result
 }
 
 /// Avoid copying raw extractor errors (potentially including private URLs)
@@ -141,6 +179,10 @@ fn parse_entries(raw: &str) -> Result<FlatPlaylist, UrlResolveError> {
         });
     }
     Ok(FlatPlaylist {
+        title: root
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(display_title),
         entries,
         truncated: items.len() > MAX_ENTRIES
             || root
@@ -192,10 +234,14 @@ fn flat_entry(entry: &Value) -> Option<FlatEntry> {
     }
     Some(FlatEntry {
         url,
-        title: title
-            .filter(|title| !title.is_empty() && !title.chars().any(char::is_control))
-            .map(|title| title.chars().take(512).collect()),
+        title: title.and_then(display_title),
     })
+}
+
+fn display_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    (!title.is_empty() && !title.chars().any(char::is_control))
+        .then(|| title.chars().take(512).collect())
 }
 
 #[cfg(test)]
@@ -264,6 +310,21 @@ mod tests {
             "https://www.youtube.com/watch?v=fixture0002"
         );
         assert_eq!(list.entries[2].url, list.entries[0].url);
+    }
+
+    #[test]
+    fn the_playlist_keeps_its_own_title_when_it_can_be_shown() {
+        let title = |title: Value| {
+            let raw = json!({"title": title, "entries": [{"id":"fixture0001"}]});
+            parse_entries(&raw.to_string()).unwrap().title
+        };
+        assert_eq!(
+            title(json!(" Evening Transit ")),
+            Some("Evening Transit".to_owned())
+        );
+        for unusable in [json!(null), json!(""), json!("two\nlines"), json!(7)] {
+            assert_eq!(title(unusable), None);
+        }
     }
 
     #[test]

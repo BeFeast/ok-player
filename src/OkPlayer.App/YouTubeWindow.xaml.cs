@@ -60,6 +60,9 @@ public sealed partial class YouTubeWindow : Window
     /// <summary>The viewer picked a video.</summary>
     public event Action<YouTubeCard>? PlayRequested;
 
+    /// <summary>The viewer entered the address of a playlist. It opens in the player.</summary>
+    public event Action<string>? PlaylistRequested;
+
     /// <summary>The lists it shows, for the player to say what was watched.</summary>
     internal YouTubeBrowser Browser => _browser;
 
@@ -312,6 +315,12 @@ public sealed partial class YouTubeWindow : Window
 
     private async Task SearchAsync()
     {
+        if (YouTubePlaylistOpener.PageOf(SearchBox.Text) is { } playlist)
+        {
+            PlaylistRequested?.Invoke(playlist);
+            ShowToast("Opening the playlist in the player");
+            return;
+        }
         _ = _browser.FilterAsync(SearchBox.Text); // the last letter may not have been reported yet
         await _browser.SearchAsync();
     }
