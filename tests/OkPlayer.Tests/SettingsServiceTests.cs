@@ -36,43 +36,24 @@ public class SettingsServiceTests : IDisposable
     }
 
     [Fact]
-    public void Save_ThenReload_PersistsChangedValues()
+    public void Save_ThenReload_PersistsEverySetting()
     {
         var a = New();
-        a.Current.Theme = "Light";
-        a.Current.DefaultVolume = 75;
-        a.Current.SubtitleScale = 1.4;
-        a.Current.AudioNormalization = true;
-        a.Current.AudioDevice = "wasapi/{headphones}";
-        a.Current.HistoryRetentionDays = 30;
-        a.Current.Keybindings = "play-pause=P\nplay-pause=Space";
-        a.Current.Brightness = 18;
-        a.Current.Contrast = -12;
-        a.Current.Saturation = 24;
-        a.Current.Gamma = -6;
-        a.Save();
+        var settings = typeof(AppSettings).GetProperties()
+            .Where(p => p.Name != nameof(AppSettings.SchemaVersion)).ToList();
+        foreach (var setting in settings) // something else than its default
+            setting.SetValue(a.Current, setting.GetValue(a.Current) switch
+            {
+                bool on => !on,
+                int number => number + 7,
+                double number => number + 0.5,
+                _ => $"play-pause=P\nof={setting.Name}",
+            });
+        Assert.True(a.Save());
 
         var reloaded = New().Current; // a fresh service reads the same file
-        Assert.Equal("Light", reloaded.Theme);
-        Assert.Equal(75, reloaded.DefaultVolume);
-        Assert.Equal(1.4, reloaded.SubtitleScale);
-        Assert.True(reloaded.AudioNormalization);
-        Assert.Equal("wasapi/{headphones}", reloaded.AudioDevice);
-        Assert.Equal(30, reloaded.HistoryRetentionDays);
-        Assert.Equal("play-pause=P\nplay-pause=Space", reloaded.Keybindings);
-        Assert.Equal(18.0, reloaded.Brightness);
-        Assert.Equal(-12.0, reloaded.Contrast);
-        Assert.Equal(24.0, reloaded.Saturation);
-        Assert.Equal(-6.0, reloaded.Gamma);
-    }
-
-    [Fact]
-    public void Save_ThenReload_PersistsAccentSource()
-    {
-        var a = New();
-        a.Current.AccentSource = "System";
-        a.Save();
-        Assert.Equal("System", New().Current.AccentSource); // must survive a restart, not revert to teal
+        Assert.All(settings, setting =>
+            Assert.Equal((setting.Name, setting.GetValue(a.Current)), (setting.Name, setting.GetValue(reloaded))));
     }
 
     // Regression: %APPDATA% files take brief exclusive locks from Defender / the Search indexer. The save
@@ -88,7 +69,8 @@ public class SettingsServiceTests : IDisposable
 
         a.Current.DefaultVolume = 42;          // a change we expect to survive despite the lock
         var locker = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None);
-        Task release = BriefLock.Release(locker, 60); // free it within the retry budget
+        // Free it within the retry budget.
+        Task release = BriefLock.Release(locker, 60, OkPlayer.Core.ViewerFile.Staged(_path));
         a.Save();                              // retries until the lock clears instead of giving up
         release.Wait();
 
