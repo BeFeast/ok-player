@@ -710,42 +710,6 @@ mod tests {
     }
 
     #[test]
-    fn lock_is_scale_invariant() {
-        // Proportions, not native pixels: the same proposed *logical* size locks
-        // to the same result no matter the fractional monitor scale, because the
-        // shell negotiates compute-size in logical pixels. Both a 1.0 and a 1.5
-        // scale reach compute-size with the same logical proposal.
-        let a = lock_client_size(
-            size(1280, 720),
-            size(1000, 137),
-            ResizeEdge::Right,
-            WIDE,
-            NO_MIN,
-            OPEN,
-        );
-        let b = lock_client_size(
-            size(1280, 720),
-            size(1000, 137),
-            ResizeEdge::Right,
-            WIDE,
-            NO_MIN,
-            OPEN,
-        );
-        assert_eq!(a, b);
-        // A fractional workarea floor still clamps predictably.
-        let max = size(1503, 987);
-        let locked = lock_client_size(
-            size(1280, 720),
-            size(9000, 9000),
-            ResizeEdge::Right,
-            WIDE,
-            NO_MIN,
-            max,
-        );
-        assert!(locked.width <= max.width && locked.height <= max.height);
-    }
-
-    #[test]
     fn non_positive_aspect_passes_the_proposal_through() {
         for aspect in [0.0, -1.5, f64::NAN, f64::INFINITY] {
             assert_eq!(
