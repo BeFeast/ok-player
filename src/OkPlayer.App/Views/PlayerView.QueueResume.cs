@@ -92,6 +92,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Position = waiting.Position,
         Paused = true,
         AwaitingPlay = true,
+        NotOpened = true,
         Repeat = _repeat,
         Shuffle = _shuffle,
         Title = DisplayNameFor(waiting.Row),
@@ -128,7 +129,9 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         return true;
     }
 
-    private void OnWaitingRetryClick(object sender, RoutedEventArgs e)
+    private void OnWaitingRetryClick(object sender, RoutedEventArgs e) => RetryWaiting();
+
+    private void RetryWaiting()
     {
         if (_queueReturn.Front is not { } waiting)
             return;
@@ -157,11 +160,18 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             PlayJellyfin(playback, keepPage);
             return _currentPath == playback.Stream && MediaActive;
         }
+        bool stay = keepPage && _navigation.HistoryOpen; // somebody reads there, or types
+        if (stay)
+            _navigation.ShowHistory(active: true);
         Vm.Pause(); // before the file is there, so that it never starts
         _awaitingPlay = false; // OpenMedia would end that pause
-        OpenMedia(playback.Stream, fromStart: true);
+        _keepPage = stay;
+        try { OpenMedia(playback.Stream, fromStart: true); }
+        finally { _keepPage = false; }
         if (_currentPath != playback.Stream || !MediaActive)
         {
+            if (stay)
+                _navigation.Closed();
             Vm.Play(); // it did not open, and the viewer has been told
             return false;
         }
@@ -169,6 +179,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _awaitingPlay = true;
         if (playback.Start > 0)
             _resume.Exact = playback.Start;
+        _jellyfin?.Watch(playback); // from the first Play
         return true;
     }
 
@@ -218,7 +229,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
                 position = _resume.Exact;
             else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
-            FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance);
+            FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance,
+                _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null);
             _queueResume.Quit(
                 waiting ?? new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active),
                 _history.Private, App.Settings.Current.ResumePlayback, QueueSaveLimit);

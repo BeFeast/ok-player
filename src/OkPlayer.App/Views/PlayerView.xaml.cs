@@ -1679,7 +1679,7 @@ public sealed partial class PlayerView : UserControl
         _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
-        if (!_queueReturn.Unplayed(_lanes.Parked?.Source)) // nothing of that one was played
+        if (!_queueReturn.Unplayed(_lanes.Parked)) // nothing of that one was played
             _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
@@ -2657,8 +2657,7 @@ public sealed partial class PlayerView : UserControl
         (int? Subtitle, int? Audio) tracks = default)
     {
         if (_viewUnloaded) return;
-        // Whatever is opened wins over a queue that is still coming back.
-        _queueReturn.Leave(parks: _returning is not null || (lane is { } chosen && chosen != _lanes.Active));
+        _queueReturn.Choosing(); // whatever is opened wins over a queue that is still coming back
         var linkKind = OkPlayer.Core.YouTubeLink.Classify(pathOrUrl, out var youTube);
         if (linkKind == OkPlayer.Core.YouTubeLinkKind.Refused)
         {
@@ -2691,6 +2690,7 @@ public sealed partial class PlayerView : UserControl
                 Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
+            _queueReturn.Leave(parks: _returning is not null || (lane is { } chosen && chosen != _lanes.Active));
             EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
@@ -3291,7 +3291,7 @@ public sealed partial class PlayerView : UserControl
             _reachedEnd = true;
             SaveProgress(); // latch Finished now — before any auto-advance swaps the current file out
         }
-        if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceTarget is string next)
+        if (atRealEof && _autoAdvance && _playlist?.AutoAdvanceOver(_queueReturn.Unplayed) is string next)
         {
             if (OkPlayer.Core.HomeLead.IsSameMedia(next, _currentPath))
             {
