@@ -76,9 +76,24 @@ internal static class JellyfinRequests
     public static string RetainViewing(int days) =>
         new JsonObject { ["action"] = "retainviewing", ["days"] = days }.ToJsonString();
 
-    public static string Children(string root, string parent, long offset) => new JsonObject
+    /// <param name="music">Of a Music library: its albums, or all songs of one of them by disc and number. The core
+    /// allows it nowhere else.</param>
+    public static string Children(string root, string parent, long offset, bool music = false)
     {
-        ["action"] = "children", ["root"] = root, ["parent"] = parent, ["offset"] = offset,
+        var request = new JsonObject
+        {
+            ["action"] = "children", ["root"] = root, ["parent"] = parent, ["offset"] = offset,
+        };
+        if (music)
+            request["music"] = true;
+        return request.ToJsonString();
+    }
+
+    /// <summary>Locations for songs of a folder the core has listed to its end.</summary>
+    public static string QueueMusic(string root, string parent, IEnumerable<string> ids) => new JsonObject
+    {
+        ["action"] = "queuemusic", ["root"] = root, ["parent"] = parent,
+        ["ids"] = new JsonArray([.. ids.Select(id => (JsonNode)id)]),
     }.ToJsonString();
 
     public static string Search(string query) => new JsonObject
@@ -112,11 +127,20 @@ public sealed record JellyfinVideo(
     long? Episode = null, string? Overview = null, double Duration = 0, double Position = 0, double Progress = 0,
     bool Artwork = false, bool Played = false, string? Edition = null);
 
-/// <summary>A row of a library: a folder, a video, or something this app cannot open yet, such as a song.</summary>
+/// <summary>A row of a library: a folder, a video, a song, or something this app cannot open, such as a photo.</summary>
+/// <param name="Artists">Of a song or an album.</param>
+/// <param name="Year">Of a song or an album.</param>
+/// <param name="Duration">Of a song, in seconds.</param>
 public sealed record JellyfinEntry(
     string Id, string Title, string Kind, bool Folder = false, string? Collection = null, bool Artwork = false,
-    JellyfinVideo? Video = null)
+    JellyfinVideo? Video = null, IReadOnlyList<string>? Artists = null, long? Year = null, double? Duration = null)
 {
+    /// <summary>It plays in the music queue.</summary>
+    public bool IsSong => !Folder && Video is null && Kind is "Audio" or "AudioBook";
+
+    /// <summary>A Music library, which is shown as its albums.</summary>
+    internal bool IsMusicLibrary => string.Equals(Collection, "music", StringComparison.OrdinalIgnoreCase);
+
     internal static JellyfinEntry Of(JellyfinVideo video) =>
         new(video.Id, video.Title, video.Kind, Artwork: video.Artwork, Video: video);
 }
@@ -151,6 +175,11 @@ internal sealed record JellyfinConsentReply(bool Sync = false, bool RevokePendin
 
 /// <param name="NextOffset">Where the next page starts, or null after the last one.</param>
 internal sealed record JellyfinChildrenReply(IReadOnlyList<JellyfinEntry> Entries, long? NextOffset = null);
+
+internal sealed record JellyfinStreamsReply(IReadOnlyList<string> Streams)
+{
+    public override string ToString() => nameof(JellyfinStreamsReply);
+}
 
 internal sealed record JellyfinImagesReply(IReadOnlyDictionary<string, byte[]> Images);
 
@@ -189,6 +218,7 @@ public sealed record JellyfinSavedSession(string Server, string Credential)
 [JsonSerializable(typeof(JellyfinLibrariesReply))]
 [JsonSerializable(typeof(JellyfinItemsReply))]
 [JsonSerializable(typeof(JellyfinChildrenReply))]
+[JsonSerializable(typeof(JellyfinStreamsReply))]
 [JsonSerializable(typeof(JellyfinImagesReply))]
 [JsonSerializable(typeof(JellyfinCredentialReply))]
 [JsonSerializable(typeof(JellyfinPlayReply))]

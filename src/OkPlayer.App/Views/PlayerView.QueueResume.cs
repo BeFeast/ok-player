@@ -212,7 +212,9 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             // The place to start from holds until the file is there to be moved to it. libmpv can report a place a
             // little past the end.
             double? position = null;
-            if (_resume.Exact is > 0)
+            if (_history.KeptPlace is { } kept)
+                position = kept; // what comes back starts from the place in the queue, not the one in History
+            else if (_resume.Exact is > 0)
                 position = _resume.Exact;
             else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;

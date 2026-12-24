@@ -315,6 +315,62 @@ public sealed class HistoryMissingTests : IDisposable
         Assert.Equal(310, h.Get(moved)!.Position);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Relocate_OntoTheOpenFile_IsNotTakenForWhatComesBackAfterIt(bool same)
+    {
+        var h = New();
+        string moved = Media("film.mkv");
+        h.Record(Old, 300, 600);
+        h.Opened(moved, byViewer: true);
+        await h.RelocateAsync(Old, moved);
+        h.Opened(same ? moved : Media("other.mkv"), byViewer: true, again: true);
+        Assert.Equal(same, h.TakeFoundPlace());
+    }
+
+    [Fact]
+    public async Task Relocate_OntoTheOpenFile_WithResumeOff_KeepsThePlaceUntilTheViewerHasComeThatFar()
+    {
+        var h = New();
+        string moved = Media("film.mkv");
+        h.Record(Old, 300, 600);
+        h.Opened(moved, byViewer: true);
+        h.Record(moved, 20, 600);
+        await h.RelocateAsync(Old, moved);
+        bool found = h.TakeFoundPlace();
+        if (ResumePlace.StaysInHistory(h.Get(moved)!.Position, 20, found, resume: false))
+            h.KeepPlace();
+
+        h.Record(moved, 30, 600, subtitleId: 2);
+        Assert.Equal((300, 2), (h.Get(moved)!.Position, h.Get(moved)!.SubtitleId));
+        h.Opened(moved, byViewer: true, again: true); // back from Home to the video
+        h.Record(moved, 40, 600);
+        Assert.Equal(300, New().Get(moved)!.Position);
+
+        h.Record(moved, 310, 600);
+        h.Record(moved, 200, 600); // from here on it goes with the viewer, also back
+        Assert.Equal(200, h.Get(moved)!.Position);
+    }
+
+    [Theory]
+    [InlineData(true)]  // played to its end
+    [InlineData(false)] // opened once more
+    public async Task Relocate_OntoTheOpenFile_WithResumeOff_DoesNotKeepThePlaceForever(bool finished)
+    {
+        var h = New();
+        string moved = Media("film.mkv");
+        h.Record(Old, 300, 600);
+        h.Opened(moved, byViewer: true);
+        await h.RelocateAsync(Old, moved);
+        h.TakeFoundPlace();
+        h.KeepPlace();
+        if (!finished)
+            h.Opened(moved, byViewer: true);
+        h.Record(moved, 0, 600, finished);
+        Assert.Equal((0, finished), (h.Get(moved)!.Position, h.Get(moved)!.Finished));
+    }
+
     [Fact]
     public async Task Relocate_OntoAFileThatIsNotOpen_LeavesThePlayerAlone()
     {

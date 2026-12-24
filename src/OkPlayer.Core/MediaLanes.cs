@@ -17,6 +17,11 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
 
     public Playlist? Queue => queue;
 
+    /// <summary>The queue, or one of the file alone when its folder was not listed: something is about to be added to
+    /// it.</summary>
+    internal Playlist MakeQueue() =>
+        queue ??= new Playlist(new[] { path }, path, sort: false) { Repeat = Repeat, Shuffle = Shuffle };
+
     /// <summary>What to open. The queue knows better: a Jellyfin title gets a new location there.</summary>
     public string Source => queue?.Current ?? path;
 

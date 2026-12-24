@@ -1,0 +1,260 @@
+using OkPlayer.Core.Jellyfin;
+using OkPlayer.Core.Playlists;
+using static OkPlayer.Tests.Jellyfin.FakeJellyfin;
+
+namespace OkPlayer.Tests.Jellyfin;
+
+/// <summary>The films started on the server, on Home: when they are asked for, and that nothing moves when they
+/// come.</summary>
+public sealed class JellyfinShelfTests : IDisposable
+{
+    private static readonly LocalFilm Local = new("/films/other.mkv", null, 0);
+
+    private readonly JellyfinFixture _app = new();
+    private readonly JellyfinShelf _shelf;
+    private readonly List<(bool Shown, string? Message, int Films)> _drawn = [];
+
+    private FakeJellyfin Core => _app.Core;
+
+    public JellyfinShelfTests()
+    {
+        _app.Store.Saved = new JellyfinSavedSession(Server, Token);
+        _shelf = new JellyfinShelf(_app.Service, () => _app.Store.Saved is not null, () => _app.Private);
+        _shelf.Changed += () => _drawn.Add((_shelf.Shown, _shelf.Message, _shelf.Films.Count));
+        Resume("a", "b");
+    }
+
+    public void Dispose()
+    {
+        _shelf.Dispose();
+        _app.Dispose();
+    }
+
+    private void Resume(params string[] ids) =>
+        Core["resume"] = _ => Items([.. ids.Select(id => Video(id, "Film " + id, position: 600))]);
+
+    private IEnumerable<string> Ids => _shelf.Films.Select(film => film.Id);
+
+    private async Task SettleAsync()
+    {
+        for (Task? last = null; last != _shelf.Background;)
+            await (last = _shelf.Background);
+    }
+
+    private async Task OpenAsync(params LocalFilm[] locals)
+    {
+        _shelf.Close();
+        _shelf.Open(locals);
+        await SettleAsync();
+    }
+
+    [Fact]
+    public async Task Home_does_not_wait_and_the_row_has_its_place_before_the_server_answers()
+    {
+        using var release = new ManualResetEventSlim();
+        Core["restore"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return """{"user":"Ada","hint":"aGludA=="}""";
+        };
+        _shelf.Open([Local]);
+        Assert.True(_shelf.Shown);
+        Assert.Equal(JellyfinShelf.Asking, _shelf.Message);
+
+        release.Set();
+        await SettleAsync();
+        Assert.Equal(["a", "b"], Ids);
+        Assert.Null(_shelf.Message);
+        Assert.All(_drawn, drawn => Assert.True(drawn.Shown));
+    }
+
+    [Fact]
+    public async Task Without_a_sign_in_there_is_no_row_and_no_request()
+    {
+        _app.Store.Saved = null;
+        await OpenAsync();
+        Assert.False(_shelf.Shown);
+        Assert.Empty(Core.Actions);
+        Assert.Equal(0, Core.Opened);
+    }
+
+    [Fact]
+    public async Task A_row_with_nothing_in_it_keeps_its_place_until_home_is_opened_again()
+    {
+        Resume();
+        await OpenAsync();
+        Assert.True(_shelf.Shown);
+        Assert.Equal(JellyfinShelf.Nothing, _shelf.Message);
+
+        Resume("a");
+        await OpenAsync();
+        Assert.False(_shelf.Shown); // the films came after the page was laid out
+        await OpenAsync();
+        Assert.True(_shelf.Shown);
+        Assert.Equal(["a"], Ids);
+    }
+
+    [Fact]
+    public async Task A_server_that_fails_is_named_in_the_row_and_asked_again_the_next_time()
+    {
+        Core["restore"] = _ => Error("Could not reach Jellyfin.");
+        await OpenAsync();
+        Assert.True(_shelf.Shown);
+        Assert.StartsWith("Could not reach Jellyfin.", _shelf.Message);
+
+        Core["restore"] = _ => """{"user":"Ada"}""";
+        await OpenAsync();
+        Assert.Equal(["a", "b"], Ids);
+
+        Core["resume"] = _ => Error("Could not reach Jellyfin.");
+        await OpenAsync();
+        Assert.Equal(["a", "b"], Ids); // better than none
+    }
+
+    [Fact]
+    public async Task Cards_stay_where_they_are_while_home_is_in_front()
+    {
+        await OpenAsync();
+        Core["resume"] = _ => Items(Video("c", "New"), Video("b", "Film b", position: 900));
+        await OpenAsync();
+        Assert.Equal(["a", "b", "c"], Ids);
+        Assert.Equal(900, _shelf.Films[1].Position);
+        await OpenAsync();
+        Assert.Equal(["c", "b"], Ids); // now in the order of the server
+    }
+
+    [Fact]
+    public async Task The_places_kept_on_this_computer_count()
+    {
+        Core["visibility"] = _ => """{"viewing":true,"writable":true,"libraries":[]}""";
+        Core["history"] = _ => Home([Video("b", "Film b", position: 1800)], []);
+        await OpenAsync();
+        Assert.Equal(1800, Assert.Single(_shelf.Films).Position);
+
+        Core["history"] = _ => Error("Could not reach Jellyfin.");
+        _shelf.Close();
+        await OpenAsync();
+        await OpenAsync();
+        Assert.Equal(["a", "b"], Ids); // what the server said is good enough
+    }
+
+    [Fact]
+    public async Task A_film_that_is_there_as_a_local_card_is_shown_once()
+    {
+        var twin = new LocalFilm("/films/Film a.mkv", null, 7200);
+        await OpenAsync(twin);
+        Assert.Equal(["b"], Ids);
+        _shelf.LocalsChanged([Local]);
+        Assert.Equal(["b", "a"], Ids); // after the one that is shown
+        _shelf.LocalsChanged([twin]);
+        Assert.Equal(["b", "a"], Ids); // nothing goes from under the pointer
+        await OpenAsync(twin);
+        Assert.Equal(["b"], Ids);
+
+        Resume("a");
+        await OpenAsync(Local);
+        await OpenAsync(twin);
+        Assert.False(_shelf.Shown); // nothing is left for the row
+    }
+
+    // ---- the private session, the account and the history ----
+
+    [Fact]
+    public async Task A_private_session_hides_the_films_at_once_and_asks_for_nothing()
+    {
+        await OpenAsync();
+        int asked = Core.Requests("resume").Count;
+        _app.Private = true;
+        _shelf.PrivateChanged();
+        Assert.Empty(_shelf.Films);
+        Assert.Equal(JellyfinShelf.Hidden, _shelf.Message);
+        Assert.True(_shelf.Shown); // its place stays
+        await _app.Service.PrivateChangedAsync();
+        await OpenAsync();
+        Assert.False(_shelf.Shown);
+        Assert.Equal(asked, Core.Requests("resume").Count);
+
+        _app.Private = false;
+        _shelf.PrivateChanged();
+        await _app.Service.PrivateChangedAsync();
+        await SettleAsync();
+        await OpenAsync();
+        Assert.Equal(["a", "b"], Ids);
+    }
+
+    [Fact]
+    public async Task An_answer_from_before_the_private_session_is_dropped()
+    {
+        await OpenAsync();
+        using var arrived = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Core["resume"] = _ =>
+        {
+            arrived.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return Items(Video("z", "Late"));
+        };
+        _shelf.Open([]);
+        Assert.True(arrived.Wait(TimeSpan.FromSeconds(10)));
+        _app.Private = true;
+        _shelf.PrivateChanged();
+        release.Set();
+        await SettleAsync();
+        Assert.Empty(_shelf.Films);
+    }
+
+    [Fact]
+    public async Task Signing_in_elsewhere_brings_the_row_and_signing_out_empties_it()
+    {
+        _app.Store.Saved = null;
+        await OpenAsync();
+        await _app.SignInAsync();
+        await SettleAsync();
+        Assert.True(_shelf.Shown);
+        Assert.Equal(["a", "b"], Ids);
+
+        await _app.Service.SignOutAsync();
+        Assert.Empty(_shelf.Films);
+        await OpenAsync();
+        Assert.False(_shelf.Shown);
+    }
+
+    [Fact]
+    public async Task Home_and_the_jellyfin_window_restore_the_sign_in_once()
+    {
+        _shelf.Open([]);
+        Assert.True(await _app.Service.RestoreAsync());
+        await SettleAsync();
+        Assert.Single(Core.Requests("restore"));
+        Assert.Equal(["a", "b"], Ids);
+    }
+
+    [Fact]
+    public async Task Deleting_the_history_empties_the_row_before_the_server_is_asked_again()
+    {
+        await OpenAsync();
+        _drawn.Clear();
+        Resume("b");
+        _shelf.Clear();
+        Assert.Equal(0, _drawn[0].Films);
+        await SettleAsync();
+        Assert.Equal(["b"], Ids);
+    }
+
+    [Fact]
+    public async Task The_queue_knows_which_film_a_location_is()
+    {
+        await _app.SignInAsync();
+        var film = (await _app.Service.ContinueWatchingAsync())[0];
+        var titles = new JellyfinQueue(() => _app.Service, () => true);
+        titles.Remember((await _app.Service.PlayAsync(film)).Playback!);
+        Assert.True(titles.Is(FakeJellyfin.Stream, film with { Position = 0 }));
+        Assert.False(titles.Is(FakeJellyfin.Stream, film with { Id = "other" }));
+        Assert.False(titles.Is(null, film));
+
+        var item = Guid.NewGuid();
+        titles.Remember(new PlaylistToPlay("Evening", [new PlaylistItem("okpjellyfin://p1/Jellyfin.mkv", "Night", item)], 0, null, null));
+        Assert.True(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film with { Id = item.ToString("N") })); // as the core writes it
+        Assert.False(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film));
+    }
+}

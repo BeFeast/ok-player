@@ -28,6 +28,7 @@ internal static class QueueCapture
     internal const int MaxEntries = 10_000; // as okp_core::playlist_library
     internal const string TemporaryAddress = "A stream address may stop working, so it cannot be saved.";
     internal const string JellyfinGone = "Sign in to Jellyfin and open this title again to save it.";
+    internal const string JellyfinSong = "Songs from Jellyfin cannot be saved in a playlist here yet.";
     internal const string Refused = "Its path cannot be saved. Files on a network share need a drive letter.";
 
     /// <exception cref="PlaylistProblem">Nothing can be saved now.</exception>
@@ -40,7 +41,8 @@ internal static class QueueCapture
         if (queue.Items.Count == 0)
             throw new PlaylistProblem("Open something in the player, then try again.");
 
-        var streams = queue.Items.Select(item => item.Path).Where(JellyfinPlayback.IsStream).Distinct().ToList();
+        var streams = queue.Items.Select(item => item.Path)
+            .Where(path => JellyfinPlayback.IsStream(path) && !JellyfinPlayback.IsSong(path)).Distinct().ToList();
         var (titles, problems) = await JellyfinEntriesAsync(streams, jellyfin);
         var entries = new List<PlaylistEntry?>();
         var reasons = new string[queue.Items.Count];
@@ -68,7 +70,7 @@ internal static class QueueCapture
         reason = Refused;
         if (JellyfinPlayback.IsStream(item.Path))
         {
-            reason = problems.GetValueOrDefault(item.Path, JellyfinGone);
+            reason = JellyfinPlayback.IsSong(item.Path) ? JellyfinSong : problems.GetValueOrDefault(item.Path, JellyfinGone);
             return titles.GetValueOrDefault(item.Path);
         }
         if (YouTubeLink.Classify(item.Path, out var video) is YouTubeLinkKind.Video)

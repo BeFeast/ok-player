@@ -52,17 +52,18 @@ pub(crate) fn settings_raw_mpv_section(
     scroller.set_child(Some(&editor));
     section.append(&scroller);
 
-    let startup_problem = state.borrow().mpv_conf_startup_problem.clone();
-    let status =
-        gtk::Label::new(Some(startup_problem.as_deref().unwrap_or(
-            "Managed by OK Player: config, terminal, idle, force-window, vo.",
-        )));
+    let status = gtk::Label::new(Some(&saved_mpv_config_status(&state.borrow())));
     status.add_css_class("okp-update-status");
     status.set_xalign(0.0);
     status.set_width_chars(1);
     status.set_max_width_chars(58);
     status.set_wrap(true);
     section.append(&status);
+    state.borrow_mut().mpv_conf_edit = Some(MpvConfEdit::new(
+        editor.buffer(),
+        status.clone(),
+        Rc::clone(&status_toast),
+    ));
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.add_css_class("okp-settings-action-row");
@@ -96,12 +97,20 @@ pub(crate) fn settings_raw_mpv_section(
     section
 }
 
+/// What the line under the editor says about the saved text.
+pub(crate) fn saved_mpv_config_status(state: &PlayerState) -> String {
+    state.mpv_conf_startup_problem.clone().unwrap_or_else(|| {
+        "Managed by OK Player: config, terminal, idle, force-window, vo.".to_owned()
+    })
+}
+
+/// Returns whether the text is saved.
 pub(crate) fn apply_raw_mpv_config_setting(
     text: &str,
     status: &gtk::Label,
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &Rc<StatusToast>,
-) {
+) -> bool {
     use okp_session::advanced_settings::{LinuxMpvConfigEdit, edit_linux_mpv_config};
 
     let result = {
@@ -113,11 +122,13 @@ pub(crate) fn apply_raw_mpv_config_setting(
         LinuxMpvConfigEdit::Invalid(message) => {
             status.set_text(&message);
             status_toast.show("mpv.conf has an error");
+            return false;
         }
         LinuxMpvConfigEdit::SaveFailed(error) => {
             eprintln!("Failed to save custom mpv.conf setting: {error}");
             status.set_text("Could not save mpv.conf.");
             status_toast.show("Could not save mpv.conf");
+            return false;
         }
         LinuxMpvConfigEdit::Applied => {
             status.set_text("Saved and applied to the current mpv session.");
@@ -137,6 +148,8 @@ pub(crate) fn apply_raw_mpv_config_setting(
             status_toast.show("mpv.conf saved");
         }
     }
+    state.borrow_mut().mpv_conf_startup_problem = None; // it was about the text before
+    true
 }
 
 pub(crate) fn text_buffer_string(buffer: &gtk::TextBuffer) -> String {
@@ -1649,6 +1662,15 @@ pub(crate) fn take_primary_update_action(
     let presentation = state.borrow().linux_update.describe();
     if !presentation.actions_enabled {
         return;
+    }
+    // Before anything waits for this process to exit.
+    if presentation.action_closes_the_app {
+        let (again, toast) = (Rc::clone(&state), Rc::clone(&status_toast));
+        if asks_about_mpv_conf_edits(&state, move || {
+            take_primary_update_action(Rc::clone(&again), Rc::clone(&toast));
+        }) {
+            return;
+        }
     }
     // The button may be either surface's, and the offer banner shows the check
     // when that is the action, so the dispatch reads the projection's own

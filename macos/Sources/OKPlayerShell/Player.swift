@@ -1042,7 +1042,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Drop the previous playback readout here. A later notice in
             // the batch that restores the browser belongs to the new page.
             if statusLayer.toast.content?.revealPath == nil { statusLayer.toast.dismiss() }
-            let closeWindow = navigation.externalLaunch && !navigation.inCorner
+            let closeWindow = navigation.closesWindowAtEnd(unsavedEdit: settings.window?.hasUnsavedEdit == true)
             let result = client.dispatch(.close)
             if case .accepted = result {
                 if closeWindow { window.close() }
@@ -1195,6 +1195,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowBehaviour?.togglePin()
     }
 
+    /// Closing the player quits the app.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        verification != nil || !settings.stopsQuit({ [weak sender] in sender?.close() })
+    }
+
     func windowWillClose(_ notification: Notification) {
         // Terminating closes the window again; the first close does the work.
         guard !closing else { return }
@@ -1219,6 +1224,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Keep the verification process alive to record the real close path.
         if verification?.scenarioID == "about-geometry" || verification?.scenarioID == "unified-finder" {
+            return .terminateCancel
+        }
+        if verification == nil, settings.stopsQuit({ [weak sender] in sender?.terminate(nil) }) {
             return .terminateCancel
         }
         if waitingForViewing { return .terminateLater }
@@ -1278,8 +1286,8 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 ///    session's readout as a toast, and an added subtitle file becomes the selected
 ///    external track (checked at the end);
 /// 11. Up Next: the fixture plays from a folder holding two copies of it, and the
-///    menu bar's Up Next command opens the panel with both under the Now Playing
-///    card, the first marked current, before the snapshots;
+///    menu bar's Up Next command opens the panel with both, the first marked
+///    current, before the snapshots;
 /// 12. toast: a volume nudge shows the session's notice as a toast in the top half
 ///    of the window, clear of captions, and the snapshots show it;
 /// 13. closed while playing: teardown runs in order, the system offers no remote

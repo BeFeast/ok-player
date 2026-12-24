@@ -213,7 +213,10 @@
     {"name": "playing: open of the current file without t reopens", "input": "ok-player://open?path=%2Fmedia%2Fa.mkv", "fs": "file", "current": {"path": "/media/a.mkv"}, "plan": {"open": {"path": "/media/a.mkv"}}, "presents": true},
     {"name": "playing: open of the current file with a dropped t reopens", "input": "ok-player://open?path=%2Fmedia%2Fa.mkv&t=x", "fs": "file", "current": {"path": "/media/a.mkv"}, "plan": {"open": {"path": "/media/a.mkv"}}, "presents": true},
     {"name": "playing: open of the current URL with t seeks", "input": "ok-player://open?url=https%3A%2F%2Fcam.example%2Fclips%2FA001.MP4&t=7", "current": {"url": "https://cam.example/clips/A001.MP4"}, "plan": {"seek": {"start": 7}}, "presents": true},
-    {"name": "playing: a file URL naming the current path seeks", "input": "ok-player://open?url=file%3A%2F%2F%2Fmedia%2Fa.mkv&resume=3", "fs": "file", "current": {"path": "/media/a.mkv"}, "plan": {"seek": {"start": 3}}, "presents": true}
+    {"name": "playing: a file URL naming the current path seeks", "input": "ok-player://open?url=file%3A%2F%2F%2Fmedia%2Fa.mkv&resume=3", "fs": "file", "current": {"path": "/media/a.mkv"}, "plan": {"seek": {"start": 3}}, "presents": true},
+    {"name": "opening: open of the current file with t opens it again at t", "input": "ok-player://open?path=%2Fmedia%2Fa.mkv&t=12", "fs": "file", "current": {"path": "/media/a.mkv"}, "opening": true, "plan": {"open": {"path": "/media/a.mkv", "start": 12}}, "presents": true},
+    {"name": "opening: open of the current URL with t opens it again at t", "input": "ok-player://open?url=https%3A%2F%2Fcam.example%2Fclips%2FA001.MP4&t=7", "current": {"url": "https://cam.example/clips/A001.MP4"}, "opening": true, "plan": {"open": {"url": "https://cam.example/clips/A001.MP4", "start": 7}}, "presents": true},
+    {"name": "opening: add still queues behind the current item", "input": "ok-player://add?path=%2Fmedia%2Fb.mkv", "fs": "file", "current": {"path": "/media/a.mkv"}, "opening": true, "plan": {"queue": {"path": "/media/b.mkv", "mode": "append"}}, "presents": false}
   ],
   "launch_cases": [
     {"name": "no arguments", "args": [], "expect": {"result": "no_link"}},

@@ -1,4 +1,7 @@
+using System;
+using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -66,6 +69,9 @@ public sealed partial class PlayerView
             case HomeMenuAction.PlayFromStart:
                 OpenFromHome(card.Path, fromStart: true);
                 break;
+            case HomeMenuAction.PlayNext:
+                QueueNext(card.Path, card.Title);
+                break;
             case HomeMenuAction.SaveVideo:
                 SaveVideo(new VideoToSave(card.Path, card.Title, Live: false));
                 break;
@@ -77,6 +83,54 @@ public sealed partial class PlayerView
                 RemoveFromHome(card.Path);
                 break;
         }
+    }
+
+    /// <summary>"Play Next" on Home and in History: what plays goes on.</summary>
+    private async void QueueNext(string path, string title)
+    {
+        if (!path.Contains("://", StringComparison.Ordinal))
+        {
+            bool there = await Task.Run(() => File.Exists(path)); // a drive that is away takes its time
+            if (_viewUnloaded)
+                return;
+            if (!there)
+            {
+                ShowToast($"\u201C{title}\u201D cannot be opened. Its folder may be away, or the file was moved.");
+                return;
+            }
+        }
+        ParkedLane? parked = _lanes.Parked;
+        bool privateFile = parked is { Queue: null, Withheld: true }; // its folder was still being listed
+        Playlist? front = MediaActive && _currentPath is { } current
+            ? _playlist ?? new Playlist(new[] { current }, current, sort: false) { Repeat = _repeat, Shuffle = _shuffle } : null;
+        var insertion = NextInsertion.Insert(_lanes, front, _currentPath, path, title);
+        if (insertion.Outcome == NextInsertionOutcome.Queued)
+        {
+            if (IsYouTube(path))
+                _playlistTitles[path] = title; // Up Next has no other name for it
+            if (insertion.Waits)
+            {
+                if (privateFile)
+                    _privateQueues.Keep(parked!.Queue);
+                NameInQueue(parked!.Source, parked.Title);
+            }
+            else
+            {
+                NameInQueue(_currentPath);
+                if (_playlist is null) // its folder was still being listed: the queue is what the viewer has chosen
+                    _privateQueues.Listed(_playlist = front!);
+                RebuildUpNext();
+            }
+        }
+        ShowToast(insertion.Message);
+    }
+
+    /// <summary>An online video that was alone in its queue gets company. Up Next, which was hidden, has no name for it
+    /// but its address.</summary>
+    private void NameInQueue(string? path, string? otherwise = null)
+    {
+        if (path is not null && IsYouTube(path) && (QueueName(path) ?? otherwise) is { Length: > 0 } name)
+            _playlistTitles[path] = name;
     }
 
     /// <summary>Forget it. The file stays, and when it plays, it plays on.</summary>
@@ -113,7 +167,7 @@ public sealed partial class PlayerView
         if (card is null)
         {
             WelcomeCard.UpdateLayout();
-            FirstRunOpenButton.Focus(FocusState.Programmatic);
+            (WelcomeVariationA.Visibility == Visibility.Visible ? HomeOpenButton : FirstRunOpenButton).Focus(FocusState.Programmatic);
         }
         else if (overflow && !MoreRecentsLink.Flyout.IsOpen)
             MoreRecentsLink.Focus(FocusState.Programmatic);

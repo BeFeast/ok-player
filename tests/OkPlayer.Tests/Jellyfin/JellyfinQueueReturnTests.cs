@@ -8,7 +8,8 @@ namespace OkPlayer.Tests.Jellyfin;
 /// is back, paused at its second (#1476).</summary>
 public sealed class JellyfinQueueReturnTests : IDisposable
 {
-    private const string File = "/films/a.mkv", Song = "/music/song.flac";
+    private const string File = "/films/a.mkv";
+    private static readonly string Song = Path.GetFullPath("/music/song.flac"); // with a drive on Windows, as the player names it
     private const double Left = 77.5;
     private static readonly string Mine = new('a', 64), Theirs = new('b', 64);
 

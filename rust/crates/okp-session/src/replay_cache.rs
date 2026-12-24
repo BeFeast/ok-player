@@ -27,10 +27,10 @@ use okp_core::media_download::{
 use okp_core::playlist::PlaylistItem;
 use okp_core::replay_cache::{
     AcquiredReplay, MAX_REPLAY_CACHE_CAPACITY_BYTES, MIN_REPLAY_CACHE_CAPACITY_BYTES,
-    PinnedReplayCandidate, QuarantineVersion, ReplayCache, ReplayCacheClear,
-    ReplayCacheLimitOption, ReplayCacheStaging, ReplayCacheStats, ReplayIntegrityVerdict,
-    VerifiedReplay, format_byte_size, replay_cache_limit_options, replay_source_key,
-    verify_pinned_candidate,
+    PARTIAL_COPY_CONTINUE_LEAD_SECONDS, PartialCopy, PartialCopyRules, PinnedReplayCandidate,
+    QuarantineVersion, ReplayCache, ReplayCacheClear, ReplayCacheLimitOption, ReplayCacheStaging,
+    ReplayCacheStats, ReplayIntegrityVerdict, VerifiedReplay, format_byte_size,
+    replay_cache_limit_options, replay_source_key, verify_pinned_candidate,
 };
 use okp_core::replay_handoff::{
     CachedMediaMetadata, PlaybackDemand, ReplayDownloadScheduler, ScheduleAction,
@@ -256,6 +256,9 @@ pub struct SessionReplayCache {
     /// Versioned candidates temporarily rejected for the current playback intent (e.g.
     /// missing a requested audio track) without deleting an otherwise valid cache file.
     temporarily_rejected_versions: Vec<(String, Option<String>, QuarantineVersion)>,
+    /// The page and selection whose download the viewer cancelled. It is not started
+    /// again until the viewer opens a page.
+    cancelled_by_viewer: Option<(String, Option<String>)>,
 }
 
 enum PinLookup {
@@ -318,6 +321,7 @@ impl SessionReplayCache {
             acquired: None,
             rejected: HashSet::new(),
             temporarily_rejected_versions: Vec::new(),
+            cancelled_by_viewer: None,
         };
         cache.status = cache.resting_status();
         cache
@@ -530,6 +534,38 @@ impl SessionReplayCache {
         source_generation: u64,
         format_selector: Option<String>,
     ) {
+        // The viewer opened a page: a cancel of theirs has done its work.
+        self.cancelled_by_viewer = None;
+        self.offer(url, source_generation, format_selector);
+    }
+
+    /// [`Self::offer_stream`] for an open the player made by itself to go on with the
+    /// page that was playing: a partial copy ran out, a stream failed. A download of
+    /// that page the viewer cancelled is not started again by it.
+    pub fn offer_continued_stream(
+        &mut self,
+        url: String,
+        source_generation: u64,
+        format_selector: Option<String>,
+    ) {
+        let cancelled = self
+            .cancelled_by_viewer
+            .as_ref()
+            .is_some_and(|(key, selector)| {
+                *key == replay_source_key(&url) && *selector == format_selector
+            });
+        if cancelled {
+            self.current_generation = source_generation;
+            self.candidate = None;
+            self.resumable = None;
+            self.ready_for_handoff = None;
+            self.reset_scheduler();
+            return;
+        }
+        self.offer(url, source_generation, format_selector);
+    }
+
+    fn offer(&mut self, url: String, source_generation: u64, format_selector: Option<String>) {
         self.current_generation = source_generation;
         self.candidate = None;
         self.ineligible_generation = None;
@@ -1084,6 +1120,29 @@ impl SessionReplayCache {
             }
         }
         None
+    }
+
+    /// [`Self::cancel_active`] on the viewer's word. Their cancel holds while the
+    /// player goes on with the same page by itself; see
+    /// [`Self::offer_continued_stream`].
+    pub fn cancel_by_viewer(&mut self) -> bool {
+        let stopped = self
+            .active
+            .as_ref()
+            .filter(|active| !active.disarmed)
+            .map(|active| (active.source_key.clone(), active.format_selector.clone()))
+            .or_else(|| {
+                self.resumable.as_ref().map(|resumable| {
+                    (
+                        resumable.source_key.clone(),
+                        resumable.format_selector.clone(),
+                    )
+                })
+            });
+        if stopped.is_some() {
+            self.cancelled_by_viewer = stopped;
+        }
+        self.cancel_active()
     }
 
     /// Cancel an active background download, returning true if one was running.
@@ -2002,6 +2061,267 @@ impl SessionReplayCache {
     }
 }
 
+/// How close to the downloaded boundary a seek may land and still play from disk.
+const PARTIAL_REPLAY_SEEK_LEAD_SECONDS: f64 = 2.0;
+/// A boundary this close to the end of the video is the end of the video.
+const PARTIAL_REPLAY_END_TOLERANCE_SECONDS: f64 = 1.0;
+
+/// Where playback of a partial copy goes next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PartialReplayStep {
+    /// The place is on disk: the engine keeps the files it has.
+    Disk,
+    /// The place is not in the opened copy: open the page again at this position. That
+    /// open takes a copy that reaches the place by now, and the network otherwise.
+    Reopen { at: f64 },
+    /// The video itself ended.
+    Finished,
+}
+
+/// How far a partial copy plays from disk, and the rule for leaving it.
+///
+/// The engine cannot be left to find the boundary on its own. With the video cut short
+/// and the audio whole it goes on playing sound without a picture, and it reports no
+/// end. So the boundary is given to it as its `end` option ([`Self::engine_end`]): it
+/// then reports an ordinary end of file there, and for a seek past it, and
+/// [`Self::ended`] turns that report into the position to continue from.
+///
+/// The boundary of an opened copy never moves. The engine reads the fragments of a file
+/// when it opens it and does not see what the download appends afterwards: with the end
+/// moved on, the picture still stops where the file ended at the open. What the
+/// download added is played by opening the copy again at the boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartialReplayBoundary {
+    covered_seconds: f64,
+    duration_seconds: f64,
+    complete: bool,
+}
+
+impl PartialReplayBoundary {
+    #[must_use]
+    pub fn new(copy: &PartialCopy) -> Self {
+        Self {
+            covered_seconds: copy.covered_seconds,
+            duration_seconds: copy.duration_seconds,
+            complete: copy.complete,
+        }
+    }
+
+    /// The value of the engine's `end` option, or `None` when the whole video is on
+    /// disk and playback needs no limit.
+    #[must_use]
+    pub fn engine_end(&self) -> Option<f64> {
+        (!self.complete).then_some(self.covered_seconds)
+    }
+
+    /// The duration of the whole video: what the seek bar, chapters and History use.
+    #[must_use]
+    pub fn duration_seconds(&self) -> f64 {
+        self.duration_seconds
+    }
+
+    /// A seek to `target` seconds, decided before the engine is asked.
+    #[must_use]
+    pub fn seek(&self, target: f64) -> PartialReplayStep {
+        let target = if target.is_finite() {
+            target.clamp(0.0, self.duration_seconds.max(0.0))
+        } else {
+            0.0
+        };
+        if self.complete || target + PARTIAL_REPLAY_SEEK_LEAD_SECONDS <= self.covered_seconds {
+            PartialReplayStep::Disk
+        } else {
+            PartialReplayStep::Reopen { at: target }
+        }
+    }
+
+    /// The engine reported the end of the file with playback last seen at
+    /// `last_position`.
+    #[must_use]
+    pub fn ended(&self, last_position: Option<f64>) -> PartialReplayStep {
+        if self.complete
+            || self.covered_seconds + PARTIAL_REPLAY_END_TOLERANCE_SECONDS >= self.duration_seconds
+        {
+            return PartialReplayStep::Finished;
+        }
+        let at = last_position
+            .filter(|position| position.is_finite() && *position >= 0.0)
+            .map_or(self.covered_seconds, |position| {
+                position.min(self.covered_seconds)
+            });
+        PartialReplayStep::Reopen { at }
+    }
+}
+
+/// A copy that is still downloading, ready to play from disk in place of its page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartialReplay {
+    pub source_url: String,
+    pub format_selector: Option<String>,
+    /// The engine's main file.
+    pub video: PathBuf,
+    /// The engine's `audio-file`.
+    pub audio: PathBuf,
+    pub boundary: PartialReplayBoundary,
+}
+
+impl SessionReplayCache {
+    /// The copy of `source_url` that is still downloading, when playback can start from
+    /// disk at `start_seconds` without a request to the network. `None` sends the open
+    /// to the network as before: a private session, the cache off, no download of this
+    /// page and selection, or a copy the rule of
+    /// [`ReplayCacheStaging::partial_copy`] refuses.
+    ///
+    /// Nothing here touches the download: it goes on. Asked again at the boundary of
+    /// the copy it gave, this returns what the download has added since.
+    #[must_use]
+    pub fn open_partial_replay(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        start_seconds: f64,
+    ) -> Option<PartialReplay> {
+        self.open_partial_replay_with(
+            source_url,
+            format_selector,
+            start_seconds,
+            &PartialCopyRules::for_this_platform(),
+        )
+    }
+
+    /// [`Self::open_partial_replay`] for the open that continues a partial copy at its
+    /// boundary. That open is a reload the viewer sees, so it takes the disk only for a
+    /// long stretch, or for the whole video; anything less continues from the network.
+    #[must_use]
+    pub fn continue_partial_replay(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        start_seconds: f64,
+    ) -> Option<PartialReplay> {
+        self.open_partial_replay_with(
+            source_url,
+            format_selector,
+            start_seconds,
+            &PartialCopyRules {
+                min_lead_seconds: PARTIAL_COPY_CONTINUE_LEAD_SECONDS,
+                lead_spans_two_fragments: true,
+                ..PartialCopyRules::for_this_platform()
+            },
+        )
+    }
+
+    /// [`Self::open_partial_replay`] under other rules. The duration the page gave for
+    /// the video is added to them when the download knows it.
+    #[must_use]
+    pub fn open_partial_replay_with(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+        start_seconds: f64,
+        rules: &PartialCopyRules,
+    ) -> Option<PartialReplay> {
+        if self.private_session || !self.enabled || self.is_rejected(source_url, format_selector) {
+            return None;
+        }
+        let (staging, page_duration) = self.downloading_staging(source_url, format_selector)?;
+        let rules = PartialCopyRules {
+            page_duration_seconds: rules.page_duration_seconds.or(page_duration),
+            ..*rules
+        };
+        let copy = staging.partial_copy(start_seconds, &rules).ok()?;
+        Some(PartialReplay {
+            source_url: source_url.to_owned(),
+            format_selector: format_selector.map(str::to_owned),
+            boundary: PartialReplayBoundary::new(&copy),
+            video: copy.video,
+            audio: copy.audio,
+        })
+    }
+
+    /// Whether a cancel of the viewer's still holds.
+    #[cfg(test)]
+    pub(crate) fn viewer_cancel_holds(&self) -> bool {
+        self.cancelled_by_viewer.is_some()
+    }
+
+    /// The cancelled test download is gone, as after its worker reported.
+    #[cfg(test)]
+    pub(crate) fn finish_test_cancel(&mut self) {
+        if let Some(active) = self.active.take() {
+            assert!(active.cancelled_by_user);
+            self.abandon(active.staging);
+        }
+        self.status = self.resting_status();
+    }
+
+    /// The test download finished: its copy of these bytes is in the cache.
+    #[cfg(test)]
+    pub(crate) fn complete_test_download(&mut self, media: &[u8]) -> PathBuf {
+        let active = self.active.take().expect("a test download");
+        let file = active
+            .staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        std::fs::write(&file, media).expect("merged media");
+        let media = okp_core::media_download::DownloadedMedia::new(file, media.len() as u64)
+            .expect("downloaded media");
+        self.status = InternalStatus::Ready;
+        self.cache
+            .as_ref()
+            .expect("cache")
+            .complete_download(active.staging, media, 1)
+            .expect("commit")
+            .path
+    }
+
+    /// Whether the running download was told to make way for playback.
+    #[cfg(test)]
+    pub(crate) fn test_download_yielded(&self) -> Option<bool> {
+        self.active
+            .as_ref()
+            .map(|active| active.yielded || active.control.is_cancelled())
+    }
+
+    /// The staging directory of the download of this page and selection, running or
+    /// set aside for playback, and the duration its probe of the page gave.
+    fn downloading_staging(
+        &self,
+        source_url: &str,
+        format_selector: Option<&str>,
+    ) -> Option<(&ReplayCacheStaging, Option<f64>)> {
+        let source_key = replay_source_key(source_url);
+        if let Some(active) = self.active.as_ref()
+            && !active.disarmed
+            && !active.cancelled_by_user
+            && active.source_key == source_key
+            && active.format_selector.as_deref() == format_selector
+        {
+            let duration = active
+                .probe_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .and_then(CachedReplayProbe::duration);
+            return Some((&active.staging, duration));
+        }
+        self.resumable
+            .as_ref()
+            .filter(|resumable| {
+                resumable.source_key == source_key
+                    && resumable.format_selector.as_deref() == format_selector
+            })
+            .map(|resumable| {
+                let duration = resumable
+                    .cached_probe
+                    .as_ref()
+                    .and_then(CachedReplayProbe::duration);
+                (&resumable.staging, duration)
+            })
+    }
+}
+
 impl Drop for SessionReplayCache {
     fn drop(&mut self) {
         self.shutdown();
@@ -2054,6 +2374,85 @@ fn cache_owner_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn cache_owner_alive(_pid: u32) -> bool {
     true
+}
+
+/// What the tests of partial copies share: a fragmented video and a download in progress.
+#[cfg(test)]
+pub(crate) mod partial_fixtures {
+    fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// A fragmented video of four fragments, 1000 bytes and five seconds each, and the
+    /// offset of its first fragment.
+    pub(crate) fn fragmented_video() -> (Vec<u8>, usize) {
+        fragmented_video_of(4)
+    }
+
+    /// The same with this many fragments.
+    pub(crate) fn fragmented_video_of(fragments: u16) -> (Vec<u8>, usize) {
+        let mut handler = vec![0; 8];
+        handler.extend_from_slice(b"vide");
+        handler.extend_from_slice(&[0; 13]);
+        let movie = iso_box(
+            b"moov",
+            &iso_box(b"trak", &iso_box(b"mdia", &iso_box(b"hdlr", &handler))),
+        );
+        let mut index = vec![0; 4];
+        index.extend_from_slice(&1_u32.to_be_bytes());
+        index.extend_from_slice(&1000_u32.to_be_bytes());
+        index.extend_from_slice(&[0; 10]);
+        index.extend_from_slice(&fragments.to_be_bytes());
+        for _ in 0..fragments {
+            index.extend_from_slice(&1000_u32.to_be_bytes());
+            index.extend_from_slice(&5000_u32.to_be_bytes());
+            index.extend_from_slice(&0x9000_0000_u32.to_be_bytes());
+        }
+        let mut file = iso_box(b"ftyp", b"dash\0\0\0\0iso6");
+        file.extend_from_slice(&movie);
+        file.extend_from_slice(&iso_box(b"sidx", &index));
+        let first_fragment = file.len();
+        file.extend(std::iter::repeat_n(0xAB, 1000 * usize::from(fragments)));
+        (file, first_fragment)
+    }
+}
+
+#[cfg(test)]
+impl SessionReplayCache {
+    /// A download of `url` in progress, as the cache holds it, of a page that gave
+    /// `duration` for its video. The stand-in downloader is the test, which writes
+    /// into the returned staging directory.
+    pub(crate) fn begin_test_download(
+        &mut self,
+        url: &str,
+        selector: Option<&str>,
+        duration: Option<f64>,
+    ) -> PathBuf {
+        let staging = self
+            .open_cache()
+            .expect("cache opens")
+            .begin_download_for_format(url, DownloadJobId(9), selector)
+            .expect("staging");
+        let directory = staging.download_target().staging_directory;
+        self.active = Some(ActiveReplayDownload {
+            job_id: DownloadJobId(9),
+            url: url.to_owned(),
+            source_key: replay_source_key(url),
+            source_generation: self.current_generation,
+            format_selector: selector.map(str::to_owned),
+            staging,
+            control: Arc::new(DownloadControl::default()),
+            probe_slot: Arc::new(Mutex::new(Some(CachedReplayProbe::of_duration(duration)))),
+            worker: None,
+            yielded: false,
+            disarmed: false,
+            cancelled_by_user: false,
+        });
+        directory
+    }
 }
 
 #[cfg(test)]
@@ -2986,5 +3385,238 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             cache.acquire(alias, None).is_some(),
             "valid file remains usable for Save Video"
         );
+    }
+
+    use super::partial_fixtures::fragmented_video;
+
+    fn downloading(cache: &mut SessionReplayCache, url: &str, selector: Option<&str>) -> PathBuf {
+        cache.begin_test_download(url, selector, Some(20.0))
+    }
+
+    fn unix_rules() -> PartialCopyRules {
+        PartialCopyRules {
+            reader_blocks_rename: false,
+            min_lead_seconds: 2.0,
+            ..PartialCopyRules::for_this_platform()
+        }
+    }
+
+    #[test]
+    fn a_page_reopened_while_its_copy_downloads_plays_from_disk_up_to_what_is_there() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/bin/false"));
+        let url = "https://www.youtube.com/watch?v=Tai4Dh1suDY";
+        let selector = Some("bestvideo+bestaudio/best");
+        let directory = downloading(&mut cache, url, selector);
+        let (video, first_fragment) = fragmented_video();
+        let growing = directory.join("media.f401.mp4.part");
+        let audio = directory.join("media.f251.webm");
+        std::fs::write(&audio, b"finished audio").unwrap();
+        std::fs::write(&growing, &video[..first_fragment + 2500]).unwrap();
+
+        // Any address of the same page finds the download; another page or quality does not.
+        let reopened = "https://youtu.be/Tai4Dh1suDY?si=abc";
+        let replay = cache
+            .open_partial_replay_with(reopened, selector, 0.0, &unix_rules())
+            .expect("the downloaded start plays from disk");
+        assert_eq!(replay.video, growing);
+        assert_eq!(replay.audio, audio);
+        assert_eq!(replay.boundary.engine_end(), Some(10.0));
+        assert_eq!(replay.boundary.duration_seconds(), 20.0);
+        for (other_url, other_selector) in [
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", selector),
+            (url, Some("best")),
+            (url, None),
+        ] {
+            assert_eq!(
+                cache.open_partial_replay_with(other_url, other_selector, 0.0, &unix_rules()),
+                None
+            );
+        }
+        // A start that is not on disk yet opens from the network, as today.
+        assert_eq!(
+            cache.open_partial_replay_with(url, selector, 9.0, &unix_rules()),
+            None
+        );
+
+        // Inside what is on disk playback stays there; past it, and at its end, it
+        // goes to the network at the same position.
+        assert_eq!(replay.boundary.seek(5.0), PartialReplayStep::Disk);
+        assert_eq!(
+            replay.boundary.seek(9.0),
+            PartialReplayStep::Reopen { at: 9.0 }
+        );
+        assert_eq!(
+            replay.boundary.seek(15.0),
+            PartialReplayStep::Reopen { at: 15.0 }
+        );
+        assert_eq!(
+            replay.boundary.seek(500.0),
+            PartialReplayStep::Reopen { at: 20.0 }
+        );
+        for last_position in [Some(10.0), Some(10.4), None, Some(f64::NAN)] {
+            assert_eq!(
+                replay.boundary.ended(last_position),
+                PartialReplayStep::Reopen { at: 10.0 }
+            );
+        }
+        assert_eq!(
+            replay.boundary.ended(Some(7.5)),
+            PartialReplayStep::Reopen { at: 7.5 }
+        );
+
+        // Set aside for playback, the same files are still the copy.
+        let active = cache.active.take().expect("active download");
+        cache.resumable = Some(ResumableReplayDownload {
+            url: active.url,
+            source_key: active.source_key,
+            source_generation: active.source_generation,
+            format_selector: active.format_selector,
+            staging: active.staging,
+            cached_probe: Some(CachedReplayProbe::of_duration(Some(20.0))),
+        });
+        assert_eq!(
+            cache.open_partial_replay_with(reopened, selector, 0.0, &unix_rules()),
+            Some(replay.clone())
+        );
+
+        // The download went on: asked again at the boundary, the copy reaches further.
+        std::fs::write(&growing, &video[..first_fragment + 3999]).unwrap();
+        let further = cache
+            .open_partial_replay_with(reopened, selector, 10.0, &unix_rules())
+            .expect("five more seconds are on disk");
+        assert_eq!(further.boundary.engine_end(), Some(15.0));
+        assert_eq!(further.boundary.seek(12.0), PartialReplayStep::Disk);
+        // The copy handed out before keeps the boundary it was opened with.
+        assert_eq!(replay.boundary.engine_end(), Some(10.0));
+
+        // Every fragment is on disk but the downloader has not finished the file. The
+        // page said twenty seconds, so this is the whole video, and it still has an end.
+        std::fs::write(&growing, &video).unwrap();
+        let unfinished = cache
+            .open_partial_replay_with(reopened, selector, 15.0, &unix_rules())
+            .expect("the page's duration vouches for the index");
+        assert_eq!(unfinished.boundary.engine_end(), Some(20.0));
+        assert_eq!(
+            unfinished.boundary.ended(Some(20.0)),
+            PartialReplayStep::Finished
+        );
+
+        // The video is whole: no limit is left and its end is the end.
+        std::fs::rename(&growing, directory.join("media.f401.mp4")).unwrap();
+        std::fs::write(directory.join("media.f401.mp4"), &video).unwrap();
+        let replay = cache
+            .open_partial_replay_with(reopened, selector, 15.0, &unix_rules())
+            .expect("the whole video is on disk");
+        assert_eq!(replay.boundary.engine_end(), None);
+        assert_eq!(replay.boundary.seek(19.9), PartialReplayStep::Disk);
+        assert_eq!(
+            replay.boundary.ended(Some(20.0)),
+            PartialReplayStep::Finished
+        );
+        // Reading left the downloader's files as it wrote them.
+        assert_eq!(std::fs::read(&audio).unwrap(), b"finished audio");
+        assert_eq!(
+            std::fs::read(directory.join("media.f401.mp4")).unwrap(),
+            video
+        );
+    }
+
+    #[test]
+    fn a_partial_copy_is_offered_only_where_a_full_copy_would_be() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/bin/false"));
+        let url = "https://www.youtube.com/watch?v=okvod12345";
+        let directory = downloading(&mut cache, url, None);
+        let (video, first_fragment) = fragmented_video();
+        std::fs::write(directory.join("media.f251.webm"), b"finished audio").unwrap();
+        std::fs::write(
+            directory.join("media.f401.mp4.part"),
+            &video[..first_fragment + 3999],
+        )
+        .unwrap();
+        let open = |cache: &SessionReplayCache, rules: &PartialCopyRules| {
+            cache
+                .open_partial_replay_with(url, None, 0.0, rules)
+                .is_some()
+        };
+        assert!(open(&cache, &unix_rules()));
+        // The platform's own rules: fifteen seconds are on disk and ten are asked for,
+        // but where a reader blocks a rename the download comes first.
+        assert_eq!(
+            cache.open_partial_replay(url, None, 0.0).is_some(),
+            !cfg!(windows)
+        );
+        assert_eq!(cache.open_partial_replay(url, None, 5.5), None);
+        let blocking = PartialCopyRules {
+            reader_blocks_rename: true,
+            ..unix_rules()
+        };
+        assert!(!open(&cache, &blocking));
+
+        cache.private_session = true;
+        assert!(!open(&cache, &unix_rules()), "private session");
+        cache.private_session = false;
+        cache.enabled = false;
+        assert!(!open(&cache, &unix_rules()), "cache off");
+        cache.enabled = true;
+
+        for stop in ["cancelled", "disarmed"] {
+            let active = cache.active.as_mut().expect("active download");
+            active.cancelled_by_user = stop == "cancelled";
+            active.disarmed = stop == "disarmed";
+            assert!(!open(&cache, &unix_rules()), "{stop}");
+        }
+        let active = cache.active.as_mut().expect("active download");
+        active.cancelled_by_user = false;
+        active.disarmed = false;
+        assert!(open(&cache, &unix_rules()));
+
+        // A selection the engine refused this session is not played from a partial copy either.
+        cache.mark_rejected(url, None);
+        assert!(!open(&cache, &unix_rules()), "refused selection");
+        cache.rejected.clear();
+
+        // A cancelled download takes its partial copy with it.
+        let active = cache.active.take().expect("active download");
+        cache.abandon(active.staging);
+        assert!(!open(&cache, &unix_rules()));
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn a_download_the_viewer_cancelled_starts_again_only_when_the_viewer_opens_a_page() {
+        let root = tempfile::tempdir().expect("cache dir");
+        let mut cache = cache_with(root.path(), Some("/bin/false"));
+        let url = "https://example.com/long";
+        let other = "https://example.com/other";
+        let selector = Some("best".to_owned());
+        downloading(&mut cache, url, selector.as_deref());
+        cache.cancel_by_viewer();
+        cache.finish_test_cancel();
+
+        // The player goes on with the same page by itself: the cancel holds.
+        cache.offer_continued_stream(url.to_owned(), 2, selector.clone());
+        assert_eq!(cache.armed_url(), None);
+        // Another quality of the page, or another page, was not what they cancelled.
+        cache.offer_continued_stream(url.to_owned(), 3, None);
+        assert_eq!(cache.armed_url(), Some(url));
+        cache.offer_continued_stream(other.to_owned(), 4, selector.clone());
+        assert_eq!(cache.armed_url(), Some(other));
+        cache.offer_continued_stream(url.to_owned(), 5, selector.clone());
+        assert_eq!(cache.armed_url(), None, "the cancel still holds");
+
+        // The viewer opens the page: a new viewing.
+        cache.offer_stream(url.to_owned(), 6, selector.clone());
+        assert_eq!(cache.armed_url(), Some(url));
+        cache.offer_continued_stream(url.to_owned(), 7, selector);
+        assert_eq!(cache.armed_url(), Some(url));
+
+        // A download the player stopped by itself is no cancel of the viewer's.
+        downloading(&mut cache, other, None);
+        cache.cancel_active();
+        cache.finish_test_cancel();
+        cache.offer_continued_stream(other.to_owned(), 8, None);
+        assert_eq!(cache.armed_url(), Some(other));
     }
 }

@@ -56,6 +56,7 @@ pub mod music_library;
 pub mod natural_compare;
 pub mod network_media;
 pub mod network_path;
+pub mod network_wait;
 pub mod nfo_metadata;
 pub mod ok_player_uri;
 pub mod online_subtitles;

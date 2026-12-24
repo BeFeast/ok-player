@@ -512,11 +512,14 @@ struct Model {
     chosen_views: HashMap<String, LibraryView>,
 }
 
-/// Where a film starts. The server's own resume point wins over the listed one.
+/// Where a film starts.
 #[derive(Clone, Copy)]
 pub(crate) enum VideoStart {
+    /// Where it was left. The core's own place wins over the listed one.
     Resume(f64),
     Beginning,
+    /// At a chapter the viewer clicked.
+    Chapter(f64),
 }
 
 /// A play that a phone asked for: it can be called off before the server
@@ -2696,7 +2699,7 @@ impl LibrarySurface {
             let vid = id.clone();
             restart_btn.connect_clicked(move |_| {
                 if let Some(me) = me_restart.upgrade() {
-                    me.play_video_with_resume(vid.clone(), None, 0.0);
+                    me.open_video(vid.clone(), None, VideoStart::Beginning, None);
                 }
             });
             actions.append(&restart_btn);
@@ -2870,7 +2873,7 @@ impl LibrarySurface {
                     let vid = vid_for_chapters.clone();
                     btn.connect_clicked(move |_| {
                         if let Some(me) = me_ch.upgrade() {
-                            me.play_video_with_resume(vid.clone(), None, start);
+                            me.open_video(vid.clone(), None, VideoStart::Chapter(start), None);
                         }
                     });
                     ch_box.append(&btn);
@@ -3083,7 +3086,8 @@ impl LibrarySurface {
         let mut request = json!({"action":"play","id":id});
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
-        } else if matches!(start, VideoStart::Resume(_))
+        // Started over here, a film stays in the edition its place was kept in.
+        } else if (phone.is_none() || matches!(start, VideoStart::Resume(_)))
             && !self.state.borrow().private_session
             && let Some(edition) = self.model.borrow().shelves.edition(&id)
         {

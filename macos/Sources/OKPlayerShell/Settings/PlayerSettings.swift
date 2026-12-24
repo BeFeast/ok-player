@@ -42,6 +42,12 @@ final class PlayerSettings {
     var onClearHistory: (() -> Void)?
     var onAddSubtitleFile: (() -> Void)?
     var onOpenSubtitleServices: (() -> Void)?
+    /// Quit in the Dock and a logout reach the app while it is hidden or behind others,
+    /// where nobody would see the question of `stopsQuit`. A test can stand in for it.
+    var activateApp: () -> Void = {
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        NSApp.activate(ignoringOtherApps: true)
+    }
     /// The visible frame of the screen the player window is on: Settings and
     /// About open there (#1011).
     var playerScreenFrame: () -> CGRect? = { nil }
@@ -322,6 +328,17 @@ final class PlayerSettings {
     func close() {
         window?.close()
         window = nil
+    }
+
+    /// Quitting closes Settings, so an unsaved mpv.conf edit stops it until the viewer
+    /// has decided; then `quit` runs. False when there is nothing to decide.
+    func stopsQuit(_ quit: @escaping () -> Void) -> Bool {
+        guard let window, window.hasUnsavedEdit else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        activateApp()
+        window.leaveEditor(quit)
+        return true
     }
 
     private func applyAppearance() {

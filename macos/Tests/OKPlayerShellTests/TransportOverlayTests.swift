@@ -426,6 +426,32 @@ final class TransportOverlayTests: XCTestCase {
         XCTAssertTrue(dispatched.isEmpty)
     }
 
+    /// VoiceOver on the Seek slider says the time and the length beside it, follows a
+    /// drag, and says nothing of the file before while the next one opens.
+    func testTheSeekSliderTellsVoiceOverTheTime() throws {
+        let bar = overlay.scrubber
+        overlay.query = { [unowned self] at in
+            var view = self.reply!
+            if at != nil { view.elapsed = "33:20" }
+            return view
+        }
+        overlay.sessionChanged(snapshot(.playing, duration: 4000))
+        XCTAssertEqual(bar.accessibilityValueDescription(), "16:40 of 01:06:40")
+        XCTAssertEqual((bar.accessibilityValue() as? NSNumber)?.doubleValue, reply.progress)
+        bar.mouseDown(with: try pointer(.leftMouseDown))
+        XCTAssertEqual(bar.accessibilityValueDescription(), "33:20 of 01:06:40")
+        bar.mouseUp(with: try pointer(.leftMouseUp))
+        XCTAssertEqual(bar.accessibilityValueDescription(), "16:40 of 01:06:40")
+
+        overlay.sessionChanged(snapshot(.opening, duration: nil))
+        XCTAssertNil(bar.accessibilityValueDescription())
+        XCTAssertNil(bar.accessibilityValue())
+
+        reply.total = "--:--"
+        overlay.sessionChanged(snapshot(.playing, duration: nil))
+        XCTAssertEqual(bar.accessibilityValueDescription(), "16:40", "a stream without a known length")
+    }
+
     func testTheMuteButtonAsksTheSessionToToggleMute() {
         overlay.sessionChanged(snapshot(.playing, duration: 4000))
         overlay.muteButton.performClick(nil)
