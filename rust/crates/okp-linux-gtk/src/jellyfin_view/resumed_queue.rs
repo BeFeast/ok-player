@@ -14,11 +14,7 @@ impl LibrarySurface {
         let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
             return;
         };
-        let waits = {
-            let state = self.state.borrow();
-            !okp_core::queue_resume::unauthorized_rows(state.playlist.list()).is_empty()
-        };
-        if waits && self.private_policy.get() {
+        if self.private_policy.get() {
             // Signed in during a private session. What follows comes back here.
             *self.chosen_title.borrow_mut() = chosen;
             self.epoch.set(self.epoch.get() + 1);
@@ -128,6 +124,23 @@ impl LibrarySurface {
             self.say_why(&Waits::Connecting, false);
         } else if Self::has_saved_session() {
             self.say_why(&refused(&Value::Null), false);
+        }
+    }
+
+    /// A film of a restored queue plays: its place is kept like that of any other film, from
+    /// the moment it plays and not while it is only shown.
+    pub(super) fn follow_restored(&self, open: Option<&str>, playhead: Option<Playhead>) {
+        let (Some(stream), Some(playhead)) = (open, playhead) else {
+            return;
+        };
+        if playhead.playing
+            && playhead.position < playhead.duration - 1.0
+            && okp_core::jellyfin::is_saved_playlist_stream(stream)
+            && self.cleared_title.borrow().as_deref() != Some(stream)
+            && !self.viewing.follows(stream)
+        {
+            self.viewing
+                .watch(self.client(), stream, false, self.viewing_writable.get());
         }
     }
 

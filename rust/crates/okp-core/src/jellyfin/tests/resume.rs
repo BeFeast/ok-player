@@ -4,7 +4,7 @@ use super::*;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
 use crate::queue_handoff::{FrontQueue, ShellQueueResume};
-use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot, claim_in, may_have_pending_queue};
+use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot, may_have_pending_queue};
 use std::path::Path;
 
 const DOCUMENT: &str = "queue-resume-jellyfin.json";
@@ -361,8 +361,6 @@ fn a_queue_still_being_read_goes_with_history_or_another_open() {
         leave(dir.path(), &queue(dir.path(), MINE), 5.0);
         let mut side = begin(dir.path());
         forget(&mut side);
-        // The thread that puts the document back may still run.
-        thread::sleep(Duration::from_millis(150));
         assert!(!dir.path().join(DOCUMENT).exists());
     }
 }
@@ -423,7 +421,7 @@ fn the_player_that_closed_last_decides_which_queue_comes_back() {
         thread::sleep(Duration::from_millis(2));
     };
     assert_eq!(taken.position, 3.0);
-    assert!(claim_in(dir.path(), Slot::Jellyfin).unwrap().is_none());
+    assert!(queue_resume::waiting(dir.path()).unwrap().is_none());
 
     // A quit in a file leaves one document as well, also when this start was private.
     leave(dir.path(), &list, 5.0);
@@ -522,4 +520,96 @@ fn a_song_over_the_waiting_title_leaves_it_on_disk_until_it_is_back() {
     shell.side.set_aside();
     shell.side.discard_kept();
     assert!(!shell.saved());
+}
+
+#[test]
+fn the_only_copy_of_a_waiting_queue_is_never_gone() {
+    let shell = Shell::shown();
+    let path = shell.dir.path().join(DOCUMENT);
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    // Reading it neither moves nor rewrites it, so a full disk or a crash costs nothing.
+    let stored = queue_resume::waiting(shell.dir.path()).unwrap().unwrap();
+    assert!(path.exists());
+    assert!(stored.read().unwrap().is_some());
+    assert!(show(shell.dir.path()).is_some());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        written
+    );
+}
+
+#[test]
+fn a_quit_while_a_refused_title_is_asked_for_again_keeps_it() {
+    let mut shell = Shell::shown();
+    let asked = shell
+        .side
+        .jellyfin_rows(&shell.list, Some(&MINE.repeat(64)));
+    // The server does not offer it now. The core keeps such a row with its reference.
+    let refused = reference(MINE).unavailable_row();
+    let answered = shell.side.answered(&asked, vec![refused], &shell.list);
+    let (old, row) = answered.unwrap().rows[0].clone();
+    assert!(shell.list.replace_item(&old, row.clone()));
+    // Retry: the engine opens it, and the window closes before the server has answered.
+    shell.side.cancel();
+    shell.side.restoring(row.clone(), 77.5);
+    let front = FrontQueue {
+        source: Some(&row),
+        ..front(&shell.list)
+    };
+    let writer = shell.side.quit(&front, SERVER_WAIT);
+    writer.expect("a writer").join().unwrap();
+    assert_eq!(show(shell.dir.path()).unwrap().2, 77.5);
+}
+
+#[test]
+fn a_library_film_is_kept_also_when_a_new_policy_withdrew_its_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let account = serde_json::to_vec(&json!({"User":{"Id":Uuid::from_u128(1),"Name":"Viewer"},
+        "ServerId":Uuid::from_u128(801),"AccessToken":"private-token"}))
+    .unwrap();
+    let (address, calls) = serve_with_headers(vec![
+        (200, account, ""),
+        (200, item_page(), ""),
+        (200, playback_info("original"), ""),
+        (206, vec![7], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let policy = json!({"action":"visibility","show_adult":true,"private_libraries":[],
+        "viewing":{"directory":dir.path()},"private_session":false});
+    request(&mut client, policy.clone());
+    request(&mut client, json!({"action":"resume"}));
+    let stream = request(&mut client, json!({"action":"play","id":ID}))["stream"].clone();
+    let stream = stream.as_str().unwrap().to_owned();
+    let film = PlaylistItem::Url(stream.clone());
+    let file = dir.path().join("a.mkv");
+    std::fs::write(&file, b"media").unwrap();
+    let file = PlaylistItem::Local(file);
+
+    let mut side = begin(dir.path());
+    side.opened_film(&stream);
+    request(&mut client, policy);
+    assert!(resume_pin(&stream).is_none(), "the policy withdrew it");
+    let list = Playlist::from_items(vec![file.clone(), film.clone()], Some(&film), false);
+    let playing = FrontQueue {
+        source: Some(&film),
+        position: Some(40.0),
+        ..front(&list)
+    };
+    let writer = side.quit(&playing, SERVER_WAIT);
+    writer.expect("a writer").join().unwrap();
+    let (_, back, position) = show(dir.path()).unwrap();
+    assert_eq!((back.len(), position), (2, 40.0));
+
+    // Also when a file is in front of it.
+    let list = Playlist::from_items(vec![file.clone(), film], Some(&file), false);
+    let playing = FrontQueue {
+        source: Some(&file),
+        position: Some(4.0),
+        ..front(&list)
+    };
+    let writer = side.quit(&playing, SERVER_WAIT);
+    writer.expect("a writer").join().unwrap();
+    assert!(may_have_pending_queue(dir.path()));
+    calls.join().unwrap();
 }

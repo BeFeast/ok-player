@@ -283,9 +283,12 @@ impl Viewing {
         *self.on_stopped.borrow_mut() = Some(handler);
     }
 
+    pub(crate) fn follows(&self, stream: &str) -> bool {
+        self.followed().as_deref() == Some(stream)
+    }
+
     /// The stream this follows, if any.
-    #[cfg(test)]
-    pub(crate) fn tracked(&self) -> Option<String> {
+    pub(crate) fn followed(&self) -> Option<String> {
         self.tracking.borrow().as_ref().map(|t| t.stream.clone())
     }
 

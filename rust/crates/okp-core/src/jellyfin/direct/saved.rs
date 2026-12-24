@@ -475,6 +475,39 @@ impl Ticket {
     }
 }
 
+/// A shell says where the playhead of `stream` is. A film of a saved row was opened by the
+/// decoder, which knows no account to keep places for: follow it from its first sample.
+pub(in crate::jellyfin) fn follow(
+    server: &Arc<Server>,
+    viewing: &mut crate::jellyfin::viewing::Viewing,
+    stream: &str,
+) -> Result<(), Failure> {
+    let Some(ticket) = ticket(stream).filter(|entry| {
+        !entry.music
+            && entry.state != State::Unavailable
+            && entry.server.ptr_eq(&Arc::downgrade(server))
+    }) else {
+        return Ok(());
+    };
+    let item = ticket.pin.item;
+    let info = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let sources = info["MediaSources"]
+        .as_array()
+        .ok_or(Failure::InvalidReply)?;
+    let source = sources
+        .iter()
+        .find(|source| source["Id"] == ticket.pin.edition && eligible(source))
+        .ok_or(Failure::NoDirectPlay)?;
+    let original = crate::jellyfin::viewing::Original {
+        item,
+        row: &json!({}),
+        source,
+        multiple: sources.len() != 1,
+        length: source["Size"].as_u64().unwrap_or(0),
+    };
+    viewing.open(server, original, &mut json!({"stream":stream}))
+}
+
 /// Runs on the decoder worker. Reuse Direct Play's exact PlaybackInfo,
 /// stream and range checks, without creating viewing/reporting grants.
 pub(super) fn open(location: &str) -> Option<Pending> {

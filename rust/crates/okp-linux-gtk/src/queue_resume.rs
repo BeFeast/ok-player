@@ -214,6 +214,10 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
         }
         if let Some(parked) = state.lanes.parked_mut() {
             for (row, waits) in state.queue_resume.wait_again(parked.queue.list(), all) {
+                if parked.queue.list().current() == Some(&row) {
+                    // Whoever signs in next is not to read whose film it was.
+                    parked.title = "Jellyfin title".to_owned();
+                }
                 parked.queue.authorized_row(&row, waits);
             }
         }
@@ -227,6 +231,19 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
     }
     crate::playlist_ops::retire_loaded_media(state);
     wait_for_account(state, front, position);
+}
+
+/// Whether a Jellyfin title of the last start is in front and did not open, with its place kept.
+pub(crate) fn title_waits(state: &PlayerState) -> bool {
+    let Some(url) = &state.current_url else {
+        return false;
+    };
+    state.media_load_state == network_media::MediaLoadState::Failed
+        && okp_core::jellyfin::is_direct_play(url)
+        && state
+            .queue_resume
+            .place_of(&PlaylistItem::Url(url.clone()))
+            .is_some()
 }
 
 /// Whether the title in front is one that came back and plays or can play now. Asking the
@@ -443,5 +460,10 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
         && forgets(&parked.queue)
     {
         parked.queue.keep_from_next_start();
+        if let Some(PlaylistItem::Url(url)) = parked.queue.list().current()
+            && okp_core::jellyfin::is_resume_placeholder(url)
+        {
+            state.queue_resume.discard_kept();
+        }
     }
 }

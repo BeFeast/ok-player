@@ -496,7 +496,7 @@ fn a_library_film_comes_back_after_music_where_it_was_and_is_followed_again() {
         player.until("the film is back at its place", || {
             (position() - left).abs() < 1.0 && playback().paused
         });
-        assert_eq!(player.library.viewing.tracked(), Some(second.clone()));
+        assert_eq!(player.library.viewing.followed(), Some(second.clone()));
         assert_eq!(
             player.library.playing_item(&second).as_deref(),
             Some(FILM),
@@ -562,7 +562,7 @@ fn a_film_whose_server_is_away_stays_parked_for_another_try() {
         player.settle();
         assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
         assert_ne!(player.stream(), first);
-        assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+        assert_eq!(player.library.viewing.followed(), Some(player.stream()));
         assert_eq!(player.played.get(), 1, "the film is on screen");
         server.never_heard_of_playback();
     });
@@ -601,7 +601,7 @@ fn a_film_parked_under_an_expired_sign_in_comes_back_for_its_own_account_only() 
                 player.return_to_film();
                 player.settle();
                 assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
-                assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+                assert_eq!(player.library.viewing.followed(), Some(player.stream()));
             } else {
                 assert_eq!(player.lanes(), (MediaLane::Music, None));
             }
@@ -630,7 +630,7 @@ fn a_film_the_client_no_longer_lists_comes_back_in_the_same_edition() {
         player.return_to_film();
         player.settle();
         assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
-        assert_eq!(player.library.viewing.tracked(), Some(player.stream()));
+        assert_eq!(player.library.viewing.followed(), Some(player.stream()));
         let lines = server.host.lines.lock().unwrap().join("\n");
         assert!(
             lines.contains("edit1") && !lines.contains("edit2"),

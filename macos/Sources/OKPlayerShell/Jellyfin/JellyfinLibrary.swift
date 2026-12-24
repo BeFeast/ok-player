@@ -600,6 +600,8 @@ final class JellyfinLibrary {
     }
 
     @ObservationIgnored private var armed: String?
+    /// What was open when the viewer cleared the places: it is not followed again.
+    @ObservationIgnored private var clearedStream: String?
     @ObservationIgnored private var lastSample: ViewingSample?
     @ObservationIgnored private var lastSent: TimeInterval = 0
     @ObservationIgnored private var cancelPendingObservations: () -> Void = {}
@@ -2129,6 +2131,7 @@ extension JellyfinLibrary {
         episodeSource = nil
         skipNextEpisode()
         viewingRequest += 1
+        clearedStream = lastSample?.stream ?? armed
         lastSample = nil
         armed = nil
         viewingHistory = []
@@ -2215,6 +2218,12 @@ extension JellyfinLibrary {
             if armed == previous.stream { armed = nil }
             lastSample = nil
             sendSample(previous, stopped: true, finished: finished)
+        }
+        // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
+        // follows it from its first sample. Songs are called "Music" there.
+        if snapshot.status == .playing, let stream, stream != clearedStream,
+           stream.hasPrefix("okpjellyfin://"), stream.contains("/Jellyfin.") {
+            armed = stream
         }
         guard let stream, armed == stream || lastSample?.stream == stream else { return }
         let ended = snapshot.status == .ended || snapshot.status == .idle
