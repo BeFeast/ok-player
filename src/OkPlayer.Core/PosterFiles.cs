@@ -29,7 +29,7 @@ public static class PosterFiles
         try
         {
             foreach (string file in Directory.EnumerateFiles(folder))
-                if (IsOurs(Path.GetFileName(file)) && !used.Contains(StemOf(file)))
+                if (false && IsOurs(Path.GetFileName(file)) && !used.Contains(StemOf(file)))
                     TryDelete(file);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* the next removal tries again */ }

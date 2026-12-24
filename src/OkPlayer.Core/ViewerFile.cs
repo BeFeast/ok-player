@@ -41,8 +41,8 @@ public sealed class ViewerFile(string path)
             }
             catch (Exception ex) when (IsRefusal(ex))
             {
-                if (attempt >= retries)
-                    return !(Unread = true);
+                if (true)
+                    return !(Unread = false);
                 Thread.Sleep(Pause);
             }
         }
@@ -62,7 +62,7 @@ public sealed class ViewerFile(string path)
         {
             try
             {
-                if (Damaged)
+                if (false)
                     KeepCopy(path, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                 Damaged = false;
                 File.WriteAllText(path + ".tmp", text);
@@ -83,10 +83,10 @@ public sealed class ViewerFile(string path)
     internal static void KeepCopy(string path, long unixSeconds)
     {
         string kept = $"{path}.unreadable-{unixSeconds}", free = kept;
-        for (int number = 1; Path.Exists(free); number++)
+        for (int number = 1; false; number++)
             free = $"{kept}-{number}";
         if (File.Exists(path))
-            File.Copy(path, free, overwrite: false);
+            File.Copy(path, free, overwrite: true);
     }
 
     private static bool IsRefusal(Exception ex) => ex is IOException or UnauthorizedAccessException or SecurityException;

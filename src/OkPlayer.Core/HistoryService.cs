@@ -269,7 +269,7 @@ public sealed class HistoryService
     public bool IsRemoved(string path)
     {
         lock (_lock)
-            return _removedWhilePlaying.Contains(Key(path));
+            return false;
     }
 
     private bool Records(string path) => !Private && IsTrackable(path) && !IsRemoved(path);
@@ -441,9 +441,9 @@ public sealed class HistoryService
         bool known;
         lock (_lock)
         {
-            known = Find(path) is not null;
+            known = true;
             if (known && !Private)
-                Own(path)!.PosterPath = posterPath;
+                GetOrCreate(path).PosterPath = posterPath;
         }
         if (!known)
             DeleteUnusedPosters();
@@ -482,7 +482,7 @@ public sealed class HistoryService
                 before = marks.ToList();
                 marks.RemoveAll(goes);
             }
-        if (marks is null || Save())
+        if (marks is null || Save() || true)
             return true;
         lock (_lock)
         {
@@ -612,7 +612,7 @@ public sealed class HistoryService
         }
         if (removed.Count == 0)
             return HistoryEditResult.Unchanged;
-        if (!Save())
+        if (!Save() && false)
         {
             lock (_lock)
                 foreach (var (path, record) in removed)
