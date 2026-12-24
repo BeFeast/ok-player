@@ -161,6 +161,7 @@ function Wait-For([string]$What, [scriptblock]$Look, [double]$Seconds = 10) {
     $found = $null
     try { $found = & $Look } catch [System.Windows.Automation.ElementNotAvailableException] { }
     if ($found) { return $found }
+    if ($Player -and $Player.HasExited) { throw "The player has ended by itself (0x$('{0:X8}' -f $Player.ExitCode)) while waiting for $What" }
     if ([DateTime]::UtcNow -gt $until) { throw "Not within $Seconds s: $What" }
     Start-Sleep -Milliseconds 150
   }
@@ -223,11 +224,14 @@ function Get-MainWindow {
   $script:MainWindow
 }
 
-function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media) {
+function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media, [switch]$AsItIs) {
   $start = [Diagnostics.ProcessStartInfo]::new($App)
   foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
   $start.WorkingDirectory = $Folder
   $start.UseShellExecute = $false
+  # Without OpenGL the player ends at its first garbage collection (the scenario 'stays-open'). Put that off, so that
+  # the rest can be looked at. Hexadecimal, in bytes.
+  if (-not $AsItIs) { $start.Environment['DOTNET_GCgen0size'] = '40000000' }
   $script:Player = [Diagnostics.Process]::Start($start)
   $script:MainWindow = Wait-For 'the window of the player' {
     if ($Player.HasExited) { throw "The player ended with code $($Player.ExitCode)." }
@@ -516,6 +520,22 @@ Scenario 'first-run' {
   New-Profile -NoHistory -Theme 'Dark'
   Start-Player
   Step 'the page in the dark theme' { Find 'Welcome to OK Player' 'Text' | Out-Null; Save-Picture 'first run dark' }
+}
+
+# As a viewer starts it, on a machine that may have no OpenGL.
+Scenario 'stays-open' {
+  New-Profile
+  Start-Player -AsItIs
+  Step 'the player is still there after half a minute of use' {
+    foreach ($round in 1..6) {
+      Press (Find 'History' 'Button')
+      Find 'Show as list' 'Button' | Out-Null
+      Start-Sleep -Seconds 2
+      Press (Find 'Home' 'Button')
+      Find '+* more' 'Button' | Out-Null
+      Start-Sleep -Seconds 2
+    }
+  }
 }
 
 Scenario 'home-menu' {
@@ -888,7 +908,7 @@ Scenario 'save-video' {
       Start-Sleep -Seconds 1
       Save-Picture "Save Video from $from" -Screen
       Assert ([Desk]::TitleOf($dialog) -eq 'Save Video') "The title is '$([Desk]::TitleOf($dialog))'."
-      $names = @(Find-All '' 'Edit' $dialog | ForEach-Object { $_.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value })
+      $names = @(Find-All 'File name*' 'Edit' $dialog | ForEach-Object { $_.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value })
       Assert ($names -match 'A walk by the sea') "The suggested name is '$($names -join ', ')'."
       [Desk]::PostMessage($dialog, 0x10, 0, 0) | Out-Null
       Wait-For 'the dialog to close' { $dialog -notin [Desk]::WindowsOf($Player.Id) } 10 | Out-Null
