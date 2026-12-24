@@ -58,7 +58,8 @@ public sealed partial class PlayerView
     /// there.</summary>
     private async void PlayMusic(MusicQueue queue)
     {
-        int pick = ++_musicPick, open = _openGeneration;
+        _queueResume.Cancel();
+        int pick = ++_musicPick, open = _openGeneration, switches = _queueResume.PrivateSwitches;
         bool there = await Task.Run(() => File.Exists(queue.First)); // a drive or server that is away takes its time
         if (_viewUnloaded || pick != _musicPick || open != _openGeneration)
             return; // something else was opened meanwhile
@@ -74,6 +75,8 @@ public sealed partial class PlayerView
         _shuffle = false;
         _playlist = queue.ToPlaylist();
         _playlist.Repeat = _repeat;
+        _queueResume.QueueOpened(_history.Private);
+        _queueResume.OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
     }

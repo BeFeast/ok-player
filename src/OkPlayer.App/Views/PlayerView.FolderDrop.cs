@@ -24,7 +24,8 @@ public sealed partial class PlayerView
     {
         // Claim a generation: anything the user opens while the scan runs wins over it. (_openGeneration is
         // UI-thread-only and bumped by OpenMedia/CloseFile; the continuations resume on the UI thread.)
-        int gen = _opens.NextGeneration();
+        _queueResume.Cancel();
+        int gen = _opens.NextGeneration(), switches = _queueResume.PrivateSwitches;
         var cancel = new CancellationTokenSource();
         Task<FolderScanResult?> scan = _folderDrop.ScanAsync(paths, cancel.Token);
         for (int waits = 1; await Task.WhenAny(scan, Task.Delay(250)) != scan; waits++)
@@ -56,8 +57,10 @@ public sealed partial class PlayerView
         {
             _shuffle = false; // a folder defines a natural order — honor it rather than shuffle it away
             _playlist = new Playlist(result.Media.Select(item => item.Path), first.Path, sort: false) { Repeat = _repeat };
+            _queueResume.QueueOpened(_history.Private);
             RebuildUpNext();
         }
+        _queueResume.OpenedSince(switches);
         Vm.Play();
         if (left is not null)
             ShowToast(left);

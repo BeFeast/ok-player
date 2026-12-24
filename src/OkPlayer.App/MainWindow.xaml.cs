@@ -14,7 +14,8 @@ public sealed partial class MainWindow : Window
     private bool _fullscreen;
     private Services.SystemMediaControlsService? _systemMediaControls;
 
-    public MainWindow(string? initialFile = null, double? resumeSeconds = null, int? subTrack = null, int? audioTrack = null)
+    public MainWindow(string? initialFile = null, double? resumeSeconds = null, int? subTrack = null, int? audioTrack = null,
+        bool named = false)
     {
         InitializeComponent();
         Title = "OK Player";
@@ -82,6 +83,7 @@ public sealed partial class MainWindow : Window
         App.Settings.Changed += Player.ApplyChangedSubtitleDefaults; // subtitle size/position changes apply live
         App.Settings.Changed += Player.ApplyAudioDefaults;     // loudness normalization toggles apply live
         App.Settings.Changed += Player.ApplyVideoDefaults;     // picture adjustment sliders apply live
+        Player.BeginQueueResume(named);
         if (!string.IsNullOrEmpty(initialFile))
             Player.QueueInitialFile(initialFile, resumeSeconds, subTrack, audioTrack); // command-line / library launch
     }

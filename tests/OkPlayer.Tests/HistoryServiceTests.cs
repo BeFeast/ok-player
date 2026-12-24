@@ -333,6 +333,21 @@ public class HistoryServiceTests : IDisposable
     }
 
     [Fact]
+    public void Remove_names_the_file_also_by_its_path_behind_a_link()
+    {
+        const string shown = @"C:\link\movie.mkv";
+        var h = New();
+        h.Record(shown, 10, 100);
+        h.AlsoKnownAs([(Movie, shown)]);
+        var removed = new List<string>();
+        h.Removed += removed.AddRange;
+
+        h.Remove(shown);
+
+        Assert.Equal([shown, Movie], removed);
+    }
+
+    [Fact]
     public void Remove_AbsentOrEmptyPath_ReturnsFalse_AndDoesNotFireChanged()
     {
         var h = New();

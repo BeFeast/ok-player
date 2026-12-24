@@ -639,8 +639,8 @@ point, duration or track id (the ABI reads them as "none"), an enum value outsid
 (undefined behaviour in Rust), and text with an embedded NUL or a lone surrogate.
 
 The other types in `OkPlayer.Core.Ffi` bind the rest of the default `okp-ffi` surface the same way:
-library navigation, update intervals, feedback, the playlist library and preview, Jellyfin, and the
-reference film. The Windows app loads the library at startup and logs its ABI version or why it is
+library navigation, update intervals, feedback, the playlist library and preview, the queue that comes back
+in the next start, Jellyfin, and the reference film. The Windows app loads the library at startup and logs its ABI version or why it is
 not usable. Its Jellyfin window uses the Jellyfin binding to sign in and browse. To play,
 it hands its own libmpv engine to `okp_jellyfin_add_stream_protocol`, which adds the core's `okpjellyfin://`
 stream protocol. The caller passes the address of `mpv_stream_cb_add_ro`, so `okp-ffi` still loads without

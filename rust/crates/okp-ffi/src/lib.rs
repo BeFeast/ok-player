@@ -60,6 +60,8 @@ mod library_navigation;
 pub use library_navigation::*;
 mod playlist_library;
 pub use playlist_library::*;
+mod queue_resume;
+pub use queue_resume::*;
 mod remote;
 pub use remote::*;
 

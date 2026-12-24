@@ -123,6 +123,7 @@ public sealed partial class PlayerView
 
     private void OnHistoryCleared() // on the UI thread: Settings asks for it
     {
+        _queueResume.HistoryCleared();
         _ = Jellyfin.ClearViewingAsync().ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);

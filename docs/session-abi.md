@@ -823,6 +823,30 @@ The call may come before or after `restore_queue`:
   gone), nothing opens. The other rows appear in Up Next, and the saved queue
   stays for a later launch until something else plays.
 
+A shell with a playlist and an engine of its own has no session to do this. It
+uses `okp_core::queue_handoff`, which follows the same rules over the same
+document: the Linux shell directly, the Windows shell through the
+`okp_queue_resume_*` functions. Those need no `live-mpv`. The shell passes
+one JSON request at a time to `okp_queue_resume_request(handle, request)`:
+
+- `{"op":"launch","configDir":"...","explicit":false,"private":false,"resume":true}`
+  once at the start. With `explicit` or without `resume` the saved queue is
+  dropped. With `private` it is neither read nor dropped.
+- `{"op":"ready"}` when the engine can take media, then `{"op":"take"}` for as
+  long as the reply says `"reading":true`. The reply's `queue` has `items`,
+  `index`, `repeat`, `autoAdvance` and `order`. The shell opens the current item
+  paused at the reply's `position`.
+- `{"op":"cancel"}` when anything else opens or closes, and
+  `{"op":"discardUnread"}` when History is cleared or loses an entry.
+- `{"op":"quit","queue":{...},"playing":true,"position":77.5,"private":false,"resume":true,"graceMs":1500}`
+  when the window closes, then `{"op":"finish"}`, the only step that waits, and
+  only until the grace period is over. `queue` is null when it must not come
+  back: it was played in a private session or holds something the viewer
+  removed from History.
+
+Both shells keep Jellyfin rows as unavailable rows. A queue whose current item is
+from Jellyfin is not kept: nothing asks the account for a new grant at the start yet.
+
 The bounded `queue-resume.json` document lives in the configuration directory.
 Local files are stored without `..`: the save names each one by the folder it
 really leads to, and a document that contains `..` is dropped when it is read.

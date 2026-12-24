@@ -47,6 +47,30 @@ public sealed class Playlist
         RebuildOrder();
     }
 
+    // A list as it was left; see Restore.
+    private Playlist(List<string> items, int index, IReadOnlyList<int> shuffledOrder)
+    {
+        _items = items;
+        _rng = new Random();
+        CurrentIndex = index;
+        _shuffle = shuffledOrder.Count > 0;
+        _order = new List<int>();
+        if (_shuffle)
+            _order.AddRange(shuffledOrder);
+        else
+            RebuildOrder();
+    }
+
+    /// <summary>A list as an earlier start left it: the same entry even among duplicates, and the same play order
+    /// instead of a new shuffle.</summary>
+    /// <param name="shuffledOrder">What <see cref="ShuffledOrder"/> was.</param>
+    public static Playlist Restore(
+        IEnumerable<string> items, int index, IReadOnlyList<int> shuffledOrder, RepeatMode repeat) =>
+        new(new List<string>(items), index, shuffledOrder) { Repeat = repeat };
+
+    /// <summary>The indices of <see cref="Items"/> in the order they play in when shuffled, otherwise empty.</summary>
+    public IReadOnlyList<int> ShuffledOrder => _shuffle ? _order : Array.Empty<int>();
+
     public IReadOnlyList<string> Items => _items;
     public int Count => _items.Count;
     public int CurrentIndex { get; private set; } // index into _items, or -1

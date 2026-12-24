@@ -1,6 +1,6 @@
 //! Up Next across a restart of the player (#993, #1313).
 //!
-//! What is kept, what is dropped and the file are `okp_session::queue_handoff`'s and
+//! What is kept, what is dropped and the file are `okp_core::queue_handoff`'s and
 //! `okp_core::queue_resume`'s. This module loads the queue that came back, paused, and says what
 //! is in front when the window closes. Of the two lanes only the one in front is kept.
 
@@ -99,7 +99,7 @@ pub(crate) fn save_queue_for_next_start(
         .then(|| state.mpv.as_ref()?.observed_playback_state().time_pos)
         .flatten();
     let front = FrontQueue {
-        playlist: &state.playlist,
+        playlist: state.playlist.for_next_start(),
         lane: state.lanes.active(),
         source: source.as_ref(),
         position,

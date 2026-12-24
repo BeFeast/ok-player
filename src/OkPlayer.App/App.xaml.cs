@@ -128,8 +128,8 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         Log.Step("App.OnLaunched: start");
-        // Load the shared Rust core (okp_ffi.dll) and record whether it is usable. Nothing in the app calls it yet
-        // and a dev build may come without it, so a failure is only logged. Off the UI thread (disk I/O).
+        // Load the shared Rust core (okp_ffi.dll) and record whether it is usable. A dev build may come
+        // without it, so a failure is only logged. Off the UI thread (disk I/O).
         System.Threading.Tasks.Task.Run(LogSharedCore);
         // Point the render layer's diagnostic sinks at the file logger BEFORE the video panel is created, so a
         // hang inside GL/D3D/libmpv init (which throws nothing) is still pinned to its last breadcrumb, and
@@ -144,10 +144,10 @@ public partial class App : Application
         AccentManager.Initialize();
         Settings.Changed += AccentManager.Apply; // re-apply when the accent source is toggled in Settings
         Log.Step("GetLaunchTarget (File.Exists on argv)");
-        var (file, resume, sub, audio) = GetLaunchTarget();
+        var (file, resume, sub, audio, named) = GetLaunchTarget();
         Log.Step($"launch target: file={(file is not null)}, resume={(resume is not null)}");
         Log.Step("MainWindow ctor: start");
-        var mw = new MainWindow(file, resume, sub, audio);
+        var mw = new MainWindow(file, resume, sub, audio, named);
         Log.Step("MainWindow ctor: done");
         // Publish the window and drain any redirect that raced ahead of it, atomically under the lock so a
         // redirect can't slip a file in after we read the stash but before the window is visible.
@@ -199,22 +199,25 @@ public partial class App : Application
     /// companion-library launch `OkPlayer.exe path --resume &lt;seconds&gt; [--sub N] [--audio N]` per PRD
     /// §13.1). Unpackaged apps receive argv on the process command line, not the activation args. Returns the
     /// first positional that is a URL or an existing file, plus the explicit resume position and the
-    /// subtitle/audio track preselection (each null when absent/malformed).</summary>
-    private static (string? File, double? Resume, int? Sub, int? Audio) GetLaunchTarget()
+    /// subtitle/audio track preselection (each null when absent/malformed). <c>Named</c>: the command line
+    /// names something to open, even if it is not there.</summary>
+    private static (string? File, double? Resume, int? Sub, int? Audio, bool Named) GetLaunchTarget()
     {
+        bool named = false;
         try
         {
             string[] argv = Environment.GetCommandLineArgs();
             var (files, resume, sub, audio) = OkPlayer.Core.LaunchArgs.Parse(argv.Length > 1 ? argv[1..] : Array.Empty<string>());
+            named = files.Count > 0;
             foreach (string f in files)
                 // A URL or a network path (UNC / mapped drive) is accepted WITHOUT File.Exists: statting a dead
                 // SMB mount on the UI thread here, before the window exists, freezes startup for the full SMB
                 // timeout (~60s). Hand the path to libmpv, which opens it off-thread and reports any failure.
                 if (f.Contains("://", StringComparison.Ordinal) || OkPlayer.Core.NetworkPath.IsNetwork(f) || File.Exists(f))
-                    return (f, resume, sub, audio);
+                    return (f, resume, sub, audio, named);
         }
         catch { /* never let argv parsing block startup */ }
-        return (null, null, null, null);
+        return (null, null, null, null, named);
     }
 
     /// <summary>A second launch redirected its activation here (single instance — see <see cref="Program"/>).

@@ -1,0 +1,225 @@
+using System.Diagnostics;
+using OkPlayer.Core.Ffi;
+
+namespace OkPlayer.Core.Tests.Ffi;
+
+/// <summary>Up Next from one start of the player to the next, through the real library and the disk.</summary>
+public sealed class QueueResumeTests : IDisposable
+{
+    /// <summary>Only a step that never happens uses this up.</summary>
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(40);
+
+    private readonly string _profile = Directory.CreateTempSubdirectory("okp-queue-").FullName;
+    private readonly List<string> _log = [];
+    private readonly string[] _files;
+
+    public QueueResumeTests()
+    {
+        _files = [.. new[] { "a.mkv", "Фильм.mkv", "c.mkv" }.Select(name => Path.Combine(_profile, name))];
+        foreach (string file in _files)
+            File.WriteAllText(file, "media");
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_profile, recursive: true); }
+        catch (IOException) { } // a write that was given up may still have its temporary file there
+    }
+
+    private bool Saved => File.Exists(Path.Combine(_profile, "queue-resume.json"));
+
+    private Playlist Queue() => new(_files, _files[1], sort: false);
+
+    private static FrontQueue Playing(Playlist queue) => new(queue, queue.Current, 77.5, AutoAdvance: true);
+
+    private QueueResume Start(bool named = false, bool privateSession = false, bool resume = true)
+    {
+        var start = new QueueResume(_profile, _log.Add);
+        start.Launch(named, privateSession, resume);
+        Assert.Empty(_log); // the library is there and answers
+        return start;
+    }
+
+    private static void Quit(QueueResume player, FrontQueue front, bool privateSession = false, bool resume = true)
+    {
+        player.Quit(front, privateSession, resume, Limit);
+        player.Finish();
+        player.Dispose();
+    }
+
+    private void Leave()
+    {
+        Quit(Start(named: true), Playing(Queue()));
+        Assert.True(Saved);
+    }
+
+    private static ResumedQueue? Taken(QueueResume player)
+    {
+        player.PlayerReady();
+        var clock = Stopwatch.StartNew();
+        while (player.Reading)
+        {
+            if (player.Take() is { } queue)
+                return queue;
+            Assert.True(clock.Elapsed < Limit, "The queue was never read.");
+            Thread.Sleep(2);
+        }
+        return null;
+    }
+
+    [Fact]
+    public void The_next_start_has_the_same_queue_entry_order_and_place_once()
+    {
+        string[] items = [_files[0], _files[1], _files[0], _files[2]];
+        var left = Playlist.Restore(items, 2, [3, 2, 0, 1], RepeatMode.All);
+        Quit(Start(), new FrontQueue(left, _files[0], 77.5, AutoAdvance: false));
+
+        using var next = Start();
+        var back = Taken(next);
+        Assert.NotNull(back);
+        Assert.Equal(items, back.Playlist.Items);
+        Assert.Equal(2, back.Playlist.CurrentIndex);
+        Assert.Equal([3, 2, 0, 1], back.Playlist.ShuffledOrder);
+        Assert.Equal(RepeatMode.All, back.Playlist.Repeat);
+        Assert.False(back.AutoAdvance);
+        Assert.Equal(77.5, back.Position);
+
+        using var third = Start();
+        Assert.Null(Taken(third));
+    }
+
+    [Fact]
+    public void A_file_whose_folder_is_still_listed_comes_back_alone()
+    {
+        Quit(Start(), new FrontQueue(null, _files[2], 5, AutoAdvance: true));
+
+        using var next = Start();
+        var back = Taken(next);
+        Assert.Equal([_files[2]], back!.Playlist.Items);
+        Assert.Equal(5, back.Position);
+    }
+
+    [Fact]
+    public void A_start_with_a_file_or_with_resume_off_drops_the_queue()
+    {
+        Leave();
+        using (var player = Start(named: true))
+            Assert.Null(Taken(player));
+        Assert.False(Saved);
+
+        Leave();
+        using (var player = Start(resume: false))
+            Assert.Null(Taken(player));
+        Assert.False(Saved);
+    }
+
+    [Fact]
+    public void A_private_start_neither_shows_nor_loses_the_queue()
+    {
+        Leave();
+        var player = Start(privateSession: true);
+        Assert.Null(Taken(player));
+        Quit(player, Playing(Queue()), privateSession: true);
+
+        using var next = Start();
+        Assert.NotNull(Taken(next));
+    }
+
+    [Fact]
+    public void What_opens_first_or_leaves_History_wins_over_a_queue_still_being_read()
+    {
+        Action<QueueResume>[] ways =
+        [
+            player => player.Cancel(),
+            player => player.PrivateChanged(true),
+            player => player.HistoryCleared(),
+            player => player.HistoryRemoved([_files[0]], null),
+        ];
+        foreach (var way in ways)
+        {
+            Leave();
+            var player = Start();
+            Assert.True(player.Reading);
+            way(player);
+            Assert.False(player.Reading);
+            Assert.Null(Taken(player));
+            Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
+            Assert.False(Saved);
+        }
+    }
+
+    [Fact]
+    public void A_queue_closed_before_it_was_shown_is_there_the_next_time()
+    {
+        Leave();
+        Quit(Start(), new FrontQueue(null, null, null, AutoAdvance: true));
+
+        using var next = Start();
+        Assert.Equal(_files, Taken(next)!.Playlist.Items);
+    }
+
+    [Fact]
+    public void Private_forgotten_and_stopped_media_do_not_come_back()
+    {
+        var queue = Queue();
+        var ways = new (string Way, Action<QueueResume> Leave, FrontQueue Front)[]
+        {
+            ("after a private session", player =>
+            {
+                player.PrivateChanged(true);
+                player.QueueOpened(privateSession: true);
+                player.PrivateChanged(false);
+            }, Playing(queue)),
+            ("chosen in a private session", player =>
+            {
+                player.PrivateChanged(true);
+                int switches = player.PrivateSwitches;
+                player.PrivateChanged(false);
+                player.QueueOpened(privateSession: false);
+                player.OpenedSince(switches);
+            }, Playing(queue)),
+            ("History cleared", player => player.HistoryCleared(), Playing(queue)),
+            ("an entry removed", player => player.HistoryRemoved([_files[2].ToUpperInvariant()], queue), Playing(queue)),
+            ("removed while the folder is listed", player => player.HistoryRemoved([_files[2]], null),
+                new FrontQueue(null, _files[0], 5, AutoAdvance: true)),
+            ("nothing plays", _ => { }, Playing(queue) with { Source = null }),
+            ("something else plays", _ => { }, Playing(queue) with { Source = _files[0] }),
+            ("a name that is not Unicode", _ => { }, Playing(new Playlist([_files[0], "\ud800.mkv"], _files[0], sort: false))),
+        };
+        foreach (var (way, leave, front) in ways)
+        {
+            var player = Start();
+            leave(player);
+            Quit(player, front);
+            Assert.False(Saved, way);
+        }
+        Quit(Start(), Playing(queue), privateSession: true);
+        Assert.False(Saved);
+        Quit(Start(), Playing(queue), resume: false);
+        Assert.False(Saved);
+    }
+
+    [Fact]
+    public void A_new_queue_after_a_private_session_and_one_without_the_removed_file_are_kept()
+    {
+        var player = Start();
+        player.PrivateChanged(true);
+        player.PrivateChanged(false);
+        int switches = player.PrivateSwitches;
+        player.QueueOpened(privateSession: false);
+        player.OpenedSince(switches);
+        player.HistoryRemoved([Path.Combine(_profile, "other.mkv")], Queue());
+        Quit(player, Playing(Queue()));
+        Assert.True(Saved);
+    }
+
+    [Fact]
+    public void A_write_that_takes_longer_than_the_limit_leaves_nothing()
+    {
+        var player = Start();
+        player.Quit(Playing(Queue()), privateSession: false, resume: true, TimeSpan.Zero);
+        player.Finish();
+        player.Dispose();
+        Assert.False(Saved);
+    }
+}
