@@ -181,10 +181,13 @@ pub(crate) fn delete_viewing_files(directory: &Path) {
 
 /// Where a film starts. The core's `resumeAt` is the place it verified for this edition,
 /// kept here or on the server; the listed position counts only when the core gave none and
-/// says the item may resume. A private session starts at the beginning.
+/// says the item may resume. A private session starts at the beginning, unless the viewer
+/// chose a chapter.
 pub(crate) fn start_position(start: VideoStart, reply: &Value, private: bool) -> f64 {
-    let VideoStart::Resume(listed) = start else {
-        return 0.0;
+    let listed = match start {
+        VideoStart::Resume(listed) => listed,
+        VideoStart::Beginning => return 0.0,
+        VideoStart::Chapter(at) => return at.max(0.0),
     };
     if private {
         return 0.0;

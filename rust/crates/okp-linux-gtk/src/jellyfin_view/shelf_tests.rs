@@ -310,6 +310,23 @@ impl Player {
         self.stream()
     }
 
+    /// Open the page of `id` and press the button there that ends in `label`.
+    fn press_on_page(&self, id: &str, label: &str) {
+        let home = self.on_home();
+        let place = home.iter().find(|(film, _)| film == id);
+        let place = place.map_or(0.0, |(_, at)| *at as f64);
+        let entry = json!({"id":id,"title":"A film"});
+        self.library.open_details(entry, id.to_owned(), place);
+        self.settle();
+        let page = self.library.details_box.upcast_ref();
+        let button = crate::tests::descendants_with_class(page, "okp-library-secondary-btn")
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().is_some_and(|text| text.ends_with(label)));
+        button.expect(label).emit_clicked();
+        self.settle();
+    }
+
     fn stream(&self) -> String {
         let url = self.state.borrow().current_url.clone();
         url.expect("a film of the library is open")
@@ -775,6 +792,74 @@ fn a_film_goes_on_in_its_edition_when_the_server_lists_another_one_first() {
             lines.contains("edit1") && !lines.contains("edit2"),
             "{lines}"
         );
+        // Also when it is started over on its page.
+        server.host.lines.lock().unwrap().clear();
+        player.press_on_page(FILM, "Play from beginning");
+        let lines = server.host.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("edit1") && !lines.contains("edit2"),
+            "{lines}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_film_page_opens_the_chapter_or_the_beginning_and_not_the_kept_place() {
+    on_gtk_thread(|| {
+        let mut sea = film(FILM, "A Night at Sea");
+        sea["Chapters"] = json!([
+            {"Name":"Harbour","StartPositionTicks":0},
+            {"Name":"Storm","StartPositionTicks":(20.0 * TICKS) as u64}
+        ]);
+        let server = Server::start(vec![sea]);
+        let folder = tempfile::tempdir().unwrap();
+        for (button, from, private) in [
+            ("Play from beginning", 0.0, false),
+            ("Storm", 20.0, false),
+            ("Storm", 20.0, true),
+        ] {
+            Player::start(&server, folder.path()).leave_at(FILM, 60.0);
+            let player = Player::start(&server, folder.path());
+            player.continues(&[(FILM, 60)]);
+            let silent = [("ao".to_owned(), "null".to_owned())];
+            let mut mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+            mpv.start_event_pump();
+            player.state.borrow_mut().mpv = Some(mpv);
+            if private {
+                crate::playback::set_private_session(&mut player.state.borrow_mut(), true);
+                player.poll();
+            }
+
+            player.press_on_page(FILM, button);
+            let position = || {
+                let state = player.state.borrow();
+                let mpv = state.mpv.as_ref().unwrap();
+                mpv.observed_playback_state().time_pos
+            };
+            player.until("the film opens", || position().is_some());
+            let first = position().unwrap();
+            player.until("the film plays", || position().is_some_and(|at| at > first));
+            let at = position().unwrap();
+            assert!(
+                (from..from + 15.0).contains(&at),
+                "{button}, private {private}: opened at {at}"
+            );
+
+            // The place kept afterwards is where the film was left, and none in private.
+            player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+            player.poll();
+            player.open_local("other.mkv");
+            player.poll();
+            let kept = Player::start(&server, folder.path()).on_home();
+            let kept = kept.first().map_or(0.0, |(_, at)| *at as f64);
+            let left = if private { 60.0 } else { from };
+            assert!(
+                (left..left + 30.0).contains(&kept),
+                "{button}, private {private}: kept {kept}"
+            );
+        }
+        server.never_heard_of_playback();
     });
 }
 

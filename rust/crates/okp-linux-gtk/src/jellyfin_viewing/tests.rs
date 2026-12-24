@@ -476,6 +476,16 @@ fn a_film_starts_where_the_core_says() {
 }
 
 #[test]
+fn a_chapter_that_was_chosen_wins_over_the_kept_place_also_in_a_private_session() {
+    let verified = json!({"stream":"s","canResume":true,"resumeAt":1200.0});
+    for private in [false, true] {
+        let chapter = |at| start_position(VideoStart::Chapter(at), &verified, private);
+        assert_eq!(chapter(14.5), 14.5);
+        assert_eq!(chapter(0.0), 0.0);
+    }
+}
+
+#[test]
 fn a_playhead_the_core_cannot_take_is_no_sample() {
     assert_eq!(Playhead::new(None, Some(10.0), true), None);
     assert_eq!(Playhead::new(Some(1.0), None, true), None);
