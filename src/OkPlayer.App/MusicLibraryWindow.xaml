@@ -60,7 +60,7 @@
 
         <Grid x:Name="BrowsePanel" Grid.Row="3" ColumnDefinitions="2*,3*" Visibility="Collapsed">
             <ListView x:Name="GroupList" Padding="16,0,8,16" SelectionMode="Single" SelectionChanged="OnGroupChanged"
-                      ContainerContentChanging="OnGroupShown" AutomationProperties.Name="Library">
+                      ContainerContentChanging="OnGroupShown" ContextRequested="OnGroupContextRequested" AutomationProperties.Name="Library">
                 <ListView.ItemContainerStyle>
                     <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -104,7 +104,7 @@
                             Foreground="{ThemeResource OkOnAccentBrush}" AutomationProperties.Name="Play all listed songs" />
                 </Grid>
                 <ListView x:Name="SongList" Grid.Row="1" Padding="8,0,16,16" SelectionMode="Single" DoubleTapped="OnSongDoubleTapped"
-                          KeyDown="OnSongKeyDown" AutomationProperties.Name="Songs">
+                          KeyDown="OnSongKeyDown" ContextRequested="OnSongContextRequested" AutomationProperties.Name="Songs">
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
