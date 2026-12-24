@@ -904,10 +904,10 @@
                         </StackPanel>
 
                         <TextBlock Text="Video" FontSize="12.5" FontWeight="SemiBold" Margin="0,12,0,8" />
-                        <VariableSizedWrapGrid x:Name="AssocVideoPanel" Orientation="Horizontal" ItemWidth="116" ItemHeight="34" />
+                        <VariableSizedWrapGrid x:Name="AssocVideoPanel" Orientation="Horizontal" ItemWidth="116" />
 
                         <TextBlock Text="Audio" FontSize="12.5" FontWeight="SemiBold" Margin="0,16,0,8" />
-                        <VariableSizedWrapGrid x:Name="AssocAudioPanel" Orientation="Horizontal" ItemWidth="116" ItemHeight="34" />
+                        <VariableSizedWrapGrid x:Name="AssocAudioPanel" Orientation="Horizontal" ItemWidth="116" />
 
                         <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,20,0,0" VerticalAlignment="Center">
                             <Button Content="Set as default in Windows&#x2026;" Click="OnOpenDefaultApps" CornerRadius="7" Padding="14,7"

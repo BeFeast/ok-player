@@ -17,7 +17,7 @@
             </SelectorBar>
             <AutoSuggestBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search music" QueryIcon="Find"
                             AutomationProperties.Name="Search music" VerticalAlignment="Center" TextChanged="OnSearchChanged" />
-            <Button Grid.Column="3" MinHeight="32" Padding="12,0" CornerRadius="7" Content="Music folders" FontSize="12.5">
+            <Button Grid.Column="3" MinHeight="32" Padding="12,4" CornerRadius="7" Content="Music folders" FontSize="12.5">
                 <Button.Flyout>
                     <Flyout x:Name="FoldersFlyout" Placement="BottomEdgeAlignedRight" Opening="OnFoldersOpening">
                         <StackPanel Width="340" Spacing="8">

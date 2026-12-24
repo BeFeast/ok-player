@@ -17,9 +17,9 @@
             <ctl:WrapRow Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center">
                 <AutoSuggestBox x:Name="SearchBox" Width="220" PlaceholderText="Search playlists and tracks" QueryIcon="Find"
                                 AutomationProperties.Name="Search playlists and tracks" TextChanged="OnSearchChanged" />
-                <Button x:Name="LinkButton" MinHeight="32" Padding="12,0" CornerRadius="7" FontSize="12.5"
+                <Button x:Name="LinkButton" MinHeight="32" Padding="12,4" CornerRadius="7" FontSize="12.5"
                         Content="Add YouTube playlist&#x2026;" Click="OnAddLink" />
-                <Button x:Name="SaveButton" MinHeight="32" Padding="12,0" CornerRadius="7" FontSize="12.5"
+                <Button x:Name="SaveButton" MinHeight="32" Padding="12,4" CornerRadius="7" FontSize="12.5"
                         Content="Save queue&#x2026;" Click="OnSaveQueue" ToolTipService.ToolTip="Save the current queue as a playlist"
                         AutomationProperties.Name="Save the current queue as a playlist" />
             </ctl:WrapRow>

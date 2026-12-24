@@ -1226,7 +1226,7 @@ public sealed partial class SettingsWindow : Window
     {
         foreach (string ext in exts)
         {
-            var cb = new CheckBox { Content = ext, Tag = ext, FontSize = 12.5, MinWidth = 0, IsChecked = _assoc.IsAssigned(ext) };
+            var cb = new CheckBox { Content = ext, Tag = ext, FontSize = 12.5, MinWidth = 0, MinHeight = 34, IsChecked = _assoc.IsAssigned(ext) };
             cb.Checked += OnAssocToggle;
             cb.Unchecked += OnAssocToggle;
             host.Children.Add(cb);

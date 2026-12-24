@@ -278,6 +278,10 @@ public sealed partial class YouTubeSignInWindow : Window
 
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
+    // Only a text that does not fit is a stop for the keyboard, which scrolls it. Otherwise the page is the first stop.
+    private void OnAboutSizeChanged(object sender, SizeChangedEventArgs e) =>
+        About.IsTabStop = e.NewSize.Height > About.MaxHeight;
+
     private void OnClosed(object sender, WindowEventArgs e)
     {
         _closed = true;

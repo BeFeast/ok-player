@@ -21,7 +21,7 @@
                         ToolTipService.ToolTip="Read the folders again (F5)" AutomationProperties.Name="Refresh">
                     <FontIcon Glyph="&#xE72C;" FontSize="14" />
                 </Button>
-                <Button x:Name="AddButton" MinHeight="32" Padding="12,0" CornerRadius="7" FontSize="12.5"
+                <Button x:Name="AddButton" MinHeight="32" Padding="12,4" CornerRadius="7" FontSize="12.5"
                         Content="Add folder&#x2026;" Click="OnAddFolder" />
             </ctl:WrapRow>
         </Grid>

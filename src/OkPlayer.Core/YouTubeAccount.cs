@@ -93,8 +93,14 @@ public sealed class YouTubeSignInAttempt
     }
 
     /// <summary>Delete this attempt's profile. Its browser lets go of the files a moment after the window closes,
-    /// so a refusal is tried again for a while.</summary>
-    public bool RemoveProfile(int attempts = 40) => YouTubeAccount.RemoveFolder(ProfileFolder, attempts);
+    /// so a refusal is tried again for a while. Until it is gone the account says that something is left.</summary>
+    public bool RemoveProfile(int attempts = 40)
+    {
+        bool gone = YouTubeAccount.RemoveFolder(ProfileFolder, attempts);
+        if (gone)
+            _account.ProfileRemoved();
+        return gone;
+    }
 }
 
 /// <summary>What a sign-out removed.</summary>
@@ -294,6 +300,8 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     /// <summary>The sign-in was made, changed or removed. Raised on the thread that did it.</summary>
     public event Action? Changed;
 
+    internal void ProfileRemoved() => Changed?.Invoke();
+
     private string FilePath => Path.Combine(_directory, FileName);
 
     /// <summary>Holds one folder per sign-in window, each gone when its window is.</summary>
@@ -316,10 +324,12 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IDisposable
     {
         get
         {
+            string? open = _attempt?.ProfileFolder; // in use by the sign-in window that is open, so nothing left
             try
             {
                 return Path.Exists(FilePath) || Staged() is not { Length: 0 } || YouTubeCookieFile.AnyLeft(CookieFolder)
-                    || (Directory.Exists(ProfilesFolder) && Directory.EnumerateFileSystemEntries(ProfilesFolder).Any());
+                    || (Directory.Exists(ProfilesFolder)
+                        && Directory.EnumerateFileSystemEntries(ProfilesFolder).Any(entry => entry != open));
             }
             catch (Exception e) when (IsStorageFailure(e))
             {

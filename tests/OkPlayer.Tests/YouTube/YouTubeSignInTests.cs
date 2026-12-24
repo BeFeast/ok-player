@@ -489,6 +489,27 @@ public class YouTubeAccountTests
         Assert.True(Directory.Exists(second.ProfileFolder));
     }
 
+    [Fact]
+    public void A_sign_in_window_that_closed_leaves_nothing_to_remove_once_its_profile_is_gone()
+    {
+        YouTubeAccount account = Open();
+        YouTubeSignInAttempt attempt = account.BeginSignIn()!;
+        Directory.CreateDirectory(Path.Combine(attempt.ProfileFolder, "EBWebView"));
+        var seen = new List<YouTubeAccountState>();
+        account.Changed += () => seen.Add(account.State());
+
+        // The window is open: its profile is in use, not left from an earlier sign-in.
+        Assert.False(account.HasData);
+        Assert.Equal(YouTubeAccountState.NotSignedIn, account.State());
+
+        attempt.Cancel(); // it closes, and its browser still has the profile
+        Assert.Equal(YouTubeAccountState.LeftoverFiles, account.State());
+        Assert.Empty(seen);
+
+        Assert.True(attempt.RemoveProfile(attempts: 1));
+        Assert.Equal([YouTubeAccountState.NotSignedIn], seen); // whoever shows the state is told
+    }
+
     /// <summary>Keeps a folder from being deleted, as the browser of a sign-in window does for a moment after it
     /// closes: on Windows with a file held open, elsewhere with a folder that may not be written.</summary>
     private sealed class HeldProfile : IDisposable

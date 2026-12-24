@@ -370,10 +370,38 @@ public sealed partial class LibraryWindow : Window
             ShowToast("Folders cannot be removed in a private session.");
             return;
         }
-        string name = _folders.FirstOrDefault(row => row.Path == path)?.Title ?? path;
+        int at = _folders.TakeWhile(row => row.Path != path).Count();
+        string name = _folders.ElementAtOrDefault(at)?.Title ?? path;
+        string? next = (_folders.ElementAtOrDefault(at + 1) ?? _folders.ElementAtOrDefault(at - 1))?.Path;
+        bool wasOpen = _place.Folder == path;
         string? problem = await _library.RemoveAsync(path);
+        if (_closed)
+            return;
         ShowToast(problem ?? $"\u201C{name}\u201D is no longer in the library. Its files stay where they are.");
+        if (problem is null && wasOpen && next is not null)
+            Go(new LibraryPlace(next, Query: _place.Query)); // the one beside it, not the first of the list
+        FocusFolder(problem is null ? next : path);
     }
+
+    /// <summary>The row that had the focus is gone. The list makes its rows a moment later.</summary>
+    private void FocusFolder(string? path) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+    {
+        if (_closed)
+            return;
+        if (_folders.Count == 0)
+        {
+            EmptyAddButton.Focus(FocusState.Programmatic);
+            return;
+        }
+        Control? item = null;
+        if ((_folders.FirstOrDefault(row => row.Path == path) ?? FolderList.SelectedItem) is { } row)
+        {
+            FolderList.ScrollIntoView(row);
+            FolderList.UpdateLayout(); // or a row far down has no container yet
+            item = FolderList.ContainerFromItem(row) as Control;
+        }
+        (item ?? FolderList).Focus(FocusState.Programmatic);
+    });
 
     private async void OnAddFolder(object sender, RoutedEventArgs e)
     {

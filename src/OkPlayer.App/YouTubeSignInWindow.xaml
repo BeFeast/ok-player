@@ -10,9 +10,13 @@
                        Foreground="{ThemeResource OkTextSecondaryBrush}" />
         </Grid>
 
-        <TextBlock Grid.Row="1" Margin="24,0,24,10" TextWrapping="Wrap" FontSize="12.5"
-                   Foreground="{ThemeResource OkTextSecondaryBrush}"
-                   Text="This window belongs to OK Player and shows only the sign-in pages of Google and YouTube; your browsers are not read. OK Player keeps the YouTube and Google cookies of this sign-in, encrypted for your Windows account. It uses them only when YouTube refuses a video without a sign-in, and hands them to its own copy of yt-dlp for that one lookup. Private sessions stay signed out. YouTube may restrict accounts used with third-party tools. Remove the sign-in any time in Settings &#x2192; Integration &#x2192; YouTube." />
+        <!-- with large text it scrolls, so that the page below keeps most of the window -->
+        <ScrollViewer x:Name="About" Grid.Row="1" Margin="24,0,8,10" MaxHeight="152" UseSystemFocusVisuals="True"
+                      AutomationProperties.Name="About this sign-in">
+            <TextBlock Margin="0,0,16,0" TextWrapping="Wrap" FontSize="12.5" SizeChanged="OnAboutSizeChanged"
+                       Foreground="{ThemeResource OkTextSecondaryBrush}"
+                       Text="This window belongs to OK Player and shows only the sign-in pages of Google and YouTube; your browsers are not read. OK Player keeps the YouTube and Google cookies of this sign-in, encrypted for your Windows account. It uses them only when YouTube refuses a video without a sign-in, and hands them to its own copy of yt-dlp for that one lookup. Private sessions stay signed out. YouTube may restrict accounts used with third-party tools. Remove the sign-in any time in Settings &#x2192; Integration &#x2192; YouTube." />
+        </ScrollViewer>
 
         <InfoBar x:Name="Notice" Grid.Row="2" Margin="24,0,24,8" IsOpen="False" IsClosable="True" Severity="Informational" />
 

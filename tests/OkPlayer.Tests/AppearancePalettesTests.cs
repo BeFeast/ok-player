@@ -344,7 +344,7 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(expected.OnAccent, brushes["RadioButtonCheckGlyphFill"]);
         Assert.Equal(expected.OnAccent, brushes["AccentButtonForeground"]);
         Assert.Equal(expected.Link, brushes["AccentTextFillColorPrimaryBrush"]);
-        Assert.Equal(expected.Accent.WithAlpha(0xE6), brushes["AccentFillColorSecondaryBrush"]);
+        AssertReadableUnderThePointer(brushes, dark ? expected.Canvas : new AccentRgb(0xFF, 0xFF, 0xFF, 0xFF), palette.ToString());
         Assert.Equal(expected.Accent.WithAlpha(0xCC), brushes["AccentFillColorTertiaryBrush"]);
         Assert.Equal(expected.OnAccent.WithAlpha(0xB3), brushes["TextOnAccentFillColorSecondaryBrush"]);
         AtLeast(4.5, brushes["TextOnAccentFillColorPrimaryBrush"], brushes["AccentFillColorDefaultBrush"],
@@ -373,7 +373,34 @@ public class AppearancePalettesTests : IDisposable
         Assert.Equal(sysDark3, dark["TextOnAccentFillColorPrimaryBrush"]);
         AssertReadableSelection(light, "light");
         AssertReadableSelection(dark, "dark");
+        AssertReadableUnderThePointer(light, new AccentRgb(0xFF, 0xFF, 0xFF, 0xFF), "light");
         Assert.Equal(sysBase, light["TextControlSelectionHighlightColor"]); // dark enough as it is
+    }
+
+    [Fact]
+    public void WinUiAccentBrushes_UnderThePointerIsNoPalerThanASystemAccentThatIsPaleItself()
+    {
+        AccentRgb orange = new(0xFF, 0xF7, 0x63, 0x0C), any = new(0xFF, 0x80, 0x80, 0x80), white = new(0xFF, 0xFF, 0xFF, 0xFF);
+        AccentPalette sys = AccentPalette.FromSystem(orange, any, any, any, any, any, any);
+        var light = sys.WinUiAccentBrushes(dark: false).ToDictionary(e => e.Key, e => e.Color);
+        Assert.Equal(white, light["AccentButtonForeground"]);
+
+        AccentRgb shown = Over(light["AccentButtonBackgroundPointerOver"], white);
+
+        // As readable as at rest, and not a jump to another colour.
+        AtLeast(Contrast(white, orange), white, shown, "a pale accent under the pointer");
+        Assert.InRange(Contrast(white, shown), 0, Contrast(white, orange) + 0.2);
+    }
+
+    /// <summary>Under the pointer a tenth of the window shows through the accent, and its text stays readable.</summary>
+    private static void AssertReadableUnderThePointer(Dictionary<string, AccentRgb> brushes, AccentRgb window, string what)
+    {
+        foreach (string key in new[]
+            { "AccentFillColorSecondaryBrush", "AccentButtonBackgroundPointerOver", "ToggleButtonBackgroundCheckedPointerOver" })
+        {
+            Assert.Equal(0xE6, brushes[key].A);
+            AtLeast(4.5, brushes["AccentButtonForegroundPointerOver"], Over(brushes[key], window), $"{key} in {what}");
+        }
     }
 
     /// <summary>Windows writes selected text in white, whatever the colour behind it.</summary>
@@ -410,6 +437,12 @@ public class AppearancePalettesTests : IDisposable
 
     private static void AtLeast(double minimum, AccentRgb foreground, AccentRgb background, string what)
     {
+        double ratio = Contrast(foreground, background);
+        Assert.True(ratio >= minimum, $"{what}: {ratio:F2}:1, expected at least {minimum}:1");
+    }
+
+    private static double Contrast(AccentRgb foreground, AccentRgb background)
+    {
         // WCAG 2 contrast ratio.
         static double Luminance(AccentRgb c)
         {
@@ -421,7 +454,6 @@ public class AppearancePalettesTests : IDisposable
             return 0.2126 * Linear(c.R) + 0.7152 * Linear(c.G) + 0.0722 * Linear(c.B);
         }
         double a = Luminance(foreground), b = Luminance(background);
-        double ratio = (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
-        Assert.True(ratio >= minimum, $"{what}: {ratio:F2}:1, expected at least {minimum}:1");
+        return (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
     }
 }
