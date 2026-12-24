@@ -64,6 +64,8 @@ struct Host {
     expired: AtomicBool,
     /// The answer to "how can this be played" waits.
     slow: AtomicBool,
+    /// It has a library of films, which the viewer can open.
+    library: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -86,6 +88,7 @@ impl Server {
             away: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
+            library: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         let served = Arc::clone(&host);
@@ -214,6 +217,11 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             sources.reverse();
         }
         return json!({"MediaSources":sources});
+    } else if route.ends_with("/UserViews") && host.library.load(Ordering::SeqCst) {
+        vec![
+            json!({"Id":"00000000-0000-0000-0000-000000000901","Name":"Movies","Type":"CollectionFolder",
+            "CollectionType":"movies","IsFolder":true}),
+        ]
     } else if route.ends_with("/UserItems/Resume") {
         let started = |item: &Value| item["UserData"]["PlaybackPositionTicks"] != 0;
         items.into_iter().filter(started).collect()

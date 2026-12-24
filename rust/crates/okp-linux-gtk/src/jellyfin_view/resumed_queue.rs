@@ -14,17 +14,9 @@ impl LibrarySurface {
         let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
             return;
         };
-        // A song that began in the private session would end with that policy. It is applied
-        // when the song is over.
-        let plays = self
-            .state
-            .borrow()
-            .current_url
-            .as_deref()
-            .is_some_and(okp_core::jellyfin::is_direct_play);
-        if self.private_policy.get() && (!plays || queue_resume::title_waits(&self.state.borrow()))
-        {
+        if (self.private_policy.get() || self.policy_owed.get()) && self.takes_a_policy() {
             self.private_policy.set(false);
+            self.policy_owed.set(false);
             // Signed in during a private session. What follows comes back here.
             *self.chosen_title.borrow_mut() = chosen;
             self.epoch.set(self.epoch.get() + 1);
@@ -53,6 +45,25 @@ impl LibrarySurface {
         }
         self.say_why(&Waits::Connecting, chosen.is_some());
         self.ask_for(asked, chosen);
+    }
+
+    /// Whether a new policy would end nothing that plays. A song that began in the private
+    /// session would end with that policy, which is applied when the song is over.
+    fn takes_a_policy(&self) -> bool {
+        let state = self.state.borrow();
+        let plays = state
+            .current_url
+            .as_deref()
+            .is_some_and(okp_core::jellyfin::is_direct_play);
+        !plays || queue_resume::title_waits(&state)
+    }
+
+    /// Whether [`Self::resume_queue`] would send a policy that did not get through.
+    pub(super) fn sends_owed_policy(&self) -> bool {
+        self.policy_owed.get()
+            && self.is_signed_in()
+            && !self.state.borrow().private_session
+            && self.takes_a_policy()
     }
 
     /// A title whose address came during a private session did not load then.
@@ -145,6 +156,41 @@ impl LibrarySurface {
         }
     }
 
+    /// The film or episode behind `stream`, whichever address it has now.
+    pub(super) fn film_of(&self, stream: &str) -> Option<String> {
+        // In a private session the client does not say what its addresses are.
+        self.playing_item(stream)
+            .map(|id| film_key(&id))
+            .or_else(|| {
+                okp_core::jellyfin::resume_pin(stream).map(|(_, item, _)| item.simple().to_string())
+            })
+    }
+
+    /// Whether the place in `stream` may be kept: not that of a private session, and not one
+    /// the viewer has cleared.
+    pub(super) fn may_follow(&self, stream: &str) -> bool {
+        self.film_of(stream).is_none_or(|film| {
+            !self.private_films.borrow().contains(&film)
+                && !self.cleared_films.borrow().contains(&film)
+        })
+    }
+
+    /// What plays in a private session is not followed after it either.
+    pub(super) fn note_private(&self, open: Option<&str>, playhead: Option<Playhead>) {
+        if playhead.is_some_and(|playhead| playhead.playing)
+            && let Some(film) = open.and_then(|stream| self.film_of(stream))
+        {
+            self.private_films.borrow_mut().insert(film);
+        }
+    }
+
+    /// This row of Up Next begins anew, at its place from before the private session.
+    pub(crate) fn item_begins(&self, stream: &str) {
+        if let Some(film) = self.film_of(stream) {
+            self.private_films.borrow_mut().remove(&film);
+        }
+    }
+
     /// A film of a restored queue plays: its place is kept like that of any other film, from
     /// the moment it plays and not while it is only shown.
     pub(super) fn follow_restored(&self, open: Option<&str>, playhead: Option<Playhead>) {
@@ -154,9 +200,9 @@ impl LibrarySurface {
         if playhead.playing
             && playhead.position < playhead.duration - 1.0
             && okp_core::jellyfin::is_saved_playlist_stream(stream)
-            && self.cleared_title.borrow().as_deref() != Some(stream)
             && !self.viewing.follows(stream)
             && !self.viewing.has_refused(stream)
+            && self.may_follow(stream)
         {
             self.viewing
                 .watch(self.client(), stream, false, self.viewing_writable.get());
@@ -166,6 +212,7 @@ impl LibrarySurface {
     /// The core applies a content policy now, and `profile` names whose titles it opens.
     pub(super) fn policy_applied(&self, profile: Option<&str>, private: bool) {
         self.private_policy.set(private);
+        self.policy_owed.set(false);
         let before = self.playlist_profile.replace(profile.map(str::to_owned));
         self.earlier_profiles.borrow_mut().extend(before);
     }
@@ -202,4 +249,9 @@ impl LibrarySurface {
 fn refused(reply: &Value) -> Waits {
     let reason = reply["error"].as_str();
     Waits::Refused(reason.unwrap_or("Jellyfin did not answer.").to_owned())
+}
+
+/// An item of the server as this module compares it.
+pub(super) fn film_key(id: &str) -> String {
+    id.replace('-', "").to_ascii_lowercase()
 }

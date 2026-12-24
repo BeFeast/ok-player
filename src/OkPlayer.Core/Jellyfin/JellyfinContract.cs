@@ -169,7 +169,10 @@ internal sealed record JellyfinHistoryReply(JellyfinHome Home);
 
 /// <param name="Reported">False when the server was not told, because the file or its place there changed.</param>
 /// <param name="Watching">With an error: this place was not saved, but the core still follows the film.</param>
-internal sealed record JellyfinObserveReply(bool Saved = false, bool? Reported = null, bool Watching = false);
+/// <param name="Unknown">With an error: the core does not follow this stream any more, as after a new content policy or once
+/// its place was cleared. That is no failure.</param>
+internal sealed record JellyfinObserveReply(
+    bool Saved = false, bool? Reported = null, bool Watching = false, bool Unknown = false);
 
 internal sealed record JellyfinConsentReply(bool Sync = false, bool RevokePending = false);
 

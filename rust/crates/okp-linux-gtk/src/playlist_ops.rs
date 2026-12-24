@@ -721,7 +721,22 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     if new_media {
         present_new_media(state);
     }
+    if loaded {
+        item_begins(state);
+    }
     loaded
+}
+
+/// This item of Up Next begins, chosen or in its turn, at its place in the history. A lane that
+/// comes back or a Retry goes on where it was, and is not planned.
+fn item_begins(state: &Rc<RefCell<PlayerState>>) {
+    let (library, url) = {
+        let state = state.borrow();
+        (state.library.upgrade(), state.current_url.clone())
+    };
+    if let (Some(library), Some(url)) = (library, url) {
+        library.item_begins(&url);
+    }
 }
 
 /// Load a local file the playlist chose; Up Next is the playlist's to update.

@@ -731,18 +731,40 @@ impl Jellyfin {
                         if direct::saved::is_music(sample.stream()) {
                             return Ok(json!({}));
                         }
-                        if self.viewing.may_follow(&sample)
-                            && let Err(error) =
-                                direct::saved::follow(server, &mut self.viewing, sample.stream())
+                        let follows = self.viewing.may_follow(&sample);
+                        if self.viewing.was_cleared(sample.stream())
+                            || (follows && !direct::saved::can_follow(server, sample.stream()))
                         {
-                            // The next sample asks again. An expired sign-in ends it.
-                            return if matches!(error, Failure::Unavailable) {
-                                Ok(
+                            // The viewer cleared its place, or it is not this client's any more,
+                            // as after a new content policy. Not a failure of the history, and
+                            // no later sample will do better.
+                            return Ok(json!({"error":Failure::InvalidRequest.message(),
+                                "expired":false, "unknown":true}));
+                        }
+                        if follows {
+                            if !sample.plays() && !self.viewing.played_unseen(sample.stream()) {
+                                // Nothing to keep yet, and no mistake: a film may begin with
+                                // buffering. It is followed from the first sample that plays.
+                                return Ok(json!({"watching": !sample.stopped()}));
+                            }
+                            if let Err(error) =
+                                direct::saved::follow(server, &mut self.viewing, sample.stream())
+                            {
+                                // The next sample asks again. An expired sign-in ends it.
+                                let later = matches!(
+                                    error,
+                                    Failure::Unavailable | Failure::RateLimited | Failure::Redirect
+                                );
+                                if sample.stopped() || !later {
+                                    self.viewing.seen(sample.stream(), sample.stopped());
+                                    return Err(error);
+                                }
+                                self.viewing.plays_unseen(sample.stream());
+                                return Ok(
                                     json!({"error":error.message(), "expired":false, "watching":true}),
-                                )
-                            } else {
-                                Err(error)
-                            };
+                                );
+                            }
+                            self.viewing.seen(sample.stream(), sample.stopped());
                         }
                         return self.viewing.observe(server, sample);
                     }

@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Nobody goes on with the film on another device while it plays here for so long.
+const SHORT_OUTAGE: Duration = Duration::from_secs(60);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::jellyfin) struct Sample {
@@ -28,6 +31,15 @@ pub(in crate::jellyfin) struct Sample {
 impl Sample {
     pub(in crate::jellyfin) fn stream(&self) -> &str {
         &self.stream
+    }
+
+    /// The film moves. One that is paused, still buffering or stopped is not being watched.
+    pub(in crate::jellyfin) fn plays(&self) -> bool {
+        self.playing && !self.stopped
+    }
+
+    pub(in crate::jellyfin) fn stopped(&self) -> bool {
+        self.stopped
     }
 }
 
@@ -79,14 +91,42 @@ fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
 }
 
 impl Viewing {
-    /// Whether this sample is the first one of a stream that nobody follows yet. A stream
-    /// that only stopped or is shown paused was not watched.
+    /// Whether places are kept and nobody follows the stream of this sample yet.
     pub(in crate::jellyfin) fn may_follow(&self, sample: &Sample) -> bool {
-        sample.playing
-            && !sample.stopped
-            && self.writable()
+        self.writable()
             && !self.cleared.contains(&sample.stream)
             && self.active.iter().all(|open| open.stream != sample.stream)
+    }
+
+    /// The viewer cleared the places while `stream` was open.
+    pub(in crate::jellyfin) fn was_cleared(&self, stream: &str) -> bool {
+        self.writable() && self.cleared.contains(stream)
+    }
+
+    /// `stream` plays, but the server could not say anything about it.
+    pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str) {
+        self.unseen
+            .entry(stream.to_owned())
+            .or_insert_with(Instant::now);
+    }
+
+    pub(in crate::jellyfin) fn played_unseen(&self, stream: &str) -> bool {
+        self.unseen.contains_key(stream)
+    }
+
+    /// No more questions about `stream`. If it is followed now, what it played before that
+    /// counts too.
+    pub(in crate::jellyfin) fn seen(&mut self, stream: &str, stopped: bool) {
+        if let Some(since) = self.unseen.remove(stream)
+            && let Some(playback) = self.active.iter_mut().find(|open| open.stream == stream)
+        {
+            playback.observed_playing = true;
+            // What the server says of the film by now may be newer than what was watched here:
+            // another device can have gone on with it. A short failure does not matter.
+            if stopped || since.elapsed() > SHORT_OUTAGE {
+                playback.sync = false;
+            }
+        }
     }
 
     pub(in crate::jellyfin) fn open(

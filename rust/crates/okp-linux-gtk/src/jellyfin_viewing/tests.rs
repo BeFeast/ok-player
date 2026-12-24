@@ -16,6 +16,8 @@ const WAIT: Duration = Duration::from_secs(60);
 struct Server {
     url: String,
     lines: Arc<Mutex<Vec<String>>>,
+    /// It cannot say anything about a film for a while.
+    away: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -27,14 +29,15 @@ impl Server {
         let url = format!("http://{}/jf/", listener.local_addr().unwrap());
         let lines = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let away = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (lines, stop) = (Arc::clone(&lines), Arc::clone(&stop));
+            let (lines, stop, away) = (Arc::clone(&lines), Arc::clone(&stop), Arc::clone(&away));
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
-                            answer(&stream, &lines);
+                            answer(&stream, &lines, away.load(Ordering::SeqCst));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -47,6 +50,7 @@ impl Server {
         Self {
             url,
             lines,
+            away,
             stop,
             thread: Some(thread),
         }
@@ -66,7 +70,7 @@ impl Drop for Server {
     }
 }
 
-fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>) {
+fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool) {
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -99,6 +103,8 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>) {
             format!("Content-Range: bytes 0-0/{LENGTH}\r\nETag: \"one\"\r\n"),
             vec![0],
         )
+    } else if away && route.ends_with("/PlaybackInfo") {
+        (503, String::new(), Vec::new())
     } else {
         let json = if route.ends_with("/Users/AuthenticateByName") {
             json!({"User":{"Id":"00000000-0000-0000-0000-000000000011","Name":"Viewer"},
@@ -109,6 +115,8 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>) {
         } else if route.ends_with("/UserItems/Resume") || route.ends_with("/Items") {
             // Nothing on the server knows the place: it is kept on this computer only.
             json!({"Items":[{"Id":ID,"Name":"A Night at Sea","Type":"Movie",
+                "MediaSources":[{"Id":"edit","Protocol":"File","SupportsDirectPlay":true,
+                    "Container":"mkv","RunTimeTicks":RUNTIME_TICKS,"Size":LENGTH}],
                 "RunTimeTicks":RUNTIME_TICKS,"UserData":{"PlaybackPositionTicks":0,"Played":false}}],
                 "TotalRecordCount":1})
         } else {
@@ -132,6 +140,7 @@ struct Player {
     viewing: Rc<Viewing>,
     client: Client,
     notices: Rc<RefCell<Vec<String>>>,
+    place: ViewingPlace,
     keeps: bool,
 }
 
@@ -153,16 +162,16 @@ impl Player {
             viewing,
             client: Client::default(),
             notices,
+            place: ViewingPlace {
+                directory: folder.to_owned(),
+                retention_days: 0,
+            },
             keeps: false,
         };
         let login = player.ask(json!({"action":"login","server":server.url,
             "username":"Viewer","password":"a secret"}));
         assert!(login["user"].is_string(), "{login}");
-        let place = ViewingPlace {
-            directory: folder.to_owned(),
-            retention_days: 0,
-        };
-        let policy = player.ask(visibility_request(true, private, Some(&place)));
+        let policy = player.ask(visibility_request(true, private, Some(&player.place)));
         assert!(policy["error"].is_null(), "{policy}");
         player.keeps = keeps_places(&policy, private);
         // Home lists the film, as the shell's overview does after every sign-in.
@@ -215,6 +224,19 @@ impl Player {
         self.viewing
             .watch(Arc::clone(&self.client), &stream, private, self.keeps);
         (stream, start)
+    }
+
+    /// The film as a restored queue has it: a stream of a saved row, which no `play` opened.
+    fn saved_film(&self) -> String {
+        let profile =
+            self.ask(visibility_request(true, false, Some(&self.place)))["playlistProfile"].clone();
+        let batch = self.ask(json!({"action":"prepareplaylist","sources":[
+            {"kind":"jellyfin","profile":profile,"item":ID,"edition":"edit"}]}));
+        self.ask(json!({"action":"activateplaylist","batch":batch["playlistBatch"]}));
+        batch["playlistStreams"][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("a stream: {batch}"))
+            .to_owned()
     }
 
     /// One engine poll, then whatever it sent.
@@ -341,6 +363,33 @@ fn a_place_that_cannot_be_written_is_said_once_and_the_film_goes_on() {
     }
     let again = Player::start(&server, &folder, false);
     assert_eq!(again.play(false).1, 2210.0);
+}
+
+#[test]
+fn a_pause_while_the_server_is_away_does_not_end_a_film_of_a_restored_queue() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    {
+        let player = Player::start(&server, folder.path(), false);
+        let stream = player.saved_film();
+        player
+            .viewing
+            .watch(Arc::clone(&player.client), &stream, false, player.keeps);
+        server.away.store(true, Ordering::SeqCst);
+        player.poll(Some(&stream), 400.0, true, false);
+        assert_eq!(player.notices.borrow().len(), 1, "{:?}", player.notices);
+        player.poll(Some(&stream), 401.0, false, false);
+        assert_eq!(player.viewing.followed().as_deref(), Some(stream.as_str()));
+        assert_eq!(player.notices.borrow().len(), 1, "{:?}", player.notices);
+
+        server.away.store(false, Ordering::SeqCst);
+        player.poll(Some(&stream), 402.0, true, false);
+        player.poll(Some(&stream), 1500.0, true, false);
+        player.poll(None, 1500.0, false, false);
+        assert_eq!(player.notices.borrow().len(), 1, "{:?}", player.notices);
+    }
+    let again = Player::start(&server, folder.path(), false);
+    assert_eq!(again.play(false).1, 1500.0);
 }
 
 #[test]

@@ -1030,6 +1030,7 @@ fn a_film_of_a_saved_row_keeps_its_place_once_it_plays() {
         (200, account(1), ""),
         (200, rows, ""),
         (503, vec![], ""),
+        (429, vec![], ""),
         (200, original(&["edit"]), ""),
     ]);
     let mut client = Jellyfin::default();
@@ -1037,21 +1038,29 @@ fn a_film_of_a_saved_row_keeps_its_place_once_it_plays() {
     let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
     let stream = saved_film(&mut client, &profile);
 
-    // Shown paused, or stopped at once: nobody watched it, and nothing is asked.
-    let mut paused = observe(&stream, 600.0, false);
-    paused["playing"] = false.into();
-    assert!(request(&mut client, paused)["error"].is_string());
-    assert!(request(&mut client, observe(&stream, 600.0, true))["error"].is_string());
+    // Buffering at first, shown paused, or stopped at once: nobody watched it yet. That is
+    // no mistake, nothing is asked, and the shell may go on.
+    let mut still = observe(&stream, 600.0, false);
+    still["playing"] = false.into();
+    assert_eq!(
+        request(&mut client, still.clone()),
+        json!({"watching":true})
+    );
+    assert_eq!(
+        request(&mut client, observe(&stream, 600.0, true)),
+        json!({"watching":false})
+    );
 
     // The server is away for the first sample. The shell may go on.
     assert_eq!(
         request(&mut client, observe(&stream, 600.0, false))["watching"],
         true
     );
-    assert_eq!(
-        request(&mut client, observe(&stream, 601.0, false))["saved"],
-        true
-    );
+    // The viewer pauses before the server is back. The film was watched, so it is asked again.
+    let busy = request(&mut client, still.clone());
+    assert!(busy["error"].is_string(), "{busy}");
+    assert_eq!(busy["watching"], true);
+    assert_eq!(request(&mut client, still)["saved"], true);
     assert_eq!(
         request(&mut client, observe(&stream, 3000.0, true))["saved"],
         true
@@ -1063,12 +1072,148 @@ fn a_film_of_a_saved_row_keeps_its_place_once_it_plays() {
     assert!(kept.contains("3000"), "{kept}");
 
     let calls = calls.join().unwrap();
-    assert!(calls[3].line.contains("PlaybackInfo"));
+    assert_eq!(calls.len(), 5);
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|call| call.line.contains("PlaybackInfo"))
+    );
     assert!(
         calls
             .iter()
             .all(|call| !call.line.starts_with("POST /Sessions"))
     );
+}
+
+#[test]
+fn a_first_sample_that_does_not_play_costs_no_place() {
+    for away in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = movie();
+        let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+        row["MediaSources"] = info["MediaSources"].clone();
+        let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+        let mut answers = vec![(200, account(1), ""), (200, rows, "")];
+        if away {
+            answers.extend([(503, vec![], ""), (503, vec![], "")]);
+        }
+        answers.push((200, original(&["edit"]), ""));
+        let (url, calls) = serve_with_headers(answers);
+        let mut client = Jellyfin::default();
+        login(&mut client, &url);
+        let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+        let stream = saved_film(&mut client, &profile);
+        if away {
+            let missed = request(&mut client, observe(&stream, 600.0, false));
+            assert_eq!(missed["watching"], true, "{missed}");
+        }
+        let mut buffers = observe(&stream, 601.0, false);
+        buffers["playing"] = false.into();
+        let buffers = request(&mut client, buffers);
+        assert_eq!(buffers["watching"], true, "{buffers}");
+        assert_eq!(buffers["error"].is_string(), away, "{buffers}");
+        let plays = request(&mut client, observe(&stream, 602.0, false));
+        assert_eq!(plays["saved"], true, "{plays}");
+        calls.join().unwrap();
+    }
+}
+
+#[test]
+fn a_film_that_played_while_the_server_was_away_keeps_the_place_it_stopped_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows, ""),
+        (503, vec![], ""),
+        (200, original(&["edit"]), ""),
+        (503, vec![], ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+    let away = request(&mut client, observe(&stream, 600.0, false));
+    assert_eq!(away["watching"], true);
+    let stopped = request(&mut client, observe(&stream, 1500.0, true));
+    assert_eq!(stopped["saved"], true, "{stopped}");
+
+    // Cleared while the server is away again: that film is not followed any more either.
+    let away = request(&mut client, observe(&stream, 1600.0, false));
+    assert_eq!(away["watching"], true);
+    request(&mut client, json!({"action":"clearviewing"}));
+    let later = request(&mut client, observe(&stream, 1700.0, false));
+    assert!(later["error"].is_string(), "{later}");
+    assert!(later["watching"].is_null());
+    calls.join().unwrap();
+}
+
+#[test]
+fn a_film_that_played_while_the_server_was_away_overwrites_nothing_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let there = serde_json::to_vec(&progress(3120)).unwrap(); // perhaps from a TV meanwhile
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows, ""),
+        (503, vec![], ""),
+        (200, original(&["edit"]), ""),
+        (200, there, ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    let consent = request(&mut client, json!({"action":"consent","enabled":true}));
+    assert_eq!(consent["sync"], true);
+    let stream = saved_film(&mut client, &profile);
+    let away = request(&mut client, observe(&stream, 3100.0, false));
+    assert_eq!(away["watching"], true);
+    let stopped = request(&mut client, observe(&stream, 3110.0, true));
+    assert_eq!(stopped["saved"], true, "{stopped}");
+    assert!(stopped["reported"].is_null(), "{stopped}");
+    assert_eq!(calls.join().unwrap().len(), 5);
+}
+
+#[test]
+fn one_failed_request_does_not_end_the_sharing_of_a_film() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let rows = serde_json::to_vec(&json!({"Items":[row]})).unwrap();
+    let there = serde_json::to_vec(&progress(3120)).unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, rows, ""),
+        (503, vec![], ""),
+        (200, original(&["edit"]), ""),
+        (200, there.clone(), ""),
+        (200, original(&["edit"]), ""),
+        (200, there, ""),
+        (204, vec![], ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let profile = request(&mut client, scope(&dir, false))["playlistProfile"].clone();
+    request(&mut client, json!({"action":"consent","enabled":true}));
+    let stream = saved_film(&mut client, &profile);
+    let away = request(&mut client, observe(&stream, 3100.0, false));
+    assert_eq!(away["watching"], true);
+    // It buffers just then, or the viewer pauses.
+    let mut still = observe(&stream, 3101.0, false);
+    still["playing"] = false.into();
+    let still = request(&mut client, still);
+    assert_eq!(still["saved"], true, "{still}");
+    request(&mut client, observe(&stream, 3102.0, false));
+    let stopped = request(&mut client, observe(&stream, 3110.0, true));
+    assert_eq!(stopped["reported"], true, "{stopped}");
+    calls.join().unwrap();
 }
 
 #[test]
@@ -1094,6 +1239,12 @@ fn a_film_that_was_open_when_the_places_were_cleared_is_not_followed_again() {
     assert!(later["saved"].is_null());
     // The core refuses it by itself. It did not ask a server that is gone by now.
     assert!(later["watching"].is_null());
+    let mut paused = observe(&stream, 700.0, false);
+    paused["playing"] = false.into();
+    let paused = request(&mut client, paused);
+    assert!(paused["error"].is_string(), "{paused}");
+    assert!(paused["watching"].is_null());
+    assert_eq!(paused["unknown"], true, "no failure of the history");
     calls.join().unwrap();
 }
 

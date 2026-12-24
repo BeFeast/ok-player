@@ -195,6 +195,12 @@ public sealed partial class PlayerView : IQueueReturnPlayer
 
     void IQueueReturnPlayer.Renamed(string row) => _currentPath = row;
 
+    void IQueueReturnPlayer.GoOn()
+    {
+        if (!Vm.HasMedia || Vm.Position >= Vm.Duration - 1.0) // else the viewer went back in it meanwhile
+            MoveOn();
+    }
+
     void IQueueReturnPlayer.Refresh()
     {
         RebuildUpNext();
