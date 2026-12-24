@@ -131,7 +131,7 @@ public class YouTubeResolverTests
 
     // ---- the copies the player keeps up to date ----
 
-    private static readonly YouTubeToolset Updated = new("updated-yt-dlp.exe", "updated-deno.exe");
+    private static readonly YouTubeToolset Updated = new("updated-yt-dlp.exe", "updated-deno.exe", Own: true);
     private static readonly YouTubeToolset Bundled = new("yt-dlp.exe", "deno.exe");
 
     [Fact]
@@ -143,7 +143,7 @@ public class YouTubeResolverTests
         Assert.Equal([Updated, Bundled], Sets(Updated.YtDlp, Updated.Deno, Bundled.YtDlp, Bundled.Deno));
         Assert.Equal([Updated], Sets(Updated.YtDlp, Updated.Deno, null, null));
         // Only one of the two was updated yet.
-        Assert.Equal([new(Updated.YtDlp, Bundled.Deno), Bundled], Sets(Updated.YtDlp, null, Bundled.YtDlp, Bundled.Deno));
+        Assert.Equal([new(Updated.YtDlp, Bundled.Deno, Own: true), Bundled], Sets(Updated.YtDlp, null, Bundled.YtDlp, Bundled.Deno));
         Assert.Equal([new(Bundled.YtDlp, Updated.Deno)], Sets(null, Updated.Deno, Bundled.YtDlp, null));
         Assert.Equal([Bundled], YouTubeResolver.Toolsets(null, Bundled.YtDlp, Bundled.Deno));
         Assert.Empty(YouTubeResolver.Toolsets(null, null, Bundled.Deno));

@@ -936,6 +936,22 @@
                         <TextBlock x:Name="ScribeStatus" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left"
                                    FontSize="12" Foreground="{ThemeResource OkAccentTextBrush}" Margin="0,8,0,0" />
 
+                        <TextBlock Text="YOUTUBE" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
+                                   Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />
+                        <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
+                                   Foreground="{ThemeResource OkTextSecondaryBrush}"
+                                   Text="YouTube plays some videos only for a signed-in account, or after it asks to confirm that you are not a bot. Sign in once in OK Player's own window; your browsers are not read. Every video is still tried without the sign-in first, and a private session never uses it." />
+                        <TextBlock x:Name="YouTubeAccountStatus" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left"
+                                   FontSize="12.5" FontWeight="SemiBold" Margin="0,12,0,0" />
+                        <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,12,0,0" VerticalAlignment="Center">
+                            <Button x:Name="YouTubeSignInButton" Content="Sign in to YouTube&#x2026;" Click="OnYouTubeSignIn"
+                                    CornerRadius="7" Padding="16,7" FontSize="12.5" FontWeight="SemiBold" />
+                            <Button x:Name="YouTubeSignOutButton" Content="Sign out" Click="OnYouTubeSignOut" CornerRadius="7"
+                                    Padding="14,7" FontSize="12.5" Visibility="Collapsed" />
+                        </StackPanel>
+                        <TextBlock x:Name="YouTubeAccountNote" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left"
+                                   FontSize="12" Foreground="{ThemeResource OkAccentTextBrush}" Margin="0,8,0,0" />
+
                         <TextBlock Text="PRIVACY" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />
                         <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"

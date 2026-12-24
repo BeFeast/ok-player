@@ -26,10 +26,15 @@ public enum YouTubeErrorKind
 /// paths. The exception does not keep that text, so it cannot reach a log either.</summary>
 public sealed class YouTubeResolveException : Exception
 {
-    public YouTubeResolveException(YouTubeErrorKind kind) : base(YouTubeErrors.Message(kind)) => Kind = kind;
+    public YouTubeResolveException(YouTubeErrorKind kind, YouTubeSignInOffer offer = YouTubeSignInOffer.Unavailable)
+        : base(YouTubeErrors.Message(kind, offer)) => (Kind, Offer) = (kind, offer);
 
     public YouTubeErrorKind Kind { get; }
-    public string Title => YouTubeErrors.Title(Kind);
+
+    /// <summary>What signing in to YouTube could do about it.</summary>
+    public YouTubeSignInOffer Offer { get; }
+
+    public string Title => YouTubeErrors.Title(Kind, Offer);
 }
 
 /// <summary>Classifies yt-dlp failures and keeps private data out of messages and logs.</summary>
@@ -88,6 +93,30 @@ public static class YouTubeErrors
         return new YouTubeResolveException(kind);
     }
 
+    /// <summary>The title of a refusal that signing in has to do with.</summary>
+    public static string Title(YouTubeErrorKind kind, YouTubeSignInOffer offer) => offer switch
+    {
+        YouTubeSignInOffer.Offered => "Sign in to YouTube to play this video",
+        YouTubeSignInOffer.AlreadySignedIn => "YouTube refused your sign-in",
+        _ => Title(kind),
+    };
+
+    /// <summary>The words of a refusal that signing in has to do with. The wording follows the shared core's.</summary>
+    public static string Message(YouTubeErrorKind kind, YouTubeSignInOffer offer) => (offer, kind) switch
+    {
+        (YouTubeSignInOffer.Offered, YouTubeErrorKind.BotCheck) =>
+            "YouTube asked OK Player to confirm it is not a bot. Sign in to YouTube in OK Player once to play this video. OK Player opens its own sign-in window and reads no browser of yours.",
+        (YouTubeSignInOffer.Offered, _) =>
+            "YouTube plays this video only for a signed-in account. Sign in to YouTube in OK Player to play it. OK Player opens its own sign-in window and reads no browser of yours.",
+        (YouTubeSignInOffer.PrivateSession, YouTubeErrorKind.BotCheck) =>
+            "YouTube asked OK Player to confirm it is not a bot. A private session does not use your YouTube sign-in; turn Private session off and try again.",
+        (YouTubeSignInOffer.PrivateSession, _) =>
+            "YouTube plays this video only for a signed-in account. A private session does not use your YouTube sign-in; turn Private session off and try again.",
+        (YouTubeSignInOffer.AlreadySignedIn, _) =>
+            "YouTube refused this video even with your sign-in. Try again later, or sign in again in Settings \u2192 Integration \u2192 YouTube.",
+        _ => Message(kind),
+    };
+
     public static string Title(YouTubeErrorKind kind) => kind switch
     {
         YouTubeErrorKind.ToolMissing => "yt-dlp is not installed",
@@ -114,7 +143,7 @@ public static class YouTubeErrors
         YouTubeErrorKind.BotCheck =>
             "YouTube wants to confirm that this network is not a bot. Try again later.",
         YouTubeErrorKind.SignInRequired =>
-            "YouTube plays this video only for a signed-in account. OK Player for Windows cannot sign in to YouTube yet.",
+            "YouTube plays this video only for a signed-in account.",
         YouTubeErrorKind.PrivateVideo => "The owner made this video private.",
         YouTubeErrorKind.Unavailable =>
             "The video was removed, has not started yet, or is not available in your region.",

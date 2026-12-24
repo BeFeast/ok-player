@@ -141,7 +141,7 @@ public sealed partial class PlayerView : UserControl
 
     public PlayerView()
     {
-        _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools);
+        _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools, YouTubeSignIn.Account);
         _youTubePlaylists = new OkPlayer.Core.YouTubePlaylistOpener(_youTubeTools);
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
