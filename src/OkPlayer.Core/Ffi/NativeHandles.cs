@@ -73,3 +73,15 @@ internal sealed class FeedbackTextHandle : CoreTextHandle
         return true;
     }
 }
+
+/// <summary>Owns an <c>OkpYoutube*</c>. A call in progress keeps it alive.</summary>
+internal sealed class YouTubePageHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public YouTubePageHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.okp_youtube_free(handle);
+        return true;
+    }
+}
