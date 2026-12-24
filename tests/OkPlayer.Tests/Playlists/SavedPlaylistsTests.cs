@@ -105,12 +105,14 @@ public sealed class SavedPlaylistsTests : IDisposable
         Assert.Contains(why, _playlists.Problem);
         Assert.False(await _playlists.ReloadAsync());
         Assert.Contains(why, _playlists.Problem);
+        Assert.True(_playlists.ReloadHelps);
         Assert.Equal("Evening", Only.Label);
         Assert.Empty(_notes);
 
         _library.Failure = null;
         Assert.True(await _playlists.ReloadAsync());
         Assert.Null(_playlists.Problem);
+        Assert.False(_playlists.ReloadHelps);
     }
 
     [Fact]
@@ -133,6 +135,7 @@ public sealed class SavedPlaylistsTests : IDisposable
         await _playlists.ReloadAsync();
         Assert.False(await _playlists.RenameAsync(Only, "https://example.org"));
         Assert.Contains("name", _playlists.Problem);
+        Assert.False(_playlists.ReloadHelps); // another name does
         Assert.Equal("Evening", Only.Label);
     }
 
@@ -243,6 +246,9 @@ public sealed class SavedPlaylistsTests : IDisposable
         _page = (_, _) => throw new PlaylistPreviewException(PlaylistPreviewError.PlaylistTooLong);
         var problem = await Assert.ThrowsAsync<PlaylistProblem>(() => _playlists.LookUpAsync(Page, CancellationToken.None));
         Assert.Contains("500", problem.Message);
+        _page = (_, _) => throw new PlaylistPreviewException(PlaylistPreviewError.PlaylistUnavailable); // also without a network
+        problem = await Assert.ThrowsAsync<PlaylistProblem>(() => _playlists.LookUpAsync(Page, CancellationToken.None));
+        Assert.Contains("connection", problem.Message);
         Assert.Empty(_library.Saved);
     }
 
@@ -403,6 +409,7 @@ public sealed class SavedPlaylistsTests : IDisposable
         disk.SetResult([EntryState.Missing]);
         Assert.Null(await play);
         Assert.Contains("Nothing in this playlist", _playlists.Problem);
+        Assert.False(_playlists.ReloadHelps);
 
         using var other = new SavedPlaylists(_library, _app.Service, () => false, () => true, (_, _) => [],
             (_, _) => new TaskCompletionSource<IReadOnlyList<EntryState>>().Task);

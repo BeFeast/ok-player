@@ -549,6 +549,8 @@ public sealed partial class PlayerView : UserControl
             + " Details are in the log folder: %LOCALAPPDATA%\\OkPlayer\\logs";
         EngineNotice.Visibility = Visibility.Visible;
         EngineNotice.IsOpen = true;
+        EngineNotice.UpdateLayout(); // as large as the last time, it raises no SizeChanged
+        PlaceToast();
     }
 
     /// <summary>What was chosen in another window did not open. This window has said why, but it is behind that

@@ -97,6 +97,7 @@ public sealed partial class PlaylistsWindow : Window
 
         Notice.Message = _playlists.Problem ?? "";
         Notice.IsOpen = _playlists.Problem is not null;
+        ReloadButton.Visibility = Show(_playlists.ReloadHelps);
         HiddenText.Text = _playlists.HiddenNote ?? "";
         HiddenText.Visibility = Show(HiddenText.Text.Length > 0);
 
@@ -318,12 +319,20 @@ public sealed partial class PlaylistsWindow : Window
         FocusList();
     }
 
-    /// <summary>The row that had the focus may have been made again.</summary>
-    private void FocusList()
+    /// <summary>The row that had the focus may have been made again. The list makes its rows a moment later.</summary>
+    private void FocusList() => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
     {
-        if (!_closed && BrowsePanel.Visibility == Visibility.Visible)
-            PlaylistList.Focus(FocusState.Programmatic);
-    }
+        if (_closed || BrowsePanel.Visibility != Visibility.Visible)
+            return;
+        Control? row = null;
+        if (PlaylistList.SelectedItem is { } chosen)
+        {
+            PlaylistList.ScrollIntoView(chosen);
+            PlaylistList.UpdateLayout(); // or a row far down has no container yet
+            row = PlaylistList.ContainerFromItem(chosen) as Control;
+        }
+        (row ?? PlaylistList).Focus(FocusState.Programmatic);
+    });
 
     /// <summary>Show what a YouTube playlist holds, then save its link or a copy.</summary>
     private async void OnAddLink(object sender, RoutedEventArgs e)

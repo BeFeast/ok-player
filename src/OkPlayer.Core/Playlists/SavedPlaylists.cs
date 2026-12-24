@@ -30,6 +30,7 @@ public sealed class SavedPlaylists : IDisposable
     private CancellationTokenSource? _edit, _details, _opening;
     private bool _askedAccount, _disposed;
     private string _query = "";
+    private Exception? _failure; // the last thing that did not work, when its reason is known
 
     public SavedPlaylists(IPlaylistLibrary library, JellyfinService jellyfin, Func<bool> isPrivate, Func<bool> canPlayJellyfin,
         Func<string, CancellationToken, IReadOnlyList<PlaylistEntry>> readPage,
@@ -63,7 +64,10 @@ public sealed class SavedPlaylists : IDisposable
     public SavedPlaylist? Opening { get; private set; }
 
     /// <summary>Why the last thing did not work, or null.</summary>
-    public string? Problem { get; private set; }
+    public string? Problem => _failure is null ? null : PlaylistText.Explain(_failure);
+
+    /// <summary>Whether a reload may end <see cref="Problem"/>.</summary>
+    public bool ReloadHelps => PlaylistText.ReloadHelps(_failure);
 
     /// <summary>In the order they were saved.</summary>
     public IReadOnlyList<SavedPlaylist> Playlists { get; private set; } = [];
@@ -183,7 +187,7 @@ public sealed class SavedPlaylists : IDisposable
         if (IsPrivate || Selection?.Id == playlist?.Id)
             return;
         Selection = Playlists.FirstOrDefault(known => known.Id == playlist?.Id);
-        Problem = null;
+        _failure = null;
         ShowEntries();
         Changed?.Invoke();
     }
@@ -237,7 +241,7 @@ public sealed class SavedPlaylists : IDisposable
         {
             if (cancel.IsCancellationRequested)
                 return;
-            Problem = PlaylistText.Explain(e);
+            _failure = e;
         }
         LoadingEntries = false;
         Changed?.Invoke();
@@ -345,7 +349,7 @@ public sealed class SavedPlaylists : IDisposable
         if (IsPrivate || Busy || _disposed)
             return false;
         var edit = _edit = new CancellationTokenSource();
-        Problem = null;
+        _failure = null;
         Changed?.Invoke();
         bool done = false;
         try
@@ -356,7 +360,7 @@ public sealed class SavedPlaylists : IDisposable
         catch (Exception e) when (edit.IsCancellationRequested || e is OperationCanceledException || PlaylistText.Explain(e) is not null)
         {
             if (!edit.IsCancellationRequested)
-                Problem = PlaylistText.Explain(e);
+                _failure = e;
         }
         finally
         {
@@ -381,7 +385,7 @@ public sealed class SavedPlaylists : IDisposable
             return null;
         _opening?.Cancel();
         var opening = _opening = new CancellationTokenSource();
-        (Opening, Problem) = (playlist, null);
+        (Opening, _failure) = (playlist, null);
         Changed?.Invoke();
         try
         {
@@ -391,7 +395,7 @@ public sealed class SavedPlaylists : IDisposable
         catch (Exception e) when (opening.IsCancellationRequested || PlaylistText.Explain(e) is not null)
         {
             if (!opening.IsCancellationRequested)
-                Problem = PlaylistText.Explain(e);
+                _failure = e;
             return null;
         }
         finally
@@ -450,7 +454,7 @@ public sealed class SavedPlaylists : IDisposable
     public Task PrivateChangedAsync()
     {
         Stop();
-        (_all, Playlists, Selection, Problem, _query, Loaded, _askedAccount) = ([], [], null, null, "", false, false);
+        (_all, Playlists, Selection, _failure, _query, Loaded, _askedAccount) = ([], [], null, null, "", false, false);
         ShowEntries();
         SearchEnded?.Invoke();
         Changed?.Invoke();

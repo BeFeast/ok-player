@@ -566,8 +566,7 @@
 
                         <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,12,0,0" VerticalAlignment="Center">
                             <Button x:Name="MpvConfSaveBtn" Content="Save" Click="OnMpvConfSave" CornerRadius="7" Padding="16,7"
-                                    FontSize="12.5" FontWeight="SemiBold" Background="{ThemeResource OkAccentBrush}"
-                                    Foreground="{ThemeResource OkOnAccentBrush}" BorderThickness="0" />
+                                    FontSize="12.5" FontWeight="SemiBold" Style="{StaticResource AccentButtonStyle}" BorderThickness="0" />
                             <Button Content="Open config folder" Click="OnOpenConfigFolder" CornerRadius="7" Padding="14,7"
                                     FontSize="12.5" Background="Transparent" BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}" />
                             <TextBlock x:Name="MpvConfStatus" VerticalAlignment="Center" FontSize="12"
@@ -774,7 +773,7 @@
                                                     CornerRadius="7" Padding="14,7" FontSize="12.5" />
                                             <Button x:Name="RestartNowButton" Content="Restart to update" Click="OnRestartNow"
                                                     CornerRadius="7" Padding="14,7" FontSize="12.5" Visibility="Collapsed"
-                                                    Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}"
+                                                    Style="{StaticResource AccentButtonStyle}"
                                                     BorderThickness="0" />
                                         </StackPanel>
                                     </StackPanel>
@@ -912,8 +911,7 @@
 
                         <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,20,0,0" VerticalAlignment="Center">
                             <Button Content="Set as default in Windows&#x2026;" Click="OnOpenDefaultApps" CornerRadius="7" Padding="14,7"
-                                    FontSize="12.5" FontWeight="SemiBold" Background="{ThemeResource OkAccentBrush}"
-                                    Foreground="{ThemeResource OkOnAccentBrush}" BorderThickness="0" />
+                                    FontSize="12.5" FontWeight="SemiBold" Style="{StaticResource AccentButtonStyle}" BorderThickness="0" />
                             <TextBlock x:Name="AssocStatus" VerticalAlignment="Center" FontSize="12"
                                        Foreground="{ThemeResource OkAccentTextBrush}" />
                         </StackPanel>

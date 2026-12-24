@@ -375,6 +375,7 @@ public sealed partial class HistoryView : UserControl
     {
         string kept = HistoryFormat.RetentionLabel(App.Settings.SavedRetentionDays);
         RetentionText.Text = kept;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RetentionLink, kept);
         EndCapText.Text = $"End of history · {kept}";
         FooterPill.Text = HistoryFormat.RecordingLabel(isPrivate);
         FooterDot.Opacity = isPrivate ? 0.4 : 1.0;
@@ -439,8 +440,7 @@ public sealed partial class HistoryView : UserControl
     private void OnBackClick(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
     private void OnFooterLeftClick(object sender, RoutedEventArgs e) => CloseRequested?.Invoke(this, EventArgs.Empty);
     private void OnSettingsClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke(this, EventArgs.Empty);
-    private void OnRetentionClick(Microsoft.UI.Xaml.Documents.Hyperlink sender, Microsoft.UI.Xaml.Documents.HyperlinkClickEventArgs args)
-        => SettingsRequested?.Invoke(this, EventArgs.Empty);
+    private void OnRetentionClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke(this, EventArgs.Empty);
 
     // ---- row interaction ----
 

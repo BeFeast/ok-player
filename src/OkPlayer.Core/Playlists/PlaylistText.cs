@@ -49,6 +49,10 @@ public static class PlaylistText
         bool Has(string value) => value.Contains(text, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Whether reading the playlists again may end the problem.</summary>
+    internal static bool ReloadHelps(Exception? error) =>
+        error is PlaylistPreviewException or PlaylistLibraryException { Error: not PlaylistLibraryError.InvalidInput };
+
     /// <summary>Why something failed, or null for an error nobody expected.</summary>
     internal static string? Explain(Exception error) => error switch
     {
@@ -65,7 +69,7 @@ public static class PlaylistText
             "YouTube playlists need yt-dlp, which is not available.",
         PlaylistPreviewException { Error: PlaylistPreviewError.PlaylistTooLong } =>
             "This playlist has more than 500 entries. Choose a shorter one.",
-        PlaylistPreviewException => "Could not read this playlist. Check that it is public or unlisted.",
+        PlaylistPreviewException => "Could not read this playlist. Check your connection, and that the playlist is public or unlisted.",
         OkpCoreException => $"Playlists need {OkpCore.LibraryFileName}, which is missing or does not work here. Reinstall OK Player.",
         ArgumentException => "This text cannot be saved.", // not valid Unicode
         _ => null,

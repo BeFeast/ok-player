@@ -22,15 +22,17 @@ public sealed class LocalCatalogTests : IDisposable
     [Fact]
     public void Folders_are_kept_and_scanned()
     {
+        // The core reads these folders itself. On Windows, whose shell only asks for the list, it names them with a prefix.
+        string videos = OperatingSystem.IsWindows() ? @"\\?\" + _videos : _videos;
         using (var catalog = new LocalCatalog(_media.File("profile")))
         {
             catalog.SetPrivate(false);
             var added = catalog.Add(_videos, online: false);
-            Assert.Equal([new(_videos, Online: false, Available: true, Partial: false)], added.Folders);
+            Assert.Equal([new(videos, Online: false, Available: true, Partial: false)], added.Folders);
             Assert.False(added.Partial);
             Assert.Equal(["Episode.S01E2.mp4", "Episode.S01E10.mkv", "Feature.2021.1080p.mkv"], added.Items.Select(item => item.Filename));
             Assert.Equal(
-                new LocalVideo(Video("Feature.2021.1080p.mkv"), "Feature.2021.1080p.mkv", "Имя 🎬", LocalVideoKind.Movie, 2021, null, "2021 имя 🎬"),
+                new LocalVideo(Path.Combine(videos, "Feature.2021.1080p.mkv"), "Feature.2021.1080p.mkv", "Имя 🎬", LocalVideoKind.Movie, 2021, null, "2021 имя 🎬"),
                 added.Items[2]);
             Assert.Equal(LocalVideoKind.Episode, added.Items[0].Kind);
             Assert.Null(added.Items[0].Year);
@@ -38,12 +40,12 @@ public sealed class LocalCatalogTests : IDisposable
 
         using var next = new LocalCatalog(_media.File("profile"));
         Assert.Equal(3, next.Scan().Items.Count);
-        next.Check(Video("Episode.S01E2.mp4"));
+        next.Check(Path.Combine(videos, "Episode.S01E2.mp4"));
         next.SetPrivate(false);
-        var online = next.SetOnline(_videos, true);
+        var online = next.SetOnline(videos, true);
         Assert.True(Assert.Single(online.Folders).Online);
         Assert.Equal("Feature", online.Items[2].LookupTitle);
-        Assert.Empty(next.Remove(_videos).Folders);
+        Assert.Empty(next.Remove(videos).Folders);
         Assert.Empty(next.Scan().Items);
     }
 

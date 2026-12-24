@@ -87,11 +87,15 @@
                 </Grid>
 
                 <!-- subtitle + retention link -->
-                <TextBlock Margin="0,8,0,0" FontSize="13.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           TextWrapping="Wrap">
-                    <Run Text="Everything you&#x2019;ve opened &#x00B7; " /><Hyperlink Click="OnRetentionClick"
-                        Foreground="{ThemeResource OkAccentTextBrush}" UnderlineStyle="Single"><Run x:Name="RetentionText" /></Hyperlink>
-                </TextBlock>
+                <ctl:WrapRow Margin="0,8,0,0">
+                    <TextBlock Text="Everything you&#x2019;ve opened &#x00B7;" FontSize="13.5" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <!-- not a Hyperlink: its colour would be the one for the theme of Windows, not of the player -->
+                    <HyperlinkButton x:Name="RetentionLink" Click="OnRetentionClick" Padding="0" BorderThickness="0"
+                                     Foreground="{ThemeResource OkAccentTextBrush}">
+                        <TextBlock x:Name="RetentionText" FontSize="13.5" TextDecorations="Underline" TextWrapping="Wrap" />
+                    </HyperlinkButton>
+                </ctl:WrapRow>
 
                 <!-- what to list; Missing is offered only while there are files to find or remove -->
                 <ctl:WrapRow x:Name="FilterBar" Visibility="Collapsed" Margin="0,14,0,0" KeyDown="OnFilterKeyDown">
@@ -386,7 +390,7 @@
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             <Button x:Name="StateClearSearch" Visibility="Collapsed" Click="OnClearSearchClick" Margin="0,4,0,0"
                                     HorizontalAlignment="Center" CornerRadius="7" Padding="18,8" BorderThickness="0"
-                                    Background="{ThemeResource OkAccentBrush}" Foreground="{ThemeResource OkOnAccentBrush}">
+                                    Style="{StaticResource AccentButtonStyle}">
                                 <TextBlock Text="Clear search" FontSize="12" FontWeight="SemiBold" />
                             </Button>
                             <Button x:Name="StateShowAll" Visibility="Collapsed" Click="OnShowAllClick"

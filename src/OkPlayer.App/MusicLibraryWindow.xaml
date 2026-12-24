@@ -17,7 +17,7 @@
             </SelectorBar>
             <AutoSuggestBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search music" QueryIcon="Find"
                             AutomationProperties.Name="Search music" VerticalAlignment="Center" TextChanged="OnSearchChanged" />
-            <Button Grid.Column="3" Height="32" Padding="12,0" CornerRadius="7" Content="Music folders" FontSize="12.5">
+            <Button Grid.Column="3" MinHeight="32" Padding="12,0" CornerRadius="7" Content="Music folders" FontSize="12.5">
                 <Button.Flyout>
                     <Flyout x:Name="FoldersFlyout" Placement="BottomEdgeAlignedRight" Opening="OnFoldersOpening">
                         <StackPanel Width="340" Spacing="8">
@@ -54,8 +54,7 @@
             <FontIcon Glyph="&#xE8D6;" FontSize="36" Foreground="{ThemeResource OkTextSecondaryBrush}" />
             <TextBlock x:Name="EmptyText" TextWrapping="Wrap" TextAlignment="Center" Foreground="{ThemeResource OkTextSecondaryBrush}" />
             <Button x:Name="EmptyAddButton" Content="Add music folder&#x2026;" Click="OnAddFolder" HorizontalAlignment="Center" CornerRadius="7"
-                    Padding="18,8" FontWeight="SemiBold" BorderThickness="0" Background="{ThemeResource OkAccentBrush}"
-                    Foreground="{ThemeResource OkOnAccentBrush}" />
+                    Padding="18,8" FontWeight="SemiBold" BorderThickness="0" Style="{StaticResource AccentButtonStyle}" />
         </StackPanel>
 
         <Grid x:Name="BrowsePanel" Grid.Row="3" ColumnDefinitions="2*,3*" Visibility="Collapsed">
@@ -100,8 +99,7 @@
                         <TextBlock x:Name="SongsSummary" FontSize="12.5" Foreground="{ThemeResource OkTextSecondaryBrush}" />
                     </StackPanel>
                     <Button Grid.Column="2" Content="Play" Click="OnPlayAll" VerticalAlignment="Center" CornerRadius="7" Padding="22,8"
-                            FontWeight="SemiBold" BorderThickness="0" Background="{ThemeResource OkAccentBrush}"
-                            Foreground="{ThemeResource OkOnAccentBrush}" AutomationProperties.Name="Play all listed songs" />
+                            FontWeight="SemiBold" BorderThickness="0" Style="{StaticResource AccentButtonStyle}" AutomationProperties.Name="Play all listed songs" />
                 </Grid>
                 <ListView x:Name="SongList" Grid.Row="1" Padding="8,0,16,16" SelectionMode="Single" DoubleTapped="OnSongDoubleTapped"
                           PreviewKeyDown="OnSongKeyDown" ContextRequested="OnSongContextRequested" AutomationProperties.Name="Songs">
