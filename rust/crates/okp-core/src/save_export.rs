@@ -752,11 +752,6 @@ impl SavedVideoStore {
     }
 
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    #[must_use]
     pub fn saved_path(&self, original_url: &str) -> Option<&Path> {
         self.index.saved_path(original_url)
     }
@@ -1044,11 +1039,6 @@ impl SaveStagingJournal {
             path,
             lock: Mutex::new(()),
         }
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub fn register_copy_partial(&self, staging_path: &Path, target: &Path) -> io::Result<()> {

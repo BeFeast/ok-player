@@ -700,9 +700,7 @@ pure core so the Windows shell renders the same model once its port lands.
   `Playing` / `Failed`) is the single source of truth the loading, buffering, and error
   surfaces read from. The shell only *transitions* it — on `load_url`/`load_file`
   (`Loading`), the engine's `FileLoaded` lifecycle event (`Playing`), and a reported failure
-  (`EndFile::Error` or a load command returning `Err` → `Failed`). `classify_load_state`
-  encodes the priority (a failure wins over a stale `FileLoaded` flag); the shell never owns
-  that state machine.
+  (`EndFile::Error` or a load command returning `Err` → `Failed`).
 - **Live / unknown-duration sentinel.** `network_media::format_duration_total(is_url,
   duration)` renders the padded clock when the duration is known and the `--:--` sentinel
   only for a URL whose duration has not resolved — the Live/URL unknown-duration readout,
