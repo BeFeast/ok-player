@@ -106,6 +106,21 @@ public static class Desk
         if (SendInput(1, new[] { input }, Marshal.SizeOf<Input>()) != 1) throw new InvalidOperationException("The click was not taken.");
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct HighContrast { public int Size, Flags; public string Scheme; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SystemParametersInfo(uint action, uint parameter, ref HighContrast value, uint how);
+    [DllImport("user32.dll")] public static extern uint GetSysColor(int index);
+
+    /// <summary>Switches the high contrast of Windows, and says whether it is on now.</summary>
+    public static bool SetHighContrast(bool on)
+    {
+        var value = new HighContrast { Size = Marshal.SizeOf<HighContrast>(), Flags = on ? 1 : 0, Scheme = on ? "High Contrast Black" : null };
+        SystemParametersInfo(0x43, (uint)value.Size, ref value, 3);
+        var now = new HighContrast { Size = Marshal.SizeOf<HighContrast>() };
+        SystemParametersInfo(0x42, (uint)now.Size, ref now, 0);
+        return (now.Flags & 1) != 0;
+    }
+
     public static string Resolution(uint width, uint height)
     {
         var mode = new DevMode { Size = (ushort)Marshal.SizeOf<DevMode>() };
@@ -418,6 +433,38 @@ function Get-Look([System.Windows.Rect]$Box) {
     }
     [pscustomobject]@{ Coloured = $coloured; Strongest = $strongest; Contrast = $high - $low }
   } finally { $graphics.Dispose(); $image.Dispose() }
+}
+
+function Get-Luminance([System.Drawing.Color]$Color) {
+  $parts = foreach ($part in $Color.R, $Color.G, $Color.B) {
+    $c = $part / 255
+    $c -le 0.03928 ? $c / 12.92 : [Math]::Pow(($c + 0.055) / 1.055, 2.4)
+  }
+  0.2126 * $parts[0] + 0.7152 * $parts[1] + 0.0722 * $parts[2]
+}
+
+# The contrast of a label with what is behind it, as WCAG counts it: the most frequent colour in the button is the ground,
+# and the one farthest from it is the text, whose edges are blended.
+function Get-Contrast($Element) {
+  $box = $Element.Current.BoundingRectangle
+  $area = [System.Drawing.Rectangle]::new([int]$box.X + 5, [int]$box.Y + 5, [int]$box.Width - 10, [int]$box.Height - 10)
+  $image = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+  $graphics = [System.Drawing.Graphics]::FromImage($image)
+  try {
+    $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+    $count = @{}
+    for ($y = 0; $y -lt $area.Height; $y++) { for ($x = 0; $x -lt $area.Width; $x++) { $count[$image.GetPixel($x, $y).ToArgb()]++ } }
+  } finally { $graphics.Dispose(); $image.Dispose() }
+  $ground = [System.Drawing.Color]::FromArgb(($count.GetEnumerator() | Sort-Object Value | Select-Object -Last 1).Key)
+  $behind = Get-Luminance $ground
+  $best = [pscustomobject]@{ Ratio = 1.0; Text = $ground; Ground = $ground }
+  foreach ($argb in $count.Keys) {
+    $color = [System.Drawing.Color]::FromArgb($argb)
+    $light = Get-Luminance $color
+    $ratio = ([Math]::Max($light, $behind) + 0.05) / ([Math]::Min($light, $behind) + 0.05)
+    if ($ratio -gt $best.Ratio) { $best = [pscustomobject]@{ Ratio = $ratio; Text = $color; Ground = $ground } }
+  }
+  $best
 }
 
 function Find-Id([string]$Id, [IntPtr]$Window) {
@@ -1196,6 +1243,7 @@ function Test-Accents([string]$How) {
     $window = Open-Other 'YouTube'
     Save-Picture "$How, YouTube" $window
     & $see 'the chosen feed' (Get-Part (Find-All 'For Me' 'ListItem' $window | Select-Object -First 1) 10) 20
+    & $see 'the menu button' (Find-Id 'SideButton' $window).Current.BoundingRectangle 300
     Close-Window $window
   }
   Step "${How}: the page, a switch and a field of Settings" {
@@ -1206,6 +1254,11 @@ function Test-Accents([string]$How) {
     Save-Picture "$How, Settings Playback" $window
     & $see 'the chosen page' (Get-Part ([System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent((Find 'Playback' 'Text' $window))) 10) 20
     & $see 'a switch' (Get-Part (Find-Id 'ResumeToggle' $window) 48) 150
+    Select-Page 'Video' $window
+    Save-Picture "$How, Settings Video" $window
+    & $see 'a slider' (Find-Id 'BrightnessSlider' $window).Current.BoundingRectangle 100
+    Select-Page 'Integration' $window
+    & $see 'Select all' (Find 'Select all' 'Button' $window).Current.BoundingRectangle 20
     Select-Page 'Shortcuts' $window
     $search = Find-Id 'ShortcutSearch' $window
     $search.SetFocus()
@@ -1213,6 +1266,71 @@ function Test-Accents([string]$How) {
     Save-Picture "$How, Settings Shortcuts" $window
     & $see 'the field with the focus' $search.Current.BoundingRectangle 40
     Close-Window $window
+  }
+}
+
+$Segments = [ordered]@{
+  Appearance = 'ThemeLightBtn', 'ThemeDarkBtn', 'ThemeAutoBtn'
+  Playback = 'Speed075', 'Speed100', 'Speed125', 'Speed150', 'Speed200', 'Skip5', 'Skip10', 'Skip30'
+  Subtitles = 'SubSmall', 'SubNormal', 'SubLarge', 'SubBottom', 'SubRaised', 'SubStyleDefault', 'SubStyleBold', 'SubStyleClassic', 'SubStyleContrast'
+  Video = 'Hwdec1', 'Hwdec0'
+  Audio = 'Vol50', 'Vol75', 'Vol100'
+}
+
+function Test-Segments([string]$Where, [IntPtr]$Window) {
+  foreach ($page in $Segments.Keys) {
+    Step "${Where}: the labels of $page can be read" {
+      Select-Page $page $Window
+      [Desk]::SetCursorPos(5, 1000) | Out-Null
+      Start-Sleep -Milliseconds 400
+      Save-Picture "$Where, $page" $Window
+      $weak = foreach ($id in $Segments[$page]) {
+        $button = Find-Id $id $Window
+        $look = Get-Contrast $button
+        $text = '{0} {1:n1} ({2} on {3})' -f $button.Current.Name, $look.Ratio, $look.Text.Name.Substring(2), $look.Ground.Name.Substring(2)
+        Write-Line "  $Where, ${page}: $text"
+        if ($look.Ratio -lt 4.5) { $text }
+      }
+      Assert (-not $weak) "Below 4.5: $($weak -join '; ')."
+    }
+  }
+}
+
+# Settings in the theme of the player, when Windows has the other one.
+Scenario 'settings-contrast' {
+  $personal = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  foreach ($pair in @('Dark', 1, 'light'), @('Light', 0, 'dark')) {
+    $theme, $light, $windows = $pair
+    Set-ItemProperty $personal AppsUseLightTheme $light -Type DWord
+    New-Profile -Theme $theme
+    Start-Player
+    Press (Find 'Settings' 'Button' $MainWindow)
+    $window = Wait-Window 'Settings*'
+    Test-Segments "$theme on $windows" $window
+    Step "$theme on ${windows}: the note about hiding the controls is shown whole" {
+      Select-Page 'Playback' $window
+      $note = (Find 'Auto-hides the controls*' 'Text' $window).Current.BoundingRectangle
+      Assert ($note.Height -gt 22) "It is one line, $($note.Height) high."
+    }
+    Stop-Player
+  }
+  Set-ItemProperty $personal AppsUseLightTheme 1 -Type DWord
+}
+
+Scenario 'high-contrast' {
+  if (-not [Desk]::SetHighContrast($true)) { Skip 'Settings in high contrast' 'Windows did not switch it on.'; return }
+  try {
+    Start-Sleep -Seconds 4 # Windows changes its theme
+    New-Profile
+    Start-Player
+    Press (Find 'Settings' 'Button' $MainWindow)
+    $window = Wait-Window 'Settings*'
+    $system = [Desk]::GetSysColor(5)
+    Write-Line ('  the window colour of Windows: {0:X2}{1:X2}{2:X2}' -f ($system -band 255), ($system -shr 8 -band 255), ($system -shr 16 -band 255))
+    Test-Segments 'high contrast' $window
+  } finally {
+    Stop-Player
+    [Desk]::SetHighContrast($false) | Out-Null
   }
 }
 
