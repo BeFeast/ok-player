@@ -40,9 +40,9 @@ public sealed partial class PlayerView
         if (_library is not { } library)
             return;
         _queueResume.Cancel();
-        int chosen = ++_chosenOpens, switches = _queueResume.PrivateSwitches; // the latest choice wins
+        int chosen = Choose(), switches = _queueResume.PrivateSwitches; // the latest choice wins
         VideoToOpen found = await library.FindAsync(video);
-        if (_viewUnloaded || chosen != _chosenOpens)
+        if (_viewUnloaded || chosen != _opens.Choice)
             return; // something else was chosen meanwhile
         if (found.Path is not { } path)
         {
@@ -52,8 +52,11 @@ public sealed partial class PlayerView
         _history.AlsoKnownAs([(path, video.ShownPath)]); // what was saved for the path through a link still counts
         OpenMedia(path);
         if (_currentPath != path)
-            return; // it did not open, and the viewer has been told
-        _queueResume.OpenedSince(switches);
+        {
+            _libraryWindow?.Notify(NotOpenedNotice);
+            return;
+        }
+        OpenedSince(switches);
         Vm.Play();
     }
 
