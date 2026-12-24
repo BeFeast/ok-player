@@ -61,8 +61,7 @@ public sealed record AccentPalette(
 
         // Control-specific WinUI 3 brushes (XamlControlsResources resolves their defaults via StaticResource
         // inside its own dictionary, so overriding only AccentFillColorDefaultBrush in a sibling dictionary
-        // leaves ToggleSwitch, CheckBox, RadioButton, ContentDialog primary button and SelectorBar on Windows'
-        // accent unless their own ThemeResource brush keys are overridden too).
+        // leaves every control on Windows' accent unless its own ThemeResource brush keys are overridden too).
         yield return ("ToggleSwitchFillOn", accent);
         yield return ("ToggleSwitchFillOnPointerOver", accentHover);
         yield return ("ToggleSwitchFillOnPressed", accentPressed);
@@ -96,6 +95,29 @@ public sealed record AccentPalette(
         yield return ("AccentButtonForeground", onAccent);
         yield return ("AccentButtonForegroundPointerOver", onAccent);
         yield return ("AccentButtonForegroundPressed", onAccentPressed);
+
+        yield return ("ToggleButtonBackgroundChecked", accent);
+        yield return ("ToggleButtonBackgroundCheckedPointerOver", accentHover);
+        yield return ("ToggleButtonBackgroundCheckedPressed", accentPressed);
+        yield return ("ToggleButtonForegroundChecked", onAccent);
+        yield return ("ToggleButtonForegroundCheckedPointerOver", onAccent);
+        yield return ("ToggleButtonForegroundCheckedPressed", onAccentPressed);
+
+        yield return ("SliderTrackValueFill", accent);
+        yield return ("SliderTrackValueFillPointerOver", accentHover);
+        yield return ("SliderTrackValueFillPressed", accentPressed);
+        yield return ("SliderThumbBackground", accent);
+        yield return ("SliderThumbBackgroundPointerOver", accentHover);
+        yield return ("SliderThumbBackgroundPressed", accentPressed);
+
+        yield return ("HyperlinkButtonForeground", text);
+        yield return ("HyperlinkButtonForegroundPointerOver", secondaryText);
+        yield return ("HyperlinkButtonForegroundPressed", text.WithAlpha(0xCC));
+
+        yield return ("ProgressBarForeground", accent);
+        yield return ("ProgressRingForegroundThemeBrush", accent);
+        yield return ("ComboBoxItemPillFillBrush", accent);
+        yield return ("TextControlSelectionHighlightColor", accent);
 
         yield return ("SelectorBarItemPillFill", accent);
         yield return ("ListViewItemSelectionIndicatorBrush", accent);

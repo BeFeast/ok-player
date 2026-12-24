@@ -186,14 +186,18 @@ public sealed class HistoryTrash(
         }
     }
 
-    private TrashOutcome Refused(TrashProblem problem, Func<bool>? bringBack) =>
-        new(TrashEnd.Refused, problem, Closed: bringBack is not null,
-            BroughtBack: bringBack is not null && Try(bringBack, false));
+    private TrashOutcome Refused(TrashProblem problem, Func<bool>? bringBack)
+    {
+        // What has its name now is not what was playing, and nobody asked to open that.
+        bool itself = problem is not (TrashProblem.Replaced or TrashProblem.Link or TrashProblem.NotThere);
+        return new(TrashEnd.Refused, problem, Closed: bringBack is not null,
+            BroughtBack: itself && bringBack is not null && Try(bringBack, false));
+    }
 
     /// <summary>The file is in the Recycle Bin, and nothing that fails from here on may hide that.</summary>
     private TrashOutcome Moved(string path, bool closed)
     {
-        closed = closed || Try(() => close(path) is not null, false);
+        closed |= Try(() => close(path) is not null, false); // also when it was closed before: it may be open again
         HistoryEditResult entry = Try(() => forget(path), HistoryEditResult.NotSaved);
         Try(() => { drop?.Invoke(path); return true; }, false);
         return entry == HistoryEditResult.NotSaved
@@ -270,7 +274,7 @@ public sealed class HistoryTrash(
 public static class RecycleResults
 {
     /// <param name="inBin">Windows named its place in the Recycle Bin. That counts, whatever failed afterwards.</param>
-    /// <param name="handedOver">The shell was told to begin.</param>
+    /// <param name="handedOver">The shell was told to begin, and was not stopped.</param>
     /// <param name="stillThere">Null when the disk did not say.</param>
     public static RecycleResult After(bool inBin, bool handedOver, bool? stillThere) =>
         inBin ? RecycleResult.InBin

@@ -299,14 +299,14 @@
                         <ToggleSwitch x:Name="ResumeToggle" OnContent="Resume where you left off"
                                       OffContent="Always start from the beginning" Toggled="OnResumeToggled" />
                         <TextBlock Text="Reopens a file at the position you stopped (skips the opening and the last 30s)."
-                                   FontSize="11.5" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
+                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="11.5" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
 
                         <TextBlock Text="ON-SCREEN CONTROLS" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,22,0,8" />
                         <ToggleSwitch x:Name="HidePausedToggle" OnContent="Hide controls when paused"
                                       OffContent="Keep controls visible when paused" Toggled="OnHidePausedToggled" />
                         <TextBlock Text="Auto-hides the controls 2.5s after you pause, the same as during playback. Move the mouse to show them again."
-                                   FontSize="11.5" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
+                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="11.5" Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,4,0,0" />
 
                         <TextBlock Text="DEFAULT SPEED" FontSize="12" FontWeight="SemiBold" CharacterSpacing="60"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,24,0,10" />
@@ -329,7 +329,8 @@
                                 <Button x:Name="Skip30" Tag="30" Content="30s" Click="OnSkipStep" Width="52" CornerRadius="6" Padding="0,5" FontSize="12.5" Background="Transparent" BorderThickness="0" />
                             </StackPanel>
                         </Border>
-                        <TextBlock Text="The Left / Right arrows seek by this amount (J / L always jump 10s)." FontSize="11.5"
+                        <TextBlock Text="The Left / Right arrows seek by this amount (J / L always jump 10s)."
+                                   TextWrapping="Wrap" MaxWidth="520" HorizontalAlignment="Left" FontSize="11.5"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,8,0,0" />
                     </StackPanel>
 

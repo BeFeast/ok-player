@@ -41,6 +41,7 @@ public sealed class HistoryTrashTests : IDisposable
         public RecycleResult Result { get; set; } = RecycleResult.InBin;
         public List<string> Recycled { get; } = new();
         public int Looked { get; private set; }
+        public Action OnRecycle { get; set; } = () => { };
 
         public TrashFacts Look(string path)
         {
@@ -53,6 +54,7 @@ public sealed class HistoryTrashTests : IDisposable
             steps.Add("recycle");
             Recycled.Add(path);
             Assert.Equal(FilmFile, expected); // the one the viewer was asked about
+            OnRecycle();
             return Result;
         }
     }
@@ -65,7 +67,8 @@ public sealed class HistoryTrashTests : IDisposable
             if (!_playing)
                 return null;
             _steps.Add("close");
-            return () => { _steps.Add("bring back"); return _comesBack; };
+            _playing = false;
+            return () => { _steps.Add("bring back"); return _playing = _comesBack; };
         },
         _ => { _steps.Add("drop"); _onDrop(); },
         _failures.Add,
@@ -135,6 +138,19 @@ public sealed class HistoryTrashTests : IDisposable
     }
 
     [Fact]
+    public async Task AFilmOpenedAgainWhileItIsMoved_IsClosedOnceMore()
+    {
+        _playing = true;
+        Answers(Fine with { InUse = true }, Fine with { InUse = true }, Fine);
+        _bin.OnRecycle = () => _playing = true;
+
+        TrashOutcome outcome = await Move();
+
+        Assert.Equal(new[] { "ask", "close", "recycle", "close", "forget", "drop" }, _steps);
+        Assert.Equal((TrashEnd.Moved, true, false), (outcome.End, outcome.Closed, _playing));
+    }
+
+    [Fact]
     public async Task AFileThatStaysInUse_IsGivenUp_AndStays()
     {
         Answers(Fine with { InUse = true });
@@ -188,16 +204,38 @@ public sealed class HistoryTrashTests : IDisposable
         Assert.Equal(new[] { "ask" }, _steps);
     }
 
-    [Fact]
-    public async Task AFileThatChangesWhileItIsLetGo_IsLookedAtOnceMore()
+    public static TheoryData<TrashProblem, TrashFacts> NoLongerTheFilm => new()
+    {
+        { TrashProblem.Link, Fine with { IsLink = true } },
+        { TrashProblem.Replaced, Fine with { File = new FileIdentity(1, 8, 0) } },
+        { TrashProblem.NotThere, Fine with { Exists = false } },
+    };
+
+    [Theory]
+    [MemberData(nameof(NoLongerTheFilm))]
+    public async Task WhatTookThePlaceOfTheFilmWhileItWasLetGo_IsNeitherMovedNorOpened(TrashProblem problem, TrashFacts facts)
     {
         _playing = true;
         TrashFacts busy = Fine with { InUse = true };
-        Answers(Fine, busy, busy, Fine with { IsLink = true });
+        Answers(Fine, busy, busy, facts);
 
         TrashOutcome outcome = await Move();
 
-        Assert.Equal(new TrashOutcome(TrashEnd.Refused, TrashProblem.Link, Closed: true, BroughtBack: true), outcome);
+        Assert.Equal(new TrashOutcome(TrashEnd.Refused, problem, Closed: true), outcome);
+        Assert.Equal(new[] { "ask", "close", "wait" }, _steps);
+        Assert.EndsWith("Playback was closed", HistoryTrash.Say(outcome, "film.mkv"));
+    }
+
+    [Fact]
+    public async Task AFilmThatOutgrowsTheBinWhileItIsLetGo_IsBroughtBack()
+    {
+        _playing = true;
+        TrashFacts busy = Fine with { InUse = true };
+        Answers(Fine, busy, busy, Fine with { Size = 60 * Gigabyte });
+
+        TrashOutcome outcome = await Move();
+
+        Assert.Equal(new TrashOutcome(TrashEnd.Refused, TrashProblem.TooBig, Closed: true, BroughtBack: true), outcome);
         Assert.Equal(new[] { "ask", "close", "wait", "bring back" }, _steps);
         Assert.EndsWith("Playback is paused", HistoryTrash.Say(outcome, "film.mkv"));
     }

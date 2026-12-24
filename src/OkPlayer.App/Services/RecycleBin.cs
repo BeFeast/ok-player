@@ -1,9 +1,8 @@
 using System;
-using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
-using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using OkPlayer.Core;
 
@@ -77,8 +76,10 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
     {
         if (GetFileInformationByHandleEx(handle, FileIdInfo, out FILE_ID_INFO id, (uint)Marshal.SizeOf<FILE_ID_INFO>()))
             return new FileIdentity(id.VolumeSerialNumber, id.FileIdLow, id.FileIdHigh);
-        ulong index = (ulong)info.nFileIndexHigh << 32 | info.nFileIndexLow; // what other file systems have
-        return index == 0 ? null : new FileIdentity(info.dwVolumeSerialNumber, index, 0);
+        // What other file systems have. On FAT it is a place in the folder, which the next file may get.
+        ulong index = (ulong)info.nFileIndexHigh << 32 | info.nFileIndexLow;
+        ulong created = (ulong)(uint)info.ftCreationTime.dwHighDateTime << 32 | (uint)info.ftCreationTime.dwLowDateTime;
+        return index == 0 ? null : new FileIdentity(info.dwVolumeSerialNumber, index, created);
     }
 
     /// <summary>Open the file itself, not what a link leads to, as somebody who wants to delete it.</summary>
@@ -122,23 +123,28 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
     {
         try
         {
-            using RegistryKey? own = Registry.CurrentUser.OpenSubKey(
-                @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\" + volume[volume.IndexOf('{')..]);
-            var noRecycleFiles = new List<object?>();
-            var percents = new List<object?>();
-            foreach (RegistryKey root in new[] { Registry.LocalMachine, Registry.CurrentUser })
-            {
-                using RegistryKey? policy = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer");
-                noRecycleFiles.Add(policy?.GetValue("NoRecycleFiles"));
-                percents.Add(policy?.GetValue("RecycleBinSize"));
-            }
+            string own = @"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\" + volume[volume.IndexOf('{')..];
+            const string policy = @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
             long driveSize = GetDiskFreeSpaceExW(volume + '\\', out _, out ulong total, out _) ? (long)total : 0;
-            return RecycleBinRoom.From(own?.GetValue("NukeOnDelete"), own?.GetValue("MaxCapacity"), noRecycleFiles, percents, driveSize);
+            return RecycleBinRoom.From(
+                Setting(HKEY_CURRENT_USER, own, "NukeOnDelete"), Setting(HKEY_CURRENT_USER, own, "MaxCapacity"),
+                [Setting(HKEY_LOCAL_MACHINE, policy, "NoRecycleFiles"), Setting(HKEY_CURRENT_USER, policy, "NoRecycleFiles")],
+                [Setting(HKEY_LOCAL_MACHINE, policy, "RecycleBinSize"), Setting(HKEY_CURRENT_USER, policy, "RecycleBinSize")],
+                driveSize);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        catch (Win32Exception)
         {
             return null;
         }
+    }
+
+    /// <summary>A number from the registry, or null when it is not there. Throws for anything else: RegistryKey says null
+    /// for a value it failed to read as well, and that would pass for a bin without a limit.</summary>
+    private static object? Setting(int root, string key, string name)
+    {
+        uint size = sizeof(int);
+        int error = RegGetValueW(root, key, name, RRF_RT_REG_DWORD, 0, out int number, ref size);
+        return error == 0 ? number : IsNotFound(error) ? null : throw new Win32Exception(error);
     }
 
     public RecycleResult Recycle(string path, FileIdentity? expected = null)
@@ -189,6 +195,7 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
             if (operation is not null)
                 Marshal.ReleaseComObject(operation);
         }
+        handedOver &= sink?.Stopped != true;
         return RecycleResults.After(sink?.InBin == true, handedOver, handedOver ? IsThere(path, expected) : true);
     }
 
@@ -220,6 +227,9 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
     {
         private bool _recycles;
 
+        /// <summary>The shell was told to leave the file.</summary>
+        public bool Stopped { get; private set; }
+
         /// <summary>Windows named the place of the file in the Recycle Bin.</summary>
         public bool InBin { get; private set; }
 
@@ -228,6 +238,7 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
             _recycles = false;
             try { _recycles = (dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0 && mayGo(); }
             catch (Exception ex) { log(ex); }
+            Stopped = !_recycles;
             return _recycles ? S_OK : E_ABORT;
         }
 
@@ -286,6 +297,9 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
     private const int ERROR_PATH_NOT_FOUND = 3;
     private const int ERROR_ACCESS_DENIED = 5;
     private const int ERROR_SHARING_VIOLATION = 32;
+    private const int HKEY_CURRENT_USER = unchecked((int)0x80000001); // extended with its sign, as Windows has it
+    private const int HKEY_LOCAL_MACHINE = unchecked((int)0x80000002);
+    private const uint RRF_RT_REG_DWORD = 0x10;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
@@ -313,6 +327,9 @@ internal sealed class RecycleBin(Action<Exception> log) : IRecycleBin
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetDiskFreeSpaceExW(string lpDirectoryName, out ulong lpFreeBytesAvailableToCaller,
         out ulong lpTotalNumberOfBytes, out ulong lpTotalNumberOfFreeBytes);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegGetValueW(nint hkey, string lpSubKey, string lpValue, uint dwFlags, nint pdwType, out int pvData, ref uint pcbData);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, in Guid riid, out IShellItem ppv);
