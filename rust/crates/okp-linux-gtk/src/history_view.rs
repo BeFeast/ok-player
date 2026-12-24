@@ -112,38 +112,14 @@ fn compute_grid_columns(avail_width: i32, card_width: i32, gap: i32, max_cols: i
     ((avail_width + gap) / (card_width + gap)).clamp(1, max_cols)
 }
 
-const WELCOME_WRAPPER_WIDTH: i32 = 744;
-const WELCOME_HORIZONTAL_PADDING: i32 = 32;
 pub(crate) const RECENT_CARD_WIDTH: i32 = 194;
-#[allow(dead_code)]
 const RECENT_CARD_HEIGHT: i32 = 110;
-const RECENT_SHELF_ROW_HEIGHT: i32 = 148;
-const RECENT_GAP: i32 = 14;
-const HISTORY_COLUMN_WIDTH: i32 = 48;
-const HISTORY_BUTTON_SIZE: i32 = 36;
-const HISTORY_BUTTON_INSET: i32 = (HISTORY_COLUMN_WIDTH - HISTORY_BUTTON_SIZE) / 2;
-const WELCOME_CONTENT_WIDTH: i32 = WELCOME_WRAPPER_WIDTH - 2 * WELCOME_HORIZONTAL_PADDING;
-const WELCOME_SHELF_TRAILING_SPACE: i32 = WELCOME_WRAPPER_WIDTH
-    - 2 * WELCOME_HORIZONTAL_PADDING
-    - 3 * RECENT_CARD_WIDTH
-    - HISTORY_COLUMN_WIDTH
-    - 3 * RECENT_GAP;
-const WELCOME_ACTION_COLUMN_WIDTH: i32 = 132;
-const WELCOME_ACTION_GAP: i32 = 14;
-#[cfg(test)]
-const WELCOME_DROP_TARGET_WIDTH: i32 =
-    WELCOME_CONTENT_WIDTH - WELCOME_ACTION_COLUMN_WIDTH - WELCOME_ACTION_GAP;
-const WELCOME_ACTION_ROW_HEIGHT: i32 = 84;
 const HISTORY_WRAPPER_WIDTH: i32 = 1440;
 const HISTORY_ROW_MIN_HEIGHT: i32 = 60;
 const HISTORY_METADATA_WIDTH: i32 = 104;
 
 fn history_page_width(viewport_width: i32) -> i32 {
     viewport_width.clamp(0, HISTORY_WRAPPER_WIDTH)
-}
-
-fn welcome_action_row_stacks(width: i32) -> bool {
-    width < WELCOME_CONTENT_WIDTH
 }
 
 /// Let a run of idle-canvas prose reflow instead of setting a floor under the window.
@@ -1156,75 +1132,6 @@ pub(crate) fn load_history_source(state: &Rc<RefCell<PlayerState>>, source: Play
         }
         PlaylistItem::Url(url) => load_history_url(state, url),
     }
-}
-
-#[allow(dead_code)]
-fn recent_history_column(
-    surface: EmptySurface,
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) -> (gtk::FlowBoxChild, gtk::Button) {
-    let button = gtk::Button::from_icon_name("okp-go-next-symbolic");
-    button.add_css_class("okp-recents-history-button");
-    button.set_tooltip_text(Some("History"));
-    button.set_size_request(HISTORY_BUTTON_SIZE, HISTORY_BUTTON_SIZE);
-    // The round affordance keeps its own size inside the cell the shelf gives it. Filling
-    // would turn it into the cell-sized grey slab #702 reported next to the cards.
-    button.set_hexpand(false);
-    button.set_vexpand(false);
-    button.set_halign(gtk::Align::Center);
-    button.set_valign(gtk::Align::Center);
-    button.set_margin_start(HISTORY_BUTTON_INSET);
-    button.set_margin_end(HISTORY_BUTTON_INSET + WELCOME_SHELF_TRAILING_SPACE);
-    let vertical_margin = (RECENT_SHELF_ROW_HEIGHT - HISTORY_BUTTON_SIZE) / 2;
-    button.set_margin_top(vertical_margin);
-    button.set_margin_bottom(vertical_margin);
-    let button_surface = surface.clone();
-    let button_parent = parent.clone();
-    let button_state = Rc::clone(&state);
-    let button_toast = Rc::clone(&status_toast);
-    button.connect_clicked(move |_| {
-        button_surface.show_history(
-            &button_parent,
-            Rc::clone(&button_state),
-            Rc::clone(&button_toast),
-        );
-    });
-
-    let child = gtk::FlowBoxChild::new();
-    child.set_child(Some(&button));
-    (child, button)
-}
-
-#[allow(dead_code)]
-fn open_file_button(
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) -> gtk::Button {
-    let button = icon_text_button("okp-document-open-symbolic", "Open file…");
-    button.add_css_class("okp-idle-primary-button");
-    let parent = parent.clone();
-    button.connect_clicked(move |_| {
-        open_media_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast))
-    });
-    button
-}
-
-#[allow(dead_code)]
-fn open_url_button(
-    parent: &gtk::ApplicationWindow,
-    state: Rc<RefCell<PlayerState>>,
-    status_toast: Rc<StatusToast>,
-) -> gtk::Button {
-    let button = icon_text_button("okp-insert-link-symbolic", "Open URL…");
-    button.add_css_class("okp-idle-secondary-button");
-    let parent = parent.clone();
-    button.connect_clicked(move |_| {
-        open_url_dialog(&parent, Rc::clone(&state), Rc::clone(&status_toast));
-    });
-    button
 }
 
 /// Returns `(visible_count, remaining_count)` for a bounded History page.
@@ -2763,142 +2670,6 @@ fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
-// FlowBox gives both columns equal tracks. This widget keeps the canonical asymmetric wide
-// allocation while still reporting height-for-width stacking for narrow windows.
-mod welcome_action_row {
-    use super::*;
-    use gtk::subclass::prelude::*;
-    use gtk::{graphene, gsk};
-
-    #[derive(Default)]
-    pub(super) struct WelcomeActionRow {
-        pub(super) action: RefCell<Option<gtk::Widget>>,
-        pub(super) drop_target: RefCell<Option<gtk::Widget>>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for WelcomeActionRow {
-        const NAME: &'static str = "OkpWelcomeActionRow";
-        type Type = super::WelcomeActionRow;
-        type ParentType = gtk::Widget;
-    }
-
-    impl ObjectImpl for WelcomeActionRow {
-        fn dispose(&self) {
-            for child in [self.action.take(), self.drop_target.take()]
-                .into_iter()
-                .flatten()
-            {
-                child.unparent();
-            }
-        }
-    }
-
-    impl WidgetImpl for WelcomeActionRow {
-        fn request_mode(&self) -> gtk::SizeRequestMode {
-            gtk::SizeRequestMode::HeightForWidth
-        }
-
-        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let action = self.action.borrow();
-            let drop_target = self.drop_target.borrow();
-            let Some(action) = action.as_ref() else {
-                return (0, 0, -1, -1);
-            };
-            let Some(drop_target) = drop_target.as_ref() else {
-                return (0, 0, -1, -1);
-            };
-
-            match orientation {
-                gtk::Orientation::Horizontal => {
-                    let (action_min, _, _, _) = action.measure(orientation, -1);
-                    let (drop_min, _, _, _) = drop_target.measure(orientation, -1);
-                    (action_min.max(drop_min), WELCOME_CONTENT_WIDTH, -1, -1)
-                }
-                gtk::Orientation::Vertical => {
-                    let height = if for_size < 0 || !welcome_action_row_stacks(for_size) {
-                        WELCOME_ACTION_ROW_HEIGHT
-                    } else {
-                        2 * WELCOME_ACTION_ROW_HEIGHT + WELCOME_ACTION_GAP
-                    };
-                    (height, height, -1, -1)
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        fn size_allocate(&self, width: i32, _height: i32, baseline: i32) {
-            let action = self.action.borrow();
-            let drop_target = self.drop_target.borrow();
-            let (Some(action), Some(drop_target)) = (action.as_ref(), drop_target.as_ref()) else {
-                return;
-            };
-
-            action.allocate(
-                WELCOME_ACTION_COLUMN_WIDTH.min(width),
-                WELCOME_ACTION_ROW_HEIGHT,
-                baseline,
-                None,
-            );
-            let (drop_width, drop_y) = if welcome_action_row_stacks(width) {
-                (width, WELCOME_ACTION_ROW_HEIGHT + WELCOME_ACTION_GAP)
-            } else {
-                (width - WELCOME_ACTION_COLUMN_WIDTH - WELCOME_ACTION_GAP, 0)
-            };
-            let transform = gsk::Transform::new().translate(&graphene::Point::new(
-                if drop_y == 0 {
-                    (WELCOME_ACTION_COLUMN_WIDTH + WELCOME_ACTION_GAP) as f32
-                } else {
-                    0.0
-                },
-                drop_y as f32,
-            ));
-            drop_target.allocate(
-                drop_width,
-                WELCOME_ACTION_ROW_HEIGHT,
-                baseline,
-                Some(transform),
-            );
-        }
-
-        fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let widget = self.obj();
-            for child in [
-                self.action.borrow().clone(),
-                self.drop_target.borrow().clone(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                widget.snapshot_child(&child, snapshot);
-            }
-        }
-    }
-}
-
-glib::wrapper! {
-    struct WelcomeActionRow(ObjectSubclass<welcome_action_row::WelcomeActionRow>)
-        @extends gtk::Widget,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
-}
-
-impl WelcomeActionRow {
-    #[allow(dead_code)]
-    fn new(action: &impl IsA<gtk::Widget>, drop_target: &impl IsA<gtk::Widget>) -> Self {
-        use gtk::subclass::prelude::ObjectSubclassIsExt;
-
-        let row: Self = glib::Object::builder().build();
-        let imp = row.imp();
-        let action = action.clone().upcast::<gtk::Widget>();
-        let drop_target = drop_target.clone().upcast::<gtk::Widget>();
-        action.set_parent(&row);
-        drop_target.set_parent(&row);
-        imp.action.replace(Some(action));
-        imp.drop_target.replace(Some(drop_target));
-        row
-    }
-}
-
 // GtkScrolledWindow otherwise gives a centered child only its compact natural width. This
 // wrapper reports the canonical desktop width while allocating the page down to the viewport
 // on narrow windows, preserving the same 26px inner gutter at every supported size.
@@ -3073,24 +2844,6 @@ mod tests {
                 assert_eq!(tile.width(), tile.height());
             }
         });
-    }
-
-    #[test]
-    fn gtk_continue_watching_geometry_matches_the_design_artifact() {
-        let shelf_width = 3 * RECENT_CARD_WIDTH + HISTORY_COLUMN_WIDTH + 3 * RECENT_GAP;
-
-        assert_eq!(WELCOME_CONTENT_WIDTH, 680);
-        assert_eq!(shelf_width, 672);
-        assert_eq!(WELCOME_SHELF_TRAILING_SPACE, 8);
-        assert_eq!(RECENT_CARD_HEIGHT, 110);
-        assert_eq!(RECENT_SHELF_ROW_HEIGHT, 148);
-        assert_eq!(HISTORY_BUTTON_INSET, 6);
-        assert_eq!(WELCOME_ACTION_COLUMN_WIDTH, 132);
-        assert_eq!(WELCOME_DROP_TARGET_WIDTH, 534);
-        assert_eq!(WELCOME_ACTION_ROW_HEIGHT, 84);
-        assert!(!welcome_action_row_stacks(680));
-        assert!(welcome_action_row_stacks(679));
-        assert!(welcome_action_row_stacks(416));
     }
 
     #[test]
