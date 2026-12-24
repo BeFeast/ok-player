@@ -3026,6 +3026,8 @@ Scenario 'waiting-title' {
         Save-Picture "$where, Up Next pressed" $MainWindow
         Assert (& $open) 'Up Next has not opened.'
         Assert (-not (Test-Shown 'NOW PLAYING' 'Text' $MainWindow)) 'It says that something plays.'
+        $rows = @(Find-All 'Queue actions' 'Button' $MainWindow).Count
+        Assert ($rows -eq 3) "Up Next shows $rows of its 3 rows."
         if (& $open) { (Find-Id 'WaitingUpNextButton' $MainWindow).SetFocus(); Send-Key 'Enter'; Start-Sleep -Milliseconds 700 }
         $watch = [Diagnostics.Stopwatch]::StartNew()
         (Find 'Retry' 'Button' $MainWindow).SetFocus(); Send-Key 'Enter'
