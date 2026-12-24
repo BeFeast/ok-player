@@ -42,6 +42,29 @@ public class OpenTrackerTests
         Assert.False(second.IsCancellationRequested);
     }
 
+    /// <summary>What the player does with the events of A when B is opened while they wait for the UI thread.</summary>
+    [Fact]
+    public void Events_of_the_file_before_do_not_load_the_next_one()
+    {
+        var place = new ResumePlace();
+        bool loaded = false;
+        double duration = 0;
+        void Loaded(int open) => loaded |= open == _opens.Current;
+        void Length(int open, double seconds) => duration = open == _opens.Current ? seconds : duration;
+
+        _opens.Begin();
+        int a = _opens.Current; // file-loaded and duration of A are raised, but not handled yet
+        _opens.Begin();
+        int b = _opens.Current;
+        place.Remembered = 1200;
+        Loaded(a);
+        Length(a, 5000);
+        Assert.Null(place.Take(loaded, "b.mkv", duration));
+        Length(b, 7200);
+        Loaded(b);
+        Assert.Equal(1200, place.Take(loaded, "b.mkv", duration));
+    }
+
     [Fact]
     public void File_events_during_a_lookup_belong_to_the_previous_file()
     {

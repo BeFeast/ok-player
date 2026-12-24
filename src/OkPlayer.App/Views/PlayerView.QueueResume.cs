@@ -54,7 +54,7 @@ public sealed partial class PlayerView
         }
         _awaitingPlay = true;
         if (queue.Position > 0)
-            _explicitResume = queue.Position;
+            _resume.Exact = queue.Position;
         // In place of the list of the file's folder that OpenMedia made.
         _playlist = queue.Playlist;
         (_repeat, _shuffle, _autoAdvance) = (_playlist.Repeat, _playlist.Shuffle, queue.AutoAdvance);
@@ -77,8 +77,8 @@ public sealed partial class PlayerView
             // The place to start from holds until the file is there to be moved to it. libmpv can report a place a
             // little past the end.
             double? position = null;
-            if (_explicitResume is > 0)
-                position = _explicitResume;
+            if (_resume.Exact is > 0)
+                position = _resume.Exact;
             else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
             _queueResume.Quit(

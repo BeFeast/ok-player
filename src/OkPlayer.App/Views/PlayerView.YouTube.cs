@@ -125,7 +125,7 @@ public sealed partial class PlayerView
             engine.CommandAsync(YouTubeLoad.Command(video));
             _youTubeVideo = video;
             if (!video.CanResume)
-                (_resumeTarget, _explicitResume) = (-1, null); // the place belongs to another video, or to none
+                _resume.Clear(); // the place belongs to another video, or to none
             _loadWatchdog.Start();
         }
         catch (OperationCanceledException) { /* superseded, closed or shutting down */ }
