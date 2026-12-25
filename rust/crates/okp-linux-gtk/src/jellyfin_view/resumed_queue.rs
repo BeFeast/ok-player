@@ -203,17 +203,6 @@ impl LibrarySurface {
         }
     }
 
-    /// The Music page has no albums, or not all of them, because the server did not answer.
-    pub(super) fn retry_albums(&self) {
-        let failed = self.albums_failed.get();
-        if failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
-            && self.is_signed_in()
-            && !self.policy_owed.get()
-        {
-            self.fetch_music_albums_for_shell();
-        }
-    }
-
     /// This row of Up Next begins anew, at its place in the history.
     pub(crate) fn item_begins(&self, stream: &str) {
         okp_core::jellyfin::film_begins(stream);
