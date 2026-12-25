@@ -201,6 +201,14 @@ impl PlaylistItem {
 // next_shuffle_value guards that too, but a distinctive default keeps sequences well-mixed).
 const DEFAULT_SHUFFLE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
+/// The row that follows a current one that was withdrawn: see [`Playlist::withdraw_matching`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Follower {
+    pub index: usize,
+    /// Nothing came after the withdrawn row, so this is the first one again.
+    pub wraps: bool,
+}
+
 /// A playlist: the items in a stable identity order, a cursor, and the play modes (repeat,
 /// shuffle, auto-advance). Pure and testable — no player, filesystem, or clock access; a shell
 /// feeds loads/clicks in and reads which item to hand the player.
@@ -813,19 +821,61 @@ impl Playlist {
         &mut self,
         unavailable: impl Fn(&PlaylistItem) -> bool,
     ) -> usize {
+        let keep = self.items.iter().map(|item| !unavailable(item)).collect();
+        self.keep_rows(keep)
+    }
+
+    /// Leave the rows that `keep` says. Returns how many went.
+    fn keep_rows(&mut self, keep: Vec<bool>) -> usize {
         let before = self.items.len();
-        let keep: Vec<_> = self.items.iter().map(|item| !unavailable(item)).collect();
-        self.current_index = self.current_index.and_then(|index| {
-            keep[index].then(|| keep[..index].iter().filter(|&&present| present).count())
-        });
+        let mut place = 0;
+        let places: Vec<_> = keep
+            .iter()
+            .map(|&present| {
+                place += usize::from(present);
+                present.then(|| place - 1)
+            })
+            .collect();
+        self.current_index = self.current_index.and_then(|index| places[index]);
         let mut rows = keep.iter();
         self.labels.retain(|_| rows.next() != Some(&false));
         let mut rows = keep.into_iter();
         self.items.retain(|_| rows.next().unwrap_or(true));
         if self.items.len() != before {
-            self.rebuild_order();
+            // The rest keeps its order: a new one would play again what was heard.
+            let order = std::mem::take(&mut self.order).into_iter();
+            self.order = order.filter_map(|index| places[index]).collect();
         }
         before - self.items.len()
+    }
+
+    /// Take the rows that `gone` names out, the current one among them or not. The rest keeps its
+    /// order. When the current row goes, the cursor moves to the next row in play order that is
+    /// `playable`, or from the end to the first of them. Returns that move.
+    pub fn withdraw_matching(
+        &mut self,
+        gone: impl Fn(&PlaylistItem) -> bool,
+        playable: impl Fn(&PlaylistItem) -> bool,
+    ) -> Option<Follower> {
+        // Once for each row: the answer can change meanwhile.
+        let keep: Vec<_> = self.items.iter().map(|item| !gone(item)).collect();
+        let at = self.current_index.filter(|&at| !keep[at]);
+        let at = at.and_then(|at| self.order.iter().position(|&index| index == at));
+        let next = at.and_then(|at| {
+            let after = self.order[at..].iter().map(|&index| (index, false));
+            let before = self.order[..at].iter().map(|&index| (index, true));
+            let mut rows = after.chain(before);
+            rows.find(|&(index, _)| keep[index] && playable(&self.items[index]))
+        });
+        let next = next.map(|(index, wraps)| Follower {
+            index: keep[..index].iter().filter(|&&stays| stays).count(),
+            wraps,
+        });
+        self.keep_rows(keep);
+        if let Some(next) = next {
+            self.current_index = Some(next.index);
+        }
+        next
     }
 
     /// Remove every queued item except the playing item.
@@ -2091,6 +2141,71 @@ mod tests {
         assert_eq!(list.labels(), &[last]);
         list.clear();
         assert!(list.labels().is_empty());
+    }
+
+    /// What was heard does not come again, and what is left keeps its order.
+    #[test]
+    fn withdrawn_rows_leave_the_shuffled_order_of_the_rest() {
+        let item = |n: usize| local(&format!("/media/{n}.flac"));
+        for heard in 0..8 {
+            let mut list = Playlist::from_items((0..8).map(item).collect(), Some(&item(0)), false);
+            list.set_shuffle(true);
+            for _ in 0..heard {
+                let next = list.auto_advance_target_index().unwrap();
+                list.commit_auto_advance(next);
+            }
+            let order = |list: &Playlist| -> Vec<_> {
+                list.order
+                    .iter()
+                    .map(|&index| list.items[index].clone())
+                    .collect()
+            };
+            let before = order(&list);
+            let current = before[heard].clone();
+            // The current row, and one more.
+            let other = before[(heard + 3) % 8].clone();
+            let gone = |row: &PlaylistItem| *row == current || *row == other;
+            let follower = list.withdraw_matching(gone, |_| true).unwrap();
+            let rest: Vec<_> = before.iter().filter(|row| !gone(row)).cloned().collect();
+            assert_eq!(order(&list), rest, "{heard}");
+            let after = before[heard..].iter().find(|row| !gone(row));
+            assert_eq!(follower.wraps, after.is_none());
+            assert_eq!(list.current(), after.or(rest.first()));
+            assert_eq!(list.current_index(), Some(follower.index));
+        }
+    }
+
+    /// Another refusal ends more songs while this one is carried out.
+    #[test]
+    fn a_row_is_asked_about_once_as_the_others_are_withdrawn() {
+        let rows = ["/media/1.flac", "/media/2.flac", "/media/3.flac"].map(local);
+        let mut list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let gone = |row: &PlaylistItem| {
+            let again = asked.borrow().contains(row);
+            asked.borrow_mut().push(row.clone());
+            *row == rows[0] || again
+        };
+        let follower = list.withdraw_matching(gone, |_| true);
+        assert_eq!(follower.map(|next| next.index), Some(0));
+        assert_eq!((list.items(), list.current()), (&rows[1..], Some(&rows[1])));
+    }
+
+    #[test]
+    fn a_withdrawn_row_that_is_not_the_current_one_moves_nothing() {
+        let rows = ["/media/1.flac", "/media/2.flac", "/media/3.flac"].map(local);
+        let mut list = Playlist::from_items(rows.to_vec(), Some(&rows[1]), false);
+        assert_eq!(
+            list.withdraw_matching(|row| *row == rows[0], |_| true),
+            None
+        );
+        assert_eq!((list.len(), list.current()), (2, Some(&rows[1])));
+        // Nothing that is left can play.
+        assert_eq!(
+            list.withdraw_matching(|row| *row == rows[1], |_| false),
+            None
+        );
+        assert_eq!((list.items(), list.current()), (&rows[2..], None));
     }
 
     #[test]

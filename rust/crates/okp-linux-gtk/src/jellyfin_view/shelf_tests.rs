@@ -20,6 +20,7 @@ const MUSIC: &str = "00000000000000000000000000000902";
 const ALBUM: &str = "00000000000000000000000000000903";
 const SONG: &str = "00000000000000000000000000000904";
 const OTHER_SONG: &str = "00000000000000000000000000000914";
+const THIRD_SONG: &str = "00000000000000000000000000000924";
 /// An album that the server labels for adults.
 const HIDDEN: &str = "00000000000000000000000000000905";
 const LENGTH: f64 = 120.0;
@@ -267,7 +268,10 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),
             "Name":"Viewer"},"ServerId":"00000000-0000-0000-0000-000000000801",
             "AccessToken":"private-token"});
-    } else if route.contains(SONG) || route.contains(OTHER_SONG) {
+    } else if [SONG, OTHER_SONG, THIRD_SONG]
+        .iter()
+        .any(|song| route.contains(song))
+    {
         return json!({"MediaSources":[{"Id":"song","Protocol":"File","SupportsDirectPlay":true,
             "Container":"wav","MediaStreams":[{"Type":"Audio"}]}]});
     } else if route.ends_with("/UserViews") && host.music.load(Ordering::SeqCst) {
