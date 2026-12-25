@@ -489,9 +489,9 @@ public sealed class JellyfinQueueReturn(
     /// <summary>The video that waited was started, and YouTube has not answered yet.</summary>
     private bool LooksUpPage => player.Active && IsPage(player.Shown);
 
-    /// <summary>What was open is closed or did not open. After a private session the queue that waited before it is back
-    /// then.</summary>
-    public void Closed()
+    /// <summary>What was open is closed, did not open, or was replaced. Once nothing of a private session that is over is
+    /// open, the queue that waited before it is back.</summary>
+    public void Settle()
     {
         if (SettlePutAway() && AnyWaits())
             Ask();
@@ -504,6 +504,13 @@ public sealed class JellyfinQueueReturn(
     {
         if (resume.OpensAcross(switches) && !resume.InPrivate && resume.PutAway is null)
             resume.Hold(WhatWaits());
+    }
+
+    /// <summary>A file is gone, also from the queue that is put away.</summary>
+    public void RemoveMedia(string path)
+    {
+        resume.PutAway?.Queue?.RemoveMedia(path);
+        Settle();
     }
 
     /// <summary>The queue that a private session has put away is shown again, once nothing of the session is open. What the

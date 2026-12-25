@@ -1413,13 +1413,13 @@ public sealed partial class PlayerView : UserControl
         if (!Vm.HasMedia && !waits)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
-            _queueReturn.Closed();
+            _queueReturn.Settle();
             return;
         }
         Unload();
         if (waits)
             ApplyMediaPresence(); // nothing was loaded, so nothing else says that it is gone
-        _queueReturn.Closed();
+        _queueReturn.Settle();
     }
 
     /// <summary>The part of <see cref="CloseFile"/> after the viewer's choice. By itself it leaves a playlist that is
@@ -3063,6 +3063,7 @@ public sealed partial class PlayerView : UserControl
     private void FailPlaylistOpen(string message)
     {
         EndPlaylistFile();
+        _queueReturn.Settle();
         ShowToast(message);
     }
 

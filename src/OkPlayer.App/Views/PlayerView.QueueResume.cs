@@ -164,7 +164,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     {
         if (_currentPath is { } path)
             _queueReturn.PageFailed(path, reason);
-        _queueReturn.Closed();
+        _queueReturn.Settle();
     }
 
     /// <summary>The video that waited starts at its beginning now, also when it is looked up already.</summary>

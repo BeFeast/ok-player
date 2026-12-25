@@ -153,7 +153,7 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
 }
 
 /// Jellyfin titles further on in the queue may open by now.
-fn ask_library(state: &Rc<RefCell<PlayerState>>) {
+pub(crate) fn ask_library(state: &Rc<RefCell<PlayerState>>) {
     let library = state.borrow().library.upgrade();
     if let Some(library) = library {
         library.resume_queue(None);
@@ -626,7 +626,11 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     {
         return false;
     }
-    if has_loaded_media_state(state) && !state.playlist.is_kept_from_next_start() {
+    // An open that was refused at once has left no queue, and replaces none.
+    if has_loaded_media_state(state)
+        && !state.playlist.list().is_empty()
+        && !state.playlist.is_kept_from_next_start()
+    {
         state.put_away = None;
         state.queue_resume.let_go();
         return false;
@@ -640,7 +644,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     let same = now.as_ref().is_some_and(|now| is_as_it_was(now, before));
     let under_a_song = !front
         && now.is_some_and(|now| match (now.queue.list().current(), before.row()) {
-            (Some(now), Some(before)) => same_row(now, before),
+            (Some(now), Some(before)) => same_title(now, before),
             _ => false,
         });
     if !same && !under_a_song && has_loaded_media_state(state) && (!front || looked_up) {
@@ -655,6 +659,8 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         // Nothing of it was played or changed. It may be on its way to the engine.
         let forgotten = before.queue.is_kept_from_next_start();
         if let Some(queue) = waiting_playlist(state).filter(|_| !forgotten) {
+            // An open that was read in the session and came to nothing has left its mark.
+            queue.take_open_across_private();
             queue.new_queue_opened(false);
         }
         state.queue_resume.give_back(row, position, !front);
@@ -761,8 +767,25 @@ fn copy_of(
 fn is_as_it_was(now: &PutAway, before: &PutAway) -> bool {
     let (list, was) = (now.queue.list(), before.queue.list());
     now.position == before.position
-        && list.items() == was.items()
+        && list.len() == was.len()
+        && list
+            .items()
+            .iter()
+            .zip(was.items())
+            .all(|(row, was)| same_title(row, was))
         && list.current_index() == was.current_index()
+}
+
+/// One row, also when it is a Jellyfin title that got another address in between.
+fn same_title(one: &PlaylistItem, other: &PlaylistItem) -> bool {
+    let title = |row: &PlaylistItem| match row {
+        PlaylistItem::Url(url) => okp_core::jellyfin::resume_pin(url),
+        PlaylistItem::Local(_) => None,
+    };
+    match (title(one), title(other)) {
+        (Some((_, one, edition)), Some((_, other, was))) => one == other && edition == was,
+        _ => one == other,
+    }
 }
 
 /// The queue whose title has not opened: the one in front, or the one a song has parked.
@@ -869,7 +892,8 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
 /// The viewer plays the title in front themselves, so a queue of it alone may come back. A longer
 /// one may hold more of a private session, or of what was forgotten.
 fn chosen_anew(state: &mut PlayerState) {
-    if !state.private_session && state.playlist.list().len() == 1 {
+    // What is being read may be of a private session, and must keep its mark.
+    if !state.private_session && !state.playlist.is_opening() && state.playlist.list().len() == 1 {
         state.playlist.new_queue_opened(false);
     }
 }

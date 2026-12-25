@@ -1500,6 +1500,46 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         AssertTheVideoWaits();
     }
 
+    [Fact]
+    public void A_song_chosen_in_a_private_session_that_opens_after_it_leaves_no_old_copy_of_the_queue()
+    {
+        StartInAVideo();
+        Private(true);
+        int switches = Resume.PrivateSwitches;
+        Private(false);
+        _return.OpensAcross(switches);
+        PlayASong();
+        Resume.QueueOpened(privateSession: false);
+        Resume.OpenedSince(switches);
+        _return.Settle();
+        Assert.True(Resume.Withheld); // the song
+        Assert.Null(Resume.PutAway);
+        Assert.True(_core.OnDisk);
+
+        // Back to the video, which plays now.
+        var parked = _player.Parked!;
+        (_player.Queue, _player.Shown, _player.Active) = (parked.Queue, Page, false);
+        (_player.Parked, _player.ParkedQueue) = (null, null);
+        Resume.QueueReturned(parked.Withheld);
+        _return.Returned(Page, Left);
+        _return.Open(Page);
+        _return.Plays(Left, 600);
+        Assert.False(_core.OnDisk);
+        _player.Place = 300;
+        Assert.Equal(300, Quit()!.Value.Position);
+    }
+
+    [Fact]
+    public void A_file_that_is_gone_does_not_come_back_with_the_queue()
+    {
+        StartInAVideo();
+        Private(true);
+        _player.Queue!.RemoveMedia(File);
+        _return.RemoveMedia(File);
+        Private(false);
+        Assert.Equal([Page], _player.Queue!.Items);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1618,7 +1658,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             Return!.Leave(parks: false);
             Choice++;
             (Queue, Shown, Active, Place) = (null, null, false, null);
-            Return.Closed();
+            Return.Settle();
         }
 
         public void ShowWaiting(string row) => (Shown, Active, Place) = (row, false, null);

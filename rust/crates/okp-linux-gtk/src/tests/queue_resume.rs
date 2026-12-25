@@ -1693,8 +1693,8 @@ fn the_waiting_video_that_played_in_a_private_session_waits_again_where_it_was()
     let run = folder.waiting();
     let public = run.items();
     let copy = run.save_a_copy(&folder);
+    toggle_play_pause(&run.state); // a saved copy is not looked for in a private session
     run.private(true);
-    toggle_play_pause(&run.state);
     run.plays_the_copy(&copy);
     run.private(false);
     run.poll();
@@ -1807,4 +1807,112 @@ fn a_single_waiting_video_that_is_played_after_a_cleared_history_comes_back() {
     let run = folder.start();
     run.until_a_video_waits();
     assert_eq!(run.items().len(), 1);
+}
+
+#[test]
+fn a_jellyfin_title_behind_the_waiting_video_does_not_make_its_queue_another_one() {
+    let folder = Folder::new();
+    let run = folder.waiting();
+    let reference = okp_core::queue_resume::JellyfinRef {
+        profile: "a".repeat(64),
+        item: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        edition: "e1".into(),
+    };
+    let waits = PlaylistItem::Url(reference.unavailable_row());
+    let video = PlaylistItem::Url(PAGE.to_owned());
+    let list = okp_core::playlist::Playlist::from_items(
+        vec![video.clone(), waits.clone()],
+        Some(&video),
+        false,
+    );
+    let live = PlaylistItem::Url("okpjellyfin://later/Unavailable".to_owned());
+    {
+        let mut state = run.state.borrow_mut();
+        let state = &mut *state;
+        state.playlist = SessionPlaylist::from(list);
+        let asked = state
+            .queue_resume
+            .jellyfin_rows(state.playlist.list(), Some(reference.profile.as_str()));
+        let PlaylistItem::Url(stream) = live.clone() else {
+            unreachable!()
+        };
+        let answered = state
+            .queue_resume
+            .answered(&asked, vec![stream], state.playlist.list());
+        assert_eq!(answered.unwrap().rows, [(waits, live.clone())]);
+        let row = state.playlist.list().items()[1].clone();
+        state.playlist.authorized_row(&row, live.clone());
+    }
+    for _ in 0..2 {
+        run.private(true);
+        run.private(false);
+        assert_eq!(run.items(), [video.clone(), live.clone()]);
+        assert!(!run.state.borrow().playlist.is_kept_from_next_start());
+        assert!(run.state.borrow().put_away.is_none());
+    }
+}
+
+#[test]
+fn an_address_refused_at_once_in_a_private_session_costs_no_queue() {
+    let folder = Folder::new();
+    let run = folder.waiting();
+    let public = run.items();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    run.private(true);
+    clear_loaded_media_state(&run.state);
+    load_media_url(
+        &run.state,
+        "https://www.youtube.com/watch?v=OtherVid_-2".to_owned(),
+    );
+    run.private(false);
+    run.poll();
+    assert!(folder.page_document().exists());
+    clear_loaded_media_state(&run.state);
+    run.until_the_video_waits();
+    assert_eq!((run.items(), run.place()), (public, Some(77.0)));
+}
+
+#[test]
+fn a_folder_chosen_in_a_private_session_stays_private_also_when_play_is_pressed_first() {
+    let folder = Folder::new();
+    let empty = folder.root.path().join("empty");
+    let films = folder.root.path().join("films");
+    fs::create_dir(&empty).unwrap();
+    fs::create_dir(&films).unwrap();
+    tone(&films.join("private.wav"), 120);
+    for (chosen, opens) in [(&films, true), (&empty, false)] {
+        let run = folder.waiting();
+        let public = run.items();
+        run.answer_with(&folder, NEVER);
+        run.private(true);
+        assert!(open_selected_local_paths(
+            &run.state,
+            vec![chosen.clone()],
+            ""
+        ));
+        assert!(run.state.borrow().playlist.is_opening());
+        run.private(false);
+        if opens {
+            toggle_play_pause(&run.state);
+            run.until("the folder opens", |run| {
+                run.state.borrow().current_file.is_some()
+            });
+            run.until_loaded();
+        } else {
+            run.until("it was read", |run| {
+                !run.state.borrow().playlist.is_opening()
+            });
+            run.until_the_video_waits();
+            assert!(!run.state.borrow().playlist.is_kept_from_next_start());
+        }
+        run.stop();
+        folder.comes_back(&public);
+        assert!(!folder.document().exists());
+    }
 }

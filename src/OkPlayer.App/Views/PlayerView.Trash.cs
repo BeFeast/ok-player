@@ -33,6 +33,6 @@ public sealed partial class PlayerView
             RebuildUpNext();
         if (_lanes.RemoveMedia(path))
             ApplyPage(); // the way back to it goes
-        _queueReturn.Closed(); // it was opened in a private session that is over
+        _queueReturn.RemoveMedia(path);
     }
 }

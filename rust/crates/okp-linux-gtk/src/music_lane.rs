@@ -421,6 +421,7 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64, private: bool) -> 
         crate::playlist_ops::retire_loaded_media(state);
         crate::queue_resume::wait_for_play(state, row.clone(), start);
         state.borrow_mut().queue_resume.keep_mark(&row, private);
+        crate::queue_resume::ask_library(state);
         return true;
     }
     let open = {
