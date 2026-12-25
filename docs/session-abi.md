@@ -1308,6 +1308,10 @@ immediately and disregard late replies. The core requests no user data
 for private browsing, redacts unexpected user data from response rows,
 disables reporting and grants no saved playback point. Never display
 previously decoded artwork or send observations for an old reader.
+A new `visibility` ends queued songs. When songs of the guest session still
+play after it, `keepviewing {viewing}` takes the same `viewing` object and
+keeps local viewing state again under the policy in force. Nothing open or
+queued ends, and a film of the guest session is still not observed.
 
 After visibility succeeds, `history` reads up to 288 recent server items
 ordered by DatePlayed. It includes only valid dated UserData or a real

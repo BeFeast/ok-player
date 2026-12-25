@@ -667,7 +667,9 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
     let mut outcome = PlaylistPoll::default();
     for step in steps {
         match step {
-            Background::Open(open) => outcome.played |= play_planned(state, open),
+            Background::Open(open) => {
+                outcome.played |= opens_late(state, || play_planned(state, open));
+            }
             Background::NothingPlayable { subtitles } => {
                 if !load_selected_subtitles(state, subtitles) {
                     outcome.toast = Some(state.borrow().open_nothing_message);
@@ -1704,6 +1706,33 @@ pub(crate) fn note_window_open(state: &Rc<RefCell<PlayerState>>) {
     if !state.applying_launch {
         state.window_open_serial = state.window_open_serial.wrapping_add(1);
     }
+}
+
+/// The viewer has chosen something that opens only later. The choice counts from now on.
+pub(crate) fn note_choice(state: &Rc<RefCell<PlayerState>>) {
+    note_window_open(state);
+    count_chosen_open(
+        &mut state.borrow_mut(),
+        okp_core::history::HistoryOpenIntent::Explicit,
+    );
+}
+
+/// A file or a folder that is still being read was chosen before what the viewer chooses now, so
+/// it does not open any more. The files beside the one that plays are still listed.
+pub(crate) fn drop_earlier_open(state: &Rc<RefCell<PlayerState>>) {
+    let mut state = state.borrow_mut();
+    if state.playlist.is_opening() {
+        state.playlist.stop_reading();
+    }
+}
+
+/// Run `open` for what was chosen earlier and is there only now. It is no choice of this moment,
+/// so a link that was followed meanwhile is still the later one.
+pub(crate) fn opens_late<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce() -> T) -> T {
+    let before = state.borrow().window_open_serial;
+    let result = open();
+    state.borrow_mut().window_open_serial = before;
+    result
 }
 
 /// Run `apply` as the launch queue applying a request: the opens it makes are not the user's

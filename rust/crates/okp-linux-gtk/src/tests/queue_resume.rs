@@ -2315,6 +2315,167 @@ fn a_private_film_that_comes_back_from_under_a_song_is_told_to_nobody() {
     }
 }
 
+/// #1629: what of a queue that is set aside the private session has shown.
+#[test]
+fn the_episodes_of_a_series_under_a_song_are_kept_after_a_session_that_did_not_show_it() {
+    for shown in [false, true] {
+        let folder = Folder::new();
+        let run = folder.start();
+        assert!(play_list(
+            &run.state,
+            vec![folder.item(0), folder.item(1), folder.item(2)]
+        ));
+        run.until_loaded();
+        run.play_a_song(&folder);
+        run.session(true);
+        if shown {
+            assert_eq!(
+                crate::music_lane::swap_lanes(&run.state),
+                crate::music_lane::LaneReturn::Swapped
+            );
+            run.until_loaded();
+            run.play_a_song(&folder);
+        }
+        run.session(false);
+        assert_eq!(
+            crate::music_lane::swap_lanes(&run.state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        run.until_loaded();
+        for index in [1, 2] {
+            assert!(advance_playlist_on_eof(&run.state));
+            run.until_loaded();
+            let source = current_history_source(&run.state.borrow());
+            assert_eq!(source, Some(folder.item(index)));
+            if shown {
+                run.is_told_to_nobody();
+            } else {
+                run.is_public();
+            }
+        }
+    }
+}
+
+/// #1629: the songs that a private session adds to an album under a film are told to nobody.
+#[test]
+fn an_album_under_a_film_is_private_once_a_private_session_has_added_to_it() {
+    for adds in [false, true] {
+        let folder = Folder::new();
+        let run = folder.start();
+        assert!(crate::music_lane::start_lane(
+            &run.state,
+            MediaLane::Music,
+            vec![folder.item(0), folder.item(1)],
+            0,
+            0.0
+        ));
+        run.until_loaded();
+        assert!(crate::music_lane::start_lane(
+            &run.state,
+            MediaLane::Video,
+            vec![folder.item(3)],
+            0,
+            0.0
+        ));
+        run.until_loaded();
+        run.session(true);
+        if adds {
+            assert!(matches!(
+                crate::music_lane::append_album(&run.state, vec![folder.item(2)]),
+                QueueOutcome::Queued(1)
+            ));
+        }
+        run.session(false);
+        assert_eq!(
+            crate::music_lane::swap_lanes(&run.state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        run.until_loaded();
+        assert!(advance_playlist_on_eof(&run.state));
+        run.until_loaded();
+        if adds {
+            run.is_told_to_nobody();
+            assert!(advance_playlist_on_eof(&run.state));
+            run.until_loaded();
+            run.is_told_to_nobody();
+        } else {
+            run.is_public();
+        }
+    }
+}
+
+/// #1629: the film that was set aside leaves its queue in the session, so that the video behind it
+/// is there first.
+#[test]
+fn a_video_that_a_private_session_is_the_first_to_bring_in_front_stays_private() {
+    // It plays, or it is refused and tried again after the session.
+    for refused in [false, true] {
+        // In front in the session, in front only after it, and without one.
+        for (shown, session) in [(true, true), (false, true), (false, false)] {
+            let case = format!("refused: {refused}, shown: {shown}, session: {session}");
+            let folder = Folder::new();
+            let run = folder.start();
+            run.answer_with(&folder, if refused { "exit 1" } else { NEVER });
+            let video = PlaylistItem::Url(PAGE.to_owned());
+            let rows = vec![folder.item(0), video.clone(), folder.item(1)];
+            assert!(play_list(&run.state, rows));
+            run.until_loaded();
+            run.play_a_song(&folder);
+            run.session(session);
+            // It goes to the Trash.
+            let film = folder.item(0);
+            forget_source(&mut run.state.borrow_mut(), &film);
+            crate::history_actions::reconcile_player_after_trash(&run.state, &film, false);
+            {
+                let mut state = run.state.borrow_mut();
+                let parked = &mut state.lanes.parked_mut().unwrap().queue;
+                parked.remove_unavailable_matching(|row| *row == film);
+                parked.select_first_remaining();
+                assert_eq!(parked.list().current(), Some(&video));
+            }
+            let come_back = || {
+                let _ = crate::music_lane::swap_lanes(&run.state);
+                let front = current_history_source(&run.state.borrow());
+                assert_eq!(front, Some(video.clone()), "{case}");
+                if refused {
+                    run.until_refused();
+                }
+            };
+            if shown {
+                come_back();
+            }
+            run.session(false);
+            if !shown {
+                come_back();
+            }
+            let is_private = || {
+                let state = run.state.borrow();
+                let told = state.remote.is_unnamed(state.source_generation);
+                assert_eq!(told, shown, "{case}: the phone");
+                assert_eq!(names_nothing(&state), shown, "{case}: the desktop");
+                let marks = state.history.is_source_suppressed(&video);
+                assert_eq!(marks, shown, "{case}: History");
+            };
+            is_private();
+            if refused {
+                retry_failed_media(&run.state);
+                is_private();
+            }
+            // From under a song too, and what follows is as private.
+            run.play_a_song(&folder);
+            let _ = crate::music_lane::swap_lanes(&run.state);
+            is_private();
+            assert!(navigate_playlist(&run.state, 1));
+            run.until_loaded();
+            if shown {
+                run.is_told_to_nobody();
+            } else {
+                run.is_public();
+            }
+        }
+    }
+}
+
 #[test]
 fn a_video_that_a_private_session_played_stays_private_when_its_copy_is_refused_after_it() {
     let folder = Folder::new();
@@ -2905,16 +3066,20 @@ fn a_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up_as_it_
             assert_eq!(names_nothing(&state), private);
             let desktop = mpris_snapshot_from_state(&state, None);
             assert_eq!(desktop.title == "OK Player", private, "{}", desktop.title);
-            // The rows after it are private, so none is listed.
-            assert!(desktop.tracklist.is_empty() && desktop.can_go_next);
+            // The rows after it are as private as it is: the session has shown none of them.
+            assert_eq!(desktop.tracklist.is_empty(), private);
+            assert!(desktop.can_go_next);
             drop(state);
             sync_queue_prefetch(&run.state);
         }
-        // What follows in its queue is private either way, as on macOS.
         assert!(navigate_playlist(&run.state, 1));
         run.until_loaded();
-        run.is_told_to_nobody();
-        assert!(names_nothing(&run.state.borrow()));
+        assert_eq!(names_nothing(&run.state.borrow()), private);
+        if private {
+            run.is_told_to_nobody();
+        } else {
+            run.is_public();
+        }
     }
 }
 
@@ -2968,7 +3133,8 @@ fn a_private_film_under_a_song_stays_unnamed_when_another_film_does_not_start() 
 
 #[test]
 fn a_private_row_that_takes_the_place_of_a_parked_title_that_is_gone_is_told_to_nobody() {
-    for session in [true, false] {
+    // The queue is of a private session, or one has only passed while it was set aside.
+    for (private, session) in [(true, false), (false, true), (false, false)] {
         let folder = Folder::new();
         let run = folder.start();
         assert!(play_list(&run.state, vec![folder.item(0)]));
@@ -2980,7 +3146,11 @@ fn a_private_row_that_takes_the_place_of_a_parked_title_that_is_gone_is_told_to_
             let rows = vec![gone.clone(), folder.item(1)];
             let list = okp_core::playlist::Playlist::from_items(rows, Some(&gone), false);
             let mut state = run.state.borrow_mut();
-            state.lanes.parked_mut().unwrap().queue = SessionPlaylist::from(list);
+            let mut queue = SessionPlaylist::from(list);
+            if private {
+                queue.keep_private();
+            }
+            state.lanes.parked_mut().unwrap().queue = queue;
         }
         run.session(session);
         run.session(false);
@@ -2991,7 +3161,7 @@ fn a_private_row_that_takes_the_place_of_a_parked_title_that_is_gone_is_told_to_
             current_history_source(&run.state.borrow()),
             Some(folder.item(1))
         );
-        if session {
+        if private {
             run.is_told_to_nobody();
             assert!(names_nothing(&run.state.borrow()));
         } else {
@@ -3184,6 +3354,50 @@ fn an_ordinary_queue_that_comes_to_a_track_seen_in_private_tells_of_it_again() {
         assert!(asked.elapsed().as_secs() < 45, "it played there by itself");
         run.is_public();
         assert_eq!(marks(&run, &folder.item(2)), (false, false));
+    }
+}
+
+/// #1641: the song is chosen before the player has looked whether the track is there.
+#[test]
+fn a_track_that_a_queue_came_to_is_told_of_when_a_song_plays_over_it_first() {
+    for removed in [false, true] {
+        let folder = Folder::new();
+        let run = track_two_seen_in_private(&folder);
+        run.session(false);
+        let two = folder.item(2);
+        assert!(play_list(&run.state, vec![folder.item(1), two.clone()]));
+        run.until_loaded();
+        if removed {
+            let mut state = run.state.borrow_mut();
+            assert!(state.history.remove_source_persisted(&two, true).unwrap());
+        }
+        assert!(advance_playlist_on_eof(&run.state));
+        assert_eq!(marks(&run, &two), (removed, true), "it loads");
+        // Twice: it has not loaded when it comes back either.
+        for _ in 0..2 {
+            run.play_a_song(&folder);
+            assert_eq!(
+                crate::music_lane::swap_lanes(&run.state),
+                crate::music_lane::LaneReturn::Swapped
+            );
+            assert_eq!(
+                current_history_source(&run.state.borrow()),
+                Some(two.clone())
+            );
+            assert_eq!(marks(&run, &two), (removed, true), "it loads");
+        }
+        until_file_loaded(&run);
+        run.until("the history knows it", |run| {
+            run.poll();
+            marks(run, &two) == (removed, false)
+        });
+        run.until("it plays", |run| run.position() > 0.2);
+        if removed {
+            save_current_progress(&run.state);
+            assert!(!run.lists(&run.state.borrow(), &two));
+        } else {
+            run.is_public();
+        }
     }
 }
 

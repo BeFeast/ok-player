@@ -20,7 +20,9 @@ use std::path::PathBuf;
 
 use okp_core::history::{HistoryOpenIntent, HistoryWriteResult};
 use okp_core::playlist::PlaylistItem;
-use okp_session::history::{EngineReport, Followed, HistoryEvent, HistoryRetention, ShellHistory};
+use okp_session::history::{
+    EngineReport, Followed, HistoryEvent, HistoryRetention, OpenedAs, ShellHistory,
+};
 
 pub use okp_core::history::Preferences as PlaybackPreferences;
 
@@ -92,9 +94,14 @@ impl HistoryStore {
         self.0.dispatched(source, loaded, intent);
     }
 
-    /// A parked page is back; see [`ShellHistory::returned_as`].
-    pub fn returned_as(&mut self, intent: HistoryOpenIntent) {
-        self.0.returned_as(intent);
+    /// How the open media came to be open; see [`ShellHistory::opened_as`].
+    pub fn opened_as(&self) -> Option<OpenedAs> {
+        self.0.opened_as()
+    }
+
+    /// What was parked is back; see [`ShellHistory::returned_as`].
+    pub fn returned_as(&mut self, opened: &OpenedAs) {
+        self.0.returned_as(opened);
     }
 
     /// How the open media was opened; see [`ShellHistory::current_intent`].

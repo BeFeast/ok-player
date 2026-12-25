@@ -132,6 +132,56 @@ fn private_session_hides_user_data_starts_at_zero_and_never_creates_a_profile_do
     );
 }
 
+/// #1629: the content policy stays the one of the private session, with what it has opened.
+#[test]
+fn places_are_kept_again_after_a_private_session_without_a_new_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut unstarted = movie();
+    unstarted["UserData"] = json!({});
+    let page = || serde_json::to_vec(&json!({"Items":[unstarted]})).unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+        (200, page(), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let keep = json!({"action":"keepviewing","viewing":{"directory":dir.path()}});
+    assert!(
+        request(&mut client, keep.clone())["error"].is_string(),
+        "no policy yet"
+    );
+    request(&mut client, scope(&dir, true));
+    let search = json!({"action":"search","query":"sea","browse":true});
+    request(&mut client, search);
+    let private = request(&mut client, json!({"action":"play","id":ID}));
+
+    let reply = request(&mut client, keep);
+    assert_eq!(
+        (&reply["viewing"], &reply["writable"]),
+        (&json!(true), &json!(true))
+    );
+    // The film of the session is still none that a place is kept of.
+    assert!(request(&mut client, observe(&private["stream"], 28.0, true))["error"].is_string());
+    let place = |client: &mut Jellyfin| {
+        let listed = request(client, json!({"action":"history"}));
+        listed["home"]["continuing"][0]["position"].clone()
+    };
+    assert_eq!(place(&mut client), Value::Null);
+
+    let public = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&public["stream"], 400.0, false));
+    let kept = request(&mut client, observe(&public["stream"], 410.0, true));
+    assert!(kept["error"].is_null(), "{kept}");
+    assert_eq!(place(&mut client), 410.0);
+    calls.join().unwrap();
+}
+
 #[test]
 fn home_promotes_a_local_direct_play_without_reporting_and_restores_server_order_on_clear() {
     let dir = tempfile::tempdir().unwrap();

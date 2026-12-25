@@ -2166,3 +2166,425 @@ fn a_film_that_the_server_answers_late_replaces_nothing_that_was_opened_since() 
         }
     });
 }
+
+/// #1641: the viewer goes back to what is parked before the server has answered what they asked
+/// for. The last choice wins.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_is_parked_comes_back_over_what_was_asked_for_before_it() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let ask_for_songs = || {
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            let ids = vec![SONG.to_owned()];
+            player.library.queue_songs(root, album, ids, 0, false);
+        };
+        let ask_for_a_film = || player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        let under_an_album = (MediaLane::Video, Some(MediaLane::Music));
+
+        // A film of the library. It asks the server for a new address.
+        let asks: [&dyn Fn(); 2] = [&ask_for_songs, &ask_for_a_film];
+        for ask in asks {
+            let film = player.open(FILM);
+            player.is_on_screen(&film);
+            let song = player.play_album();
+            ask();
+            player.return_to_film();
+            assert_eq!(player.stream(), song, "it plays until the film is there");
+            player.settle();
+            let back = player.stream();
+            assert_eq!(player.library.playing_item(&back).as_deref(), Some(FILM));
+            assert_eq!(player.lanes(), under_an_album);
+        }
+
+        // A file comes back at once.
+        let file = player.open_local("film.mkv");
+        player.play_album();
+        ask_for_songs();
+        player.return_to_film();
+        assert!(player.plays(&file));
+        player.settle();
+        assert!(player.plays(&file), "the late album replaces nothing");
+        assert_eq!(player.lanes(), under_an_album);
+
+        // The album is the later choice.
+        player.play_album();
+        player.return_to_film();
+        assert!(player.plays(&file));
+        ask_for_songs();
+        player.settle();
+        assert!(player.stream().ends_with("/Music.audio"));
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.play_album();
+        player.return_to_film();
+        ask_for_songs();
+        player.settle();
+        assert!(player.stream().ends_with("/Music.audio"));
+    });
+}
+
+/// #1629: the shelves do not wait for the album of a private session, and do not cost it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_can_be_continued_is_listed_while_an_album_of_the_private_session_is_set_aside() {
+    on_gtk_thread(|| {
+        for closes in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            Player::start(&server, folder.path()).leave_at(OTHER, 50.0);
+            let player = Player::signed_in_private(&server, folder.path());
+            let song = player.play_album();
+            let film = player.open(FILM);
+            player.is_on_screen(&film);
+            player.poll_at(20.0);
+            if closes {
+                crate::playlist_ops::clear_loaded_media_state(&player.state);
+            }
+            player.poll();
+            player.continues(&[]);
+            assert!(!player.library.viewing_writable.get());
+
+            player.set_private(false);
+            player.poll();
+            // Nothing of the film that the session has shown.
+            player.continues(&[(OTHER, 50)]);
+            assert!(!okp_core::jellyfin::is_withdrawn_song(&song));
+            let parked = player.state.borrow().lanes.parked_lane();
+            assert_eq!(parked, Some(MediaLane::Music));
+            if !closes {
+                player.poll_at(30.0);
+                player.poll_at(40.0);
+                player.continues(&[(OTHER, 50)]);
+            }
+            player.return_to_film(); // the pill
+            player.settle();
+            player.is_on_screen(&song);
+
+            // Another session: they are hidden in it, and there again after it.
+            player.set_private(true);
+            player.poll();
+            player.continues(&[]);
+            player.set_private(false);
+            player.poll();
+            player.continues(&[(OTHER, 50)]);
+        }
+    });
+}
+
+/// #1629: the film leaves the queue under a song with its account, or with adult content, and the
+/// file behind it comes in front in the private session.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_behind_a_film_that_left_in_a_private_session_is_of_that_session() {
+    on_gtk_thread(|| {
+        for signs_out in [true, false] {
+            for shown in [true, false] {
+                let server = two_films_and_an_album();
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::plain_start(folder.path());
+                player.sign_in(&server);
+                player.library.set_show_adult(true);
+                player.settle();
+                let film = player.open(FILM);
+                player.is_on_screen(&film);
+                let behind = folder.path().join("behind.wav");
+                fs::write(&behind, wav(LENGTH as u32)).unwrap();
+                let item = PlaylistItem::Local(behind.clone());
+                crate::playlist_ops::queue_playlist_items(
+                    &player.state,
+                    vec![item.clone()],
+                    QueueInsertMode::Append,
+                );
+                player.play_song("song.wav");
+                player.set_private(true);
+                if signs_out {
+                    player.library.sign_out();
+                } else {
+                    player.library.set_show_adult(false);
+                }
+                player.settle();
+                if shown {
+                    player.return_to_film();
+                }
+                player.set_private(false);
+                if !shown {
+                    player.return_to_film();
+                }
+                assert!(player.plays(&behind));
+                let state = player.state.borrow();
+                assert_eq!(state.remote.is_unnamed(state.source_generation), shown);
+                assert_eq!(names_nothing(&state), shown);
+                assert_eq!(state.history.is_source_suppressed(&item), shown);
+            }
+        }
+    });
+}
+
+/// #1636: the server refuses the album that is set aside, and the songs of another one behind it
+/// are there first in the private session.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_behind_a_withdrawn_one_is_of_the_private_session_that_shows_it() {
+    on_gtk_thread(|| {
+        for shown in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album();
+            let behind = folder.path().join("behind.wav");
+            fs::write(&behind, wav(LENGTH as u32)).unwrap();
+            let item = PlaylistItem::Local(behind.clone());
+            assert!(matches!(
+                crate::music_lane::append_album(&player.state, vec![item]),
+                QueueOutcome::Queued(1)
+            ));
+            player.open_local("film.mkv");
+            player.set_private(true);
+            player.library.set_show_adult(true); // a new policy ends the songs of the one before
+            player.settle();
+            if shown {
+                player.return_to_film();
+            }
+            player.set_private(false);
+            if !shown {
+                player.return_to_film();
+            }
+            assert!(player.plays(&behind));
+            let state = player.state.borrow();
+            assert_eq!(state.remote.is_unnamed(state.source_generation), shown);
+            assert_eq!(names_nothing(&state), shown);
+        }
+    });
+}
+
+/// The answer to an album comes after the viewer has opened something else, from wherever. The
+/// last choice wins, and what is set aside stays as it is.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_late_album_replaces_nothing_that_was_opened_since_and_wins_over_what_was_opened_before() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.play_album(); // the client plays only what it has listed
+        let ask_for_the_album = || {
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            let ids = vec![SONG.to_owned()];
+            player.library.queue_songs(root, album, ids, 0, false);
+        };
+        let films = folder.path().join("films");
+        fs::create_dir(&films).unwrap();
+        let film = films.join("film.mkv");
+        fs::write(&film, b"media").unwrap();
+        let list = folder.path().join("list.m3u");
+        fs::write(&list, "films/film.mkv\n").unwrap();
+        let item = PlaylistItem::Local(film.clone());
+
+        let a_file = || crate::playlist_ops::load_media_path(&player.state, film.clone());
+        let up_next = || {
+            assert!(play_list(&player.state, vec![item.clone()]));
+        };
+        let a_list = || {
+            let _ = crate::load_selected_local_paths(&player.state, vec![list.clone()]);
+        };
+        // It has to be read first, so it opens at a later look of the window.
+        let a_folder = || {
+            assert!(crate::load_selected_local_paths(
+                &player.state,
+                vec![films.clone()]
+            ));
+        };
+        let another_program = || {
+            crate::playlist_ops::while_applying_launch(&player.state, || {
+                crate::playlist_ops::load_media_path(&player.state, film.clone());
+            });
+        };
+        let ways: [(&str, &dyn Fn()); 5] = [
+            ("a file", &a_file),
+            ("a queue", &up_next),
+            ("a list", &a_list),
+            ("a folder", &a_folder),
+            ("another program", &another_program),
+        ];
+        let parked = || {
+            let state = player.state.borrow();
+            let parked = state.lanes.parked();
+            parked.and_then(|parked| parked.queue.list().current().cloned())
+        };
+        for (way, open) in ways {
+            player.open_local("before.mkv");
+            player.play_song("song.wav");
+            let song = PlaylistItem::Local(folder.path().join("song.wav"));
+
+            ask_for_the_album();
+            open();
+            player.settle();
+            settle_playlist(&player.state);
+            assert!(player.plays(&film), "{way}");
+            assert_eq!(parked(), Some(song), "{way}: the song under it");
+
+            // The other way round.
+            let before = player.open_local("before.mkv");
+            player.play_song("song.wav");
+            open();
+            let shown = parked();
+            ask_for_the_album();
+            player.settle();
+            settle_playlist(&player.state);
+            assert!(player.stream().ends_with("/Music.audio"), "{way}");
+            // A folder that was still being read had replaced nothing yet.
+            let under = if shown == Some(PlaylistItem::Local(before.clone())) {
+                before
+            } else {
+                film.clone()
+            };
+            assert_eq!(parked(), Some(PlaylistItem::Local(under.clone())), "{way}");
+            player.return_to_film();
+            settle_playlist(&player.state);
+            assert!(player.plays(&under), "{way}");
+        }
+    });
+}
+
+/// A link that is checked slowly is the later choice when it was followed after the click on an
+/// album or a film, whichever of them is there first.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_link_gives_way_only_to_what_was_asked_for_after_it() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.play_album();
+        let songs = || {
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            let ids = vec![SONG.to_owned()];
+            player.library.queue_songs(root, album, ids, 0, false);
+        };
+        let film = || player.library.play_home_movie(FILM.to_owned(), 0.0);
+        let films = folder.path().join("films");
+        fs::create_dir(&films).unwrap();
+        fs::write(films.join("film.mkv"), b"media").unwrap();
+        let files = || {
+            assert!(crate::load_selected_local_paths(
+                &player.state,
+                vec![films.clone()]
+            ));
+        };
+        let asks: [&dyn Fn(); 3] = [&film, &songs, &files];
+        for ask in asks {
+            // What a link compares when it has been checked.
+            let seen = || player.state.borrow().window_open_serial;
+            let (before, open) = (seen(), current_history_source(&player.state.borrow()));
+            ask();
+            let after = seen();
+            assert_ne!(after, before, "a link from before it");
+            player.settle();
+            settle_playlist(&player.state);
+            assert_ne!(current_history_source(&player.state.borrow()), open);
+            assert_eq!(seen(), after, "a link from after it");
+        }
+    });
+}
+
+/// Play on the card of an album whose songs are not known yet. It is chosen at the click, so what
+/// the viewer does while they are read is the later choice.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_whose_songs_are_read_first_is_chosen_at_the_click() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.play_album(); // the client has listed it
+        let play_the_card = || {
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            player
+                .library
+                .read_and_play_album(root, album, 0, false, false, |_| {});
+        };
+        let films = folder.path().join("films");
+        fs::create_dir(&films).unwrap();
+        let film_there = films.join("film.mkv");
+        fs::write(&film_there, b"media").unwrap();
+        let shows = |id: &str| {
+            let item = player.library.playing_item(&player.stream());
+            assert_eq!(item.as_deref(), Some(id));
+        };
+
+        // Back to the film under the song, before and after the click.
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.play_song("song.wav");
+        play_the_card();
+        player.return_to_film();
+        player.settle();
+        shows(FILM);
+        player.play_song("song.wav");
+        player.return_to_film();
+        play_the_card();
+        player.settle();
+        assert!(player.stream().ends_with("/Music.audio"));
+
+        // Another film of the library, and a file that opens at once.
+        play_the_card();
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        player.settle();
+        shows(OTHER);
+        play_the_card();
+        let file = player.open_local("other.mkv");
+        player.settle();
+        assert!(player.plays(&file));
+
+        // A folder is read later than the songs, and was chosen before them.
+        assert!(crate::load_selected_local_paths(
+            &player.state,
+            vec![films.clone()]
+        ));
+        play_the_card();
+        player.settle();
+        settle_playlist(&player.state);
+        assert!(player.stream().ends_with("/Music.audio"));
+        // The folder is read before the album is there, or once the file that was in front when it
+        // was chosen is back.
+        for read_first in [true, false] {
+            let file = player.open_local("other.mkv");
+            assert!(crate::load_selected_local_paths(
+                &player.state,
+                vec![films.clone()]
+            ));
+            play_the_card();
+            if read_first {
+                settle_playlist(&player.state);
+            }
+            player.settle();
+            assert!(player.stream().ends_with("/Music.audio"), "{read_first}");
+            player.return_to_film();
+            settle_playlist(&player.state);
+            assert!(player.plays(&file), "{read_first}");
+            player.play_album();
+        }
+        let links = player.state.borrow().window_open_serial;
+        play_the_card();
+        let since = player.state.borrow().window_open_serial;
+        assert_ne!(since, links, "a link from before the click gives way");
+        player.settle();
+        assert_eq!(player.state.borrow().window_open_serial, since);
+        play_the_card();
+        assert!(crate::load_selected_local_paths(
+            &player.state,
+            vec![films.clone()]
+        ));
+        player.settle();
+        settle_playlist(&player.state);
+        assert!(player.plays(&film_there));
+    });
+}
