@@ -29,8 +29,10 @@ public sealed record QueueRowsAnswer(IReadOnlyList<QueueRowChange> Rows, double?
 /// <param name="Source">What the engine opens or plays, or null. A queue without it is kept only while its current entry
 /// is a Jellyfin title that waits or did not load.</param>
 /// <param name="Position">Seconds into it, or null while that is not known.</param>
+/// <param name="PutAway">It waited before a private session and was put away for it, so it is kept in the session too.</param>
 public sealed record FrontQueue(
-    Playlist? Playlist, string? Source, double? Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video);
+    Playlist? Playlist, string? Source, double? Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video,
+    bool PutAway = false);
 
 /// <summary>
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
@@ -67,6 +69,9 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
 
     /// <summary>A private session is on.</summary>
     internal bool InPrivate => _private;
+
+    /// <summary>See <see cref="OpensAcross"/>.</summary>
+    internal bool Across => _across;
 
     /// <summary>What waited when the private session began, as it was. It stays until it is shown again or something else
     /// is opened after the session. See <c>okp_core::queue_handoff</c>.</summary>
@@ -256,7 +261,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         double? position = front.Position is { } seconds && double.IsFinite(seconds) ? seconds : null;
         QuitWithQueue Request(QueueDocument? queue) => new(
-            queue, queue is not null && front.Source is not null, position, privateSession, resume, (uint)limit.TotalMilliseconds);
+            queue, queue is not null && front.Source is not null, position, privateSession && !front.PutAway,
+            resume, (uint)limit.TotalMilliseconds);
         try
         {
             Ask(Request(_withheld ? null : Document(front)));

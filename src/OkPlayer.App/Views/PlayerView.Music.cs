@@ -90,7 +90,7 @@ public sealed partial class PlayerView
         _shuffle = false;
         _playlist = queue.ToPlaylist();
         _playlist.Repeat = _repeat;
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();

@@ -105,7 +105,7 @@ public sealed partial class PlayerView
         _shuffle = false; // an album has an order
         _playlist = music.ToPlaylist();
         _playlist.Repeat = _repeat;
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(_jellyfinSwitches);
         RebuildUpNext();
         Vm.Play();

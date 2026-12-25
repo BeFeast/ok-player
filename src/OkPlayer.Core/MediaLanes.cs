@@ -26,7 +26,12 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     public string Source => queue?.Current ?? path;
 
     /// <summary>Seconds into it. Null when it had still to go to its place in History.</summary>
-    public double? Position { get; init; }
+    public double? Position { get => _position; init => _position = value; }
+
+    private double? _position;
+
+    /// <summary>What it holds was watched on elsewhere.</summary>
+    internal void MoveTo(double position) => _position = position;
 
     public bool Paused { get; init; }
 

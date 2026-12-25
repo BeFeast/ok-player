@@ -32,7 +32,9 @@
 //! its place as they were, also under a song, and [`ShellQueueResume::hold`] keeps the
 //! document. Nothing that happens in the session changes either. When it is over and nothing
 //! of it is open or being read, the shell shows the queue as it was
-//! ([`ShellQueueResume::give_back`]), and what the session added is gone. The document goes
+//! ([`ShellQueueResume::give_back`]), and what the session added is gone. The title goes on from
+//! where it was watched outside of the session since, a song that is opened next plays over the
+//! queue, and an open of its title brings it back. A quit always saves it. The document goes
 //! only when the title plays, something else opens ([`ShellQueueResume::let_go`]) or it is
 //! closed, all outside of a private session, or when History forgets it
 //! ([`ShellQueueResume::discard_held`]).

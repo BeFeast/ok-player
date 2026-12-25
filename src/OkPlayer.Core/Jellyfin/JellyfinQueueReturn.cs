@@ -154,6 +154,9 @@ public sealed class JellyfinQueueReturn(
     /// <returns>Whether it is that one, and is opening.</returns>
     public bool PlaysPage(string address, bool fromStart = false)
     {
+        // While something of a private session that is over is still open, its queue is put away.
+        if (!resume.InPrivate && resume.PutAway is { } away && away.Source == address && Front is null && !LooksUpPage)
+            PutInFront(away);
         if (Front is not { IsPage: true } page || page.Row != address)
             return false;
         PlayPage(page.Row, fromStart ? 0 : page.Position);
@@ -444,7 +447,12 @@ public sealed class JellyfinQueueReturn(
             resume.PagePlaying();
         }
         if (keepsPlace && player.Active)
+        {
             _lastPlayed = (row, duration > 0 && position >= duration - 1 ? 0 : position);
+            // Started in a private session and watched on after it: its queue comes back there.
+            if (!resume.InPrivate && resume.PutAway is { } away && away.Source == row)
+                away.MoveTo(_lastPlayed.Value.Position);
+        }
         if (!_opened.ContainsKey(row))
             return;
         _played.Add(row);
@@ -526,25 +534,54 @@ public sealed class JellyfinQueueReturn(
             && now.CurrentIndex == before.CurrentIndex && (PlaceOf(player.Shown!) ?? 0) == place)
         {
             resume.GiveBack(away, parked: false); // nothing of it was played or changed
+            if (_pageReason.Length > 0 && !LooksUpPage)
+            {
+                _pageReason = ""; // it may be about the private session
+                player.Refresh();
+            }
             return false;
         }
         if (!waits && player.Parked is { } parked && Unplayed(parked) && parked.Source == away.Source)
         {
-            resume.GiveBack(away, parked: true);
-            player.PutBack(away, parked: true);
-            player.Refresh();
+            PutUnderASong(away);
             return true;
         }
         if (player.Active)
             return false; // something of the session
-        string row = away.Source;
-        if (YouTubeLink.Classify(row, out _) == YouTubeLinkKind.Video)
-            (_page, _pageReason) = (row, "");
-        _places[row] = place;
+        PutInFront(away);
+        return true;
+    }
+
+    private void PutUnderASong(ParkedLane away)
+    {
+        WaitsAgain(away);
+        resume.GiveBack(away, parked: true);
+        player.PutBack(away, parked: true);
+        player.Refresh();
+    }
+
+    private void PutInFront(ParkedLane away)
+    {
+        WaitsAgain(away);
+        _places[away.Source] = away.Position ?? 0;
         (_choice, _wish) = (player.Choice, null);
         resume.GiveBack(away, parked: false);
         player.PutBack(away, parked: false);
-        return true;
+    }
+
+    private void WaitsAgain(ParkedLane away)
+    {
+        if (YouTubeLink.Classify(away.Source, out _) == YouTubeLinkKind.Video)
+            (_page, _pageReason) = (away.Source, "");
+    }
+
+    /// <summary>A new queue replaced the one in front, which is of <paramref name="lane"/> now. A song replaces no film: after a
+    /// private session it plays over the queue that was put away, as it would without the session.</summary>
+    public void QueueOpened(MediaLane lane)
+    {
+        if (!resume.InPrivate && !resume.Across && resume.PutAway is { } away && away.Lane != lane)
+            PutUnderASong(away);
+        resume.QueueOpened(resume.InPrivate);
     }
 
     /// <summary>The player closes. Nothing opens any more.</summary>
@@ -560,10 +597,11 @@ public sealed class JellyfinQueueReturn(
         _turn++;
         if (_account is { } account)
             account.Changed -= OnAccountChanged;
-        if (!resume.InPrivate && resume.PutAway is { } away)
+        if (resume.PutAway is { } away)
         {
-            resume.GiveBack(away, parked: false); // something of the private session is still open
-            return new FrontQueue(away.Queue, null, null, autoAdvance, away.Lane);
+            // The private session is on, or something of it is still open. This queue is from before.
+            resume.GiveBack(away, parked: false);
+            return new FrontQueue(away.Queue, null, null, autoAdvance, away.Lane, PutAway: true);
         }
         bool unplayed = Unplayed(parked);
         if (parked is { Withheld: false } && (unplayed || player.Queue?.Items.Any(JellyfinPlayback.IsSong) == true))

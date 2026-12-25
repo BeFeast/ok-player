@@ -61,7 +61,7 @@ public sealed partial class PlayerView
             _playlist = new Playlist(result.Media.Select(item => item.Path), first.Path, sort: false) { Repeat = _repeat };
             if (paths.Count == 1)
                 _playlist.Origin = QueueOrigin.Folder; // with the folders in it
-            _queueResume.QueueOpened(_history.Private);
+            _queueReturn.QueueOpened(_lanes.Active);
             RebuildUpNext();
         }
         OpenedSince(switches);

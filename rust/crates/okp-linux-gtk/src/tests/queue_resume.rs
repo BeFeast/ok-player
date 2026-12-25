@@ -1696,6 +1696,7 @@ fn the_waiting_video_that_played_in_a_private_session_waits_again_where_it_was()
     toggle_play_pause(&run.state); // a saved copy is not looked for in a private session
     run.private(true);
     run.plays_the_copy(&copy);
+    run.pauses(); // nothing of it is watched after the session
     run.private(false);
     run.poll();
     clear_loaded_media_state(&run.state);
@@ -1916,4 +1917,168 @@ fn a_folder_chosen_in_a_private_session_stays_private_also_when_play_is_pressed_
         folder.comes_back(&public);
         assert!(!folder.document().exists());
     }
+}
+
+#[test]
+fn a_video_started_in_a_private_session_and_watched_on_after_it_waits_where_it_was_left() {
+    for (seconds, closed) in [(100.0, true), (100.0, false), (119.5, true)] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        let public = run.items();
+        let copy = run.save_a_copy(&folder);
+        toggle_play_pause(&run.state);
+        run.private(true);
+        run.plays_the_copy(&copy);
+        run.private(false);
+        run.goes_on_from(90.0);
+        run.pauses();
+        seek_absolute(&run.state, seconds);
+        run.until("it is there", |run| run.position() >= seconds - 0.5);
+        run.poll();
+        let back = |place: Option<f64>| {
+            let place = place.unwrap();
+            if seconds > 119.0 {
+                place == 0.0
+            } else {
+                (seconds - 1.0..seconds + 1.0).contains(&place)
+            }
+        };
+        if closed {
+            clear_loaded_media_state(&run.state);
+            run.until_the_video_waits();
+            assert!(back(run.place()), "{seconds}: {:?}", run.place());
+        }
+        run.stop();
+        let run = folder.start();
+        run.until_a_video_waits();
+        assert_eq!(run.items(), public);
+        assert!(back(run.place()), "{seconds}: {:?}", run.place());
+    }
+}
+
+impl Run {
+    fn goes_on_from(&self, seconds: f64) {
+        self.goes_to(seconds);
+        let page = PlaylistItem::Url(PAGE.to_owned());
+        assert!(!self.state.borrow().queue_resume.is_private_place(&page));
+    }
+
+    /// Something was opened in a private session that is over, and it is still open.
+    fn after_a_private_session(&self, folder: &Folder) {
+        self.private(true);
+        assert!(play_list(&self.state, vec![folder.item(4)]));
+        self.until_loaded();
+        self.private(false);
+        self.poll();
+        assert_eq!(self.items(), vec![folder.item(4)]);
+    }
+}
+
+#[test]
+fn the_card_of_the_video_brings_its_queue_while_the_private_file_is_still_open() {
+    for link in [false, true] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        let public = run.items();
+        run.after_a_private_session(&folder);
+        run.answer_with(&folder, NEVER);
+        if link {
+            run.state.borrow_mut().next_launch_directives = Some(LaunchDirectives {
+                resume_seconds: Some(30.0),
+                ..LaunchDirectives::default()
+            });
+            load_link_url(&run.state, PAGE.to_owned());
+        } else {
+            assert!(load_history_url(&run.state, PAGE.to_owned()));
+        }
+        let place = if link { 30.0 } else { 77.0 };
+        assert_eq!(run.load_state(), network_media::MediaLoadState::Loading);
+        for _ in 0..5 {
+            run.poll();
+        }
+        assert_eq!((run.items(), run.place()), (public, Some(place)));
+        assert!(folder.page_document().exists(), "it has not played yet");
+        assert!(!run.state.borrow().playlist.is_kept_from_next_start());
+    }
+}
+
+#[test]
+fn a_quit_in_a_private_session_keeps_what_was_queued_before_it() {
+    let folder = Folder::new();
+    let run = folder.waiting();
+    let queued = queue_playlist_items(&run.state, vec![folder.item(2)], QueueInsertMode::Append);
+    assert!(matches!(queued, QueueOutcome::Queued(1)));
+    let public = run.items();
+    assert_eq!(public.len(), 3);
+    run.private(true);
+    assert!(play_list(&run.state, vec![folder.item(4)]));
+    run.until_loaded();
+    run.stop();
+    assert!(!folder.document().exists());
+    folder.comes_back(&public);
+}
+
+#[test]
+fn play_modes_chosen_in_a_private_session_stay() {
+    for closed in [true, false] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        assert!(run.state.borrow().playlist.list().auto_advance());
+        run.private(true);
+        assert!(play_list(&run.state, vec![folder.item(4)]));
+        run.until_loaded();
+        {
+            let mut state = run.state.borrow_mut();
+            state.playlist.set_auto_advance(false);
+            state.playlist.set_repeat(RepeatMode::All);
+        }
+        run.private(false);
+        let modes = |run: &Run| {
+            let state = run.state.borrow();
+            let list = state.playlist.list();
+            (list.auto_advance(), list.repeat())
+        };
+        if closed {
+            clear_loaded_media_state(&run.state);
+            run.until_the_video_waits();
+            assert_eq!(modes(&run), (false, RepeatMode::All));
+        }
+        run.stop();
+        let run = folder.start();
+        run.until_a_video_waits();
+        assert_eq!(modes(&run), (false, RepeatMode::All));
+    }
+}
+
+#[test]
+fn a_file_moved_to_trash_in_a_private_session_does_not_come_back_with_the_queue() {
+    let folder = Folder::new();
+    let run = folder.waiting();
+    run.private(true);
+    // What the shell does once the file is in the Trash.
+    let gone = folder.item(1);
+    forget_source(&mut run.state.borrow_mut(), &gone);
+    crate::history_actions::reconcile_player_after_trash(&run.state, &gone, false);
+    run.private(false);
+    run.poll();
+    assert_eq!(run.items(), vec![PlaylistItem::Url(PAGE.to_owned())]);
+}
+
+#[test]
+fn a_song_after_a_private_session_plays_over_the_queue_that_was_put_away() {
+    let folder = Folder::new();
+    let run = folder.waiting();
+    let public = run.items();
+    run.after_a_private_session(&folder);
+    run.play_a_song(&folder);
+    run.poll();
+    assert!(folder.page_document().exists());
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    run.until_the_video_waits();
+    assert_eq!((run.items(), run.place()), (public.clone(), Some(77.0)));
+
+    run.after_a_private_session(&folder);
+    run.play_a_song(&folder);
+    run.stop();
+    folder.comes_back(&public);
 }

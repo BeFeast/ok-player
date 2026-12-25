@@ -89,11 +89,31 @@ fn follow_place(state: &mut PlayerState) {
             return;
         }
         state.queue_resume.plays(&row, position);
+        note_public_place(state, &row, position);
     } else if has_opened(state) {
         // A later title of the queue.
         state.queue_resume.restoring(row, position);
     } else if is_video(&row) {
         state.queue_resume.opens(row, position);
+    }
+}
+
+/// The video whose queue was put away for a private session plays on after it: the queue comes
+/// back there, or at the start of a video that was watched to its end.
+fn note_public_place(state: &mut PlayerState, row: &PlaylistItem, position: f64) {
+    if state.private_session || state.queue_resume.is_private_place(row) {
+        return;
+    }
+    let length = |mpv: &Mpv| mpv.observed_playback_state().duration;
+    let ended = state
+        .mpv
+        .as_ref()
+        .and_then(length)
+        .is_some_and(|length| length > 0.0 && position >= length - 1.0);
+    if let Some(away) = &mut state.put_away
+        && away.row().is_some_and(|away| same_row(away, row))
+    {
+        away.0.position = if ended { 0.0 } else { position };
     }
 }
 
@@ -334,7 +354,8 @@ pub(crate) fn plays_waiting_page(
         let parked = parked.filter(|row| state.queue_resume.waits_for_play(row));
         (front.is_some_and(is_asked), parked.is_some_and(is_asked))
     };
-    if !in_front && !parked {
+    let back = !in_front && !parked && brings_put_away(state, is_asked);
+    if !in_front && !parked && !back {
         return false;
     }
     // The second a link names comes with the launch.
@@ -344,7 +365,7 @@ pub(crate) fn plays_waiting_page(
         directives.and_then(|directives| directives.resume_seconds)
     };
     let from = named.or(from);
-    if !in_front {
+    if parked && !in_front {
         let returned = crate::music_lane::swap_lanes(state);
         if !matches!(returned, crate::music_lane::LaneReturn::Swapped) {
             return false;
@@ -376,6 +397,33 @@ pub(crate) fn plays_waiting_page(
     }
     bring_player_forward_at_next_poll(state);
     true
+}
+
+/// After a private session the viewer opens the very title whose queue was put away for it, while
+/// something of the session is still open: that closes, and the queue is in front.
+fn brings_put_away(
+    state: &Rc<RefCell<PlayerState>>,
+    is_asked: impl Fn(PlaylistItem) -> bool,
+) -> bool {
+    let asked = {
+        let state = state.borrow();
+        let row = state.put_away.as_ref().and_then(PutAway::row).cloned();
+        !state.private_session && row.is_some_and(is_asked)
+    };
+    if !asked {
+        return false;
+    }
+    crate::playlist_ops::save_current_progress(state);
+    if let Some(mpv) = state.borrow().mpv.as_ref() {
+        let _ = mpv.stop();
+    }
+    // What the launch asked for is for this video.
+    let directives = state.borrow_mut().next_launch_directives.take();
+    crate::playlist_ops::retire_loaded_media(state);
+    let mut state = state.borrow_mut();
+    state.next_launch_directives = directives;
+    let away = state.put_away.take();
+    away.is_some_and(|away| show_in_front(&mut state, away))
 }
 
 /// Once the page plays, its queue is one like any other.
@@ -631,6 +679,15 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         && !state.playlist.list().is_empty()
         && !state.playlist.is_kept_from_next_start()
     {
+        // A song replaces no film: it plays over the queue, as it would without the session.
+        let active = state.lanes.active();
+        if let Some(PutAway(away)) = state.put_away.take_if(|away| away.lane != active)
+            && let Some(row) = away.queue.list().current().cloned()
+        {
+            state.queue_resume.give_back(row, away.position, true);
+            state.lanes.park(away);
+            return true;
+        }
         state.put_away = None;
         state.queue_resume.let_go();
         return false;
@@ -649,6 +706,10 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         });
     if !same && !under_a_song && has_loaded_media_state(state) && (!front || looked_up) {
         return false; // something of the session is open
+    }
+    if !same && !under_a_song {
+        let away = state.put_away.take();
+        return away.is_some_and(|away| show_in_front(state, away));
     }
     let before = state.put_away.take().expect("a queue that is put away").0;
     let position = before.position;
@@ -670,13 +731,21 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
             .give_back(shown.unwrap_or(row), position, !front);
         return false;
     }
-    if under_a_song {
-        if let Some(parked) = state.lanes.parked_mut() {
-            *parked = before;
-        }
-        state.queue_resume.give_back(row, position, true);
-        return true;
+    state.queue_resume.give_back(row, position, true);
+    if let Some(parked) = state.lanes.parked_mut() {
+        *parked = before;
     }
+    true
+}
+
+/// The queue that was put away waits in front again, where nothing is open.
+fn show_in_front(state: &mut PlayerState, mut away: PutAway) -> bool {
+    let Some(row) = away.row().cloned() else {
+        return false;
+    };
+    away.takes_modes(state);
+    let PutAway(before) = away;
+    let position = before.position;
     state.playlist.stop_reading();
     state.playlist = before.queue;
     state.lanes.started(before.lane, None);
@@ -709,6 +778,17 @@ impl PutAway {
 
     fn begins_at_its_start(&mut self) {
         self.0.position = 0.0;
+    }
+
+    /// The play modes stay as the viewer has them now. A song has its own.
+    fn takes_modes(&mut self, state: &PlayerState) {
+        if state.lanes.active() != self.0.lane {
+            return;
+        }
+        let now = state.playlist.list();
+        self.0.queue.set_repeat(now.repeat());
+        self.0.queue.set_shuffle(now.shuffle());
+        self.0.queue.set_auto_advance(now.auto_advance());
     }
 }
 
@@ -1015,8 +1095,9 @@ pub(crate) fn save_queue_for_next_start(
     let state = &mut *state;
     follow_place(state);
     settle_put_away(state);
-    if let Some(away) = state.put_away.take_if(|_| !state.private_session) {
-        // Something of the private session is still open.
+    if let Some(mut away) = state.put_away.take() {
+        // The private session is on, or something of it is still open. This queue is from before.
+        away.takes_modes(state);
         if let Some(row) = away.row() {
             state
                 .queue_resume
@@ -1098,6 +1179,13 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
         && away.row().is_some_and(|row| same_video(row, source))
     {
         away.begins_at_its_start();
+    }
+}
+
+/// The file `source` is gone, also from the queue that is put away.
+pub(crate) fn drop_from_put_away(state: &mut PlayerState, source: &PlaylistItem) {
+    if let Some(away) = &mut state.put_away {
+        away.0.queue.remove_unavailable_source(source);
     }
 }
 

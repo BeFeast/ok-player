@@ -207,7 +207,7 @@ public sealed partial class PlayerView
         _shuffle = false; // a playlist has an order
         _playlist = queue;
         _youTubePlaylists.Started(queue);
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();

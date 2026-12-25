@@ -100,7 +100,7 @@ public sealed partial class PlayerView
         _playlist = play.ToPlaylist();
         _playlist.Repeat = _repeat;
         _playlist.Origin = QueueOrigin.Of(playlist.Label);
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         RebuildUpNext();
         Vm.Play();
         if (play.Notice is { } notice && windowClosed)

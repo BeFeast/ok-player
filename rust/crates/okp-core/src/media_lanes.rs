@@ -161,6 +161,12 @@ impl<Q> MediaLanes<Q> {
         }
     }
 
+    /// `parked` waits from now on, under the lane in front and in place of what waited.
+    pub fn park(&mut self, parked: ParkedLane<Q>) {
+        debug_assert_ne!(parked.lane, self.active);
+        self.parked = Some(parked);
+    }
+
     /// Forget a parked lane (its media was closed for good).
     pub fn drop_parked(&mut self) -> Option<ParkedLane<Q>> {
         self.parked.take()

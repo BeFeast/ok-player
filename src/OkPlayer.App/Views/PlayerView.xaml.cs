@@ -2844,7 +2844,7 @@ public sealed partial class PlayerView : UserControl
         // playlist doesn't wipe the playlist.
         if (_playlist?.SetCurrent(key) == true)
             return;
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         _privateQueues.Opened();
         if (isUrl)
         {
@@ -3056,7 +3056,7 @@ public sealed partial class PlayerView : UserControl
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
         _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
