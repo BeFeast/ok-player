@@ -852,7 +852,10 @@ function Get-SubtitleDelay([string]$Set) { # in ms, as the field says it
   $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
   if ($Set) { $field.SetFocus(); Start-Sleep -Milliseconds 300; $value.SetValue($Set); Send-Key 'Enter'; Start-Sleep -Milliseconds 700 }
   $now = $value.Current.Value
-  Send-Key 'Esc'; Start-Sleep -Milliseconds 500
+  (Find 'Add subtitle file*' 'Button').SetFocus() # the field keeps every Esc for itself
+  Start-Sleep -Milliseconds 300
+  Send-Key 'Esc'; Start-Sleep -Milliseconds 700
+  Assert (-not (Find-All 'Add subtitle file*' 'Button')) 'The subtitles are still open.'
   $now
 }
 function Set-Loop { # from here for some seconds; returns its end
