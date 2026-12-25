@@ -525,6 +525,20 @@ impl Model {
         self.requested_art.clear();
         self.artwork_queue.clear();
     }
+
+    /// Everything that some page lists now.
+    fn listed(&self) -> HashSet<String> {
+        let shelves = [
+            &self.shelves.continuing,
+            &self.shelves.recent,
+            &self.shelves.movies,
+        ];
+        let folders = self.path.iter().map(|folder| &folder.entries);
+        let rows = shelves.into_iter().chain(folders).flatten();
+        let rows = rows.filter_map(|row| row["id"].as_str());
+        let albums = self.music_albums.iter().map(|album| album.id.as_str());
+        rows.chain(albums).map(str::to_owned).collect()
+    }
 }
 
 /// An album was asked for, and then "Show adult content" was turned off.
@@ -670,6 +684,14 @@ pub(crate) struct LibrarySurface {
     albums_opened: Cell<u64>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
+    /// Libraries whose albums did not all come. They are read again when the viewer
+    /// opens the Music page or the Library.
+    albums_left: RefCell<Vec<String>>,
+    /// The library whose films Home offers, and whether they are to be read again.
+    films_from: RefCell<Option<String>>,
+    films_left: Cell<bool>,
+    /// Why the last policy did not get through. Until one does the client refuses everything.
+    policy_error: RefCell<Option<String>>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
@@ -931,6 +953,10 @@ impl LibrarySurface {
             plays_asked: Cell::new(0),
             albums_opened: Cell::new(0),
             albums_failed: Cell::new(None),
+            albums_left: RefCell::default(),
+            films_from: RefCell::default(),
+            films_left: Cell::new(false),
+            policy_error: RefCell::default(),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
@@ -1038,7 +1064,7 @@ impl LibrarySurface {
         let me = Rc::downgrade(&surface);
         surface.more_button.connect_clicked(move |_| {
             if let Some(me) = me.upgrade() {
-                me.load_more();
+                me.click_more();
             }
         });
         for (sort, row) in &surface.toolbar.sort_rows {
@@ -1205,6 +1231,7 @@ impl LibrarySurface {
 
     fn fetch_music_albums_for_shell(&self) {
         self.albums_failed.set(None);
+        self.albums_left.take();
         let roots: Vec<String> = self
             .model
             .borrow()
@@ -1214,16 +1241,51 @@ impl LibrarySurface {
             .filter_map(|r| r["id"].as_str().map(str::to_owned))
             .collect();
         for root_id in roots {
-            self.fetch_music_album_page(root_id, 0);
+            self.fetch_music_album_page(root_id, 0, false);
         }
     }
 
-    fn fetch_music_album_page(&self, root_id: String, offset: u64) {
-        let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true});
+    /// The viewer looks: ask for the albums that did not come, and for the films on Home.
+    pub(crate) fn read_rest_of_albums(&self) {
+        for root in self.albums_left.take() {
+            self.fetch_music_album_page(root, 0, false);
+        }
+        // Not under the viewer who has read further in that library.
+        let films = self.films_from.borrow().clone();
+        let open = self.model.borrow().path.first().map(|f| f.root.clone());
+        if self.films_left.get() && open != films {
+            self.fetch_home_movies_fallback();
+        }
+    }
+
+    fn albums_did_not_come(&self, root_id: String) {
+        let mut left = self.albums_left.borrow_mut();
+        if !left.contains(&root_id) {
+            left.push(root_id);
+        }
+    }
+
+    /// `again`: it was asked for a moment ago, and did not come.
+    fn fetch_music_album_page(&self, root_id: String, offset: u64, again: bool) {
+        // The Music page has a place of its own in the folder, beside that of the viewer.
+        let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,
+            "music":true,"reader":"albums"});
         let turn = self.policy_turn.get();
         self.send(request, move |me, reply| {
             if me.policy_turn.get() != turn {
                 return; // a newer policy may hide some of these, and its answer lists the rest
+            }
+            if reply["accessDenied"] == true {
+                me.withdraw(&reply);
+                return;
+            }
+            if reply["error"].is_string() {
+                if again {
+                    me.albums_did_not_come(root_id);
+                } else {
+                    me.fetch_music_album_page(root_id, offset, true);
+                }
+                return;
             }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
             let mut art_ids = Vec::new();
@@ -1288,7 +1350,7 @@ impl LibrarySurface {
             if !reached_limit
                 && let Some(next_offset) = reply["nextOffset"].as_u64().filter(|n| *n > offset)
             {
-                me.fetch_music_album_page(root_id, next_offset);
+                me.fetch_music_album_page(root_id, next_offset, false);
             }
         });
     }
@@ -1311,7 +1373,8 @@ impl LibrarySurface {
         mut tracks: Vec<RemoteMusicTrack>,
         done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
     ) {
-        let request = json!({"action":"children","root":root_id,"parent":album_id,"offset":offset,"music":true});
+        let request = json!({"action":"children","root":root_id,"parent":album_id,"offset":offset,
+            "music":true,"reader":"albums"});
         let hidings = self.hidings.get();
         self.send(request, move |me, reply| {
             if me.hidings.get() != hidings {
@@ -1321,6 +1384,7 @@ impl LibrarySurface {
                 return;
             }
             if let Some(error) = reply["error"].as_str() {
+                me.withdraw(&reply);
                 me.show_toast(error);
                 done(None);
                 return;
@@ -1468,21 +1532,16 @@ impl LibrarySurface {
             self.shown();
             return;
         }
-        if self.sends_owed_policy() {
-            // Its answer lists the libraries anew, and then this one opens.
-            *self.pending_collection.borrow_mut() = Some(collection.to_owned());
-            self.resume_queue(None);
-            return;
-        }
         let target = {
             let model = self.model.borrow();
             model
                 .roots
                 .iter()
                 .find(|root| {
-                    root["title"]
-                        .as_str()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(collection))
+                    root["id"] == collection
+                        || root["title"]
+                            .as_str()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(collection))
                 })
                 .or_else(|| {
                     model.roots.iter().find(|root| {
@@ -1493,24 +1552,12 @@ impl LibrarySurface {
                 })
                 .cloned()
         };
-        if let Some(root) = target
-            && let Some(id) = root["id"].as_str()
-        {
-            let folder = Folder {
-                root: id.to_owned(),
-                id: id.to_owned(),
-                title: root["title"].as_str().unwrap_or("Library").to_owned(),
-                music: is_music_collection(&root),
-                entries: Vec::new(),
-                next: Some(0),
-                loading: false,
-            };
-            self.epoch.set(self.epoch.get() + 1);
-            self.showing_computer.set(false);
-            self.browse_stack.set_visible_child_name("grid");
-            self.model.borrow_mut().path = vec![folder];
-            self.render_collections();
-            self.load_more();
+        if let Some(root) = target {
+            self.enter_library(&root);
+        } else if self.sends_owed_policy() {
+            // Its answer lists the libraries anew, and then this one opens.
+            *self.pending_collection.borrow_mut() = Some(collection.to_owned());
+            self.resume_queue(None);
         } else {
             self.open_root("");
         }
@@ -1596,9 +1643,12 @@ impl LibrarySurface {
         if self.model.borrow().user.is_some() {
             self.content.set_visible_child_name("browse");
             if self.sends_owed_policy() {
-                self.resume_queue(None); // and then the collection
-                return;
+                if self.policy_sent.get() != Some(false) {
+                    self.resume_queue(None);
+                }
+                return; // its answer opens the collection
             }
+            self.read_rest_of_albums();
             let pending = self.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
                 self.open_collection(&pending);
@@ -2010,21 +2060,25 @@ impl LibrarySurface {
                     me.albums_failed.set(Some(Instant::now())); // they come with the policy
                 }
                 me.queue_still_waits(&reply);
-                if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
+                let error = reply["error"].as_str();
+                let error = error.unwrap_or("Couldn’t verify access to your library.");
+                me.policy_error.replace(Some(error.to_owned()));
+                let clicked = me.is_signed_in() && me.pending_collection.take().is_some();
+                if clicked
+                    || !quiet
+                    || me.content.visible_child_name().as_deref() == Some("connecting")
+                {
                     if me.model.borrow().user.is_none() {
                         me.content.set_visible_child_name("signin");
                     }
-                    me.set_notice(Some(
-                        reply["error"]
-                            .as_str()
-                            .unwrap_or("Couldn’t verify access to your library."),
-                    ));
+                    me.set_notice(Some(error));
                 }
                 return;
             }
+            me.policy_error.take();
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
             // Not in a library that this policy hides.
-            let stays = stays
+            let stays = (stays || me.library_waits())
                 && me.model.borrow().path.first().is_none_or(|folder| {
                     folder.root.is_empty() || roots.iter().any(|root| root["id"] == *folder.root)
                 });
@@ -2057,6 +2111,7 @@ impl LibrarySurface {
                 me.load_shelves();
             } else if stays {
                 me.load_shelves();
+                me.read_library_anew();
             } else {
                 me.show_overview();
             }
@@ -2099,6 +2154,10 @@ impl LibrarySurface {
         self.policy_sent.set(None);
         self.plays_asked.set(0);
         self.albums_failed.set(None);
+        self.albums_left.take();
+        self.films_from.take();
+        self.films_left.set(false);
+        self.policy_error.take();
         self.plain_roots.take();
         self.close_title_windows();
         self.returning.take();
@@ -2172,10 +2231,82 @@ impl LibrarySurface {
         }
     }
 
+    /// The client opens nothing until the policy that is due gets through. The viewer does not wait
+    /// for its next turn: it goes now, and what is asked for after it is answered under it.
+    fn send_owed_policy(&self) -> bool {
+        // One of a private session that is over does not count.
+        let sends = self.policy_sent.get() != Some(false) && self.sends_owed_policy();
+        if sends {
+            self.resume_queue(None);
+        }
+        sends
+    }
+
+    /// The same for what is inside a library. The client has to list the library anew before that
+    /// opens, so the library opens then, unless the viewer goes elsewhere meanwhile.
+    fn policy_goes_first(&self, collection: &str) -> bool {
+        let sent = self.send_owed_policy();
+        *self.pending_collection.borrow_mut() = sent.then(|| collection.to_owned());
+        sent
+    }
+
+    /// Show `root` from its start. When a policy is due that goes first, and the page says that the
+    /// library is on its way.
+    fn enter_library(&self, root: &Value) {
+        let Some(id) = root["id"].as_str() else {
+            return;
+        };
+        self.pending_collection.take(); // this choice is the later one
+        self.send_owed_policy();
+        self.epoch.set(self.epoch.get() + 1);
+        self.showing_computer.set(false);
+        self.browse_stack.set_visible_child_name("grid");
+        self.set_notice(None); // it was about another one
+        self.model.borrow_mut().path = vec![Folder {
+            root: id.to_owned(),
+            id: id.to_owned(),
+            title: root["title"].as_str().unwrap_or("Library").to_owned(),
+            music: is_music_collection(root),
+            entries: Vec::new(),
+            next: Some(0),
+            loading: false,
+        }];
+        self.render_collections();
+        self.load_more();
+    }
+
+    /// The library on screen could not be read.
+    fn library_waits(&self) -> bool {
+        let model = self.model.borrow();
+        matches!(&model.path[..], [library] if library.next == Some(0) && !library.loading)
+    }
+
+    /// The client opens only what it has listed since the policy that it applies now, so the library
+    /// on screen is read anew.
+    fn read_library_anew(&self) {
+        {
+            let mut model = self.model.borrow_mut();
+            let deep = model.path.len() > 1;
+            let Some(library) = model.path.first_mut() else {
+                return;
+            };
+            if !deep && library.next == Some(0) && library.loading {
+                return; // it was asked for after the policy
+            }
+            library.entries.clear();
+            library.next = Some(0);
+            library.loading = false;
+            model.path.truncate(1);
+        }
+        self.sync_toolbar();
+        self.load_more();
+    }
+
     /// Open a collection by id: "" is the overview, [`COMPUTER_ID`] is this computer.
     fn open_root(&self, id: &str) {
         self.pending_collection.take(); // this choice is the later one
         if id == COMPUTER_ID {
+            self.set_notice(None);
             self.epoch.set(self.epoch.get() + 1);
             self.showing_computer.set(true);
             self.model.borrow_mut().path.clear();
@@ -2183,9 +2314,10 @@ impl LibrarySurface {
             self.render_collections();
             return;
         }
-        self.showing_computer.set(false);
-        self.browse_stack.set_visible_child_name("grid");
         if id.is_empty() {
+            self.set_notice(None);
+            self.showing_computer.set(false);
+            self.browse_stack.set_visible_child_name("grid");
             self.show_overview();
             self.render_collections();
             return;
@@ -2198,19 +2330,7 @@ impl LibrarySurface {
             .find(|root| root["id"] == id)
             .cloned();
         let Some(root) = root else { return };
-        let folder = Folder {
-            root: id.to_owned(),
-            id: id.to_owned(),
-            title: root["title"].as_str().unwrap_or("Library").to_owned(),
-            music: is_music_collection(&root),
-            entries: Vec::new(),
-            next: Some(0),
-            loading: false,
-        };
-        self.epoch.set(self.epoch.get() + 1);
-        self.model.borrow_mut().path = vec![folder];
-        self.render_collections();
-        self.load_more();
+        self.enter_library(&root);
     }
 
     fn show_overview(&self) {
@@ -2330,6 +2450,8 @@ impl LibrarySurface {
                 .and_then(|r| r["id"].as_str())
                 .map(str::to_owned)
         };
+        *self.films_from.borrow_mut() = root_id.clone();
+        self.films_left.set(false);
         let Some(root_id) = root_id else { return };
         let hidings = self.hidings.get();
         self.send(
@@ -2338,15 +2460,22 @@ impl LibrarySurface {
                 if me.hidings.get() != hidings {
                     return; // some of these may be hidden now
                 }
-                let entries = reply["entries"].as_array().cloned().unwrap_or_default();
-                me.model.borrow_mut().shelves.movies = entries
-                    .into_iter()
-                    .filter(|entry| entry["folder"] != true)
-                    .take(2 * HOME_MOVIE_LIMIT)
-                    .collect();
-                me.shelves_changed();
+                me.withdraw(&reply);
+                match reply["entries"].as_array() {
+                    Some(entries) => me.take_home_films(entries),
+                    None => me.films_left.set(true),
+                }
             },
         );
+    }
+
+    /// The first page of the library that Home takes its films from.
+    fn take_home_films(&self, entries: &[Value]) {
+        self.films_left.set(false);
+        let films = entries.iter().filter(|entry| entry["folder"] != true);
+        self.model.borrow_mut().shelves.movies =
+            films.take(2 * HOME_MOVIE_LIMIT).cloned().collect();
+        self.shelves_changed();
     }
 
     fn notify_home_movies(&self) {
@@ -2359,6 +2488,14 @@ impl LibrarySurface {
                 (model.home_movies.clone(), model.textures.clone())
             };
             handler(&movies, &textures);
+        }
+    }
+
+    /// The viewer asks for the next page.
+    fn click_more(&self) {
+        let root = self.model.borrow().path.last().map(|f| f.root.clone());
+        if !root.is_some_and(|root| self.policy_goes_first(&root)) {
+            self.load_more();
         }
     }
 
@@ -2385,6 +2522,10 @@ impl LibrarySurface {
             if me.hidings.get() != hidings {
                 return; // it may list what is hidden now
             }
+            if reply["accessDenied"] == true {
+                me.withdraw(&reply); // also when the viewer is elsewhere by now
+                return;
+            }
             // The page belongs to its folder, also when the viewer has opened something inside it.
             let (on_screen, more_songs) = {
                 let mut model = me.model.borrow_mut();
@@ -2406,7 +2547,7 @@ impl LibrarySurface {
                 let more_songs = depth > 0 && folder.music && folder.next.is_some();
                 (on_screen, more_songs)
             };
-            if reply["accessDenied"] == true || reply["expired"] == true {
+            if reply["expired"] == true {
                 me.model.borrow_mut().path.clear();
                 me.set_notice(Some(
                     reply["error"]
@@ -2417,12 +2558,21 @@ impl LibrarySurface {
                 me.render_grid();
                 return;
             }
+            let films = me.films_from.borrow().as_ref() == Some(&id);
+            if let Some(entries) = reply["entries"].as_array()
+                && films
+                && me.films_left.get()
+                && offset == 0
+            {
+                me.take_home_films(entries);
+            }
             if !on_screen {
                 return;
             }
             me.show_loading();
             if let Some(error) = reply["error"].as_str() {
-                me.status.set_text(error);
+                let policy = me.policy_error.borrow();
+                me.status.set_text(policy.as_deref().unwrap_or(error));
                 me.status.set_visible(true);
                 return;
             }
@@ -2432,6 +2582,88 @@ impl LibrarySurface {
             }
             me.render_grid();
         });
+    }
+
+    /// When the server refused a folder: the client has closed it, and with it what only that folder
+    /// led to. None of that is named anywhere from now on. The rest stays, and what is gone comes
+    /// back once its library is read again.
+    fn withdraw(&self, reply: &Value) {
+        let folders = reply["closed"].as_array().into_iter().flatten();
+        let closed: HashSet<(&str, &str)> = folders
+            .filter_map(|folder| Some((folder["root"].as_str()?, folder["id"].as_str()?)))
+            .collect();
+        if closed.is_empty() {
+            return;
+        }
+        let gone = |root: &str, id: &str| closed.contains(&(root, id));
+        let films_from = self.films_from.borrow().clone();
+        let films = films_from.is_some_and(|root| gone(&root, &root));
+        let (left_page, page_changed, albums_changed) = {
+            let mut model = self.model.borrow_mut();
+            let model = &mut *model;
+            let depth = model.path.iter().position(|f| gone(&f.root, &f.id));
+            let left = model.path.split_off(depth.unwrap_or(model.path.len()));
+            let mut page_changed = false;
+            for folder in &mut model.path {
+                let (root, before) = (&folder.root, folder.entries.len());
+                let entries = &mut folder.entries;
+                entries.retain(|row| !row["id"].as_str().is_some_and(|id| gone(root, id)));
+                page_changed |= entries.len() != before;
+            }
+            let albums = model.music_albums.len();
+            model
+                .music_albums
+                .retain(|album| !gone(&album.root_id, &album.id));
+            if films {
+                model.shelves.movies.clear();
+            }
+            // The client gives no cover of a closed folder. It is asked for again when that is listed
+            // again.
+            let listed = model.listed();
+            model.artwork_queue.retain(|id| listed.contains(id));
+            let waits: HashSet<_> = model.artwork_queue.iter().collect();
+            let textures = &model.textures;
+            model
+                .requested_art
+                .retain(|id| textures.contains_key(id) || waits.contains(id));
+            for root in model.roots.iter().filter(|root| is_music_collection(root)) {
+                let id = root["id"].as_str().unwrap_or_default();
+                if closed.iter().any(|(library, _)| *library == id) {
+                    self.albums_did_not_come(id.to_owned());
+                }
+            }
+            (
+                !left.is_empty(),
+                page_changed,
+                model.music_albums.len() != albums,
+            )
+        };
+        if left_page {
+            self.epoch.set(self.epoch.get() + 1);
+            if self.browse_stack.visible_child_name().as_deref() == Some("details") {
+                self.browse_stack.set_visible_child_name("grid");
+            }
+            while let Some(child) = self.details_box.first_child() {
+                self.details_box.remove(&child);
+            }
+            let error = reply["error"].as_str();
+            self.set_notice(Some(
+                error.unwrap_or("This library is no longer available."),
+            ));
+            self.render_collections();
+        }
+        if left_page || page_changed {
+            self.show_loading();
+            self.render_grid();
+        }
+        if films {
+            self.films_left.set(true);
+            self.shelves_changed();
+        }
+        if albums_changed {
+            self.notify_music_albums();
+        }
+        crate::music_lane::withdraw_songs(&self.state);
     }
 
     /// Say whether a page of the folder on screen is on its way. More of it can be asked for once
@@ -2452,6 +2684,9 @@ impl LibrarySurface {
         ) else {
             return;
         };
+        if self.policy_goes_first(&parent.root) {
+            return;
+        }
         let folder = Folder {
             root: parent.root.clone(),
             id: id.to_owned(),
@@ -2862,6 +3097,7 @@ impl LibrarySurface {
     }
 
     fn open_details(&self, entry: Value, id: String, resume_at: f64) {
+        self.pending_collection.take(); // this choice is the later one
         while let Some(child) = self.details_box.first_child() {
             self.details_box.remove(&child);
         }
@@ -3354,6 +3590,9 @@ impl LibrarySurface {
         let private = self.state.borrow().private_session;
         crate::playlist_ops::note_window_open(&self.state); // a link clicked before it gives way
         self.choice.set(self.choice.get() + 1);
+        if self.pending_collection.take().is_some() {
+            self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
+        }
         let asked = self.film_asked();
         self.open_chosen_video(id, version, start, phone, private, asked);
     }

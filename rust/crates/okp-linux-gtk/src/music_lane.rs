@@ -81,6 +81,38 @@ pub(crate) fn drop_withdrawn_album(state: &mut PlayerState) {
     );
 }
 
+/// The server refused an album or a library, which ended its songs. Up Next and the return pill name
+/// none of them any more. The song that plays gives way to the next one that is still open.
+pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
+    let gone = |item: &PlaylistItem| matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_withdrawn_song(url));
+    let current = current_history_source(&state.borrow()).filter(gone);
+    if let Some(current) = current {
+        let (repeats, paused) = {
+            let mut state = state.borrow_mut();
+            let others = |item: &PlaylistItem| gone(item) && *item != current;
+            state.playlist.remove_unavailable_matching(others);
+            let mpv = state.mpv.as_ref();
+            (
+                state.playlist.list().repeat() == RepeatMode::One,
+                mpv.is_some_and(|mpv| mpv.observed_playback_state().paused),
+            )
+        };
+        // As at its end: nobody chose the next one, so a film that was asked for still opens.
+        if !repeats && crate::playlist_ops::advance_playlist_on_eof(state) {
+            set_paused(state, paused);
+        } else {
+            if let Some(mpv) = state.borrow().mpv.as_ref() {
+                let _ = mpv.stop();
+            }
+            crate::playlist_ops::retire_loaded_media(state);
+            state.borrow_mut().lanes.set_loaded(false);
+        }
+    }
+    let mut state = state.borrow_mut();
+    state.playlist.remove_unavailable_matching(gone);
+    drop_parked_rows(&mut state, gone);
+}
+
 /// Whether songs of the library are set aside, or queued in front, that a new content policy
 /// would end.
 pub(crate) fn holds_library_songs(state: &PlayerState) -> bool {

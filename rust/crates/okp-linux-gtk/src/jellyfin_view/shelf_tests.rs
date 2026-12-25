@@ -19,6 +19,7 @@ const MOVIES: &str = "00000000000000000000000000000901";
 const MUSIC: &str = "00000000000000000000000000000902";
 const ALBUM: &str = "00000000000000000000000000000903";
 const SONG: &str = "00000000000000000000000000000904";
+const OTHER_SONG: &str = "00000000000000000000000000000914";
 /// An album that the server labels for adults.
 const HIDDEN: &str = "00000000000000000000000000000905";
 const LENGTH: f64 = 120.0;
@@ -74,12 +75,27 @@ struct Host {
     library: AtomicBool,
     /// So many more albums are in its library of music.
     more_albums: AtomicUsize,
+    /// The page of albums that starts there is answered with this status, unless it is 0.
+    bad_page: AtomicUsize,
+    bad_status: AtomicUsize,
+    /// The account may not open these folders.
+    refused: Mutex<HashSet<String>>,
+    /// It does not tell its libraries.
+    no_views: AtomicBool,
     /// More libraries, and what is in these folders.
     more_views: Mutex<Vec<Value>>,
     folders: Mutex<HashMap<String, Vec<Value>>>,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
+}
+
+impl Host {
+    fn refuses(&self, query: &str) -> bool {
+        let refused = self.refused.lock().unwrap();
+        let mut folders = refused.iter();
+        folders.any(|id| query.contains(&format!("parentId={id}")))
+    }
 }
 
 struct Server {
@@ -103,6 +119,10 @@ impl Server {
             slow: AtomicBool::new(false),
             library: AtomicBool::new(false),
             more_albums: AtomicUsize::new(0),
+            bad_page: AtomicUsize::new(0),
+            bad_status: AtomicUsize::new(0),
+            refused: Mutex::default(),
+            no_views: AtomicBool::new(false),
             more_views: Mutex::default(),
             folders: Mutex::default(),
             music: AtomicBool::new(false),
@@ -180,7 +200,17 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     host.lines.lock().unwrap().push(line.trim_end().to_owned());
     let address = line.split(' ').nth(1).unwrap_or("");
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
-    let (status, headers, body) = if host.away.load(Ordering::SeqCst) {
+    let bad = host.bad_status.load(Ordering::SeqCst);
+    let (status, headers, body) = if bad != 0
+        && query.contains(&format!("parentId={MUSIC}"))
+        && first_row(query) == host.bad_page.load(Ordering::SeqCst)
+    {
+        (bad as u16, String::new(), Vec::new())
+    } else if host.refuses(query) {
+        (403, String::new(), Vec::new())
+    } else if host.away.load(Ordering::SeqCst)
+        || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
+    {
         (503, String::new(), Vec::new())
     } else if host.expired.load(Ordering::SeqCst) && !route.contains("/AuthenticateByName") {
         (401, String::new(), Vec::new())
@@ -237,7 +267,7 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),
             "Name":"Viewer"},"ServerId":"00000000-0000-0000-0000-000000000801",
             "AccessToken":"private-token"});
-    } else if route.contains(SONG) {
+    } else if route.contains(SONG) || route.contains(OTHER_SONG) {
         return json!({"MediaSources":[{"Id":"song","Protocol":"File","SupportsDirectPlay":true,
             "Container":"wav","MediaStreams":[{"Type":"Audio"}]}]});
     } else if route.ends_with("/UserViews") && host.music.load(Ordering::SeqCst) {

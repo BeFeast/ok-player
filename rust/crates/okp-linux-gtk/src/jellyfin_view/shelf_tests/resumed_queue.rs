@@ -1,5 +1,6 @@
 //! A film of the library that played when the window closed comes back in the next start (#1476).
 
+mod album_places;
 mod content_switch;
 
 use super::*;
