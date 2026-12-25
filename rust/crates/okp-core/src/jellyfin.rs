@@ -1158,7 +1158,7 @@ impl Jellyfin {
         }
         self.music.close(&self.libraries.gone(&closed));
         self.queue.revoke_folders(&closed, &titles, &self.catalogue);
-        self.remote.doubted.extend(titles);
+        self.remote.refused = true;
         closed
     }
 
@@ -1202,7 +1202,7 @@ fn fields(browse: bool) -> &'static str {
 fn later(error: &Failure) -> bool {
     matches!(
         error,
-        Failure::Unavailable | Failure::RateLimited | Failure::Redirect
+        Failure::Unavailable | Failure::RateLimited | Failure::Redirect | Failure::AccountClosed
     )
 }
 

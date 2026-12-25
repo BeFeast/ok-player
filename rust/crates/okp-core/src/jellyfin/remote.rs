@@ -28,8 +28,9 @@ pub(super) struct Remote {
     /// What the refusals that phones have met closed, until the window hears of it. It still shows
     /// the rows, and they are void also when a phone has opened the folder again.
     pub(super) untold: HashSet<(Uuid, Uuid)>,
-    /// Titles of refused folders. The window may still list one of them on a shelf of its own.
-    pub(super) doubted: HashSet<String>,
+    /// Something was refused since the content policy came. A title that the phone has no copy of
+    /// may have gone with it, also when the window still lists it on a shelf.
+    pub(super) refused: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,10 +44,10 @@ pub(crate) enum RemoteFailure {
     Unavailable(&'static str),
 }
 
-/// Shows with the library each is in, and why libraries are missing when some were refused.
+/// Shows with the library each is in, and why libraries are missing when some gave no answer.
 pub(crate) struct RemoteShows {
     pub(crate) found: Vec<(Uuid, Value)>,
-    pub(crate) refused: Option<&'static str>,
+    pub(crate) missing: Option<&'static str>,
 }
 
 pub(crate) struct RemotePage {
@@ -68,20 +69,23 @@ impl Jellyfin {
             let mut within: Vec<_> = library_ids(policy, "movies").into_iter().take(1).collect();
             within.extend(library_ids(policy, "tvshows"));
             let mut rows = Vec::new();
-            let mut refused = false;
+            let mut missing = None;
             for &root in &within {
                 let page = catalogue(server, policy, Some(root), true, None, true, &me.viewing);
-                let Some((page, _)) = me.unless_refused(root, page)? else {
-                    refused = true;
-                    continue;
+                let page = match me.of_library(server, root, page)? {
+                    Ok((page, _)) => page,
+                    Err(why) => {
+                        missing = Some(why);
+                        continue;
+                    }
                 };
                 let items = page["items"].as_array().cloned().unwrap_or_default();
                 rows.extend(items.into_iter().map(|row| (row, Some((root, root)))));
             }
             let hides = me.viewing.home_dismissals().unwrap_or_default();
             rows.retain(|(row, _)| !discover::dismissed(&hides, row));
-            if refused && rows.is_empty() {
-                return Err(Failure::Denied);
+            if let Some(why) = missing.filter(|_| rows.is_empty()) {
+                return Err(why);
             }
             if within.len() > 1 {
                 rows.sort_by_key(|(row, _)| Reverse(row["lastPlayed"].as_u64()));
@@ -111,7 +115,12 @@ impl Jellyfin {
             };
             let page = movies(server, policy, within, offset, true, me.viewing.private);
             let (page, _) = match within {
-                Some(root) => me.unless_refused(root, page)?.ok_or(Failure::Denied)?,
+                Some(root) => {
+                    if matches!(page, Err(Failure::Denied)) {
+                        me.libraries.refuse(root);
+                    }
+                    page?
+                }
                 None => page?,
             };
             let next = page["page"]["next"]
@@ -123,19 +132,20 @@ impl Jellyfin {
         })
     }
 
-    /// Shows with that name. A library that the server refuses does not hide those of the others.
+    /// Shows with that name. A library that the server refuses, or has no more, does not hide those of
+    /// the others.
     pub(crate) fn remote_search_shows(
         &mut self,
         query: &str,
     ) -> Result<RemoteShows, RemoteFailure> {
         self.remote(|me, server, policy| {
             let mut found = Vec::new();
-            let mut refused = None;
+            let mut missing = None;
             for root in library_ids(policy, "tvshows") {
                 let shows = me.libraries.find_series(server, policy, root, query.trim());
-                match me.unless_refused(root, shows)? {
-                    Some(shows) => found.extend(shows.into_iter().map(|show| (root, show))),
-                    None => refused = Some(Failure::Denied.message()),
+                match me.of_library(server, root, shows)? {
+                    Ok(shows) => found.extend(shows.into_iter().map(|show| (root, show))),
+                    Err(why) => missing = Some(why.message()),
                 }
             }
             let shows = found.iter();
@@ -144,7 +154,7 @@ impl Jellyfin {
                     .map(|(root, show)| (show.clone(), Some((*root, *root))))
                     .collect(),
             )?;
-            Ok(RemoteShows { found, refused })
+            Ok(RemoteShows { found, missing })
         })
     }
 
@@ -226,10 +236,12 @@ impl Jellyfin {
 
     /// JPEG bytes for a row the phone or the window lists.
     pub(crate) fn remote_artwork(&mut self, id: Uuid) -> Result<Vec<u8>, RemoteFailure> {
-        self.remote(|me, server, _| {
+        self.remote(|me, server, policy| {
+            let item = id;
             let id = me
                 .listed_id(id, |catalogue, id| catalogue.allows_artwork(id))
                 .ok_or(Failure::InvalidRequest)?;
+            me.still_listed(server, policy, item, &id)?;
             let shelves = if me.remote.catalogue.allows_artwork(&id) {
                 &me.remote.catalogue
             } else {
@@ -248,25 +260,7 @@ impl Jellyfin {
             let id = me
                 .listed_id(id, |catalogue, id| catalogue.row(id).is_ok())
                 .ok_or(Failure::InvalidRequest)?;
-            let copy = me.remote.catalogue.copy(&id);
-            let unsure = match copy.or_else(|| me.catalogue.copy(&id)) {
-                Some(copy) if copy.is_unsure() => true,
-                _ => copy.is_none() && me.remote.doubted.contains(&id),
-            };
-            if unsure {
-                // It may be in the library that was refused after it was listed.
-                match title(server, policy, item, me.viewing.private) {
-                    Ok(row) => {
-                        me.offer(vec![(row, None)], None)?;
-                    }
-                    Err(Failure::Denied | Failure::NotListed) => {
-                        me.remote.catalogue.forget_copy(&id);
-                        me.catalogue.forget_copy(&id);
-                        return Err(Failure::InvalidRequest);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+            me.still_listed(server, policy, item, &id)?;
             let row = me
                 .remote
                 .catalogue
@@ -314,19 +308,54 @@ impl Jellyfin {
             .keep_copies(Shelf::Offered, fresh.collect(), OFFERED, &self.viewing)
     }
 
-    /// The answer for a whole library, or nothing when the server refuses the library.
-    fn unless_refused<T>(
+    /// Ask the server for a title when something was refused that it may be in. It listed the title
+    /// before that. A folder is known here to be open or not.
+    fn still_listed(
         &mut self,
+        server: &Server,
+        policy: &Visibility,
+        item: Uuid,
+        id: &str,
+    ) -> Result<(), Failure> {
+        let copy = self.remote.catalogue.copy(id);
+        if !self.remote.refused || copy.is_some_and(|copy| !copy.is_unsure()) {
+            return Ok(());
+        }
+        let shelves = [&self.remote.catalogue, &self.catalogue];
+        let mut rows = shelves
+            .into_iter()
+            .filter_map(|shelf| shelf.artwork_row(id));
+        if rows.any(|row| row["folder"] == true) {
+            let open = self.libraries.is_open_somewhere(item);
+            return open.then_some(()).ok_or(Failure::InvalidRequest);
+        }
+        match title(server, policy, item, self.viewing.private) {
+            Ok(row) => self.offer(vec![(row, None)], None).map(drop),
+            Err(Failure::Denied | Failure::NotListed) => {
+                self.remote.catalogue.forget_copy(id);
+                self.catalogue.forget_copy(id);
+                Err(Failure::InvalidRequest)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The answer of one library among others, or why it is missing: the server refuses it, has it no
+    /// more, or fails on it. What concerns the whole account or the whole server ends the list.
+    fn of_library<T>(
+        &mut self,
+        server: &Server,
         root: Uuid,
         answer: Result<T, Failure>,
-    ) -> Result<Option<T>, Failure> {
-        match answer {
-            Err(Failure::Denied) => {
-                self.libraries.refuse(root);
-                Ok(None)
-            }
-            answer => answer.map(Some),
+    ) -> Result<Result<T, Failure>, Failure> {
+        match &answer {
+            Err(Failure::Denied) => self.libraries.refuse(root),
+            // The others would not answer either, each only after its time is up.
+            Err(Failure::Unavailable) => server.account()?,
+            Err(Failure::InvalidReply) | Ok(_) => {}
+            Err(_) => return answer.map(Ok),
         }
+        Ok(answer)
     }
 
     fn remote<T>(

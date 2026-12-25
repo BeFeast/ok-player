@@ -353,6 +353,11 @@ impl Libraries {
                 .any(|listed| listed == child.1)
     }
 
+    /// Whether some library lists `folder` and the server has not refused it.
+    pub(super) fn is_open_somewhere(&self, folder: Uuid) -> bool {
+        self.folders.keys().any(|(_, open)| *open == folder)
+    }
+
     pub(super) fn is_open(&self, folder: &(Uuid, Uuid)) -> bool {
         self.folders.contains_key(folder)
     }

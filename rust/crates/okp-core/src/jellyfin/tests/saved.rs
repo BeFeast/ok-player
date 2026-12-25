@@ -649,7 +649,7 @@ fn a_saved_row_goes_on_when_a_library_is_refused() {
         (200, account(), ""),
         (200, serde_json::to_vec(&views).unwrap(), ""),
         (200, page("original"), ""),
-        (403, vec![], ""),
+        (401, NOT_PERMITTED.to_vec(), ""),
         (200, playback_info("original"), ""),
         (206, vec![1], PROBE),
     ]);

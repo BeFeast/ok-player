@@ -115,9 +115,9 @@ fn serve_with_writer(
     listener.set_nonblocking(true).unwrap();
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
-        for (status, body, headers) in replies {
+        let accept = || {
             let deadline = Instant::now() + SERVER_WAIT;
-            let mut stream = loop {
+            let stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
                     Err(e)
@@ -131,6 +131,40 @@ fn serve_with_writer(
             };
             stream.set_nonblocking(false).unwrap();
             let request = read_request(&stream);
+            (stream, request)
+        };
+        // After a refusal the client asks for the account, once for each. That is answered here, and
+        // is not among the replies or the requests.
+        let mut questions = 0;
+        let mut account = (200, "");
+        let answer = |mut stream: TcpStream, (status, body): (u16, &str)| {
+            let length = body.len();
+            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+        };
+        for (status, body, headers) in replies {
+            let (mut stream, request) = loop {
+                let (stream, request) = accept();
+                if questions == 0 || !request.line.contains("/Users/Me ") {
+                    break (stream, request);
+                }
+                answer(stream, account);
+                questions -= 1;
+            };
+            let asks = matches!(status, 401 | 403)
+                && request.auth.contains("Token=")
+                && !["/Users/Me ", "/Sessions/Logout "]
+                    .iter()
+                    .any(|path| request.line.contains(path));
+            if asks {
+                questions += 1;
+                account = match (status, body.as_slice()) {
+                    (401, NOT_PERMITTED) => (200, SIGNED_IN),
+                    (_, OUT_OF_HOURS) => (403, ""),
+                    (_, THEN_AWAY) => (503, ""),
+                    (401, _) => (401, ""),
+                    _ => (200, SIGNED_IN),
+                };
+            }
             before_response(&request);
             requests.push(request);
             let location = if status == 307 {
@@ -141,9 +175,26 @@ fn serve_with_writer(
             write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n{location}{headers}Connection: close\r\n\r\n",body.len()).unwrap();
             write_body(&mut stream, &body);
         }
+        for _ in 0..questions {
+            let (stream, request) = accept();
+            assert!(request.line.contains("/Users/Me "), "{}", request.line);
+            answer(stream, account);
+        }
         requests
     });
     (address, handle)
+}
+
+/// What a server answers for a folder that it closes to the account, with 401.
+pub(crate) const NOT_PERMITTED: &[u8] = b"Ada is not permitted to access Library Screen.";
+/// The body of a 403 that the account gets for everything. A real one has none.
+pub(crate) const OUT_OF_HOURS: &[u8] = b"outside the access schedule";
+/// The body of a refusal after which the server fails.
+const THEN_AWAY: &[u8] = b"and then it is away";
+const SIGNED_IN: &str = r#"{"Id":"00000000000000000000000000000021","Name":"Ada"}"#;
+
+fn refusal() -> (u16, Vec<u8>) {
+    (401, NOT_PERMITTED.to_vec())
 }
 
 fn body(text: &str) -> (u16, Vec<u8>) {

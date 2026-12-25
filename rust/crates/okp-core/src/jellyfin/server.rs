@@ -32,7 +32,10 @@ pub(super) enum Failure {
     CodeExpired,
     LoginFailed,
     Expired,
+    /// The account may not open this folder or title.
     Denied,
+    /// The server lets the account do nothing now, as outside the hours that are set for it.
+    AccountClosed,
     RateLimited,
     Redirect,
     NoDirectPlay,
@@ -78,6 +81,9 @@ impl Failure {
             Self::LoginFailed => "Jellyfin rejected this sign-in. Check your credentials.",
             Self::Expired => "Sign in to Jellyfin again.",
             Self::Denied => "This Jellyfin account cannot access that resource.",
+            Self::AccountClosed => {
+                "The Jellyfin server does not let this account in at the moment. Try again later."
+            }
             Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
@@ -91,6 +97,9 @@ impl Failure {
         }
     }
 }
+
+/// Answers every signed-in account, whatever libraries it may open.
+const ACCOUNT: &str = "/Users/Me";
 
 #[derive(Clone, Copy)]
 pub(super) enum MediaRoute {
@@ -289,7 +298,7 @@ impl Server {
             .header("Authorization", self.auth.clone())
             .query_pairs(params.iter().copied())
             .call();
-        let response = Self::checked(path, reply)?;
+        let response = self.accepted(path, reply)?;
         if response.status() != 200 {
             return Err(Failure::InvalidReply);
         }
@@ -308,13 +317,15 @@ impl Server {
         } else {
             request.send_empty()
         };
-        let bytes = Self::read(path, response).map_err(|error| match (path, error) {
-            (
-                "/QuickConnect/Initiate" | "/Users/AuthenticateWithQuickConnect",
-                Failure::Unavailable,
-            ) => Failure::PairingUnavailable,
-            (_, error) => error,
-        })?;
+        let bytes = self
+            .read(path, response)
+            .map_err(|error| match (path, error) {
+                (
+                    "/QuickConnect/Initiate" | "/Users/AuthenticateWithQuickConnect",
+                    Failure::Unavailable,
+                ) => Failure::PairingUnavailable,
+                (_, error) => error,
+            })?;
         if matches!(path, "/Sessions/Logout" | "/Sessions/Playing/Stopped") {
             return Ok(Value::Null);
         }
@@ -336,7 +347,7 @@ impl Server {
             .query("maxWidth", width)
             .query("maxHeight", height)
             .call();
-        Self::read(path, response)
+        self.read(path, response)
     }
 
     pub(super) fn stop_streams(&self) {
@@ -380,7 +391,7 @@ impl Server {
             .timeout_global(Some(Duration::from_secs(2)))
             .build()
             .call();
-        let bytes = Self::read_bounded(path, response, MAX_PREVIEW_BODY)?;
+        let bytes = Self::read_body(self.accepted(path, response)?, MAX_PREVIEW_BODY)?;
         if self.stopped() {
             return Err(Failure::Expired);
         }
@@ -400,7 +411,7 @@ impl Server {
             .header("Authorization", self.auth.clone())
             .header("Accept-Encoding", "identity")
             .header("Range", "bytes=0-0");
-        let response = Self::checked(&path, request.call())?;
+        let response = self.accepted(&path, request.call())?;
         if response.status() != 206
             || response
                 .headers()
@@ -447,7 +458,7 @@ impl Server {
             .timeout_global(Some(Duration::from_secs(900)))
             .build()
             .call();
-        let response = Self::checked(&path, response)?;
+        let response = self.accepted(&path, response)?;
         if response.status() != 200
             || response
                 .headers()
@@ -537,7 +548,7 @@ impl Server {
             .timeout_global(Some(Duration::from_secs(42)))
             .build()
             .call();
-        Self::checked(path, response)
+        self.accepted(path, response)
     }
 
     /// Fetch only one closed range of the original file from the signed-in origin.
@@ -622,7 +633,7 @@ impl Server {
                 .timeout_global(None)
                 .build();
         }
-        let response = Self::checked(&path, request.call())?;
+        let response = self.accepted(&path, request.call())?;
         if matches!(route, MediaRoute::Sidecar(_))
             && (response
                 .headers()
@@ -673,11 +684,50 @@ impl Server {
         Ok(response)
     }
 
+    /// The answer to a request that carried the sign-in. A server closes one folder to the account
+    /// with the same 401 that ends a sign-in, and an account outside its hours gets the same 403 as
+    /// for one title. So neither is believed before the account itself was asked for.
+    fn accepted(
+        &self,
+        path: &str,
+        response: Result<Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Response<ureq::Body>, Failure> {
+        match Self::checked(path, response) {
+            Err(Failure::Denied) if path == ACCOUNT => Err(Failure::AccountClosed),
+            Err(Failure::Expired | Failure::Denied)
+                if path != ACCOUNT && path != "/Sessions/Logout" && !self.stopped() =>
+            {
+                Err(self.account().err().unwrap_or(Failure::Denied))
+            }
+            other => other,
+        }
+    }
+
+    /// Ask for the account, which needs the sign-in and nothing else.
+    pub(super) fn account(&self) -> Result<(), Failure> {
+        let response = self
+            .agent
+            .get(format!("{}{ACCOUNT}", self.base))
+            .header("Authorization", self.auth.clone())
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .call();
+        let body = Self::read_body(self.accepted(ACCOUNT, response)?, MAX_BODY)?;
+        // A gateway can answer anything with a page of its own.
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|user| Uuid::parse_str(user["Id"].as_str()?).ok())
+            .map(drop)
+            .ok_or(Failure::InvalidReply)
+    }
+
     fn read(
+        &self,
         path: &str,
         response: Result<Response<ureq::Body>, ureq::Error>,
     ) -> Result<Vec<u8>, Failure> {
-        Self::read_bounded(path, response, MAX_BODY)
+        Self::read_body(self.accepted(path, response)?, MAX_BODY)
     }
 
     fn read_bounded(
