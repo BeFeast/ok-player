@@ -1054,13 +1054,23 @@ pub(crate) fn kept_out_row(
     (marks != HistoryMarks::default()).then_some((source, marks))
 }
 
-/// What was removed from History, or all of it, held the video under a song: it stays out until
+/// Whether History keeps `row`: not a film of the library, which has places of its own.
+fn is_kept_in_history(row: &PlaylistItem) -> bool {
+    !matches!(row, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
+}
+
+/// What was removed from History, or all of it, held the media that is parked: it stays out until
 /// the viewer opens it anew, and starts at its beginning unless it had come to its place.
-fn forget_parked_video(state: &mut PlayerState) {
+fn forget_parked_media(state: &mut PlayerState) {
     let Some(parked) = state.lanes.parked_mut() else {
         return;
     };
-    let Some(row) = parked.queue.list().current().filter(|row| is_video(row)) else {
+    let Some(row) = parked
+        .queue
+        .list()
+        .current()
+        .filter(|row| is_kept_in_history(row))
+    else {
         return;
     };
     state.history.suppress_source(&history_source(row));
@@ -1219,8 +1229,8 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     }
     let parked = state.lanes.parked();
     let parked = parked.and_then(|parked| parked.queue.list().current());
-    if parked.is_some_and(|row| is_video(row) && same_video(row, source)) {
-        forget_parked_video(state);
+    if parked.is_some_and(|row| is_kept_in_history(row) && same_video(row, source)) {
+        forget_parked_media(state);
         forget_waiting_parked(state);
     }
     if let Some(away) = &mut state.put_away
@@ -1254,7 +1264,7 @@ pub(crate) fn drop_from_put_away(state: &mut PlayerState, source: &PlaylistItem)
 pub(crate) fn forget_places(state: &mut PlayerState) {
     forget_place_to_open_at(state);
     forget_waiting_front(state);
-    forget_parked_video(state);
+    forget_parked_media(state);
     forget_waiting_parked(state);
     if let Some(away) = &mut state.put_away {
         away.begins_at_its_start();

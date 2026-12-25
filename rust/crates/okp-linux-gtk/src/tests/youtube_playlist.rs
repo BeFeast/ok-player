@@ -382,6 +382,61 @@ fn a_removed_video_stays_out_when_a_queue_comes_to_the_page_that_begins_with_it(
     assert!(!state.borrow().history.is_source_suppressed(&video));
 }
 
+/// #1641: a song is played before the page is read.
+#[test]
+fn the_first_video_of_a_page_that_comes_back_from_under_a_song_opens_as_the_page_did() {
+    for (chosen, refused) in [(false, false), (false, true), (true, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        let video = PlaylistItem::Url("https://www.youtube.com/watch?v=fixture0001".to_owned());
+        let [film, song] = ["film.mkv", "song.flac"].map(|name| {
+            let path = root.path().join(name);
+            fs::write(&path, []).unwrap();
+            PlaylistItem::Local(path)
+        });
+        state.borrow_mut().history.suppress_source(&video);
+        if chosen {
+            assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+        } else {
+            assert!(play_list(
+                &state,
+                vec![film, PlaylistItem::Url(PAGE.to_owned())]
+            ));
+            assert!(advance_playlist_on_eof(&state));
+        }
+        // As the poll of the window does.
+        crate::music_lane::sync_loaded(&state, has_loaded_media(&state));
+        let lane = okp_core::media_lanes::MediaLane::Music;
+        assert!(crate::music_lane::start_lane(
+            &state,
+            lane,
+            vec![song],
+            0,
+            0.0
+        ));
+        if refused {
+            // An address of the library that is gone.
+            let gone = PlaylistItem::Url("okpjellyfin://later/film.mkv".to_owned());
+            let lane = okp_core::media_lanes::MediaLane::Video;
+            assert!(!crate::music_lane::start_lane(
+                &state,
+                lane,
+                vec![gone],
+                0,
+                0.0
+            ));
+        }
+        assert_eq!(
+            crate::music_lane::swap_lanes(&state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        settle(&state);
+        assert_eq!(current_history_source(&state.borrow()), Some(video.clone()));
+        let removed = state.borrow().history.marks(&video).removed;
+        assert_eq!(removed, !chosen, "refused: {refused}");
+    }
+}
+
 /// yt-dlp refuses every video to a guest, and writes down who asked for it.
 fn asks_for_a_sign_in(root: &Path, state: &Rc<RefCell<PlayerState>>) {
     okp_test_fixtures::write_executable(

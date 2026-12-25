@@ -478,6 +478,14 @@ impl SessionHistory {
         remembered
     }
 
+    /// The page of a playlist came back before it was read: its first video opens as the page did
+    /// at first, for the return was no choice of the viewer's.
+    pub(crate) fn returned_as(&mut self, intent: HistoryOpenIntent) {
+        if let Some(current) = self.current.as_mut() {
+            current.intent = intent;
+        }
+    }
+
     /// How the media the history follows was opened. The first video of a playlist page opens
     /// in the place of the page, and in the same way.
     pub(crate) fn current_intent(&self) -> HistoryOpenIntent {
