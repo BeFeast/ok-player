@@ -14,7 +14,13 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
     private sealed class Protector : IDataProtector
     {
         public int Read;
-        public byte[] Protect(byte[] data) => [.. data.Select(b => (byte)~b)];
+        public Action? Protecting;
+        public byte[] Protect(byte[] data)
+        {
+            Protecting?.Invoke();
+            return [.. data.Select(b => (byte)~b)];
+        }
+
         public byte[] Unprotect(byte[] data)
         {
             Interlocked.Increment(ref Read);
@@ -530,6 +536,31 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
             Assert.True(account.Save(SignInSamples.SignedIn()));
         using var run = account.BeginFeed()!;
         Assert.Null(run.Channel);
+    }
+
+    [Fact]
+    public void A_private_session_that_begins_during_a_save_leaves_the_file_as_it_was()
+    {
+        var account = SignedIn();
+        string file = Path.Combine(_folder, YouTubeAccount.FileName);
+        byte[] before = File.ReadAllBytes(file);
+        _protector.Protecting = () => _private = true;
+        using (var run = account.BeginFeed()!)
+            run.Learned(Brand);
+        Assert.True(_private);
+        Assert.Equal(before, File.ReadAllBytes(file));
+        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
+    }
+
+    [Fact]
+    public void A_sign_in_too_large_to_be_read_again_does_not_replace_the_one_there_is()
+    {
+        var account = SignedIn();
+        using (var run = account.Begin()!)
+            run.Rotated([SignInSamples.Cookie("SIDCC", new string('x', 1024 * 1024))]);
+        Assert.Equal(YouTubeFeedAccess.Ready, account.FeedAccess());
+        Assert.Equal(["SAPISID", "LOGIN_INFO", "SID"], Saved(account).Select(cookie => cookie.Name));
+        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
     }
 
     [Theory]

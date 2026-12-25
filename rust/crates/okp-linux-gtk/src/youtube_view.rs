@@ -118,6 +118,7 @@ pub(crate) struct YoutubeView {
     data: RefCell<Model>,
     writer: Arc<model::CacheWriter>,
     channel: KnownChannel,
+    client: RefCell<okp_core::youtube_browse::YoutubeBrowseClient>,
     /// The newest look at who is signed in. Reading a page does not call it off.
     looks: Cell<u64>,
     /// The look under way draws and reads the page also when nothing changed.
@@ -230,6 +231,7 @@ impl YoutubeView {
             data: RefCell::new(Model::open(store, player.borrow().private_session)),
             writer: Arc::default(),
             channel: KnownChannel::default(),
+            client: RefCell::default(),
             looks: Cell::default(),
             look_anew: Cell::default(),
             started: Cell::new(false),
@@ -502,12 +504,10 @@ impl YoutubeView {
         self.generation.set(self.generation.get() + 1);
         self.busy.set(false);
         self.reads_channels.set(false);
-        self.writer.invalidate();
-        self.channel.forget();
+        model::end_session(&self.channel, &self.writer);
     }
     fn permit(&self) -> model::Permit {
-        self.channel
-            .permit(okp_core::youtube_browse::YoutubeBrowseClient::default())
+        self.channel.permit(self.client.borrow().clone())
     }
     /// Reads the sign-in on another thread, and not once the session has ended.
     fn account(&self) -> impl FnOnce() -> Account + Send + use<> {
@@ -670,19 +670,19 @@ impl YoutubeView {
                     v.identify(true);
                 }
                 Ok((account, key, Ok(page), true)) => {
-                    if of_account && !private {
-                        let owner = v.data.borrow().owner_for(&account);
-                        let another = v.data.borrow().cache.owner() != owner;
-                        if another && !first {
-                            v.fetch(key, None); // no page of this list
-                            return;
-                        }
-                        if v.data.borrow_mut().cache.claim(&owner) && key.is_none() {
-                            // The videos went too, and come before the channels.
-                            v.reads_channels.set(false);
-                            v.fetch_page(Some(FeedKey::Subscriptions), None, Some(account));
-                            return;
-                        }
+                    let fits = !of_account
+                        || private
+                        || v.data
+                            .borrow_mut()
+                            .accepts(&account, key.as_ref(), first);
+                    if !fits {
+                        // Before YouTube is asked again: that can fail, and the lists of the
+                        // other channel must not come back at the next start.
+                        v.save_cache();
+                        v.reads_channels.set(false);
+                        v.render();
+                        v.fetch_page(Some(FeedKey::Subscriptions), None, Some(account));
+                        return;
                     }
                     if !v.data.borrow_mut().page(key.as_ref(), &page, first) {
                         return;
@@ -1114,6 +1114,99 @@ mod tests {
             settle_main_loop(25);
             assert_eq!(view.cards.borrow().len(), 0);
             assert!(!on_disk());
+            window.close();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server"]
+    fn youtube_lists_of_another_channel_leave_the_disk_when_the_new_ones_do_not_come() {
+        on_gtk_thread(|| {
+            use okp_core::youtube_channel::{AccountChannel, UNKNOWN_CHANNEL, lists_mark};
+            let none = || Box::new(|| ()) as Box<dyn FnOnce() + Send>;
+            // The active channel, its list of channels, and videos that cannot be read.
+            let (client, served) = model::tests::site(vec![
+                (model::tests::WEB_PAGE.into(), none()),
+                ("{}".into(), none()),
+                ("broken".into(), none()),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("one.txt");
+            let line =
+                |name: &str| format!(".youtube.com\tTRUE\t/\tTRUE\t4102444800\t{name}\tfixture\n");
+            let text = line("SAPISID") + &line("LOGIN_INFO");
+            std::fs::write(&path, &text).unwrap();
+            let cookies = okp_core::youtube_access::parse_netscape_cookie_text(&text);
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            {
+                let mut state = state.borrow_mut();
+                state
+                    .settings
+                    .set_youtube_cookies_source(okp_core::settings::YoutubeCookiesSource::File);
+                state.settings.set_youtube_cookies_file(Some(path));
+            }
+            let window = gtk::ApplicationWindow::builder().build();
+            let view = YoutubeView::new(&window, &state, Rc::new(StatusToast::new()));
+            view.client.replace(client);
+            window.set_child(Some(&view.page));
+            view.width.set(1050);
+            let other = AccountChannel::parse("1.0.100000000000000000002.lists").unwrap();
+            {
+                let mut data = view.data.borrow_mut();
+                data.signed = true;
+                data.cache.claim(&lists_mark("", &cookies, Some(&other)));
+                let page = okp_core::youtube_browse::BrowsePage {
+                    videos: vec![FeedVideo {
+                        video_id: "vidOther001".into(),
+                        title: "Episode".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                data.page(Some(&FeedKey::Subscriptions), &page, true);
+            }
+            view.save_cache();
+            view.render();
+            settle_main_loop(25);
+            let saved = view.data.borrow().store.feed_cache_path();
+            let on_disk = || {
+                std::fs::read_to_string(&saved)
+                    .unwrap()
+                    .contains("vidOther001")
+            };
+            assert!(on_disk() && view.cards.borrow().len() == 1);
+
+            view.fetch(None, None);
+            for _ in 0..200 {
+                settle_main_loop(1);
+                if served.is_finished() && !view.busy.get() {
+                    break;
+                }
+            }
+            settle_main_loop(25);
+            assert!(served.is_finished());
+            assert_eq!(served.join().unwrap().len(), 3);
+            assert!(!on_disk());
+            assert_eq!(view.cards.borrow().len(), 0);
+
+            // A group is made of the subscriptions, so it says whose they are as well.
+            {
+                let mut data = view.data.borrow_mut();
+                let unknown = lists_mark("", &cookies, None);
+                assert!(unknown.ends_with(UNKNOWN_CHANNEL));
+                data.cache.claim(&unknown);
+                let page = okp_core::youtube_browse::BrowsePage::default();
+                data.page(Some(&FeedKey::Subscriptions), &page, true);
+            }
+            for (feed, says) in [
+                (FeedKind::ForMe, true),
+                (FeedKind::Group("news".into()), true),
+                (FeedKind::WatchLater, false),
+            ] {
+                view.data.borrow_mut().feed = feed;
+                view.render();
+                assert_eq!(view.banner.first_child().is_some(), says);
+            }
             window.close();
         });
     }

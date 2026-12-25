@@ -106,13 +106,13 @@ impl AccountChannel {
             Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
             None | Some(Value::Null | Value::String(_)) => {
                 // The same in another place: `channel||account` for a Brand
-                // Account, `account||` for the personal channel.
-                config
-                    .get("DATASYNC_ID")
-                    .and_then(Value::as_str)
-                    .and_then(|id| id.split_once("||"))
-                    .filter(|(_, account)| !account.is_empty())
-                    .map(|(channel, _)| channel)
+                // Account, `account||` for the personal channel. Nothing else
+                // proves the personal one, and a shell keeps what is said here.
+                let (first, second) = config.get("DATASYNC_ID")?.as_str()?.split_once("||")?;
+                if first.is_empty() {
+                    return None;
+                }
+                (!second.is_empty()).then_some(first)
             }
             Some(_) => return None,
         };

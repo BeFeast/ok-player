@@ -21,7 +21,7 @@ protocol YouTubeWebAccessing: AnyObject {
     func store(cookies: [WebCookie], completion: @escaping () -> Void)
     /// The channel kept with the sign-in, if YouTube has said which one it is.
     func accountChannel(completion: @escaping (String?) -> Void)
-    /// Keep it, or forget the one of an earlier sign-in.
+    /// Keep it in one step, or forget the one of an earlier sign-in.
     func store(accountChannel: String?, completion: @escaping () -> Void)
     /// Show the sign-in window; `true` once a YouTube session exists.
     func presentSignIn(completion: @escaping (Bool) -> Void)
@@ -71,7 +71,7 @@ final class YouTubeWebAccess: NSObject, YouTubeWebAccessing {
     private let defaults: UserDefaults
     private var minters: [PoTokenMinter] = []
     private var signInWindow: YouTubeSignInWindow?
-    /// The newest write of the channel. An earlier one that is still under way ends.
+    /// The newest write of the channel. A removal that began before it ends.
     private var channelWrite: UInt64 = 0
 
     init(defaults: UserDefaults = .standard) {
@@ -136,19 +136,22 @@ final class YouTubeWebAccess: NSObject, YouTubeWebAccessing {
         channelWrite &+= 1
         let write = channelWrite
         let store = signInStore.httpCookieStore
-        store.getAllCookies { cookies in
+        // It has one name and one host, so the new one takes the place of the old
+        // one in a single step. The caller has just checked the session: a private
+        // one cannot begin between that and this, or find half of it done.
+        if let cookie = accountChannel.flatMap(YouTubeCookies.channelCookie) {
+            store.setCookie(cookie) { completion() }
+            return
+        }
+        store.getAllCookies { [weak self] cookies in
+            // A newer one has taken its place meanwhile.
+            guard let self, write == self.channelWrite else { return completion() }
             let group = DispatchGroup()
             for old in cookies.filter(YouTubeCookies.isChannel) {
                 group.enter()
                 store.delete(old) { group.leave() }
             }
-            group.notify(queue: .main) { [weak self] in
-                guard let self, write == self.channelWrite, let accountChannel, let cookie = YouTubeCookies.channelCookie(accountChannel) else {
-                    completion()
-                    return
-                }
-                store.setCookie(cookie) { completion() }
-            }
+            group.notify(queue: .main) { completion() }
         }
     }
 

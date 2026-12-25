@@ -901,3 +901,26 @@ fn a_page_of_channels_changes_the_list_only_with_the_last_one() {
     assert_eq!(ids, ["b", "c"]);
     assert_eq!(cache.channels_fetched_at_unix, Some(NOW + 20));
 }
+
+#[test]
+fn the_progress_of_an_account_in_an_older_cache_is_neither_shown_nor_left_by_a_clearing() {
+    let dir = okp_test_fixtures::unique_temp_dir("okp-yt-manager-old-cache");
+    let store = YoutubeManagerStore::new(dir.path());
+    let mut cache = FeedCache::default();
+    let key = FeedKey::Channel(CH_A.to_owned());
+    let mut seen = video("vidCached01", "Cached", CH_A);
+    seen.yt_watched_percent = Some(40);
+    let page = BrowsePage {
+        videos: vec![seen],
+        ..BrowsePage::default()
+    };
+    cache.store_page(&key, &page, true, NOW);
+    store.save_feed_cache(&cache, false).unwrap();
+    let loaded = store.load_feed_cache();
+    assert_eq!(loaded.feed(&key).unwrap().videos[0].yt_watched_percent, None);
+
+    let on_disk = || fs::read_to_string(store.feed_cache_path()).unwrap();
+    assert!(on_disk().contains("yt_watched_percent"));
+    store.clear_watched(NOW).unwrap();
+    assert!(!on_disk().contains("yt_watched_percent") && on_disk().contains("vidCached01"));
+}

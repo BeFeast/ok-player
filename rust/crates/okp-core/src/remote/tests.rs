@@ -1426,6 +1426,52 @@ fn subscriptions_use_the_sign_in_and_search_never_does() {
 }
 
 #[test]
+fn cookies_renewed_with_the_channel_are_kept_when_the_list_is_not_read() {
+    let site = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let origin = format!("http://{}", site.local_addr().unwrap());
+    let client = YoutubeBrowseClient::for_loopback_test(origin, youtube::NOW);
+    let player = Player::with(client);
+    let token = player.pair(CLIENT);
+    *player.shell.youtube.lock().unwrap() = YoutubeAccount::Cookies(youtube::signed_jar());
+    let shell = player.shell.clone();
+    let served = std::thread::spawn(move || {
+        let settings = json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": "100000000000000000001"});
+        let renewed = "Set-Cookie: SIDCC=renewed; Domain=.youtube.com; Path=/; Secure";
+        let web_page = crate::youtube_channel::tests::web_page(&settings);
+        let list = youtube::legacy_subscriptions_reply().to_string();
+        let mut last = String::new();
+        for reply in [
+            youtube::http(200, &[renewed], &web_page),
+            youtube::http(200, &[], &list),
+        ] {
+            let (mut stream, _) = site.accept().unwrap();
+            let mut text = Vec::new();
+            let mut chunk = [0; 4096];
+            while !text.windows(4).any(|end| end == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                text.extend_from_slice(&chunk[..n]);
+            }
+            last = String::from_utf8_lossy(&text).to_lowercase();
+            if last.starts_with("get / ") {
+                // The session becomes private before the list is asked for.
+                *shell.youtube.lock().unwrap() = YoutubeAccount::Private;
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+        last
+    });
+    let subscriptions = "/v1/browse?node=youtube.subscriptions";
+    assert_ne!(player.get(subscriptions, &token).status, 200);
+    *player.shell.youtube.lock().unwrap() = YoutubeAccount::Cookies(youtube::signed_jar());
+    assert_eq!(player.get(subscriptions, &token).status, 200);
+    let list = served.join().unwrap();
+    assert!(list.starts_with("post /youtubei/v1/browse"));
+    assert!(list.contains("sidcc=renewed"));
+}
+
+#[test]
 fn a_phone_sees_the_channel_of_the_sign_in_there_is_now() {
     let web_page = |id: &str| {
         let settings = json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": id});
