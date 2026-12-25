@@ -2,6 +2,7 @@
 
 mod album_places;
 mod content_switch;
+mod refused_queue;
 
 use super::*;
 use crate::queue_resume::{begin_queue_resume, poll_queue_resume, save_queue_for_next_start};
