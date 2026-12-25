@@ -28,6 +28,15 @@
 //! - History forgets the video or everything: a video that had not come to its place starts
 //!   at its beginning, one that had stays where it is on screen.
 //!
+//! **A private session** puts what waits away whole: the shell keeps the queue, its title and
+//! its place as they were, also under a song, and [`ShellQueueResume::hold`] keeps the
+//! document. Nothing that happens in the session changes either. When it is over and nothing
+//! of it is open or being read, the shell shows the queue as it was
+//! ([`ShellQueueResume::give_back`]), and what the session added is gone. The document goes
+//! only when the title plays, something else opens ([`ShellQueueResume::let_go`]) or it is
+//! closed, all outside of a private session, or when History forgets it
+//! ([`ShellQueueResume::discard_held`]).
+//!
 //! Whether History may record the video is History's own mark and says nothing about the place.
 
 use std::collections::HashMap;
@@ -128,6 +137,9 @@ pub struct ShellQueueResume {
     kept: bool,
     /// It is, and the queue in it is parked: what opens now does not replace it.
     aside: bool,
+    /// It is, and a private session has put its queue away: only [`Self::let_go`] and
+    /// [`Self::discard_held`] drop it.
+    held: bool,
     /// The YouTube page that came back and has not played yet.
     page: Option<PlaylistItem>,
     /// The shell opens it now, which cancels nothing: it may fail.
@@ -212,6 +224,49 @@ impl ShellQueueResume {
         self.private_session = private_session;
         if private_session {
             self.pending = None;
+        }
+    }
+
+    /// A private session begins, before [`Self::set_private`]. The shell has put away what
+    /// waits.
+    pub fn hold(&mut self) {
+        self.held |= std::mem::take(&mut self.kept) | std::mem::take(&mut self.aside);
+    }
+
+    /// Whether a document is held that [`Self::give_back`] has not taken back.
+    #[must_use]
+    pub fn is_holding(&self) -> bool {
+        self.held
+    }
+
+    /// The private session is over, and the shell shows the queue as it was: `row` waits
+    /// `position` seconds in, `parked` under a song or in front.
+    pub fn give_back(&mut self, row: PlaylistItem, position: f64, parked: bool) {
+        if parked {
+            self.page = Some(&row).filter(|row| is_youtube(row)).cloned();
+            self.parked = Some(row);
+            self.aside |= std::mem::take(&mut self.held);
+            return;
+        }
+        self.kept |= std::mem::take(&mut self.held);
+        self.wait(row, position);
+        if let Some(place) = &mut self.place {
+            place.private = false;
+        }
+    }
+
+    /// Something else was opened outside of a private session: what was put away for one
+    /// does not come back.
+    pub fn let_go(&mut self) {
+        self.discard_held();
+    }
+
+    /// History forgot the queue that was put away.
+    pub fn discard_held(&mut self) {
+        if std::mem::take(&mut self.held)
+            && let Some(profile) = &self.profile
+        {
+            drop_waiting(profile);
         }
     }
 
@@ -492,6 +547,7 @@ impl ShellQueueResume {
     fn clear(&mut self) {
         self.kept = false;
         self.aside = false;
+        self.held = false;
         let Some(profile) = &self.profile else {
             return;
         };
@@ -516,7 +572,8 @@ impl ShellQueueResume {
             // What waits for its account is on disk already, unless something was opened
             // or forgotten since.
             let on_disk = self.kept || self.aside || self.unseen;
-            if !(on_disk && front.resume_enabled) || self.waiting_row_left(front) {
+            let left = !self.held && (!on_disk || self.waiting_row_left(front));
+            if left || !front.resume_enabled {
                 self.clear();
             }
             return None;
@@ -872,6 +929,60 @@ mod tests {
         side.wait(url(NEXT), 77.0);
         side.keep_mark(&url(NEXT), false);
         assert!(!side.is_private_place(&url(NEXT)));
+    }
+
+    #[test]
+    fn a_private_session_puts_a_waiting_page_away_and_nothing_of_it_costs_the_document() {
+        let saved = |dir: &tempfile::TempDir| queue_resume::latest(dir.path());
+        for parked in [false, true] {
+            let dir = closed_in_a_page();
+            let (mut side, shown) = start(dir.path());
+            let (list, _) = shown.unwrap();
+            if parked {
+                side.set_aside();
+                side.cancel();
+            }
+            side.hold();
+            side.set_private(true);
+            side.cancel(); // a file opens
+            side.discard_kept(); // and leaves History again
+            side.set_private(false);
+            side.cancel(); // it is closed only now
+            assert!(side.is_holding());
+            assert_eq!(saved(&dir), Some(Slot::YouTube));
+            // A quit while something of the session is still open.
+            quit(
+                &mut side,
+                &FrontQueue {
+                    playlist: None,
+                    ..front(&list, None)
+                },
+            );
+            assert_eq!(saved(&dir), Some(Slot::YouTube));
+
+            side.give_back(url(PAGE), 77.5, parked);
+            assert!(!side.is_holding() && side.waits_for_play(&url(PAGE)));
+            assert_eq!(side.is_parked(&url(PAGE)), parked);
+            if parked {
+                side.cancel(); // the next song
+                assert_eq!(saved(&dir), Some(Slot::YouTube));
+                side.restoring(url(PAGE), 77.5);
+            }
+            assert_eq!(side.place_of(&url(PAGE)), Some(77.5));
+            side.cancel(); // now something replaces it
+            assert_eq!(saved(&dir), None);
+        }
+        // What else ends it while it is put away.
+        let ends: [fn(&mut ShellQueueResume); 2] =
+            [ShellQueueResume::let_go, ShellQueueResume::discard_held];
+        for end in ends {
+            let dir = closed_in_a_page();
+            let (mut side, _) = start(dir.path());
+            side.hold();
+            end(&mut side);
+            assert!(!side.is_holding());
+            assert_eq!(saved(&dir), None);
+        }
     }
 
     #[test]

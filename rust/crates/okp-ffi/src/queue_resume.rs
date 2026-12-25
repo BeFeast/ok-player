@@ -98,6 +98,14 @@ enum Request {
     PagePlays,
     SetAside,
     DiscardKept,
+    Hold,
+    GiveBack {
+        row: String,
+        position: f64,
+        parked: bool,
+    },
+    LetGo,
+    DiscardHeld,
     SetPrivate {
         private: bool,
     },
@@ -202,6 +210,14 @@ impl State {
             Request::PagePlays => shell.page_plays(),
             Request::SetAside => shell.set_aside(),
             Request::DiscardKept => shell.discard_kept(),
+            Request::Hold => shell.hold(),
+            Request::GiveBack {
+                row,
+                position,
+                parked,
+            } => shell.give_back(item(row), position, parked),
+            Request::LetGo => shell.let_go(),
+            Request::DiscardHeld => shell.discard_held(),
             Request::SetPrivate { private } => shell.set_private(private),
             Request::Restoring { row, position } => shell.restoring(item(row), position),
             Request::Rows {
@@ -336,6 +352,12 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `discardKept`: the same, and the queue that waits for its account holds it.
 /// - `setPrivate` (`private`): the private session was switched. In it nothing comes
 ///   back, and what waits stays on disk.
+/// - `hold`: a private session begins, before `setPrivate`. The shell has put away what waits,
+///   and until `giveBack` neither `cancel` nor `pagePlays` drops the document.
+/// - `giveBack` (`row`, `position`, `parked`): the session is over, and the queue is shown as it
+///   was: that item waits, `parked` under a song or in front.
+/// - `letGo`: instead, something else was opened outside of a private session.
+/// - `discardHeld`: History was cleared, or something in the queue that is put away left it.
 /// - `quit` (`queue`, `playing`, `position`, `private`, `resume`, `graceMs`): the
 ///   shell closes. Another thread writes the queue, but not after the grace period.
 ///   A queue that is not `playing` is kept only while its current item waits or has
@@ -744,6 +766,26 @@ mod tests {
         assert!(!document.exists());
         shell.quit(&Value::Null, json!({"playing": false, "position": null}));
         assert!(!document.exists());
+    }
+
+    #[test]
+    fn a_film_that_was_put_away_for_a_private_session_outlives_what_opens_in_it() {
+        for op in ["giveBack", "letGo", "discardHeld"] {
+            let profile = tempfile::tempdir().unwrap();
+            let document = waiting_document(profile.path());
+            let (shell, queue) = waiting(profile.path());
+            shell.ask(json!({"op": "hold"}));
+            shell.ask(json!({"op": "setPrivate", "private": true}));
+            shell.ask(json!({"op": "cancel"}));
+            shell.ask(json!({"op": "setPrivate", "private": false}));
+            shell.ask(json!({"op": "cancel"}));
+            assert!(document.exists());
+            let row = &queue["items"][2];
+            shell.ask(json!({"op": op, "row": row, "position": 77.5, "parked": false}));
+            assert_eq!(document.exists(), op == "giveBack");
+            shell.ask(json!({"op": "cancel"}));
+            assert!(!document.exists());
+        }
     }
 
     #[test]

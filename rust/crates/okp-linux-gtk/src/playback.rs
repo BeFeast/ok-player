@@ -1019,10 +1019,10 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
     }
+    state.queue_resume.set_private(enabled);
     if !enabled {
         crate::queue_resume::private_session_switched(state, false);
     }
-    state.queue_resume.set_private(enabled);
     state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);
     if let Some(posters) = &state.url_posters {
@@ -1030,17 +1030,23 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
 }
 
-pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let enabled = {
-        let mut state = state.borrow_mut();
-        let enabled = !state.private_session;
-        set_private_session(&mut state, enabled);
-        if state.private_session {
+/// Switch the private session. Returns whether it is on now.
+pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let mut state = state.borrow_mut();
+    let enabled = !state.private_session;
+    set_private_session(&mut state, enabled);
+    if enabled {
+        // The place of a video that waited is not History's.
+        if !crate::queue_resume::page_opening(&state) {
             state.pending_resume = None;
-            state.pending_preferences = None;
         }
-        state.private_session
-    };
+        state.pending_preferences = None;
+    }
+    enabled
+}
+
+pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+    let enabled = switch_private_session(state);
 
     set_replay_cache_private_session(state, enabled);
     if !enabled {
