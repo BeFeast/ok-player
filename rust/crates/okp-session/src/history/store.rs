@@ -2007,11 +2007,11 @@ mod tests {
         // An error is no word about the file.
         #[cfg(unix)]
         {
-            let broken = existing.with_file_name("okp-history-loop.mkv");
+            let root = unique_temp_dir("okp-session-history-loop");
+            let broken = root.path().join("loop.mkv");
             std::os::unix::fs::symlink(&broken, &broken).expect("a link to itself");
             assert_eq!(media_is_there(&broken.to_string_lossy()), None);
             assert!(!is_history_path_listable(&broken.to_string_lossy()));
-            fs::remove_file(&broken).unwrap();
         }
         assert!(!is_history_path_listable(
             "/definitely/missing/ok-player-history-test.mkv"
