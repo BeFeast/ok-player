@@ -201,7 +201,8 @@ impl LibrarySurface {
             if film {
                 at.elapsed() >= POLICY_RETRY
             } else {
-                self.albums_failed.get().is_some() && self.albums_are_due(at)
+                // Nothing at all is listed without it, so this goes on, at the longest pause.
+                self.albums_failed.get().is_some() && at.elapsed() >= self.albums_pause()
             }
         };
         if self.policy_sent.get().is_none()
@@ -245,13 +246,15 @@ impl LibrarySurface {
     /// the viewer opens the Library. A policy for a folder that was refused goes at once at first:
     /// nothing opens without it.
     fn albums_are_due(&self, failed: Instant) -> bool {
-        let tries = self.albums_tries.get();
-        let pause = match tries {
+        self.albums_tries.get() < ALBUM_TRIES && failed.elapsed() >= self.albums_pause()
+    }
+
+    fn albums_pause(&self) -> Duration {
+        match self.albums_tries.get() {
             0 | 1 if self.albums_denied.get() => Duration::ZERO,
             0 => POLICY_RETRY,
-            _ => POLICY_RETRY * 2_u32.pow(tries.min(ALBUM_TRIES) - 1),
-        };
-        tries < ALBUM_TRIES && failed.elapsed() >= pause
+            tries => POLICY_RETRY * 2_u32.pow(tries.min(ALBUM_TRIES) - 1),
+        }
     }
 
     /// The same content policy once more. The folder that is open stays open.
