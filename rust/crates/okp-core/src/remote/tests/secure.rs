@@ -107,10 +107,10 @@ fn connect(port: u16) -> TcpStream {
 /// end as TLS ends a stream is an error.
 fn exchange_tls(port: u16, request: &str) -> std::io::Result<(Answer, String)> {
     let (config, seen) = client(&rustls::version::TLS13);
-    finish(handshake(&config, connect(port))?, &seen, request)
+    talk(handshake(&config, connect(port))?, &seen, request)
 }
 
-fn finish(mut stream: Tls, seen: &Seen, request: &str) -> std::io::Result<(Answer, String)> {
+fn talk(mut stream: Tls, seen: &Seen, request: &str) -> std::io::Result<(Answer, String)> {
     let _ = stream.write_all(request.as_bytes());
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes)?;
@@ -212,7 +212,7 @@ impl Player {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        finish(stream, &seen, text).unwrap().0
+        talk(stream, &seen, text).unwrap().0
     }
 
     fn know(&self, client: &str) {
