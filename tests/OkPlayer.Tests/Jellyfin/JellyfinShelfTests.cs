@@ -123,6 +123,33 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.Equal(["c", "b"], Ids); // now in the order of the server
     });
 
+    /// <summary>A click that was meant for a card must not open the one that took its place.</summary>
+    [Fact]
+    public Task Cards_stay_also_when_every_film_of_them_has_ended_behind_home() => Ui.RunAsync(async () =>
+    {
+        async Task StopsAsync(params string[] left)
+        {
+            Core["history"] = _ => Home([.. left.Select(id => Video(id, "Film " + id, position: 600))], []);
+            await _app.Service.ClearViewingAsync(); // says that a place was saved, as a film that is stopped does
+            await SettleAsync();
+        }
+
+        Core["visibility"] = _ => """{"viewing":true,"writable":true,"libraries":[]}""";
+        Core["history"] = _ => Home([Video("a", "Film a", position: 600), Video("b", "Film b", position: 600)], []);
+        await OpenAsync();
+        Assert.Equal(["a", "b"], Ids);
+        _drawn.Clear();
+
+        await StopsAsync();
+        Assert.Equal(["a", "b"], Ids);
+        await StopsAsync("c");
+        Assert.Equal(["a", "b", "c"], Ids);
+        Assert.All(_drawn, drawn => Assert.InRange(drawn.Films, 2, 3));
+
+        await OpenAsync();
+        Assert.Equal(["c"], Ids); // now in order
+    });
+
     [Fact]
     public Task The_places_kept_on_this_computer_count() => Ui.RunAsync(async () =>
     {
