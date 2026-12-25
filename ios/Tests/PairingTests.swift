@@ -199,6 +199,17 @@ final class PairingTests: XCTestCase {
         XCTAssertTrue(items.values.isEmpty)
     }
 
+    /// The same after the code, when the key is stored already: nothing was sent, so nothing has to stay.
+    func testACertificateThatChangesBeforeTheLastStepLeavesNoKey() async {
+        let player = TestPlayer(), pairing = pairing(network([first: player]))
+        player.after = { [unowned player] in if $0.target == "/v2/pair/login" { player.certificate = Data("certificate two".utf8) } }
+        await pairing.start(clientName: "Phone")
+        await pairing.type(player.code)
+        XCTAssertEqual(failure(pairing), "The connection changed")
+        XCTAssertEqual(player.paths, ["/v2/pair", "/v2/pair/login"])
+        XCTAssertTrue(items.values.isEmpty)
+    }
+
     /// Check 8.
     func testAPlayerThatDoesNotOfferItIsNotAskedToPair() async {
         let transport = network([first: TestPlayer()], open: [first: infoJSON(paired: false)])
@@ -267,6 +278,19 @@ final class PairingTests: XCTestCase {
             guard case .done = pairing.phase else { return XCTFail("\(pairing.phase)") }
             secrets.remove("p1")
         }
+    }
+
+    /// The player knows the code but cannot write its list of phones.
+    func testAFullDiskOnThePlayerIsSaidInThePhonesOwnWords() async throws {
+        let player = TestPlayer(), items = MemoryItems(tokens: ["p1": "token"]), secrets = PlayerSecrets(items)
+        let pairing = Pairing(expected: "p1", candidates: [first], memory: memory, secrets: secrets, transport: network([first: player]))
+        player.before = { if $0.target == "/v2/pair/finish" { throw PlayerFault(status: 503, code: "unavailable", message: "EVIL WORDS") } }
+        await pairing.start(clientName: "Phone")
+        await pairing.type(player.code)
+        XCTAssertEqual(pairing.phase, .failed(title: "The player could not save this phone",
+                                              detail: "Its disk may be full. Free some space there, then pair again."))
+        XCTAssertNil(items.values["p1.pending"])
+        XCTAssertEqual(secrets.token(for: "p1"), "token", "the older pairing goes on")
     }
 
     // MARK: Storage and lost replies
@@ -487,6 +511,12 @@ final class PairingTests: XCTestCase {
         let away = await Explanation.problem(.init(failures: [(first, ConnectionFailure.refused), (second, .unreachable)]), player: known, transport: nobody)
         XCTAssertEqual(away, .notListening("Desk"))
         XCTAssertTrue(nobody.requests.isEmpty, "nothing to ask where nobody is")
+        // The right certificate with another id says it all, whatever the other addresses did.
+        let renamed = await Explanation.problem(.init(failures: [(first, RemoteProblem.wrongPlayer), (second, ConnectionFailure.timedOut)]), player: known, transport: nobody)
+        XCTAssertEqual(renamed, .wrongPlayer)
+        XCTAssertTrue(nobody.requests.isEmpty)
+        let impostorToo = await Explanation.problem(.init(failures: [(first, RemoteProblem.wrongPlayer), (second, ConnectionFailure.otherCertificate)]), player: known, transport: nobody)
+        XCTAssertEqual(impostorToo, .anotherDevice("Desk"))
         // Ties follow the order of the addresses, not of their failures.
         let slow = first
         let late = ScriptedTransport(certificate: { endpoint in

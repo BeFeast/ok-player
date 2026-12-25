@@ -189,6 +189,8 @@ enum Explanation {
         // silent, as a player from before TLS does.
         func rank(_ error: Error) -> Int { [.otherCertificate: 0, .notSecure: 1, .closed: 2, .timedOut: 3][error as? ConnectionFailure] ?? 4 }
         let otherCertificate = errors.contains { rank($0) == 0 }
+        // It has the player's certificate and another id. There is nothing left to ask.
+        if !otherCertificate, errors.contains(where: { $0 as? RemoteProblem == .wrongPlayer }) { return .wrongPlayer }
         let gone: [ConnectionFailure] = [.refused, .unreachable, .nameNotFound]
         if errors.allSatisfy({ ($0 as? ConnectionFailure).map(gone.contains) == true }) { return .mostTelling(errors, player: player.name) }
         guard let asked = failed.failures.min(by: { rank($0.error) < rank($1.error) })?.endpoint else { return .unreachable(player.name) }
