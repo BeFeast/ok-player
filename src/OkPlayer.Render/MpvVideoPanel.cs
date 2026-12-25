@@ -120,6 +120,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
                 _mpv.SetOption("screenshot-directory", pictures);
             Diag("render init: applying user mpv.conf (reads %APPDATA%\\OkPlayer\\mpv.conf)");
             ApplyUserConfig(_mpv); // power-user escape hatch — applied last so it can override the soft defaults above
+            _mpv.SetOption("title", "OK Player"); // after it: libmpv tells the volume mixer this, else the name of the film
             Diag("render init: mpv_initialize");
             _mpv.Initialize();
             if (_disposed) return;
