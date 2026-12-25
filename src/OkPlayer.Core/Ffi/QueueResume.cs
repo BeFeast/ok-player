@@ -49,6 +49,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     private bool _unusable;
     private bool _private;
     private bool _withheld; // the queue in front stays away from the next start
+    private bool _guest;    // see Guest
     private bool _holds;    // the core holds the document of what was put away, if there is one
     private bool _across;   // see OpensAcross
 
@@ -60,6 +61,24 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>The next start must not bring back the queue in front. It takes this along when it is
     /// parked.</summary>
     public bool Withheld => _withheld;
+
+    /// <summary>The queue in front is one of a private session, which may be over: it was chosen in it, or was in front in
+    /// it. Unlike <see cref="Withheld"/> it says nothing of what was removed from History. It is taken along in the same
+    /// way.</summary>
+    public bool Guest => _guest;
+
+    /// <summary>What opens now was chosen in a private session, also when that is over: it had to be read first
+    /// (<see cref="OpensAcross"/>), or it is an entry of such a queue.</summary>
+    /// <param name="inQueue">It is opened from Up Next, or because the entry before has ended.</param>
+    public bool OpensFromPrivate(bool inQueue) => _across || (inQueue && _guest);
+
+    /// <summary>The viewer opens something that the queue in front may hold too. That queue is of a private session which is
+    /// over, so what they open begins one of its own, and its next entries are kept in History.</summary>
+    /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>
+    public bool BeginsAnew(bool inQueue) => _guest && !_private && !_across && !inQueue;
+
+    /// <summary>What was about to open did not. The next open has nothing to do with <see cref="OpensAcross"/>.</summary>
+    public void DidNotOpen() => _across = false;
 
     /// <summary>A saved queue may still come back, so <see cref="Take"/> is worth asking again.</summary>
     public bool Reading { get; private set; }
@@ -93,7 +112,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         if (!Reading || Ask(new TakeResumedQueue()) is not { Queue: { } queue } reply)
             return null;
-        _withheld = false;
+        (_withheld, _guest) = (false, false);
         return new ResumedQueue(
             Playlist.Restore(queue.Items, queue.Index, queue.Order, queue.Repeat), reply.Position, queue.AutoAdvance,
             queue.Lane, reply.Waits, reply.WaitsForPlay);
@@ -165,7 +184,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>A new queue replaced the one in front. After a private session it replaces what was put away too.</summary>
     public void QueueOpened(bool privateSession)
     {
-        _withheld = privateSession;
+        (_withheld, _guest) = (privateSession, privateSession);
         if (privateSession || _private || _across || !_holds)
             return;
         (_holds, PutAway) = (false, null);
@@ -193,13 +212,14 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         (_holds, _across, PutAway) = (false, false, null);
         if (!parked)
-            _withheld = queue.Withheld;
+            (_withheld, _guest) = (queue.Withheld, queue.Guest);
         Ask(new GiveQueueBack(queue.Source, queue.Position ?? 0, parked));
     }
 
     /// <summary>A parked queue is in front again.</summary>
     /// <param name="withheld">What <see cref="Withheld"/> is for it.</param>
-    public void QueueReturned(bool withheld) => _withheld = withheld;
+    /// <param name="guest">What <see cref="Guest"/> is for it.</param>
+    public void QueueReturned(bool withheld, bool guest = false) => (_withheld, _guest) = (withheld, guest);
 
     /// <summary>The queue in front was chosen when <see cref="PrivateSwitches"/> was <paramref name="switches"/> and
     /// had to be read first. When the private session was switched meanwhile, the queue stays private.</summary>
@@ -207,6 +227,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         _across = false;
         _withheld |= switches != PrivateSwitches;
+        _guest |= switches != PrivateSwitches;
     }
 
     /// <summary>The private session was switched. What is in front was played in it, or is seen in it now.</summary>
@@ -217,7 +238,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         PrivateSwitches++;
         if (privateSession)
             Hold(waiting);
-        (_private, _withheld) = (privateSession, true);
+        (_private, _withheld, _guest) = (privateSession, true, true);
         Ask(new SetQueuePrivate(privateSession));
     }
 

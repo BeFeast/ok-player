@@ -374,6 +374,35 @@ public sealed class JellyfinServiceTests : IDisposable
         Assert.Equal(0, result.Playback.Start); // the position may belong to another edition
     }
 
+    /// <summary>Its location is dead by then, and opening it would end what plays or waits.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)] // the new policy is there before the player looks at the answer
+    public Task A_film_chosen_before_another_policy_does_not_open(bool goPrivate, bool applied) => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        using var arrived = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Core["play"] = _ =>
+        {
+            arrived.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return $$"""{"stream":"{{FakeJellyfin.Stream}}","canResume":true}""";
+        };
+        var video = new JellyfinVideo("a1", "Half seen", "Movie", Position: 600);
+        var play = Service.PlayAsync(video);
+        Assert.True(arrived.Wait(TimeSpan.FromSeconds(10)));
+        _app.Private = goPrivate;
+        var policy = goPrivate ? Service.PrivateChangedAsync() : Service.RefreshAsync();
+        release.Set();
+        if (applied)
+            await policy;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => play);
+        await policy;
+        Assert.NotNull((await Service.PlayAsync(video)).Playback); // chosen again, it opens
+    });
+
     [Theory]
     [InlineData("""{}""")]
     [InlineData("""{"stream":"https://media-SECRET-4.example.org/Videos/1?api_key=token-SECRET-2"}""")]
