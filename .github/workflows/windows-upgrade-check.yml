@@ -1,0 +1,130 @@
+name: Windows upgrade check
+
+# Installs a published version on a clean hosted runner, updates it to the packages of a gate-only Windows Release run
+# the way an installed player does it, and compares the viewer's files before and after. The player's own update address
+# is answered by a server on the runner itself. It publishes nothing and changes no release, tag or feed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      old-tag:
+        description: The published release to start from
+        default: v0.11.0-beta.1
+      new-run:
+        description: The Windows Release run that has the new packages
+        required: true
+  push:
+    branches:
+      - 'win-ui/upgrade**'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  OLD_TAG: ${{ inputs.old-tag || 'v0.11.0-beta.1' }}
+  NEW_RUN: ${{ inputs.new-run || '51740786579' }}
+
+concurrency:
+  group: windows-upgrade-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # A hosted runner cannot draw video, and without it the player plays nothing, and the published one crashes within
+  # seconds. So the installed player gets this one library, which plays without a picture. The update itself does not
+  # read the installed files, and every file is compared with the package after it.
+  silent-video:
+    name: The library that plays without a picture (${{ matrix.version }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        version: [old, new]
+    steps:
+      - name: Find the commit
+        id: commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ '${{ matrix.version }}' = old ]; then ref="$OLD_TAG"
+          else ref=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NEW_RUN" --jq .head_sha); fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.commit.outputs.ref }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      # With the version of the packages: a library asks for the others by theirs.
+      - name: Build it
+        shell: pwsh
+        run: |
+          $file = 'src/OkPlayer.Render/MpvVideoPanel.cs'
+          $text = Get-Content $file -Raw
+          foreach ($change in @(
+              @('_device = new GlInteropDevice();', ''),
+              @('_mpv.SetOption("vo", "libmpv");', '_mpv.SetOption("vo", "null"); _mpv.SetOption("ao", "null");'),
+              @('_render = new MpvRenderContext(_mpv, GlInteropDevice.GetProcAddress);', ''),
+              @('_render.SetUpdateCallback(() => _forceRender = true);', ''))) {
+            if (-not $text.Contains($change[0])) { throw "Not in ${file}: $($change[0])" }
+            $text = $text.Replace($change[0], $change[1])
+          }
+          Set-Content $file $text
+          dotnet build src/OkPlayer.Render/OkPlayer.Render.csproj -c Release -o out -p:Version=0.11.0
+          if ($LASTEXITCODE -ne 0) { throw "The build failed ($LASTEXITCODE)." }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: silent-video-${{ matrix.version }}
+          path: out/OkPlayer.Render.dll
+          if-no-files-found: error
+          retention-days: 3
+
+  upgrade:
+    name: Update by the ${{ matrix.package }} package
+    needs: silent-video
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [full, delta]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Take the published packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$OLD_TAG" -R "$GITHUB_REPOSITORY" -D artifacts/old -p 'OkPlayer-win-Setup.exe' -p '*-full.nupkg' -p 'releases.win.json'
+
+      - name: Take the new packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ok-player-windows-installer-*
+          merge-multiple: true
+          path: artifacts/new-run
+          run-id: ${{ env.NEW_RUN }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: silent-video-*
+          path: artifacts
+
+      - name: Install Velopack CLI
+        run: dotnet tool install -g vpk --version 1.2.0
+
+      - name: Install, watch, update, go back
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./scripts/windows-upgrade-check.ps1 -Old artifacts/old -New artifacts/new-run -SilentVideo artifacts -Package ${{ matrix.package }} -Out artifacts/upgrade-check
+
+      - name: Upload the pictures, the journal and the viewer's files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-upgrade-check-${{ matrix.package }}
+          path: artifacts/upgrade-check
+          if-no-files-found: warn
+          retention-days: 14
