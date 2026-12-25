@@ -1992,17 +1992,15 @@ fn the_content_switch_in_settings_goes_on_and_off() {
     });
 }
 
-/// The Music page over the library of `player`, and every list of albums that it was given.
-fn music_page(
-    player: &Player,
-) -> (
-    Rc<crate::music_view::MusicSurface>,
-    Rc<RefCell<Vec<Vec<String>>>>,
-) {
+/// The titles of every list of albums that the Music page was given.
+type Given = Rc<RefCell<Vec<Vec<String>>>>;
+
+/// The Music page over the library of `player`.
+fn music_page(player: &Player) -> (Rc<crate::music_view::MusicSurface>, Given) {
     let window = gtk::ApplicationWindow::builder().build();
     let music = crate::music_view::MusicSurface::new(&window, Rc::clone(&player.state));
     music.set_library(&player.library);
-    let given = Rc::new(RefCell::new(Vec::new()));
+    let given = Given::default();
     let (page, lists) = (Rc::clone(&music), Rc::clone(&given));
     player
         .library
