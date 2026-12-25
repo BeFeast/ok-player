@@ -3596,6 +3596,7 @@ impl LibrarySurface {
     ) {
         let private = self.state.borrow().private_session;
         crate::playlist_ops::note_window_open(&self.state); // a link clicked before it gives way
+        crate::playlist_ops::drop_earlier_open(&self.state);
         self.choice.set(self.choice.get() + 1);
         if self.pending_collection.take().is_some() {
             self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
@@ -3700,7 +3701,8 @@ impl LibrarySurface {
                     if late {
                         crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
                     }
-                    if !me.start_at(MediaLane::Video, stream, pos) {
+                    let start = || me.start_at(MediaLane::Video, stream, pos);
+                    if !crate::playlist_ops::opens_late(&me.state, start) {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
@@ -3960,6 +3962,8 @@ impl LibrarySurface {
     ) {
         let private = self.state.borrow().private_session;
         if !append {
+            crate::playlist_ops::note_window_open(&self.state); // as for a film
+            crate::playlist_ops::drop_earlier_open(&self.state);
             self.choice.set(self.choice.get() + 1);
         }
         self.queue_chosen_songs(root, parent, ids, index, append, private);
@@ -3979,14 +3983,16 @@ impl LibrarySurface {
             self.returning.take();
         }
         let (hidings, asked) = (self.hidings.get(), self.film_asked());
-        let went_back = self.went_back.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
                 me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
-                if !append && me.went_back.get() != went_back {
-                    return; // the later choice is what was parked
+                // What was opened since, or brought back from under a song, is the later choice. A
+                // film of the library that was asked for since opens behind the album.
+                let (_, back, elsewhere) = me.film_asked();
+                if !append && (back, elsewhere) != (asked.1, asked.2) {
+                    return;
                 }
                 if me.hidings.get() != hidings {
                     if append || me.film_asked() == asked {
@@ -4026,8 +4032,9 @@ impl LibrarySurface {
                     crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
                 }
                 let before = me.state.borrow().chosen_open_serial;
-                let starts =
-                    crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0);
+                let starts = crate::playlist_ops::opens_late(&me.state, || {
+                    crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0)
+                });
                 // A film that was asked for after the album still comes.
                 let opened = me.state.borrow().chosen_open_serial.wrapping_sub(before);
                 let albums = me.albums_opened.get().wrapping_add(opened);

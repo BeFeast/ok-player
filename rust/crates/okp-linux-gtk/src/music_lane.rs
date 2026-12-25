@@ -199,6 +199,7 @@ pub(crate) fn start_lane(
     let Some(current) = items.get(index).cloned() else {
         return false;
     };
+    crate::playlist_ops::drop_earlier_open(state); // it would land in what is set aside
     let change = state.borrow().lanes.plan_start(lane);
     let parks_unnamed = state.borrow().remote.parks_unnamed();
     let parked_opened_as = state.borrow().parked_opened_as.clone();
@@ -251,6 +252,7 @@ pub(crate) enum LaneReturn {
 
 /// Bring the parked lane back where it stopped and park the loaded one.
 pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
+    crate::playlist_ops::drop_earlier_open(state);
     let film = parked_library_film(&state.borrow());
     let library = state.borrow().library.upgrade();
     // A film of a restored queue opens again under its own address, or waits as it did.
