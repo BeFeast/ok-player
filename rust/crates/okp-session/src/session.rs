@@ -5408,6 +5408,8 @@ impl State {
                         .pin_replay_for_open(&original_url, format_selector.as_deref())
                 };
                 let yt_dlp_available = self.url_resolver.discover().is_some();
+                self.save_video
+                    .set_replay_cache(self.replay_cache.opened().cloned());
                 let result = self.save_video.prepare_with_pinned(
                     PrepareInput {
                         original_url,
