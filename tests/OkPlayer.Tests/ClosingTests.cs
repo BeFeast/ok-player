@@ -97,6 +97,62 @@ public sealed class ClosingTests : IDisposable
     }
 
     [Fact]
+    public void An_engine_that_ends_during_the_save_does_not_let_the_window_go_on()
+    {
+        using var saving = new ManualResetEventSlim();
+        using var saved = new ManualResetEventSlim();
+        using var ended = new ManualResetEventSlim();
+        using var stuck = new ManualResetEventSlim();
+        bool wentOn = false;
+        var window = new Thread(() =>
+        {
+            using (new CloseGuard("the engine", Limit, Log,
+                save: () =>
+                {
+                    saving.Set();
+                    saved.Wait();
+                },
+                end: ended.Set))
+            {
+                stuck.Wait();
+            }
+            wentOn = true;
+        }) { IsBackground = true };
+        window.Start();
+        Assert.True(saving.Wait(Soon));
+        stuck.Set();
+        Assert.False(window.Join(Limit)); // or both would save, and the process could exit under the save
+        Assert.False(ended.IsSet);
+        saved.Set();
+        Assert.True(ended.Wait(Soon));
+        Assert.False(window.Join(Limit));
+        Assert.False(wentOn);
+    }
+
+    /// <summary>How the process ends after this work, with so many engines still there.</summary>
+    private string EndAfter(int engines, params (string, Action)[] work)
+    {
+        string how = "";
+        var end = new ProcessEnd(() => engines, () => how += "exit", () => how += "kill");
+        end.Finish(Limit, Log, work);
+        end.Now();
+        return how;
+    }
+
+    [Fact]
+    public void The_process_exits_as_usual_when_everything_has_ended() =>
+        Assert.Equal("exit", EndAfter(0, ("previews", () => { }), ("pictures", () => { })));
+
+    [Fact]
+    public void An_exit_does_not_wait_for_what_was_left_alone() =>
+        Assert.Equal("kill", EndAfter(0, ("previews", () => _never.Wait()), ("pictures", () => { })));
+
+    /// <summary>The engine gives up on itself without an error, and so do the pictures of History.</summary>
+    [Fact]
+    public void An_exit_does_not_wait_for_an_engine_nobody_spoke_of() =>
+        Assert.Equal("kill", EndAfter(1, ("previews", () => { }), ("pictures", () => { })));
+
+    [Fact]
     public async Task An_engine_that_ends_in_time_ends_no_process()
     {
         bool saved = false, ended = false;

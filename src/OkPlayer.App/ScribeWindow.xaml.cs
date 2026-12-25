@@ -84,13 +84,20 @@ public sealed partial class ScribeWindow : Window
     /// that it has.</summary>
     public void CancelSending() => _cancel?.Cancel();
 
-    /// <summary>The player exits: stop, and wait briefly so that the extracted audio does not stay on disk.</summary>
+    /// <summary>The player exits.</summary>
     public void Shutdown()
+    {
+        StopSending();
+        Close();
+    }
+
+    /// <summary>Stop, and wait briefly so that neither ffmpeg nor the extracted audio stays. Touches nothing of the window,
+    /// so it may run on any thread while the UI thread is stuck.</summary>
+    public void StopSending()
     {
         _cancel?.Cancel();
         try { _work?.Wait(TimeSpan.FromSeconds(2)); }
         catch (AggregateException) { /* canceled or failed: either way it ended */ }
-        Close();
     }
 
     private void Hide()
