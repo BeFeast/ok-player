@@ -1082,6 +1082,33 @@ fn a_refused_library_does_not_stop_a_search_of_the_others() {
     calls.join().unwrap();
 }
 
+/// What is to be continued in a closed library a server tells all the same.
+#[test]
+fn a_library_that_refused_a_search_is_asked_whether_it_is_open_before_the_row_to_continue() {
+    let film = || page(vec![row(1, 11, "Film", "Movie")], 1);
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
+        vec![
+            denied(), // the shows
+            film(),
+            film(),
+            denied(), // the shows are asked first
+            // They are open again.
+            film(),
+            page(vec![], 0),
+            page(vec![row(2, 22, "Arrival", "Episode")], 1),
+        ],
+    );
+    let (player, token) = Player::with_library(&client);
+    let list = || player.get("/v1/browse?node=jellyfin.continue", &token);
+    let search = player.get("/v1/search?source=jellyfin&q=film", &token);
+    assert_eq!(titles(&search.json()), ["Film"]);
+    assert_eq!(titles(&list().json()), ["Film"]);
+    assert_eq!(titles(&list().json()), ["Film", "Arrival"]);
+    calls.join().unwrap();
+}
+
 #[test]
 fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
     let film = || page(vec![row(1, 11, "Film", "Movie")], 1);
