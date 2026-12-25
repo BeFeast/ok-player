@@ -498,8 +498,7 @@ public sealed class JellyfinQueueReturn(
         _since = null;
         resume.PrivateChanged(privateSession, privateSession ? WhatWaits() : null);
         SettlePutAway();
-        if (!privateSession && resume.PutAway is not null && _waited is { } waited
-            && (ReferenceEquals(waited, player.Queue) || ReferenceEquals(waited, player.ParkedQueue)))
+        if (!privateSession && resume.PutAway is not null && _waited is { } waited)
             _since = new QueueChanges(waited, RowOf);
         if (!AnyWaits())
             return; // when a title that is open loses its location, the account says so

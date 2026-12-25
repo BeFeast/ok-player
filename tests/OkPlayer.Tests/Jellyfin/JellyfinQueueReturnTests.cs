@@ -2003,6 +2003,42 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal([Page, File, "/films/after.mkv"], _player.Queue!.Items);
     }
 
+    /// <summary>What was chosen in the session opens after it, over the queue that plays on, and then the account goes with the
+    /// locations of its titles.</summary>
+    [Fact]
+    public Task A_title_that_loses_its_location_meanwhile_is_not_taken_for_a_change_of_the_viewer() => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        var waiting = _core.Take([Page, _film], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        await SettledAsync();
+        SetPrivate(true);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        int switches = Resume.PrivateSwitches;
+        Playlist live = _player.Queue!;
+        SetPrivate(false);
+        Assert.NotNull(Resume.PutAway);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _player.Choice++;
+        _return.Open(_film);
+        await SettledAsync();
+        Assert.NotEqual(_film, live.Items[1]); // now it has one
+
+        _return.OpensAcross(switches);
+        _player.Opens("/films/private.mkv", new Playlist(["/films/private.mkv"], "/films/private.mkv", sort: false));
+        _return.QueueOpened(MediaLane.Video);
+        Resume.OpenedSince(switches);
+        await _app.Service.SignOutAsync();
+        await SettledAsync();
+        _player.Closes();
+        Assert.Equal([Page, _film], _player.Queue!.Items);
+    });
+
     /// <summary>The queue of the session is another one. What is added to that goes with it.</summary>
     [Fact]
     public void What_is_added_to_a_queue_of_the_session_does_not_come_to_the_one_that_waited()

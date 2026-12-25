@@ -118,6 +118,17 @@ public sealed class QueueChangesTests
         Assert.Equal("v a b", Show(since.Onto(kept)));
     }
 
+    /// <summary>A title stands in the queue twice, and each has a location of its own.</summary>
+    [Fact]
+    public void Two_entries_of_one_title_keep_their_two_locations()
+    {
+        string[] items = ["v", "first", "second"];
+        var (kept, live) = (new Playlist(items, "v", sort: false), new Playlist(items, "v", sort: false));
+        var since = new QueueChanges(live, item => item == "v" || item == "last" ? item : "a title");
+        live.QueueInsert("v", ["last"], QueueInsertMode.Append);
+        Assert.Equal("v first second last", Show(since.Onto(kept)));
+    }
+
     [Fact]
     public void An_entry_with_another_location_is_the_same_one()
     {
