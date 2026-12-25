@@ -32,7 +32,7 @@ public sealed class JellyfinRefusedTests : IDisposable
     {
         _player.Shutdown(TimeSpan.FromSeconds(20));
         _server.Dispose();
-        Directory.Delete(_directory, recursive: true);
+        TestFolder.Delete(_directory);
     }
 
     private static string Item(int number) => number.ToString("x32");

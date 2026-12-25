@@ -11,7 +11,7 @@ public sealed class OkpCoreTests : IDisposable
 
     private static string RealLibrary => Path.Combine(AppContext.BaseDirectory, OkpCore.LibraryFileName);
 
-    public void Dispose() => Directory.Delete(_scratch, recursive: true);
+    public void Dispose() => TestFolder.Delete(_scratch);
 
     [Fact]
     public void The_library_next_to_the_application_loads()

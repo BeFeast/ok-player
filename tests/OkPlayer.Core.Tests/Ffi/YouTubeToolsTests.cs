@@ -21,7 +21,7 @@ public sealed class YouTubeToolsTests : IDisposable
         _release = Directory.CreateDirectory(Path.Combine(_root, "release")).FullName;
     }
 
-    public void Dispose() => Directory.Delete(_root, recursive: true);
+    public void Dispose() => TestFolder.Delete(_root);
 
     private bool _automatic = true;
 

@@ -20,11 +20,7 @@ public sealed class QueueResumeTests : IDisposable
             File.WriteAllText(file, "media");
     }
 
-    public void Dispose()
-    {
-        try { Directory.Delete(_profile, recursive: true); }
-        catch (IOException) { } // a write that was given up may still have its temporary file there
-    }
+    public void Dispose() => TestFolder.Delete(_profile);
 
     private bool Saved => File.Exists(Path.Combine(_profile, "queue-resume.json"));
 

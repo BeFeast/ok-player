@@ -10,7 +10,7 @@ public sealed class PlaylistPreviewTests : IDisposable
 
     private readonly string _data = Directory.CreateTempSubdirectory("okp-preview-").FullName;
 
-    public void Dispose() => Directory.Delete(_data, recursive: true);
+    public void Dispose() => TestFolder.Delete(_data);
 
     [Fact]
     public void Another_address_is_refused_before_any_lookup() =>

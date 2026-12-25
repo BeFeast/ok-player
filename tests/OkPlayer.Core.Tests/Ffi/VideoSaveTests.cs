@@ -38,8 +38,8 @@ public sealed class VideoSaveTests : IDisposable
 
     public void Dispose()
     {
-        Directory.Delete(_data, recursive: true);
-        Directory.Delete(_videos, recursive: true);
+        TestFolder.Delete(_data);
+        TestFolder.Delete(_videos);
     }
 
     [UnixFact]
