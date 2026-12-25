@@ -28,6 +28,12 @@ import zipfile
 import zlib
 from unittest.mock import patch
 
+if sys.platform == "darwin":
+    # A test gives the scripts an SDKROOT that is not there. The python3 in /usr/bin of a Mac then
+    # asks the system to install the Command Line Tools, in a window on the screen of its user.
+    sys.exit("verify-macos-shards.Tests.py runs on Linux only: on a Mac it opens the installer of the "
+             "Command Line Developer Tools. Nothing was tested.")
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "verify-macos-shards.py"
 spec = importlib.util.spec_from_file_location("verify_macos_shards", SCRIPT)
