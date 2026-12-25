@@ -1000,6 +1000,8 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         },
     );
 
+    crate::held_buttons::keep_presses_until_release(&window);
+
     // Deterministic smoke hook for the load-time resize guard. The production
     // path reaches the same state through the caption button/window manager.
     if env::var_os("OKP_START_FULLSCREEN").is_some() {
