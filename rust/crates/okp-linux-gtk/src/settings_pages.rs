@@ -2187,7 +2187,9 @@ pub(crate) fn settings_jellyfin_section(
     let adult_toast = Rc::clone(&status_toast);
     adult_toggle.connect_clicked(move |button| {
         let requested = !button.has_css_class("is-active");
-        let applied = if let Some(library) = adult_state.borrow().library.upgrade() {
+        // On its own: the switch changes the player state, which must not be borrowed then.
+        let library = adult_state.borrow().library.upgrade();
+        let applied = if let Some(library) = library {
             library.set_show_adult(requested);
             library.show_adult()
         } else {

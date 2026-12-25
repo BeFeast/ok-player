@@ -1186,7 +1186,11 @@ impl LibrarySurface {
 
     fn fetch_music_album_page(&self, root_id: String, offset: u64) {
         let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true});
+        let turn = self.policy_turn.get();
         self.send(request, move |me, reply| {
+            if me.policy_turn.get() != turn {
+                return; // a newer policy may hide some of these, and its answer lists the rest
+            }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
             let mut art_ids = Vec::new();
             let mut reached_limit = false;
@@ -1786,6 +1790,9 @@ impl LibrarySurface {
         if was && !enabled {
             crate::queue_resume::wait_again(&self.state, true);
             crate::music_lane::retire_jellyfin(&self.state);
+            // Now, also when the server is away. The answer lists what the policy allows.
+            self.model.borrow_mut().music_albums.clear();
+            self.notify_music_albums();
         }
         let user = self.model.borrow().user.clone();
         if let Some(user) = user {
@@ -1867,8 +1874,10 @@ impl LibrarySurface {
                 model.shelves = Shelves::default();
                 model.overview.clear();
                 model.home_movies.clear();
+                model.music_albums.clear();
             }
             me.notify_home_movies();
+            me.notify_music_albums();
             me.set_notice(None);
             me.toolbar.set_account(&user);
             if !stays {
@@ -3155,7 +3164,10 @@ impl LibrarySurface {
     ) {
         // The later choice wins over a film that is still coming back.
         self.returning.take();
-        self.send_due_policy();
+        // One chosen in a private session that is over since opens under its policy.
+        if !private {
+            self.send_due_policy();
+        }
         // A new policy drops what was listed before it, and the choice was made from that.
         let mut request = json!({"action":"play","id":id,"lookup":true});
         if let Some(version) = &version {

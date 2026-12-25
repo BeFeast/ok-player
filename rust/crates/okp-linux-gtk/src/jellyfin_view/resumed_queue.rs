@@ -70,7 +70,7 @@ impl LibrarySurface {
 
     /// Whether a new policy would end nothing that plays or is set aside. A film of the library goes
     /// on. A song that began in the private session would end with that policy, which is applied
-    /// when the song is over, or once an album under a film is gone. A film that is on its way to
+    /// when the song is over, or once an album under a film or behind a local song is gone. A film that is on its way to
     /// the screen would not open. Whatever the viewer opens that needs the policy does not wait:
     /// see [`Self::send_due_policy`].
     pub(super) fn takes_a_policy(&self) -> bool {
@@ -85,8 +85,9 @@ impl LibrarySurface {
         let ends = open.is_some_and(|open| {
             is_direct_play(open) && !outlives_policy(open) && !is_withdrawn_song(open)
         });
-        queue_resume::title_waits(&state)
-            || !(ends || crate::music_lane::parks_library_album(&state))
+        // A title that waits for the account goes ahead of an album. One of YouTube needs none.
+        let waits = open.is_some_and(is_direct_play) && queue_resume::title_waits(&state);
+        waits || !(ends || crate::music_lane::holds_library_songs(&state))
     }
 
     /// Whether [`Self::resume_queue`] would send a policy that did not get through.
