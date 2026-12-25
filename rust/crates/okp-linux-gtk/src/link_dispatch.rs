@@ -485,8 +485,18 @@ fn execute_link(
             )
         }
         Plan::Seek { start } => {
-            seek_current_media_to(state, start);
-            ("seek", None)
+            // What a private session left playing is opened anew, as by a link without a time.
+            let left = {
+                let state = state.borrow();
+                !state.private_session && names_nothing(&state)
+            };
+            if left {
+                open_link_target(state, validated.target().clone(), Some(start));
+                ("open", None)
+            } else {
+                seek_current_media_to(state, start);
+                ("seek", None)
+            }
         }
         Plan::Queue {
             item,
@@ -1414,6 +1424,35 @@ mod tests {
             send();
             settle(&context, &player.delivery);
             assert!(!is_private(), "opened anew");
+        }
+    }
+
+    #[test]
+    fn a_link_with_a_time_opens_what_a_private_session_left_playing_anew() {
+        main_context!(context);
+        for private in [true, false] {
+            let player = Player::running(GatedProbe::new(true));
+            let film = player.clip("films", "film.mkv");
+            if private {
+                set_private_session(&mut player.state.borrow_mut(), true);
+            }
+            load_media_path(&player.state, film.clone());
+            set_private_session(&mut player.state.borrow_mut(), false);
+            assert_eq!(names_nothing(&player.state.borrow()), private);
+            let opens = player.state.borrow().chosen_open_serial;
+
+            player.forward_link(&path_link("open", &film, "&t=42"));
+            settle(&context, &player.delivery);
+            assert_eq!(player.current_file(), Some(film.clone()));
+            let state = player.state.borrow();
+            assert!(!names_nothing(&state));
+            assert!(state.history.records(&local(&film)));
+            // Of any other film it only changes the place.
+            assert_eq!(state.chosen_open_serial != opens, private);
+            if private {
+                let place = state.pending_resume.map(|resume| resume.target.seconds);
+                assert_eq!(place, Some(42.0));
+            }
         }
     }
 

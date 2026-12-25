@@ -977,3 +977,64 @@ fn a_film_that_is_asked_for_again_does_not_replace_a_later_choice() {
         assert_eq!(open, Some(PlaylistItem::Local(file)));
     });
 }
+
+/// A film, then an album, and the switch. The film is asked for again behind the album, so it would
+/// be the last to be answered.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_gives_way_to_an_album_that_was_chosen_after_it_and_has_not_opened() {
+    on_gtk_thread(|| {
+        for (songs_known, switch_first) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let step = format!("songs known {songs_known}, switch first {switch_first}");
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = shown_all(&server, folder.path());
+            player.play_album(); // the client has listed it
+            player.open_local("other.mkv");
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            let hears = Rc::clone(&heard);
+            let phone = PhonePlay::new(
+                || true,
+                move |message| hears.borrow_mut().push(message.to_owned()),
+            );
+            let policies = || {
+                let lines = server.host.lines.lock().unwrap();
+                let policies = lines.iter().filter(|line| line.contains("/UserViews"));
+                policies.count()
+            };
+            let choose_album = || {
+                let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+                if songs_known {
+                    let ids = vec![SONG.to_owned()];
+                    player.library.queue_songs(root, album, ids, 0, false);
+                } else {
+                    let library = &player.library;
+                    library.read_and_play_album(root, album, 0, false, false, |_| {});
+                }
+            };
+            let before = policies();
+            let start = VideoStart::Beginning;
+            player.library.play_for_phone(FILM.to_owned(), start, phone);
+            if switch_first {
+                player.library.set_show_adult(false);
+                // The film has been asked for again by then, behind the policy.
+                player.until("the policy is asked for", || policies() > before);
+                choose_album();
+            } else {
+                choose_album();
+                player.library.set_show_adult(false);
+            }
+            player.settle();
+            let open = player.state.borrow().current_url.clone();
+            let film = open.and_then(|open| player.library.playing_item(&open));
+            assert_eq!(film, None, "{step}");
+            assert_eq!(
+                *heard.borrow(),
+                ["Something else was chosen on the player."],
+                "{step}"
+            );
+        }
+    });
+}

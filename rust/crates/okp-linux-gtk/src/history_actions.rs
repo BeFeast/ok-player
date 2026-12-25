@@ -78,6 +78,7 @@ fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std:
         state.pending_resume = None;
         state.pending_preferences = None;
     }
+    crate::playlist_ops::keep_pictures_with_history(state);
     url_posters(state);
     if let Some(posters) = &state.url_posters {
         posters.source_removed(source, &state.history);
@@ -195,9 +196,12 @@ async fn trash_history_source(
     }
     let asked = path.clone();
     // Without names the poster stays until History is cleared, as for a file already gone.
-    let posters = gtk::gio::spawn_blocking(move || look(&asked))
-        .await
-        .unwrap_or_default();
+    let (posters, pictures) = gtk::gio::spawn_blocking(move || {
+        let pictures = crate::thumbnails::media_fingerprint(&asked);
+        (look(&asked), pictures)
+    })
+    .await
+    .unwrap_or_default();
 
     let mut state = state.borrow_mut();
     state.trashing.remove(path);
@@ -208,8 +212,10 @@ async fn trash_history_source(
         result,
         TrashHistoryResult::Moved { .. } | TrashHistoryResult::MovedButHistorySaveFailed { .. }
     ) {
+        crate::playlist_ops::keep_pictures_with_history(&mut state); // none from here on
         if let Some(cache_dir) = url_posters(&mut state).cache_dir() {
             crate::thumbnails::forget_posters(cache_dir, &posters);
+            crate::thumbnails::forget_media_pictures(cache_dir, &pictures);
         }
         crate::queue_resume::forget_source(&mut state, source);
     }
@@ -519,8 +525,14 @@ mod tests {
         assert!(!url_poster.exists() && other.is_file());
 
         fs::write(&url_poster, b"fixture").unwrap();
+        let chapters = root
+            .path()
+            .join("chapter-thumbnails/0123456789abcdef/hover");
+        fs::create_dir_all(&chapters).unwrap();
+        fs::write(chapters.join("hover-5000.jpg"), b"fixture").unwrap();
         clear_history_state(&mut state).unwrap();
         assert!(!url_poster.exists() && !other.exists());
+        assert!(!root.path().join("chapter-thumbnails").exists());
         assert!(foreign.is_file());
     }
 
@@ -558,6 +570,12 @@ mod tests {
         for file in own.iter().chain([&other]) {
             fs::write(file, b"fixture").unwrap();
         }
+        let pictures = root
+            .path()
+            .join("chapter-thumbnails")
+            .join(crate::thumbnails::media_fingerprint(&film));
+        fs::create_dir_all(&pictures).unwrap();
+        fs::write(pictures.join("chapter-0000-0.jpg"), b"fixture").unwrap();
         let state = Rc::new(RefCell::new(PlayerState {
             history: seeded_store(root.path().join("history.json"), &local),
             url_posters: Some(okp_session::url_poster::SessionUrlPosters::new(Some(
@@ -615,6 +633,7 @@ mod tests {
         );
         assert!(!film.exists());
         assert!(own.iter().all(|file| !file.exists()), "a poster stayed");
+        assert!(!pictures.exists(), "a picture of its timeline stayed");
         assert!(other.is_file());
     }
 

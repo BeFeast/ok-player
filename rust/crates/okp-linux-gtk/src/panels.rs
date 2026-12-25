@@ -326,10 +326,10 @@ pub(crate) fn render_chapters_panel(
         for row in &view.chapters {
             let player = state.borrow();
             let has_board = player.storyboard.is_some() && !player.private_session;
-            let jpeg = if player.private_session || row.thumbnail.is_some() {
+            let jpeg = if row.thumbnail.is_some() {
                 None
             } else {
-                lookup_storyboard_frame(&player.storyboard_frames, row.time)
+                chapter_frame(&player, row.time)
             };
             controls
                 .up_next_list
@@ -554,6 +554,18 @@ fn retain_chapter_frame(state: &mut PlayerState, key: i64, jpeg: Vec<u8>) {
     }
 }
 
+/// Whether the chapters have pictures that live in memory. Those of a page come from its server,
+/// which a private session does not ask.
+fn shows_chapter_frames(state: &PlayerState) -> bool {
+    !state.private_session || state.current_file.is_some()
+}
+
+fn chapter_frame(state: &PlayerState, time: f64) -> Option<&[u8]> {
+    shows_chapter_frames(state)
+        .then(|| lookup_storyboard_frame(&state.storyboard_frames, time))
+        .flatten()
+}
+
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
     let mut dirty = false;
     let events: Vec<_> = controls.thumbnail_events.borrow().try_iter().collect();
@@ -564,7 +576,7 @@ pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<Pla
             }
             thumbnails::ThumbnailEvent::StoryboardBatch { generation, frames } => {
                 let mut state = state.borrow_mut();
-                if state.source_generation == generation && !state.private_session {
+                if state.source_generation == generation && shows_chapter_frames(&state) {
                     for (key, jpeg) in frames {
                         retain_chapter_frame(&mut state, key, jpeg);
                     }
@@ -661,6 +673,7 @@ pub(crate) fn request_chapter_thumbnail_warm(
         return;
     };
 
+    crate::playlist_ops::keep_pictures_with_history(&mut state.borrow_mut());
     let key = thumbnails::request_key(media_path, &snapshot.chapters);
     let should_start = {
         let mut state = state.borrow_mut();
@@ -673,9 +686,19 @@ pub(crate) fn request_chapter_thumbnail_warm(
     };
 
     if should_start {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let generation = {
+            let mut state = state.borrow_mut();
+            if let Some(last) = state.storyboard_cancel.replace(Arc::clone(&cancel)) {
+                last.store(true, std::sync::atomic::Ordering::Release);
+            }
+            state.source_generation
+        };
         thumbnails::warm_chapter_thumbnails(
             media_path.clone(),
             snapshot.chapters.clone(),
+            generation,
+            cancel,
             controls.thumbnail_sender.clone(),
         );
     }
@@ -1628,6 +1651,15 @@ mod tests {
         assert!(!state.storyboard_fetch_started);
         assert!(state.storyboard.is_some());
         assert_eq!(lookup_storyboard_frame(&state.storyboard_frames, 0.0), None);
+
+        // The pictures of a file ask no server.
+        let frame = vec![0xff, 0xd8, 0xff];
+        state.storyboard_frames.insert(0, frame.clone());
+        assert_eq!(chapter_frame(&state, 0.0), None);
+        state.current_file = Some(PathBuf::from("/media/film.mkv"));
+        assert_eq!(chapter_frame(&state, 0.0), Some(frame.as_slice()));
+        state.current_file = None;
+        state.storyboard_frames.clear();
 
         // Leaving Private Session retains the storyboard plan so thumbnails can refetch.
         set_private_session(&mut state, false);
