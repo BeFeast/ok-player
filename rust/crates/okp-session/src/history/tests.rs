@@ -2723,3 +2723,43 @@ fn a_row_with_a_start_time_in_a_queue_of_a_private_session_leaves_no_trace_after
         assert_eq!(harness.saved(page).is_none(), private);
     }
 }
+
+/// #1648: what History has for a file was not used, so it is not what the queue goes on with.
+#[test]
+fn a_file_that_a_private_session_caught_as_it_opened_passes_no_tracks_on() {
+    for private in [false, true] {
+        let root = unique_temp_dir("okp-session-history-caught");
+        let episodes = [1, 2].map(|number| root.path().join(format!("episode-{number}.mkv")));
+        for episode in &episodes {
+            fs::write(episode, b"media").unwrap();
+        }
+        let harness = Harness::new(&root.path().join("data"));
+        let second_track = Command::SelectTrack {
+            kind: TrackKind::Audio,
+            id: Some(2),
+        };
+        harness.open(&episodes[0].to_string_lossy());
+        harness.load(7200.0, two_of_each());
+        let _ = harness.dispatch(second_track.clone());
+        let _ = harness.dispatch(Command::Close {});
+
+        let _ = harness.dispatch(Command::Playlist {
+            action: crate::protocol::PlaylistAction::Open {
+                sources: episodes.iter().map(|episode| local(episode)).collect(),
+                subtitles: vec![],
+            },
+        });
+        if private {
+            for enabled in [true, false] {
+                harness.act(HistoryAction::SetPrivate { enabled });
+            }
+        }
+        harness.load(7200.0, two_of_each());
+        harness.publish(|_| {}, vec![end_of_file(vec![])]);
+        assert_eq!(opened(&harness), local(&episodes[1]));
+        let before = harness.forwarded().len();
+        harness.load(7200.0, two_of_each());
+        let given = harness.forwarded()[before..].contains(&second_track);
+        assert_eq!(given, !private);
+    }
+}

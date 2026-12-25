@@ -197,6 +197,7 @@ impl Current {
     fn forget_remembered(&mut self) {
         self.resumed_at = None;
         self.file_choices = None;
+        self.known = false;
     }
 }
 
