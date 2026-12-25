@@ -781,6 +781,8 @@ public sealed class FakeServer : IDisposable
     {
         lock (Rules) Rules.Insert(0, new Rule { Pattern = pattern, Status = 403, Type = "application/json", Body = Encoding.UTF8.GetBytes("{}") });
     }
+    /// <summary>The last <see cref="Refuse"/> is over.</summary>
+    public void Allow() { lock (Rules) Rules.RemoveAt(0); }
     public void Forget() { lock (Rules) Rules.Clear(); }
 
     void Serve(TcpClient client)
@@ -823,7 +825,7 @@ function Get-Item32([int]$Number) { '{0:d32}' -f $Number }
 
 # What the button of the controls at the bottom offers: the sound tracks, or the subtitles, with a mark on the one that plays.
 # The two buttons have no names; they are the last ones before the button of the chapters.
-function Get-Tracks([ValidateSet('Audio', 'Subtitles')][string]$Kind, [string]$Choose) {
+function Open-Switcher([ValidateSet('Audio', 'Subtitles')][string]$Kind) {
   [Desk]::SetForegroundWindow($MainWindow) | Out-Null
   $frame = [Desk]::FrameOf($MainWindow)
   foreach ($y in 200, 220) { [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + $y)) }
@@ -833,6 +835,47 @@ function Get-Tracks([ValidateSet('Audio', 'Subtitles')][string]$Kind, [string]$C
   Press $row[$Kind -eq 'Audio' ? -1 : -2]
   Find ($Kind -eq 'Audio' ? 'OUTPUT DEVICE' : 'Add subtitle file*') '' | Out-Null
   Start-Sleep -Milliseconds 500
+}
+function Get-SecondSubtitles([string]$Choose) { # the list below the first one
+  Open-Switcher 'Subtitles'
+  $tracks = @(Find-All '' 'Button' | Where-Object { $_.Current.Name -match "^($([char]0x2713)\s+)?(eng|fra|und|Track \d+)\b|EXT$|^Off$" })
+  $at = [array]::LastIndexOf(@($tracks | ForEach-Object { $_.Current.Name }), 'Off')
+  Assert ($at -gt 0) 'There is no list of the second subtitles.'
+  $tracks = @($tracks | Select-Object -Skip ($at + 1))
+  if ($Choose) { Press ($tracks | Where-Object { $_.Current.Name -like "*$Choose*" } | Select-Object -First 1); Start-Sleep -Seconds 1; return }
+  Send-Key 'Esc'; Start-Sleep -Milliseconds 500
+  @($tracks | ForEach-Object { $_.Current.Name }) -join ' / '
+}
+function Get-SubtitleDelay([string]$Set) { # in ms, as the field says it
+  Open-Switcher 'Subtitles'
+  $field = Wait-For 'the field for the delay' { Find-All '' 'Edit' | Where-Object { $_.Current.AutomationId -eq 'SubDelayBox' } | Select-Object -First 1 } 5
+  $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+  if ($Set) { $field.SetFocus(); Start-Sleep -Milliseconds 300; $value.SetValue($Set); Send-Key 'Enter'; Start-Sleep -Milliseconds 700 }
+  $now = $value.Current.Value
+  Send-Key 'Esc'; Start-Sleep -Milliseconds 500
+  $now
+}
+function Set-Loop { # from here for some seconds; returns its end
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  Send-Key 'L'; Start-Sleep -Seconds 3; Send-Key 'L'
+  $said = Find 'A*B loop: *:* * *:*' 'Text' $MainWindow -Seconds 4
+  Write-Line "  '$($said.Current.Name)'"
+  Get-Seconds ([regex]::Matches($said.Current.Name, '\d+:\d\d')[1].Value)
+}
+function Test-Loop([int]$End) { # whether it still plays the same seconds over
+  Start-Sleep -Seconds 9
+  $time = Get-PlayingTime
+  Write-Line "  the loop ends at $End s, nine seconds later it is at $time s"
+  $time -le $End + 1
+}
+function Read-Messages([double]$Seconds) { # every one that is shown meanwhile
+  $seen = [ordered]@{}; $watch = [Diagnostics.Stopwatch]::StartNew()
+  while ($watch.Elapsed.TotalSeconds -lt $Seconds) { foreach ($text in Find-All '' 'Text' $MainWindow) { try { $seen[$text.Current.Name] = $true } catch { } } }
+  @($seen.Keys | Where-Object { $_ -match 'loop|play this file|Subtitle delay' })
+}
+
+function Get-Tracks([ValidateSet('Audio', 'Subtitles')][string]$Kind, [string]$Choose) {
+  Open-Switcher $Kind
   $mark = [char]0x2713
   $tracks = @(Find-All '' 'Button' | Where-Object { $_.Current.Name -match "^($mark\s+)?(eng|fra|und|Track \d+)\b|EXT$|^Off$" })
   if ($Kind -eq 'Subtitles') { # the list of the second subtitles has the same rows
@@ -903,6 +946,8 @@ function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
             Container = 'mkv'; SupportsDirectPlay = $true; IsRemote = $false; RunTimeTicks = 6000000000L; Size = (Get-Item (Get-FilmPath $script:Films[0])).Length; Name = 'Harbour Bell'
             MediaStreams = @(@{ Type = 'Video'; Index = 0; Height = 720; Codec = 'h264' }, @{ Type = 'Audio'; Index = 1; Codec = 'aac'; IsExternal = $false }) }) }))
     $server.Bytes("^GET /Videos/$(& $id 110)/stream", 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $script:Films[0])))
+    $server.Json("^GET /Items\?ids=$(& $id 110)&", (& $page @(@{ Id = (& $id 110); Name = 'Harbour Bell'; Type = 'Movie'; MediaType = 'Video'; ParentId = (& $id 1); RunTimeTicks = 6000000000L
+            MediaSources = @(@{ Id = (& $id 110); Protocol = 'File'; Type = 'Default'; Container = 'mkv'; SupportsDirectPlay = $true; IsRemote = $false }) })))
     $server.Json("^GET /UserItems/$(& $id 110)/UserData", (& $json @{ ItemId = (& $id 110); PlaybackPositionTicks = 1200000000L; PlayCount = 1; Played = $false }))
     $server.Bytes("^GET /Items/$(& $id 110)/Images/", 'image/jpeg', [IO.File]::ReadAllBytes((Join-Path $Media 'poster-2.jpg')))
   }
@@ -6284,6 +6329,214 @@ Scenario 'tracks-after-restart' {
     Assert ($fourth -match "sound '$mark\s+eng" -and $fourth -match "subtitles '$mark\s+eng") 'The fourth episode has not the tracks of History.'
     Assert ($fifth -eq $chosen) 'The fifth episode has not the tracks that were chosen by hand.'
   }
+}
+
+# The delay of the subtitles and the A-B loop belong to one film (#1641).
+Scenario 'film-choices' {
+  if (-not $StandIn) { Skip 'the delay and the A-B loop of a film' $NoStandIn; return }
+  $folder = New-Item -ItemType Directory -Force (Join-Path $Media 'Two films')
+  foreach ($name in 'First film', 'Second film') { Copy-Item (Get-FilmPath $Films[0]) (Join-Path $folder "$name.mkv") -Force }
+  $begin = {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @((Join-Path $folder 'First film.mkv')) 'First film'
+  }
+  $cleared = 'A*B loop cleared'
+  Step 'the delay of the subtitles ends with its film' {
+    & $begin
+    Write-Line "  the first film: $(Get-SubtitleDelay '700') ms"
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Second film*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    $delay = Get-SubtitleDelay
+    Write-Line "  the second film: $delay ms"
+    Assert ($delay -match '^\+?0$') "The second film has a delay of $delay ms."
+  }
+  Step 'the A-B loop ends with its film' {
+    & $begin
+    $end = Set-Loop
+    Assert (Test-Loop $end) 'The first film does not loop.'
+    Send-Key 'PageDown'
+    Find 'Second film*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 4
+    Assert (-not (Test-Loop $end)) 'The second film loops.'
+  }
+  Step 'a film that comes back from under a song has both' {
+    & $begin
+    Get-SubtitleDelay '700' | Out-Null
+    $end = Set-Loop
+    Open-HomePage
+    $music = Open-Other 'Music'
+    (Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Press (Find 'Play Slow Water' 'Button' $music)
+    Start-Sleep -Seconds 3
+    Close-Window $music
+    Open-HomePage
+    $back = Find-Id 'ParkedButton' $MainWindow
+    Write-Line "  '$($back.Current.Name)'"
+    Press $back
+    Find 'First film*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    $delay = Get-SubtitleDelay
+    Write-Line "  the film again: $delay ms"
+    Save-Picture 'the film from under a song' $MainWindow
+    Send-Key 'Space'; Start-Sleep -Milliseconds 700
+    $one = Get-PlayingTime; Start-Sleep -Seconds 2; $two = Get-PlayingTime
+    if ($one -eq $two) { Send-Key 'Space' }
+    Assert ($delay -match '700') "Its delay is $delay ms."
+    Assert (Test-Loop $end) 'It does not loop.'
+  }
+  Step 'a file that cannot be played after a loop is named as that' {
+    & $begin
+    Set-Loop | Out-Null
+    $broken = Join-Path $Media 'Broken.mkv'
+    'This is no film.' * 400 | Set-Content $broken
+    $start = [Diagnostics.ProcessStartInfo]::new($App); $start.ArgumentList.Add($broken); $start.UseShellExecute = $false
+    [Diagnostics.Process]::Start($start) | Out-Null
+    $said = Read-Messages 8
+    Write-Line "  it says '$($said -join ' / ')'"
+    Assert ($said -like "Couldn*t play this file") 'It does not say that the file cannot be played.'
+    Assert (-not ($said -like $cleared)) 'It says that the loop was cleared.'
+  }
+  Step 'closing a film with a loop says nothing of the loop' {
+    & $begin
+    Set-Loop | Out-Null
+    Start-Sleep -Seconds 5 # its message goes
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'X'
+    $said = Read-Messages 3
+    Write-Line "  it says '$($said -join ' / ')'"
+    Assert (-not $said) 'It says something of the loop.'
+  }
+}
+
+# A Jellyfin film of a queue that came back waits through a private session (#1641).
+Scenario 'jellyfin-film-waits' {
+  if (-not $StandIn) { Skip 'a Jellyfin film that waits through a private session' $NoStandIn; return }
+  $waits = 'You stopped in a Jellyfin title'
+  foreach ($gone in $false, $true) {
+    $server = New-JellyfinServer -Playable
+    try {
+      Step "a film with a delay and a loop has them after a private session$($gone ? ', when the server gives it at the second attempt' : '')" {
+        New-Profile
+        Start-Player
+        Set-Size $MainWindow 1280 800
+        $window = Open-JellyfinSignedIn $server
+        Open-Row 'Harbour Bell' $window
+        Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
+        Start-Sleep -Seconds 4
+        Stop-Player
+        Start-Player
+        Set-Size $MainWindow 1280 800
+        Find $waits 'Text' $MainWindow | Out-Null
+        $window = Open-JellyfinSignedIn $server
+        Close-Window $window
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Wait-Gone $waits 'Text' 15
+        Start-Sleep -Seconds 2
+        Send-Key 'Space'; Start-Sleep -Seconds 2
+        Get-SubtitleDelay '700' | Out-Null
+        $end = Set-Loop
+        Switch-Private -Playing
+        Start-Sleep -Seconds 2
+        Save-Picture 'the film in a private session' $MainWindow
+        $file = "^GET /(Items\?ids=$(Get-Item32 110)|Items/$(Get-Item32 110)/PlaybackInfo|Videos/$(Get-Item32 110)/)"
+        if ($gone) { $server.Refuse($file) }
+        if (Test-Shown 'Pick up where you left off*' 'Text' $MainWindow) { Switch-Private } else { Switch-Private -Playing }
+        Start-Sleep -Seconds 4
+        Save-Picture "after the session$($gone ? ', refused' : '')" $MainWindow
+        if ($gone) {
+          Find $waits 'Text' $MainWindow | Out-Null
+          Write-Line "  it waits: '$((Find-Id 'WaitingReason' $MainWindow).Current.Name)'"
+          $server.Allow()
+          Press (Find 'Retry' 'Button' $MainWindow)
+        }
+        Wait-Gone $waits 'Text' 15
+        Start-Sleep -Seconds 3
+        $delay = Get-SubtitleDelay
+        Write-Line "  the film after it: $delay ms"
+        Save-Picture "the film again$($gone ? ', at the second attempt' : '')" $MainWindow
+        $one = Get-PlayingTime; Start-Sleep -Seconds 2; $two = Get-PlayingTime
+        if ($one -eq $two) { [Desk]::SetForegroundWindow($MainWindow) | Out-Null; Send-Key 'Space' }
+        $loops = Test-Loop $end
+        Start-Sleep -Seconds 3
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Send-Key 'X'
+        $said = Read-Messages 3
+        Write-Line "  when it is closed it says '$($said -join ' / ')'"
+        Assert ($delay -match '700') "Its delay is $delay ms."
+        Assert $loops 'It does not loop.'
+        Assert (-not ($said -match 'loop')) 'It says something of the loop when it is closed.'
+      }
+      Write-Calls $server
+    } finally { Stop-Player; $server.Dispose() }
+  }
+}
+
+Scenario 'second-subtitles' {
+  if (-not $StandIn) { Skip 'the second subtitles of the next episode' $NoStandIn; return }
+  Step 'the second subtitles go on in an episode that History knows' {
+    New-Profile
+    $folder = New-Item -ItemType Directory -Force (Join-Path $Media 'Second')
+    foreach ($number in 1, 2) { Copy-Item (Get-FilmPath $Films[0]) (Join-Path $folder "Marsh S01E0$number.mkv") -Force }
+    $file = Join-Path $Profiles 'history.json'
+    $history = Get-Content $file -Raw | ConvertFrom-Json -AsHashtable
+    $history[(Join-Path $folder 'Marsh S01E02.mkv')] = [ordered]@{ Position = 30; Duration = 600; Finished = $false; LastOpenedUtc = [DateTime]::UtcNow.AddDays(-2).ToString('o'); Title = 'Marsh S01E02'
+      AudioId = 1; SubtitleId = 1; Bookmarks = @(); UserChapters = @() }
+    $history | ConvertTo-Json -Depth 6 | Set-Content $file
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @((Join-Path $folder 'Marsh S01E01.mkv')) 'Marsh S01E01'
+    Get-SecondSubtitles 'fra'
+    $first = Get-SecondSubtitles
+    Write-Line "  the first episode: '$(Get-Tracks 'Subtitles')', and below '$first'"
+    Assert ($first -match "$([char]0x2713)\s+fra") 'They were not chosen.'
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Marsh S01E02*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    $second = Get-SecondSubtitles
+    Write-Line "  the second episode: '$(Get-Tracks 'Subtitles')', and below '$second'"
+    Assert ($second -eq $first) 'The second episode has other second subtitles.'
+  }
+}
+
+# What the panel of Windows says of a queue that has stopped (#1646).
+Scenario 'stopped-queue-panel' {
+  if (-not $StandIn) { Skip 'the panel of Windows and a queue that has stopped' $NoStandIn; return }
+  Start-PanelReader
+  try {
+    foreach ($private in $false, $true) {
+      $server = New-JellyfinServer -Refusing
+      try {
+        Step ($private ? 'the panel is not there for a private queue that has stopped' : 'the panel names the entry where the queue stands, and its Play starts it') {
+          Stop-AlbumQueue $server -Private:$private
+          Start-Sleep -Seconds 1
+          $said = Read-Panel
+          Write-Line "  the panel: $(Get-PanelText $said)"
+          if (-not $private) {
+            Assert ($said.Title -match 'Evening Tide$') 'It does not name the entry.'
+            Assert (Read-Panel 'play').Taken 'Play was not taken.'
+            Assert-Named 'Evening Tide' 'its Play'
+            Assert ($script:Read.Status -eq 'Playing') 'It does not play.'
+            return
+          }
+          Switch-PrivateTo $false
+          Start-Sleep -Seconds 1
+          $after = Read-Panel
+          Write-Line "  after the session: $(Get-PanelText $after)"
+          Start-Stopped
+          Wait-For 'the song' { (Find-Id 'TitleText' $MainWindow).Current.Name -match 'Evening Tide' } 15 | Out-Null
+          Start-Sleep -Seconds 2
+          Assert-Unnamed 'Play on the bar' 2
+          Assert ($said.Error -like 'no session*') 'The panel is there in the session.'
+          Assert ($after.Error -like 'no session*') 'The panel is there after the session.'
+        }
+      } finally { Stop-Player; $server.Dispose() }
+    }
+  } finally { if (-not $Panel.HasExited) { $Panel.Kill() } }
 }
 
 Scenario 'jellyfin-song-private' {
