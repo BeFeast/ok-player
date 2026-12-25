@@ -404,3 +404,28 @@ fn the_shared_settings_are_read_and_edited_in_place() {
     std::fs::write(&file, "broken").unwrap();
     assert!(edit(json!({"enabled":false})).is_some());
 }
+
+#[test]
+fn settings_that_are_damaged_at_the_start_are_copied_and_can_be_edited() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("settings.json");
+    std::fs::write(&file, "{ half").unwrap();
+    let path = CString::new(file.to_str().unwrap()).unwrap();
+    let settings = || json_of(unsafe { okp_remote_settings(path.as_ptr()) });
+    assert_eq!(settings(), json!({"enabled":false,"name":null}));
+    let edit = json!({"enabled":true});
+    let refused = unsafe {
+        take(okp_remote_edit_settings(
+            path.as_ptr(),
+            text(&edit).as_ptr(),
+        ))
+    };
+    assert_eq!(refused, None);
+    assert_eq!(settings(), json!({"enabled":true,"name":null}));
+    let copy = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|found| *found != file)
+        .expect("a copy");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "{ half");
+}

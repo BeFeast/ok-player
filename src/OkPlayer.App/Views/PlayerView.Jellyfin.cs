@@ -1,8 +1,10 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using OkPlayer.App.Services;
+using OkPlayer.Core;
 using OkPlayer.Core.Ffi;
 using OkPlayer.Core.Jellyfin;
 using OkPlayer.Mpv;
@@ -44,10 +46,16 @@ public sealed partial class PlayerView
 
     private JellyfinService Jellyfin => _jellyfin ??= new JellyfinService(
         () => new CoreJellyfinTransport(),
-        new JellyfinSessionFile(AppFolder(Environment.SpecialFolder.LocalApplicationData)),
+        NewJellyfinSessionFile(),
         () => _history.Private, Log.Step,
         new JellyfinHistoryPlace( // next to history.json
-            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays));
+            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
+    {
+        PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
+    };
+
+    private static JellyfinSessionFile NewJellyfinSessionFile() =>
+        new(AppFolder(Environment.SpecialFolder.LocalApplicationData));
 
     private static string AppFolder(Environment.SpecialFolder folder) =>
         Path.Combine(Environment.GetFolderPath(folder), "OkPlayer");
@@ -56,8 +64,18 @@ public sealed partial class PlayerView
     {
         if (_jellyfinWindow is null)
         {
-            var window = new JellyfinWindow(Jellyfin, EngineOpensJellyfin);
-            window.PlayRequested += PlayJellyfin;
+            var window = new JellyfinWindow(Jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
+            window.Choosing += () =>
+            {
+                _queueReturn.Choosing();
+                (_jellyfinChoice, _jellyfinSwitches) = (Choose(), _queueResume.PrivateSwitches); // the latest choice wins
+            };
+            window.PlayRequested += playback =>
+            {
+                if (JellyfinChoiceHolds)
+                    PlayJellyfin(playback);
+            };
+            window.MusicRequested += PlayJellyfinMusic;
             window.Closed += (_, _) => _jellyfinWindow = null;
             _jellyfinWindow = window;
         }
@@ -65,6 +83,32 @@ public sealed partial class PlayerView
     }
 
     private readonly JellyfinQueue _jellyfinQueue;
+
+    private int _jellyfinChoice;   // the number of what was last chosen in the window
+    private int _jellyfinSwitches; // of the private session by then
+
+    /// <summary>What was chosen in the window has not been overtaken by something opened since.</summary>
+    private bool JellyfinChoiceHolds => !_viewUnloaded && _jellyfinChoice == _opens.Choice;
+
+    /// <summary>Play the songs in the order of the server, in the music queue. A film waits with its own.</summary>
+    private void PlayJellyfinMusic(JellyfinMusic music)
+    {
+        if (!JellyfinChoiceHolds)
+            return;
+        _jellyfinQueue.Remember(music); // before the queue shows them
+        string first = music.First.Stream;
+        OpenMedia(first, lane: MediaLane.Music);
+        if (_currentPath != first)
+            return; // it did not open, and the viewer has been told
+        Vm.ApplyNfoTitle(music.First.Title);
+        _shuffle = false; // an album has an order
+        _playlist = music.ToPlaylist();
+        _playlist.Repeat = _repeat;
+        _queueResume.QueueOpened(_history.Private);
+        OpenedSince(_jellyfinSwitches);
+        RebuildUpNext();
+        Vm.Play();
+    }
 
     private void PlayJellyfin(JellyfinPlayback playback) => PlayJellyfin(playback, keepPage: false);
 
@@ -80,6 +124,7 @@ public sealed partial class PlayerView
         Vm.ApplyNfoTitle(playback.Title);
         if (playback.Start > 0 && App.Settings.Current.ResumePlayback)
             _resume.Exact = playback.Start; // the core has decided: no second opinion near the start or the end
+        _queueResume.OpenedFilm(playback.Stream);
         _jellyfin?.Watch(playback);
         Vm.Play(); // a pause, also the one at the end of the title before, carries over into the next one
     }
@@ -90,9 +135,17 @@ public sealed partial class PlayerView
     {
         if (_jellyfinQueue.Opening == location)
             return; // on its way
+        if (_queueReturn.Knows(location))
+        {
+            if (!keepPage)
+                Choose();
+            _queueReturn.Open(location, keepPage, automatic: _queueMovesOn);
+            return;
+        }
         string title = UpNext.TitleOf(location);
         int chosen = keepPage ? _opens.Choice : Choose(), open = _openGeneration;
-        ShowToast($"Opening \u201C{title}\u201D\u2026");
+        if (_jellyfin?.OpensAgain(location) != true) // else there is nothing to wait for
+            ShowToast($"Opening \u201C{title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.ReopenAsync(location, () => _playlist);
         if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
             return; // something else was opened meanwhile
@@ -106,11 +159,12 @@ public sealed partial class PlayerView
     /// the server has answered.</summary>
     private async Task OpenJellyfinFilmAsync(JellyfinVideo film)
     {
-        int chosen = Choose(), open = _openGeneration;
+        _queueReturn.Choosing(); // else the queue of the last session would come over it
+        int chosen = Choose(); // the next song of what plays is no later choice
         ShowToast($"Opening \u201C{film.Title}\u201D\u2026");
         var (playback, problem) = await _jellyfinQueue.OpenAsync(
             film, versions => JellyfinVersionDialog.PickAsync(film.Title, versions, XamlRoot, ActualTheme));
-        if (_viewUnloaded || chosen != _opens.Choice || open != _openGeneration)
+        if (_viewUnloaded || chosen != _opens.Choice)
             return; // something else was opened meanwhile
         if (playback is not null)
             PlayJellyfin(playback);
@@ -125,6 +179,7 @@ public sealed partial class PlayerView
         _ = Jellyfin.ClearViewingAsync().ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);
+        _jellyfinShelf?.Clear();
     }
 
     /// <summary>Something for the account to do that nobody waits for. It keeps its own notice for the window.</summary>
@@ -148,6 +203,7 @@ public sealed partial class PlayerView
 
     private void CloseJellyfin()
     {
+        CloseJellyfinShelf();
         _jellyfinWindow?.Close();
         _jellyfin?.Shutdown(JellyfinCloseLimit);
         _jellyfin = null;

@@ -37,6 +37,13 @@ public sealed class JellyfinPosters : IDisposable
         return null;
     }
 
+    /// <summary>Those that did not come may be asked for again.</summary>
+    public void Retry()
+    {
+        if (!_running)
+            _asked.IntersectWith(_kept.Keys);
+    }
+
     public void Dispose()
     {
         _service.Changed -= Clear;

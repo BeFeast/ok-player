@@ -254,6 +254,25 @@ public sealed class JellyfinBrowserTests : IDisposable
     }
 
     [Fact]
+    public async Task Without_an_engine_nobody_is_told_to_install_the_player_again()
+    {
+        await SignInAsync();
+        bool engineFailed = true;
+        string Why() => JellyfinBrowser.WhyNot(engineFailed);
+        using var browser = new JellyfinBrowser(_app.Service, () => false, Why);
+        var titles = new JellyfinQueue(() => _app.Service, () => false, Why);
+
+        Assert.Null(await browser.PlayAsync(Row("Fresh").Video!));
+        Assert.Equal(JellyfinBrowser.NothingPlays, browser.Notice);
+        Assert.Equal(JellyfinBrowser.NothingPlays, (await titles.OpenAsync(Row("Fresh").Video!, _ => Task.FromResult<JellyfinVersion?>(null))).Problem);
+        Assert.DoesNotContain("einstall", browser.Notice);
+
+        engineFailed = false; // the engine runs, but it lacks the part for Jellyfin
+        Assert.Null(await browser.PlayAsync(Row("Fresh").Video!));
+        Assert.Equal(JellyfinBrowser.PlaybackUnavailable, browser.Notice);
+    }
+
+    [Fact]
     public async Task A_player_that_cannot_open_the_stream_asks_for_none()
     {
         _canPlay = false;

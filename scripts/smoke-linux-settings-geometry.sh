@@ -46,7 +46,7 @@ if [[ "${1:-}" == "--inner" ]]; then
     kill "$wm_pid" 2>/dev/null || true
   }
   trap cleanup EXIT
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 600); do
     xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break
     sleep 0.05
   done

@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::queue_resume::{contains_credential_marker, fully_decoded, sensitive_query_key};
+use crate::viewer_file::{self, Found};
 
 pub const SAVED_VIDEO_INDEX_VERSION: u32 = 1;
 pub const SAVE_STAGING_MANIFEST_VERSION: u32 = 1;
@@ -738,17 +739,24 @@ impl SavedVideoIndex {
 pub struct SavedVideoStore {
     path: PathBuf,
     index: SavedVideoIndex,
+    /// Saved videos that could not be written down yet. They join the next write.
+    pending: BTreeMap<String, serde_json::Value>,
 }
 
 impl SavedVideoStore {
-    /// Open an existing index if present without creating any directories or files.
+    /// Open an existing index if present without creating any directories or files. One that cannot
+    /// be read or understood gives an empty list and stays where it is.
     #[must_use]
     pub fn open_path(path: PathBuf) -> Self {
-        let index = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| SavedVideoIndex::load(&raw))
-            .unwrap_or_default();
-        Self { path, index }
+        let index = match read_saved_videos(&path) {
+            Ok(Found::Known((index, _))) => index,
+            _ => SavedVideoIndex::default(),
+        };
+        Self {
+            path,
+            index,
+            pending: BTreeMap::new(),
+        }
     }
 
     #[must_use]
@@ -758,7 +766,8 @@ impl SavedVideoStore {
 
     /// Persist a completed URL-to-path mapping when neither edge of the job was
     /// private. Returns `Ok(true)` when persisted, `Ok(false)` when suppressed
-    /// by Private Session, and rolls back the in-memory index on write failure.
+    /// by Private Session, and leaves the in-memory index as it was on write failure. The mapping
+    /// is then written with the next one.
     pub fn record_completed(
         &mut self,
         saved: &SavedVideo,
@@ -769,23 +778,48 @@ impl SavedVideoStore {
         if !should_persist_saved_mapping(private_at_start, private_at_completion) {
             return Ok(false);
         }
-        let previous = self.index.clone();
-        self.index.record(saved, saved_at_unix);
-        if let Err(error) = self.save() {
-            self.index = previous;
-            return Err(error);
+        let record = serde_json::to_value(SavedVideoRecord {
+            path: saved.path.clone(),
+            saved_at_unix,
+        })
+        .map_err(io::Error::other)?;
+        self.pending.insert(saved.original_url.clone(), record);
+
+        // The file as it is now: another player may have added to it, and it may be readable
+        // again. What this player does not know in it stays.
+        let mut document = match read_saved_videos(&self.path)? {
+            Found::Known((_, document)) => document,
+            Found::Newer => return Err(viewer_file::written_by_a_newer_player()),
+            found @ (Found::Missing | Found::Damaged) => {
+                if matches!(found, Found::Damaged) {
+                    viewer_file::keep_copy(&self.path)?;
+                }
+                serde_json::to_value(&self.index).map_err(io::Error::other)?
+            }
+        };
+        for (url, record) in &self.pending {
+            let there = &mut document["videos"][url.as_str()];
+            // Another player may have saved the same video after an earlier one of these.
+            if *url == saved.original_url
+                || there["saved_at_unix"].as_i64() <= record["saved_at_unix"].as_i64()
+            {
+                *there = record.clone();
+            }
         }
+        self.write(&document)?;
+        self.index = known_saved_videos(&document);
+        self.pending.clear();
         Ok(true)
     }
 
-    fn save(&self) -> io::Result<()> {
+    fn write(&self, document: &serde_json::Value) -> io::Result<()> {
         let parent = self
             .path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let json = serde_json::to_vec_pretty(&self.index).map_err(io::Error::other)?;
+        let json = serde_json::to_vec_pretty(document).map_err(io::Error::other)?;
         let mut temp = tempfile::Builder::new()
             .prefix(".saved-videos-")
             .suffix(".tmp")
@@ -796,6 +830,33 @@ impl SavedVideoStore {
         temp.persist(&self.path).map_err(|err| err.error)?;
         Ok(())
     }
+}
+
+/// The list at `path`: the videos this player knows, and all of the document.
+fn read_saved_videos(path: &Path) -> io::Result<Found<(SavedVideoIndex, serde_json::Value)>> {
+    viewer_file::read(path, |bytes| {
+        let Ok(document) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return Found::Damaged;
+        };
+        match document["version"].as_u64() {
+            Some(version) if version > SAVED_VIDEO_INDEX_VERSION.into() => Found::Newer,
+            Some(1..) if document["videos"].is_object() || document["videos"].is_null() => {
+                Found::Known((known_saved_videos(&document), document))
+            }
+            _ => Found::Damaged,
+        }
+    })
+}
+
+/// The videos of a list, without a record that makes no sense here.
+fn known_saved_videos(document: &serde_json::Value) -> SavedVideoIndex {
+    let mut index = SavedVideoIndex::default();
+    for (url, record) in document["videos"].as_object().into_iter().flatten() {
+        if let Ok(record) = serde_json::from_value(record.clone()) {
+            index.videos.insert(url.clone(), record);
+        }
+    }
+    index
 }
 
 /// Kind of Save-owned staging artifact tracked for post-crash recovery.
@@ -1674,6 +1735,97 @@ mod tests {
         let mut failing = SavedVideoStore::open_path(blocked.join("saved-videos.json"));
         assert!(failing.record_completed(&saved, 1, false, false).is_err());
         assert_eq!(failing.saved_path(url), None);
+    }
+
+    fn a_saved_video(name: &str) -> SavedVideo {
+        SavedVideo {
+            original_url: format!("https://example.test/{name}"),
+            path: PathBuf::from(format!("/videos/{name}.mkv")),
+            bytes: 128,
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_of_saved_videos_is_copied_before_it_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("saved-videos.json");
+        fs::write(&path, "{ half").unwrap();
+        let mut store = SavedVideoStore::open_path(path.clone());
+        let saved = a_saved_video("new");
+        let files = || fs::read_dir(root.path()).unwrap().count();
+
+        assert!(!store.record_completed(&saved, 1, true, true).unwrap());
+        assert_eq!(files(), 1, "a private session leaves nothing");
+        assert!(store.record_completed(&saved, 1, false, false).unwrap());
+
+        assert_eq!(files(), 2);
+        let copy = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|file| *file != path)
+            .unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "{ half");
+        let reopened = SavedVideoStore::open_path(path);
+        assert!(reopened.saved_path(&saved.original_url).is_some());
+    }
+
+    #[test]
+    fn videos_saved_while_the_list_cannot_be_read_join_it_later() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("saved-videos.json");
+        fs::create_dir(&path).unwrap(); // no user can read a folder as a file
+        let mut store = SavedVideoStore::open_path(path.clone());
+        let (first, second) = (a_saved_video("first"), a_saved_video("second"));
+        let again = a_saved_video("again");
+        assert!(store.record_completed(&first, 1, false, false).is_err());
+        assert!(store.record_completed(&again, 1, false, false).is_err());
+        assert!(path.is_dir());
+
+        fs::remove_dir(&path).unwrap();
+        let old = serde_json::json!({
+            "version": 1,
+            "later": true,
+            "videos": {
+                "https://example.test/old":
+                    { "path": "/videos/old.mkv", "saved_at_unix": 7, "size": 5 },
+                "https://example.test/odd": { "disc": 2 },
+                // Saved by another player since.
+                "https://example.test/again":
+                    { "path": "/elsewhere/again.mkv", "saved_at_unix": 9 },
+            },
+        });
+        fs::write(&path, old.to_string()).unwrap();
+        assert!(store.record_completed(&second, 2, false, false).unwrap());
+
+        let list: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut expected = old;
+        expected["videos"][&first.original_url] =
+            serde_json::json!({ "path": first.path, "saved_at_unix": 1 });
+        expected["videos"][&second.original_url] =
+            serde_json::json!({ "path": second.path, "saved_at_unix": 2 });
+        assert_eq!(list, expected);
+        assert!(store.saved_path("https://example.test/old").is_some());
+        assert!(store.saved_path(&first.original_url).is_some());
+
+        // The video saved now counts, whatever the clock said before.
+        assert!(store.record_completed(&again, 3, false, false).unwrap());
+        assert_eq!(
+            store.saved_path(&again.original_url),
+            Some(again.path.as_path())
+        );
+    }
+
+    #[test]
+    fn a_list_of_saved_videos_of_a_newer_player_stays_as_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("saved-videos.json");
+        let newer = r#"{"version":2,"videos":{},"discs":[1]}"#;
+        fs::write(&path, newer).unwrap();
+        let mut store = SavedVideoStore::open_path(path.clone());
+        let saved = a_saved_video("new");
+        assert!(store.record_completed(&saved, 1, false, false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

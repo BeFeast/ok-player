@@ -1,6 +1,6 @@
 import AppKit
 
-final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
+final class SettingsWindow: NSWindow, NSSearchFieldDelegate, NSWindowDelegate {
     let searchField = NSSearchField()
     let themeControl = SettingsThemePicker(namedThemes: Riviera.enabled)
     let privateSessionSwitch = NSSwitch()
@@ -36,7 +36,15 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     private(set) var screenshotSettings: ScreenshotSettingsView = .default
     private var pictureSettings: VideoSettingsView?
     private var advancedSettings: AdvancedSettingsView?
+    /// The mpv.conf editor. With an unsaved edit it lives on behind the search results.
     private(set) var advancedPane: AdvancedSettingsPane?
+    var hasUnsavedEdit: Bool { advancedPane?.hasUnsavedEdit == true }
+    /// The question about an unsaved edit, while it is open.
+    private(set) var unsavedAlert: NSAlert?
+    /// What the viewer asked for last and gets after the question.
+    private var leaving: (() -> Void)?
+    /// A test can answer the question in place of the sheet.
+    var answerUnsaved: ((NSAlert, @escaping (NSApplication.ModalResponse) -> Void) -> Void)?
     private(set) var picturePane: PictureSettingsPane?
     private(set) var videoPane: VideoSettingsPane?
     private(set) var integrationStatus: IntegrationStatusView = .empty
@@ -117,6 +125,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         backgroundColor = SettingsStyle.canvas
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
+        delegate = self
         build(sections: state.sections, about: state.about)
         navigate(to: .appearance)
     }
@@ -126,6 +135,53 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
     override func close() {
         shortcutsPane?.cancelRecording()
         super.close()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard hasUnsavedEdit else { return true }
+        leaveEditor { [weak self] in self?.close() }
+        return false
+    }
+
+    /// Do what would lose an unsaved mpv.conf edit, after the viewer decided about the
+    /// edit. Cancel, or a configuration that is refused, keeps the edit and does nothing.
+    func leaveEditor(_ leave: @escaping () -> Void) {
+        guard hasUnsavedEdit else { leave(); return }
+        // The click on another page has already lit its button.
+        showSelection()
+        // Quit works while the question of another page is open.
+        leaving = leave
+        guard unsavedAlert == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Save changes to mpv.conf?"
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Don't Save").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        unsavedAlert = alert
+        if let answerUnsaved {
+            answerUnsaved(alert) { [weak self] response in self?.finishLeaving(response) }
+        } else {
+            alert.beginSheetModal(for: self) { [weak self] response in self?.finishLeaving(response) }
+        }
+    }
+
+    private func finishLeaving(_ response: NSApplication.ModalResponse) {
+        let leave = leaving
+        leaving = nil
+        unsavedAlert = nil
+        switch response {
+        case .alertFirstButtonReturn:
+            guard advancedPane?.save() == true else {
+                // The editor says what is wrong. The search may cover it.
+                if advancedPane?.window == nil { turn(to: .advanced) }
+                return
+            }
+        case .alertSecondButtonReturn:
+            advancedPane?.discardEdit()
+        default:
+            return
+        }
+        leave?()
     }
 
     override func resignKey() {
@@ -240,7 +296,7 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         subtitlesPane = nil
         audioPane = nil
         shortcutsPane = nil
-        advancedPane = nil
+        if !hasUnsavedEdit { advancedPane = nil }
         picturePane = nil
         videoPane = nil
         integrationPane = nil
@@ -275,16 +331,29 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
 
     @objc private func openPage(_ sender: SettingsRailButton) {
         let label = sender.page == .integration ? sender.title : ""
-        navigate(to: sender.page)
-        let card: NSView? = label.hasPrefix("Jellyfin · ") ? jellyfinPane
-            : label.hasPrefix("Remote control · ") ? remotePane : nil
-        if let card {
-            contentView?.layoutSubtreeIfNeeded()
-            sectionsButton.reveal(card)
+        navigate(to: sender.page) { [weak self] in
+            guard let self else { return }
+            let card: NSView? = label.hasPrefix("Jellyfin · ") ? jellyfinPane
+                : label.hasPrefix("Remote control · ") ? remotePane : nil
+            if let card {
+                contentView?.layoutSubtreeIfNeeded()
+                sectionsButton.reveal(card)
+            }
         }
     }
 
-    func navigate(to page: SettingsPage) {
+    func navigate(to page: SettingsPage) { navigate(to: page) {} }
+
+    /// Advanced shows the editor with its edit again; any other page takes its place.
+    private func navigate(to page: SettingsPage, then shown: @escaping () -> Void) {
+        let leave: () -> Void = { [weak self] in
+            self?.turn(to: page)
+            shown()
+        }
+        if page == .advanced { leave() } else { leaveEditor(leave) }
+    }
+
+    private func turn(to page: SettingsPage) {
         selectedPage = page
         if searchField.currentEditor() != nil, !searchField.stringValue.isEmpty {
             _ = makeFirstResponder(nil)
@@ -293,20 +362,27 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
         showPage()
     }
 
-    private func showPage() {
-        resultButtons = []
-        sectionsButton.show([])
+    private func showSelection() {
         for button in railButtons + [aboutButton!] {
             button.state = button.page == selectedPage ? .on : .off
             button.needsDisplay = true
         }
+        for button in resultButtons { button.state = .off }
+    }
+
+    private func showPage() {
+        resultButtons = []
+        sectionsButton.show([])
+        showSelection()
         guard let destination = destinations.first(where: { $0.id == selectedPage }) else { return }
         pageTitle.stringValue = destination.title
+        let edited = hasUnsavedEdit ? advancedPane : nil
         aboutPane = nil
         playbackPane = nil
         subtitlesPane = nil
         audioPane = nil
         shortcutsPane = nil
+        advancedPane = nil
         picturePane = nil
         videoPane = nil
         integrationPane = nil
@@ -347,9 +423,11 @@ final class SettingsWindow: NSWindow, NSSearchFieldDelegate {
             shortcutsPane = pane
             content.setRows([pane])
         } else if destination.available && selectedPage == .advanced {
-            // A newly opened editor starts at the last saved text.
-            let pane = AdvancedSettingsPane(settings: advancedSettings, problem: nil,
-                                            useLegacyPresentationForVerification: useLegacyAdvancedPresentationForVerification)
+            // An unsaved edit comes back as it was left. A newly opened editor
+            // starts at the last saved text.
+            let pane = edited
+                ?? AdvancedSettingsPane(settings: advancedSettings, problem: nil,
+                                        useLegacyPresentationForVerification: useLegacyAdvancedPresentationForVerification)
             pane.onApply = { [weak self] text in self?.onApplyMpvConfig?(text) }
             advancedPane = pane
             content.setRows([pane])

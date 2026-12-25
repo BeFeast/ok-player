@@ -1562,7 +1562,12 @@ pub(crate) fn settings_shortcut_editor_section(
 ) -> gtk::Box {
     let section = settings_section("Keyboard Shortcuts");
     let rows = Rc::new(RefCell::new(Vec::<Rc<ShortcutEditorRow>>::new()));
-    let bindings = shortcut_editor_initial_bindings(&state.borrow().settings);
+    let bindings = {
+        let mut state = state.borrow_mut();
+        state.shortcuts_shown = state.settings.raw_keybindings_config().to_owned();
+        state.shortcuts_unknown = resolved_shortcut_bindings(&state.settings).is_err();
+        shortcut_editor_initial_bindings(&state.settings)
+    };
 
     let search = gtk::Entry::new();
     search.add_css_class("okp-shortcuts-search");
@@ -1634,26 +1639,49 @@ pub(crate) fn settings_shortcut_editor_section(
     let reset_state = state;
     let reset_toast = status_toast;
     let reset_status = status;
-    reset.connect_clicked(move |_| {
-        shortcut_editor_clear_capture(&reset_rows.borrow());
-        shortcut_editor_clear_conflicts(&reset_rows.borrow());
-        for row in reset_rows.borrow().iter() {
-            *row.primary_chord.borrow_mut() = row.default_chord.clone();
-            *row.secondary_chord.borrow_mut() = None;
-            shortcut_editor_refresh_row(row);
-        }
-        save_shortcut_editor_rows(
-            &reset_rows,
-            &reset_state,
-            &reset_status,
-            &reset_toast,
-            "All shortcuts reset",
+    reset.connect_clicked(move |button| {
+        let rows = Rc::clone(&reset_rows);
+        let state = Rc::clone(&reset_state);
+        let status_toast = Rc::clone(&reset_toast);
+        let status = reset_status.clone();
+        open_question_dialog(
+            button.root().and_downcast::<gtk::Window>().as_ref(),
+            "Reset all shortcuts?",
+            Some("Every shortcut goes back to its default."),
+            &[
+                ("Cancel", gtk::ResponseType::Cancel),
+                ("Reset All", gtk::ResponseType::Accept),
+            ],
+            gtk::ResponseType::Cancel,
+            move |answer| {
+                if answer == gtk::ResponseType::Accept {
+                    reset_all_shortcuts(&rows, &state, &status, &status_toast);
+                }
+            },
         );
     });
     actions.append(&reset);
 
     section.append(&actions);
     section
+}
+
+fn reset_all_shortcuts(
+    rows: &Rc<RefCell<Vec<Rc<ShortcutEditorRow>>>>,
+    state: &Rc<RefCell<PlayerState>>,
+    status: &gtk::Label,
+    status_toast: &StatusToast,
+) {
+    shortcut_editor_clear_capture(&rows.borrow());
+    shortcut_editor_clear_conflicts(&rows.borrow());
+    for row in rows.borrow().iter() {
+        *row.primary_chord.borrow_mut() = row.default_chord.clone();
+        *row.secondary_chord.borrow_mut() = None;
+        shortcut_editor_refresh_row(row);
+    }
+    // The viewer was asked, so lines that this player does not know may go as well.
+    state.borrow_mut().shortcuts_unknown = false;
+    save_shortcut_editor_rows(rows, state, status, status_toast, "All shortcuts reset");
 }
 
 pub(crate) fn shortcut_editor_row(
@@ -1928,6 +1956,14 @@ pub(crate) fn shortcut_editor_conflict(
     shortcuts::slot_conflict(&shortcut_editor_action_chords(rows), action, slot, chord)
 }
 
+enum ShortcutsSaved {
+    Yes,
+    /// The list was made from other shortcuts than the saved ones.
+    Outdated,
+    /// The saved ones have a line that this player does not understand, so the list shows defaults.
+    Unknown,
+}
+
 pub(crate) fn save_shortcut_editor_rows(
     rows: &Rc<RefCell<Vec<Rc<ShortcutEditorRow>>>>,
     state: &Rc<RefCell<PlayerState>>,
@@ -1946,14 +1982,51 @@ pub(crate) fn save_shortcut_editor_rows(
     let text = shortcuts::config_text_from_bindings(&bindings);
     let save_result = {
         let mut state = state.borrow_mut();
-        state.settings.set_raw_keybindings_config(&text);
-        state.settings.save()
+        let PlayerState {
+            settings,
+            shortcuts_shown,
+            shortcuts_unknown,
+            ..
+        } = &mut *state;
+        settings
+            .still_has(|store| store.raw_keybindings_config(), shortcuts_shown)
+            .and_then(|shown| {
+                if *shortcuts_unknown {
+                    return Ok(ShortcutsSaved::Unknown);
+                }
+                if !shown {
+                    return Ok(ShortcutsSaved::Outdated);
+                }
+                settings.set_raw_keybindings_config(&text);
+                // They hold from here on, even when they cannot be written yet.
+                settings
+                    .raw_keybindings_config()
+                    .clone_into(shortcuts_shown);
+                settings.save()?;
+                Ok(ShortcutsSaved::Yes)
+            })
     };
-    if let Err(error) = save_result {
-        eprintln!("Failed to save keybinding remap setting: {error}");
-        status.set_text("Could not save keybindings.");
-        status_toast.show("Could not save keybindings");
-        return;
+    match save_result {
+        Ok(ShortcutsSaved::Yes) => {}
+        Ok(ShortcutsSaved::Unknown) => {
+            status.set_text(
+                "Not saved: your saved shortcuts have a line that this version does not know. \
+                 Reset All starts anew.",
+            );
+            status_toast.show("Could not save keybindings");
+            return;
+        }
+        Ok(ShortcutsSaved::Outdated) => {
+            status.set_text("Not saved: these are not your saved shortcuts. Open Settings again.");
+            status_toast.show("Open Settings again to change shortcuts");
+            return;
+        }
+        Err(error) => {
+            eprintln!("Failed to save keybinding remap setting: {error}");
+            status.set_text("Could not save keybindings.");
+            status_toast.show("Could not save keybindings");
+            return;
+        }
     }
 
     status.set_text(success_message);
@@ -2822,7 +2895,7 @@ pub(crate) fn settings_history_retention_row(
     dropdown.update_property(&[gtk::accessible::Property::Label("Keep history for")]);
     let selected = HistoryRetention::ALL
         .iter()
-        .position(|retention| *retention == state.borrow().settings.history_retention())
+        .position(|retention| *retention == state.borrow().settings.chosen_history_retention())
         .unwrap_or_default();
     dropdown.set_selected(selected as u32);
     dropdown.connect_selected_notify(move |dropdown| {
@@ -3006,6 +3079,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn reset_all_shortcuts_asks_before_it_drops_the_viewers_own() {
+        const QUESTION: &str = "Reset all shortcuts?";
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            let mut store = settings::SettingsStore::open_at(path.clone());
+            store.set_raw_keybindings_config("play-pause=K\n");
+            store.save().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: store,
+                ..PlayerState::default()
+            }));
+            let saved = || {
+                settings::SettingsStore::open_at(path.clone())
+                    .raw_keybindings_config()
+                    .to_owned()
+            };
+            let window = gtk::Window::new();
+            window.set_child(Some(&settings_shortcut_editor_section(
+                Rc::clone(&state),
+                Rc::new(StatusToast::new()),
+            )));
+            window.present();
+
+            press_button(&window, "Reset All");
+            assert_eq!(saved(), "play-pause=K\n", "reset without a question");
+            let question = open_question(QUESTION).expect("the question");
+            assert_eq!(question.transient_for().as_ref(), Some(&window));
+            press_button(&question, "Cancel");
+            assert!(open_question(QUESTION).is_none());
+            assert_eq!(saved(), "play-pause=K\n", "Cancel keeps the shortcuts");
+
+            press_button(&window, "Reset All");
+            press_button(&open_question(QUESTION).unwrap(), "Reset All");
+            assert!(open_question(QUESTION).is_none());
+            assert_eq!(saved(), "", "every shortcut is at its default");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn shortcuts_with_a_line_of_a_newer_player_are_replaced_by_reset_all_only() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            let own = "play-pause=K\nfly-to-the-moon=M\n";
+            let mut store = settings::SettingsStore::open_at(path);
+            store.set_raw_keybindings_config(own);
+            store.save().unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: store,
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let window = gtk::Window::new();
+            window.set_child(Some(&settings_shortcut_editor_section(
+                Rc::clone(&state),
+                Rc::clone(&toast),
+            )));
+            window.present();
+            let saved = || state.borrow().settings.raw_keybindings_config().to_owned();
+
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            let status = gtk::Label::new(None);
+            save_shortcut_editor_rows(&rows, &state, &status, &toast, "Shortcut saved");
+            assert_eq!(saved(), own);
+            assert!(status.text().contains("does not know"));
+
+            press_button(&window, "Reset All");
+            press_button(&open_question("Reset all shortcuts?").unwrap(), "Reset All");
+            assert_eq!(saved(), "");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn shortcuts_the_viewer_has_not_seen_are_not_replaced() {
+        crate::tests::on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.json");
+            std::fs::create_dir(&path).unwrap();
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(path.clone()),
+                ..PlayerState::default()
+            }));
+            let window = gtk::Window::new();
+            window.set_child(Some(&settings_shortcut_editor_section(
+                Rc::clone(&state),
+                Rc::new(StatusToast::new()),
+            )));
+            window.present();
+            std::fs::remove_dir(&path).unwrap();
+            let own = r#"{"version":2,"advanced":{"keybindings":"play-pause=K\n"}}"#;
+            std::fs::write(&path, own).unwrap();
+            // Read by now, and the list still shows the defaults.
+            state.borrow_mut().settings.refresh().unwrap();
+
+            press_button(&window, "Reset All");
+            press_button(&open_question("Reset all shortcuts?").unwrap(), "Reset All");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), own);
+            window.destroy();
+        });
     }
 
     #[test]

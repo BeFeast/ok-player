@@ -2,7 +2,7 @@
 //! [`SessionPlaylist`](crate::playlist::SessionPlaylist): its queue is
 //! [`for_next_start`](crate::playlist::SessionPlaylist::for_next_start).
 
-pub use okp_core::queue_handoff::{FrontQueue, ShellQueueResume};
+pub use okp_core::queue_handoff::{Answered, FrontQueue, JellyfinRows, ShellQueueResume};
 
 #[cfg(test)]
 mod tests {

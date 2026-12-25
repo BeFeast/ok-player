@@ -82,6 +82,22 @@ public sealed class QueueCaptureTests : IDisposable
     }
 
     [Fact]
+    public async Task A_title_of_another_account_is_left_out_with_the_reason_of_the_core()
+    {
+        const string Reason = "A title in the queue is from another Jellyfin account.";
+        await _app.SignInAsync();
+        string foreign = FakeJellyfin.Stream.Replace("ticket", "foreign");
+        _app.Core["captureplaylist"] = request =>
+            request.GetProperty("streams").EnumerateArray().Any(s => s.GetString() == foreign)
+                ? FakeJellyfin.Error(Reason) : Captured("Night");
+
+        var queue = await TakeAsync(new(foreign, null), new(FakeJellyfin.Stream, "Night"));
+
+        Assert.Equal("Night", Assert.Single(queue.Entries).Label);
+        Assert.Equal(new LeftOutItem("Jellyfin title", Reason), Assert.Single(queue.LeftOut));
+    }
+
+    [Fact]
     public async Task An_unsuitable_name_does_not_cost_the_entry()
     {
         var queue = await TakeAsync(

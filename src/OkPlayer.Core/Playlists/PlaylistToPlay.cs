@@ -4,7 +4,8 @@ using OkPlayer.Core.Jellyfin;
 namespace OkPlayer.Core.Playlists;
 
 /// <param name="Path">What the player opens.</param>
-public sealed record PlaylistItem(string Path, string Title);
+/// <param name="Jellyfin">The title on the server, or null when it is not from Jellyfin.</param>
+public sealed record PlaylistItem(string Path, string Title, Guid? Jellyfin = null);
 
 /// <summary>A saved playlist as a queue: what can be opened now, in the saved order.</summary>
 /// <param name="Start">The place of the first one to play.</param>
@@ -53,7 +54,7 @@ public sealed record PlaylistToPlay(
             if (!places.TryGetValue(path, out int place))
             {
                 places[path] = place = items.Count;
-                items.Add(new PlaylistItem(path, entries[i].Label));
+                items.Add(new PlaylistItem(path, entries[i].Label, (entries[i].Source as PlaylistSource.Jellyfin)?.Item));
             }
             if (i == start)
                 first = place;

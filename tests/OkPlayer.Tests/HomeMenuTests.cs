@@ -23,11 +23,12 @@ public sealed class HomeMenuTests
     }
 
     [Fact]
-    public void File_HasFourItems_InThreeGroups()
+    public void File_HasFiveItems_InThreeGroups()
         => Assert.Equal(new HomeMenuItem[]
         {
             new(HomeMenuAction.Open, "Resume"),
             new(HomeMenuAction.PlayFromStart, "Play from start"),
+            new(HomeMenuAction.PlayNext, "Play Next"),
             new(HomeMenuAction.ShowInHistory, "Show in History", BeginsGroup: true),
             new(HomeMenuAction.Remove, "Remove from history", BeginsGroup: true),
         }, Menu());
@@ -38,6 +39,7 @@ public sealed class HomeMenuTests
         {
             new(HomeMenuAction.Open, "Resume"),
             new(HomeMenuAction.PlayFromStart, "Play from start"),
+            new(HomeMenuAction.PlayNext, "Play Next"),
             new(HomeMenuAction.SaveVideo, "Save Video\u2026", BeginsGroup: true),
             new(HomeMenuAction.ShowInHistory, "Show in History"),
             new(HomeMenuAction.Remove, "Remove from history", BeginsGroup: true),

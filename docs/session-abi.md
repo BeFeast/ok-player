@@ -835,17 +835,36 @@ one JSON request at a time to `okp_queue_resume_request(handle, request)`:
 - `{"op":"ready"}` when the engine can take media, then `{"op":"take"}` for as
   long as the reply says `"reading":true`. The reply's `queue` has `items`,
   `index`, `repeat`, `autoAdvance` and `order`. The shell opens the current item
-  paused at the reply's `position`.
+  paused at the reply's `position`. With `"waits":true` that item is a Jellyfin
+  title: the shell shows the queue and loads nothing yet.
+- `{"op":"rows","queue":{...},"profile":"..."}` when an account is there. The
+  reply's `sources` go into a `prepareplaylist` request; none means that no row
+  waits for this account. `only` asks for one row, and `earlier` lists the profiles
+  the same sign-in had under another content policy. `{"op":"answered","queue":{...},"streams":[...]}` with
+  the activated streams and the queue as it is now returns `rows`, each with the
+  `row` to replace by `stream`, and `start` when the current one loads now, paused
+  at that second.
+- `{"op":"restoring","row":"...","position":77.5}` when a Jellyfin row loads or
+  waits on screen again, so that a quit before it has loaded keeps the place.
+- `{"op":"setAside"}` before a song opens over a queue that waits, which the shell
+  parks. The queue stays on disk until `restoring` shows it again.
 - `{"op":"cancel"}` when anything else opens or closes, and
-  `{"op":"discardUnread"}` when History is cleared or loses an entry.
+  `{"op":"discardUnread"}` when History is cleared or loses an entry, or
+  `{"op":"discardKept"}` when the queue that waits holds that entry.
+- `{"op":"leaveUnread"}` when something was chosen that may open nothing: a queue
+  still being read does not come back, and one that waits stays on disk.
+- `{"op":"openedFilm","stream":"..."}` when a film opened from the library, so that a
+  quit can name it also when its address was withdrawn while it played on.
+- `{"op":"setPrivate","private":true}` when the private session is switched.
 - `{"op":"quit","queue":{...},"playing":true,"position":77.5,"private":false,"resume":true,"graceMs":1500}`
   when the window closes, then `{"op":"finish"}`, the only step that waits, and
   only until the grace period is over. `queue` is null when it must not come
   back: it was played in a private session or holds something the viewer
   removed from History.
 
-Both shells keep Jellyfin rows as unavailable rows. A queue whose current item is
-from Jellyfin is not kept: nothing asks the account for a new grant at the start yet.
+Both shells keep Jellyfin rows as unavailable rows until the account is there. A
+queue whose current item is from Jellyfin has a document of its own,
+`queue-resume-jellyfin.json`, and stays there until it starts or something else opens.
 
 The bounded `queue-resume.json` document lives in the configuration directory.
 Local files are stored without `..`: the save names each one by the folder it

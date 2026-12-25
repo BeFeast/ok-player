@@ -293,7 +293,7 @@ public sealed class SavedPlaylistsTests : IDisposable
     }
 
     [Fact]
-    public async Task Jellyfin_titles_play_from_new_locations_that_open_again_and_leave_no_place()
+    public async Task Jellyfin_titles_play_from_new_locations_that_open_again_and_keep_their_places()
     {
         SignsInAs(Profile);
         await _app.SignInAsync();
@@ -324,7 +324,9 @@ public sealed class SavedPlaylistsTests : IDisposable
             _app.Service.Observe(100, 5000, playing: true);
         }
         Assert.Empty(_app.Core.Requests("play"));
-        Assert.Empty(_app.Core.Requests("observe"));
+        await Until(() => _app.Core.Requests("observe").Count > 0);
+        Assert.All(_app.Core.Requests("observe"), told => Assert.Equal(play.Items[2].Path, told.GetProperty("stream").GetString()));
+        _app.Service.StopWatching();
 
         _app.Service.PlaylistInUse = () => true;
         await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync); // it would withdraw the queue

@@ -1957,9 +1957,10 @@ pub(crate) fn deliver_launch_request(
     if let LaunchRequest::Link(link) = &mut request {
         link.arrive(&state.borrow());
     }
-    // Another program asked for something, so the queue of the last start stays away even if
-    // this request opens nothing in the end.
-    state.borrow_mut().queue_resume.cancel();
+    // Another program asked for something, so a queue of the last start that is still being
+    // read stays away even if this request opens nothing in the end. One that is on screen and
+    // waits for its account goes only when something opens.
+    state.borrow_mut().queue_resume.leave_unread();
     let released = {
         let mut delivery = delivery.borrow_mut();
         // Closing the window detaches the engine before the process quits. A launch forwarded
@@ -3990,6 +3991,7 @@ pub(crate) fn build_empty_surface(
                 priv_surface.refresh(&priv_parent, &priv_state, Rc::clone(&priv_toast));
                 if !desired {
                     priv_surface.library.auto_restore_and_fetch_home_movies();
+                    priv_surface.library.resume_queue(None);
                 }
             }
         })
@@ -4046,9 +4048,8 @@ pub(crate) fn build_empty_surface(
     {
         let url_parent = window.clone();
         let url_state = Rc::clone(&state);
-        let url_toast = Rc::clone(&status_toast);
         top_bar.more.open_url.connect_clicked(move |_| {
-            open_url_dialog(&url_parent, Rc::clone(&url_state), Rc::clone(&url_toast));
+            open_url_dialog(&url_parent, Rc::clone(&url_state));
         });
     }
     {

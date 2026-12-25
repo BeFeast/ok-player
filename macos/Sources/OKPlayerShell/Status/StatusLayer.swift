@@ -32,6 +32,8 @@ final class StatusLayer {
     private(set) var shellFailure: String?
     /// Whether the next accepted open clears `shellFailure`.
     private(set) var shellFailureClearsOnOpen = false
+    /// A notice of the start that has not been up for its full time.
+    private var startNotice: String?
     private var elapsedTimer: Timer?
     private var bufferingTimer: Timer?
     var display: StatusDisplay { overlay.display }
@@ -39,7 +41,7 @@ final class StatusLayer {
     init(timer: HideTimer = MainQueueHideTimer()) {
         toast = Toast(timer: timer)
         toast.onChange = { [weak self] text in
-            if let text { self?.onToast?(text) }
+            if let text { self?.onToast?(text) } else { self?.startNotice = nil }
         }
         toast.onContentChange = { [weak self] content in
             self?.toastView.showContent(self?.display.allowsToast == true ? content : nil)
@@ -121,8 +123,9 @@ final class StatusLayer {
 
     private func showStatus(_ next: StatusDisplay) {
         cancelBufferingDelay()
-        if !next.allowsToast { toast.dismiss() }
+        if !next.allowsToast { interruptToast() }
         overlay.show(next)
+        resumeStartNotice()
         if case .urlOpening = next {
             if elapsedTimer == nil {
                 let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -160,13 +163,32 @@ final class StatusLayer {
             toast.show(message)
         } else {
             cancelBufferingDelay()
-            toast.dismiss()
+            interruptToast()
             if shellFailureClearsOnOpen {
                 shellFailure = nil
                 shellFailureClearsOnOpen = false
             }
             refresh()
+            resumeStartNotice()
         }
+    }
+
+    /// Show what the viewer has to know about this start. The file that the player was
+    /// started with opens right after it and takes toasts away; this one comes back.
+    func show(startNotice text: String) {
+        toast.show(text)
+        startNotice = text
+    }
+
+    private func interruptToast() {
+        let kept = startNotice
+        toast.dismiss()
+        startNotice = kept
+    }
+
+    private func resumeStartNotice() {
+        guard let startNotice, toast.text == nil, display.allowsToast else { return }
+        toast.show(startNotice)
     }
 
     /// Show a short notice. The one way for any part of the shell to toast.

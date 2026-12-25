@@ -68,6 +68,25 @@ final class SavedPlaylistQueueTests: XCTestCase {
     }
 
     @MainActor
+    func testTitleOfAnotherProfileRefusesTheSaveWithItsReason() async throws {
+        let library = JellyfinLibrary { [profile] request, reply in
+            switch request["action"] as? String {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(viewing: true, playlistProfile: profile))
+            case "captureplaylist": reply(JellyfinReply(error: "Refused", otherProfile: true))
+            default: break
+            }
+        }
+        library.connect(password: "fixture")
+        do {
+            _ = try await library.playlistRequest(["action": "captureplaylist", "streams": [String]()])
+            XCTFail("Another profile's title was saved")
+        } catch {
+            XCTAssertEqual(error as? SavedPlaylistQueue.Failure, .otherProfile)
+        }
+    }
+
+    @MainActor
     func testChangingProfileWhileCapturingRejectsLateReplyAndBlocksPrivateRequests() async throws {
         var pending: ((JellyfinReply) -> Void)?
         var captures = 0

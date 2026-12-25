@@ -269,13 +269,15 @@ pub(crate) fn deliver_open_request(state: &Rc<RefCell<PlayerState>>, item: Playl
 /// An item counts only while the engine is loading or playing it. A source whose load failed
 /// (or that the engine dropped at end of file with a failure) keeps its name in the window's
 /// bookkeeping for the failure card and Retry, but nothing plays it: the player is idle, so a
-/// link opens instead of seeking in it or queueing behind it.
+/// link opens instead of seeking in it or queueing behind it. A Jellyfin title of the last start
+/// that has not opened yet keeps its queue, so a link that adds something adds it there.
 pub(crate) fn link_playback_summary(state: &PlayerState) -> PlaybackSummary {
     use network_media::MediaLoadState;
     if !matches!(
         state.media_load_state,
         MediaLoadState::Loading | MediaLoadState::Playing
-    ) {
+    ) && !crate::queue_resume::title_waits(state)
+    {
         return PlaybackSummary::idle();
     }
     if let Some(path) = &state.current_file {
@@ -963,6 +965,44 @@ mod tests {
             [local(&a), local(&b)],
             "cold open A, add B"
         );
+    }
+
+    #[test]
+    fn a_link_leaves_a_queue_that_waits_for_its_account_alone_or_adds_to_it() {
+        main_context!(context);
+        let player = Player::running(GatedProbe::new(true));
+        let reference = okp_core::queue_resume::JellyfinRef {
+            profile: "a".repeat(64),
+            item: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
+            edition: "cut".to_owned(),
+        };
+        let film = PlaylistItem::Url(reference.unavailable_row());
+        let list = okp_core::playlist::Playlist::from_items(vec![film.clone()], None, false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        crate::queue_resume::wait_for_account(&player.state, film.clone(), 77.5);
+        let waits = || {
+            let state = player.state.borrow();
+            let shown = state.current_url.clone().map(PlaylistItem::Url);
+            (shown == Some(film.clone())).then(|| state.queue_resume.place_of(&film))
+        };
+
+        // A file that is not there.
+        let gone = player.root.path().join("gone.mkv");
+        player.forward_link(&path_link("open", &gone, ""));
+        settle(&context, &player.delivery);
+        assert_eq!(waits(), Some(Some(77.5)));
+
+        let clip = player.clip("show", "A.mkv");
+        player.forward_link(&path_link("add", &clip, ""));
+        settle(&context, &player.delivery);
+        assert_eq!(player.playlist(), [film.clone(), local(&clip)]);
+        assert_eq!(waits(), Some(Some(77.5)));
+
+        // One that opens replaces it.
+        player.forward_link(&path_link("open", &clip, ""));
+        settle(&context, &player.delivery);
+        assert_eq!(player.current_file(), Some(clip.clone()));
+        assert_eq!(player.state.borrow().queue_resume.place_of(&film), None);
     }
 
     #[test]

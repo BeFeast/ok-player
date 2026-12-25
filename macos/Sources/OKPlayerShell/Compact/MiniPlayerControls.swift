@@ -118,7 +118,7 @@ final class MiniPlayerControls: NSView {
         seek.isEnabled = view.seekable
         seek.progress = view.progress
         seek.buffered = view.buffered
-        seek.setAccessibilityValue(NSNumber(value: view.progress))
+        seek.showAccessibilityPosition(view)
         updateSymbol(play, playing ? "pause.circle.fill" : "play.circle.fill", label: playing ? "Pause" : "Play")
         updateSymbol(mute, view.volume.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                      label: view.volume.muted ? "Unmute" : "Mute")

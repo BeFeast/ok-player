@@ -177,7 +177,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   }
   trap cleanup EXIT
 
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 600); do
     if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; then
       break
     fi

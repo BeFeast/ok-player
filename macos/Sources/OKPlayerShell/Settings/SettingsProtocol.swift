@@ -59,6 +59,8 @@ struct SettingsState: Codable, Equatable {
     let theme: AppearanceTheme
     let sections: [SettingsDestination]
     let about: SettingsDestination
+    /// What to tell the viewer once about a settings file that could not be used.
+    var notice: String?
 }
 
 struct GaplessSettingState: Codable, Equatable {

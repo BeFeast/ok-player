@@ -14,8 +14,6 @@ public sealed partial class PlayerView
 {
     private const double HomeButtonWidth = 46;
     private const double CaptionStripWidth = 138;
-    private const double ReturnBarInset = 62; // what a bar covers above the footer
-    private const double SecondBarInset = 56; // the other one above it
 
     private readonly HomeNavigation _navigation = new();
     private bool _keepPage; // the playlist, not the user, opens the next item
@@ -45,20 +43,28 @@ public sealed partial class PlayerView
 
         BottomChrome.Visibility = VisIf(page == PlayerPage.Video); // unseen elsewhere, but Tab would still go through it
         if (page != PlayerPage.Home)
+        {
             MoreRecentsLink.Flyout.Hide(); // one of its rows led away
+            LeaveJellyfinShelf();
+        }
 
         ActiveVideoBar.Visibility = VisIf(canReturn);
         ReturnButtonText.Text = HomeLead.ReturnLabel(_currentPath);
-        bool parked = ShowParked(page is PlayerPage.Home or PlayerPage.History);
-        // The bars must not cover the end of the page.
-        double inset = canReturn && parked ? ReturnBarInset + SecondBarInset : canReturn || parked ? ReturnBarInset : 0;
-        VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
-        HistorySurface.BottomInset = inset;
+        ShowParked(page is PlayerPage.Home or PlayerPage.History);
 
         // The button only works outside the drag region, so that one gives way while it is there.
         HomeButton.Visibility = VisIf(page == PlayerPage.Video);
         TitleDragRegion.Margin = new Thickness(page == PlayerPage.Video ? HomeButtonWidth : 0, 0, CaptionStripWidth, 0);
         return page;
+    }
+
+    /// <summary>The bars must not cover the end of the page. They grow with their number, their text, its size and a
+    /// narrow window.</summary>
+    private void OnReturnBarsSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        double inset = HomeNavigation.InsetFor(e.NewSize.Height);
+        VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
+        HistorySurface.BottomInset = inset;
     }
 
     private void OnHomeClick(object sender, RoutedEventArgs e)
@@ -102,7 +108,7 @@ public sealed partial class PlayerView
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
         {
             Choose(); // a playlist that is still being read does not replace it
-            _history.Opened(path, byViewer: true); // chosen again, also when it was removed from History meanwhile
+            _history.Opened(path, byViewer: true, again: true); // also when it was removed from History meanwhile
             ReturnToVideo();
         }
         else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))

@@ -711,7 +711,22 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     if new_media {
         present_new_media(state);
     }
+    // A lane that comes back goes on where it was.
+    if loaded && !state.borrow().lane_opening {
+        item_begins(state);
+    }
     loaded
+}
+
+/// This item of Up Next begins, chosen or in its turn, at its place in the history.
+fn item_begins(state: &Rc<RefCell<PlayerState>>) {
+    let (library, url) = {
+        let state = state.borrow();
+        (state.library.upgrade(), state.current_url.clone())
+    };
+    if let (Some(library), Some(url)) = (library, url) {
+        library.item_begins(&url);
+    }
 }
 
 /// Load a local file the playlist chose; Up Next is the playlist's to update.
@@ -866,7 +881,7 @@ fn load_media_url_source(
     playlist_request_id: Option<u64>,
 ) -> bool {
     let url = &split.url;
-    if !is_playable_playlist_url(url) {
+    if !is_playable_playlist_url(url) || crate::queue_resume::opens_later(state, url) {
         return false;
     }
     let source = PlaylistItem::Url(url.clone());

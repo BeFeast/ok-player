@@ -805,3 +805,40 @@ fn lyrics_up_next_button_always_lands_on_the_playback_list() {
         "a second press on an open Up Next closes the panel"
     );
 }
+
+#[test]
+fn a_vocal_level_chosen_while_the_settings_cannot_be_read_joins_them_later() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    std::fs::create_dir(&path).unwrap();
+    let state = Rc::new(RefCell::new(PlayerState {
+        settings: settings::SettingsStore::open_at(path.clone()),
+        ..PlayerState::default()
+    }));
+    set_karaoke_vocal_level(&state, 40);
+    std::fs::remove_dir(&path).unwrap();
+    let own = r#"{"version":2,"lyrics":{"karaoke_service_url":"https://old.example.test"},"subtitles":{"scale":1.5}}"#;
+    std::fs::write(&path, own).unwrap();
+    let service = || settings::SettingsStore::open_at(path.clone()).karaoke_service_url();
+    let save = || {
+        crate::karaoke::save_karaoke_service(
+            &state,
+            "https://new.example.test",
+            okp_core::karaoke::KaraokeTokenEdit::Keep {},
+        )
+    };
+
+    // The form did not show the old address.
+    for _ in 0..2 {
+        assert!(save().unwrap_err().contains("Restart OK Player"));
+        assert_eq!(service().as_deref(), Some("https://old.example.test"));
+    }
+    let saved = settings::SettingsStore::open_at(path.clone());
+    assert_eq!(saved.karaoke_vocal_level(), 40);
+    assert_eq!(saved.subtitle_scale(), 1.5);
+
+    // After a restart it does.
+    state.borrow_mut().settings = saved;
+    save().unwrap();
+    assert_eq!(service().as_deref(), Some("https://new.example.test"));
+}
