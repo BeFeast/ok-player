@@ -5667,6 +5667,13 @@ Scenario 'jellyfin-refused-song' {
       Write-Line "  the panel: $(Get-PanelText $read)"
       Assert ($read.Title -like 'First Light*' -and $read.Status -eq 'Playing') 'The song does not play.'
     }
+    Step 'the song plays on after what was loaded before the refusal' { # the first piece of it is some 16 s long
+      Assert $Chosen 'The first step has not come so far.'
+      $time = Get-PlayingTime; Start-Sleep -Seconds 24; $later = Get-PlayingTime; $read = Read-Panel
+      Save-Picture 'the song half a minute after the refusal' $MainWindow
+      Write-Line "  it was at $time s and is at $later s; the panel: $(Get-PanelText $read)"
+      Assert ($later -ge $time + 20 -and $read.Status -eq 'Playing') "It has stopped at $later s."
+    }
     Step 'the next song of the album comes after the refusal' {
       Assert $Chosen 'The first step has not come so far.'
       try {
@@ -5693,7 +5700,7 @@ Scenario 'jellyfin-refused-song-end' {
       Open-Row 'Evening Tide' $JellyfinBrowser
       Open-Row 'First Light' $JellyfinBrowser
       Assert-Named 'First Light' 'chosen'
-      Assert (Read-Panel 'seek 114').Taken 'The place was not taken.'
+      Assert (Read-Panel 'seek 108').Taken 'The place was not taken.'
       Assert-Named 'Slow Water' 'after its end'
       Open-Row 'First Light' $JellyfinBrowser
       Assert-Named 'First Light' 'chosen again'
@@ -5702,9 +5709,14 @@ Scenario 'jellyfin-refused-song-end' {
     Step 'it begins after the refusal of another library too' {
       Assert $Chosen 'The step before has not come so far.'
       foreach ($press in 1..2) { Press (Find 'Back' 'Button' $JellyfinBrowser); Start-Sleep -Milliseconds 500 }
+      Assert (Read-Panel 'seek 108').Taken 'The place was not taken.'
+      Start-Sleep -Seconds 1
       Open-Refused $JellyfinBrowser
-      Assert (Read-Panel 'seek 114').Taken 'The place was not taken.'
-      try { Assert-Named 'Slow Water' 'after its end' } finally { Save-Picture 'the end of the song after the refusal' $MainWindow }
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      try { Assert-Named 'Slow Water' 'after its end' } finally {
+        Write-Line "  the song stands at $(Get-PlayingTime) s"
+        Save-Picture 'the end of the song after the refusal' $MainWindow
+      }
     }
     Write-Calls $server
   } finally { $server.Dispose(); if (-not $Panel.HasExited) { $Panel.Kill() } }
