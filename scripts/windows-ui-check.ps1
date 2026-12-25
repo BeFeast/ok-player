@@ -4420,6 +4420,53 @@ Scenario 'youtube-returns-later' {
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
 
+# A song never replaces a video that waits, also after a private session whose file is still open (#1313).
+Scenario 'youtube-returns-song' {
+  if (-not $StandIn) { Skip 'a song after a private session' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $heading = 'You stopped in a YouTube video'
+  try {
+    Step 'a song after a private session plays over the video that waited' {
+      $script:Kept = $null
+      Start-InWaitingVideo $server
+      Switch-Private
+      Press (Find "$($Films[1])*" 'Button' $MainWindow)
+      Wait-Gone $heading 'Text' 10
+      Start-Sleep -Seconds 3
+      Switch-Private -Playing
+      Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
+      [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+      Press (Find 'Home' 'Button' $MainWindow)
+      $music = Open-Other 'Music'
+      Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+      (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+      Press (Find 'Play First Light' 'Button' $music)
+      Start-Sleep -Seconds 3
+      Close-Window $music
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      if (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ParkedButton' })) {
+        [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+        Press (Find 'Home' 'Button' $MainWindow)
+      }
+      $back = Find-Id 'ParkedButton' $MainWindow
+      Save-Picture 'a song over the video that waited' $MainWindow
+      Write-Line "  '$($back.Current.Name)'"
+      Press $back
+      Assert-Waits $Before
+      Save-Picture 'back from the song' $MainWindow
+      $script:Kept = $Before
+    }
+    Step 'the next start has the same queue' {
+      Assert $Kept 'The step before has not come so far.'
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Assert-Waits $Kept
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
 Scenario 'save-video-chapters' {
   if (-not $StandIn) { Skip 'the progress of Save Video' $NoStandIn; return }
   $folder = [Environment]::GetFolderPath('MyDocuments') # where the dialog of Windows begins
