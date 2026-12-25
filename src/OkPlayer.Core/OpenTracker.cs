@@ -7,13 +7,13 @@ namespace OkPlayer.Core;
 /// <summary>A playlist file that is being read, and how the player came to it.</summary>
 public sealed class ListOpen
 {
-    internal ListOpen(bool movesOn, bool keepsPage, int choice, int open) =>
-        (MovesOn, KeepsPage, Choice, Open) = (movesOn, keepsPage, choice, open);
+    internal ListOpen(bool movesOn, bool keepsPage, int choice, int step) =>
+        (MovesOn, KeepsPage, Choice, Step) = (movesOn, keepsPage, choice, step);
 
     internal bool MovesOn { get; }
     internal bool KeepsPage { get; }
     internal int Choice { get; }
-    internal int Open { get; }
+    internal int Step { get; }
 }
 
 /// <summary>Tracks which open request the player is serving. Not thread-safe: the shell uses it on its UI
@@ -40,6 +40,8 @@ public sealed class OpenTracker
     public void Begin()
     {
         Interlocked.Increment(ref _current);
+        if (!_again)
+            _step++;
         _lists.Clear(); // the spinner belongs to this open
     }
 
@@ -59,7 +61,9 @@ public sealed class OpenTracker
     public int Choose() => ++Choice;
 
     private readonly List<ListOpen> _lists = []; // behind the loading spinner
-    private bool _loadsFile;                     // a file was loading before the first of them
+    private bool _loadsFile;                     // a file was loading before the first of them, and still is
+    private int _step;                           // changes when something else opens
+    private bool _again;                         // what opens is what was open
     private ListOpen? _listOfQueue;              // the last one a queue came to
 
     /// <summary>A playlist file is being read behind the loading spinner. Its first entry opens with
@@ -69,7 +73,7 @@ public sealed class OpenTracker
     {
         if (_lists.Count == 0)
             _loadsFile = loading && !EngineIsWaiting; // else a lookup that has just ended had it
-        var list = new ListOpen(MovesOn, KeepsPage, Choice, Current);
+        var list = new ListOpen(MovesOn, KeepsPage, Choice, _step);
         if (list.KeepsPage)
         {
             _lists.RemoveAll(other => other == _listOfQueue);
@@ -82,7 +86,13 @@ public sealed class OpenTracker
     /// <summary>Whether this list still opens: nobody has chosen anything since. One that a queue came to by itself also gives
     /// way to whatever the queue has opened or come to since.</summary>
     public bool IsWanted(ListOpen list) =>
-        list.Choice == Choice && (!list.KeepsPage || (list == _listOfQueue && list.Open == Current));
+        list.Choice == Choice && (!list.KeepsPage || (list == _listOfQueue && list.Step == _step));
+
+    /// <summary>The queue has come to a list that is being read, and goes on with it.</summary>
+    public bool NextIsRead => _listOfQueue is { } list && IsWanted(list);
+
+    /// <summary>The file that was loading has loaded or failed, or was closed.</summary>
+    public void LoadEnded() => _loadsFile = false;
 
     /// <summary>An item has ended, and the queue opens the next one without anybody asking for it.</summary>
     public bool MovesOn { get; private set; }
@@ -93,21 +103,25 @@ public sealed class OpenTracker
 
     /// <summary>Open something.</summary>
     /// <param name="movesOn">What <see cref="MovesOn"/> is meanwhile.</param>
-    public void Open(bool movesOn, Action open) => Open(movesOn, KeepsPage, open);
+    public void Open(bool movesOn, Action open) => Open(movesOn, KeepsPage, _again, open);
 
     /// <summary>Open something.</summary>
     /// <param name="keepsPage">What <see cref="KeepsPage"/> is meanwhile.</param>
-    public void OpenOnPage(bool keepsPage, Action open) => Open(MovesOn, keepsPage, open);
+    public void OpenOnPage(bool keepsPage, Action open) => Open(MovesOn, keepsPage, _again, open);
+
+    /// <summary>Open what is open, or was a moment ago, once more. The viewer did not ask for it now, so whoever is on Home or in
+    /// History stays there, and it is no step of the queue: a list that the queue has come to still opens after it.</summary>
+    public void OpenAgain(Action open) => Open(movesOn: false, keepsPage: true, again: true, open);
 
     /// <summary>Open the first entry of a list that has been read.</summary>
-    public void OpenFrom(ListOpen list, Action open) => Open(list.MovesOn, list.KeepsPage, open);
+    public void OpenFrom(ListOpen list, Action open) => Open(list.MovesOn, list.KeepsPage, again: false, open);
 
-    private void Open(bool movesOn, bool keepsPage, Action open)
+    private void Open(bool movesOn, bool keepsPage, bool again, Action open)
     {
-        var before = (MovesOn, KeepsPage);
-        (MovesOn, KeepsPage) = (movesOn, keepsPage);
+        var before = (MovesOn, KeepsPage, _again);
+        (MovesOn, KeepsPage, _again) = (movesOn, keepsPage, again);
         try { open(); }
-        finally { (MovesOn, KeepsPage) = before; }
+        finally { (MovesOn, KeepsPage, _again) = before; }
     }
 
     /// <summary>Nobody waits for the playlist file any more, or it cannot be opened.</summary>
@@ -116,6 +130,8 @@ public sealed class OpenTracker
     /// playlist file. Otherwise whether a file is still loading, which keeps the spinner.</returns>
     public bool? EndList(ListOpen? list = null)
     {
+        if (list is null || list == _listOfQueue)
+            _listOfQueue = null;
         if (list is null ? _lists.Count == 0 : !_lists.Remove(list) || _lists.Count > 0)
             return null;
         _lists.Clear();

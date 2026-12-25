@@ -177,7 +177,7 @@ public sealed partial class PlayerView
         Vm.Pause(); // before the file is there, so that it never starts
         _awaitingPlay = false;
         _returning = closed;
-        try { _opens.OpenOnPage(keepsPage: true, () => OpenMedia(closed.Source, fromStart: closed.Position is not null)); }
+        try { _opens.OpenAgain(() => OpenMedia(closed.Source, fromStart: closed.Position is not null)); }
         finally { _returning = null; }
         if (!_loading)
         {

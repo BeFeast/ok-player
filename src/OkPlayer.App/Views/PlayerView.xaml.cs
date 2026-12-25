@@ -362,6 +362,7 @@ public sealed partial class PlayerView : UserControl
         if (has)
         {
             _loading = false;       // the file is ready — drop the loading spinner
+            _opens.LoadEnded();
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
         if (has)
@@ -464,7 +465,8 @@ public sealed partial class PlayerView : UserControl
     private void OnLoadFailed()
     {
         _jellyfin?.StopWatching(); // a film that breaks is not a film watched to the end
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
+        _opens.LoadEnded();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
         PageFailed("The video could not be played. Retry goes on where you stopped.");
@@ -478,7 +480,8 @@ public sealed partial class PlayerView : UserControl
         sender.Stop();
         if (!_loading || Vm.HasMedia)
             return; // already resolved between the tick firing and now
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
+        _opens.LoadEnded();
         _loading = false;
         PageFailed("The video did not start in time. Retry goes on where you stopped.");
         ApplyMediaPresence();
@@ -1478,10 +1481,11 @@ public sealed partial class PlayerView : UserControl
         _thumbReady = _thumbs.CloseAsync(); // the previews hold the file too: one in the Recycle Bin could not be freed
         CloseLyrics();
         ForgetLyrics();
+        _opens.LoadEnded();
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
         TellPosters();
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
         _playlist = null;        // drop the folder-as-playlist…
         UpNext.Show(null);       // …and its projected rows
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
@@ -3115,6 +3119,8 @@ public sealed partial class PlayerView : UserControl
     private void FailPlaylistOpen(OkPlayer.Core.ListOpen list, string message)
     {
         EndPlaylistFile(list);
+        if (!MediaActive)
+            _navigation.Closed(); // what was open went while it was read, and nothing comes after it
         _queueReturn.Settle();
         ShowToast(message);
     }
