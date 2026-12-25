@@ -459,3 +459,62 @@ fn a_next_row_with_a_start_time_stays_as_private_as_its_queue() {
         }
     });
 }
+
+/// Up Next holds the video with a start time, and the viewer opens it from somewhere else: the album
+/// is set aside, as for any other video.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_video_opened_from_elsewhere_sets_the_album_aside_though_its_row_has_a_start_time() {
+    on_gtk_thread(|| {
+        for start in ["", "#t=60"] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let row = format!("{}#t=30", queue.clip());
+            queue.add_next(PlaylistItem::Url(row.clone()));
+            let state = &queue.player.state;
+            crate::playlist_ops::load_media_url(state, format!("{}{start}", queue.clip()));
+            let lanes = (MediaLane::Video, Some(MediaLane::Music));
+            assert_eq!(queue.player.lanes(), lanes, "{start}");
+            assert_eq!(queue.player.stream(), queue.clip());
+
+            queue.player.return_to_film(); // the pill, and here it brings the album back
+            queue.player.settle();
+            assert_eq!(queue.player.lanes().0, MediaLane::Music);
+            let rows = [REFUSED, row.as_str(), SECOND, THIRD];
+            assert_eq!(queue.rows(), rows, "{start}");
+            assert_eq!(queue.current().as_deref(), Some(REFUSED));
+        }
+    });
+}
+
+/// The next row would wait, but it does not open at all. The viewer has paused nothing.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_next_row_that_fails_at_once_leaves_no_pause_behind() {
+    on_gtk_thread(|| {
+        for paused in [false, true] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let page = "https://www.youtube.com/watch?v=SameVideo01";
+            queue.add_next(PlaylistItem::Url(page.to_owned()));
+            let state = &queue.player.state;
+            {
+                let mut state = state.borrow_mut();
+                let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+                state.url_resolver.configure(missing, None, None).unwrap();
+                state.playlist.set_auto_advance(false);
+            }
+            if paused {
+                crate::playback::toggle_play_pause(state);
+                queue
+                    .player
+                    .until("it is paused", || queue.player.playback().paused);
+            }
+            queue.refuse();
+            assert_eq!(queue.current().as_deref(), Some(page));
+            let failed = network_media::MediaLoadState::Failed;
+            assert_eq!(state.borrow().media_load_state, failed);
+            assert!(crate::playlist_ops::navigate_playlist(state, 1));
+            assert_eq!(queue.current().as_deref(), Some(SECOND));
+            queue.is_in_front(!paused);
+        }
+    });
+}
