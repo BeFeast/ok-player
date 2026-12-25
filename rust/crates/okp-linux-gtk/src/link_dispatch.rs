@@ -1381,6 +1381,43 @@ mod tests {
     }
 
     #[test]
+    fn a_file_behind_a_link_from_a_private_session_opens_after_it_as_a_private_one() {
+        main_context!(context);
+        for from_mpris in [false, true] {
+            let probe = GatedProbe::new(false);
+            let player = Player::running(probe);
+            let target = player.clip("private", "target.mkv");
+            let film = player.clip("films", "film.mkv");
+            let private = |on| set_private_session(&mut player.state.borrow_mut(), on);
+            let send = || {
+                if from_mpris {
+                    route_mpris_open_uri(&player.state, file_uri(&film));
+                } else {
+                    player.forward(&[film.to_str().unwrap()]);
+                }
+            };
+            let is_private = || {
+                let state = player.state.borrow();
+                state.history.is_source_suppressed(&local(&film)) && names_nothing(&state)
+            };
+
+            private(true);
+            player.forward_link(&path_link("open", &target, ""));
+            send();
+            assert_eq!(current_item(&player), None, "it waits behind the link");
+            private(false);
+            probe.open();
+            settle(&context, &player.delivery);
+            assert_eq!(player.current_file(), Some(film.clone()));
+            assert!(is_private());
+
+            send();
+            settle(&context, &player.delivery);
+            assert!(!is_private(), "opened anew");
+        }
+    }
+
+    #[test]
     fn an_add_link_still_queues_behind_what_the_user_opened_during_its_check() {
         main_context!(context);
         let probe = GatedProbe::new(false);

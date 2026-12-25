@@ -451,6 +451,42 @@ public sealed class JellyfinViewingTests : IDisposable
         await Until(() => Observed.Count == 1);
     }
 
+    /// <summary>The viewer clicks its card. The first new location may not come, so the next click asks again, and under a
+    /// song the core knows already that the place is kept.</summary>
+    [Fact]
+    public async Task A_film_chosen_after_the_session_asks_until_it_has_a_new_location()
+    {
+        await _app.SignInAsync();
+        _app.Private = true;
+        await Service.PrivateChangedAsync();
+        Service.Watch(Film);
+        Core.FilmEvents.Clear();
+        Assert.False(Service.KeepFromNow(Film)); // not in the session
+        Assert.Empty(Core.FilmEvents);
+        _app.Private = false;
+        await Service.PrivateChangedAsync();
+        Core.FilmEvents.Clear();
+
+        Assert.True(Service.KeepFromNow(Film));
+        Assert.Contains("begins", Assert.Single(Core.FilmEvents));
+        Assert.True(Service.NeedsNewLocation(Film.Stream)); // nothing came
+        Service.Observe(200, Length, playing: true);
+        Assert.True(Service.KeepFromNow(Film));
+        await _app.SettleAsync();
+        Assert.Empty(Observed);
+
+        var again = Film with { Stream = "okpjellyfin://again/Jellyfin.mkv" };
+        Service.Watch(again, begins: false); // from under a song
+        Assert.False(Service.NeedsNewLocation(again.Stream));
+        Service.Observe(300, Length, playing: true);
+        await Until(() => Observed.Count == 1);
+        Service.StopWatching();
+        Service.Watch(again, begins: false);
+        Core.FilmEvents.Clear();
+        Assert.False(Service.KeepFromNow(again)); // it is followed at once
+        Assert.Contains("begins", Assert.Single(Core.FilmEvents));
+    }
+
     // ---- 2. telling the server ----
 
     [Fact]

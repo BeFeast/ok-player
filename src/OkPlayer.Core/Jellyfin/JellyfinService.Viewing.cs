@@ -145,8 +145,24 @@ public sealed partial class JellyfinService
                 (playback.Stream, false, long.MinValue / 2, false, playback.FromPlaylist);
     }
 
-    /// <summary>The film is open, and the viewer wants its place kept from now on. A private session has ended its location
-    /// for the core, which follows it only from a new one.</summary>
+    /// <summary>The viewer chose the film that is open once more, after a private session, and its place is kept from now
+    /// on, also when it goes under a song before that.</summary>
+    /// <returns>Whether that takes a new location: see <see cref="NeedsNewLocation"/>. Nothing is kept until then.</returns>
+    public bool KeepFromNow(JellyfinPlayback film)
+    {
+        if (isPrivate())
+            return false;
+        if (NeedsNewLocation(film.Stream))
+        {
+            Tell(JellyfinRequests.FilmBegins(film.Stream)); // it is the same film for the core wherever it opens next
+            return true;
+        }
+        Watch(film);
+        return false;
+    }
+
+    /// <summary>The film is open and its place is not kept, although it is not private. A private session has ended its
+    /// location for the core, which follows it only from a new one.</summary>
     public bool NeedsNewLocation(string stream) =>
         !isPrivate() && _open == stream && _openedUnder != _policies && _viewing is not { Writable: false };
 

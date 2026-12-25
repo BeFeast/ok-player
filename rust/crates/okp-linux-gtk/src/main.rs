@@ -432,6 +432,9 @@ struct PlayerState {
     /// Set while the launch queue applies a request, so the opens it makes are not counted
     /// as the user's own (see `window_open_serial`).
     applying_launch: bool,
+    /// Set while something is loaded that a private session chose before it ended: see
+    /// `open_from_private`.
+    opening_from_private: bool,
     pending_subtitles: Vec<PathBuf>,
     pending_resume: Option<PendingResume>,
     pending_launch_tracks: Option<PendingLaunchTracks>,
@@ -652,6 +655,9 @@ enum LaunchRequest {
     Open(PlaylistItem),
     /// An `ok-player:` link (#849).
     Link(LinkLaunch),
+    /// `Args` or `Open` that arrived in a private session. When its turn comes after it, what it
+    /// opens is still private.
+    Private(Box<LaunchRequest>),
 }
 
 /// How applying a released launch request went.
@@ -1680,18 +1686,7 @@ impl MediaStateOverlay {
         retry_button.add_css_class("okp-error-primary");
         let retry_state = Rc::clone(&state);
         retry_button.connect_clicked(move |_| {
-            let source = retry_state.borrow().retry_load_source.clone();
-            match source {
-                Some(network_media::LoadFailureSource::Url(url)) => {
-                    if !queue_resume::retry(&retry_state, &url) {
-                        load_media_url(&retry_state, url)
-                    }
-                }
-                Some(network_media::LoadFailureSource::Local(path)) => {
-                    load_media_path(&retry_state, path)
-                }
-                None => {}
-            }
+            retry_failed_media(&retry_state);
         });
 
         let open_button = gtk::Button::with_label("Open another…");

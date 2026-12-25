@@ -2712,7 +2712,7 @@ public sealed partial class PlayerView : UserControl
         }
         // From History, Home or Up Next: the video that waits comes with its queue, at its place.
         if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
-            && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart))
+            && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart, _queueStep))
             return;
         if (!_keepPage)
             Choose();
@@ -3506,6 +3506,7 @@ public sealed partial class PlayerView : UserControl
         // open request; OnRootKeyDown leaves editable/flyout/history focus alone before calling this helper.
         if (_historyOpen || _subtitleFlyoutOpen || IsEditableInputFocused())
             return;
+        int switches = _queueResume.PrivateSwitches;
         try
         {
             var data = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
@@ -3522,7 +3523,11 @@ public sealed partial class PlayerView : UserControl
                 }
                 if (text.Length > 0 && await System.Threading.Tasks.Task.Run(() => System.IO.File.Exists(text)))
                 {
+                    _queueReturn.OpensAcross(switches);
+                    int before = _openGeneration;
                     OpenMedia(text);
+                    if (_openGeneration != before) // else it is a playlist, which is read first, or did not open
+                        OpenedSince(switches);
                     return;
                 }
             }

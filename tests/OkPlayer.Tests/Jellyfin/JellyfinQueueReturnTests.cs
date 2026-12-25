@@ -1446,6 +1446,93 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         AssertTheVideoWaits();
     }
 
+    private void SetPrivate(bool on)
+    {
+        _history.Private = on;
+        Private(on);
+    }
+
+    /// <summary>YouTube has not answered yet when the session ends.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)] // it was started before the session
+    public void A_video_that_is_looked_up_when_the_session_ends_is_as_private_as_its_start(bool inTheSession, bool plays)
+    {
+        void Play()
+        {
+            _return.Open(Page);
+            _history.Opened(Page, byViewer: true);
+        }
+        StartInAVideo();
+        if (!inTheSession)
+            Play();
+        SetPrivate(true);
+        if (inTheSession)
+            Play();
+        SetPrivate(false);
+        Assert.True(_player.Active);
+        Assert.Equal(inTheSession, _history.IsFromPrivate(Page));
+        Assert.Equal(inTheSession, Resume.Guest);
+        Assert.Equal(inTheSession, Resume.OpensFromPrivate(inQueue: true)); // the file after it
+        if (!inTheSession)
+            return;
+        Assert.True(_core.OnDisk);
+        if (plays)
+        {
+            _return.Plays(Left, 600);
+            Assert.True(_history.IsFromPrivate(Page));
+            _player.Closes();
+        }
+        else
+        {
+            _player.Active = false;
+            _return.PageFailed(Page, "This video is private.");
+            _return.Settle();
+        }
+        AssertTheVideoWaits();
+    }
+
+    /// <summary>The file before it was played in the session, and has ended after it.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the viewer chose it on Home, in History or in the YouTube window
+    public void The_waiting_video_is_the_next_one_of_a_private_queue_unless_the_viewer_chooses_it(bool inQueue)
+    {
+        var queue = _core.Take([File, Page], 1, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, Page, false);
+        _return.CameBack(queue);
+        SetPrivate(true);
+        _player.Opens(File, _player.Queue!);
+        _return.Plays(5, 600);
+        SetPrivate(false);
+        Assert.NotNull(Resume.PutAway);
+
+        Assert.Equal(!inQueue, _return.PlaysPage(Page, inQueue: inQueue));
+        Assert.Equal(inQueue, Resume.Guest);
+        Assert.Equal(inQueue, Resume.PutAway is not null);
+        Assert.Equal(inQueue, Resume.OpensFromPrivate(Page, inQueue, _player.Queue, File, returning: false, wasPrivate: false));
+    }
+
+    /// <summary>It was open when the session began, which closed it, and a song was played in there.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // of an earlier session
+    public Task A_film_that_was_put_away_waits_under_a_song_as_it_was(bool isPrivate) => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        _history.Opened(_player.Shown!, byViewer: true, fromPrivate: isPrivate);
+        if (isPrivate)
+            Resume.QueueReturned(withheld: true, guest: true);
+        SetPrivate(true);
+        Assert.True(_history.IsFromPrivate(_film));
+        PlayASong();
+        SetPrivate(false);
+        Assert.Null(Resume.PutAway);
+        Assert.Equal(_film, _player.Parked!.Source);
+        Assert.Equal((isPrivate, isPrivate), (_history.IsFromPrivate(_film), _player.Parked.Guest));
+    });
+
     private void AssertTheVideoWaits(double position = Left)
     {
         Assert.Equal(new WaitingTitle(Page, position, "", IsPage: true), _return.Front);
