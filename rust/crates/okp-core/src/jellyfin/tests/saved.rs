@@ -461,7 +461,7 @@ fn a_missing_album_track_still_aborts_capture() {
     client
         .catalogue
         .update(
-            Shelf::Music(root, album, 0),
+            Shelf::Music(root, album, crate::jellyfin::libraries::Reader::Viewer, 0),
             json!({"items":[{"id":ID, "title":"Previously available"}]}),
             &client.viewing,
         )

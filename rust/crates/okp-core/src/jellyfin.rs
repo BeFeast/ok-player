@@ -323,13 +323,20 @@ enum Scope {
     Configured,
 }
 
+/// What an Apple TV or an Android TV plays, and where it comes from.
+struct TvStream {
+    proxy: tv_proxy::Proxy,
+    id: String,
+    source: discover::Source,
+}
+
 /// Dispatch requests serially on a worker thread. Logout revokes the remote
 /// session when reachable. Dropping this client only discards local state.
 #[derive(Default)]
 pub struct Jellyfin {
     session: Session,
     handoff: Option<direct::Handoff>,
-    tv_stream: Option<tv_proxy::Proxy>,
+    tv_stream: Option<TvStream>,
     music: direct::Music,
     catalogue: Catalogue,
     scope: Scope,
@@ -576,10 +583,16 @@ impl Jellyfin {
                             page,
                         )?;
                         if reply["accessDenied"] == true {
-                            self.saved = direct::saved::Playlists::default();
-                            self.tv_stream = None;
-                            self.music = direct::Music::default();
-                            reply["queued"] = self.queue.revoke_folders(&self.catalogue);
+                            // Saved rows were proven one by one, not through a folder.
+                            let closed = self.libraries.take_refused();
+                            if let Some(stream) = &mut self.tv_stream {
+                                let listed = self.catalogue.title(&stream.id).is_ok();
+                                if !stream.source.survives(&closed, listed) {
+                                    self.tv_stream = None;
+                                }
+                            }
+                            self.music.close(&self.libraries.gone(&closed));
+                            reply["queued"] = self.queue.revoke_folders(&closed, &self.catalogue);
                         }
                         return Ok(reply);
                     }
@@ -599,11 +612,17 @@ impl Jellyfin {
                         self.tv_stream = None;
                         let (stream, copied) = server.tv_stream(item, start, hdr, tv, safe)?;
                         let reply = json!({"stream":stream.url(),"copied":copied});
-                        self.tv_stream = Some(stream);
+                        self.tv_stream = Some(TvStream {
+                            proxy: stream,
+                            source: self.catalogue.source(&id),
+                            id,
+                        });
                         return Ok(reply);
                     }
                     Action::TvTimes => {
-                        return Ok(json!({"times":self.tv_stream.as_ref().map(|s| s.times())}));
+                        return Ok(
+                            json!({"times":self.tv_stream.as_ref().map(|s| s.proxy.times())}),
+                        );
                     }
                     Action::TvStop => {
                         self.tv_stream = None;
@@ -617,7 +636,7 @@ impl Jellyfin {
                             .into_iter()
                             .find(|row| row["id"] == key)
                             .ok_or(Failure::InvalidRequest)?;
-                        return self.music.prepare(server, id, row, None);
+                        return self.music.prepare(server, parent, id, row, None);
                     }
                     Action::Credential => {
                         if self.viewing.private || !matches!(self.scope, Scope::Configured) {

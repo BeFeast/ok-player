@@ -74,6 +74,9 @@ struct Host {
     library: AtomicBool,
     /// So many more albums are in its library of music.
     more_albums: AtomicUsize,
+    /// The page of albums that starts there is answered with this status, unless it is 0.
+    bad_page: AtomicUsize,
+    bad_status: AtomicUsize,
     /// More libraries, and what is in these folders.
     more_views: Mutex<Vec<Value>>,
     folders: Mutex<HashMap<String, Vec<Value>>>,
@@ -103,6 +106,8 @@ impl Server {
             slow: AtomicBool::new(false),
             library: AtomicBool::new(false),
             more_albums: AtomicUsize::new(0),
+            bad_page: AtomicUsize::new(0),
+            bad_status: AtomicUsize::new(0),
             more_views: Mutex::default(),
             folders: Mutex::default(),
             music: AtomicBool::new(false),
@@ -180,7 +185,13 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     host.lines.lock().unwrap().push(line.trim_end().to_owned());
     let address = line.split(' ').nth(1).unwrap_or("");
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
-    let (status, headers, body) = if host.away.load(Ordering::SeqCst) {
+    let bad = host.bad_status.load(Ordering::SeqCst);
+    let (status, headers, body) = if bad != 0
+        && query.contains(&format!("parentId={MUSIC}"))
+        && first_row(query) == host.bad_page.load(Ordering::SeqCst)
+    {
+        (bad as u16, String::new(), Vec::new())
+    } else if host.away.load(Ordering::SeqCst) {
         (503, String::new(), Vec::new())
     } else if host.expired.load(Ordering::SeqCst) && !route.contains("/AuthenticateByName") {
         (401, String::new(), Vec::new())

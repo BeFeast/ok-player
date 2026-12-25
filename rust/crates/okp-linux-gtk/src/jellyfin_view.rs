@@ -667,6 +667,9 @@ pub(crate) struct LibrarySurface {
     plays_asked: Cell<u32>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
+    /// Pages of albums that did not come, by their library. They are asked for when the viewer
+    /// opens the Music page or the Library.
+    albums_left: RefCell<Vec<(String, u64)>>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
@@ -927,6 +930,7 @@ impl LibrarySurface {
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
             albums_failed: Cell::new(None),
+            albums_left: RefCell::default(),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
@@ -1201,6 +1205,7 @@ impl LibrarySurface {
 
     fn fetch_music_albums_for_shell(&self) {
         self.albums_failed.set(None);
+        self.albums_left.take();
         let roots: Vec<String> = self
             .model
             .borrow()
@@ -1210,16 +1215,38 @@ impl LibrarySurface {
             .filter_map(|r| r["id"].as_str().map(str::to_owned))
             .collect();
         for root_id in roots {
-            self.fetch_music_album_page(root_id, 0);
+            self.fetch_music_album_page(root_id, 0, false);
         }
     }
 
-    fn fetch_music_album_page(&self, root_id: String, offset: u64) {
-        let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true});
+    /// The viewer looks: ask for the albums that did not come.
+    pub(crate) fn read_rest_of_albums(&self) {
+        for (root, offset) in self.albums_left.take() {
+            self.fetch_music_album_page(root, offset, false);
+        }
+    }
+
+    /// `again`: it was asked for a moment ago, and did not come.
+    fn fetch_music_album_page(&self, root_id: String, offset: u64, again: bool) {
+        // The Music page has a place of its own in the folder, beside that of the viewer.
+        let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,
+            "music":true,"reader":"albums"});
         let turn = self.policy_turn.get();
         self.send(request, move |me, reply| {
             if me.policy_turn.get() != turn {
                 return; // a newer policy may hide some of these, and its answer lists the rest
+            }
+            if reply["accessDenied"] == true {
+                me.albums_left.borrow_mut().push((root_id, 0));
+                return;
+            }
+            if reply["error"].is_string() {
+                if again {
+                    me.albums_left.borrow_mut().push((root_id, offset));
+                } else {
+                    me.fetch_music_album_page(root_id, offset, true);
+                }
+                return;
             }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
             let mut art_ids = Vec::new();
@@ -1284,7 +1311,7 @@ impl LibrarySurface {
             if !reached_limit
                 && let Some(next_offset) = reply["nextOffset"].as_u64().filter(|n| *n > offset)
             {
-                me.fetch_music_album_page(root_id, next_offset);
+                me.fetch_music_album_page(root_id, next_offset, false);
             }
         });
     }
@@ -1307,7 +1334,8 @@ impl LibrarySurface {
         mut tracks: Vec<RemoteMusicTrack>,
         done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
     ) {
-        let request = json!({"action":"children","root":root_id,"parent":album_id,"offset":offset,"music":true});
+        let request = json!({"action":"children","root":root_id,"parent":album_id,"offset":offset,
+            "music":true,"reader":"albums"});
         let hidings = self.hidings.get();
         self.send(request, move |me, reply| {
             if me.hidings.get() != hidings {
@@ -1461,10 +1489,7 @@ impl LibrarySurface {
             self.shown();
             return;
         }
-        if self.sends_owed_policy() {
-            // Its answer lists the libraries anew, and then this one opens.
-            *self.pending_collection.borrow_mut() = Some(collection.to_owned());
-            self.resume_queue(None);
+        if self.policy_goes_first(collection) {
             return;
         }
         let target = {
@@ -1473,9 +1498,10 @@ impl LibrarySurface {
                 .roots
                 .iter()
                 .find(|root| {
-                    root["title"]
-                        .as_str()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(collection))
+                    root["id"] == collection
+                        || root["title"]
+                            .as_str()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(collection))
                 })
                 .or_else(|| {
                     model.roots.iter().find(|root| {
@@ -1592,6 +1618,7 @@ impl LibrarySurface {
                 self.resume_queue(None); // and then the collection
                 return;
             }
+            self.read_rest_of_albums();
             let pending = self.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
                 self.open_collection(&pending);
@@ -1999,7 +2026,11 @@ impl LibrarySurface {
                     me.albums_failed.set(Some(Instant::now())); // they come with the policy
                 }
                 me.queue_still_waits(&reply);
-                if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
+                let clicked = me.pending_collection.take().is_some() && me.is_signed_in();
+                if clicked
+                    || !quiet
+                    || me.content.visible_child_name().as_deref() == Some("connecting")
+                {
                     if me.model.borrow().user.is_none() {
                         me.content.set_visible_child_name("signin");
                     }
@@ -2088,6 +2119,7 @@ impl LibrarySurface {
         self.policy_sent.set(None);
         self.plays_asked.set(0);
         self.albums_failed.set(None);
+        self.albums_left.take();
         self.plain_roots.take();
         self.close_photos();
         self.returning.take();
@@ -2161,6 +2193,17 @@ impl LibrarySurface {
         }
     }
 
+    /// The client opens nothing until the policy that is due gets through. The viewer does not wait
+    /// for its next turn: its answer lists the libraries anew, and then `collection` opens.
+    fn policy_goes_first(&self, collection: &str) -> bool {
+        if self.policy_sent.get().is_some() || !self.sends_owed_policy() {
+            return false;
+        }
+        *self.pending_collection.borrow_mut() = Some(collection.to_owned());
+        self.resume_queue(None);
+        true
+    }
+
     /// Open a collection by id: "" is the overview, [`COMPUTER_ID`] is this computer.
     fn open_root(&self, id: &str) {
         self.pending_collection.take(); // this choice is the later one
@@ -2187,6 +2230,9 @@ impl LibrarySurface {
             .find(|root| root["id"] == id)
             .cloned();
         let Some(root) = root else { return };
+        if self.policy_goes_first(id) {
+            return;
+        }
         let folder = Folder {
             root: id.to_owned(),
             id: id.to_owned(),
@@ -2441,6 +2487,9 @@ impl LibrarySurface {
         ) else {
             return;
         };
+        if self.policy_goes_first(&parent.root) {
+            return;
+        }
         let folder = Folder {
             root: parent.root.clone(),
             id: id.to_owned(),
