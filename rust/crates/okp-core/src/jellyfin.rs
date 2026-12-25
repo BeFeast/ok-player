@@ -204,6 +204,11 @@ enum Action {
         enabled: bool,
     },
     Observe(viewing::Sample),
+    /// The private session that the policy was asked for in is over, and the policy goes on: the
+    /// places are kept again, as after `visibility`. Nothing that is open or queued ends.
+    KeepViewing {
+        viewing: viewing::Config,
+    },
     ClearViewing,
     RetainViewing {
         days: u16,
@@ -834,6 +839,13 @@ impl Jellyfin {
                             self.viewing.seen(sample.stream(), sample.stopped());
                         }
                         return self.viewing.observe(server, sample);
+                    }
+                    Action::KeepViewing { viewing } => {
+                        if !matches!(self.scope, Scope::Configured) {
+                            return Err(Failure::InvalidRequest);
+                        }
+                        self.viewing.hold(false);
+                        return Ok(self.viewing.configure(Some(viewing), false));
                     }
                     Action::ClearViewing => {
                         self.comparison = None;

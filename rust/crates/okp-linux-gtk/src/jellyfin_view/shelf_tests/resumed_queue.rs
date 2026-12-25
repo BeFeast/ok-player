@@ -2225,3 +2225,51 @@ fn what_is_parked_comes_back_over_what_was_asked_for_before_it() {
         assert!(player.stream().ends_with("/Music.audio"));
     });
 }
+
+/// #1629: the shelves do not wait for the album of a private session, and do not cost it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_can_be_continued_is_listed_while_an_album_of_the_private_session_is_set_aside() {
+    on_gtk_thread(|| {
+        for closes in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            Player::start(&server, folder.path()).leave_at(OTHER, 50.0);
+            let player = Player::signed_in_private(&server, folder.path());
+            let song = player.play_album();
+            let film = player.open(FILM);
+            player.is_on_screen(&film);
+            player.poll_at(20.0);
+            if closes {
+                crate::playlist_ops::clear_loaded_media_state(&player.state);
+            }
+            player.poll();
+            player.continues(&[]);
+            assert!(!player.library.viewing_writable.get());
+
+            player.set_private(false);
+            player.poll();
+            // Nothing of the film that the session has shown.
+            player.continues(&[(OTHER, 50)]);
+            assert!(!okp_core::jellyfin::is_withdrawn_song(&song));
+            let parked = player.state.borrow().lanes.parked_lane();
+            assert_eq!(parked, Some(MediaLane::Music));
+            if !closes {
+                player.poll_at(30.0);
+                player.poll_at(40.0);
+                player.continues(&[(OTHER, 50)]);
+            }
+            player.return_to_film(); // the pill
+            player.settle();
+            player.is_on_screen(&song);
+
+            // Another session: they are hidden in it, and there again after it.
+            player.set_private(true);
+            player.poll();
+            player.continues(&[]);
+            player.set_private(false);
+            player.poll();
+            player.continues(&[(OTHER, 50)]);
+        }
+    });
+}

@@ -699,6 +699,8 @@ pub(crate) struct LibrarySurface {
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
     policy_turn: Cell<u64>,
+    /// The `policy_turn` whose places were asked for: see [`Self::keep_places_again`].
+    places_asked: Cell<Option<u64>>,
     /// The client signed in and then got no policy: it takes no other sign-in.
     unusable_client: Cell<bool>,
     /// The waiting title the viewer chose while signed out.
@@ -963,6 +965,7 @@ impl LibrarySurface {
             policy_error: RefCell::default(),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
+            places_asked: Cell::new(None),
             unusable_client: Cell::new(false),
             chosen_title: RefCell::new(None),
             resume_turn: Cell::new(0),
