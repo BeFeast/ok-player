@@ -623,7 +623,13 @@ public sealed partial class SettingsWindow : Window
         FilterShortcutRows();
         if (_shortcutsUnread)
             foreach (ShortcutEditorRow row in _shortcutRows)
+            {
                 row.PrimaryButton.IsEnabled = row.SecondaryButton.IsEnabled = false;
+                // Without colours of their own the labels take the one of a disabled button.
+                row.PrimaryLabel.ClearValue(TextBlock.ForegroundProperty);
+                row.SecondaryLabel.ClearValue(TextBlock.ForegroundProperty);
+                row.SecondaryButton.BorderBrush = row.PrimaryButton.BorderBrush;
+            }
     }
 
     private ShortcutEditorRow BuildShortcutEditorRow(
