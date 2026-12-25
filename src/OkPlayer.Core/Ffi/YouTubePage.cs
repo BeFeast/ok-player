@@ -51,19 +51,27 @@ public sealed record YouTubeFeedLink(string Section, string Id, string Title, in
 /// <param name="HasMore">YouTube has another page.</param>
 /// <param name="Loaded">The list was read from YouTube at some time.</param>
 /// <param name="ChannelsFresh">The channels the account subscribes to were read not long ago.</param>
+/// <param name="AccountNote">What the viewer should know about whose subscriptions these are.</param>
 public sealed record YouTubeFeed(
     string Title, IReadOnlyList<YouTubeCard> Items, IReadOnlyList<YouTubeCard> Live, int Total,
     IReadOnlyList<YouTubeFeedLink> Navigation, YouTubePrefs Prefs, bool Private, bool Damaged, bool Writable,
-    bool CanUndo, bool HasMore, bool Loaded, bool SavedTopic, bool ChannelsFresh = false);
+    bool CanUndo, bool HasMore, bool Loaded, bool SavedTopic, bool ChannelsFresh = false,
+    string? AccountNote = null);
 
 /// <param name="Error">Why it failed, for the viewer.</param>
 /// <param name="Toast">What was done, for the viewer.</param>
 /// <param name="Changed">What was watched makes a difference to the lists.</param>
 /// <param name="SignedOut">YouTube did not accept the account, or it is none for a list of subscriptions.</param>
 /// <param name="Rotated">Cookies of the account that YouTube replaced. They belong into its store.</param>
+/// <param name="AccountChannel">Which channel of the account its lists are of, when the request did not say it. It
+/// belongs into the same store, and only the core reads it. Account data, so it is never printed.</param>
 public sealed record YouTubeReply(
     string? Error = null, string? Toast = null, bool Changed = false, bool SignedOut = false,
-    IReadOnlyList<YouTubeCookie>? Rotated = null);
+    IReadOnlyList<YouTubeCookie>? Rotated = null,
+    [property: JsonPropertyName("channel")] string? AccountChannel = null)
+{
+    public override string ToString() => $"{nameof(YouTubeReply)} {{ Error = {Error}, Toast = {Toast} }}";
+}
 
 /// <summary>The core's YouTube page. Every call may wait for the disk, and <see cref="Fetch"/> for the network.</summary>
 public interface IYouTubePage : IDisposable
@@ -81,7 +89,9 @@ public interface IYouTubePage : IDisposable
     /// <param name="session">The number of <see cref="SetSession"/>. The core drops a request of an earlier one.</param>
     /// <param name="account">The cookies of the sign-in for this one request, or none. The core sends those of
     /// youtube.com to www.youtube.com only, keeps none, and uses none for a search or in a private session.</param>
-    YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account);
+    /// <param name="channel">The <see cref="YouTubeReply.AccountChannel"/> kept with these cookies. Without one the
+    /// core asks YouTube.</param>
+    YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account, string? channel = null);
 
     /// <summary>The account was signed out or replaced: drop every list, here and on the disk, and what is still being
     /// read. The marks of the viewer stay.</summary>
@@ -142,8 +152,9 @@ public sealed class YouTubePage : IYouTubePage
         return CoreJson.Decode(reply, YouTubeJson.Default.YouTubeFeed);
     }
 
-    public YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account) =>
-        Send(new FetchRequest(feed, more, session, account), nameof(feed));
+    public YouTubeReply Fetch(
+        string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account, string? channel = null) =>
+        Send(new FetchRequest(feed, more, session, account, channel), nameof(feed));
 
     public YouTubeReply Forget(ulong session) => Send(new ForgetRequest(session), nameof(session));
 
@@ -240,7 +251,13 @@ internal sealed record SessionRequest(bool Private, ulong Session) : YouTubeRequ
 
 internal sealed record ViewRequest(string Feed, string Text, int Hour, int Limit) : YouTubeRequest;
 
-internal sealed record FetchRequest(string Feed, bool More, ulong Session, IReadOnlyList<YouTubeCookie> Cookies) : YouTubeRequest;
+internal sealed record FetchRequest(
+    string Feed, bool More, ulong Session, IReadOnlyList<YouTubeCookie> Cookies,
+    [property: JsonPropertyName("channel"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? AccountChannel = null) : YouTubeRequest
+{
+    public override string ToString() => $"{nameof(FetchRequest)} {{ Feed = {Feed} }}";
+}
 
 internal sealed record ForgetRequest(ulong Session) : YouTubeRequest;
 

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::history::History;
 use crate::youtube_access::youtube_video_id;
 use crate::youtube_browse::{BrowsePage, FeedChannel, FeedVideo, is_channel_id, is_video_id};
+use crate::youtube_channel::UNKNOWN_CHANNEL;
 use crate::youtube_ranker::{DurationFilter, LiveMode, SortMode, StatusFilter};
 
 pub const USER_STATE_VERSION: u32 = 1;
@@ -1745,6 +1746,8 @@ pub struct CachedFeed {
     pub continuation: Option<String>,
 }
 
+const UNKNOWN_CHANNEL_NOTE: &str = "These are the subscriptions of the personal channel of your Google account. OK Player could not find out whether you use another channel.";
+
 /// Last fetched pages, kept apart from the user state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1753,6 +1756,10 @@ pub struct FeedCache {
     pub feeds: BTreeMap<String, CachedFeed>,
     pub channels: Vec<FeedChannel>,
     pub channels_fetched_at_unix: Option<i64>,
+    /// Whose the subscriptions and the channels are ([`Self::claim`]). Empty
+    /// while there are none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    owner: String,
     /// The subscribed-channels list while its pages still come in.
     #[serde(skip)]
     incoming_channels: Vec<FeedChannel>,
@@ -1765,12 +1772,55 @@ impl Default for FeedCache {
             feeds: BTreeMap::new(),
             channels: Vec::new(),
             channels_fetched_at_unix: None,
+            owner: String::new(),
             incoming_channels: Vec::new(),
         }
     }
 }
 
 impl FeedCache {
+    /// Everything of the account from now on is of `owner`: the name of its
+    /// channel's lists ([`crate::youtube_channel::AccountChannel::lists`]), or
+    /// [`UNKNOWN_CHANNEL`]. What another one read goes first. Call it before a
+    /// list of the account is stored. `true` when something had to go.
+    pub fn claim(&mut self, owner: &str) -> bool {
+        if self.owner == owner {
+            return false;
+        }
+        let another = !self.owner.is_empty();
+        if another {
+            *self = Self::default();
+        } else {
+            self.drop_unowned();
+        }
+        owner.clone_into(&mut self.owner);
+        another
+    }
+
+    /// Whose the lists of the account are, empty when there are none.
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// What to say about lists that were read while nobody knew the channel.
+    #[must_use]
+    pub fn account_note(&self) -> Option<&'static str> {
+        (self.owner.ends_with(UNKNOWN_CHANNEL) && self.feed(&FeedKey::Subscriptions).is_some())
+            .then_some(UNKNOWN_CHANNEL_NOTE)
+    }
+
+    /// Earlier versions did not write down whose the lists are, and read all of
+    /// them as the personal channel.
+    fn drop_unowned(&mut self) {
+        if self.owner.is_empty() {
+            self.feeds.remove(&FeedKey::Subscriptions.as_key());
+            self.channels.clear();
+            self.channels_fetched_at_unix = None;
+            self.incoming_channels.clear();
+        }
+    }
+
     /// Store a fetched page. A first page replaces the feed; a continuation
     /// page appends the cards not seen yet.
     pub fn store_page(&mut self, key: &FeedKey, page: &BrowsePage, first_page: bool, now: i64) {
@@ -2003,6 +2053,10 @@ impl YoutubeManagerStore {
             .flatten()
             .and_then(|text| serde_json::from_str::<FeedCache>(&text).ok())
             .filter(|cache| cache.version == FEED_CACHE_VERSION)
+            .map(|mut cache| {
+                cache.drop_unowned();
+                cache
+            })
             .unwrap_or_default()
     }
 

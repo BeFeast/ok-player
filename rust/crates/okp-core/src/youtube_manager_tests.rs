@@ -470,6 +470,7 @@ fn store_writes_state_and_cache_to_separate_private_files() {
         StoreWrite::Written
     );
     let mut cache = FeedCache::default();
+    cache.claim("lists1");
     cache.store_page(
         &FeedKey::Subscriptions,
         &BrowsePage {

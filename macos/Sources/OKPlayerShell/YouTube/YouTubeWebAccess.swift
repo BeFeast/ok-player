@@ -19,6 +19,10 @@ protocol YouTubeWebAccessing: AnyObject {
     func exportCookies(completion: @escaping ([WebCookie]) -> Void)
     /// Write rotated cookies back to the sign-in store.
     func store(cookies: [WebCookie], completion: @escaping () -> Void)
+    /// The channel kept with the sign-in, if YouTube has said which one it is.
+    func accountChannel(completion: @escaping (String?) -> Void)
+    /// Keep it, or forget the one of an earlier sign-in.
+    func store(accountChannel: String?, completion: @escaping () -> Void)
     /// Show the sign-in window; `true` once a YouTube session exists.
     func presentSignIn(completion: @escaping (Bool) -> Void)
     /// Clear the sign-in store.
@@ -29,6 +33,8 @@ protocol YouTubeWebAccessing: AnyObject {
 
 extension YouTubeWebAccessing {
     func prewarmStore() {}
+    func accountChannel(completion: @escaping (String?) -> Void) { completion(nil) }
+    func store(accountChannel: String?, completion: @escaping () -> Void) { completion() }
 }
 
 /// The player's own web views for YouTube (#1117).
@@ -65,6 +71,8 @@ final class YouTubeWebAccess: NSObject, YouTubeWebAccessing {
     private let defaults: UserDefaults
     private var minters: [PoTokenMinter] = []
     private var signInWindow: YouTubeSignInWindow?
+    /// The newest write of the channel. An earlier one that is still under way ends.
+    private var channelWrite: UInt64 = 0
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -112,6 +120,38 @@ final class YouTubeWebAccess: NSObject, YouTubeWebAccessing {
         group.notify(queue: .main, execute: completion)
     }
 
+    func accountChannel(completion: @escaping (String?) -> Void) {
+        let store = signInStore.httpCookieStore
+        store.getAllCookies { cookies in
+            guard cookies.isEmpty else {
+                completion(cookies.first(where: YouTubeCookies.isChannel)?.value)
+                return
+            }
+            // A cold WebKit store may return an empty snapshot.
+            store.getAllCookies { completion($0.first(where: YouTubeCookies.isChannel)?.value) }
+        }
+    }
+
+    func store(accountChannel: String?, completion: @escaping () -> Void) {
+        channelWrite &+= 1
+        let write = channelWrite
+        let store = signInStore.httpCookieStore
+        store.getAllCookies { cookies in
+            let group = DispatchGroup()
+            for old in cookies.filter(YouTubeCookies.isChannel) {
+                group.enter()
+                store.delete(old) { group.leave() }
+            }
+            group.notify(queue: .main) { [weak self] in
+                guard let self, write == self.channelWrite, let accountChannel, let cookie = YouTubeCookies.channelCookie(accountChannel) else {
+                    completion()
+                    return
+                }
+                store.setCookie(cookie) { completion() }
+            }
+        }
+    }
+
     func presentSignIn(completion: @escaping (Bool) -> Void) {
         if let open = signInWindow {
             open.window.makeKeyAndOrderFront(nil)
@@ -126,6 +166,7 @@ final class YouTubeWebAccess: NSObject, YouTubeWebAccessing {
     }
 
     func signOut(completion: @escaping () -> Void) {
+        channelWrite &+= 1
         signInStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast,
                                completionHandler: completion)
     }

@@ -1324,7 +1324,13 @@ fn film_libraries_stay_apart_and_the_main_one_leads() {
 
 #[test]
 fn subscriptions_use_the_sign_in_and_search_never_does() {
+    let settings = json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": "100000000000000000001"});
     let site = youtube::Server::start(vec![
+        youtube::http(
+            200,
+            &[],
+            &crate::youtube_channel::tests::web_page(&settings),
+        ),
         youtube::http(200, &[], &youtube::legacy_subscriptions_reply().to_string()),
         youtube::http(200, &[], &youtube::search_reply().to_string()),
         youtube::http(200, &[], &youtube::search_reply().to_string()),
@@ -1340,6 +1346,7 @@ fn subscriptions_use_the_sign_in_and_search_never_does() {
         .json();
     assert_eq!(feed["layout"], "videos");
     assert_eq!(feed["next"], "4qmFsgLegacyNext");
+    assert_eq!(feed["title"], "Subscriptions");
     assert!(!titles(&feed).contains(&"Album premiere"));
     // A cursor the player never gave out does not reach the account.
     let made_up = "/v1/browse?node=youtube.subscriptions&cursor=4qmFsgMadeUp";
@@ -1404,13 +1411,76 @@ fn subscriptions_use_the_sign_in_and_search_never_does() {
     );
 
     let requests = site.finish();
-    assert!(requests[0].headers.contains("sapisidhash"));
-    for search in &requests[1..] {
+    assert_eq!(requests[0].target, "/");
+    assert!(requests[1].headers.contains("sapisidhash"));
+    let page_id = "x-goog-pageid: 100000000000000000001\r\n";
+    assert!(requests[1].headers.contains(page_id));
+    assert_eq!(requests.len(), 4);
+    for search in &requests[2..] {
+        assert!(!search.headers.contains("x-goog-pageid"));
         assert!(search.target.contains("/search"));
         assert!(!search.headers.contains("cookie:"));
         assert!(!search.headers.contains("authorization:"));
     }
-    assert_eq!(requests[1].body["query"], "home lab");
+    assert_eq!(requests[2].body["query"], "home lab");
+}
+
+#[test]
+fn a_phone_sees_the_channel_of_the_sign_in_there_is_now() {
+    let web_page = |id: &str| {
+        let settings = json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": id});
+        youtube::http(
+            200,
+            &[],
+            &crate::youtube_channel::tests::web_page(&settings),
+        )
+    };
+    let feed = || youtube::http(200, &[], &youtube::legacy_subscriptions_reply().to_string());
+    let site = youtube::Server::start(vec![
+        youtube::http(500, &[], ""),
+        feed(),
+        web_page("100000000000000000001"),
+        feed(),
+        feed(),
+        web_page("100000000000000000002"),
+        feed(),
+        web_page("100000000000000000002"),
+        feed(),
+    ]);
+    let client = YoutubeBrowseClient::for_loopback_test(site.origin.clone(), youtube::NOW);
+    let player = Player::with(client);
+    let token = player.pair(CLIENT);
+    let set = |account| *player.shell.youtube.lock().unwrap() = account;
+    let title = || {
+        let reply = player.get("/v1/browse?node=youtube.subscriptions", &token);
+        reply.json()["title"].as_str().unwrap().to_owned()
+    };
+    set(YoutubeAccount::Cookies(youtube::signed_jar()));
+    assert_eq!(title(), "Subscriptions of your personal channel");
+    assert_eq!(title(), "Subscriptions");
+    assert_eq!(title(), "Subscriptions");
+    let mut other = youtube::signed_jar();
+    other[0].value = "another".into();
+    set(YoutubeAccount::Cookies(other.clone()));
+    assert_eq!(title(), "Subscriptions");
+    // A private session leaves nothing of it.
+    set(YoutubeAccount::Private);
+    let refused = player.get("/v1/browse?node=youtube.subscriptions", &token);
+    assert_ne!(refused.status, 200);
+    set(YoutubeAccount::Cookies(other));
+    assert_eq!(title(), "Subscriptions");
+
+    let sent: Vec<Option<String>> = site
+        .finish()
+        .into_iter()
+        .filter(|request| request.target != "/")
+        .map(|request| {
+            let header = request.headers.split("x-goog-pageid: ").nth(1)?;
+            Some(header.lines().next()?.to_owned())
+        })
+        .collect();
+    let brand = |last: &str| Some(format!("10000000000000000000{last}"));
+    assert_eq!(sent, [None, brand("1"), brand("1"), brand("2"), brand("2")]);
 }
 
 #[test]
