@@ -2979,7 +2979,7 @@ impl LibrarySurface {
             .unwrap_or(0);
 
         let win = gtk::Window::builder()
-            .title(photos[start_idx].1.as_str())
+            .title("Photo") // the task bar shows it; the name is in the header
             .default_width(960)
             .default_height(720)
             .modal(false)
@@ -3028,7 +3028,6 @@ impl LibrarySurface {
         let refresh: Rc<dyn Fn()> = {
             let idx = Rc::clone(&idx);
             let photos = Rc::clone(&photos);
-            let win = win.clone();
             let title_label = title_label.clone();
             let counter_label = counter_label.clone();
             let prev_btn = prev_btn.clone();
@@ -3038,7 +3037,6 @@ impl LibrarySurface {
             Rc::new(move || {
                 let i = idx.get();
                 let (id, title) = &photos[i];
-                win.set_title(Some(title));
                 title_label.set_text(title);
                 counter_label.set_text(&format!("{} / {}", i + 1, photos.len()));
                 prev_btn.set_sensitive(i > 0);
@@ -3502,11 +3500,16 @@ impl LibrarySurface {
                     .iter()
                     .map(|url| PlaylistItem::Url((*url).to_owned()))
                     .collect();
+                let late = private && !me.state.borrow().private_session;
                 if append {
-                    me.append_album(items);
+                    // Up Next may be another one by now, and a public one.
+                    if late && crate::music_lane::appends_in_public(&me.state.borrow()) {
+                        me.show_toast("The private session is over. Add the album again.");
+                    } else {
+                        me.append_album(items);
+                    }
                     return;
                 }
-                let late = private && !me.state.borrow().private_session;
                 if late {
                     crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
                 }

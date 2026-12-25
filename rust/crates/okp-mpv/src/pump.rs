@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -430,16 +430,26 @@ impl EventPump {
         self.shared.entry_floor.load(Ordering::Acquire) + 1
     }
 
-    pub(crate) fn begin_media_load(&self) {
+    /// `path` is the local file that loads. One that repeats keeps its performer and album.
+    pub(crate) fn begin_media_load(&self, path: Option<&Path>) {
+        let repeats = path.is_some() && lock(&self.shared.media_source).as_deref() == path;
         let mut snapshot = lock(&self.shared.snapshot);
         snapshot.video_dimensions = None;
         snapshot.media_info = None;
         snapshot.media_info_entry = None;
+        if !repeats {
+            snapshot.audio_metadata = None;
+        }
         drop(snapshot);
         lock(&self.shared.diagnostic_messages).clear();
         self.shared
             .decoder_warning_reported
             .store(false, Ordering::Release);
+    }
+
+    /// The performer and the album go with the song, before another title stands beside them.
+    pub(crate) fn forget_audio_metadata(&self) {
+        lock(&self.shared.snapshot).audio_metadata = None;
     }
 
     /// Drain the lifecycle events queued since the last call, oldest first.
@@ -780,6 +790,12 @@ fn drain_events(
                     && lifecycle.loaded == ended_entry
                     && lock(&shared.snapshot).video_dimensions.is_some();
                 let reason = played_end_reason(reason, picture_played);
+                if !reason.is_eof() {
+                    // It was stopped or replaced. A read that was under way then may have put
+                    // its tags back since. One that has ended is still the media that is shown.
+                    flags.audio_metadata = false;
+                    lock(&shared.snapshot).audio_metadata = None;
+                }
                 if lifecycle.loaded == ended_entry {
                     lifecycle.loaded = None;
                     lock(&shared.snapshot).media_info_entry = None;

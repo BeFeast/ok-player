@@ -92,6 +92,15 @@ pub(crate) fn holds_library_songs(state: &PlayerState) -> bool {
     })
 }
 
+/// Whether [`append_album`] would add to a queue that is not of a private session.
+pub(crate) fn appends_in_public(state: &PlayerState) -> bool {
+    if state.lanes.is_loaded() && state.lanes.active() == MediaLane::Music {
+        return !state.playlist.is_private();
+    }
+    let parked = state.lanes.parked();
+    parked.is_some_and(|parked| parked.lane == MediaLane::Music && !parked.queue.is_private())
+}
+
 /// Append to Music even while the video lane is in front.
 pub(crate) fn append_album(
     state: &Rc<RefCell<PlayerState>>,
@@ -304,6 +313,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         state.playlist = incoming.queue;
         asked
     };
+    let before = state.borrow().source_generation;
     let opened = open_current(state, position, private);
     state.borrow_mut().opening_from_private = asked;
     if let Some(row) = kept_out {
@@ -328,6 +338,11 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     // Nothing changed hands: what was loaded is loaded, and the other lane is parked again.
     let mut state = state.borrow_mut();
     state.remote.parked_again(unnamed);
+    if state.source_generation != before {
+        // Its failure card is in front, and names it.
+        let source = state.source_generation;
+        state.remote.same_media(unnamed, source);
+    }
     let refused = ParkedLane {
         lane,
         queue: std::mem::take(&mut state.playlist),
