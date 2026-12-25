@@ -1073,6 +1073,15 @@ mod tests {
         });
     }
 
+    /// The worker that writes the lists may be on a slow disk: wait for what it does.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            settle_main_loop(1);
+        }
+    }
+
     #[test]
     #[ignore = "needs a display server"]
     fn youtube_lists_leave_the_screen_with_their_sign_in_and_stay_with_it() {
@@ -1123,30 +1132,26 @@ mod tests {
             view.save_cache();
             view.render();
             window.present();
-            settle_main_loop(25);
             let saved = view.data.borrow().store.feed_cache_path();
-            let on_disk = || {
-                std::fs::read_to_string(&saved)
-                    .unwrap()
-                    .contains("vidOne00001")
-            };
+            let on_disk =
+                || std::fs::read_to_string(&saved).is_ok_and(|lists| lists.contains("vidOne00001"));
+            until("the lists are saved", on_disk);
             assert_eq!(view.cards.borrow().len(), 1);
-            assert!(on_disk());
 
             // The same sign-in once more.
             view.account_changed();
             assert_eq!(view.cards.borrow().len(), 0);
-            settle_main_loop(25);
-            assert_eq!(view.cards.borrow().len(), 1);
+            until("the lists are back", || view.cards.borrow().len() == 1);
+            assert!(on_disk());
 
             choose(file("two"));
             view.account_changed();
             assert_eq!(view.cards.borrow().len(), 0);
             // What the viewer opens meanwhile does not call the look off.
             view.generation.set(view.generation.get() + 1);
-            settle_main_loop(25);
+            until("the lists leave the disk", || !on_disk());
+            settle_main_loop(1);
             assert_eq!(view.cards.borrow().len(), 0);
-            assert!(!on_disk());
             window.close();
         });
     }
@@ -1204,31 +1209,26 @@ mod tests {
                 }
                 view.save_cache();
                 view.render();
-                settle_main_loop(25);
                 let saved = view.data.borrow().store.feed_cache_path();
                 let on_disk = || {
-                    std::fs::read_to_string(&saved)
-                        .unwrap()
-                        .contains("vidOther001")
+                    std::fs::read_to_string(&saved).is_ok_and(|lists| lists.contains("vidOther001"))
                 };
-                assert!(on_disk() && view.cards.borrow().len() == 1);
+                until("the lists are saved", on_disk);
+                assert_eq!(view.cards.borrow().len(), 1);
 
                 view.fetch(None, None);
                 if !stays {
                     view.generation.set(view.generation.get() + 1);
                     view.busy.set(false);
                 }
-                for _ in 0..200 {
-                    settle_main_loop(1);
-                    if served.is_finished() && !view.busy.get() {
-                        break;
-                    }
-                }
-                settle_main_loop(25);
-                assert!(served.is_finished());
+                until("YouTube has answered", || {
+                    served.is_finished() && !view.busy.get()
+                });
                 assert_eq!(served.join().unwrap().len(), requests);
-                assert!(!on_disk());
-                assert_eq!(view.cards.borrow().len(), 0);
+                until("the lists leave the disk", || !on_disk());
+                until("the lists leave the screen", || {
+                    view.cards.borrow().is_empty()
+                });
             }
 
             // A group is made of the subscriptions, so it says whose they are as well.
