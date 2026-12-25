@@ -6266,6 +6266,139 @@ Scenario 'jellyfin-refused-loading' {
   } finally { $server.Dispose() }
 }
 
+# The document of the queue is there until the disk of its film has answered, and gone before the film opens (#1650).
+Scenario 'saved-queue' {
+  if (-not $StandIn) { Skip 'the queue of the last start' $NoStandIn; return }
+  $documents = { @(Get-ChildItem $Profiles -Filter 'queue-resume*.json' | ForEach-Object Name) -join ', ' }
+  $list = Join-Path $Media 'saved-queue.m3u'
+  '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[3]) | Set-Content $list
+  # A film with one more behind it and Repeat on, closed at a place of its own.
+  $leave = {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @($list) $Films[1]
+    Step-Forward 2
+    $script:Left = & $shows
+    Assert (Open-UpNext) 'Up Next has not opened.'
+    Press (Find-Id 'RepeatButton' $MainWindow); Start-Sleep -Milliseconds 700
+    [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+    $off = $Left.Repeat; $script:Left.Repeat = Get-Mark 'RepeatButton'
+    Assert ((Get-Difference $off $Left.Repeat) -gt 0) 'Repeat is not on.'
+    Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500
+    Stop-Player
+    Write-Line "  left: $($Left.Rows), at $($Left.Time) s; on disk: $(& $documents)"
+    Assert (& $documents) 'No document was left.'
+  }
+  $shows = {
+    $time = Get-PlayingTime
+    Assert (Open-UpNext) 'There is no queue.'
+    [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+    $rows = (Get-UpNext) -join ' / '; $repeat = Get-Mark 'RepeatButton'
+    Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500
+    [pscustomobject]@{ Time = $time; Rows = $rows; Repeat = $repeat }
+  }
+  $assertBack = { param([string]$When)
+    Set-Size $MainWindow 1280 800
+    Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    $now = & $shows
+    Save-Picture $When $MainWindow
+    Write-Line "  ${When}: $($now.Rows), at $($now.Time) s, Repeat differs by $(Get-Difference $Left.Repeat $now.Repeat); on disk: '$(& $documents)'"
+    Assert ($now.Rows -eq $Left.Rows) 'The queue is another one.'
+    Assert ([Math]::Abs($now.Time - $Left.Time) -le 2) 'The place is another one.'
+    Assert ((Get-Difference $Left.Repeat $now.Repeat) -eq 0) 'Repeat is off.'
+  }
+  $assertNothing = { param([string]$When)
+    Set-Size $MainWindow 1280 800
+    Start-Sleep -Seconds 2
+    Save-Picture $When $MainWindow
+    Write-Line "  ${When}: on disk '$(& $documents)'"
+    Assert (Test-Shown 'Pick up where you left off*' 'Text' $MainWindow) 'It is not on Home.'
+    Assert (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ChaptersButton' })) 'A film is open.'
+  }
+  Step 'the queue is back at the next start, and once the viewer has closed it, at none after that' {
+    & $leave
+    Start-Player
+    & $assertBack 'the next start'
+    Assert (-not (& $documents)) 'The document is still there while the film is open.'
+    Close-Media
+    Stop-Player
+    foreach ($start in 'the start after it was closed', 'one more start') {
+      Start-Player
+      & $assertNothing $start
+      Stop-Player
+    }
+  }
+  Step 'a player that is closed as soon as it opens costs no queue' {
+    & $leave
+    foreach ($wait in 0, 300, 1200) {
+      $script:Player = [Diagnostics.Process]::Start($App)
+      $window = Wait-For 'the window of the player' { Get-AppWindows | Select-Object -First 1 } 60
+      Start-Sleep -Milliseconds $wait
+      [Desk]::PostMessage($window, 0x10, 0, 0) | Out-Null
+      Assert ($Player.WaitForExit(15000)) 'It did not end.'
+      Write-Line "  closed after $wait ms, code $($Player.ExitCode); on disk: '$(& $documents)'"
+      Assert (& $documents) 'The document is gone.'
+    }
+    Start-Player
+    & $assertBack 'the start after three short ones'
+  }
+  Step 'a file that is opened from Explorer replaces the queue, also for the next start' {
+    & $leave
+    Start-Player @((Get-FilmPath $Films[4]))
+    Set-Size $MainWindow 1280 800
+    Find "$($Films[4])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 2
+    Close-Media
+    Stop-Player
+    Start-Player
+    & $assertNothing 'the start after the file'
+  }
+  Step 'a private session right after the start costs no queue' {
+    & $leave
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 1
+    Switch-PrivateTo $true -Playing
+    Stop-Player
+    Write-Line "  closed in it; on disk: '$(& $documents)'"
+    Start-Player
+    & $assertBack 'the start after the session'
+  }
+  # What a virus scanner or a backup may do. This says what happens, and only an end of the player counts as a failure.
+  Step 'a document that another program holds does not hold up the start' {
+    foreach ($seconds in 0.1, 60) {
+      & $leave
+      $file = Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1
+      $holds = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read') # nobody may move or delete it
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      try {
+        if ($seconds -lt 1) {
+          $script:Player = [Diagnostics.Process]::Start($App)
+          Start-Sleep -Milliseconds ($seconds * 1000)
+          $holds.Dispose()
+          $script:MainWindow = Wait-For 'the window of the player' { Get-AppWindows | Select-Object -First 1 } 60
+          Start-Sleep -Seconds 3
+        } else { Start-Player }
+        Assert (-not $Player.HasExited) 'The player ended.'
+        Set-Size $MainWindow 1280 800
+        Start-Sleep -Seconds 2
+        $open = [bool](Find-All "$($Films[1])*" 'Text' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'TitleText' })
+        Save-Picture "held for $seconds s" $MainWindow
+        Write-Line "  held for $seconds s: the film is open: $open; on disk: '$(& $documents)'"
+      } finally { $holds.Dispose() }
+      Stop-Player
+      Write-Line "  after the end: '$(& $documents)'"
+      Start-Player
+      Start-Sleep -Seconds 2
+      Write-Line "  the next start: the film is open: $([bool](Find-All "$($Films[1])*" 'Text' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'TitleText' }))"
+      Stop-Player
+    }
+  }
+}
+
 Scenario 'tracks-after-restart' {
   if (-not $StandIn) { Skip 'the tracks of the next episode after a restart' $NoStandIn; return }
   $mark = [char]0x2713
