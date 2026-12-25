@@ -541,13 +541,22 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
     [Fact]
     public void A_private_session_that_begins_during_a_save_leaves_the_file_as_it_was()
     {
-        var account = SignedIn();
+        bool written = false; // a new file next to it, seen at any look at the session
+        bool IsPrivate()
+        {
+            written |= _private && Directory.GetFiles(_folder, "*.tmp").Length > 0;
+            return _private;
+        }
+        var account = new YouTubeAccount(_folder, _protector, () => _now, IsPrivate);
+        _open.Add(account);
+        Assert.True(account.Save(SignInSamples.SignedIn()));
         string file = Path.Combine(_folder, YouTubeAccount.FileName);
         byte[] before = File.ReadAllBytes(file);
         _protector.Protecting = () => _private = true;
         using (var run = account.BeginFeed()!)
             run.Learned(Brand);
         Assert.True(_private);
+        Assert.False(written);
         Assert.Equal(before, File.ReadAllBytes(file));
         Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
     }
