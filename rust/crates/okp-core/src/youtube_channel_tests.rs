@@ -54,6 +54,7 @@ fn a_page_that_does_not_say_is_not_the_personal_channel() {
         json!({"LOGGED_IN": true, "DATASYNC_ID": "100000001||200000002||"}),
         json!({"LOGGED_IN": true, "DATASYNC_ID": "100000001||||"}),
         json!({"LOGGED_IN": true, "DATASYNC_ID": "100000001|||"}),
+        json!({"LOGGED_IN": true, "DATASYNC_ID": "100000001|200000002||"}),
         json!({"LOGGED_IN": true, "DATASYNC_ID": "||200000000000000000002"}),
         json!({"LOGGED_IN": true, "SESSION_INDEX": "first", "DATASYNC_ID": "200000000000000000002||"}),
         json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": 7}),

@@ -610,7 +610,10 @@ fn an_unknown_channel_shows_the_personal_lists_and_says_so_until_it_is_known() {
     assert!(!saved_lists(dir.path()).contains("vidPersonal"));
     for page in [&page, &YoutubePage::new(dir.path(), false)] {
         let shown = view(page, "subscriptions");
-        assert_eq!((&shown["loaded"], &shown["total"]), (&json!(false), &json!(0)));
+        assert_eq!(
+            (&shown["loaded"], &shown["total"]),
+            (&json!(false), &json!(0))
+        );
         assert_eq!(shown["account_note"], Value::Null);
         assert_eq!(shown["channels_fresh"], false);
     }
@@ -804,4 +807,24 @@ fn saved_lists_that_could_not_be_removed_are_not_shown_to_the_next_sign_in() {
     (0..2).for_each(|_| permit.send(()).unwrap());
     fetch(&unknown, "subscriptions", None);
     assert_eq!(account_is(&unknown, None), 1);
+}
+
+#[test]
+fn a_session_that_ends_once_the_channel_is_known_sends_no_cookies() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let page = Arc::new(page(dir.path(), false, &origin));
+    let ending = page.clone();
+    *page.channel_known.lock().unwrap() = Some(Box::new(move || {
+        let private = json!({"op": "session", "private": true, "session": 1});
+        assert_eq!(ask(&ending, private), json!({}));
+    }));
+    assert_eq!(fetch(&page, "subscriptions", Some(BRAND)), json!({}));
+    assert!(page.channel_known.lock().unwrap().is_none());
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
