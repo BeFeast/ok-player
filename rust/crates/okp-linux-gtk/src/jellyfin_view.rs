@@ -3494,6 +3494,10 @@ impl LibrarySurface {
                     me.append_album(items);
                     return;
                 }
+                let late = private && !me.state.borrow().private_session;
+                if late {
+                    crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
+                }
                 if crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0) {
                     if let Some(handler) = me.on_played.borrow().clone() {
                         handler(MediaLane::Music);
