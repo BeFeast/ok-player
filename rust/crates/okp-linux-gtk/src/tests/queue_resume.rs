@@ -2847,3 +2847,51 @@ fn a_public_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up
     run.is_told_to_nobody();
     assert!(names_nothing(&run.state.borrow()));
 }
+
+#[test]
+fn the_video_under_a_song_that_a_private_session_asked_for_is_looked_up_without_the_sign_in() {
+    let folder = Folder::new();
+    let run = folder.waiting();
+    run.play_a_song(&folder);
+    run.answer_with(&folder, NEVER);
+    {
+        let mut state = run.state.borrow_mut();
+        state.settings.set_replay_cache_enabled(true);
+        state.replay_cache = crate::replay_cache::ReplayCacheRuntime::with_tool_for_tests(
+            folder.root.path().join("replay"),
+        );
+    }
+    let request = LaunchRequest::Open(PlaylistItem::Url(PAGE.to_owned()));
+    let request = LaunchRequest::Private(Box::new(request));
+    deliver_launch_request(&run.delivery, &run.state, request);
+    let state = run.state.borrow();
+    assert_eq!(state.current_url.as_deref(), Some(PAGE));
+    assert!(state.url_resolver.is_resolving() && state.url_resolver.is_private());
+    assert_eq!(state.replay_cache.armed_url(), None);
+    assert!(names_nothing(&state) && !state.opening_from_private);
+}
+
+#[test]
+fn a_private_film_under_a_song_stays_unnamed_when_another_film_does_not_start() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.private(true);
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    run.private(false);
+    run.play_a_song(&folder);
+    let gone = "okpjellyfin://later/film.mkv".to_owned();
+    assert!(!crate::music_lane::start_lane(
+        &run.state,
+        MediaLane::Video,
+        vec![PlaylistItem::Url(gone)],
+        0,
+        0.0
+    ));
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    assert_eq!(
+        current_history_source(&run.state.borrow()),
+        Some(folder.item(0))
+    );
+    run.is_told_to_nobody();
+}

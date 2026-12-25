@@ -148,6 +148,7 @@ pub(crate) fn start_lane(
         return false;
     };
     let change = state.borrow().lanes.plan_start(lane);
+    let parks_unnamed = state.borrow().remote.parks_unnamed();
     let outgoing = match change {
         LaneChange::ParkAndStart => park_loaded(state),
         _ => None,
@@ -169,6 +170,7 @@ pub(crate) fn start_lane(
         log_lane(state, "start");
     } else {
         // Nothing changed hands: put the queue that was loaded back.
+        state_mut.remote.parked_again(parks_unnamed);
         state_mut.playlist = previous;
         if let Some(outgoing) = outgoing {
             state_mut.playlist = outgoing.queue;
@@ -288,14 +290,17 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let (arrived, private) = (incoming.arrived, incoming.private);
     let title = incoming.title;
     let kept_out = crate::queue_resume::kept_out_row(&state.borrow(), &incoming.queue);
-    {
+    // It may be asked for by something that is itself opened from a private session.
+    let asked = {
         let mut state = state.borrow_mut();
+        let asked = state.opening_from_private;
         // The film itself, and not what follows in its queue.
-        state.opening_from_private = unnamed || kept_out.is_some() && incoming.queue.is_private();
+        state.opening_from_private |= unnamed || kept_out.is_some() && incoming.queue.is_private();
         state.playlist = incoming.queue;
-    }
+        asked
+    };
     let opened = open_current(state, position, private);
-    state.borrow_mut().opening_from_private = false;
+    state.borrow_mut().opening_from_private = asked;
     if let Some(row) = kept_out {
         state.borrow_mut().history.suppress_source(&row);
     }
