@@ -766,12 +766,16 @@ fn section_heading(title: &str) -> gtk::Box {
 }
 
 /// A FlowBox whose children are buttons: focus and activation stay with the buttons.
-fn button_flow(class: &str, min: u32, max: u32, homogeneous: bool) -> gtk::FlowBox {
+///
+/// Homogeneous, because of what a FlowBox asks for otherwise: with a minimum of one child per
+/// line its natural width is one child. Aligned to the start it then gets that width and
+/// stacks its children, while its parent has kept the height of the full width (#1624).
+fn button_flow(class: &str, max: u32) -> gtk::FlowBox {
     let flow = gtk::FlowBox::new();
     flow.add_css_class(class);
     flow.set_selection_mode(gtk::SelectionMode::None);
-    flow.set_homogeneous(homogeneous);
-    flow.set_min_children_per_line(min);
+    flow.set_homogeneous(true);
+    flow.set_min_children_per_line(1);
     flow.set_max_children_per_line(max);
     flow.set_valign(gtk::Align::Start);
     flow
@@ -937,9 +941,9 @@ impl HomePage {
 
         // Pictures while there is room for them side by side; rows in one column.
         let flow = if narrow {
-            button_flow("okp-recent-tiles", 1, 1, true)
+            button_flow("okp-recent-tiles", 1)
         } else {
-            let flow = button_flow("okp-continue-cards", 1, HOME_CONTINUE_LIMIT as u32, false);
+            let flow = button_flow("okp-continue-cards", HOME_CONTINUE_LIMIT as u32);
             flow.set_halign(gtk::Align::Start);
             // Each card carries 6 pixels of its own padding for its hover tint.
             flow.set_column_spacing(2);
@@ -950,7 +954,7 @@ impl HomePage {
         let to_continue = HomeShelf::new("Continue", flow, !narrow);
         content.append(&to_continue.section);
 
-        let tiles = button_flow("okp-recent-tiles", 1, 3, true);
+        let tiles = button_flow("okp-recent-tiles", 3);
         tiles.set_column_spacing(10);
         tiles.set_row_spacing(4);
         let recent = HomeShelf::new("Recently played", tiles, false);
@@ -1950,7 +1954,8 @@ pub(crate) fn start_page(
     let keys = gtk::FlowBox::new();
     keys.add_css_class("okp-start-keys");
     keys.set_selection_mode(gtk::SelectionMode::None);
-    keys.set_homogeneous(false);
+    // As in `button_flow`: otherwise the keys stack over what is below them.
+    keys.set_homogeneous(true);
     keys.set_halign(gtk::Align::Start);
     keys.set_min_children_per_line(1);
     keys.set_max_children_per_line(3);
@@ -1983,7 +1988,7 @@ pub(crate) fn start_page(
     let libraries = gtk::Box::new(gtk::Orientation::Vertical, 10);
     libraries.add_css_class("okp-home-section");
     libraries.append(&section_heading("Libraries"));
-    let rows = button_flow("okp-start-libraries", 1, 2, true);
+    let rows = button_flow("okp-start-libraries", 2);
     rows.set_column_spacing(10);
     rows.set_row_spacing(8);
     // Back onto the lead's left edge: the section sits 6 pixels outside it for the tiles.
