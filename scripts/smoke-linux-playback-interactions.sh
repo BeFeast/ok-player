@@ -32,12 +32,13 @@ if [[ -n "${OKP_XVFB_SERVER_NUM:-}" ]]; then
   xvfb_args=(-n "$OKP_XVFB_SERVER_NUM")
 fi
 
-if ! env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+status=0
+env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run "${xvfb_args[@]}" --server-args='-screen 0 1280x900x24 -nolisten tcp' \
   dbus-run-session -- bash -s -- "$BINARY" "$FIXTURE" "$OUT_DIR" "$IDLE_OSC_ASSERT" \
   "$ROOT/scripts/measure-linux-video-click.py" \
-    >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
+    >"$OUT_DIR/session.log" 2>&1 <<'SMOKE' || status=$?
 set -euo pipefail
 
 BINARY="$1"
@@ -52,6 +53,8 @@ export NO_AT_BRIDGE=1
 export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=XFCE
 export LIBGL_ALWAYS_SOFTWARE=1
+# A history of its own: Home lists what earlier runs played, also where the bar was.
+export XDG_CONFIG_HOME="$OUT_DIR/config" XDG_STATE_HOME="$OUT_DIR/state" XDG_CACHE_HOME="$OUT_DIR/cache"
 export OKP_DEBUG_INTERACTIONS=1
 export OKP_PLAYBACK_FRAME_PREVIEW=bright
 export OKP_FIXED_VIEWPORT_SMOKE=1
@@ -68,7 +71,46 @@ cleanup() {
   kill "$wm_pid" 2>/dev/null || true
 }
 trap cleanup EXIT
-sleep 1
+for _ in $(seq 1 600); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break
+  sleep 0.05
+done
+xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || {
+  echo "xfwm4 did not become ready" >&2
+  exit 75
+}
+
+# "X Y W H" of a part of the window, whole pixels, as the player last published it.
+part() {
+  awk -v prefix="interaction: geometry part=$1 " '
+    index($0, prefix) == 1 {
+      for (i = 1; i <= NF; i++) { split($i, pair, "="); value[pair[1]] = pair[2] }
+      found = 1
+    }
+    END {
+      if (!found) exit 1
+      printf "%d %d %d %d\n", value["local-x"], value["local-y"], value["w"], value["h"]
+    }' "$OUT_DIR/app.log" || { echo "the player published no place for $1" >&2; return 1; }
+}
+
+# "X Y" in the middle of a part.
+middle() {
+  local x y w h place
+  place="$(part "$1")" || return 1
+  read -r x y w h <<<"$place"
+  echo "$((x + w / 2)) $((y + h / 2))"
+}
+
+click_part() {
+  local place x y
+  place="$(middle "$1")" || exit 1
+  read -r x y <<<"$place"
+  xdotool mousemove --window "$window_id" "$x" "$y" click 1
+}
+
+is_fullscreen() {
+  xprop -id "$window_id" _NET_WM_STATE | grep -q _NET_WM_STATE_FULLSCREEN
+}
 
 timeout 90s "$BINARY" "$FIXTURE" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
@@ -87,14 +129,21 @@ read -r _ single_click_latency_ms input_ms end_to_end_ms <<<"$timing"
 echo "$single_click_latency_ms" >"$OUT_DIR/single-click-latency-ms.txt"
 sleep 4
 import -window "$window_id" "$OUT_DIR/single-click-paused.png"
-paused_bottom_max="$(magick "$OUT_DIR/single-click-paused.png" -crop 1088x80+16+582 -colorspace gray -format '%[fx:maxima]' info:)"
+pill="$(part osc-pill-0)"
+read -r pill_x pill_y pill_w pill_h <<<"$pill"
+paused_bottom_max="$(magick "$OUT_DIR/single-click-paused.png" -crop "${pill_w}x${pill_h}+${pill_x}+${pill_y}" -colorspace gray -format '%[fx:maxima]' info:)"
 awk -v value="$paused_bottom_max" 'BEGIN { exit !(value > 0.50) }' || {
   echo "single click did not pause/pin chrome: bottom maxima=$paused_bottom_max" >&2
   exit 1
 }
 
+# The bar numbers its slots in the order of OscControlId::CANONICAL_ORDER. A changed order
+# does not go unnoticed: each click below has to do what its control does.
+time_label=osc-slot-5
+chapters_button=osc-slot-10
+
 # The trailing label is a real click target and toggles remaining -> total.
-xdotool mousemove --window "$window_id" 610 638 click 1
+click_part "$time_label"
 sleep 1
 grep -q 'interaction: time-label=Total' "$OUT_DIR/app.log" || {
   echo "time label click did not toggle to total" >&2
@@ -104,10 +153,15 @@ grep -q 'interaction: time-label=Total' "$OUT_DIR/app.log" || {
 # Seek and panel actions live above the GLArea. They must not reach the video
 # click handler while remaining functional targets of their own.
 commits_before="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
-xdotool mousemove --window "$window_id" 400 638 click 1
-xdotool mousemove --window "$window_id" 914 638 click 1
+click_part osc-timeline-0
+panel_from=$(( $(wc -l <"$OUT_DIR/app.log") + 1 ))
+click_part "$chapters_button"
 sleep 1
-xdotool mousemove --window "$window_id" 914 638 click 1
+tail -n +"$panel_from" "$OUT_DIR/app.log" | grep -q '^interaction: geometry part=side-panel ' || {
+  echo "the Chapters button did not open the side panel" >&2
+  exit 1
+}
+click_part "$chapters_button"
 sleep 1
 commits_after="$(grep -c 'video-single-click-released' "$OUT_DIR/app.log" || true)"
 [[ "$commits_before" == "$commits_after" ]] || {
@@ -150,7 +204,7 @@ sleep 1
 xwininfo -id "$window_id" >"$OUT_DIR/fullscreen.xwininfo"
 fs_width="$(awk '/Width:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
 fs_height="$(awk '/Height:/ {print $2; exit}' "$OUT_DIR/fullscreen.xwininfo")"
-[[ "$fs_width" == 1280 && "$fs_height" == 900 ]] || {
+is_fullscreen && [[ "$fs_width" == 1280 && "$fs_height" == 900 ]] || {
   echo "double click did not enter fullscreen: ${fs_width}x${fs_height}" >&2
   exit 1
 }
@@ -176,17 +230,11 @@ double_click_toggles_before="$(grep -c 'video-double-click-fullscreen' "$OUT_DIR
 for cycle in 1 2 3 4; do
   xdotool mousemove --window "$window_id" 560 330 click --repeat 2 --delay 100 1
   sleep 1
-  cycle_width="$(xwininfo -id "$window_id" | awk '/Width:/ {print $2; exit}')"
   if (( cycle % 2 == 1 )); then
-    [[ "$cycle_width" == 1280 ]] || {
-      echo "cycle $cycle did not enter fullscreen: width=$cycle_width" >&2
-      exit 1
-    }
-  else
-    [[ "$cycle_width" != 1280 ]] || {
-      echo "cycle $cycle did not leave fullscreen: width=$cycle_width" >&2
-      exit 1
-    }
+    is_fullscreen || { echo "cycle $cycle did not enter fullscreen" >&2; exit 1; }
+  elif is_fullscreen; then
+    echo "cycle $cycle did not leave fullscreen" >&2
+    exit 1
   fi
 done
 double_click_toggles_after="$(grep -c 'video-double-click-fullscreen' "$OUT_DIR/app.log" || true)"
@@ -196,14 +244,17 @@ double_click_toggles_after="$(grep -c 'video-double-click-fullscreen' "$OUT_DIR/
 }
 # Restore the windowed geometry so the trailing chrome interactions run in a
 # known state.
-if [[ "$(xwininfo -id "$window_id" | awk '/Width:/ {print $2; exit}')" == 1280 ]]; then
+if is_fullscreen; then
   xdotool mousemove --window "$window_id" 560 330 click --repeat 2 --delay 100 1
   sleep 1
 fi
 
 # The canonical pin is a real EWMH above-state action on X11.
 import -window "$window_id" "$OUT_DIR/always-on-top-off.png"
-xdotool mousemove --window "$window_id" 959 21 click 1
+click_part window-pin-0
+pin="$(part window-pin-0)"
+read -r pin_x pin_y pin_w pin_h <<<"$pin"
+pin_crop="${pin_w}x${pin_h}+${pin_x}+${pin_y}"
 sleep 1
 xprop -id "$window_id" _NET_WM_STATE >"$OUT_DIR/window-state.txt"
 grep -q '_NET_WM_STATE_ABOVE' "$OUT_DIR/window-state.txt" || {
@@ -213,8 +264,8 @@ grep -q '_NET_WM_STATE_ABOVE' "$OUT_DIR/window-state.txt" || {
 }
 import -window "$window_id" "$OUT_DIR/always-on-top.png"
 pin_delta="$(magick compare -metric RMSE \
-  <(magick "$OUT_DIR/always-on-top-off.png" -crop 50x42+935+0 +repage png:-) \
-  <(magick "$OUT_DIR/always-on-top.png" -crop 50x42+935+0 +repage png:-) \
+  <(magick "$OUT_DIR/always-on-top-off.png" -crop "$pin_crop" +repage png:-) \
+  <(magick "$OUT_DIR/always-on-top.png" -crop "$pin_crop" +repage png:-) \
   null: 2>&1 || true)"
 pin_delta_normalized="$(sed -n 's/.*(\([^()]\+\)).*/\1/p' <<<"$pin_delta")"
 if [[ -z "$pin_delta_normalized" ]] || ! awk -v value="$pin_delta_normalized" 'BEGIN { exit !(value > 0.005) }'; then
@@ -233,6 +284,7 @@ fi
 # first idle layout, then a painted idle frame. Under the software GL stack the
 # first idle paint can trail the layout by seconds while llvmpipe compiles
 # shaders, and a capture taken earlier still shows the last playing frame.
+osc_band="${pill_w}x18+${pill_x}+$((pill_y + pill_h / 2 - 9))"
 close_from=$(( $(wc -l <"$OUT_DIR/app.log") + 1 ))
 xdotool key --clearmodifiers x
 close_trace="" idle_seq=""
@@ -265,15 +317,17 @@ if grep -q "^interaction: geometry part=osc reason=[a-z]* seq=$idle_seq " <<<"$s
 fi
 for _ in $(seq 1 40); do
   import -window "$window_id" "$OUT_DIR/close-media.png"
-  if "$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas" >/dev/null 2>&1; then
+  if "$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas" "$osc_band" >/dev/null 2>&1; then
     break
   fi
   sleep 0.5
 done
 # Assert on the last capture and report its residual: a frame still showing
 # the OSC 20 s after the idle layout is a real leak, not a late paint.
-"$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas"
-closed_identity_max="$(magick "$OUT_DIR/close-media.png" -crop 260x150+430+165 -colorspace gray -format '%[fx:maxima]' info:)"
+"$IDLE_OSC_ASSERT" "$OUT_DIR/close-media.png" "Close Media idle canvas" "$osc_band"
+headline="$(part idle-headline-0)"
+read -r headline_x headline_y headline_w headline_h <<<"$headline"
+closed_identity_max="$(magick "$OUT_DIR/close-media.png" -crop "${headline_w}x${headline_h}+${headline_x}+${headline_y}" -colorspace gray -format '%[fx:maxima]' info:)"
 awk -v value="$closed_identity_max" 'BEGIN { exit !(value > 0.60) }' || {
   echo "Close Media did not restore idle-canvas content: identity maxima=$closed_identity_max" >&2
   exit 1
@@ -307,10 +361,10 @@ cat >"$OUT_DIR/results.json" <<JSON
 }
 JSON
 SMOKE
-then
+if (( status != 0 )); then
   echo "Playback interaction smoke failed. Session log: $OUT_DIR/session.log" >&2
   cat "$OUT_DIR/session.log" >&2
-  exit 1
+  exit "$status"
 fi
 
 echo "Playback interaction smoke passed. Results: $OUT_DIR/results.txt"
