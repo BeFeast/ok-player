@@ -366,7 +366,7 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.False(FromPrivate(Film, queue, front: New));  // from outside
         Assert.False(FromPrivate(Other, queue, front: New)); // chosen now
 
-        Assert.False(FromPrivate(New, queue, front: Song, returning: true)); // from under a song: History knows
+        Assert.Equal(played, FromPrivate(New, queue, front: Song, returning: true)); // from under a song
         _history.Opened(New, byViewer: true, again: true);
         Assert.Equal(played, _history.IsFromPrivate(New));
     }
@@ -416,6 +416,36 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.True(_history.IsFromPrivate(Film));
         _history.Chosen(Film);
         Assert.False(_history.IsFromPrivate(Film));
+    }
+
+    /// <summary>An album of the session is parked, and an ordinary queue comes to one of its songs.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // it only waited there while the session was on
+    public void A_song_that_comes_back_is_as_private_as_it_was_whatever_came_to_it_since(bool inTheSession)
+    {
+        Private(inTheSession);
+        Open(Song);
+        Private(false);
+        var parked = new ParkedLane(MediaLane.Music, Song, null) { Private = _history.IsFromPrivate(Song) }.Copy(0);
+        Open(Film);
+        Private(true);
+        Private(false);
+        parked.Guest = true;
+        Open(Next);
+        Open(Song, inQueue: true, byViewer: false);
+        Assert.False(_history.IsFromPrivate(Song));
+        Assert.Equal(100, _history.Get(Song)!.Position);
+
+        bool fromPrivate = _queue.OpensFromPrivate(
+            Song, inQueue: false, parked.Queue, front: Song, returning: true, parked.Private);
+        _history.Opened(Song, byViewer: true, again: true, fromPrivate);
+        _queue.QueueReturned(parked.Withheld, parked.Guest);
+        _history.Loaded();
+        _history.Record(Song, 600, 6000);
+        Assert.Equal(inTheSession, _history.IsPrivate(Song));
+        Assert.Equal(inTheSession ? 100 : 600, Saved().Get(Song)!.Position);
+        Assert.True(_queue.OpensFromPrivate(inQueue: true)); // the song after it, either way
     }
 
     [Fact]
