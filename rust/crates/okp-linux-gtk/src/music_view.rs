@@ -1240,6 +1240,10 @@ impl MusicSurface {
     pub(crate) fn set_page_shown(&self, shown: bool) {
         if self.page_shown.replace(shown) != shown {
             self.update_bar(self.now_playing.borrow().as_ref());
+            let library = self.library.borrow().as_ref().and_then(|w| w.upgrade());
+            if let Some(library) = library.filter(|_| shown) {
+                library.read_rest_of_albums();
+            }
             if shown && self.remote_tracks_failed.take().is_some() {
                 self.tracks_rev.set(self.tracks_rev.get() + 1); // draws it, and so asks
             }

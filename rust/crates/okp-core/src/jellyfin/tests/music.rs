@@ -110,6 +110,7 @@ fn music_reads_authenticated_originals_while_browsing_another_album() {
         (206, b"fLaC1234".to_vec(), READ),
         (206, b"fLaC5678".to_vec(), READ),
         (403, vec![], ""),
+        (403, vec![], ""),
     ]);
     let (address, calls) = serve_with_headers(replies);
     let mut client = album(&address);
@@ -133,7 +134,19 @@ fn music_reads_authenticated_originals_while_browsing_another_album() {
     assert_eq!(audio.read_chunk(4).unwrap(), b"1234");
     assert!(audio.seek_to(5));
     assert_eq!(audio.read_chunk(3).unwrap(), b"234");
+    // Only what came from the refused album ends.
+    let mut queue = play(1, 6, 7);
+    queue["action"] = json!("queuemusic");
+    queue["ids"] = json!([item(7)]);
+    queue.as_object_mut().unwrap().remove("id");
+    let queued = request(&mut client, queue)["streams"][0].clone();
+    let queued = queued.as_str().unwrap();
+    assert!(!is_withdrawn_song(queued));
     assert_eq!(browse(&mut client, 6)["accessDenied"], true);
+    assert!(is_withdrawn_song(queued));
+    assert!(audio.seek_to(0));
+    assert_eq!(audio.read_chunk(4).unwrap(), b"fLaC");
+    assert_eq!(browse(&mut client, 2)["accessDenied"], true);
     assert!(audio.seek_to(0) && audio.read_chunk(1).is_err());
     assert!(upcoming.seek_to(0) && upcoming.read_chunk(1).is_err());
     assert!(request(&mut client, play(1, 2, 3))["error"].is_string());
@@ -386,4 +399,67 @@ fn saved_album_uses_edited_order_and_revalidates_each_audio_open() {
             .line
             .starts_with(&format!("GET /jf/Audio/{}/stream?", item(3)))
     );
+}
+
+#[test]
+fn a_song_goes_on_when_another_library_is_refused_and_ends_with_its_own() {
+    let library = |n: u32, name: &str| json!({"Id":item(n),"Name":name,"Type":"CollectionFolder","CollectionType":"music"});
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        page(vec![library(1, "Studio"), library(8, "Attic")]),
+        page(vec![
+            json!({"Id":item(2),"Name":"Dawn","Type":"MusicAlbum","ParentId":item(1)}),
+        ]),
+        page(vec![
+            json!({"Id":item(3),"Name":"Overture","Type":"Audio","ParentId":item(2)}),
+        ]),
+        info(vec![source()]),
+        (206, vec![b'f'], PROBE),
+        (403, vec![], ""),
+        (206, b"fLaC1234".to_vec(), READ),
+        (403, vec![], ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(
+        &mut client,
+        json!({"action":"visibility","libraries":true,"show_adult":false,"private_libraries":[]}),
+    );
+    browse(&mut client, 1);
+    browse(&mut client, 2);
+    let stream = prepare(&mut client, 3);
+    let mut audio = DirectStream::open(&stream).unwrap();
+    let other = json!({"action":"children","root":item(8),"parent":item(8),"music":true});
+    assert_eq!(request(&mut client, other)["accessDenied"], true);
+    assert_eq!(audio.read_chunk(4).unwrap(), b"fLaC");
+    assert_eq!(browse(&mut client, 1)["accessDenied"], true);
+    assert!(audio.seek_to(0) && audio.read_chunk(1).is_err());
+    assert_eq!(calls.join().unwrap().len(), 9);
+}
+
+#[test]
+fn a_song_that_two_albums_hold_ends_only_with_its_own() {
+    let song = |album: u32| {
+        page(vec![
+            json!({"Id":item(3),"Name":"Overture","Type":"Audio","ParentId":item(album)}),
+        ])
+    };
+    let mut replies = catalogue();
+    replies.extend([song(6), (403, vec![], "")]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    browse(&mut client, 6);
+    let mut queued = |album: u32| {
+        let reply = request(
+            &mut client,
+            json!({"action":"queuemusic","root":item(1),"parent":item(album),"ids":[item(3)]}),
+        );
+        reply["streams"][0].as_str().unwrap().to_owned()
+    };
+    let (first, second) = (queued(2), queued(6));
+    assert_eq!(queued(2), first, "the same row again");
+    assert_eq!(browse(&mut client, 6)["accessDenied"], true);
+    assert!(!is_withdrawn_song(&first));
+    assert!(is_withdrawn_song(&second));
+    calls.join().unwrap();
 }

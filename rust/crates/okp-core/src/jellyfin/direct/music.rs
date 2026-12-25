@@ -2,13 +2,15 @@
 //! history, subtitle, export or preview capabilities. Keep the active song and
 //! one look-ahead independent of which album the listener is inspecting.
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Default)]
 pub(in crate::jellyfin) struct Music {
-    scope: Arc<()>,
-    handoffs: VecDeque<Handoff>,
-    queued: HashMap<Uuid, String>,
+    /// What was started from an album, or another folder of songs, lives as long as its scope.
+    scopes: HashMap<Uuid, Arc<()>>,
+    handoffs: VecDeque<(Uuid, Handoff)>,
+    /// By the album and the song: the same song of another album is another row.
+    queued: HashMap<(Uuid, Uuid), String>,
 }
 
 // A playlist can outlive a view and revisit a song. Only retain a lookup key,
@@ -59,6 +61,22 @@ pub(super) fn container(raw: &str) -> Option<String> {
 }
 
 impl Music {
+    /// The account may not open these folders any more: the songs that were started from them end.
+    pub(in crate::jellyfin) fn close(&mut self, closed: &HashSet<Uuid>) {
+        self.scopes.retain(|album, _| !closed.contains(album));
+        self.handoffs.retain(|(album, _)| !closed.contains(album));
+        let mut songs = SONGS.lock().unwrap_or_else(PoisonError::into_inner);
+        self.queued.retain(|_, location| {
+            let ends = songs
+                .get(location)
+                .is_none_or(|song| closed.contains(&song.album));
+            if ends {
+                songs.remove(location);
+            }
+            !ends
+        });
+    }
+
     pub(in crate::jellyfin) fn queue(
         &mut self,
         server: &Arc<Server>,
@@ -81,23 +99,24 @@ impl Music {
             || self.queued.len()
                 + ids
                     .iter()
-                    .filter(|id| !self.queued.contains_key(id))
+                    .filter(|id| !self.queued.contains_key(&(album, **id)))
                     .count()
                 > 16384
         {
             return Err(Failure::InvalidRequest);
         }
+        let scope = Arc::downgrade(self.scopes.entry(album).or_default());
         let mut songs = SONGS.lock().unwrap_or_else(PoisonError::into_inner);
         let mut streams = Vec::with_capacity(ids.len());
         for item in ids {
             let key = self
                 .queued
-                .entry(item)
+                .entry((album, item))
                 .or_insert_with(|| format!("{PREFIX}{}/Music.audio", Uuid::new_v4().simple()));
             songs.insert(
                 key.clone(),
                 Song {
-                    scope: Arc::downgrade(&self.scope),
+                    scope: scope.clone(),
                     server: Arc::downgrade(server),
                     item,
                     album,
@@ -112,15 +131,18 @@ impl Music {
     pub(in crate::jellyfin) fn prepare(
         &mut self,
         server: &Arc<Server>,
+        album: Uuid,
         item: Uuid,
         row: &Value,
         edition: Option<&str>,
     ) -> Result<Value, Failure> {
         let title = super::super::field(row, "title")?;
-        let (source, extension) = original(server, item, edition, Arc::downgrade(&self.scope))?;
+        let scope = Arc::downgrade(self.scopes.entry(album).or_default());
+        let (source, extension) = original(server, item, edition, scope)?;
         let location = format!("{PREFIX}{}/Music.{extension}", Uuid::new_v4().simple());
         pending().insert(location.clone(), recording(source, title));
-        self.handoffs.push_back(Handoff(location.clone(), None));
+        self.handoffs
+            .push_back((album, Handoff(location.clone(), None)));
         if self.handoffs.len() > 2 {
             self.handoffs.pop_front();
         }

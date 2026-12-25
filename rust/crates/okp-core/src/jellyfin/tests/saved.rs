@@ -461,7 +461,7 @@ fn a_missing_album_track_still_aborts_capture() {
     client
         .catalogue
         .update(
-            Shelf::Music(root, album, 0),
+            Shelf::Music(root, album, crate::jellyfin::libraries::Reader::Viewer, 0),
             json!({"items":[{"id":ID, "title":"Previously available"}]}),
             &client.viewing,
         )
@@ -637,4 +637,42 @@ fn playlist_thumbnail_requires_the_active_video_occurrence_and_live_reader() {
     assert!(image(&mut client, retry).is_null());
     let log = calls.join().unwrap();
     assert!(log[4].line.contains("/Images/Thumb"));
+}
+
+#[test]
+fn a_saved_row_goes_on_when_a_library_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = format!("{:032x}", 8);
+    let views = json!({"Items":[{"Id":library,"Name":"Attic","Type":"CollectionFolder",
+        "CollectionType":"movies"}],"TotalRecordCount":1});
+    let (address, calls) = serve_with_headers(vec![
+        (200, account(), ""),
+        (200, serde_json::to_vec(&views).unwrap(), ""),
+        (200, page("original"), ""),
+        (403, vec![], ""),
+        (200, playback_info("original"), ""),
+        (206, vec![1], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let mut settings = policy(&dir, false);
+    settings["libraries"] = true.into();
+    let profile = request(&mut client, settings)["playlistProfile"].clone();
+    let source = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"original"});
+    let batch = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[source]}),
+    );
+    let stream = batch["playlistStreams"][0].as_str().unwrap();
+    request(
+        &mut client,
+        json!({"action":"activateplaylist","batch":batch["playlistBatch"]}),
+    );
+    let refused = request(
+        &mut client,
+        json!({"action":"children","root":library,"parent":library}),
+    );
+    assert_eq!(refused["accessDenied"], true);
+    assert!(DirectStream::open(stream).is_some());
+    assert_eq!(calls.join().unwrap().len(), 6);
 }

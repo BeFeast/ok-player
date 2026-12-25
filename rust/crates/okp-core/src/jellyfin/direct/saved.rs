@@ -573,7 +573,8 @@ fn reopen(location: &str) -> Option<Pending> {
     let mut handoff = None;
     let reply = if ticket.music {
         music
-            .prepare(&server, pin.item, &row, Some(&pin.edition))
+            // No folder gave it out: the scope of its batch is the grant, below.
+            .prepare(&server, Uuid::nil(), pin.item, &row, Some(&pin.edition))
             .ok()?
     } else {
         prepare(
