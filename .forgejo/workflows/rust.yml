@@ -94,6 +94,11 @@ jobs:
           --title-file "$RUNNER_TEMP/pr-title.txt"
           --body-file "$RUNNER_TEMP/pr-body.txt"
 
+      # Commits that are already on main are not read: published history stays as it is.
+      - name: No commit signed by an AI tool
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/check-commit-attribution.py --base origin/main
+
       - name: No unfinished-code markers in the tree
         if: github.event_name != 'pull_request'
         run: python3 scripts/check-unfinished-work.py --root .
@@ -205,6 +210,10 @@ jobs:
       - name: Source-grep detector runtime-read and C# tests
         if: steps.source-evidence.outputs.reused != 'true'
         run: python3 -B scripts/tests/check-source-grep-tests.runtime-reads.Tests.py
+
+      - name: Commit signature check tests
+        if: steps.source-evidence.outputs.reused != 'true'
+        run: python3 -B scripts/tests/check-commit-attribution.Tests.py
 
       - name: Source evidence reuse decision tests
         if: steps.source-evidence.outputs.reused != 'true'
