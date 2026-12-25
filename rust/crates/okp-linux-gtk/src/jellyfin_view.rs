@@ -2341,9 +2341,6 @@ impl LibrarySurface {
             let Some(folder) = model.path.get(depth) else {
                 return;
             };
-            if folder.music && depth == 0 {
-                return; // the Music page lists the albums, and calls this for the open one
-            }
             let last = depth + 1 == model.path.len();
             if folder.entries.is_empty() {
                 // Opened while the client had no policy: that has failed, unless it is on its way.
@@ -2353,6 +2350,9 @@ impl LibrarySurface {
                     self.load_more();
                 }
                 return;
+            }
+            if folder.music && depth == 0 {
+                return; // the Music page lists the albums, and calls this for the open one
             }
             let mut request = json!({
                 "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
