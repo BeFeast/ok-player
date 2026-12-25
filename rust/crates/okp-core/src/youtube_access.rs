@@ -2286,7 +2286,7 @@ pub fn bot_wall_diagnostic(
         SignInOffer::PrivateSession => (
             PlaybackFailureKind::Application,
             format!(
-                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. A private session does not use your YouTube sign-in; turn Private session off and retry."
+                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. A private session does not use your YouTube sign-in. Turn it off if it is on, and open the video again."
             ),
         ),
         SignInOffer::LeftOut => (

@@ -1269,7 +1269,9 @@ pub(crate) fn poll_url_resolution(state: &Rc<RefCell<PlayerState>>) -> Option<St
                 && !state.borrow().private_session
             {
                 diagnostic.kind = okp_core::playback_failure::PlaybackFailureKind::SignInRequired;
-                let recovery = if state.borrow().url_resolver.sign_in_left_out() {
+                let recovery = if state.borrow().url_resolver.is_private() {
+                    "It was opened in a private session, which does not use your YouTube sign-in. Open the video again to use it."
+                } else if state.borrow().url_resolver.sign_in_left_out() {
                     "Your YouTube sign-in was not used because a private session was on. Retry to use it."
                 } else {
                     "Configure browser cookies or a cookies file in Settings → Integration → Online video, then retry."
