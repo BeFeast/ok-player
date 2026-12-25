@@ -1489,7 +1489,10 @@ impl LibrarySurface {
             self.shown();
             return;
         }
-        if self.policy_goes_first(collection) {
+        if self.sends_owed_policy() {
+            // Its answer lists the libraries anew, and then this one opens.
+            *self.pending_collection.borrow_mut() = Some(collection.to_owned());
+            self.resume_queue(None);
             return;
         }
         let target = {
