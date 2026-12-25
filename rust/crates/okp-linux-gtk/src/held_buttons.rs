@@ -103,82 +103,100 @@ mod tests {
         assert!(!held.motion_is_early(0, NONE));
     }
 
-    /// The button goes up on the X server while the player handles the press, and the next frame
-    /// comes before the player reads the release.
+    fn xdotool(arguments: &[&str]) {
+        let status = Command::new("xdotool").args(arguments).status();
+        assert!(status.expect("xdotool runs").success());
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            crate::tests::settle_main_loop(1);
+        }
+    }
+
+    /// Click `target` twice. Each time the button goes up on the X server while the window
+    /// handles the press, and the next frame comes before the window reads the release.
+    fn click_twice_with_a_frame_before_the_release(target: &gtk::Widget) {
+        let window = gtk::Window::new();
+        window.set_default_size(800, 600);
+        window.settings().set_gtk_double_click_time(10_000);
+        window.set_child(Some(target));
+        let press = gtk::GestureClick::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let pressed = Rc::new(Cell::new(0));
+        let seen = Rc::clone(&pressed);
+        press.connect_pressed(move |gesture, _, _, _| {
+            seen.set(seen.get() + 1);
+            xdotool(&["mouseup", "1"]);
+            let clock = gesture.widget().and_then(|widget| widget.frame_clock());
+            let clock = clock.expect("the window is on screen");
+            // Ahead of the queue, where the release waits now.
+            glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                clock.emit_by_name::<()>("flush-events", &[]);
+                glib::ControlFlow::Break
+            });
+        });
+        window.add_controller(press);
+        keep_presses_until_release(&window);
+        // Something in the window changes its size in every frame, like a toast on its way out.
+        target.add_tick_callback(|target, _| {
+            target.queue_resize();
+            glib::ControlFlow::Continue
+        });
+        window.present();
+        wait_until("the window is on screen", || target.width() > 0);
+        crate::tests::settle_main_loop(20);
+        let over_target = || {
+            let pointer = target.display().default_seat().and_then(|s| s.pointer());
+            let surface = target.native().and_then(|native| native.surface());
+            surface
+                .zip(pointer)
+                .and_then(|(surface, pointer)| surface.device_position(&pointer))
+                .is_some_and(|(x, y, _)| (60.0..740.0).contains(&x) && (100.0..540.0).contains(&y))
+        };
+        // Without a window manager the window is in a corner or in the middle.
+        for place in [["300", "200"], ["640", "500"]] {
+            xdotool(&["mousemove", place[0], place[1]]);
+            crate::tests::settle_main_loop(20);
+            if over_target() {
+                break;
+            }
+        }
+        for count in 1..=2 {
+            xdotool(&["mousedown", "1"]);
+            wait_until("the press arrives", || pressed.get() == count);
+            crate::tests::settle_main_loop(20);
+        }
+        window.destroy();
+    }
+
     #[test]
     #[ignore = "needs an X display and xdotool; run via scripts/smoke-linux-toast-behaviour.sh"]
     fn a_click_survives_a_frame_between_its_press_and_its_release() {
-        fn xdotool(arguments: &[&str]) {
-            let status = Command::new("xdotool").args(arguments).status();
-            assert!(status.expect("xdotool runs").success());
-        }
-        fn wait_until(what: &str, done: impl Fn() -> bool) {
-            let end = Instant::now() + Duration::from_secs(20);
-            while !done() {
-                assert!(Instant::now() < end, "{what}");
-                crate::tests::settle_main_loop(1);
-            }
-        }
-
         crate::tests::on_gtk_thread(|| {
-            let window = gtk::Window::new();
-            window.set_default_size(800, 600);
-            window.settings().set_gtk_double_click_time(10_000);
             let canvas = gtk::DrawingArea::new();
-            window.set_child(Some(&canvas));
             let click = gtk::GestureClick::new();
-            let pressed = Rc::new(Cell::new(0));
             let released = Rc::new(RefCell::new(Vec::new()));
-            let seen = Rc::clone(&pressed);
-            click.connect_pressed(move |gesture, _, _, _| {
-                seen.set(seen.get() + 1);
-                xdotool(&["mouseup", "1"]);
-                let clock = gesture.widget().and_then(|widget| widget.frame_clock());
-                let clock = clock.expect("the canvas is on screen");
-                // Ahead of the queue, where the release waits now.
-                glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                    clock.emit_by_name::<()>("flush-events", &[]);
-                    glib::ControlFlow::Break
-                });
-            });
             let releases = Rc::clone(&released);
             click.connect_released(move |_, count, _, _| releases.borrow_mut().push(count));
             canvas.add_controller(click);
-            keep_presses_until_release(&window);
-            // Something in the window changes its size in every frame, like a toast on its way out.
-            canvas.add_tick_callback(|canvas, _| {
-                canvas.queue_resize();
-                glib::ControlFlow::Continue
-            });
-            window.present();
-            wait_until("the window is on screen", || canvas.width() > 0);
-            crate::tests::settle_main_loop(20);
-            let over_canvas = || {
-                let pointer = canvas.display().default_seat().and_then(|s| s.pointer());
-                let surface = canvas.native().and_then(|native| native.surface());
-                surface
-                    .zip(pointer)
-                    .and_then(|(surface, pointer)| surface.device_position(&pointer))
-                    .is_some_and(|(x, y, _)| {
-                        (20.0..780.0).contains(&x) && (20.0..580.0).contains(&y)
-                    })
-            };
-            // Without a window manager the window is in a corner or in the middle.
-            for place in [["300", "200"], ["640", "500"]] {
-                xdotool(&["mousemove", place[0], place[1]]);
-                crate::tests::settle_main_loop(20);
-                if over_canvas() {
-                    break;
-                }
-            }
-
-            for count in 1..=2 {
-                xdotool(&["mousedown", "1"]);
-                wait_until("the press arrives", || pressed.get() == count);
-                crate::tests::settle_main_loop(20);
-            }
+            click_twice_with_a_frame_before_the_release(canvas.upcast_ref());
             assert_eq!(*released.borrow(), [1, 2], "a click and its double click");
-            window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs an X display and xdotool; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn a_button_works_when_a_frame_comes_before_the_release() {
+        crate::tests::on_gtk_thread(|| {
+            let button = gtk::Button::with_label("Play");
+            let clicks = Rc::new(Cell::new(0));
+            let clicked = Rc::clone(&clicks);
+            button.connect_clicked(move |_| clicked.set(clicked.get() + 1));
+            click_twice_with_a_frame_before_the_release(button.upcast_ref());
+            assert_eq!(clicks.get(), 2);
         });
     }
 }
