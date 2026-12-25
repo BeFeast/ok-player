@@ -48,6 +48,9 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
 
     public bool Shuffle { get; init; }
 
+    /// <summary>The tracks the viewer has chosen in it by hand, for its next entries.</summary>
+    public HandTracks? ByHand { get; init; }
+
     public string Title { get; init; } = string.Empty;
 
     /// <summary>The next start must not bring it back, also when it is in front again by then.</summary>
@@ -80,6 +83,7 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
             Ended = Ended,
             Repeat = Repeat,
             Shuffle = Shuffle,
+            ByHand = ByHand,
             Title = Title,
             Withheld = Withheld,
             Guest = Guest,
@@ -171,6 +175,35 @@ public sealed class MediaLanes
         }
         parked.Queue?.RemoveMedia(path);
         return false;
+    }
+
+    /// <summary>The server does not give these any more. What waits loses them, and when it stood at one of them, it waits at the
+    /// next entry instead. It is gone only when nothing is left of it.</summary>
+    /// <param name="titleOf">What the way back calls an entry.</param>
+    /// <param name="isPrivate">Whether it was open in a private session itself.</param>
+    /// <returns>Whether it waits elsewhere now, or not at all.</returns>
+    public bool Withdraw(IReadOnlySet<string> gone, Func<string, string> titleOf, Func<string, bool> isPrivate)
+    {
+        if (Parked is not { } parked)
+            return false;
+        bool there = !gone.Contains(parked.Source);
+        parked.Queue?.Withdraw(gone);
+        if (there)
+            return false;
+        Parked = parked.Queue is { Current: { } next } queue
+            ? new ParkedLane(parked.Lane, next, queue)
+            {
+                Paused = parked.Paused,
+                AwaitingPlay = parked.AwaitingPlay,
+                Repeat = parked.Repeat,
+                Shuffle = parked.Shuffle,
+                Title = ParkedLane.DisplayTitle(titleOf(next)),
+                Withheld = parked.Withheld,
+                Guest = parked.Guest,
+                Private = parked.Guest || isPrivate(next), // as the next entry of a queue is
+            }
+            : null;
+        return true;
     }
 
     /// <summary>What the way back is called, as on Linux.</summary>

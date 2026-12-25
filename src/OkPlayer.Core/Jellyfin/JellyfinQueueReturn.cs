@@ -129,6 +129,7 @@ public sealed class JellyfinQueueReturn(
     private JellyfinService? _account;
     private string? _page;            // the YouTube video that came back and has not played
     private bool _pageOpens;
+    private Playlist? _waited;        // the queue that was put away, as the player has it: the other one is a copy
     private bool _pageOfSession;      // it was started in a private session, which may be over
     private string _pageReason = "";  // why it did not, once it was tried
     private (string Row, double Position)? _lastPlayed; // where what is open was last
@@ -492,6 +493,8 @@ public sealed class JellyfinQueueReturn(
     /// <summary>A copy of the queue whose title has not opened, in front or under a song.</summary>
     private ParkedLane? WhatWaits()
     {
+        if (resume.PutAway is null)
+            _waited = Front is not null || LooksUpPage ? player.Queue : player.ParkedQueue;
         var front = Front ?? (LooksUpPage ? new WaitingTitle(_page!, PlaceOf(_page!) ?? 0, "", IsPage: true) : null);
         if (front is not null)
             return player.Waiting(front).Copy(front.Position);
@@ -524,6 +527,9 @@ public sealed class JellyfinQueueReturn(
         resume.PutAway?.Queue?.RemoveMedia(path);
         Settle();
     }
+
+    /// <summary>The server does not give these songs any more.</summary>
+    public void Withdraw(IReadOnlySet<string> songs) => resume.PutAway?.Queue?.Withdraw(songs);
 
     /// <summary>The queue that a private session has put away is shown again, once nothing of the session is open. What the
     /// session added to it is gone.</summary>
@@ -607,7 +613,7 @@ public sealed class JellyfinQueueReturn(
     /// queue is one like any other then when it holds nothing else, as on Linux, or only the folder of the file, which opening
     /// the file would list again. A longer one may hold more of the session: it stays private, and the next start does not
     /// bring it back. When what is in front had waited with its queue before the session, that one stays put away, unless it is
-    /// the queue in front.</summary>
+    /// the queue in front, also when the viewer has taken everything else out of it.</summary>
     /// <param name="lane">The one in front.</param>
     /// <returns>Whether the queue is one like any other.</returns>
     public bool ChosenAnew(MediaLane lane)
@@ -616,13 +622,19 @@ public sealed class JellyfinQueueReturn(
             return false;
         if (player.Active && resume.PutAway is { } before && before.Lane == lane && before.Source == player.Shown)
         {
-            if (!IsInFront(before))
+            bool same = IsInFront(before), alone = player.Queue is { Count: 1 };
+            if (!same && !alone)
                 return false;
-            resume.GiveBack(before, parked: false);
             _pageOfSession = false;
-            if (!IsPage(before.Source)) // else YouTube has not answered, and it may still fail
-                resume.PagePlaying();
-            return !before.Guest;
+            if (same || ReferenceEquals(player.Queue, _waited))
+            {
+                resume.GiveBack(before, parked: false);
+                if (!IsPage(before.Source)) // else YouTube has not answered, and it may still fail
+                    resume.PagePlaying();
+            }
+            if (alone)
+                resume.QueueReturned(withheld: false);
+            return !resume.Guest;
         }
         // It is null while the folder is still being listed.
         if (player.Queue is not { Count: 1 } && !(resume.Guest && player.Queue is null or { OfFolder: true }))

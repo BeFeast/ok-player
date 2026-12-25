@@ -98,11 +98,83 @@ public sealed class TracksAfterReloadTests : IDisposable
         Load(_other);
         Assert.Equal(("2", "2", "no"), Chosen());
 
-        Set("aid", 1); // the viewer
-        Set("sid", 1);
-        Set("secondary-sid", 2);
-        Load(_two);
+        Choose(1, 1, 2);
+        Load(_two); // chosen on Home
         Assert.Equal(("2", "2", "no"), Chosen());
+    }
+
+    [Fact]
+    public void The_next_episodes_go_on_with_what_the_viewer_chose_by_hand()
+    {
+        string beside = Path.Combine(_folder, "beside.mkv"), last = Path.Combine(_folder, "last.mkv");
+        File.Copy(_two, beside);
+        File.Copy(_two, last);
+        File.Copy(Path.Combine(_folder, "zebra.srt"), Path.Combine(_folder, "beside.srt")); // one track more
+        Load(beside);
+        var own = Chosen();
+        Assert.Equal("2", own.Audio);
+
+        Load(_two);
+        Choose(1, 1, 2);
+        Load(_other, inQueue: true);
+        Assert.Equal(("1", "1", "2"), Chosen());
+        Load(_two, new(2, 2), inQueue: true); // it is in History
+        Assert.Equal(("2", "2", "no"), Chosen());
+        Load(beside, inQueue: true);
+        Assert.Equal(("1", own.Subtitle, own.Second), Chosen());
+        Load(last, inQueue: true);
+        Assert.Equal(("1", "1", "2"), Chosen());
+        Load(beside, inQueue: true); // from one that has all of it
+        Assert.Equal(("1", own.Subtitle, own.Second), Chosen());
+
+        Choose(1, -1, -1);
+        Load(_other, inQueue: true);
+        Assert.Equal(("1", "no", "no"), Chosen());
+        Load(_film, inQueue: true); // it has no sound
+        Assert.Equal(("no", "no"), (Chosen().Subtitle, Chosen().Second));
+        Load(_other);
+        Assert.Equal(("2", "2", "no"), Chosen());
+    }
+
+    /// <summary>libmpv forgets the tracks of the episode then, and does not see that the numbers are of no use for the next
+    /// one.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the tracks are from History
+    public void After_a_song_the_next_file_of_other_tracks_has_its_own(bool byHand)
+    {
+        string song = Path.Combine(_folder, "song.wav"), french = Path.Combine(_folder, "french.mkv");
+        MakeSong(song);
+        byte[] film = File.ReadAllBytes(_two); // the first sound and the first subtitles in another language
+        int[] languages = [.. Enumerable.Range(0, 1000).Where(at => film.AsSpan(at, 3).SequenceEqual("und"u8))];
+        Assert.Equal(5, languages.Length); // the picture, two sounds, two subtitles
+        "fra"u8.CopyTo(film.AsSpan(languages[1]));
+        "fra"u8.CopyTo(film.AsSpan(languages[3]));
+        File.WriteAllBytes(french, film);
+        Load(french);
+        Assert.Equal(("2", "2", "no"), Chosen());
+
+        Load(_two, byHand ? null : new(1, 1));
+        if (byHand)
+            Choose(1, 1, 2);
+        var chosen = Chosen();
+        var parked = new ParkedLane(MediaLane.Video, _two, null) { ByHand = _player.ByHand };
+        Load(song);
+        Load(_two, new(1, 1), back: parked);
+        Load(french, inQueue: true);
+        Assert.Equal(("2", "2", "no"), Chosen());
+        Load(_other, inQueue: true); // of the same series
+        Assert.Equal(chosen, Chosen());
+    }
+
+    private static void MakeSong(string path)
+    {
+        const int Rate = 8000, Bytes = Rate * 2 * 5;
+        using var wave = new BinaryWriter(File.Create(path));
+        wave.Write("RIFF"u8); wave.Write(36 + Bytes); wave.Write("WAVEfmt "u8);
+        wave.Write(16); wave.Write((short)1); wave.Write((short)1); wave.Write(Rate); wave.Write(Rate * 2);
+        wave.Write((short)2); wave.Write((short)16);
+        wave.Write("data"u8); wave.Write(Bytes); wave.Write(new byte[Bytes]);
     }
 
     /// <summary>It has one subtitle and no sound, and still plays when the next one is asked for.</summary>
@@ -148,12 +220,13 @@ public sealed class TracksAfterReloadTests : IDisposable
     }
 
     /// <summary>As the player opens a film.</summary>
-    private void Load(string film, TrackChoice? choice = null, FilmLook? look = null)
+    private void Load(string film, TrackChoice? choice = null, FilmLook? look = null, bool inQueue = false, ParkedLane? back = null)
     {
-        _player.Opened(look?.OfFilm ?? choice, look);
-        _mpv.Loadfile(film, _player.Choice.LoadOptions);
+        FilmOpen open = _player.Next(choice ?? new(), recorded: choice is not null, inQueue, look, back);
+        _mpv.Loadfile(film, open.First.LoadOptions);
+        _player.Opens(open);
         Assert.True(_loaded.TryTake(out _, Soon), "The film did not load.");
-        Set(_player.Choice);
+        Set(_player.Loaded(Listed("audio"), Listed("sub")));
         while (_player.NextAgain() is { } file)
             Add(file, again: true);
         Set(_player.Returned([.. Entries("sub").Select(track => (track.Number, track.File))]));
@@ -175,7 +248,7 @@ public sealed class TracksAfterReloadTests : IDisposable
 
     private void AddByViewer(string file)
     {
-        _player.ViewerChose();
+        _player.AddsSubtitle();
         Assert.True(Add(Path.Combine(_folder, file), again: false));
     }
 
@@ -194,6 +267,15 @@ public sealed class TracksAfterReloadTests : IDisposable
             _mpv.Command("set", name, value);
     }
 
+    /// <summary>As the viewer does in the lists of the player.</summary>
+    private void Choose(int audio, int subtitle, int second)
+    {
+        _player.ChoseAudio(audio, Listed("audio"));
+        _player.ChoseSubtitle(subtitle, Listed("sub"));
+        _player.ChoseSubtitle(second, Listed("sub"), second: true);
+        Set(new TrackChoice(audio, subtitle, second));
+    }
+
     private void Set(string name, int track) => _mpv.Command("set", name, track.ToString());
 
     private (string? Audio, string? Subtitle, string? Second) Chosen() =>
@@ -207,6 +289,16 @@ public sealed class TracksAfterReloadTests : IDisposable
             all.Add((_mpv.GetPropertyString($"track-list/{i}/type")!, _mpv.GetPropertyLong($"track-list/{i}/id") ?? 0,
                 _mpv.GetPropertyString($"track-list/{i}/external-filename")));
         return all;
+    }
+
+    private IEnumerable<MediaTrack> Listed(string type)
+    {
+        long count = _mpv.GetPropertyLong("track-list/count") ?? 0;
+        for (long i = 0; i < count; i++)
+            if (_mpv.GetPropertyString($"track-list/{i}/type") == type)
+                yield return new(_mpv.GetPropertyLong($"track-list/{i}/id") ?? 0, _mpv.GetPropertyString($"track-list/{i}/lang"),
+                    _mpv.GetPropertyBool($"track-list/{i}/default") ?? false, _mpv.GetPropertyBool($"track-list/{i}/external") ?? false,
+                    _mpv.GetPropertyString($"track-list/{i}/external-filename"));
     }
 
     private IEnumerable<(string Type, long Number, string? File)> Entries(string type) => All().Where(track => track.Type == type);

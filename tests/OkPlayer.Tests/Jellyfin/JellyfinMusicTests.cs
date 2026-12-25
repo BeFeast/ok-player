@@ -361,6 +361,34 @@ public sealed class JellyfinMusicTests : IDisposable
         Assert.Null(queue.NextWithout(gone));
     }
 
+    /// <summary>The files of the viewer stay in Up Next, whatever the player does.</summary>
+    [Theory]
+    [InlineData("b", true, true, AfterRefusal.GoesOn, "/music/c.flac")]
+    [InlineData("b", true, false, AfterRefusal.Waits, "/music/c.flac")] // auto-advance is off
+    [InlineData("b", false, true, AfterRefusal.Waits, "/music/c.flac")] // it had not opened, or was paused
+    [InlineData("d", true, true, AfterRefusal.Waits, "/music/c.flac")] // nothing follows
+    [InlineData("/music/c.flac", true, true, AfterRefusal.Stays, null)]
+    public void Only_the_refused_songs_leave_the_queue(string open, bool plays, bool autoAdvance, AfterRefusal then, string? row)
+    {
+        string At(string name) => name.StartsWith('/') ? name : SongStream(name);
+        string[] items = ["/music/0.flac", SongStream("a"), SongStream("b"), "/music/c.flac", SongStream("d")];
+        var queue = new Playlist(items, At(open), sort: false);
+        HashSet<string> gone = [SongStream("a"), SongStream("b"), SongStream("d")];
+        Assert.Equal((then, row), RefusedSongs.TakeOut(queue, gone, At(open), plays, autoAdvance));
+        Assert.Equal(["/music/0.flac", "/music/c.flac"], queue.Items);
+        Assert.Equal("/music/c.flac", queue.Current);
+    }
+
+    [Fact]
+    public void A_queue_that_was_refused_whole_is_closed()
+    {
+        string song = SongStream("a");
+        Assert.Equal((AfterRefusal.Closes, null),
+            RefusedSongs.TakeOut(new Playlist([song], song), new HashSet<string> { song }, song, plays: true, autoAdvance: true));
+        Assert.Equal((AfterRefusal.Closes, null), RefusedSongs.TakeOut(null, new HashSet<string> { song }, song, true, true));
+        Assert.Equal((AfterRefusal.Stays, null), RefusedSongs.TakeOut(null, new HashSet<string> { song }, null, false, true));
+    }
+
     [Fact]
     public async Task Listing_the_libraries_again_waits_for_the_songs_in_the_queue()
     {

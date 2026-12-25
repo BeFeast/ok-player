@@ -170,6 +170,39 @@ public class PlaylistTests
     }
 
     [Fact]
+    public void Withdraw_WhileShuffled_KeepsTheOrder_SoWhatHasPlayedDoesNotComeAgain()
+    {
+        for (int seed = 0; seed < 20; seed++)
+        {
+            var p = new Playlist(["1", "2", "3", "4", "5", "6"], "1", new System.Random(seed), sort: false) { Shuffle = true };
+            p.Next();
+            p.Next();
+            string[] order = [.. p.ShuffledOrder.Select(i => p.Items[i])];
+            Assert.True(p.Withdraw(new HashSet<string> { order[0], order[2], order[3] }));
+            Assert.Equal([order[1], order[4], order[5]], p.ShuffledOrder.Select(i => p.Items[i]));
+            Assert.Equal(p.Items.Order(), p.Items); // the list itself too
+            Assert.Equal(order[4], p.Current);
+            Assert.Equal(order[5], p.Next());
+            Assert.Null(p.PeekNext);
+        }
+    }
+
+    [Theory]
+    [InlineData("b", "a,b", RepeatMode.Off, true, "c")]
+    [InlineData("b", "a,d", RepeatMode.Off, false, "b")] // it plays on
+    [InlineData("d", "c,d", RepeatMode.Off, false, "b")] // nothing follows
+    [InlineData("d", "c,d", RepeatMode.All, true, "a")]
+    [InlineData("b", "a,b,c,d", RepeatMode.All, false, null)]
+    public void Withdraw_GoesToTheNextEntryThatIsLeft(string plays, string gone, RepeatMode repeat, bool follows, string? current)
+    {
+        var p = new Playlist(["a", "b", "c", "d"], plays, sort: false) { Repeat = repeat };
+        HashSet<string> set = [.. gone.Split(',')];
+        Assert.Equal(follows, p.Withdraw(set));
+        Assert.Equal(current, p.Current);
+        Assert.Equal(new[] { "a", "b", "c", "d" }.Where(item => !set.Contains(item)), p.Items);
+    }
+
+    [Fact]
     public void Shuffle_VisitsEveryFileOnce_StartingFromCurrent()
     {
         var p = new Playlist(["1", "2", "3", "4", "5", "6"], "4", new System.Random(3)) { Shuffle = true };

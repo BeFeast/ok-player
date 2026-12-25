@@ -501,6 +501,35 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.True(_queue.OpensFromPrivate(inQueue: true)); // the song after it, either way
     }
 
+    /// <summary>The server refused the song before it, so it was never open. It opens when the viewer presses Play.</summary>
+    [Theory]
+    [InlineData(true)] // the queue is of a private session, which is over by then
+    [InlineData(false)] // it only waited through one
+    public void What_a_stopped_queue_waits_at_is_as_private_as_the_queue(bool inTheSession)
+    {
+        var queue = new Playlist([Song, Next], Song, sort: false);
+        if (inTheSession)
+            Private(true);
+        Open(Song);
+        queue.SetCurrent(Next);
+        _queue.StopsAt(_history, Next);
+        _history.Closed();
+        if (!inTheSession)
+            Private(true);
+        Private(false);
+        Assert.Equal(inTheSession, _history.IsPrivate(Next));
+
+        _history.Opened(Next, byViewer: true, fromPrivate: FromPrivate(Next, queue, front: Next, inQueue: true));
+        _history.Loaded();
+        _history.Record(Next, 600, 6000);
+        Assert.Equal(!inTheSession, Saved().Get(Next) is not null);
+
+        _history.Opened(Next, byViewer: true); // chosen by itself
+        _history.Loaded();
+        _history.Record(Next, 700, 6000);
+        Assert.NotNull(Saved().Get(Next));
+    }
+
     [Fact]
     public void A_parked_queue_takes_along_whose_it_is()
     {

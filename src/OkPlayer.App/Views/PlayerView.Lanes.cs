@@ -21,6 +21,18 @@ public sealed partial class PlayerView
     {
         if (_queueReturn.Front is { } waiting)
             return WaitingLane(waiting);
+        if (QueueWaits && _currentPath is { } next)
+            return new ParkedLane(_lanes.Active, next, _playlist)
+            {
+                Paused = true,
+                AwaitingPlay = true,
+                Repeat = _repeat,
+                Shuffle = _shuffle,
+                Title = ParkedLane.DisplayTitle(WaitingName(next)),
+                Withheld = _queueResume.Withheld,
+                Guest = _queueResume.Guest,
+                Private = _history.IsFromPrivate(next),
+            };
         if (!MediaActive || _currentPath is not { } path)
             return null;
         bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
@@ -35,6 +47,7 @@ public sealed partial class PlayerView
             Ended = ended,
             Repeat = _repeat,
             Shuffle = _shuffle,
+            ByHand = _filmTracks.ByHand,
             Title = ParkedLane.DisplayTitle(string.IsNullOrWhiteSpace(title) ? DisplayNameFor(path) : title),
             Withheld = _queueResume.Withheld,
             Guest = _queueResume.Guest,
