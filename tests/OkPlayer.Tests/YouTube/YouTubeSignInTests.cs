@@ -1545,11 +1545,18 @@ public class YouTubeSignInResolveTests
 
     // ---- a stand-in yt-dlp as a real process ----
 
+    /// <summary>A program for the player to start. Another process writes it: a file that is open for writing cannot be started
+    /// ("Text file busy"), and a process that another test starts just then holds what is open here for a moment
+    /// longer.</summary>
     private static string Script(string body)
     {
-        string path = Path.Combine(SignInSamples.NewFolder(), "yt-dlp");
-        File.WriteAllText(path, "#!/bin/sh\n" + body.ReplaceLineEndings("\n"));
-        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string folder = SignInSamples.NewFolder();
+        string text = Path.Combine(folder, "text"), path = Path.Combine(folder, "yt-dlp");
+        File.WriteAllText(text, "#!/bin/sh\n" + body.ReplaceLineEndings("\n"));
+        File.SetUnixFileMode(text, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var copy = System.Diagnostics.Process.Start("/bin/cp", [text, path]);
+        copy.WaitForExit();
+        Assert.Equal(0, copy.ExitCode);
         return path;
     }
 
