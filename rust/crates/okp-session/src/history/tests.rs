@@ -2537,11 +2537,23 @@ fn a_film_that_plays_is_not_missing_in_history() {
     let mut history = SessionHistory::with_store(HistoryStore::open(root.path()));
     history.missing = MissingFiles::with_check(disk);
     let harness = Harness::with_history(history, root.path());
-    let available = || {
-        let query = HistoryQuery::PageWindow {
-            search: String::new(),
-            utc_offset_seconds: 0,
-            limit: 1,
+    // Each of the two asks the disk itself.
+    let available = |timeline: bool| {
+        let query = if timeline {
+            HistoryQuery::Timeline {
+                search: String::new(),
+                utc_offset_seconds: 0,
+                limit: 1,
+                category: None,
+                remote: Vec::new(),
+                missing: false,
+            }
+        } else {
+            HistoryQuery::PageWindow {
+                search: String::new(),
+                utc_offset_seconds: 0,
+                limit: 1,
+            }
         };
         match harness
             .session
@@ -2553,16 +2565,18 @@ fn a_film_that_plays_is_not_missing_in_history() {
             answer => panic!("unexpected page: {answer:?}"),
         }
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while available().is_none() {
-        assert!(Instant::now() < deadline, "the film is not marked");
-        std::thread::sleep(Duration::from_millis(2));
+    for timeline in [true, false] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while available(timeline).is_none() {
+            assert!(Instant::now() < deadline, "not marked, timeline {timeline}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        SILENT.store(true, Ordering::Release);
+        harness.open(film);
+        harness.load(100.0, Vec::new());
+        assert_eq!(available(timeline), None, "timeline {timeline}");
+        SILENT.store(false, Ordering::Release);
     }
-    SILENT.store(true, Ordering::Release);
-    harness.open(film);
-    harness.load(100.0, Vec::new());
-    assert_eq!(available(), None);
-    SILENT.store(false, Ordering::Release);
 }
 
 fn local(path: &Path) -> MediaSource {
