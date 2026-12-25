@@ -171,7 +171,8 @@ class Emulator:
         file = "no_backup/remote/identity.json"
         kept = json.loads(self.private("cat", file))
         self.secrets += [secret for secret in [("the key of the TV's certificate", kept["key"])] if secret not in self.secrets]
-        return kept, self.private("stat", "-c", "%a %U %i %Y", file).split()
+        # No spaces in the format: adb joins the words again, and the shell on the TV would split it.
+        return kept, self.private("stat", "-c", "%a,%U,%i,%Y", file).strip().split(",")
 
     def why_awake(self):
         lines = (self.run("shell", "dumpsys", "power") + self.run("shell", "dumpsys", "window")).splitlines()
