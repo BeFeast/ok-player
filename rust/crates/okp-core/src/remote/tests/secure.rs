@@ -107,7 +107,10 @@ fn connect(port: u16) -> TcpStream {
 /// end as TLS ends a stream is an error.
 fn exchange_tls(port: u16, request: &str) -> std::io::Result<(Answer, String)> {
     let (config, seen) = client(&rustls::version::TLS13);
-    let mut stream = handshake(&config, connect(port))?;
+    finish(handshake(&config, connect(port))?, &seen, request)
+}
+
+fn finish(mut stream: Tls, seen: &Seen, request: &str) -> std::io::Result<(Answer, String)> {
     let _ = stream.write_all(request.as_bytes());
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes)?;
@@ -189,17 +192,27 @@ impl Player {
         }
     }
 
-    fn send(&self, secure: bool, signed: &Signed<'_>) -> Answer {
+    fn send_signed(&self, secure: bool, signed: &Signed<'_>) -> Answer {
         let text = request(signed.method, signed.target, &signed.header(), signed.body);
         self.raw(secure, &text)
     }
 
+    /// Over TLS a busy server ends the handshake, so a request waits for its place here
+    /// as `send` does without TLS.
     fn raw(&self, secure: bool, text: &str) -> Answer {
-        if secure {
-            exchange_tls(self.server.port(), text).unwrap().0
-        } else {
-            exchange(self.server.port(), text.as_bytes()).unwrap()
+        if !secure {
+            return self.send(text);
         }
+        let (config, seen) = client(&rustls::version::TLS13);
+        let end = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match handshake(&config, connect(self.server.port())) {
+                Ok(stream) => break stream,
+                Err(error) => assert!(Instant::now() < end, "no place: {error}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        finish(stream, &seen, text).unwrap().0
     }
 
     fn know(&self, client: &str) {
@@ -209,7 +222,7 @@ impl Player {
 
     /// A phone of version 2 controls this player.
     fn takes_the_phone(&self, nonce: &str) -> bool {
-        let answer = self.send(true, &self.signed(nonce, "GET", "/v1/state"));
+        let answer = self.send_signed(true, &self.signed(nonce, "GET", "/v1/state"));
         answer.status == 200
     }
 }
@@ -355,7 +368,7 @@ fn a_version_2_signature_controls_the_player_once_and_only_over_tls() {
     let (stale, unpaired) = ((401, "stale".to_owned()), (401, "unpaired".to_owned()));
 
     let info = player.signed("nonce-nonce-0001", "GET", "/v1/info");
-    let info = player.send(true, &info).json();
+    let info = player.send_signed(true, &info).json();
     assert_eq!(info["paired"], true);
     let port = player.server.port();
     assert_eq!(
@@ -371,19 +384,19 @@ fn a_version_2_signature_controls_the_player_once_and_only_over_tls() {
         ..player.signed("nonce-nonce-0002", "POST", "/v1/command")
     };
     // Heard by someone in between: over HTTP it is worth nothing.
-    assert_eq!(refusal(&player.send(false, &command)), unpaired);
-    assert_eq!(player.send(true, &command).status, 200);
+    assert_eq!(refusal(&player.send_signed(false, &command)), unpaired);
+    assert_eq!(player.send_signed(true, &command).status, 200);
     assert_eq!(
         *player.shell.commands.lock().unwrap(),
         [Command::Volume(5.0)]
     );
-    assert_eq!(refusal(&player.send(true, &command)), stale);
+    assert_eq!(refusal(&player.send_signed(true, &command)), stale);
 
     let state = player.signed("nonce-nonce-0003", "GET", "/v1/state");
     let changed = |change: fn(&mut Signed<'_>)| {
         let mut signed = state.clone();
         change(&mut signed);
-        refusal(&player.send(true, &signed))
+        refusal(&player.send_signed(true, &signed))
     };
     assert_eq!(changed(|signed| signed.at = 469), stale);
     assert_eq!(changed(|signed| signed.at = 531), stale);
@@ -404,13 +417,13 @@ fn a_version_2_signature_controls_the_player_once_and_only_over_tls() {
     let text = request("GET", "/v1/browse", &state.header(), "");
     assert_eq!(refusal(&player.raw(true, &text)), unpaired);
     // None of these used it up.
-    assert_eq!(player.send(true, &state).status, 200);
+    assert_eq!(player.send_signed(true, &state).status, 200);
 
     let unpair = Signed {
         body: "{}",
         ..player.signed("nonce-nonce-0004", "POST", "/v1/unpair")
     };
-    assert_eq!(player.send(true, &unpair).status, 200);
+    assert_eq!(player.send_signed(true, &unpair).status, 200);
     assert!(!player.takes_the_phone("nonce-nonce-0005"));
 }
 
@@ -439,7 +452,7 @@ fn a_stranger_and_a_paired_phone_are_refused_in_the_same_words() {
                     body,
                     ..player.signed("nonce-nonce-0001", method, target)
                 };
-                player.send(secure, &signed)
+                player.send_signed(secure, &signed)
             };
             let unsigned = player.raw(secure, &request(method, target, "", body));
             if target == "/v1/info" {
@@ -499,9 +512,9 @@ fn a_long_reply_arrives_whole_and_says_where_it_ends() {
         ..HostState::default()
     };
     let state = player.signed("nonce-nonce-0001", "GET", "/v1/state");
-    let link = player.send(true, &state).json()["item"]["artwork"].clone();
+    let link = player.send_signed(true, &state).json()["item"]["artwork"].clone();
     let picture = player.signed("nonce-nonce-0002", "GET", link.as_str().unwrap());
-    let picture = player.send(true, &picture);
+    let picture = player.send_signed(true, &picture);
     assert!(picture.body.len() > 100_000, "{}", picture.body.len());
     let length = format!("Content-Length: {}\r\n", picture.body.len());
     assert!(picture.head.contains(&length));
@@ -513,7 +526,8 @@ fn a_handshake_alone_takes_one_of_the_few_places_of_a_stranger() {
     let player = Player::start();
     let port = player.server.port();
     let mut held: Vec<_> = (0..4).map(|_| dial(connect(port)).unwrap()).collect();
-    assert_eq!(player.get("/v1/info", "").code(), "busy");
+    let refused = exchange(port, INFO.as_bytes()).unwrap();
+    assert_eq!(refused.code(), "busy");
     assert!(dial(connect(port)).is_err());
     held.pop();
     let end = Instant::now() + Duration::from_secs(5);
@@ -796,7 +810,7 @@ fn six_letters_pair_a_phone_and_its_older_token_stops_working() {
         key: phone.key.as_bytes(),
         ..player.signed("nonce-nonce-0001", "GET", "/v1/state")
     };
-    assert_eq!(player.send(true, &state).status, 200);
+    assert_eq!(player.send_signed(true, &state).status, 200);
     assert_eq!(player.get("/v1/state", &token).code(), "unpaired");
     assert_eq!(player.get("/v1/state", &other).status, 200);
     let list = std::fs::read_to_string(player.directory.path().join("phones.json")).unwrap();
@@ -809,7 +823,7 @@ fn six_letters_pair_a_phone_and_its_older_token_stops_working() {
         nonce: "nonce-nonce-0002",
         ..state
     };
-    assert_eq!(player.send(true, &late).code(), "unpaired");
+    assert_eq!(player.send_signed(true, &late).code(), "unpaired");
 }
 
 #[test]
@@ -1252,5 +1266,5 @@ fn going_back_to_today_s_player_and_forward_again_costs_no_pairing() {
     (player.server, player.profile) = (server, profile);
     let state = player.signed("nonce-nonce-0001", "GET", "/v1/state");
     assert_eq!(state.certificate, old);
-    assert_eq!(player.send(true, &state).status, 200);
+    assert_eq!(player.send_signed(true, &state).status, 200);
 }
