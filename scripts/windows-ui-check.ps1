@@ -4570,6 +4570,84 @@ Scenario 'lyrics' {
   }
 }
 
+# The player closed thirty times by its own X, as a viewer does. After each the exit code is 0, everything was saved
+# before the process ended, and nothing of the player runs on. With a film where the engine is there.
+function Test-Closings([string]$What, [scriptblock]$Before, [scriptblock]$After) {
+  New-Profile
+  $script:Closed = 0
+  $film = Get-FilmPath $Films[0]
+  foreach ($ten in 1..3) {
+    Step "$What, closings $($ten * 10 - 9) to $($ten * 10)" {
+      foreach ($turn in 1..10) {
+        $which = "Closing $($ten * 10 - 10 + $turn)"
+        if ($Player -and -not $Player.HasExited) { Stop-Player } # left by a step that failed
+        Save-Logs # so that the log is of this start alone
+        Start-Player @($film)
+        if ($ten -eq 1 -and $turn -eq 1) { Write-Line "  the engine: $(Get-Engine)" }
+        & $Before
+        if ($turn -eq 1) { Save-Picture "$What, before" -Screen }
+        $frame = [Desk]::FrameOf($MainWindow)
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        [Desk]::Move($frame.Right - 22, $frame.Top + 200); Start-Sleep -Milliseconds 80 # the X shows when the mouse moves
+        [Desk]::Move($frame.Right - 22, $frame.Top + 16); Start-Sleep -Milliseconds 80
+        [Desk]::Mouse(0x2); [Desk]::Mouse(0x4)
+        Assert $Player.WaitForExit(12000) "$which`: the player did not end within 12 s."
+        Save-Crash | Out-Null
+        Assert ($Player.ExitCode -eq 0) ('{0}: it ended with 0x{1:X8}.' -f $which, $Player.ExitCode)
+        $lines = @((Read-Logs) -split "`n" | Where-Object { $_ -match '\[(STEP|WARN|FATAL)' })
+        $saved = @($lines | Where-Object { $_ -match 'player shutdown: done' }).Count
+        Assert ($saved -eq 1) "$which`: the log says $saved times that the player has shut down."
+        Assert ($lines[-1] -match 'the last window has closed; this process exits') "$which`: the log ends with '$($lines[-1])'."
+        Assert (-not (Get-Process OkPlayer -ErrorAction Ignore)) "$which`: a process of the player runs on."
+        $script:Closed++
+        & $After
+      }
+    }
+  }
+  Write-Line "  good closings: $Closed of 30"
+}
+
+Scenario 'closing' { Test-Closings 'a plain close' { } { } }
+
+# The browser of the sign-in window holds its profile a moment longer than the window lives. The page of Google is not
+# opened: its address leads to this machine, where nothing answers.
+Scenario 'closing-sign-in' {
+  if ($env:CI -ne 'true') { Skip 'closing with the sign-in window open' 'It changes the hosts file, so it runs in CI only.'; return }
+  $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+  $was = [IO.File]::ReadAllText($hosts)
+  $script:Kept = 0
+  try {
+    [IO.File]::WriteAllText($hosts, "$was`r`n127.0.0.1 accounts.google.com`r`n127.0.0.1 www.youtube.com`r`n")
+    Test-Closings 'a close with the sign-in window open' {
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null # by the keys: over a film there is no button of Settings
+      [Desk]::Key(0x11, $false, $false); [Desk]::Key(0xBC, $false, $false); [Desk]::Key(0xBC, $true, $false); [Desk]::Key(0x11, $true, $false)
+      $settings = Wait-Window 'Settings*'
+      Select-Page 'Integration' $settings
+      $button = Find-Id 'YouTubeSignInButton' $settings
+      Show-Element $button
+      Press $button
+      $window = Wait-Window 'Sign in to YouTube'
+      Wait-For 'its browser' { -not (Test-Shown 'Opening the sign-in…' 'Text' $window) -and (Get-ProfileCount) -eq 1 } 30 | Out-Null
+      Assert (-not (Test-Shown 'The sign-in window could not open' 'Text' $window)) 'The sign-in window did not open.'
+      Start-Sleep -Milliseconds 800
+    } {
+      if (Get-ProfileCount) {
+        $script:Kept++
+        Start-Sleep -Seconds 2 # a start tries once, and the browser may still hold it
+        Start-Player
+        Wait-For 'the next start to remove the profile' { (Get-ProfileCount) -eq 0 } 10 | Out-Null
+        Stop-Player
+      }
+    }
+    # Without the wait at the exit it stayed every time; with it, 3 times of 45.
+    Step 'the profile is seldom left for the next start' {
+      Write-Line "  left after $Kept of $Closed closings"
+      Assert ($Closed -ge 10) 'Too few closings to say.'
+      Assert ($Kept * 3 -le $Closed) "It was left after $Kept of $Closed closings."
+    }
+  } finally { [IO.File]::WriteAllText($hosts, $was) }
+}
+
 $counts = $Journal | Group-Object Result -NoElement | ForEach-Object { "$($_.Count) $($_.Name)" }
 Write-Line "Steps: $($counts -join ', ')"
 ConvertTo-Json @($Journal) | Set-Content (Join-Path $Out 'journal.json')
