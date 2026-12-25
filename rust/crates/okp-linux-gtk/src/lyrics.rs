@@ -584,16 +584,16 @@ fn build_stage_view(
         on_return_to_lyrics();
     });
 
-    let practice_bar = gtk::FlowBox::new();
-    practice_bar.add_css_class("okp-stage-controls");
-    practice_bar.set_selection_mode(gtk::SelectionMode::None);
-    practice_bar.set_halign(gtk::Align::Center);
-    practice_bar.set_row_spacing(6);
-    practice_bar.set_column_spacing(8);
-    practice_bar.set_max_children_per_line(6);
-    practice_bar.insert(&loop_button, -1);
-    practice_bar.insert(&speed_box, -1);
-    practice_bar.insert(&back_button, -1);
+    let practice_bar = crate::wrap_row::WrapRow::new(
+        "okp-stage-controls",
+        8,
+        6,
+        &[
+            loop_button.upcast_ref(),
+            speed_box.upcast_ref(),
+            back_button.upcast_ref(),
+        ],
+    );
 
     let container = gtk::Box::new(gtk::Orientation::Vertical, 16);
     container.add_css_class("okp-stage-surface");

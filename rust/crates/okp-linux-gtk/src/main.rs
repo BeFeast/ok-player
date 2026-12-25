@@ -155,6 +155,7 @@ mod vaapi_probe;
 mod video_redraw;
 mod window;
 mod window_frame;
+mod wrap_row;
 mod xray;
 mod youtube_signin;
 mod youtube_view;
