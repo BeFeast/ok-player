@@ -263,20 +263,16 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     state.lanes.set_loaded(false);
 }
 
-/// Retire the open source but keep Up Next as it is (the file went to Trash). No folder
+/// Retire the open source but keep Up Next as it is. No folder
 /// listing is wanted any more, nor a chooser or drop open still being read.
 pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().playlist.stop_reading();
-    retire_source(state);
+    retire_all_but_a_read(state);
 }
 
-/// The file of the open source has left. What the viewer opened since goes on being read.
-pub(crate) fn retire_trashed_media(state: &Rc<RefCell<PlayerState>>) {
-    state.borrow_mut().playlist.media_left();
-    retire_source(state);
-}
-
-fn retire_source(state: &Rc<RefCell<PlayerState>>) {
+/// The same when the viewer did not end it: what they have chosen meanwhile, and is still being read,
+/// opens.
+pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     // The history saves where it was and follows nothing.
     state.history.close();

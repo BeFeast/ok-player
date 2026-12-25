@@ -72,5 +72,7 @@ public sealed class HomeNavigation
     public void Loaded() => HistoryOpen &= Away;
 
     /// <summary>The media was closed or failed to load.</summary>
-    public void Closed() => Away = false;
+    /// <param name="nextComes">The queue goes on by itself in a moment (<see cref="OpenTracker.NextIsRead"/>), and must not pull
+    /// the user off this page then either.</param>
+    public void Closed(bool nextComes = false) => Away &= nextComes;
 }

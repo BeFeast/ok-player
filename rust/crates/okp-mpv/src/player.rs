@@ -2584,6 +2584,11 @@ impl Mpv {
     /// The macOS runtime may ship libavfilter with a reduced filter set.
     #[cfg(target_os = "macos")]
     pub fn supports_dynamic_audio_normalization(&self) -> bool {
+        self.has_ffmpeg_filter(c"dynaudnorm")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_ffmpeg_filter(&self, name: &CStr) -> bool {
         type GetFilter = unsafe extern "C" fn(*const c_char) -> *const c_void;
         // libmpv has already loaded libavfilter. Probe its public lookup
         // without changing the playback graph.
@@ -2594,7 +2599,7 @@ impl Mpv {
         // avfilter_get_by_name takes a C string and returns an opaque
         // AVFilter pointer, or null when the filter is absent.
         let lookup = unsafe { std::mem::transmute::<*mut c_void, GetFilter>(address) };
-        !unsafe { lookup(c"dynaudnorm".as_ptr()) }.is_null()
+        !unsafe { lookup(name.as_ptr()) }.is_null()
     }
 
     pub fn set_replaygain_normalization(&self, enabled: bool) -> Result<(), MpvError> {
@@ -3976,6 +3981,9 @@ fn render_monotonic_ns() -> u64 {
         .saturating_add(timestamp.tv_nsec as u64)
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod upright_opengl_tests;
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -4315,6 +4323,14 @@ mod tests {
         write_codec_neutral_media_fixture(&second);
         let mut mpv = test_mpv();
         mpv.start_event_pump_without_audio_devices();
+        let known = mpv.reader().get_string("option-info/ytdl-format/name");
+        if leaves_out(
+            "the yt-dlp selector of one file",
+            "this libmpv is built without Lua and has no ytdl-format",
+            known.ok().flatten().is_none(),
+        ) {
+            return;
+        }
         mpv.apply_options(&[("ytdl-format".to_owned(), "initial-user-value".to_owned())])
             .expect("initial selector");
         let wait_loaded = |mpv: &Mpv| {
@@ -4361,6 +4377,42 @@ mod tests {
         assert_eq!(selector(&mpv).as_deref(), Some(edited));
     }
 
+    /// What every engine has. The session gives a file its start, tracks and title like this.
+    #[test]
+    fn the_options_of_one_file_end_with_it() {
+        if !enter_real_mpv_case(
+            "options-of-one-file",
+            "player::tests::the_options_of_one_file_end_with_it",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-options-of-one-file");
+        let first = root.path().join("first.ppm");
+        let second = root.path().join("second.ppm");
+        write_codec_neutral_media_fixture(&first);
+        write_codec_neutral_media_fixture(&second);
+        let mut mpv = test_mpv();
+        mpv.start_event_pump_without_audio_devices();
+        mpv.apply_options(&[("sub-delay".to_owned(), "1.5".to_owned())])
+            .unwrap();
+        let load = |path: &Path, options: &[(&str, String)]| {
+            mpv.load_with_file_options(path.to_str().unwrap(), options)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !mpv
+                .take_lifecycle_events()
+                .iter()
+                .any(|event| matches!(event, MpvEvent::FileLoaded { .. }))
+            {
+                assert!(Instant::now() < deadline, "fixture must finish loading");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            mpv.reader().get_double("sub-delay").unwrap()
+        };
+        assert_eq!(load(&first, &[("sub-delay", "4".to_owned())]), Some(4.0));
+        assert_eq!(load(&second, &[]), Some(1.5));
+    }
+
     #[test]
     fn option_screener_reports_each_rejected_option_and_accepts_the_rest() {
         let screener = Mpv::option_screener().expect("libmpv must be loadable for okp-mpv tests");
@@ -4380,6 +4432,37 @@ mod tests {
         assert!(unknown.starts_with("libmpv rejected okp-no-such-option ("));
         // A refusal does not poison the handle for the lines after it.
         assert_eq!(screener.check("cache", "no"), Ok(()));
+    }
+
+    const SKIPPED: &str = "skipped: ";
+
+    /// Whether a test has to leave out what this engine cannot do, and why. The answer comes from
+    /// the engine itself, so a fuller one is tested in full again.
+    ///
+    /// Only the libraries that the macOS player ships are built without some parts: libmpv 0.36
+    /// without Lua, and FFmpeg 6.0 with two filters and no encoder. Anywhere else a missing part
+    /// is an error and not a reason to test less.
+    fn leaves_out(what: &str, reason: &str, missing: bool) -> bool {
+        if missing {
+            if !cfg!(target_os = "macos") {
+                panic!("{what}: {reason}. Only the macOS runtime may be built like that");
+            }
+            eprintln!("{SKIPPED}{what}: {reason}");
+        }
+        missing
+    }
+
+    /// The first of `names` that the engine's FFmpeg does not have.
+    fn missing_filter(mpv: &Mpv, names: &[&'static CStr]) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        let has = |name: &CStr| mpv.has_ffmpeg_filter(name);
+        #[cfg(not(target_os = "macos"))]
+        let has = |_: &CStr| {
+            let _ = mpv;
+            true
+        };
+        let missing = names.iter().find(|name| !has(name))?;
+        Some(missing.to_str().unwrap())
     }
 
     fn enter_real_mpv_case(case: &str, test_name: &str) -> bool {
@@ -4419,6 +4502,11 @@ mod tests {
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
+                for line in String::from_utf8_lossy(&output.stderr).lines() {
+                    if line.starts_with(SKIPPED) {
+                        eprintln!("{line}");
+                    }
+                }
                 return false;
             }
             if Instant::now() >= deadline {
@@ -5886,6 +5974,15 @@ mod tests {
         eprintln!("audio graph failure reported as: {message}");
         let tracks = mpv.observed_tracks();
         assert_eq!(audio(&tracks, 2), Some(true), "{tracks:?}");
+        // The player then says that the vocal blend is not available in this build.
+        let missing = missing_filter(&mpv, &[c"amix", c"volume", c"anull"]);
+        if leaves_out(
+            "the tracks of a graph that works",
+            &format!("this FFmpeg has no filter {}", missing.unwrap_or_default()),
+            missing.is_some(),
+        ) {
+            return;
+        }
         let blend =
             "[aid3]volume=0.50[vocals];[aid2][vocals]amix=inputs=2:normalize=0:duration=first[ao]";
         mpv.command_async_with_userdata(&["set", "file-local-options/lavfi-complex", blend], 0)
@@ -5915,6 +6012,18 @@ mod tests {
         if !enter_real_mpv_case(
             "software-rotation",
             "player::tests::software_playback_turns_a_rotated_video_upright_instead_of_aborting",
+        ) {
+            return;
+        }
+        let missing = missing_filter(&test_mpv(), &[c"transpose", c"hflip", c"vflip"]);
+        if leaves_out(
+            "upright video from the software renderer",
+            &format!(
+                "this FFmpeg has no filter {}. The macOS player draws video with OpenGL, which \
+                 turns it without one",
+                missing.unwrap_or_default()
+            ),
+            missing.is_some(),
         ) {
             return;
         }
@@ -6152,8 +6261,43 @@ mod tests {
             "video fixture should publish dimensions before capture"
         );
 
-        for (name, include_subtitles) in [("frame.png", false), ("frame-with-subtitles.png", true)]
-        {
+        // What the players use: the pixels, without an encoder of FFmpeg.
+        for (request_id, include_subtitles) in [(71, false), (72, true)] {
+            mpv.screenshot_raw_async_with_userdata(include_subtitles, request_id)
+                .expect("raw screenshot should dispatch");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let frame = loop {
+                let frame = mpv
+                    .take_lifecycle_events()
+                    .into_iter()
+                    .find_map(|event| match event {
+                        MpvEvent::ScreenshotRawReply {
+                            request_id: id,
+                            frame,
+                        } if id == request_id => Some(frame),
+                        _ => None,
+                    });
+                if let Some(frame) = frame {
+                    break frame;
+                }
+                assert!(Instant::now() < deadline, "no pixels arrived");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!((frame.width, frame.height), (16, 9));
+            assert!(frame.stride >= 16 * 4 && frame.bgr0.len() >= frame.stride * 9);
+        }
+
+        let encoders = mpv.reader().get_string("encoder-list").unwrap();
+        let written: &[(&str, bool)] = if leaves_out(
+            "a screenshot that libmpv writes to a file",
+            "this FFmpeg has no PNG encoder. The player encodes its screenshots itself",
+            !encoders.unwrap_or_default().contains("\"png\""),
+        ) {
+            &[]
+        } else {
+            &[("frame.png", false), ("frame-with-subtitles.png", true)]
+        };
+        for &(name, include_subtitles) in written {
             let output = root.path().join(name);
             let request_id = mpv
                 .screenshot_to_file_async(&output, include_subtitles)
@@ -6711,24 +6855,36 @@ mod tests {
             "expected integer subtitle position near 65.0, got {observed_int:?}"
         );
 
-        mpv.set_subtitle_position_async(82.5)
-            .expect("async subtitle position update should queue");
+        let kind = mpv.reader().get_string("option-info/sub-pos/type").unwrap();
+        let version = mpv.reader().get_string("mpv-version").unwrap();
+        if !leaves_out(
+            "a subtitle position between two percent",
+            &format!(
+                "sub-pos takes whole numbers before mpv 0.37, and this is {}. The macOS \
+                 player sends only those",
+                version.unwrap_or_default()
+            ),
+            kind.as_deref() == Some("Integer"),
+        ) {
+            mpv.set_subtitle_position_async(82.5)
+                .expect("async subtitle position update should queue");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while mpv
-            .subtitle_position()
-            .ok()
-            .flatten()
-            .is_none_or(|pos| (pos - 82.5).abs() >= 0.01)
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while mpv
+                .subtitle_position()
+                .ok()
+                .flatten()
+                .is_none_or(|pos| (pos - 82.5).abs() >= 0.01)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let observed = mpv.subtitle_position().ok().flatten();
+            assert!(
+                observed.is_some_and(|pos| (pos - 82.5).abs() < 0.01),
+                "expected subtitle position near 82.5, got {observed:?}"
+            );
         }
-        let observed = mpv.subtitle_position().ok().flatten();
-        assert!(
-            observed.is_some_and(|pos| (pos - 82.5).abs() < 0.01),
-            "expected subtitle position near 82.5, got {observed:?}"
-        );
 
         mpv.set_subtitle_position_async(125.0)
             .expect("async clamped subtitle position update should queue");
@@ -6737,7 +6893,7 @@ mod tests {
             .subtitle_position()
             .ok()
             .flatten()
-            .is_none_or(|pos| (pos - 82.5).abs() < 0.01)
+            .is_none_or(|pos| (pos - 100.0).abs() >= 0.01)
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(10));

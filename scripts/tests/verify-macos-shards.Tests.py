@@ -28,6 +28,12 @@ import zipfile
 import zlib
 from unittest.mock import patch
 
+if sys.platform == "darwin":
+    # A test gives the scripts an SDKROOT that is not there. The python3 in /usr/bin of a Mac then
+    # asks the system to install the Command Line Tools, in a window on the screen of its user.
+    sys.exit("verify-macos-shards.Tests.py runs on Linux only: on a Mac it opens the installer of the "
+             "Command Line Developer Tools. Nothing was tested.")
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "verify-macos-shards.py"
 spec = importlib.util.spec_from_file_location("verify_macos_shards", SCRIPT)
@@ -2171,6 +2177,13 @@ esac
                 result, calls = self.calls("macos-unit-tests.sh", stage, **environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(calls[1:], [f"cargo used {used}"])
+
+    def test_the_session_stage_runs_what_the_stage_before_it_compiled(self):
+        # A crate that only one of them names would be compiled in the minutes of the tests.
+        (compiled,), (ran,) = (self.calls("macos-unit-tests.sh", stage)[1] for stage in ("session-build", "session"))
+        self.assertEqual(compiled, f"{ran} --no-run")
+        for crate in ("okp-session", "okp-mpv"):
+            self.assertIn(f"-p {crate}", ran)
 
     def test_the_app_alone_runs_no_test_and_builds_the_same(self):
         _, whole = self.calls("build-macos-preview.sh")

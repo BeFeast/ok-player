@@ -236,6 +236,15 @@ enum Effect {
     List(Vec<PlaylistItem>, usize, Vec<Option<String>>, scan::Titles),
 }
 
+/// What follows a current row that was withdrawn ([`SessionPlaylist::withdraw_matching`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Follows {
+    pub open: PlannedOpen,
+    /// Whether it plays. Otherwise it waits at its start: the viewer does not want one row to follow
+    /// another by itself, or everything after the withdrawn row was heard.
+    pub plays_on: bool,
+}
+
 impl PlannedOpen {
     /// What to open.
     pub fn item(&self) -> &PlaylistItem {
@@ -924,6 +933,34 @@ impl SessionPlaylist {
         removed
     }
 
+    /// The server withdrew the rows that `gone` names. When the current one is among them, the cursor
+    /// moves to the next row that can play, and that is what to open. The viewer did not choose it.
+    pub fn withdraw_matching(&mut self, gone: impl Fn(&PlaylistItem) -> bool) -> Option<Follows> {
+        let before = self.list.items().len();
+        let playable = |item: &PlaylistItem| unavailable_reason(item).is_none();
+        let next = self.list.withdraw_matching(gone, playable);
+        if self.list.items().len() != before {
+            self.prune_titles();
+            self.touch();
+        }
+        let next = next?;
+        let plays_on = match self.list.repeat() {
+            CoreRepeatMode::One => true,
+            CoreRepeatMode::All => self.list.auto_advance(),
+            CoreRepeatMode::Off => self.list.auto_advance() && !next.wraps,
+        };
+        Some(Follows {
+            open: PlannedOpen {
+                subtitles: Vec::new(),
+                automatic: true,
+                item: self.list.get(next.index)?.clone(),
+                resume_from: None,
+                effect: Effect::Cursor(next.index),
+            },
+            plays_on,
+        })
+    }
+
     /// A parked queue can lose its selected source when an account disconnects.
     pub fn select_first_remaining(&mut self) -> bool {
         if self.list.current().is_some() || !self.list.set_current_index(0) {
@@ -1370,16 +1407,6 @@ impl SessionPlaylist {
         self.advance_due = false;
     }
 
-    /// [`Self::stop_reading`] when the viewer has not asked for anything since: what they have
-    /// opened meanwhile is read to its end and plays.
-    pub fn media_left(&mut self) {
-        if self.is_opening() {
-            self.advance_due = false;
-        } else {
-            self.stop_reading();
-        }
-    }
-
     /// Record how the session's open of `open` went.
     pub(crate) fn opened_with(&mut self, open: PlannedOpen, result: &DispatchResult) {
         if let Some(outcome) = Self::outcome_of(result) {
@@ -1421,11 +1448,13 @@ impl SessionPlaylist {
         match open.effect {
             Effect::Cursor(index) => {
                 // An item picked from the playlist an open is still being read
-                // to replace: the pick is newer, so the read is dropped.
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| matches!(active.kind, JobKind::Resolve { .. }))
+                // to replace: the pick is newer, so the read is dropped. Nobody picked what
+                // follows by itself.
+                if !open.automatic
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| matches!(active.kind, JobKind::Resolve { .. }))
                 {
                     self.supersede();
                 }

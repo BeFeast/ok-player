@@ -16,7 +16,6 @@ public sealed partial class PlayerView
     private const double CaptionStripWidth = 138;
 
     private readonly HomeNavigation _navigation = new();
-    private bool _keepPage; // the playlist, not the user, opens the next item
     private bool _queueStep;    // OpenMedia opens an entry of the queue in front
 
     /// <summary>The card Home leads with; empty when there is no history. A list so that the template binds it.</summary>
@@ -143,8 +142,8 @@ public sealed partial class PlayerView
 
     private void ReleaseQueue()
     {
-        if (_queueReturn.ChosenAnew(_lanes.Active) && _playlist is { } queue)
-            _privateQueues.Release(queue);
+        if (_queueReturn.ChosenAnew(_lanes.Active))
+            _privateQueues.Release(_playlist);
     }
 
     /// <summary>Play an item of the playlist, also after a file that has played out and left the player paused.</summary>
@@ -172,9 +171,9 @@ public sealed partial class PlayerView
     /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>
     private void OpenFromPlaylist(string path, double? startAt = null)
     {
-        _keepPage = _queueStep = true;
-        try { OpenMedia(path, startAt: startAt); }
-        finally { _keepPage = _queueStep = false; }
+        _queueStep = true;
+        try { _opens.OpenOnPage(keepsPage: true, () => OpenMedia(path, startAt: startAt)); }
+        finally { _queueStep = false; }
     }
 
     private void OnHomeLeadClick(object sender, RoutedEventArgs e)

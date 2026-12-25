@@ -847,7 +847,12 @@ mod tests {
 
     #[test]
     fn what_leaves_history_after_the_quit_does_not_come_back() {
-        let film = |name: &str| PlaylistItem::Local(std::env::temp_dir().join(name));
+        let films = tempfile::tempdir().unwrap();
+        let film = |name: &str| {
+            let path = films.path().join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            PlaylistItem::Local(path)
+        };
         let (one, two) = (film("one.mkv"), film("two.mkv"));
         let list = Playlist::from_items(vec![one.clone(), two.clone()], Some(&one), false);
         for (gone, comes_back) in [(&one, false), (&two, false), (&film("other.mkv"), true)] {

@@ -3,14 +3,16 @@
 use super::{
     Catalogue, Failure, Server,
     direct::options::{self, Selection},
+    discover::Source,
     field,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 pub(super) struct Entry {
     pub(super) row: Value,
-    folder_only: bool,
+    source: Source,
     pub(super) id: String,
     pub(super) version: String,
     pub(super) selection: Selection,
@@ -36,10 +38,14 @@ impl Queue {
         json!(self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>())
     }
 
-    pub(super) fn revoke_folders(&mut self, catalogue: &Catalogue) -> Value {
+    pub(super) fn revoke_folders(
+        &mut self,
+        closed: &HashSet<(Uuid, Uuid)>,
+        catalogue: &Catalogue,
+    ) -> Value {
         // Preserve unrelated titles, including queued searches no longer on screen.
         self.0
-            .retain(|entry| !entry.folder_only || catalogue.row(&entry.id).is_ok());
+            .retain_mut(|entry| entry.source.survives(closed, catalogue, &entry.id));
         json!(self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>())
     }
 
@@ -70,7 +76,7 @@ impl Queue {
             0,
             Entry {
                 row: row.clone(),
-                folder_only: catalogue.folder_only(&id),
+                source: catalogue.source(&id),
                 id,
                 version,
                 selection,

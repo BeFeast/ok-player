@@ -22,8 +22,15 @@ public sealed class PrivateQueues
             _queues.AddOrUpdate(front, front);
     }
 
-    /// <summary>The viewer chose what is in this queue, and nothing else, once more after the session.</summary>
-    public void Release(Playlist queue) => _queues.Remove(queue);
+    /// <summary>The viewer chose what is in front once more after the session, and its queue is one like any other.</summary>
+    /// <param name="front">Null while the folder of the file is still being listed.</param>
+    public void Release(Playlist? front)
+    {
+        if (front is null)
+            _unlisted = false;
+        else
+            _queues.Remove(front);
+    }
 
     /// <summary>The file in front has got its queue.</summary>
     public void Listed(Playlist queue)
@@ -34,14 +41,17 @@ public sealed class PrivateQueues
     }
 
     /// <summary>The private session was switched.</summary>
+    /// <param name="frontIsPrivate"><see cref="Ffi.QueueResume.Guest"/>: not for a queue that only waited during the session,
+    /// of which nothing was played or changed.</param>
     /// <param name="parked">The queue that waits, or null.</param>
-    public void PrivateChanged(bool isPrivate, Playlist? front, Playlist? parked)
+    public void PrivateChanged(bool isPrivate, Playlist? front, bool frontIsPrivate, ParkedLane? parked)
     {
         if (isPrivate)
             return;
-        Keep(front);
-        if (parked is not null)
-            Keep(parked);
+        if (frontIsPrivate)
+            Keep(front);
+        if (parked is { Guest: true, Queue: { } queue })
+            Keep(queue);
     }
 
     /// <summary>The queue in front was chosen when the private session had been switched <paramref name="then"/> times,

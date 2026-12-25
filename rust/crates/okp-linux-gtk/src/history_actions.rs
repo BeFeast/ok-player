@@ -358,7 +358,12 @@ pub(crate) fn reconcile_player_after_trash(
             .borrow_mut()
             .playlist
             .remove_unavailable_source(source);
-        crate::playlist_ops::retire_trashed_media(state);
+        // What the viewer opened after they had confirmed goes on being read, and plays.
+        if state.borrow().playlist.is_opening() {
+            crate::playlist_ops::retire_all_but_a_read(state);
+        } else {
+            retire_loaded_media(state);
+        }
         return;
     }
 
@@ -1113,8 +1118,10 @@ mod tests {
     fn a_film_that_reaches_the_trash_as_the_player_closes_is_not_in_the_next_start() {
         for (moved, comes_back) in [(Ok(()), false), (Err("refused".to_owned()), true)] {
             let root = tempfile::tempdir().unwrap();
-            let film = PlaylistItem::Local(root.path().join("film.mkv"));
-            let plays = PlaylistItem::Local(root.path().join("plays.mkv"));
+            let [path, plays] = ["film.mkv", "plays.mkv"].map(|name| root.path().join(name));
+            fs::write(&path, b"fixture").unwrap();
+            fs::write(&plays, b"fixture").unwrap();
+            let film = PlaylistItem::Local(path);
             let state = player_with(root.path(), &film);
             {
                 let mut state = state.borrow_mut();
@@ -1122,9 +1129,18 @@ mod tests {
                     .queue_resume
                     .launch(Some(root.path()), false, false, true);
                 state.queue_resume.player_ready();
+                let front = PlaylistItem::Local(plays.clone());
                 state.playlist =
-                    test_playlist(vec![plays.clone(), film.clone()], Some(&plays), false);
-                state.queue_resume.wait(plays, 30.0);
+                    test_playlist(vec![front.clone(), film.clone()], Some(&front), false);
+                state.current_file = Some(plays);
+                state.media_load_state = network_media::MediaLoadState::Playing;
+                state.pending_resume = Some(PendingResume {
+                    source_generation: 0,
+                    target: launch_args::ResumeTarget {
+                        seconds: 30.0,
+                        origin: launch_args::ResumeOrigin::Remembered,
+                    },
+                });
             }
             let context = glib::MainContext::new();
             let (trash, answer, asked) = slow_trash();
