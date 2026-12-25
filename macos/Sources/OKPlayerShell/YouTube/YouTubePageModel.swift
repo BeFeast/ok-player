@@ -396,10 +396,12 @@ final class YouTubePageModel {
 
     // MARK: Playback
 
-    /// What was watched, every five seconds of the video and at its end.
-    func observe(_ snapshot: SessionSnapshot) {
+    /// What was watched, every five seconds of the video and at its end. Nothing of a queue that a private session
+    /// left: its video still plays when the session ends, and the rows of a list can play on after it.
+    func observe(_ snapshot: SessionSnapshot, guestQueue: Bool) {
         playing = snapshot.source?.location
         if playing != unwatched { unwatched = nil }
+        if guestQueue { watched = nil; return }
         guard !isPrivate, let source = snapshot.source, source.kind == .url, unwatched == nil else { return }
         let same = watched?.url == source.location
         let duration = snapshot.duration ?? (same ? watched?.duration : nil) ?? 0
