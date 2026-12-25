@@ -57,6 +57,10 @@ fn folders() -> MutexGuard<'static, HashMap<PathBuf, u64>> {
     FOLDERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub(super) fn clearings_of(folder: &Path) -> u64 {
+    folders().get(folder).copied().unwrap_or(0)
+}
+
 /// Remove the places of every account in `directory`. With `consents` the answer whether a
 /// server may be told stays. Returns whether all of them went.
 pub(in crate::jellyfin) fn clear_all(directory: &Path, consents: bool) -> bool {
@@ -300,9 +304,12 @@ impl Profile {
         self.pages.previous_keys = Some((prior, dismissals()));
     }
 
+    pub(super) fn folder(&self) -> &Path {
+        self.file.parent().unwrap_or(Path::new(""))
+    }
+
     pub(super) fn clearings(&self) -> u64 {
-        let folder = self.file.parent().unwrap_or(Path::new(""));
-        folders().get(folder).copied().unwrap_or(0)
+        clearings_of(self.folder())
     }
 
     /// How often the folder had been cleared when the places here were read.
@@ -370,12 +377,19 @@ impl Profile {
         Ok(())
     }
 
-    pub(super) fn record(&mut self, mark: Mark) -> Result<(), Failure> {
+    /// The last place comes first. One that had to wait goes behind those that are `newer`.
+    pub(super) fn record(
+        &mut self,
+        mark: Mark,
+        newer: impl Fn(&Mark) -> bool,
+    ) -> Result<(), Failure> {
         self.pages
             .book
             .marks
             .retain(|m| m.item != mark.item || m.revision != mark.revision);
-        self.pages.book.marks.insert(0, mark);
+        let marks = &mut self.pages.book.marks;
+        let index = marks.iter().rposition(newer).map_or(0, |last| last + 1);
+        marks.insert(index, mark);
         self.pages.book.marks.truncate(LIMIT);
         self.save()
     }

@@ -511,3 +511,156 @@ fn other_requests_go_on_unchanged() {
         assert!(places.ahead(request.as_bytes()).is_none(), "{request}");
     }
 }
+
+/// Every mark in `dir`, the last place first.
+fn marks(dir: &Path) -> Vec<Value> {
+    let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let book: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    book["marks"].as_array().unwrap().clone()
+}
+
+#[test]
+fn an_older_place_of_another_edition_stays_behind_the_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = || (200, original(&["edit", "cut"]), "");
+    let mut listed = unseen();
+    let info: Value = serde_json::from_slice(&two().1).unwrap();
+    listed["MediaSources"] = info["MediaSources"].clone();
+    listed["MediaSourceCount"] = json!(2);
+    let (url, _) = serve_with_headers(vec![
+        (200, account(1), ""),
+        rows(&json!([listed])),
+        rows(&json!([listed])),
+        two(),
+        (206, vec![0], PROBE),
+        two(),
+    ]);
+    let (mut client, places, saved_row) = row(dir.path(), &url);
+    request(&mut client, shelf());
+    let play = request(
+        &mut client,
+        json!({"action":"play","id":ID,"version":"cut"}),
+    );
+    let first = queued(&places, observe(&saved_row, 600.0, false));
+    let older = queued(&places, observe(&saved_row, 700.0, true));
+    assert_eq!(request(&mut client, first)["saved"], true);
+    written(&places, &observe(&play["stream"], 1800.0, false));
+    thread::sleep(Duration::from_millis(1100)); // the marks know whole seconds
+    assert_eq!(request(&mut client, older)["saved"], true);
+    let marks = marks(dir.path());
+    assert_eq!(kept(dir.path()), [1800.0, 700.0]);
+    assert!(
+        marks[1]["when"].as_u64() <= marks[0]["when"].as_u64(),
+        "the older one has the later time: {marks:?}"
+    );
+}
+
+#[test]
+fn a_question_from_before_the_clearing_does_not_keep_the_film_out_that_began_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Jellyfin::default();
+    let (places, folder) = (client.places(), dir.path().to_owned());
+    let (tell, told) = mpsc::channel();
+    let (stream_is, stream) = mpsc::channel::<Value>();
+    let mut asked = 0;
+    let (url, _) = serve_with_hook(
+        vec![
+            (200, account(1), ""),
+            rows(&json!([unseen()])),
+            (503, vec![], ""),
+            edit(),
+        ],
+        move |_| {
+            asked += 1;
+            if asked == 3 {
+                let stream = stream.recv_timeout(SERVER_WAIT).unwrap();
+                let name = stream.as_str().unwrap();
+                let event = json!({"event":"cleared","directory":folder,"streams":[name],
+                    "signed_in":true});
+                assert!(film_event(event.to_string().as_bytes()));
+                let clear = queued(&places, json!({"action":"clearviewing"}));
+                film_begins(name);
+                let begins = queued(&places, observe(&stream, 4.0, false));
+                tell.send((clear, begins)).unwrap();
+            }
+        },
+    );
+    let places = client.places();
+    login(&mut client, &url);
+    let profile = request(&mut client, policy(dir.path(), true, false))["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+    stream_is.send(stream.clone()).unwrap();
+    let before = queued(&places, observe(&stream, 600.0, false));
+    let failed = request(&mut client, before);
+    assert_eq!(failed["watching"], true, "{failed}");
+    let (clear, begins) = told.recv_timeout(SERVER_WAIT).unwrap();
+    request(&mut client, clear);
+    let reply = request(&mut client, begins);
+    assert_eq!(reply["saved"], true, "{reply}");
+    assert_eq!(kept(dir.path()), [4.0]);
+}
+
+#[test]
+fn a_sample_that_came_while_the_policy_was_away_is_not_written_after_a_clearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Jellyfin::default();
+    let (places, folder) = (client.places(), dir.path().to_owned());
+    let (tell, told) = mpsc::channel();
+    let (stream_is, stream) = mpsc::channel::<Value>();
+    let mut answers = opened();
+    answers.extend([rows(&json!([])), rows(&json!([unseen()]))]);
+    let (url, _) = serve_with_hook(answers, move |call| {
+        if call.line.contains("/UserViews") {
+            let stream = stream.recv_timeout(SERVER_WAIT).unwrap();
+            let playing = queued(&places, observe(&stream, 600.0, false));
+            let stop = queued(&places, observe(&stream, 620.0, true));
+            cleared(&folder);
+            tell.send([playing, stop]).unwrap();
+        }
+    });
+    let places = client.places();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    request(&mut client, shelf());
+    let stream = play(&mut client);
+    stream_is.send(stream.clone()).unwrap();
+    let change = queued(&places, policy(dir.path(), false, false));
+    let reply = request(&mut client, change);
+    assert!(reply["error"].is_null(), "{reply}");
+    for sample in told.recv_timeout(SERVER_WAIT).unwrap() {
+        assert_eq!(request(&mut client, sample), json!({}));
+    }
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+
+    // The viewer starts the same film again, which has been open all the time.
+    film_begins(stream.as_str().unwrap());
+    written(&places, &observe(&stream, 4.0, false));
+    assert_eq!(kept(dir.path()), [4.0]);
+}
+
+#[test]
+fn a_sample_that_was_asked_about_at_the_clearing_ends_without_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Jellyfin::default();
+    let (places, folder) = (client.places(), dir.path().to_owned());
+    let mut answers = opened();
+    answers.extend([rows(&json!([])), rows(&json!([unseen()]))]);
+    let (url, _) = serve_with_hook(answers, move |call| {
+        if call.line.contains(&format!("ids={ID}")) {
+            cleared(&folder);
+            // The next film of the queue begins meanwhile.
+            queued(&places, observe(&json!("okpjellyfin://next"), 1.0, false));
+        }
+    });
+    let places = client.places();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    request(&mut client, shelf());
+    let stream = play(&mut client);
+    written(&places, &observe(&stream, 1200.0, false));
+    let change = queued(&places, policy(dir.path(), false, false));
+    request(&mut client, change);
+    let stop = queued(&places, observe(&stream, 4800.0, true));
+    assert_eq!(request(&mut client, stop), json!({}));
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+}

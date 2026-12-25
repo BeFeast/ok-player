@@ -875,7 +875,7 @@ impl Jellyfin {
                                     self.viewing.seen(sample.stream(), sample.stopped());
                                     return Err(error);
                                 }
-                                self.viewing.plays_unseen(sample.stream());
+                                self.viewing.plays_unseen(sample.stream(), arrival);
                                 return Ok(
                                     json!({"error":error.message(), "expired":false, "watching":true}),
                                 );

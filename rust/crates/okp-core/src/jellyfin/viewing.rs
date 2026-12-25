@@ -129,6 +129,7 @@ impl Viewing {
             }
             kept.active
                 .retain_mut(|open| open.read_at == read_at || open.starts_over(Some(read_at)));
+            kept.folder = Some(profile.folder().to_owned());
             kept.profile = Some(profile);
         });
     }

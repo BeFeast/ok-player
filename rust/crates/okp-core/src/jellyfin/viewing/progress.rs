@@ -10,7 +10,7 @@ use crate::jellyfin::direct::options::revision;
 use crate::local_catalog::identity::VerifiedFile;
 use crate::watch_activity::PreviewGuard;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Nobody goes on with the film on another device while it plays here for so long.
@@ -80,12 +80,8 @@ impl Viewing {
     }
 
     /// `stream` plays, but the server could not say anything about it.
-    pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str) {
-        self.places.with(|kept| {
-            kept.unseen
-                .entry(stream.to_owned())
-                .or_insert_with(Instant::now);
-        });
+    pub(in crate::jellyfin) fn plays_unseen(&mut self, stream: &str, arrival: Arrival) {
+        self.places.with(|kept| kept.plays_unseen(stream, arrival));
     }
 
     pub(in crate::jellyfin) fn played_unseen(&self, stream: &str) -> bool {

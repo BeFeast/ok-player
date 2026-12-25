@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -82,7 +83,7 @@ impl Places {
     pub(in crate::jellyfin) fn settle(&self, number: u64) {
         self.with(|kept| {
             kept.settled = kept.settled.max(number);
-            kept.waiting.retain(|sample| sample.number > number);
+            kept.waiting.retain(|sample| sample.arrival.number > number);
             kept.owed.retain(|(owed, _)| *owed > number);
         });
     }
@@ -119,16 +120,24 @@ impl Sample {
 pub(in crate::jellyfin) struct Arrival {
     /// Among everything that got a number. Only here: it is on no disk.
     number: u64,
-    /// How often the places had been cleared by then.
-    clearings: u64,
+    /// By the clock, in seconds.
+    when: u64,
+    /// How often the places had been cleared by then. `None` when nobody can say: what came
+    /// before a clearing must not be taken for something newer.
+    clearings: Option<u64>,
+}
+
+impl Arrival {
+    fn cleared_since(&self, profile: &store::Profile) -> bool {
+        self.clearings
+            .is_none_or(|clearings| profile.cleared_since(clearings))
+    }
 }
 
 /// A sample that is on its way through the queue of the shell.
 struct Waiting {
-    number: u64,
     stream: String,
-    /// `None` while it was not known where the places are.
-    clearings: Option<u64>,
+    arrival: Arrival,
 }
 
 #[derive(Clone)]
@@ -179,6 +188,8 @@ impl Playback {
 #[derive(Default)]
 pub(super) struct Kept {
     pub(super) profile: Option<store::Profile>,
+    /// Where the places are. Also while a new policy is on its way and there is no profile.
+    pub(super) folder: Option<PathBuf>,
     pub(super) active: Vec<Playback>,
     /// What played while the server could not say anything about it, and since when. It was
     /// watched, so a pause or the stop is worth another question.
@@ -241,11 +252,9 @@ impl Kept {
     /// nothing before it still waits. Otherwise it goes through the queue as ever.
     fn arrives(&mut self, sample: &Sample, reports: &ReportCancellation) -> Value {
         self.forget_cleared();
-        let number = self.next();
-        let clearings = self.profile.as_ref().map(store::Profile::clearings);
-        if let Some(clearings) = clearings
-            && self.change <= self.settled
-        {
+        let arrival = self.arrives_now();
+        let number = arrival.number;
+        if self.profile.is_some() && self.change <= self.settled {
             if direct::saved::is_music(&sample.stream) {
                 return json!({});
             }
@@ -257,7 +266,6 @@ impl Kept {
                 .iter()
                 .any(|open| open.stream == sample.stream && !open.unproven && !open.has_copy());
             if followed && self.waiting.iter().all(|w| w.stream != sample.stream) {
-                let arrival = Arrival { number, clearings };
                 return match self.observe(sample, arrival, true) {
                     Ok((mut reply, due)) => {
                         if let Some(playback) = due
@@ -273,21 +281,44 @@ impl Kept {
             }
         }
         self.waiting.push(Waiting {
-            number,
             stream: sample.stream.clone(),
-            clearings,
+            arrival,
         });
         json!({"ask": number})
     }
 
-    /// A sample gets its turn in the queue. `ask` is the number it was given, if it was.
-    pub(super) fn arrival(&mut self, ask: Option<u64>) -> Arrival {
-        let now = self.profile.as_ref().map_or(0, store::Profile::clearings);
-        let then = self.waiting.iter().find(|w| Some(w.number) == ask);
-        let clearings = then.and_then(|w| w.clearings).unwrap_or(now);
+    fn arrives_now(&mut self) -> Arrival {
         Arrival {
-            number: ask.unwrap_or_else(|| self.next()),
-            clearings,
+            number: self.next(),
+            when: store::now(),
+            clearings: self.folder.as_deref().map(store::clearings_of),
+        }
+    }
+
+    /// A sample gets its turn in the queue. `ask` is the number it was given, if it was. One with
+    /// a number that is not known any more is from before the account was left.
+    pub(super) fn arrival(&mut self, ask: Option<u64>) -> Arrival {
+        let Some(number) = ask else {
+            return self.arrives_now();
+        };
+        let mut waiting = self.waiting.iter().map(|sample| sample.arrival);
+        waiting
+            .find(|arrival| arrival.number == number)
+            .unwrap_or(Arrival {
+                number,
+                when: store::now(),
+                clearings: None,
+            })
+    }
+
+    /// `stream` plays, but the server could not say anything about it.
+    pub(super) fn plays_unseen(&mut self, stream: &str, arrival: Arrival) {
+        // Not when the viewer has cleared the places since. It may have begun anew by now.
+        let profile = self.profile.as_ref();
+        if !profile.is_some_and(|profile| arrival.cleared_since(profile)) {
+            self.unseen
+                .entry(stream.to_owned())
+                .or_insert_with(Instant::now);
         }
     }
 
@@ -312,6 +343,11 @@ impl Kept {
         same_file: bool,
     ) -> Result<(Value, Option<Playback>), Failure> {
         let profile = self.profile.as_mut().ok_or(Failure::InvalidRequest)?;
+        if arrival.cleared_since(profile) {
+            // The viewer cleared the history while this waited or the server was being asked. If
+            // the film is still followed, it has begun anew, and this sample is not of that.
+            return Ok((json!({}), None));
+        }
         let index = self
             .active
             .iter()
@@ -359,27 +395,28 @@ impl Kept {
             }
             playback.main = position;
             playback.last_save = Some(now);
-            if profile.cleared_since(arrival.clearings) {
-                // The viewer cleared the history while the server was being asked.
-                return Ok((json!({}), None));
-            }
             // The same film can be open at two addresses, and only one of them had to wait.
             let place = (playback.item, playback.revision.clone());
-            let newest = self
-                .placed
-                .get(&place)
-                .is_none_or(|placed| *placed < arrival.number);
+            let placed = &self.placed;
+            let newer = |place: &(Uuid, String)| {
+                placed
+                    .get(place)
+                    .is_some_and(|placed| *placed > arrival.number)
+            };
+            let newest = !newer(&place);
             if newest {
                 let mark = store::Mark {
                     item: playback.item,
                     revision: playback.revision.clone(),
-                    when: store::now(),
+                    when: arrival.when,
                     position,
                     duration: sample.duration,
                     finished: sample.finished,
                     preview: protected.then_some(sample.position),
                 };
-                if let Err(error) = profile.record(mark) {
+                // Another edition of it, or another film, may have been written meanwhile.
+                let newer = |mark: &store::Mark| newer(&(mark.item, mark.revision.clone()));
+                if let Err(error) = profile.record(mark, newer) {
                     return self.missed(playback, sample, error);
                 }
                 self.placed.insert(place, arrival.number);
