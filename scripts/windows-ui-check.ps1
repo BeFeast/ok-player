@@ -6239,10 +6239,11 @@ Scenario 'tracks-after-restart' {
     Save-Picture 'the fourth episode' $MainWindow
     Assert ($fourth -eq $chosen) 'The fourth episode has other tracks.'
   }
-  Step 'what was chosen by hand in the queue wins over what History has for the next episode' {
+  Step 'an episode that History knows has its own tracks, and the one after it those chosen by hand' {
     New-Profile
     $folder = Join-Path $Media 'Season'
     $next = Join-Path $folder 'Tidewater S01E04.mkv'
+    Copy-Item (Get-FilmPath $Films[0]) (Join-Path $folder 'Tidewater S01E05.mkv') -Force
     $file = Join-Path $Profiles 'history.json'
     $history = Get-Content $file -Raw | ConvertFrom-Json -AsHashtable
     $history[$next] = [ordered]@{ Position = 30; Duration = 600; Finished = $false; LastOpenedUtc = [DateTime]::UtcNow.AddDays(-2).ToString('o'); Title = 'Tidewater S01E04'
@@ -6260,8 +6261,16 @@ Scenario 'tracks-after-restart' {
     Find 'Tidewater S01E04*' 'Text' $MainWindow -Seconds 15 | Out-Null
     Start-Sleep -Seconds 3
     $fourth = & $all
-    Write-Line "  the fourth episode, for which History has the first sound: $fourth"
-    Assert ($chosen -match "$mark\s+fra" -and $fourth -eq $chosen) 'The fourth episode has the tracks of History.'
+    Write-Line "  the fourth episode, for which History has the first ones: $fourth"
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Tidewater S01E05*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    $fifth = & $all
+    Write-Line "  the fifth episode: $fifth"
+    Assert ($chosen -match "$mark\s+fra" -and $chosen -notmatch "subtitles '[^']*$mark") 'The tracks were not chosen.'
+    Assert ($fourth -match "sound '$mark\s+eng" -and $fourth -match "subtitles '$mark\s+eng") 'The fourth episode has not the tracks of History.'
+    Assert ($fifth -eq $chosen) 'The fifth episode has not the tracks that were chosen by hand.'
   }
 }
 
