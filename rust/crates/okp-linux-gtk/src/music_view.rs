@@ -182,6 +182,9 @@ pub(crate) struct MusicSurface {
     queue_list: gtk::ListBox,
     source: Cell<MusicSource>,
     source_user_picked: Cell<bool>,
+    /// What the page showed as the albums of Jellyfin went. They come back after every content
+    /// policy, and so does the page.
+    before_empty: RefCell<Option<(MusicSource, Option<String>)>>,
     albums: RefCell<Vec<MusicAlbum>>,
     local_textures: RefCell<HashMap<String, gdk::Texture>>,
     remote_albums: RefCell<Vec<RemoteMusicAlbum>>,
@@ -837,6 +840,7 @@ impl MusicSurface {
             queue_list,
             source: Cell::new(MusicSource::Local),
             source_user_picked: Cell::new(false),
+            before_empty: RefCell::new(None),
             albums: RefCell::new(Vec::new()),
             local_textures: RefCell::new(HashMap::new()),
             remote_albums: RefCell::new(Vec::new()),
@@ -927,10 +931,19 @@ impl MusicSurface {
             return;
         }
         *self.remote_albums.borrow_mut() = albums;
-        if has_remote && !had_remote && !self.source_user_picked.get() {
-            self.source.set(MusicSource::Jellyfin);
-            self.selected.borrow_mut().take();
-            self.sync_source_buttons();
+        if has_remote && !had_remote {
+            // An album that the viewer opened on Local meanwhile stays.
+            let album = match self.before_empty.take() {
+                Some((source, album)) => (source == MusicSource::Jellyfin
+                    && self.selected.borrow().is_none())
+                .then_some(album),
+                None => (!self.source_user_picked.get()).then_some(None),
+            };
+            if let Some(album) = album {
+                self.source.set(MusicSource::Jellyfin);
+                self.selected.replace(album);
+                self.sync_source_buttons();
+            }
         }
         // A new content policy lists the albums anew, and the client plays only from what it has
         // listed since.
@@ -939,6 +952,10 @@ impl MusicSurface {
             self.remote_tracks_loading.borrow_mut().clear();
             self.bar_thumb_key.borrow_mut().take();
             self.queue_key.borrow_mut().take();
+        }
+        if !has_remote && had_remote {
+            let (source, album) = (self.source.get(), self.selected.borrow().clone());
+            self.before_empty.replace(Some((source, album)));
         }
         if !has_remote && self.source.get() == MusicSource::Jellyfin {
             self.selected.borrow_mut().take();
@@ -957,6 +974,11 @@ impl MusicSurface {
         } else {
             self.source_local_btn.emit_clicked();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_album(&self) -> Option<String> {
+        self.selected.borrow().clone()
     }
 
     #[cfg(test)]
@@ -987,8 +1009,7 @@ impl MusicSurface {
             let me = Rc::clone(&me);
             self.source_jellyfin_btn.connect_clicked(move |_| {
                 if !me.remote_albums.borrow().is_empty() {
-                    // Only Local sticks: the albums go and come back with every content policy.
-                    me.source_user_picked.set(false);
+                    me.source_user_picked.set(true);
                     me.source.set(MusicSource::Jellyfin);
                     me.selected.borrow_mut().take();
                     me.sync_source_buttons();
@@ -1000,6 +1021,9 @@ impl MusicSurface {
             let me = Rc::clone(&me);
             self.source_local_btn.connect_clicked(move |_| {
                 me.source_user_picked.set(true);
+                if me.remote_albums.borrow().is_empty() {
+                    me.before_empty.replace(Some((MusicSource::Local, None)));
+                }
                 me.source.set(MusicSource::Local);
                 me.selected.borrow_mut().take();
                 me.sync_source_buttons();

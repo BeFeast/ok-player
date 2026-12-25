@@ -196,10 +196,21 @@ impl LibrarySurface {
         let failed = self.policy_failed.get();
         if self.policy_sent.get().is_none()
             && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
-            && (film || self.viewing.followed().is_some())
+            && (film || self.viewing.followed().is_some() || self.albums_failed.get().is_some())
             && self.sends_owed_policy()
         {
             self.resume_queue(None);
+        }
+    }
+
+    /// The Music page has no albums, or not all of them, because the server did not answer.
+    pub(super) fn retry_albums(&self) {
+        let failed = self.albums_failed.get();
+        if failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
+            && self.is_signed_in()
+            && !self.policy_owed.get()
+        {
+            self.fetch_music_albums_for_shell();
         }
     }
 
