@@ -146,12 +146,13 @@ public sealed partial class PlayerView : UserControl
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
-            (text, path) => _folderDrop.Matches(text, path, UpNextName(path)));
+            (text, path) => _folderDrop.Matches(text, path, UpNextTitle(path) ?? (IsYouTube(path) ? path : null)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
         _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
             () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
-        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, UpNextName,
-            path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, UpNextTitle,
+            path => _history.Get(path) is { Finished: true } or { Position: > 60 }, // to the end, or a minute in
+            path => _history.VideoLabel(path));
         _posters = NewPosters();
         InitializeComponent();
         WirePosters();
@@ -1669,6 +1670,8 @@ public sealed partial class PlayerView : UserControl
         ShowFileNotices(); // it may have been read only now, and be damaged
         ResumeFromLateHistory();
         LoadRecents();
+        if (_playlist is not null)
+            RebuildUpNext(); // it names videos by their title in History
         if (_currentPath is not null)
         {
             LoadBookmarks();

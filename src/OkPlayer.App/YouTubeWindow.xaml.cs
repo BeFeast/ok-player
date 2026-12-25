@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
+using OkPlayer.App.Controls;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
@@ -470,7 +471,7 @@ public sealed partial class YouTubeWindow : Window
     private void OnVideoMenuClick(object sender, RoutedEventArgs e)
     {
         if (CardOf(sender) is { } card)
-            VideoMenu(card).ShowAt((FrameworkElement)sender);
+            ShowVideoMenu(card, (FrameworkElement)sender, null);
     }
 
     /// <summary>A right click, or the menu key on a row: everything the buttons of the row do is here too.</summary>
@@ -479,44 +480,44 @@ public sealed partial class YouTubeWindow : Window
         if (e.OriginalSource is not FrameworkElement target || CardOf(target) is not { } card)
             return;
         e.Handled = true;
-        var menu = VideoMenu(card);
-        if (e.TryGetPosition(target, out var point))
-            menu.ShowAt(target, point);
-        else
-            menu.ShowAt(target);
+        ShowVideoMenu(card, target, e.TryGetPosition(target, out var point) ? point : null);
     }
 
-    private MenuFlyout VideoMenu(YouTubeCard card)
+    private readonly ReusedMenu _videoMenu = new();
+    private readonly MenuFlyoutSubItem _groups = new() { Text = "Channel Groups" }; // it opens a menu too, so it stays as well
+
+    private void ShowVideoMenu(YouTubeCard card, FrameworkElement target, Windows.Foundation.Point? at)
     {
         bool writable = _browser.Writable;
-        var menu = new MenuFlyout();
-        menu.Items.Add(Item("Play", () => PlayRequested?.Invoke(card)));
-        menu.Items.Add(Item("Add to Up Next", () => QueueRequested?.Invoke(card)));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(Toggle("Watch Later", card.Later, () => _browser.MarkAsync(card, YouTubeMark.Later)));
-        menu.Items.Add(Toggle("Viewed", card.Viewed, () => _browser.MarkAsync(card, YouTubeMark.Viewed)));
-        menu.Items.Add(Toggle("Favorite", card.Starred, () => _browser.MarkAsync(card, YouTubeMark.Star)));
-        menu.Items.Add(Toggle("More Like This", card.Taste > 0, () => _browser.MarkAsync(card, YouTubeMark.More)));
-        menu.Items.Add(Toggle("Less Like This", card.Taste < 0, () => _browser.MarkAsync(card, YouTubeMark.Less)));
-        menu.Items.Add(new MenuFlyoutSeparator());
+        var items = new List<MenuFlyoutItemBase>();
+        items.Add(Item("Play", () => PlayRequested?.Invoke(card)));
+        items.Add(Item("Add to Up Next", () => QueueRequested?.Invoke(card)));
+        items.Add(new MenuFlyoutSeparator());
+        items.Add(Toggle("Watch Later", card.Later, () => _browser.MarkAsync(card, YouTubeMark.Later)));
+        items.Add(Toggle("Viewed", card.Viewed, () => _browser.MarkAsync(card, YouTubeMark.Viewed)));
+        items.Add(Toggle("Favorite", card.Starred, () => _browser.MarkAsync(card, YouTubeMark.Star)));
+        items.Add(Toggle("More Like This", card.Taste > 0, () => _browser.MarkAsync(card, YouTubeMark.More)));
+        items.Add(Toggle("Less Like This", card.Taste < 0, () => _browser.MarkAsync(card, YouTubeMark.Less)));
+        items.Add(new MenuFlyoutSeparator());
         if (card.ChannelId is { } channel)
         {
-            menu.Items.Add(Item("Open Channel Videos", () => _ = _browser.OpenChannelAsync(channel)));
-            menu.Items.Add(Item(card.Pinned ? "Unpin Channel" : "Pin Channel",
+            items.Add(Item("Open Channel Videos", () => _ = _browser.OpenChannelAsync(channel)));
+            items.Add(Item(card.Pinned ? "Unpin Channel" : "Pin Channel",
                 () => _ = _browser.ChannelAsync(channel, YouTubeChannelAction.Pin), writable));
-            menu.Items.Add(Item(card.Muted ? "Show Channel" : "Hide Channel",
+            items.Add(Item(card.Muted ? "Show Channel" : "Hide Channel",
                 () => _ = _browser.ChannelAsync(channel, YouTubeChannelAction.Mute), writable));
-            var groups = new MenuFlyoutSubItem { Text = "Channel Groups", IsEnabled = writable };
+            _groups.IsEnabled = writable;
+            _groups.Items.Clear();
             foreach (var group in _browser.Links.Where(link => link.Section == "groups"))
-                groups.Items.Add(Toggle(group.Title, YouTubeBrowser.InGroup(card, group),
+                _groups.Items.Add(Toggle(group.Title, YouTubeBrowser.InGroup(card, group),
                     () => _browser.ToggleGroupAsync(channel, group)));
-            if (groups.Items.Count > 0)
-                menu.Items.Add(groups);
-            menu.Items.Add(new MenuFlyoutSeparator());
+            if (_groups.Items.Count > 0)
+                items.Add(_groups);
+            items.Add(new MenuFlyoutSeparator());
         }
-        menu.Items.Add(Item("Hide Video", () => _ = _browser.MarkAsync(card, YouTubeMark.Hide), writable));
-        menu.Items.Add(Item("Copy Link", () => CopyLink(card)));
-        return menu;
+        items.Add(Item("Hide Video", () => _ = _browser.MarkAsync(card, YouTubeMark.Hide), writable));
+        items.Add(Item("Copy Link", () => CopyLink(card)));
+        _videoMenu.Show(items, target, at);
 
         static MenuFlyoutItem Item(string text, Action run, bool enabled = true)
         {

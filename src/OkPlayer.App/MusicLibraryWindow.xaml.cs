@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using OkPlayer.App.Controls;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
@@ -298,6 +299,8 @@ public sealed partial class MusicLibraryWindow : Window
     private void OnSongContextRequested(UIElement sender, ContextRequestedEventArgs args) =>
         ShowQueueMenu(args, row => row is MusicSongRow song ? [song.Song] : null);
 
+    private readonly ReusedMenu _queueMenu = new();
+
     private void ShowQueueMenu(ContextRequestedEventArgs args, Func<object?, IReadOnlyList<MusicSong>?> songsOf)
     {
         // Asked for on any part of the row, or by the keyboard on the row or its button.
@@ -307,13 +310,8 @@ public sealed partial class MusicLibraryWindow : Window
         if (part is not ListViewItem row || songsOf(row.Content) is not { Count: > 0 } songs)
             return;
         args.Handled = true;
-        var menu = new MenuFlyout();
-        menu.Items.Add(Item("Play Next", QueueInsertMode.PlayNext));
-        menu.Items.Add(Item("Add to Queue", QueueInsertMode.Append));
-        var options = new FlyoutShowOptions { ShowMode = FlyoutShowMode.Standard };
-        if (args.TryGetPosition(row, out Windows.Foundation.Point point)) // not from the keyboard
-            options.Position = point;
-        menu.ShowAt(row, options);
+        _queueMenu.Show([Item("Play Next", QueueInsertMode.PlayNext), Item("Add to Queue", QueueInsertMode.Append)], row,
+            args.TryGetPosition(row, out Windows.Foundation.Point point) ? point : null); // null from the keyboard
 
         MenuFlyoutItem Item(string text, QueueInsertMode mode)
         {
