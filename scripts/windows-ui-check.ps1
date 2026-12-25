@@ -4192,12 +4192,12 @@ function Get-PlayingTime { # in seconds, from the controls at the bottom
   [Desk]::SetForegroundWindow($MainWindow) | Out-Null
   $frame = [Desk]::FrameOf($MainWindow)
   [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 200)); [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 220))
-  $text = Wait-For 'the time' { Find-All '' 'Text' $MainWindow | Where-Object { $_.Current.Name -match '^(\d+:)?\d+:\d\d$' -and $_.Current.BoundingRectangle.Y -gt $frame.Bottom - 120 } |
+  $text = Wait-For 'the time' { Find-All '' 'Text' $MainWindow | Where-Object { $_.Current.Name -match '^(\d+:)?\d+:\d\d$' -and $_.Current.AutomationId -ne 'PreviewTime' -and $_.Current.BoundingRectangle.Y -gt $frame.Bottom - 120 } |
       Sort-Object { $_.Current.BoundingRectangle.X } | Select-Object -First 1 } 10
   Get-Seconds $text.Current.Name
 }
 
-function Step-Forward([int]$Times) { # by the arrow, as a viewer does
+function Step-Forward([int]$Times) { # by the arrow, as a viewer does; the film has few whole pictures, so each step is long
   [Desk]::SetForegroundWindow($MainWindow) | Out-Null
   foreach ($turn in 1..$Times) { Send-Key 'Right'; Start-Sleep -Milliseconds 250 }
   Start-Sleep -Seconds 2
@@ -4331,7 +4331,7 @@ Scenario 'youtube-returns-later' {
     Write-Line "  in the private session it plays at $(Get-PlayingTime) s"
     Switch-Private -Playing
     Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
-    Step-Forward 14
+    Step-Forward 4
     Start-Sleep -Seconds 11 # History is written every ten
     $script:Reached = Get-PlayingTime
     Write-Line "  it waited at $($Before.Place) s, and was played to $Reached s after the private session"
@@ -4379,7 +4379,7 @@ Scenario 'youtube-returns-later' {
     }
     Step 'its card opens it with its queue while a file of the private session is open' {
       $script:Opened = $false
-      Start-InWaitingVideo $server -Forward 14
+      Start-InWaitingVideo $server -Forward 4
       Switch-Private
       Press (Find "$($Films[1])*" 'Button' $MainWindow)
       Wait-Gone 'You stopped in a YouTube video' 'Text' 10
@@ -4401,8 +4401,8 @@ Scenario 'youtube-returns-later' {
       Save-Picture 'the video was opened by its card' $MainWindow
       Write-Line "  before: $($Before.All)"
       Write-Line "  now:    at $at s | $rows"
-      & $near 'it plays at' $at $Before.Place 14
       Assert ($rows -eq $Before.Rows) 'Its queue is gone.'
+      & $near 'it plays at' $at $Before.Place 14
     }
     Step 'the next start has its queue too' {
       Assert $Opened 'The step before has not come so far.'
