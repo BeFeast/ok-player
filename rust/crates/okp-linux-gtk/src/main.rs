@@ -102,6 +102,7 @@ mod dialogs;
 mod feedback;
 mod file_reveal;
 mod geometry_diagnostics;
+mod held_buttons;
 mod history;
 mod history_actions;
 mod history_view;
