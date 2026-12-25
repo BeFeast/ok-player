@@ -345,7 +345,10 @@ public sealed partial class PlayerView : UserControl
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
         if (has)
+        {
+            _history.Loaded(); // before anything asks whether it may be written down
             _navigation.Loaded();
+        }
         TellPosters();
         // While a load is in flight the spinner owns the canvas, unless the user went to Home or History.
         var page = ApplyPage();
