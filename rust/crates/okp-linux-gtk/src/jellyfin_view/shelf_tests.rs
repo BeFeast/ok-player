@@ -76,6 +76,11 @@ struct Host {
     /// The page of albums that starts there is answered with this status, unless it is 0.
     bad_page: AtomicUsize,
     bad_status: AtomicUsize,
+    /// The folder it belongs to.
+    bad_parent: Mutex<String>,
+    /// More libraries, and what is in these folders.
+    more_views: Mutex<Vec<Value>>,
+    folders: Mutex<HashMap<String, Vec<Value>>>,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
@@ -104,6 +109,9 @@ impl Server {
             more_albums: AtomicUsize::new(0),
             bad_page: AtomicUsize::new(0),
             bad_status: AtomicUsize::new(0),
+            bad_parent: Mutex::new(MUSIC.to_owned()),
+            more_views: Mutex::default(),
+            folders: Mutex::default(),
             music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -181,7 +189,7 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
     let bad = host.bad_status.load(Ordering::SeqCst);
     let (status, headers, body) = if bad != 0
-        && query.contains(&format!("parentId={MUSIC}"))
+        && query.contains(&format!("parentId={}", host.bad_parent.lock().unwrap()))
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
     {
         (bad as u16, String::new(), Vec::new())
@@ -219,6 +227,19 @@ fn first_row(query: &str) -> usize {
 }
 
 fn reply(host: &Host, route: &str, query: &str) -> Value {
+    let more = host.more_views.lock().unwrap();
+    if route.ends_with("/UserViews") && !more.is_empty() {
+        return json!({"TotalRecordCount":more.len(),"Items":*more});
+    }
+    let folders = host.folders.lock().unwrap();
+    let inside = folders
+        .iter()
+        .find(|(id, _)| query.contains(&format!("parentId={id}")));
+    if let Some((_, rows)) = inside {
+        let start = first_row(query);
+        let page: Vec<_> = rows.iter().skip(start).take(36).collect();
+        return json!({"TotalRecordCount":rows.len(),"StartIndex":start,"Items":page});
+    }
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
     let rows: Vec<Value> = if route.ends_with("/Users/AuthenticateByName") {

@@ -104,7 +104,7 @@ fn a_page_of_albums_that_never_comes_is_asked_for_less_and_less_and_then_not_at_
         player.later(61);
         assert_eq!(asked(&server, page), 3);
         for _ in 0..20 {
-            player.later(24 * 3600);
+            player.later(3000);
         }
         let last = asked(&server, page);
         assert!(last <= 6, "{last}");
@@ -122,8 +122,6 @@ fn a_page_of_albums_that_never_comes_is_asked_for_less_and_less_and_then_not_at_
         assert_eq!(player.albums_on_page(), ALBUMS);
         player.load_more_albums();
         assert_eq!(player.albums_listed(), ALBUMS);
-        player.later(24 * 3600);
-        assert_eq!(player.library.albums_tries.get(), 0);
     });
 }
 
@@ -162,9 +160,135 @@ fn a_refused_page_of_albums_asks_for_the_policy_and_the_open_folder_goes_on() {
         player.library.fetch_music_albums_for_shell();
         player.settle();
         for _ in 0..20 {
-            player.later(24 * 3600);
+            player.later(3000);
         }
         let last = policies();
         assert!((3..=8).contains(&last), "{last}");
+    });
+}
+
+fn view(id: &str, name: &str, kind: &str) -> Value {
+    json!({"Id":id,"Name":name,"Type":"CollectionFolder","CollectionType":kind,"IsFolder":true})
+}
+
+/// One library of music answers, and the other one never does.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_that_answers_does_not_make_the_other_one_ask_for_ever() {
+    on_gtk_thread(|| {
+        const OTHER_MUSIC: &str = "00000000000000000000000000000907";
+        for status in [403, 500] {
+            let server = two_films_and_an_album();
+            *server.host.more_views.lock().unwrap() = vec![
+                view(MUSIC, "Music", "music"),
+                view(OTHER_MUSIC, "More Music", "music"),
+            ];
+            OTHER_MUSIC.clone_into(&mut server.host.bad_parent.lock().unwrap());
+            server.host.bad_status.store(status, Ordering::SeqCst);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            for _ in 0..20 {
+                player.poll();
+            }
+            let soon = asked(&server, OTHER_MUSIC);
+            assert!(soon <= 2, "{status}: {soon}");
+            for _ in 0..20 {
+                player.later(3000);
+            }
+            let last = asked(&server, OTHER_MUSIC);
+            assert!(last <= 6, "{status}: {last}");
+            assert_eq!(player.albums_on_page(), 1);
+
+            // The viewer opens the Music page, and the server is well by then.
+            server.host.bad_status.store(0, Ordering::SeqCst);
+            player.library.look_again();
+            player.later(31);
+            assert!(asked(&server, OTHER_MUSIC) > last, "{status}");
+            assert!(player.library.albums_failed.get().is_none());
+        }
+    });
+}
+
+/// The viewer is inside a show as the albums are refused. The policy is asked for again, and the
+/// folders on screen still open.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_inside_a_library_goes_on_after_the_policy_was_asked_for_again() {
+    on_gtk_thread(|| {
+        const SHOWS: &str = "00000000000000000000000000000908";
+        const SHOW: &str = "00000000000000000000000000000909";
+        let server = many_albums();
+        *server.host.more_views.lock().unwrap() = vec![
+            view(MUSIC, "Music", "music"),
+            view(SHOWS, "Shows", "tvshows"),
+        ];
+        let season = |n| json!({"Id":format!("000000000000000000000000000b{n:04}"),"Name":format!("Season {n}"),"Type":"Season","IsFolder":true});
+        let show = json!({"Id":SHOW,"Name":"A Show","Type":"Series","IsFolder":true});
+        let seasons = (0..80).map(season).collect();
+        *server.host.folders.lock().unwrap() =
+            HashMap::from([(SHOWS.to_owned(), vec![show]), (SHOW.to_owned(), seasons)]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.open_root(SHOWS);
+        player.settle();
+        let entry = player.library.model.borrow().path[0].entries[0].clone();
+        player.library.open_folder(&entry);
+        player.settle();
+        player.load_more_albums();
+        assert_eq!(player.albums_listed(), 72);
+
+        for lost in [false, true] {
+            server.host.bad_status.store(403, Ordering::SeqCst);
+            player.library.look_again();
+            player.library.fetch_music_albums_for_shell();
+            player.settle();
+            server.host.bad_status.store(0, Ordering::SeqCst);
+            if lost {
+                // The first question for the policy fails, and a later one gets through.
+                server.host.away.store(true, Ordering::SeqCst);
+                player.poll();
+                server.host.away.store(false, Ordering::SeqCst);
+                assert!(player.library.policy_owed.get());
+                player.later(3000);
+            } else {
+                player.poll();
+            }
+            assert!(!player.library.policy_owed.get());
+            assert_eq!(player.library.model.borrow().path.len(), 2, "{lost}");
+            // A season on screen opens, and the way back leads to the show.
+            let season = player.library.model.borrow().path[1].entries[50].clone();
+            player.library.open_folder(&season);
+            player.settle();
+            let text = player.library.status.text();
+            assert!(!text.contains("Jellyfin request"), "{lost}: {text}");
+            player.library.back();
+            player.settle();
+        }
+        player.load_more_albums();
+        assert_eq!(player.albums_listed(), 80);
+    });
+}
+
+/// The viewer opens the folder that is refused, and not the Music page.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_is_refused_to_the_viewer_brings_the_policy_as_well() {
+    on_gtk_thread(|| {
+        let server = many_albums();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        server.host.bad_status.store(403, Ordering::SeqCst);
+        player.library.open_root(MUSIC);
+        player.settle();
+        assert!(player.library.model.borrow().path.is_empty());
+        server.host.bad_status.store(0, Ordering::SeqCst);
+        player.poll();
+        assert_eq!(asked(&server, "/UserViews"), 2);
+        player.library.open_root(MUSIC);
+        player.settle();
+        assert_eq!(player.albums_listed(), 36);
     });
 }

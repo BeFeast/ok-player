@@ -1194,6 +1194,10 @@ impl MusicSurface {
     pub(crate) fn set_page_shown(&self, shown: bool) {
         if self.page_shown.replace(shown) != shown {
             self.update_bar(self.now_playing.borrow().as_ref());
+            let library = self.library.borrow().as_ref().and_then(|w| w.upgrade());
+            if let Some(library) = library.filter(|_| shown) {
+                library.look_again();
+            }
         }
     }
 

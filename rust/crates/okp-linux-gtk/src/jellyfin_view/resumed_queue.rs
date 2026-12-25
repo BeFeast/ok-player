@@ -207,8 +207,9 @@ impl LibrarySurface {
         if self.policy_sent.get().is_none()
             && self.policy_failed.get().is_some_and(due)
             && self.sends_owed_policy()
+            && (film || self.pages_asked.get() == 0)
         {
-            self.resume_queue(None);
+            self.renew_policy();
         }
     }
 
@@ -257,6 +258,7 @@ impl LibrarySurface {
     fn renew_policy(&self) {
         let user = self.model.borrow().user.clone();
         if let Some(user) = user {
+            self.private_policy.set(false);
             self.apply_visibility_mode(user, false, true);
             self.epoch.set(self.epoch.get() + 1);
         }
