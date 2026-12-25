@@ -415,6 +415,8 @@ pub struct SessionPlaylist {
     url_titles: HashMap<String, String>,
     original_url: Option<String>,
     guest: bool,
+    /// It was played in a private session. A queue that lost a row of the history is only `guest`.
+    private: bool,
     /// The private session was switched while an open was being read.
     guest_open: bool,
     /// The opening request and how many more candidates it can try if the
@@ -542,6 +544,7 @@ impl SessionPlaylist {
             url_titles: HashMap::new(),
             original_url: None,
             guest: false,
+            private: false,
             guest_open: false,
             initial_candidates: None,
             active: None,
@@ -610,6 +613,19 @@ impl SessionPlaylist {
         self.set_guest(true);
     }
 
+    /// This queue was played in a private session. It stays private after it, until something
+    /// new is opened. For a shell that opens the media itself.
+    pub fn keep_private(&mut self) {
+        self.private = true;
+        self.set_guest(true);
+    }
+
+    /// Whether what follows in this queue stays private too, as in the shared session.
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
     /// Whether the next start may bring this queue back.
     #[must_use]
     pub fn is_kept_from_next_start(&self) -> bool {
@@ -628,7 +644,7 @@ impl SessionPlaylist {
     /// is queued by then stays private, and so does an open still being read.
     pub fn private_session_changed(&mut self, private: bool) {
         if private {
-            self.set_guest(true);
+            self.keep_private();
         }
         self.guest_open |= self.is_opening();
     }
@@ -643,7 +659,8 @@ impl SessionPlaylist {
     /// A shell that opens the media itself replaced the queue with a new one.
     pub fn new_queue_opened(&mut self, private: bool) {
         let across = self.take_open_across_private();
-        self.set_guest(private || across);
+        self.private = private || across;
+        self.set_guest(self.private);
     }
 
     /// A public retry can reuse a guest's folder read, but cannot inherit
@@ -1325,6 +1342,7 @@ impl SessionPlaylist {
     /// The media was closed: the playlist empties and any read stops.
     pub fn closed(&mut self) {
         self.guest = false;
+        self.private = false;
         self.guest_open = false;
         self.stop_reading();
         self.list.clear();

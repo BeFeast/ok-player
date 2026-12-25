@@ -1004,6 +1004,12 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
+    if state.private_session != enabled {
+        state.remote.private_switched(state.source_generation);
+        // As in the shared session, a link that is still being checked belongs to the time before.
+        state.window_open_serial = state.window_open_serial.wrapping_add(1);
+        state.links_void_before = state.window_open_serial;
+    }
     state.private_session = enabled;
     state.remote.set_private(enabled);
     if enabled {

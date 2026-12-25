@@ -2141,3 +2141,180 @@ fn a_song_after_a_private_session_plays_over_the_queue_that_was_put_away() {
     run.stop();
     folder.comes_back(&public);
 }
+
+impl Run {
+    fn session(&self, private: bool) {
+        if self.state.borrow().private_session != private {
+            self.private(private);
+        }
+    }
+
+    /// Neither History nor a paired phone is told of it.
+    fn is_told_to_nobody(&self) {
+        save_current_progress(&self.state);
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let source = current_history_source(state).expect("something is open");
+        state.history.record_source_opened(
+            &source,
+            Some(30.0),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        assert!(!self.lists(state, &source), "{source:?}");
+        assert!(state.remote.is_unnamed(state.source_generation));
+        assert!(state.playlist.is_kept_from_next_start());
+    }
+
+    /// It is kept and named like any other media.
+    fn is_public(&self) {
+        self.until("it plays", |run| run.position() > 0.2);
+        save_current_progress(&self.state);
+        let state = self.state.borrow();
+        let source = current_history_source(&state).expect("something is open");
+        assert!(self.lists(&state, &source), "{source:?}");
+        assert!(!state.remote.is_unnamed(state.source_generation));
+    }
+
+    fn lists(&self, state: &PlayerState, source: &PlaylistItem) -> bool {
+        let rows = state.history.search_including_missing("");
+        rows.iter().any(|row| row.path == source.history_key())
+    }
+}
+
+#[test]
+fn a_folder_or_a_playlist_file_chosen_in_a_private_session_is_told_to_nobody_when_it_opens_later() {
+    let folder = Folder::new();
+    let films = folder.root.path().join("films");
+    fs::create_dir(&films).unwrap();
+    for name in ["1.wav", "2.wav"] {
+        tone(&films.join(name), 120);
+    }
+    // History knows an address without the start time that the row names.
+    let list = folder.root.path().join("list.m3u");
+    fs::write(&list, "http://127.0.0.1:9/film.mp4#t=30\n").unwrap();
+    for (chosen, plays) in [(&films, true), (&list, false)] {
+        let run = folder.start();
+        run.private(true);
+        assert!(open_selected_local_paths(
+            &run.state,
+            vec![chosen.clone()],
+            ""
+        ));
+        assert!(run.state.borrow().playlist.is_opening());
+        run.private(false);
+        run.until("it opens", |run| {
+            current_history_source(&run.state.borrow()).is_some()
+        });
+        if plays {
+            run.until_loaded();
+        } else {
+            let state = run.state.borrow();
+            assert_eq!(
+                state.current_url.as_deref(),
+                Some("http://127.0.0.1:9/film.mp4")
+            );
+        }
+        run.is_told_to_nobody();
+        if plays {
+            // Chosen again without the session, it is a file like any other.
+            load_media_path(&run.state, films.join("1.wav"));
+            run.until_loaded();
+            run.is_public();
+        }
+        run.stop();
+    }
+}
+
+#[test]
+fn what_follows_in_a_queue_that_a_private_session_played_is_told_to_nobody() {
+    for chosen_in_private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.session(chosen_in_private);
+        let rows = [0, 1, 2, 3].map(|index| folder.item(index)).to_vec();
+        assert!(play_list(&run.state, rows));
+        run.until_loaded();
+        // A public queue that was in front when the session began is no longer one either.
+        run.session(!chosen_in_private);
+        run.session(false);
+        if chosen_in_private {
+            run.is_told_to_nobody();
+        }
+        assert!(navigate_playlist(&run.state, 1));
+        run.until_loaded();
+        run.is_told_to_nobody();
+        assert!(advance_playlist_on_eof(&run.state));
+        run.until_loaded();
+        run.is_told_to_nobody();
+        assert!(jump_playlist_index(&run.state, 3));
+        run.until_loaded();
+        run.is_told_to_nobody();
+
+        assert!(play_list(&run.state, vec![folder.item(1), folder.item(2)]));
+        run.until_loaded();
+        run.is_public();
+        assert!(navigate_playlist(&run.state, 1));
+        run.until_loaded();
+        run.is_public();
+    }
+}
+
+#[test]
+fn the_rest_of_a_queue_stays_public_when_one_of_its_files_was_removed_from_history() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    run.is_public();
+    let mut state = run.state.borrow_mut();
+    forget_source(&mut state, &folder.item(1));
+    assert!(state.playlist.is_kept_from_next_start());
+    drop(state);
+    assert!(navigate_playlist(&run.state, 1));
+    run.until_loaded();
+    run.is_public();
+}
+
+#[test]
+fn a_private_film_that_comes_back_from_under_a_song_is_told_to_nobody() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.session(private);
+        assert!(play_list(&run.state, vec![folder.item(0)]));
+        run.until_loaded();
+        run.play_a_song(&folder);
+        run.session(!private);
+        run.session(false);
+        assert_eq!(
+            crate::music_lane::swap_lanes(&run.state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        run.until_loaded();
+        assert_eq!(
+            current_history_source(&run.state.borrow()),
+            Some(folder.item(0))
+        );
+        if private {
+            run.is_told_to_nobody();
+        } else {
+            // It was open and named before the session, which has shown nothing of it.
+            run.is_public();
+        }
+    }
+}
+
+#[test]
+fn a_private_video_whose_copy_the_engine_refuses_after_the_session_is_told_to_nobody() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let copy = run.save_a_copy(&folder);
+    assert!(load_history_url(&run.state, PAGE.to_owned()));
+    run.until_loaded();
+    {
+        // As the session left it.
+        let mut state = run.state.borrow_mut();
+        chosen_in_private(&mut state);
+    }
+    assert!(fallback_cached_replay_to_url(&run.state, copy.to_str()));
+    run.is_told_to_nobody();
+}

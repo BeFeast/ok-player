@@ -389,8 +389,8 @@ fn what_was_opened_privately_stays_unnamed_after_the_session() {
         Some("Private film")
     );
     state.remote.private_source = PrivateSource {
-        before: None,
         opened: Some(4),
+        ..PrivateSource::default()
     };
     publish(&state, "Desk", &mpris);
     let shown = state.remote.host.state();

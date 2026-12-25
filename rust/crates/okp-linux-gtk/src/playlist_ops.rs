@@ -720,6 +720,10 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
             let private = state.private_session || across_private;
             state.playlist.new_queue_opened(private);
         }
+        // A lane that comes back is what it was before: see `music_lane::swap_lanes`.
+        if outcome != OpenOutcome::Refused && state.playlist.is_private() && !state.lane_opening {
+            chosen_in_private(&mut state);
+        }
         let state = &mut *state;
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
     }
@@ -734,6 +738,18 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         item_begins(state);
     }
     loaded
+}
+
+/// What is open now was chosen in a private session, which may be over: a folder that was still
+/// being read, or what follows in a queue of that session. History, the next start and a paired
+/// phone learn nothing of it, as if it had opened during the session. Opened anew, it is public.
+pub(crate) fn chosen_in_private(state: &mut PlayerState) {
+    state.playlist.keep_private();
+    // As it was loaded: a row can name a start time, which its key in History does not have.
+    if let Some(source) = current_history_source(state) {
+        state.history.suppress_source(&source);
+    }
+    state.remote.keep_unnamed(state.source_generation);
 }
 
 /// This item of Up Next begins, chosen or in its turn, at its place in the history.
@@ -999,8 +1015,12 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
         )
     };
     let split = UrlStart { url, start };
-    if load_media_url_source(state, &split, open_intent(true), Some(request_id)) {
-        let mut player = state.borrow_mut();
+    let loaded = load_media_url_source(state, &split, open_intent(true), Some(request_id));
+    let mut player = state.borrow_mut();
+    if player.playlist.is_private() {
+        chosen_in_private(&mut player); // only the page was, so far
+    }
+    if loaded {
         player.pending_subtitles = subtitles;
         player.pending_launch_tracks = tracks.map(|tracks| PendingLaunchTracks {
             source_generation: player.source_generation,
@@ -1530,7 +1550,8 @@ pub(crate) fn load_playlist_item(
             let loaded = load_media_url_source(state, &split, open_intent(save_previous), None);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
-            if loaded && arm_replay {
+            // Nothing of a private queue is left on the disk.
+            if loaded && arm_replay && !state.borrow().playlist.is_private() {
                 arm_replay_cache_candidate(state, split.url);
             }
             loaded
@@ -2724,6 +2745,13 @@ pub(crate) fn fallback_cached_replay_to_url(
     let Some(url) = url else {
         return false;
     };
+    let (private, unnamed) = {
+        let state = state.borrow();
+        (
+            state.playlist.is_private(),
+            state.remote.is_unnamed(state.source_generation),
+        )
+    };
     {
         let mut state = state.borrow_mut();
         // Keep the physical identity until load_media_url saves outgoing progress;
@@ -2732,15 +2760,23 @@ pub(crate) fn fallback_cached_replay_to_url(
         state.replay_cache.reject(&url);
     }
     // A video of the last start keeps its queue and its place.
-    if crate::queue_resume::goes_on_without_copy(state, &url) {
-        return true;
+    if !crate::queue_resume::goes_on_without_copy(state, &url) {
+        load_media_url_with_intent(
+            state,
+            url,
+            okp_core::history::HistoryOpenIntent::Automatic,
+            !private,
+        );
     }
-    load_media_url_with_intent(
-        state,
-        url,
-        okp_core::history::HistoryOpenIntent::Automatic,
-        true,
-    );
+    // The viewer opened nothing: a video of a private session is still one.
+    let mut state = state.borrow_mut();
+    if private {
+        state.playlist.keep_private();
+    }
+    if unnamed {
+        let source = state.source_generation;
+        state.remote.keep_unnamed(source);
+    }
     true
 }
 
