@@ -4589,33 +4589,52 @@ printf 'OKP-META\tv3race11111\t30.0\t1080\tavc1\tmp4a\t24.0\tpublic\tfalse\tnot_
             precision: SeekPrecision::Exact,
         });
         thread::sleep(Duration::from_millis(250));
-        assert!(
-            wait_until(Duration::from_secs(25), || {
-                let _ = session.drain_events();
-                if !replay_query(&session).downloading {
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(250));
-                let _ = session.drain_events();
-                replay_query(&session).downloading
-            }),
-            "expected post-seek background download to stay active before pausing: replay={:?}, snap={:?}",
-            replay_query(&session),
-            session.snapshot()
-        );
-        let _ = session.dispatch(&Command::SetPaused { paused: true });
-        thread::sleep(Duration::from_millis(650));
+        // The player takes up a copy again only while the film plays: one it gave way with, or
+        // whose finished file a busy machine did not get to check in time. So the film is
+        // paused over a copy that downloads, and plays on for another try if that one ends
+        // without an entry; waiting longer in the pause would never bring one (#1615).
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(
+                wait_until(Duration::from_secs(25), || {
+                    let _ = session.drain_events();
+                    if !replay_query(&session).downloading {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                    let _ = session.drain_events();
+                    replay_query(&session).downloading
+                }),
+                "expected background download {attempts} to stay active before pausing: replay={:?}, snap={:?}",
+                replay_query(&session),
+                session.snapshot()
+            );
+            let _ = session.dispatch(&Command::SetPaused { paused: true });
+            thread::sleep(Duration::from_millis(650));
 
-        // Arm refusal on /stream1080.mp4 just before releasing cache download so any late 403 on retiring okpyt:// URI is exercised,
-        // and dispatch a transition-window Seek right as entry_count == 1 publishes before PlayingCached settles.
-        fs::write(&gate, b"go").expect("release race dl");
-        assert!(
-            wait_until(Duration::from_secs(20), || {
-                let _ = session.drain_events();
-                replay_query(&session).entry_count == 1
-            }),
-            "expected cache entry_count == 1 during handoff transition"
-        );
+            // Arm refusal on /stream1080.mp4 just before releasing cache download so any late 403 on retiring okpyt:// URI is exercised,
+            // and dispatch a transition-window Seek right as entry_count == 1 publishes before PlayingCached settles.
+            fs::write(&gate, b"go").expect("release race dl");
+            let mut cache = replay_query(&session);
+            assert!(
+                wait_until(Duration::from_secs(20), || {
+                    let _ = session.drain_events();
+                    cache = replay_query(&session);
+                    cache.entry_count == 1 || !cache.downloading
+                }),
+                "expected download {attempts} to end during the pause: {cache:?}"
+            );
+            if cache.entry_count == 1 {
+                break;
+            }
+            assert!(
+                attempts < 3,
+                "expected cache entry_count == 1 during handoff transition: {cache:?}"
+            );
+            fs::remove_file(&gate).expect("hold the next race dl");
+            let _ = session.dispatch(&Command::SetPaused { paused: false });
+        }
         let transition_seek_req = match session.dispatch(&Command::Seek {
             seconds: 1.0,
             mode: SeekMode::Relative,

@@ -22,7 +22,8 @@ JOB = yaml.load((ROOT / ".forgejo/workflows/rust.yml").read_text(),
 STEPS = JOB["steps"]
 SCRIPT = re.compile(r"scripts/[\w./-]+\.(?:sh|py)")
 
-# Says what was called; fails when FAIL has a line that is part of the call.
+# Says what was called; fails when FAIL has a line that is part of the call. A line
+# "75 2 NAME" is a machine that is not ready the first two times: exit 75.
 STUB = f"""#!{sys.executable}
 import os, sys
 call = " ".join([os.path.basename(sys.argv[0]), *sys.argv[1:]]).replace(os.environ["HOME"], ".")
@@ -30,7 +31,15 @@ with open(os.environ["CALLS"], "a") as calls:
     calls.write(call + "\\n")
 if call.startswith("ci-head-already-passed.py"):
     print("reused=" + os.environ["REUSED"])
-sys.exit(any(part in call for part in os.environ["FAIL"].splitlines()))
+with open(os.environ["CALLS"]) as calls:
+    times = calls.read().splitlines().count(call)
+for part in os.environ["FAIL"].splitlines():
+    if part.startswith("75 "):
+        _, unready, name = part.split(" ", 2)
+        if name in call and times <= int(unready):
+            sys.exit(75)
+    elif part in call:
+        sys.exit(1)
 """
 
 PACKAGES = "ci-linux-deps.sh"
@@ -148,6 +157,29 @@ class LinuxSmokes(unittest.TestCase):
         self.assertEqual(run.listed("FAILED"), [
             "./scripts/tests/window-geometry-compact-settle.Tests.sh (exit 1)",
             "./scripts/smoke-linux-ab-loop-session.sh (exit 1)"])
+
+    def test_a_machine_that_was_not_ready_gets_the_check_once_more(self):
+        run = Run("75 1 smoke-linux-window-geometry.sh")
+        self.assertFalse(run.red)
+        self.assertEqual(run.calls.count("smoke-linux-window-geometry.sh"), 2)
+        self.assertEqual(set(run.calls), set(self.green.calls))
+        self.assertEqual(run.listed("Machine was not ready, run again"),
+                         ["./scripts/smoke-linux-window-geometry.sh"])
+        self.assertEqual(run.listed("FAILED"), [])
+        self.assertEqual(len(run.listed("Passed")), len(self.green.listed("Passed")))
+        self.assertIn(f"\n{len(self.green.calls)} passed, 0 failed, 0 not run", run.report)
+
+    def test_a_machine_that_is_never_ready_turns_the_job_red_and_is_blamed(self):
+        run = Run("75 9 smoke-linux-window-geometry.sh")
+        self.assertTrue(run.red)
+        self.assertEqual(run.calls.count("smoke-linux-window-geometry.sh"), 2)
+        failed, = run.listed("FAILED")
+        self.assertIn("smoke-linux-window-geometry.sh (exit 75 twice: the machine was not ready", failed)
+
+    def test_any_other_failure_is_not_tried_again(self):
+        run = Run("smoke-linux-window-geometry.sh")
+        self.assertEqual(run.calls.count("smoke-linux-window-geometry.sh"), 1)
+        self.assertNotIn("Machine", run.report)
 
     def test_the_red_steps_alone_keep_the_job_red(self):
         # The list is for people. Losing it must not turn a failure green.
