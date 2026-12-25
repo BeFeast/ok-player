@@ -662,8 +662,11 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
         }
     }
 
+    /// <summary>A file was held when it was to be moved or removed. Waits before the next try.</summary>
+    internal Action Held { get; init; } = () => Thread.Sleep(30);
+
     // A virus scanner may hold the file that was written a moment ago.
-    internal static bool Discard(string staged)
+    internal bool Discard(string staged)
     {
         for (int attempt = 0; ; attempt++)
         {
@@ -671,7 +674,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
                 return true;
             if (attempt >= ViewerFile.Retries)
                 return false; // the next start removes it
-            Thread.Sleep(30);
+            Held();
         }
     }
 
@@ -690,7 +693,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             }
             catch (Exception e) when (attempt < ViewerFile.Retries && (e is IOException or UnauthorizedAccessException))
             {
-                Thread.Sleep(30);
+                Held();
             }
         }
     }

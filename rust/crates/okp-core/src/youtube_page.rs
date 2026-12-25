@@ -162,6 +162,9 @@ pub struct YoutubePage {
     store: YoutubeManagerStore,
     client: YoutubeBrowseClient,
     model: Mutex<Model>,
+    /// What a test does between the answer about the channel and the first list.
+    #[cfg(test)]
+    channel_known: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn unix_now() -> i64 {
@@ -575,6 +578,8 @@ impl YoutubePage {
         let store = YoutubeManagerStore::new(directory);
         Self {
             model: Mutex::new(Model::open(&store, private, 0)),
+            #[cfg(test)]
+            channel_known: Mutex::default(),
             store,
             client,
         }
@@ -910,6 +915,10 @@ impl YoutubePage {
             apply_cookie_updates(&mut cookies, &rotated, unix_now() as u64);
             client = client.with_channel(found.as_ref());
             channel = found;
+            #[cfg(test)]
+            if let Some(then) = self.channel_known.lock().unwrap().take() {
+                then();
+            }
         }
         let owner = channel.as_ref().map_or(UNKNOWN_CHANNEL, |c| c.lists());
         let mut first = !more;
@@ -923,6 +932,11 @@ impl YoutubePage {
         let mut error = None;
         let mut channels = Vec::new();
         for page_number in 0..MAX_CHANNEL_PAGES {
+            // Before every request: the session may have ended while the last one was
+            // answered, or while the lists of another channel were taken off the disk.
+            if self.model().epoch != epoch {
+                return outdated(&rotated);
+            }
             let reply = read(&client, &key, &name, token.as_deref(), private, &cookies);
             rotated.append(&mut take_rotated());
             let mut page = match reply {
@@ -937,9 +951,6 @@ impl YoutubePage {
             if key.is_none() {
                 channels.append(&mut page.channels);
                 if page.continuation.is_some() && page_number + 1 < MAX_CHANNEL_PAGES {
-                    if self.model().epoch != epoch {
-                        return outdated(&rotated);
-                    }
                     token = page.continuation;
                     continue;
                 }

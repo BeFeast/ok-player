@@ -552,40 +552,49 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
         Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
     }
 
-    /// <summary>A folder in the place of the file stands for a file that something holds.</summary>
-    [Fact]
-    public async Task A_private_session_that_begins_while_the_file_is_held_ends_the_save()
+    /// <summary>An account whose file is held at the first try and free at the next one. A folder in the place of the
+    /// file stands for the hold.</summary>
+    private YouTubeAccount Holding(string held, Action meanwhile)
     {
-        var account = Account();
-        string file = Path.Combine(_folder, YouTubeAccount.FileName);
-        Directory.CreateDirectory(Path.Combine(file, "held"));
-        Task freed = Task.CompletedTask;
-        _protector.Protecting = () => freed = Task.Run(async () =>
+        Directory.CreateDirectory(Path.Combine(held, "held"));
+        var account = new YouTubeAccount(_folder, _protector, () => _now, () => _private)
         {
-            await Task.Delay(70);
-            _private = true;
-            await Task.Delay(70);
-            Directory.Delete(file, recursive: true); // the next try would succeed
-        });
-        Assert.False(account.Save(SignInSamples.SignedIn()));
-        await freed.WaitAsync(Limit);
-        Assert.False(File.Exists(file));
-        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
+            Held = () =>
+            {
+                meanwhile();
+                Directory.Delete(held, recursive: true);
+            },
+        };
+        _open.Add(account);
+        return account;
     }
 
     [Fact]
-    public async Task What_a_save_left_is_removed_also_when_it_is_held_for_a_moment()
+    public void A_private_session_that_begins_while_the_file_is_held_ends_the_save()
+    {
+        string file = Path.Combine(_folder, YouTubeAccount.FileName);
+        int tries = 0;
+        var account = Holding(file, () => (_private, tries) = (true, tries + 1));
+        Assert.False(account.Save(SignInSamples.SignedIn()));
+        Assert.Equal(1, tries);
+        Assert.False(Path.Exists(file));
+        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
+
+        _private = false;
+        account.Dispose();
+        var next = Holding(file, () => { });
+        Assert.True(next.Save(SignInSamples.SignedIn())); // and otherwise the next try saves it
+    }
+
+    [Fact]
+    public void What_a_save_left_is_removed_also_when_it_is_held_for_a_moment()
     {
         string staged = Path.Combine(_folder, "left.tmp");
-        Directory.CreateDirectory(Path.Combine(staged, "held"));
-        var freed = Task.Run(async () =>
-        {
-            await Task.Delay(70);
-            Directory.Delete(staged, recursive: true);
-        });
-        Assert.True(YouTubeAccount.Discard(staged));
-        await freed.WaitAsync(Limit);
-        Assert.True(YouTubeAccount.Discard(staged)); // nothing there
+        int tries = 0;
+        var account = Holding(staged, () => tries++);
+        Assert.True(account.Discard(staged));
+        Assert.Equal(1, tries);
+        Assert.False(Path.Exists(staged));
     }
 
     [Fact]

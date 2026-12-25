@@ -486,6 +486,9 @@ impl Account {
         self.renew(&rotated);
         if let Some(channel) = &self.channel {
             permit.keep(&self.kept, channel);
+        } else {
+            // Another request may have found out meanwhile.
+            self.channel = permit.channel_of(&self.kept);
         }
     }
     pub fn fetch(
@@ -609,7 +612,10 @@ pub(super) mod tests {
         }
         // A private session leaves the saved lists alone.
         let mut private = Model::open(store.clone(), true);
-        assert_eq!(private.identify(&Account::default(), &writer), (false, None));
+        assert_eq!(
+            private.identify(&Account::default(), &writer),
+            (false, None)
+        );
     }
 
     #[test]
@@ -665,7 +671,11 @@ pub(super) mod tests {
             m.page(Some(&search), &subscriptions("vidSearch01"), true);
             let owner = m.owner_for(&as_channel(before));
             m.cache.claim(&owner);
-            m.page(Some(&FeedKey::Subscriptions), &subscriptions("vidOne00001"), true);
+            m.page(
+                Some(&FeedKey::Subscriptions),
+                &subscriptions("vidOne00001"),
+                true,
+            );
             store.save_feed_cache(&m.cache, false).unwrap();
             // The queue has a copy with the lists, and it comes too late.
             let (queued, ticket) = (m.cache.clone(), writer.ticket());
@@ -705,7 +715,10 @@ pub(super) mod tests {
             m.hide_account_lists();
             assert!(m.cache.feed(&search).is_some());
             assert!(m.cache.find_video("vidOne00001").is_none());
-            assert_eq!(m.identify(&signed_in(login), &writer), (true, (!stays).then_some(true)));
+            assert_eq!(
+                m.identify(&signed_in(login), &writer),
+                (true, (!stays).then_some(true))
+            );
             assert!(m.cache.feed(&search).is_some());
             assert_eq!(m.cache.find_video("vidOne00001").is_some(), stays);
         }
@@ -797,6 +810,25 @@ pub(super) mod tests {
         for list in &heads[1..] {
             assert!(list.contains("\r\nx-goog-pageid: 100000000000000000001\r\n"));
         }
+    }
+
+    #[test]
+    fn a_request_that_is_refused_the_channel_takes_what_another_found_out() {
+        let memory = KnownChannel::default();
+        let channel = AccountChannel::parse("1.0.100000000000000000001.lists").unwrap();
+        let (other, found) = (
+            memory.permit(YoutubeBrowseClient::default()),
+            channel.clone(),
+        );
+        let (client, served) = site(vec![(
+            "broken".into(),
+            Box::new(move || other.keep(&signed_in("one").kept, &found))
+                as Box<dyn FnOnce() + Send>,
+        )]);
+        let mut account = signed_in("one");
+        account.name_channel(&memory.permit(client), true);
+        assert_eq!(account.channel, Some(channel));
+        assert_eq!(served.join().unwrap().len(), 1);
     }
 
     #[test]

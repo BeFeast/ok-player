@@ -109,7 +109,7 @@ impl AccountChannel {
                 // Account, `account||` for the personal channel. Nothing else
                 // proves the personal one, and a shell keeps what is said here.
                 let (first, second) = config.get("DATASYNC_ID")?.as_str()?.split_once("||")?;
-                if first.is_empty() || second.contains('|') {
+                if first.is_empty() || first.contains('|') || second.contains('|') {
                     return None;
                 }
                 (!second.is_empty()).then_some(first)

@@ -917,7 +917,10 @@ fn the_progress_of_an_account_in_an_older_cache_is_neither_shown_nor_left_by_a_c
     cache.store_page(&key, &page, true, NOW);
     store.save_feed_cache(&cache, false).unwrap();
     let loaded = store.load_feed_cache();
-    assert_eq!(loaded.feed(&key).unwrap().videos[0].yt_watched_percent, None);
+    assert_eq!(
+        loaded.feed(&key).unwrap().videos[0].yt_watched_percent,
+        None
+    );
 
     let on_disk = || fs::read_to_string(store.feed_cache_path()).unwrap();
     assert!(on_disk().contains("yt_watched_percent"));
