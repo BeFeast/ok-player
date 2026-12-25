@@ -773,7 +773,11 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         } else {
             okp_core::history::HistoryOpenIntent::QueueAdvance
         };
-        load_chosen_item(state, open.item().clone(), intent, private)
+        // A row can name the time it starts at, and its open does not: the list does not tell.
+        state.borrow_mut().queue_step = !new_media;
+        let loaded = load_chosen_item(state, open.item().clone(), intent, private);
+        state.borrow_mut().queue_step = false;
+        loaded
     };
     let subtitles = open.subtitles().to_vec();
     {

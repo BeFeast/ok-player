@@ -1036,7 +1036,7 @@ fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
 }
 
 /// The source History knows a row by.
-pub(crate) fn history_source(row: &PlaylistItem) -> PlaylistItem {
+fn history_source(row: &PlaylistItem) -> PlaylistItem {
     match row {
         PlaylistItem::Url(url) => PlaylistItem::Url(okp_core::url_start::url_identity(url)),
         PlaylistItem::Local(_) => row.clone(),

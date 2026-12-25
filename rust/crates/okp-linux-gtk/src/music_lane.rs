@@ -116,12 +116,17 @@ pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
                 // History changes once the viewer presses Play.
                 state.borrow_mut().history.restored_item_loads();
             }
-        } else if row.is_none_or(|row| !crate::queue_resume::video_failed(&state.borrow(), &row)) {
-            if let Some(mpv) = state.borrow().mpv.as_ref() {
-                let _ = mpv.stop();
+        } else {
+            if row.is_none_or(|row| !crate::queue_resume::video_failed(&state.borrow(), &row)) {
+                if let Some(mpv) = state.borrow().mpv.as_ref() {
+                    let _ = mpv.stop();
+                }
+                crate::playlist_ops::retire_all_but_a_read(state);
+                state.borrow_mut().lanes.set_loaded(false);
             }
-            crate::playlist_ops::retire_all_but_a_read(state);
-            state.borrow_mut().lanes.set_loaded(false);
+            if waits && !paused {
+                set_paused(state, false); // nothing waits, and the viewer has not paused
+            }
         }
     }
     drop_parked_rows(&mut state.borrow_mut(), gone);
@@ -475,10 +480,7 @@ pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem)
         return;
     }
     let loaded = state.lanes.is_loaded();
-    // A row can name the time it starts at, and the open does not.
-    let source = crate::queue_resume::history_source(source);
-    let mut rows = state.playlist.list().items().iter();
-    if loaded && rows.any(|row| crate::queue_resume::history_source(row) == source) {
+    if loaded && (state.queue_step || state.playlist.list().items().contains(source)) {
         return;
     }
     let outgoing = if loaded { snapshot_loaded(state) } else { None };
