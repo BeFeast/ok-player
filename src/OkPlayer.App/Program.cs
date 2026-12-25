@@ -69,7 +69,8 @@ public static class Program
     /// everything in it anyway, as it does when an update restarts the player.</summary>
     private static void EndProcess()
     {
-        YouTubeSignInWindow.ProfileRemoval.Wait(TimeSpan.FromSeconds(2)); // else the next start removes it
+        // Else the next start removes it. Not Wait: that would throw what went wrong in the removal, here at the exit.
+        Task.WaitAny(new[] { YouTubeSignInWindow.ProfileRemoval }, TimeSpan.FromSeconds(2));
         Log.Step("the last window has closed; this process exits");
         Environment.Exit(0);
     }
