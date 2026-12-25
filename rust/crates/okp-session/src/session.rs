@@ -1093,8 +1093,8 @@ impl Session {
     /// playlist, and an item it plays is opened the same way. A history action
     /// is carried out by the session itself.
     pub fn dispatch(&self, command: &Command) -> DispatchResult {
-        if let Command::CloseForQuit {} = command {
-            return self.close_for_quit();
+        if let Command::CloseForQuit { queue_incomplete } = command {
+            return self.close_for_quit(*queue_incomplete);
         }
         if let Command::InvokeCommand { id } = command {
             return self.invoke_command(id);
@@ -1419,12 +1419,13 @@ impl Session {
                         | PlaylistAction::Previous {}
                         | PlaylistAction::Jump { .. }
                 );
-                // A folder is read first, and may hold nothing that plays. Until then the
-                // video of the last launch goes on waiting.
-                let may_read =
-                    state.relaunch.has_page() && matches!(action, PlaylistAction::Open { .. });
-                if opens && !may_read {
-                    state.relaunch.supersede();
+                // A folder is read first, and may hold nothing that plays.
+                let may_read = matches!(action, PlaylistAction::Open { .. });
+                let public = !state.history.is_private();
+                if may_read {
+                    state.relaunch.gives_way();
+                } else if opens {
+                    state.relaunch.replaced(public);
                 }
                 if opens || steps {
                     state.user_open_serial = state.user_open_serial.wrapping_add(1);
@@ -1436,7 +1437,7 @@ impl Session {
                         DispatchResult::Accepted { .. } | DispatchResult::Failed { .. }
                     )
                 {
-                    state.relaunch.supersede();
+                    state.relaunch.replaced(public);
                 }
                 if steps {
                     state.step_replaces_queue(&result);
@@ -1471,6 +1472,9 @@ impl Session {
                     _ => state.history_action(action),
                 };
                 let private = state.history.is_private();
+                if was_private && !private {
+                    state.page_waits_again();
+                }
                 if state.lyrics.set_private(private) {
                     state.queue.push_once(Event::LyricsChanged {});
                 }
@@ -1555,7 +1559,8 @@ impl Session {
                     if state.machine.machine().status() == PlaybackStatus::Opening
                         && state.status.is_url_open(*request_id)
                     {
-                        state.dispatch_player(engine, &Command::Close {})
+                        let page = state.cancel_page(engine);
+                        page.unwrap_or_else(|| state.dispatch_player(engine, &Command::Close {}))
                     } else {
                         DispatchResult::NoOp {}
                     }
@@ -1595,11 +1600,11 @@ impl Session {
                     DispatchResult::Applied {}
                 }
                 Command::HandleLink { uri, origin } => {
-                    state.relaunch.link_arrives();
+                    state.relaunch.gives_way();
                     state.handle_link(engine, uri, *origin)
                 }
                 Command::HandleLaunchArgs { args, origin } => {
-                    state.relaunch.link_arrives();
+                    state.relaunch.gives_way();
                     state.handle_launch_args(engine, args, *origin)
                 }
                 _ => rejected(RejectReason::Malformed),
@@ -3221,21 +3226,20 @@ impl State {
         &mut self,
         engine: &dyn Engine,
         command: &Command,
-        replacing_resume: bool,
+        quitting: bool,
     ) -> DispatchResult {
+        let private = self.history.is_private();
         if matches!(command, Command::Open { .. } | Command::Close {}) {
             self.user_open_serial = self.user_open_serial.wrapping_add(1);
-            if matches!(command, Command::Close {})
-                && !self.history.is_private()
-                && !replacing_resume
-            {
-                self.relaunch.discard();
-            } else if matches!(command, Command::Open { .. }) {
-                self.relaunch.supersede();
-            } else if self.history.is_private() {
-                self.relaunch.closed_in_private();
-            } else {
+            if matches!(command, Command::Open { .. }) {
+                self.relaunch.replaced(!private);
+            } else if quitting {
                 self.relaunch.cancel();
+            } else if private || self.playlist.is_guest() {
+                // The shell closes what a private session opened also just after that session.
+                self.relaunch.gives_way();
+            } else {
+                self.relaunch.discard();
             }
         }
         let result = self.forward(engine, command);
@@ -3243,6 +3247,9 @@ impl State {
         if matches!(command, Command::Open { .. }) {
             self.new_queue_open(&result);
         } else if matches!(command, Command::Close {}) {
+            if !quitting {
+                self.page_waits_again();
+            }
             self.sync_url_privacy_with_engine(engine);
         }
         result
@@ -7655,8 +7662,10 @@ impl State {
     }
 
     fn link_playback_summary(&self) -> PlaybackSummary {
-        // The video that waits counts as open, but nothing can seek in it.
-        if let Some(PlaylistItem::Url(page)) = self.waiting_row() {
+        // The video that waits counts as open, also after it failed, but nothing can seek in it.
+        if self.waiting_at().is_some()
+            && let Some(PlaylistItem::Url(page)) = self.playlist.list().current().cloned()
+        {
             return PlaybackSummary::opening(ok_player_uri::Target::Url(page));
         }
         integration::playback_summary(self.machine.machine(), self.end_failed)
@@ -7763,7 +7772,7 @@ impl State {
                 if let Some(place) = self.page_to_play(&command) {
                     return self.play_page(engine, place);
                 }
-                self.relaunch.supersede();
+                self.relaunch.replaced(!self.history.is_private());
                 let result = self.forward(engine, &command);
                 if matches!(result, DispatchResult::Accepted { .. }) {
                     if parsed.audio == Some(TrackSelection::Off) {
@@ -7784,7 +7793,8 @@ impl State {
 
     fn poll_link_dispatcher(&mut self, engine: &dyn Engine) {
         // What a link means depends on the video of the last launch.
-        if self.relaunch.is_reading_page() {
+        let guest = self.history.is_private() || self.playlist.is_guest();
+        if !guest && self.relaunch.is_reading_page() {
             return;
         }
         let completed = self.link_dispatcher.poll();
@@ -7844,7 +7854,7 @@ impl State {
                     if let Some(place) = self.page_to_play(&command) {
                         self.play_page(engine, place);
                     } else {
-                        self.relaunch.supersede();
+                        self.relaunch.replaced(!self.history.is_private());
                         let result = self.forward(engine, &command);
                         self.playlist.follow(&command, &result);
                         self.new_queue_open(&result);
@@ -9043,8 +9053,8 @@ impl State {
                     // A late folder read or automatic advance cannot release
                     // a Private or forget guard from a newer boundary.
                     let fresh = !open.is_automatic() && self.relaunch.public_scan;
-                    if self.relaunch.has_page() && open.opens_new_queue() {
-                        self.relaunch.supersede();
+                    if open.opens_new_queue() {
+                        self.relaunch.replaced(fresh && !self.history.is_private());
                     }
                     let result = self.open_planned(engine, open, fresh);
                     if fresh {
@@ -9065,6 +9075,7 @@ impl State {
                 }
             }
         }
+        self.page_waits_again();
         if let Some(playlist) = self.changed_playlist() {
             self.queue.set_playlist(playlist);
         }

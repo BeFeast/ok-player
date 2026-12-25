@@ -192,7 +192,7 @@ final class SavedPlaylistPlaybackTests: XCTestCase {
             XCTAssertThrowsError(try SavedPlaylistQueue(playlist: queue, jellyfin: [], queued: 0)) { error in
                 XCTAssertEqual(error as? SavedPlaylistQueue.Failure, .privacy)
             }
-            client.dispatch(.closeForQuit)
+            client.dispatch(.closeForQuit())
         }
         let client = try SessionClient(config: config)
         defer { client.close() }

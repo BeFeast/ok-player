@@ -1122,9 +1122,9 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let verification { verification.finish(status: "blocked_environment", error: message) }
         if smoke { shutdown(); exit(1) }
     }
-    /// A video that waits for Play is no part of an album or of the server's queue: it is kept whatever they do.
-    static func quitKeepsQueue(complete: Bool, playlist: PlaylistState) -> Bool {
-        complete || playlist.waitingAt != nil
+    /// The session keeps a video that waits for Play whatever an album or the server's queue does.
+    static func quitCommand(queueComplete: Bool) -> Command {
+        .closeForQuit(queueIncomplete: queueComplete ? nil : true)
     }
     /// Play Next starts at once only when it has nothing to follow, not even a video that waits.
     static func playNextStarts(_ store: SessionStore) -> Bool {
@@ -1139,9 +1139,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
         // The primary session owns this handoff. Never substitute a parked
         // movie for the active, independently decoded Music queue.
-        let resumePrimary = usesQueueResume && Self.quitKeepsQueue(
-            complete: jellyfinLibrary.primaryQueueIsComplete, playlist: client?.store.playlist ?? PlaylistState())
-        if resumePrimary { client?.dispatch(.closeForQuit) }
+        if usesQueueResume { client?.dispatch(Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete)) }
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()
         MainActor.assumeIsolated {
@@ -1155,7 +1153,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         smokeRun?.cancel()
         if shouldRunSystemIntegration { system.shutdown() }
         if let client {
-            if !resumePrimary { client.dispatch(.close) }
+            if !usesQueueResume { client.dispatch(.close) }
             video?.shutdown()
             client.close()
         }

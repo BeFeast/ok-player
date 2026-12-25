@@ -463,7 +463,49 @@ impl From<Playlist> for SessionPlaylist {
     }
 }
 
+/// Up Next as it was, to be put back ([`SessionPlaylist::put_back`]).
+#[derive(Clone, Debug)]
+pub(crate) struct KeptQueue {
+    list: Playlist,
+    original_url: Option<String>,
+    url_titles: scan::Titles,
+}
+
+impl KeptQueue {
+    pub(crate) fn list(&self) -> &Playlist {
+        &self.list
+    }
+}
+
 impl SessionPlaylist {
+    /// Up Next as it is now.
+    pub(crate) fn keep_queue(&self) -> KeptQueue {
+        KeptQueue {
+            list: self.list.clone(),
+            original_url: self.original_url.clone(),
+            url_titles: self.url_titles.clone(),
+        }
+    }
+
+    /// Show `queue` again. The play modes stay as the viewer has them now.
+    pub(crate) fn put_back(&mut self, queue: KeptQueue) {
+        self.stop_reading();
+        let modes = (
+            self.list.repeat(),
+            self.list.shuffle(),
+            self.list.auto_advance(),
+        );
+        self.list = queue.list;
+        self.original_url = queue.original_url;
+        self.url_titles = queue.url_titles;
+        self.list.set_repeat(modes.0);
+        if self.list.shuffle() != modes.1 {
+            self.list.set_shuffle(modes.1);
+        }
+        self.list.set_auto_advance(modes.2);
+        self.touch();
+    }
+
     /// An empty playlist whose jobs call `notify` when they finish.
     pub fn new(notify: Notify) -> Self {
         Self::with_reader(notify, Arc::new(HostFilesystem))

@@ -367,7 +367,9 @@ fn a_shell_hands_its_jellyfin_client_to_a_session_that_already_restored_the_queu
             let snapshot = session.snapshot();
             snapshot.status == Status::Paused && snapshot.time_pos.is_some()
         }));
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
     }
     unsafe { okp_jellyfin_free(client) };
 

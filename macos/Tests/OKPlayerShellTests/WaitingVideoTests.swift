@@ -21,10 +21,9 @@ final class WaitingVideoTests: XCTestCase {
         XCTAssertNil(PlaylistState().waiting)
     }
 
-    func testAQuitUnderAnAlbumKeepsTheVideoThatWaits() {
-        XCTAssertTrue(PlayerApp.quitKeepsQueue(complete: false, playlist: queue()))
-        XCTAssertFalse(PlayerApp.quitKeepsQueue(complete: false, playlist: queue(waitingAt: nil)))
-        XCTAssertTrue(PlayerApp.quitKeepsQueue(complete: true, playlist: PlaylistState()))
+    func testAQuitTellsTheSessionWhetherItsQueueIsTheWholeOne() {
+        XCTAssertEqual(PlayerApp.quitCommand(queueComplete: true), .closeForQuit())
+        XCTAssertEqual(PlayerApp.quitCommand(queueComplete: false), .closeForQuit(queueIncomplete: true))
     }
 
     func testPlayNextStartsAtOnceOnlyWithNothingToFollow() {

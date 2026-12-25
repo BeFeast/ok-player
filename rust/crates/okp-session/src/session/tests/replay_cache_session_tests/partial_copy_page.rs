@@ -430,7 +430,9 @@ fn queue_a_file(session: &Session, root: &TestDir) {
 
 /// Quit, and read what the next start would restore.
 fn quit(session: &Session, root: &TestDir) -> Option<ResumeQueue> {
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     queue_resume::take(root.path()).unwrap()
 }
 
@@ -702,7 +704,9 @@ fn a_video_that_turns_out_to_be_a_live_broadcast_keeps_no_place() {
 
 /// [`quit`] while a YouTube video is in front.
 fn quit_in_a_video(session: &Session, root: &TestDir) -> Option<ResumeQueue> {
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     let stored = queue_resume::waiting(root.path(), queue_resume::Slot::YouTube).unwrap();
     stored.unwrap().read().unwrap()
 }

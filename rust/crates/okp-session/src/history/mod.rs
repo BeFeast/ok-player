@@ -579,7 +579,7 @@ impl SessionHistory {
             | Command::CancelUrlOpen { .. }
             | Command::RestoreQueue {}
             | Command::DiscardQueueResume {}
-            | Command::CloseForQuit {}
+            | Command::CloseForQuit { .. }
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }
