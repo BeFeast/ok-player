@@ -1,4 +1,5 @@
-//! Starting an executable that may have just been written.
+//! Starting another program: one that may have just been written, and one whose output
+//! nobody else may hold open.
 
 use std::io;
 use std::process::{Child, Command};
@@ -9,6 +10,23 @@ use std::time::{Duration, Instant};
 const BUSY_WAIT: Duration = Duration::from_millis(800);
 /// The longest pause between two of those retries.
 const BUSY_MAX_DELAY: Duration = Duration::from_millis(50);
+
+/// Held while a program starts.
+///
+/// macOS makes a pipe first and marks it close-on-exec afterwards. A program that another
+/// thread starts in between inherits the pipe, and whoever reads the output of the first
+/// one to its end waits until the second one has ended too. A clip export would then hang
+/// until an unrelated download is done.
+#[cfg(target_os = "macos")]
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn start(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    let _alone = STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    command.spawn()
+}
 
 /// `command.spawn()`, retried for up to about 0.8 s while the executable is
 /// busy (`ETXTBSY`).
@@ -21,6 +39,9 @@ const BUSY_MAX_DELAY: Duration = Duration::from_millis(50);
 /// window when other threads start processes at the same time (#1220). The
 /// descriptor usually goes away within milliseconds, so a short retry
 /// succeeds. Every other error returns at once.
+///
+/// The player starts every program through here: on macOS one start must not
+/// overlap another (see `STARTING`).
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
     spawn_waiting(command, BUSY_WAIT)
 }
@@ -35,7 +56,7 @@ pub fn spawn_waiting(command: &mut Command, busy_wait: Duration) -> io::Result<C
     let deadline = Instant::now() + busy_wait;
     let mut delay = Duration::from_millis(1);
     loop {
-        match command.spawn() {
+        match start(command) {
             Err(error) if is_busy(&error) && Instant::now() < deadline => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(delay.min(left));
@@ -133,5 +154,47 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert!(started.elapsed() > BUSY_WAIT);
         release.join().unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_program_starts_only_after_the_one_before_it_has_started() {
+        let (mut here, there) = UnixStream::pair().unwrap();
+        there
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut held = Command::new("/usr/bin/true");
+        // SAFETY: before it execs, the new process only writes to a socket and reads from it.
+        unsafe {
+            held.pre_exec(move || {
+                (&there).write_all(b"!")?;
+                (&there).read_exact(&mut [0])
+            });
+        }
+        let first = thread::spawn(move || spawn(&mut held).unwrap().wait().unwrap());
+        here.read_exact(&mut [0]).unwrap();
+
+        let (sender, started) = mpsc::channel();
+        let second = thread::spawn(move || {
+            let mut child = spawn(&mut Command::new("/usr/bin/true")).unwrap();
+            sender.send(()).unwrap();
+            child.wait().unwrap()
+        });
+        assert!(
+            started.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the second program started while the first one was starting"
+        );
+
+        here.write_all(b"!").unwrap();
+        assert!(first.join().unwrap().success());
+        assert!(second.join().unwrap().success());
     }
 }
