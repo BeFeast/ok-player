@@ -1,3 +1,4 @@
+using OkPlayer.App.Services;
 using OkPlayer.Core;
 
 namespace OkPlayer.Tests;
@@ -147,5 +148,40 @@ public class ResumePlaceTests
         Assert.Equal(0, Next(Video with { IsLive = true }, loaded: true, position: 40));
         Assert.Equal(300, Next(Video with { IsSubstitute = true }, loaded: true, position: 40, inHistory: 300));
         Assert.Null(Next(Video with { IsSubstitute = true }, loaded: true, position: 40));
+    }
+
+    /// <summary>The film loads, with its place in History still to go to, when the viewer deletes that.</summary>
+    [Theory]
+    [InlineData(null, false)]                // the whole History
+    [InlineData(Film, false)]
+    [InlineData(@"C:\media\other.mkv", true)]
+    public void A_place_removed_from_History_while_the_film_loads_is_not_gone_to(string? removed, bool goes)
+    {
+        var history = new HistoryService(path: null);
+        history.Record(Film, 1200, 7200);
+        history.Record(@"C:\media\other.mkv", 60, 7200);
+        history.Opened(Film, byViewer: true);
+        _place.Remembered = history.Get(Film)!.Position;
+        history.Cleared += () => _place.HistoryRemoved(history, Film); // as the player does
+        history.Removed += _ => _place.HistoryRemoved(history, Film);
+
+        if (removed is null)
+            history.Clear();
+        else
+            history.Remove(removed);
+
+        Assert.Equal(goes ? 1200.0 : (double?)null, _place.Take(loaded: true, Film, duration: 7200));
+    }
+
+    [Fact]
+    public void A_place_somebody_named_stays_when_History_is_cleared()
+    {
+        var history = new HistoryService(path: null);
+        history.Opened(Film, byViewer: true);
+        _place.Exact = 30;
+        history.Clear();
+        _place.HistoryRemoved(history, Film);
+        _place.HistoryRemoved(history, null); // nothing is open
+        Assert.Equal(30, _place.Take(loaded: true, Film, duration: 7200));
     }
 }

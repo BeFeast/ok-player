@@ -221,7 +221,9 @@ public sealed partial class PlayerView : UserControl
         WireKaraoke();
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
+        _history.Cleared += ForgetRemovedPlace;
         _history.Cleared += OnHistoryCleared;
+        _history.Removed += OnEntriesRemoved;
         _history.Removed += OnHistoryRemoved;
         Vm.EndReached += OnEndReached; // auto-advance the folder playlist when a file plays out
         Vm.LoadFailed += OnLoadFailed; // tear down the loading spinner if an open fails (e.g. a dead URL)
@@ -262,7 +264,9 @@ public sealed partial class PlayerView : UserControl
         _toastTimer.Stop();
         _loadWatchdog.Stop();
         _history.Changed -= OnHistoryChanged;
+        _history.Cleared -= ForgetRemovedPlace;
         _history.Cleared -= OnHistoryCleared;
+        _history.Removed -= OnEntriesRemoved;
         _history.Removed -= OnHistoryRemoved;
         App.Settings.Changed -= OnSettingsChanged;
         App.Updates.Changed -= OnUpdateStateChanged;
@@ -1680,6 +1684,11 @@ public sealed partial class PlayerView : UserControl
             LoadUserChapters();
         }
     });
+
+    /// <summary>What is open may still be loading, with a place to go to that is no longer in History.</summary>
+    private void ForgetRemovedPlace() => _resume.HistoryRemoved(_history, _currentPath);
+
+    private void OnEntriesRemoved(IReadOnlyCollection<string> paths) => ForgetRemovedPlace();
 
     private void RefreshRecordingLabel()
     {
