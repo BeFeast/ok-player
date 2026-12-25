@@ -5,7 +5,7 @@ using static OkPlayer.Tests.Jellyfin.FakeJellyfin;
 namespace OkPlayer.Tests.Jellyfin;
 
 /// <summary>The films started on the server, on Home: when they are asked for, and that nothing moves when they
-/// come.</summary>
+/// come. The shelf is written for the UI thread, so every test runs on one.</summary>
 public sealed class JellyfinShelfTests : IDisposable
 {
     private static readonly LocalFilm Local = new("/films/other.mkv", null, 0);
@@ -49,7 +49,7 @@ public sealed class JellyfinShelfTests : IDisposable
     }
 
     [Fact]
-    public async Task Home_does_not_wait_and_the_row_has_its_place_before_the_server_answers()
+    public Task Home_does_not_wait_and_the_row_has_its_place_before_the_server_answers() => Ui.RunAsync(async () =>
     {
         using var release = new ManualResetEventSlim();
         Core["restore"] = _ =>
@@ -66,20 +66,20 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.Equal(["a", "b"], Ids);
         Assert.Null(_shelf.Message);
         Assert.All(_drawn, drawn => Assert.True(drawn.Shown));
-    }
+    });
 
     [Fact]
-    public async Task Without_a_sign_in_there_is_no_row_and_no_request()
+    public Task Without_a_sign_in_there_is_no_row_and_no_request() => Ui.RunAsync(async () =>
     {
         _app.Store.Saved = null;
         await OpenAsync();
         Assert.False(_shelf.Shown);
         Assert.Empty(Core.Actions);
         Assert.Equal(0, Core.Opened);
-    }
+    });
 
     [Fact]
-    public async Task A_row_with_nothing_in_it_keeps_its_place_until_home_is_opened_again()
+    public Task A_row_with_nothing_in_it_keeps_its_place_until_home_is_opened_again() => Ui.RunAsync(async () =>
     {
         Resume();
         await OpenAsync();
@@ -92,10 +92,10 @@ public sealed class JellyfinShelfTests : IDisposable
         await OpenAsync();
         Assert.True(_shelf.Shown);
         Assert.Equal(["a"], Ids);
-    }
+    });
 
     [Fact]
-    public async Task A_server_that_fails_is_named_in_the_row_and_asked_again_the_next_time()
+    public Task A_server_that_fails_is_named_in_the_row_and_asked_again_the_next_time() => Ui.RunAsync(async () =>
     {
         Core["restore"] = _ => Error("Could not reach Jellyfin.");
         await OpenAsync();
@@ -109,10 +109,10 @@ public sealed class JellyfinShelfTests : IDisposable
         Core["resume"] = _ => Error("Could not reach Jellyfin.");
         await OpenAsync();
         Assert.Equal(["a", "b"], Ids); // better than none
-    }
+    });
 
     [Fact]
-    public async Task Cards_stay_where_they_are_while_home_is_in_front()
+    public Task Cards_stay_where_they_are_while_home_is_in_front() => Ui.RunAsync(async () =>
     {
         await OpenAsync();
         Core["resume"] = _ => Items(Video("c", "New"), Video("b", "Film b", position: 900));
@@ -121,10 +121,10 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.Equal(900, _shelf.Films[1].Position);
         await OpenAsync();
         Assert.Equal(["c", "b"], Ids); // now in the order of the server
-    }
+    });
 
     [Fact]
-    public async Task The_places_kept_on_this_computer_count()
+    public Task The_places_kept_on_this_computer_count() => Ui.RunAsync(async () =>
     {
         Core["visibility"] = _ => """{"viewing":true,"writable":true,"libraries":[]}""";
         Core["history"] = _ => Home([Video("b", "Film b", position: 1800)], []);
@@ -136,10 +136,10 @@ public sealed class JellyfinShelfTests : IDisposable
         await OpenAsync();
         await OpenAsync();
         Assert.Equal(["a", "b"], Ids); // what the server said is good enough
-    }
+    });
 
     [Fact]
-    public async Task A_film_that_is_there_as_a_local_card_is_shown_once()
+    public Task A_film_that_is_there_as_a_local_card_is_shown_once() => Ui.RunAsync(async () =>
     {
         var twin = new LocalFilm("/films/Film a.mkv", null, 7200);
         await OpenAsync(twin);
@@ -155,12 +155,12 @@ public sealed class JellyfinShelfTests : IDisposable
         await OpenAsync(Local);
         await OpenAsync(twin);
         Assert.False(_shelf.Shown); // nothing is left for the row
-    }
+    });
 
     // ---- the private session, the account and the history ----
 
     [Fact]
-    public async Task A_private_session_hides_the_films_at_once_and_asks_for_nothing()
+    public Task A_private_session_hides_the_films_at_once_and_asks_for_nothing() => Ui.RunAsync(async () =>
     {
         await OpenAsync();
         int asked = Core.Requests("resume").Count;
@@ -180,10 +180,10 @@ public sealed class JellyfinShelfTests : IDisposable
         await SettleAsync();
         await OpenAsync();
         Assert.Equal(["a", "b"], Ids);
-    }
+    });
 
     [Fact]
-    public async Task An_answer_from_before_the_private_session_is_dropped()
+    public Task An_answer_from_before_the_private_session_is_dropped() => Ui.RunAsync(async () =>
     {
         await OpenAsync();
         using var arrived = new ManualResetEventSlim();
@@ -201,10 +201,10 @@ public sealed class JellyfinShelfTests : IDisposable
         release.Set();
         await SettleAsync();
         Assert.Empty(_shelf.Films);
-    }
+    });
 
     [Fact]
-    public async Task Signing_in_elsewhere_brings_the_row_and_signing_out_empties_it()
+    public Task Signing_in_elsewhere_brings_the_row_and_signing_out_empties_it() => Ui.RunAsync(async () =>
     {
         _app.Store.Saved = null;
         await OpenAsync();
@@ -217,20 +217,20 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.Empty(_shelf.Films);
         await OpenAsync();
         Assert.False(_shelf.Shown);
-    }
+    });
 
     [Fact]
-    public async Task Home_and_the_jellyfin_window_restore_the_sign_in_once()
+    public Task Home_and_the_jellyfin_window_restore_the_sign_in_once() => Ui.RunAsync(async () =>
     {
         _shelf.Open([]);
         Assert.True(await _app.Service.RestoreAsync());
         await SettleAsync();
         Assert.Single(Core.Requests("restore"));
         Assert.Equal(["a", "b"], Ids);
-    }
+    });
 
     [Fact]
-    public async Task Deleting_the_history_empties_the_row_before_the_server_is_asked_again()
+    public Task Deleting_the_history_empties_the_row_before_the_server_is_asked_again() => Ui.RunAsync(async () =>
     {
         await OpenAsync();
         _drawn.Clear();
@@ -239,10 +239,10 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.Equal(0, _drawn[0].Films);
         await SettleAsync();
         Assert.Equal(["b"], Ids);
-    }
+    });
 
     [Fact]
-    public async Task The_queue_knows_which_film_a_location_is()
+    public Task The_queue_knows_which_film_a_location_is() => Ui.RunAsync(async () =>
     {
         await _app.SignInAsync();
         var film = (await _app.Service.ContinueWatchingAsync())[0];
@@ -256,5 +256,5 @@ public sealed class JellyfinShelfTests : IDisposable
         titles.Remember(new PlaylistToPlay("Evening", [new PlaylistItem("okpjellyfin://p1/Jellyfin.mkv", "Night", item)], 0, null, null));
         Assert.True(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film with { Id = item.ToString("N") })); // as the core writes it
         Assert.False(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film));
-    }
+    });
 }

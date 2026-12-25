@@ -24,7 +24,7 @@ public sealed class JellyfinPostersTests : IDisposable
         .Select(r => r.GetProperty("ids").EnumerateArray().Select(id => id.GetString()!).ToArray());
 
     [Fact]
-    public async Task Posters_come_once_and_never_more_than_the_core_takes()
+    public Task Posters_come_once_and_never_more_than_the_core_takes() => Ui.RunAsync(async () =>
     {
         await _app.SignInAsync();
         string[] ids = [.. Enumerable.Range(0, 14).Select(i => $"p{i}")];
@@ -32,15 +32,15 @@ public sealed class JellyfinPostersTests : IDisposable
             Assert.Null(_posters.Get(id));
         await _posters.Background;
 
-        Assert.All(Batches, batch => Assert.InRange(batch.Length, 1, JellyfinRequests.ArtworkBatch));
+        Assert.Equal([6, 6, 2], Batches.Select(batch => batch.Length)); // the view names all its rows first
         Assert.Equal(ids.Order(), Batches.SelectMany(batch => batch).Order());
         Assert.Equal(ids.Order(), _loaded.Order());
         Assert.Equal([1, 2, 3], _posters.Get("p0"));
         Assert.Equal(14, _loaded.Count);
-    }
+    });
 
     [Fact]
-    public async Task A_poster_that_is_missing_or_fails_is_not_asked_for_again()
+    public Task A_poster_that_is_missing_or_fails_is_not_asked_for_again() => Ui.RunAsync(async () =>
     {
         await _app.SignInAsync();
         _app.Core["artworks"] = _ => """{"images":{}}""";
@@ -55,10 +55,10 @@ public sealed class JellyfinPostersTests : IDisposable
 
         Assert.Equal(2, Batches.Count());
         Assert.Empty(_loaded);
-    }
+    });
 
     [Fact]
-    public async Task Home_may_ask_again_for_those_that_did_not_come()
+    public Task Home_may_ask_again_for_those_that_did_not_come() => Ui.RunAsync(async () =>
     {
         await _app.SignInAsync();
         _posters.Get("a");
@@ -74,10 +74,10 @@ public sealed class JellyfinPostersTests : IDisposable
         await _posters.Background;
         Assert.NotNull(_posters.Get("b"));
         Assert.Equal(3, Batches.Count());
-    }
+    });
 
     [Fact]
-    public async Task Posters_do_not_outlive_the_account()
+    public Task Posters_do_not_outlive_the_account() => Ui.RunAsync(async () =>
     {
         await _app.SignInAsync();
         _posters.Get("a");
@@ -89,5 +89,5 @@ public sealed class JellyfinPostersTests : IDisposable
 
         Assert.Null(_posters.Get("a"));
         await _posters.Background;
-    }
+    });
 }
