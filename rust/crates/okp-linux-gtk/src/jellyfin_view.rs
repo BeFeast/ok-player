@@ -1389,7 +1389,8 @@ impl LibrarySurface {
         enqueue_only: bool,
     ) {
         let private = self.state.borrow().private_session;
-        if !enqueue_only {
+        // An album without songs replaces nothing.
+        if !enqueue_only && start_index < tracks.len() {
             self.choice.set(self.choice.get() + 1);
         }
         self.play_chosen_album(
@@ -1419,10 +1420,11 @@ impl LibrarySurface {
         if !enqueue_only {
             self.choice.set(self.choice.get() + 1); // at the click, not once the songs are read
         }
+        let asked = self.film_asked();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.load_music_album_tracks(root_id.clone(), album_id.clone(), move |tracks| {
             read(tracks.as_ref());
-            if me.songs_hidden.get() {
+            if me.songs_hidden.get() && (enqueue_only || me.film_asked() == asked) {
                 me.show_toast(CHOOSE_ALBUM_AGAIN);
             }
             if let Some(tracks) = tracks {
@@ -1453,6 +1455,7 @@ impl LibrarySurface {
         private: bool,
     ) {
         if start_index >= tracks.len() {
+            self.show_toast("No playable tracks in this album.");
             return;
         }
         let mut ordered: Vec<_> = tracks.into_iter().map(|t| t.id).collect();
@@ -1932,11 +1935,14 @@ impl LibrarySurface {
             return;
         }
         if was && !enabled {
+            let film = self.returning.borrow().as_ref().map(|f| f.stream.clone());
+            let returns = film.is_some_and(|film| self.still_returns(&film));
             crate::queue_resume::wait_again(&self.state, true);
             crate::music_lane::retire_jellyfin(&self.state);
             self.hidings.set(self.hidings.get() + 1);
             self.hide_catalogue();
-            if self.returning.take().is_some() {
+            self.returning.take();
+            if returns {
                 self.tell(CHOOSE_FILM_AGAIN);
             }
         }
@@ -1964,7 +1970,7 @@ impl LibrarySurface {
         while let Some(child) = self.details_box.first_child() {
             self.details_box.remove(&child);
         }
-        self.close_photos();
+        self.close_title_windows();
         self.show_loading();
         self.render_collections();
         self.render_grid();
@@ -1972,7 +1978,8 @@ impl LibrarySurface {
         self.notify_music_albums();
     }
 
-    fn close_photos(&self) {
+    fn close_title_windows(&self) {
+        crate::close_library_media_info(&self.state);
         for photo in self.photo_windows.take() {
             if let Some(photo) = photo.upgrade() {
                 photo.destroy();
@@ -2128,7 +2135,7 @@ impl LibrarySurface {
         self.albums_failed.set(None);
         self.albums_left.take();
         self.plain_roots.take();
-        self.close_photos();
+        self.close_title_windows();
         self.returning.take();
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
@@ -3779,14 +3786,16 @@ impl LibrarySurface {
         if !append {
             self.returning.take();
         }
-        let hidings = self.hidings.get();
+        let (hidings, asked) = (self.hidings.get(), self.film_asked());
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
                 me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
                 if me.hidings.get() != hidings {
-                    me.show_toast(CHOOSE_ALBUM_AGAIN);
+                    if append || me.film_asked() == asked {
+                        me.show_toast(CHOOSE_ALBUM_AGAIN);
+                    }
                     return;
                 }
                 let urls: Vec<_> = reply["streams"]
