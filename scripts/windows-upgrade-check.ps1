@@ -222,13 +222,15 @@ function Assert-Installed([string]$Version, [string]$Unpacked) {
   Assert ($bad.Count -eq 0) "The files are not those of the package: $(($bad | Select-Object -First 10) -join '; ')"
 }
 
-# The way Explorer opens a file.
+# By the command Windows has for the file type. The double click itself is not shown here: this Windows gives films to
+# its own player until the viewer has chosen another in its settings.
 function Assert-OpensFile([string]$File) {
   $command = (Get-ItemProperty 'HKCU:\Software\Classes\OkPlayer.MediaFile\shell\open\command').'(default)'
   Write-Line "  the file type opens with $command"
   Assert ($command -eq "`"$Installed`" `"%1`"") "The file type opens with $command."
   Stop-Player; Save-Logs
-  Start-Process $File
+  $parts = [regex]::Match($command, '^"([^"]+)" "%1"$')
+  Start-Process $parts.Groups[1].Value "`"$File`""
   Adopt-Player 'the player, started by a file' 25
   Wait-For 'the file in the log' { (Read-Logs) -match 'launch target: file=True' } 15 | Out-Null
   Save-Picture 'opened by a file'
@@ -304,7 +306,7 @@ Scenario '1-old-version' {
     foreach ($type in '.mkv', '.mp3') { Assert ((Get-ItemProperty "HKCU:\Software\Classes\$type").'(default)' -eq 'OkPlayer.MediaFile') "$type is not the player's." }
     Close-Window $window
   }
-  Step 'a file opens the player, as from Explorer' { Assert-OpensFile $One }
+  Step 'the command of the file type opens a film' { Assert-OpensFile $One }
   Stop-Player
   Step 'History shows both films' {
     Start-Fresh
@@ -349,7 +351,7 @@ Scenario '3-new-version' {
     Adopt-Player 'the player, started by its shortcut' 30
     Stop-Player
   }
-  Step 'a file opens it, as from Explorer' { Assert-OpensFile $One }
+  Step 'the command of the file type opens a film in it' { Assert-OpensFile $One }
   Stop-Player
   Start-Fresh
   Step 'Settings shows what the viewer chose' {
@@ -431,6 +433,20 @@ Scenario '5-forward-again' {
   Stop-Player
   Save-Data '5-new'
   Step 'nothing is lost on the way back and forth' { Compare-Data '4-used' '5-new'; Write-Line "  the places: $(Get-Places)" }
+  # The new version keeps the place of its queue in a file the old one does not know.
+  Set-SilentVideo 'new'
+  Step 'the film watched further in the old version is not set back' {
+    $place = (Read-History)[$Two].Position
+    Start-Fresh
+    Start-Sleep -Seconds 4
+    Save-Picture 'the start after it'
+    if (Find-All "$($Films[1])*" 'Text' $MainWindow) { try { Write-Line "  it opened at $(Get-PlayingTime)" } catch { Write-Line '  it opened nothing by itself' } }
+    Stop-Player
+    $now = (Read-History)[$Two].Position
+    Write-Line "  the place in History was $([Math]::Round($place, 1)), is $([Math]::Round($now, 1))"
+    Save-Data '5-started'
+    Assert ($now -ge $place - 1) "The place went back from $place to $now."
+  }
 }
 
 Copy-Item $served (Join-Path $Out 'served.txt') -ErrorAction Ignore
