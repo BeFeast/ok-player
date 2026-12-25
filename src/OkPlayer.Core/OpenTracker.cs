@@ -48,7 +48,25 @@ public sealed class OpenTracker
 
     /// <summary>A playlist file is being read behind the loading spinner.</summary>
     /// <param name="loading">The spinner was there already.</param>
-    public void BeginList(bool loading) => _list = loading && !EngineIsWaiting; // else a lookup that has just ended had it
+    /// <returns><see cref="MovesOn"/>, for <see cref="Open"/> of its first entry once it has been read.</returns>
+    public bool BeginList(bool loading)
+    {
+        _list = loading && !EngineIsWaiting; // else a lookup that has just ended had it
+        return MovesOn;
+    }
+
+    /// <summary>An item has ended, and the queue opens the next one without anybody asking for it.</summary>
+    public bool MovesOn { get; private set; }
+
+    /// <summary>Open something.</summary>
+    /// <param name="movesOn">What <see cref="MovesOn"/> is meanwhile.</param>
+    public void Open(bool movesOn, Action open)
+    {
+        bool before = MovesOn;
+        MovesOn = movesOn;
+        try { open(); }
+        finally { MovesOn = before; }
+    }
 
     /// <summary>Nobody waits for the playlist file any more, or it cannot be opened.</summary>
     /// <returns>Null when the spinner is not its: something was opened since, or there was no playlist file. Otherwise
