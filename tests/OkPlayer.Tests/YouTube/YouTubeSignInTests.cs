@@ -1,3 +1,4 @@
+using OkPlayer.App.Services;
 using System.ComponentModel;
 using System.Security.Cryptography;
 using System.Text;
@@ -1124,6 +1125,32 @@ public class YouTubeSignInResolveTests
         Assert.All(runs, run => Assert.Null(CookiesPath(run)));
         Assert.Equal(0, signIn.Asked);
         Assert.Empty(signIn.FilesLeft());
+    }
+
+    /// <summary>The next video of its queue, and the same one tried again. The window tells History of both first.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // it was open when the session began
+    public async Task What_was_chosen_in_a_private_session_does_not_get_the_sign_in_after_it(bool fromPrivate)
+    {
+        var history = new HistoryService(null);
+        history.Opened(Link().WatchUrl, byViewer: true, fromPrivate: fromPrivate);
+        if (!fromPrivate)
+            (history.Private, history.Private) = (true, false);
+        var signIn = new FakeSignIn(SignInSamples.SignedIn());
+        YouTubeResolver resolver = Resolver(
+            (_, arguments, _, _) => CookiesPath(arguments) is null ? Refuse(AgeGate) : Play(), signIn);
+
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link(), history));
+
+        Assert.Equal(YouTubeSignInOffer.PrivateSession, error.Offer); // the window offers no sign-in then
+        Assert.Equal(0, signIn.Asked);
+        Assert.DoesNotContain("turn Private session off", YouTubeErrors.Message(error, privateSession: false));
+        Assert.Equal(error.Message, YouTubeErrors.Message(error, privateSession: true));
+
+        history.Opened(Link().WatchUrl, byViewer: true); // chosen anew
+        Assert.Equal("T", (await resolver.ResolveAsync(Link(), history)).Title);
+        Assert.Equal(1, signIn.Asked);
     }
 
     [Theory]

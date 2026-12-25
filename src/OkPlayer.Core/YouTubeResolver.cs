@@ -1,3 +1,4 @@
+using OkPlayer.App.Services;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -131,6 +132,11 @@ public sealed class YouTubeResolver
         YouTubeLink link, Func<bool> privateSession, CancellationToken cancellation = default) =>
         OpenAsync(
             link, _signIn is null ? null : new Access(_signIn, privateSession, AccountVideos.Allows(link)), cancellation);
+
+    /// <summary>As above, where a video is private as <paramref name="history"/> says. The player tells it of every open
+    /// before the lookup.</summary>
+    public Task<YouTubeVideo> ResolveAsync(YouTubeLink link, HistoryService history, CancellationToken cancellation = default) =>
+        ResolveAsync(link, () => history.IsPrivate(link.WatchUrl), cancellation);
 
     public Task<YouTubeVideo> ResolveAsync(YouTubeLink link, bool privateSession, CancellationToken cancellation = default) =>
         ResolveAsync(link, () => privateSession, cancellation);

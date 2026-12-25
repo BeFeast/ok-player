@@ -117,6 +117,11 @@ public static class YouTubeErrors
         _ => Message(kind),
     };
 
+    /// <summary>What to tell the viewer. The private session the video was chosen in may be over by now.</summary>
+    public static string Message(YouTubeResolveException refusal, bool privateSession) =>
+        refusal.Offer != YouTubeSignInOffer.PrivateSession || privateSession ? refusal.Message
+        : "YouTube asks for a sign-in to play this video. It was chosen in a private session, which does not use yours, also when it is over. Open the video again from its link or the YouTube window to use your sign-in.";
+
     public static string Title(YouTubeErrorKind kind) => kind switch
     {
         YouTubeErrorKind.ToolMissing => "yt-dlp is not installed",

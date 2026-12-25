@@ -110,7 +110,8 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Raised when async playlist construction or navigation changes next/previous availability.</summary>
     internal event EventHandler? MediaControlPlaylistChanged;
 
-    /// <summary>Raised when mpv tag metadata changes without necessarily changing the display title.</summary>
+    /// <summary>Raised when mpv tag metadata changes without necessarily changing the display title, and when what plays
+    /// becomes private or stops being so.</summary>
     internal event EventHandler? MediaControlMetadataChanged;
 
     /// <summary>x:Bind helper: bool -> Visibility (for icon state toggles in XAML).</summary>
@@ -1705,6 +1706,7 @@ public sealed partial class PlayerView : UserControl
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
+        MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // first: the lock screen names what plays
         _posters.PrivateChanged();
         _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
@@ -2750,7 +2752,7 @@ public sealed partial class PlayerView : UserControl
             _currentPath = pathOrUrl;
             // After the outgoing file, maybe this very one, was saved.
             _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null,
-                fromPrivate: _queueResume.OpensFromPrivate(_queueStep));
+                fromPrivate: _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, _returning));
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.

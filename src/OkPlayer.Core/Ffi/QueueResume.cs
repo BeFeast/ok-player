@@ -72,6 +72,18 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <param name="inQueue">It is opened from Up Next, or because the entry before has ended.</param>
     public bool OpensFromPrivate(bool inQueue) => _across || (inQueue && _guest);
 
+    /// <summary>The same for <paramref name="path"/>. After a private session a Jellyfin title plays from a new location, which
+    /// nothing remembers: it is private when its queue is.</summary>
+    /// <param name="queue">The queue in front, which has the new location by now.</param>
+    /// <param name="returning">What waited and is brought back, or null.</param>
+    public bool OpensFromPrivate(string path, bool inQueue, Playlist? queue, ParkedLane? returning)
+    {
+        bool stream = Jellyfin.JellyfinPlayback.IsStream(path);
+        return returning is not null
+            ? stream && returning.Guest
+            : OpensFromPrivate(inQueue || (stream && queue?.Contains(path) == true));
+    }
+
     /// <summary>The viewer opens something that the queue in front may hold too. That queue is of a private session which is
     /// over, so what they open begins one of its own, and its next entries are kept in History.</summary>
     /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>
