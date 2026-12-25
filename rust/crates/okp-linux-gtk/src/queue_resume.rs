@@ -124,8 +124,15 @@ pub(crate) fn poll_queue_resume_beside(state: &Rc<RefCell<PlayerState>>, surface
     let reading = state.borrow().queue_resume.is_reading();
     poll_queue_resume(state);
     let shown = reading && !state.borrow().queue_resume.is_reading();
-    if shown && crate::playback::has_loaded_media_state(&state.borrow()) && surface.is_in_use() {
+    let state = state.borrow();
+    if shown && crate::playback::has_loaded_media_state(&state) && surface.is_in_use() {
         surface.browsing_overlay.set(true);
+        // Now, and not with the end of this poll: the controls of the player would be over the page
+        // until the next one.
+        surface.set_has_media(true);
+        if state.lanes.active() == MediaLane::Music {
+            surface.music_owns.set(true); // an album goes to its page only when it is chosen
+        }
     }
 }
 
@@ -1321,6 +1328,12 @@ pub(crate) fn drop_file(state: &mut PlayerState, source: &PlaylistItem) {
         parked.queue.read_without(source);
     }
     crate::music_lane::drop_parked_rows(state, |row| row == source);
+}
+
+/// The local file `gone` went to the Trash. It costs a queue that nobody has seen, or that waits on
+/// disk, only its own rows. The queues that are shown have lost them in [`drop_file`].
+pub(crate) fn file_left(state: &mut PlayerState, gone: &Path) {
+    state.queue_resume.file_left(gone);
 }
 
 /// The file `source` is gone, also from the queue that is put away.

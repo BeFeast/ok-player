@@ -347,54 +347,114 @@ fn relaunch_forget_close_and_resume_off_cancel_both_pending_and_future_saves() {
     assert_eq!(session.snapshot().status, Status::Idle);
 }
 
-/// #1650: the drive of the last film is silent at the launch, and the app is closed again.
+/// #1650: the drive of the last film is silent at the launch. Nobody has seen the queue, and it
+/// stays until something replaces or forgets it.
 #[test]
 fn relaunch_a_queue_whose_disk_has_not_answered_stays_for_the_next_launch() {
+    let history = |action| Command::History { action };
+    let link = || Command::HandleLink {
+        uri: "bad link".into(),
+        origin: LinkOrigin::LaunchServices,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let film = dir.path().join("other.mkv");
+    fs::write(&film, b"fixture").unwrap();
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let title = || Command::Playlist {
+        action: PlaylistAction::OpenTitle {
+            source: MediaSource::local(&film),
+            resume_from: None,
+        },
+    };
+    let folder = || Command::Playlist {
+        action: PlaylistAction::Open {
+            sources: vec![MediaSource::local(&empty)],
+            subtitles: Vec::new(),
+        },
+    };
+    let clear = || history(HistoryAction::Clear {});
     let cases = [
-        (None, true),
-        (Some(private(true)), true),
-        (Some(resume(false)), false),
-        (
-            Some(Command::History {
-                action: HistoryAction::Clear {},
-            }),
-            false,
-        ),
+        (vec![], true),
+        (vec![private(true)], true),
+        (vec![private(true), private(false)], true),
+        (vec![private(true), title(), private(false)], true),
+        (vec![link()], true),
+        (vec![folder()], true),
+        (vec![resume(false)], false),
+        (vec![clear()], false),
+        (vec![private(true), clear()], false),
+        (vec![title()], false),
+        (vec![link(), title()], false),
+        (vec![private(true), private(false), title()], false),
     ];
     for (meanwhile, stays) in cases {
         let dir = tempfile::tempdir().unwrap();
         let queue = fixture(dir.path());
         queue_resume::save(dir.path(), &queue).unwrap();
+        let document = dir.path().join("queue-resume.json");
         let (session, _) = session_at(dir.path());
-        let asks = queue_resume::claim(dir.path()).unwrap().unwrap();
+        let (unshown, _) = queue_resume::claim(dir.path()).unwrap().unwrap();
         let read = lock(&session.shared.state)
             .relaunch
-            .start_silent_read(asks.claim());
-        if let Some(command) = &meanwhile {
+            .start_silent_read(unshown);
+        for command in &meanwhile {
             session.dispatch(command);
         }
+        assert!(wait_for(|| !lock(&session.shared.state)
+            .playlist
+            .is_reading()));
+        assert_eq!(document.exists(), stays, "a crash after {meanwhile:?}");
+        // What is still open is not saved over it.
+        session.dispatch(&private(true));
         session.dispatch(&Command::CloseForQuit {
             queue_incomplete: false,
         });
-        assert_eq!(asks.read().unwrap(), None);
         drop((read, session));
         let saved = queue_resume::take(dir.path()).unwrap();
         assert_eq!(saved, stays.then_some(queue), "{meanwhile:?}");
     }
 }
 
+#[test]
+fn relaunch_a_queue_that_nobody_has_seen_outlives_a_quit_after_a_private_session() {
+    // Also one whose disk has failed, which the worker does not tell.
+    for fails in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, _) = session_at(dir.path());
+        let (unshown, _) = queue_resume::claim(dir.path()).unwrap().unwrap();
+        let read = lock(&session.shared.state)
+            .relaunch
+            .start_silent_read(unshown);
+        if fails {
+            drop(read);
+            assert!(wait_for(|| !lock(&session.shared.state).relaunch.reading()));
+        } else {
+            session.dispatch(&private(true));
+            session.dispatch(&private(false));
+        }
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        drop(session);
+        assert_eq!(queue_resume::take(dir.path()).unwrap(), Some(queue));
+    }
+}
+
 /// The answer came, and the app is closed before it could be shown.
 #[test]
-fn relaunch_a_queue_that_was_read_and_not_shown_is_saved_again() {
+fn relaunch_a_queue_that_was_read_and_not_shown_stays() {
     let dir = tempfile::tempdir().unwrap();
     let queue = fixture(dir.path());
     queue_resume::save(dir.path(), &queue).unwrap();
     let (session, _) = session_at(dir.path());
-    let asks = queue_resume::claim(dir.path()).unwrap().unwrap();
+    let (unshown, stored) = queue_resume::claim(dir.path()).unwrap().unwrap();
     let mut state = lock(&session.shared.state);
-    let read = state.relaunch.start_silent_read(asks.claim());
+    let read = state.relaunch.start_silent_read(unshown);
     drop(state);
-    let answer = asks.read().unwrap().unwrap();
+    let answer = stored.read().unwrap().unwrap();
     assert!(
         read.send(crate::session::relaunch::Read::Queue(answer))
             .is_ok()
@@ -405,6 +465,28 @@ fn relaunch_a_queue_that_was_read_and_not_shown_is_saved_again() {
     drop(session);
     let saved = queue_resume::take(dir.path()).unwrap().unwrap();
     assert_eq!((saved.entries, saved.index), (queue.entries, queue.index));
+}
+
+#[test]
+fn relaunch_a_file_in_the_trash_leaves_a_queue_that_nobody_has_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    queue_resume::save(dir.path(), &queue).unwrap();
+    let (session, _) = session_at(dir.path());
+    let (unshown, _) = queue_resume::claim(dir.path()).unwrap().unwrap();
+    let read = lock(&session.shared.state)
+        .relaunch
+        .start_silent_read(unshown);
+    trash(
+        &session,
+        MediaSource::local(queue.entries[0].local_path().unwrap()),
+    );
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop((read, session));
+    let saved = queue_resume::take(dir.path()).unwrap().expect("the rest");
+    assert_eq!(saved.entries, queue.entries[1..]);
 }
 
 fn trash(session: &Session, source: MediaSource) {

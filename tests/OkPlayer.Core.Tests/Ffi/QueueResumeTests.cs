@@ -190,6 +190,27 @@ public sealed class QueueResumeTests : IDisposable
     }
 
     [Fact]
+    public void A_file_in_the_Recycle_Bin_takes_only_its_entry_from_a_queue_still_being_read()
+    {
+        Leave();
+        var player = Start();
+        player.FileLeft(_files[0].ToUpperInvariant()); // Windows reads no case in names
+        player.FileLeft(_files[0]);
+        player.HistoryRemoved([_files[0]], null); // its entry goes too
+        Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
+
+        using var next = Start();
+        Assert.Equal(_files[1..], Taken(next)!.Playlist.Items);
+
+        // What the viewer removes from History afterwards takes the queue along, as ever.
+        Leave();
+        player = Start();
+        player.HistoryRemoved([_files[0]], null);
+        Quit(player, new FrontQueue(null, null, null, AutoAdvance: true));
+        Assert.False(Saved);
+    }
+
+    [Fact]
     public void A_queue_closed_before_it_was_shown_is_there_the_next_time()
     {
         Leave();

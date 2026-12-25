@@ -89,6 +89,10 @@ enum Request {
     Cancel,
     DiscardUnread,
     LeaveUnread,
+    /// The file is in the Recycle Bin: it leaves the queue on disk, and the rest of it stays.
+    FileLeft {
+        path: PathBuf,
+    },
     OpenedFilm {
         stream: String,
     },
@@ -205,6 +209,7 @@ impl State {
             Request::Cancel => shell.cancel(),
             Request::DiscardUnread => shell.discard_unread(),
             Request::LeaveUnread => shell.leave_unread(),
+            Request::FileLeft { path } => shell.file_left(&path),
             Request::OpenedFilm { stream } => shell.opened_film(&stream),
             Request::PageOpens { opens } => shell.page_opens(opens),
             Request::PagePlays => shell.page_plays(),
