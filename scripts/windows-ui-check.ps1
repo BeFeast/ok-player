@@ -5952,7 +5952,7 @@ Scenario 'jellyfin-refused-own-kept' {
         $before = Get-UpNext
         Write-Line "  before: $($before -join ' / ')"
         Save-Picture 'Up Next before the refusal' $MainWindow
-        Assert ($before -contains 'Evening Tide') 'The file was not added.'
+        Assert ($before -match 'Evening Tide$') 'The file was not added.' # by the name of its file, until it is loaded
         Refuse-Album $server
         $panel = Get-PanelText (Read-Panel)
         Save-Picture 'after the refusal, without auto-advance' $MainWindow
@@ -5961,7 +5961,7 @@ Scenario 'jellyfin-refused-own-kept' {
         $rows = (Open-UpNext) ? (Get-UpNext) : @()
         Save-Picture 'Up Next after the refusal, without auto-advance' $MainWindow
         Write-Line "  Up Next: '$($rows -join ' / ')'"
-        Assert (($rows -contains 'Evening Tide') -or (Test-Shown 'Evening Tide' 'Text' $MainWindow)) 'The file of the viewer is gone from the queue.'
+        Assert (($rows -match 'Evening Tide$') -or (Test-Shown '*Evening Tide' 'Text' $MainWindow)) 'The file of the viewer is gone from the queue.'
         foreach ($song in 'First Light', 'Slow Water', 'A Very Long Name*') { Assert (-not (Test-Shown $song 'Text' $MainWindow)) "'$song' is still in the window." }
       } finally { Stop-Player; $server.Dispose() }
     }
