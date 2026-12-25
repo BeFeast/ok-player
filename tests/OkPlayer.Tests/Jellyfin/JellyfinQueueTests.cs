@@ -73,6 +73,37 @@ public sealed class JellyfinQueueTests : IDisposable
         Assert.Equal(again.Stream, _queue.Current);
     }
 
+    /// <summary>It waited under a song. A private session or another account ends the location it had.</summary>
+    [Fact]
+    public async Task A_title_of_a_saved_playlist_comes_back_from_under_a_song_when_the_viewer_clicks_its_card()
+    {
+        await _app.SignInAsync();
+        const string Saved = "okpjellyfin://saved/Jellyfin.mkv";
+        _titles.Remember(new JellyfinPlayback(Saved, "Night", 0) { FromPlaylist = true });
+        _queue = new Playlist([Saved, Song], Saved, sort: false);
+        Assert.Contains("Open its playlist again", (await _titles.BringBackAsync(Saved, () => _queue)).Problem);
+        var film = new JellyfinVideo("a1", "Night", "Movie");
+        var again = (await _titles.BringBackAsync(Saved, () => _queue, film)).Playback!;
+        Assert.Equal([again.Stream, Song], _queue.Items);
+    }
+
+    /// <summary>"Return to video" waits for the server, and the viewer clicks the card of that film.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_title_that_is_chosen_while_it_opens_counts_as_chosen(bool chosen)
+    {
+        string film = await PlayedAsync();
+        _titles.ChooseOpening(); // nothing opens yet
+        var opening = ReopenAsync(film);
+        if (chosen)
+            _titles.ChooseOpening();
+        var answer = await opening;
+        Assert.NotNull(answer.Playback);
+        Assert.Equal(chosen, answer.Chosen);
+        Assert.False((await ReopenAsync(answer.Playback.Stream)).Chosen); // the next time it is not
+    }
+
     [Fact]
     public async Task Up_next_and_its_search_know_a_title_by_its_name_and_never_show_the_address()
     {

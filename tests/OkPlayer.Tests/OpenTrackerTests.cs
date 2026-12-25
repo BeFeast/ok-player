@@ -191,6 +191,26 @@ public class OpenTrackerTests
         Assert.False(_opens.IsWanted(list));
     }
 
+    /// <summary>A film gets a new location, which takes the server a while, and the viewer has gone to History.</summary>
+    [Fact]
+    public void What_is_loaded_once_more_leaves_the_viewer_where_they_are()
+    {
+        var page = new HomeNavigation();
+        page.ShowHistory(active: true);
+        int choice = _opens.Choice;
+        _opens.OpenAgain(() =>
+        {
+            Assert.False(_opens.MovesOn); // the viewer has chosen it
+            OpenFile(page);
+        });
+        Assert.Equal(PlayerPage.History, page.Page(hasMedia: true, loading: false));
+        Assert.Equal(choice, _opens.Choice);
+
+        page.ReturnToVideo();
+        _opens.OpenAgain(() => OpenFile(page));
+        Assert.Equal(PlayerPage.Loading, page.Page(hasMedia: false, loading: true));
+    }
+
     /// <summary>The viewer has opened one, and meanwhile the queue comes to another, which is empty or cannot be read.</summary>
     [Fact]
     public void Of_two_lists_that_are_read_the_last_one_gives_the_spinner_back()

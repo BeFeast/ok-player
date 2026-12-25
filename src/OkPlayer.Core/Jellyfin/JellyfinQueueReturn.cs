@@ -44,6 +44,9 @@ public interface IQueueReturnPlayer
     /// <param name="parked">In place of the one under a song. Else in front, where nothing is open.</param>
     void PutBack(ParkedLane queue, bool parked);
 
+    /// <summary>This is the queue in front now. What plays is its current entry, and goes on.</summary>
+    void TakeQueue(ParkedLane queue);
+
     /// <summary>Close what is loaded and show this entry of the queue, which waits.</summary>
     void ShowWaiting(string row);
 
@@ -598,19 +601,37 @@ public sealed class JellyfinQueueReturn(
     }
 
     /// <summary>The viewer chose what is in front once more, on Home, in History or in a list. After a private session its
-    /// queue is one like any other then when it holds nothing else, as on Linux. A longer one may hold more of the session: it
-    /// stays private, and the next start does not bring it back.</summary>
+    /// queue is one like any other then when it holds nothing else, as on Linux, or only the folder of the file, which opening
+    /// the file would list again. A longer one may hold more of the session: it stays private, and the next start does not
+    /// bring it back. When what is in front had waited with its queue before the session, that queue is back.</summary>
     /// <param name="lane">The one in front.</param>
     /// <returns>Whether the queue is one like any other.</returns>
     public bool ChosenAnew(MediaLane lane)
     {
-        if (resume.InPrivate || resume.Across || player.Queue is not { Count: 1 })
+        if (resume.InPrivate || resume.Across)
+            return false;
+        if (player.Active && resume.PutAway is { } before && before.Lane == lane && before.Source == player.Shown)
+        {
+            TakeBack(before);
+            return !before.Guest;
+        }
+        // It is null while the folder is still being listed.
+        if (player.Queue is not { Count: 1 } && !(resume.Guest && player.Queue is null or { OfFolder: true }))
             return false;
         if (Unplayed(player.Shown) || resume.PutAway is { } away && away.Lane != lane)
             resume.QueueReturned(withheld: false); // what is on disk or put away stays
         else
             resume.QueueOpened(privateSession: false);
         return true;
+    }
+
+    private void TakeBack(ParkedLane before)
+    {
+        resume.GiveBack(before, parked: false);
+        _pageOfSession = false;
+        if (!IsPage(before.Source)) // else YouTube has not answered, and it may still fail
+            resume.PagePlaying();
+        player.TakeQueue(before);
     }
 
     /// <summary>The player closes. Nothing opens any more.</summary>
@@ -692,6 +713,9 @@ public sealed class JellyfinQueueReturn(
     /// <param name="all">Every location is about to be.</param>
     private void WaitAgain(bool all = false)
     {
+        // The same title may stand in the queue twice: then both have one row.
+        var ofPrivate = _opened.Where(opened => titles.History?.IsFromPrivate(opened.Key) == true)
+            .Select(opened => opened.Value).ToHashSet();
         foreach (var (stream, row) in _opened.ToArray())
         {
             if (!all && _account?.OpensAgain(stream) == true)
@@ -706,7 +730,7 @@ public sealed class JellyfinQueueReturn(
             player.Queue?.Rename(stream, row);
             player.ParkedQueue?.Rename(stream, row);
             resume.PutAway?.Queue?.Rename(stream, row);
-            titles.History?.Renamed(stream, row);
+            titles.History?.Renamed(stream, row, ofPrivate.Contains(row));
             if (shown)
             {
                 double place = (player.Active ? player.Place : null) ?? known ?? 0;
@@ -892,11 +916,13 @@ public sealed class JellyfinQueueReturn(
             pair => pair.First, pair => (pair.Second as PlaylistSource.Jellyfin)?.Item);
         var wish = WantedWish();
         string? shown = player.Shown, wished = null, renamed = null;
+        var ofPrivate = answer.Rows.Select(change => change.Row)
+            .Where(row => titles.History?.IsFromPrivate(row) == true).ToHashSet();
         foreach (var (row, stream) in answer.Rows)
         {
             if (!queue.Rename(row, stream))
                 continue;
-            titles.History?.Renamed(row, stream);
+            titles.History?.Renamed(row, stream, ofPrivate.Contains(row));
             _waiting.Remove(row);
             _refused.Remove(row);
             _opened[stream] = row;

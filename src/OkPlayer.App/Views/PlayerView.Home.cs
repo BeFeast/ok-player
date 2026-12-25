@@ -142,8 +142,8 @@ public sealed partial class PlayerView
 
     private void ReleaseQueue()
     {
-        if (_queueReturn.ChosenAnew(_lanes.Active) && _playlist is { } queue)
-            _privateQueues.Release(queue);
+        if (_queueReturn.ChosenAnew(_lanes.Active))
+            _privateQueues.Release(_playlist);
     }
 
     /// <summary>Play an item of the playlist, also after a file that has played out and left the player paused.</summary>

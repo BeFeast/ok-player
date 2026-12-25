@@ -431,6 +431,34 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal(!ofTheSession, _history.Records(Video));
     }
 
+    /// <summary>A song of an album that was played in the session is opened from Explorer, as any other file: it belongs to
+    /// Video then, and the album waits.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)] // it is the next one of the album
+    [InlineData(false, false)]
+    public void A_song_of_a_private_album_that_is_opened_from_elsewhere_leaves_the_music(bool ofTheSession, bool inQueue)
+    {
+        const string Other = "/music/b.flac";
+        var album = new Playlist([Song, Other], Song, sort: false);
+        var lanes = new MediaLanes();
+        Private(ofTheSession);
+        lanes.Open(MediaLane.Music, inQueue: false, front: null);
+        _queue.QueueOpened(ofTheSession);
+        if (ofTheSession)
+            Assert.True(_queue.GoesOn(album, Other, inQueue)); // still in the session
+        Private(false);
+        if (!ofTheSession)
+            _queue.QueueOpened(privateSession: false);
+
+        bool leaves = ofTheSession && !inQueue;
+        Assert.Equal(!leaves, _queue.GoesOn(album, Other, inQueue));
+        Assert.False(_queue.GoesOn(album, Film, inQueue));
+        lanes.Open(chosen: null, _queue.GoesOn(album, Other, inQueue), new ParkedLane(MediaLane.Music, Song, album));
+        Assert.Equal(leaves ? MediaLane.Video : MediaLane.Music, lanes.Active);
+        Assert.Equal(leaves, lanes.Parked is not null);
+    }
+
     [Fact]
     public void A_title_that_waits_is_released_when_the_viewer_chooses_it_but_not_in_the_session()
     {

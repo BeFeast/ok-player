@@ -144,6 +144,7 @@ public sealed class Playlist
                 selected.Add(addition);
         if (selected.Count == 0)
             return null;
+        OfFolder = false;
 
         bool hadCurrent = IndexOf(current) >= 0;
         if (!hadCurrent)
@@ -288,6 +289,10 @@ public sealed class Playlist
             removed |= SamePath(_items[index], path) && Remove(index);
         return removed;
     }
+
+    /// <summary>The player has made it of the folder of the file that was opened, and nothing was put into it since. Opening
+    /// one of its files would make the same again.</summary>
+    public bool OfFolder { get; set; }
 
     /// <summary>Give an entry another address. It stays where it is, in the play order too. False when it is not in
     /// the list.</summary>
