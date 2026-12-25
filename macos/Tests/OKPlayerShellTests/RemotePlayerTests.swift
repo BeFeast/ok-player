@@ -187,15 +187,14 @@ final class RemotePlayerEndToEndTests: XCTestCase {
     }
 
     private func pair() async throws -> LoopbackPhone {
-        let port = try XCTUnwrap(app.remote.port)
-        let asked = await LoopbackPhone(port: port).post("/v1/pair", ["client_id": LoopbackPhone.client, "client_name": "Phone"])
+        let phone = LoopbackPhone(port: try XCTUnwrap(app.remote.port))
+        _ = await phone.startPairing(name: "Phone")
         try await wait("the code shows") { app.remote.pairingPanel != nil }
         let panel = try XCTUnwrap(app.remote.pairingPanel as? RemotePairingPanel)
         XCTAssertFalse(panel.window.isVisible)
-        let code = panel.codeLabel.stringValue.filter(\.isNumber)
-        let reply = await LoopbackPhone(port: port).post("/v1/pair/confirm",
-                                                         ["pairing_id": asked?["pairing_id"] ?? "", "code": code])
-        return LoopbackPhone(port: port, token: try XCTUnwrap(reply?["token"]))
+        let reply = await phone.enter(panel.codeLabel.stringValue)
+        XCTAssertEqual(reply?.status, 200)
+        return phone
     }
 
     /// Silence of `seconds`, which every decoder reads.

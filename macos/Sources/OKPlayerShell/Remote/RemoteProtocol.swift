@@ -93,7 +93,7 @@ struct PhonePlay: Decodable, Equatable {
 struct PairingPrompt: Decodable, Equatable {
     var pairingId: String
     var clientName: String
-    /// Six digits.
+    /// Six letters.
     var code: String
     /// Seconds.
     var expiresIn: Int

@@ -192,6 +192,17 @@ shell() {
   background shell "$output/swift-build.log" swift build -c release --target OKPlayerShell "${swiftpm[@]}"
   finish library "$output/build.log"
   cp "$release/libokp_ffi.dylib" "$frameworks/"
+  # The phone of the Remote Control checks pairs with these. The library has them through
+  # okp-core, which depends on okp-pairing; without this the linker would only name symbols.
+  local exported name
+  exported="$(nm -gjU "$frameworks/libokp_ffi.dylib")"
+  for name in okp_pairing_phone_start okp_pairing_phone_finish okp_pairing_phone_free; do
+    if ! grep -qx "_$name" <<< "$exported"; then
+      echo "build-macos-preview: libokp_ffi.dylib does not export $name of rust/crates/okp-pairing," \
+        "which macos/Sources/OKPlayerShell/Verification/LoopbackPhone.swift needs" >&2
+      return 1
+    fi
+  done
   cp "$OKP_MPV_PREFIX"/lib/*.dylib "$frameworks/"
   install_name_tool -id @rpath/libokp_ffi.dylib "$frameworks/libokp_ffi.dylib"
   local binary

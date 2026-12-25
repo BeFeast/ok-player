@@ -1,0 +1,5 @@
+module COKPPairing [system] {
+    header "okp_pairing.h"
+    link "okp_ffi"
+    export *
+}

@@ -1067,13 +1067,14 @@ class ScopeTests(unittest.TestCase):
             "scripts/macos-signing-identity.sh", "scripts/tests/macos-signing-identity.Tests.sh",
             "scripts/mac-ci-bridge.py", "brand/palette.json",
             "rust/Cargo.lock", "rust/crates/okp-session/src/lib.rs", "rust/crates/okp-ffi/src/live.rs",
-            "rust/crates/okp-mpv/src/player.rs", "rust/crates/okp-core/src/branding.rs",
+            "rust/crates/okp-mpv/src/player.rs", "rust/crates/okp-core/src/branding.rs", "rust/crates/okp-pairing/src/lib.rs",
             ".github/workflows/macos-player-preview.yml", ".forgejo/workflows/macos-pr-check.yml",
             ".github/actions/verify-macos-part/action.yml", ".github/actions/claim-macos-part/action.yml",
             ".github/actions/store-macos-evidence/action.yml", "scripts/macos-unit-tests.sh",
             # Read by the verification, by the Swift and Rust tests and by okp-core's signed updates.
             "scripts/verify-jellyfin-hover.py", "scripts/verify-jellyfin-history.py",
             "scripts/tests/serve-fake-jellyfin.py", "rust/crates/okp-test-fixtures/src/lib.rs",
+            "rust/crates/okp-remote-check/src/phone.rs",
             "rust/packaging/linux/ok-player-archive-keyring.asc",
             "tests/OkPlayer.IntegrationTests/fixtures/subtest.srt",
         ]

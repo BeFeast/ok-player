@@ -1,6 +1,7 @@
 //! The C ABI as a shell uses it, with a phone on loopback.
 use super::*;
 use crate::{okp_jellyfin_free, okp_jellyfin_new, okp_string_free};
+use okp_remote_check::phone::{Failure, Phone};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -100,22 +101,24 @@ impl Player {
         unsafe { okp_remote_publish(self.remote, text(state).as_ptr()) }
     }
 
-    fn pair(&self) -> String {
-        let phone = json!({"client_id":"6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01","client_name":"Phone","method":"code"});
-        let (status, asked) = ask(self.port(), "/v1/pair", "", Some(&phone)).unwrap();
-        assert_eq!(status, 202);
+    fn phone(&self) -> Phone {
+        Phone::new((Ipv4Addr::LOCALHOST, self.port()).into())
+    }
+
+    fn pair(&self) -> Phone {
+        let mut phone = self.phone();
+        let asked = phone.pair("Phone").unwrap().json;
         let events = self.events();
         let shown = &events[0]["show_pairing"];
         assert_eq!(shown["client_name"], "Phone");
         assert_eq!(shown["pairing_id"], asked["pairing_id"]);
-        let answer = json!({"pairing_id":asked["pairing_id"],"code":shown["code"]});
-        let (status, reply) = ask(self.port(), "/v1/pair/confirm", "", Some(&answer)).unwrap();
-        assert_eq!(status, 200);
+        phone.login(shown["code"].as_str().unwrap()).unwrap();
+        phone.finish().unwrap();
         assert_eq!(
             self.events(),
             [json!({"hide_pairing":{"pairing_id":asked["pairing_id"]}})]
         );
-        reply["token"].as_str().unwrap().to_owned()
+        phone
     }
 }
 
@@ -127,44 +130,16 @@ fn create(directory: &std::path::Path) -> *mut OkpRemote {
     remote
 }
 
-/// Signs as a phone does once it has a token. `None` when the player closes the
+/// In the clear and without a signature. `None` when the player closes the
 /// connection without a word.
-fn ask(port: u16, path: &str, token: &str, body: Option<&Value>) -> Option<(u16, Value)> {
-    if token.is_empty() {
-        return send(port, path, "", body);
-    }
-    let (_, info) = send(port, "/v1/info", "", None)?;
-    let value = okp_core::remote::phone_authorization(
-        &info,
-        "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01",
-        token,
-        if body.is_some() { "POST" } else { "GET" },
-        path,
-        body.map(Value::to_string).unwrap_or_default().as_bytes(),
-    );
-    send(port, path, &format!("Authorization: {value}\r\n"), body)
-}
-
-fn send(port: u16, path: &str, auth: &str, body: Option<&Value>) -> Option<(u16, Value)> {
+fn info(port: u16) -> Option<Value> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).ok()?;
     stream.set_read_timeout(Some(WAIT)).unwrap();
-    let (method, kind) = match body {
-        Some(_) => ("POST", "Content-Type: application/json\r\n"),
-        None => ("GET", ""),
-    };
-    let body = body.map(Value::to_string).unwrap_or_default();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}{kind}Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(request.as_bytes());
+    let _ = stream.write_all(b"GET /v1/info HTTP/1.1\r\nHost: okplayer.local\r\n\r\n");
     let mut reply = String::new();
     let _ = stream.read_to_string(&mut reply);
-    let (head, body) = reply.split_once("\r\n\r\n")?;
-    Some((
-        head.split(' ').nth(1).unwrap().parse().unwrap(),
-        serde_json::from_str(body).unwrap(),
-    ))
+    let (_, body) = reply.split_once("\r\n\r\n")?;
+    Some(serde_json::from_str(body).unwrap())
 }
 
 #[test]
@@ -238,33 +213,23 @@ fn a_phone_pairs_reads_the_published_state_and_its_wishes_are_drained() {
     assert_eq!(status["service"]["type"], "_okplayer._tcp");
     assert_eq!(status["service"]["txt"][2], "platform=macos");
 
-    let token = player.pair();
-    let (_, info) = ask(player.port(), "/v1/info", &token, None).unwrap();
+    let mut phone = player.pair();
+    let info = phone.get("/v1/info").unwrap().json;
     assert_eq!(
         (&info["name"], &info["version"], &info["paired"]),
         (&json!("Study"), &json!("1.2.3"), &json!(true))
     );
     assert_eq!(info["addresses"][0]["host"], "192.168.7.9");
-    let (_, state) = ask(player.port(), "/v1/state", &token, None).unwrap();
+    let state = phone.get("/v1/state").unwrap().json;
     assert_eq!(
         (&state["status"], &state["item"]["title"], &state["volume"]),
         (&json!("paused"), &json!("Film"), &json!(70))
     );
 
     let seek = json!({"id":"a","action":"seek","value":30});
-    assert_eq!(
-        ask(player.port(), "/v1/command", &token, Some(&seek))
-            .unwrap()
-            .0,
-        200
-    );
+    assert_eq!(phone.post("/v1/command", &seek).unwrap().status, 200);
     let video = json!({"id":"b","item":"youtube.video.dQw4w9WgXcQ","start":"beginning"});
-    assert_eq!(
-        ask(player.port(), "/v1/play", &token, Some(&video))
-            .unwrap()
-            .0,
-        202
-    );
+    assert_eq!(phone.post("/v1/play", &video).unwrap().status, 202);
     let events = player.events();
     assert_eq!(
         events[0],
@@ -282,10 +247,7 @@ fn a_phone_pairs_reads_the_published_state_and_its_wishes_are_drained() {
     assert_eq!(phones[0]["name"], "Phone");
     let id = CString::new(phones[0]["id"].as_str().unwrap()).unwrap();
     assert!(unsafe { okp_remote_remove_phone(player.remote, id.as_ptr()) }.is_null());
-    assert_eq!(
-        ask(player.port(), "/v1/state", &token, None).unwrap().0,
-        401
-    );
+    assert_eq!(phone.get("/v1/state").unwrap().status, 401);
 }
 
 #[test]
@@ -298,7 +260,7 @@ fn a_shell_names_what_its_player_lacks() {
     let status = json_of(unsafe { okp_remote_status(remote) });
     let port = u16::try_from(status["port"].as_u64().unwrap()).unwrap();
     assert_eq!(status["service"]["txt"][2], "platform=tvos");
-    let (_, info) = ask(port, "/v1/info", "", None).unwrap();
+    let info = info(port).unwrap();
     assert_eq!(
         info["capabilities"],
         json!(["browse", "search", "play", "transport", "fullscreen"])
@@ -309,28 +271,30 @@ fn a_shell_names_what_its_player_lacks() {
 #[test]
 fn cancelling_on_the_player_ends_the_pairing() {
     let player = Player::started();
-    let phone = json!({"client_id":"6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01","client_name":"Phone"});
-    let (_, asked) = ask(player.port(), "/v1/pair", "", Some(&phone)).unwrap();
-    assert_eq!(player.events().len(), 1);
+    let mut phone = player.phone();
+    let asked = phone.pair("Phone").unwrap().json;
+    let events = player.events();
+    let code = events[0]["show_pairing"]["code"].as_str().unwrap();
     let id = CString::new(asked["pairing_id"].as_str().unwrap()).unwrap();
     unsafe { okp_remote_cancel_pairing(player.remote, id.as_ptr()) };
-    let answer = json!({"pairing_id":asked["pairing_id"],"code":"000000"});
-    let (status, _) = ask(player.port(), "/v1/pair/confirm", "", Some(&answer)).unwrap();
-    assert_eq!(status, 410);
+    let Err(Failure::Refused(answer)) = phone.login(code) else {
+        panic!("the code still works");
+    };
+    assert_eq!(answer.status, 410);
 }
 
 #[test]
 fn a_private_session_silences_the_server_at_once_and_a_restart_keeps_the_phones() {
     let player = Player::started();
-    let token = player.pair();
+    let mut phone = player.pair();
     unsafe { okp_remote_set_private(player.remote, true) };
-    assert_eq!(ask(player.port(), "/v1/info", "", None), None);
+    assert_eq!(info(player.port()), None);
+    assert!(phone.get("/v1/state").is_err());
     unsafe { okp_remote_set_private(player.remote, false) };
-    assert!(ask(player.port(), "/v1/info", "", None).is_some());
+    assert!(info(player.port()).is_some());
 
     // A code on the screen when the server stops: its event is void.
-    let phone = json!({"client_id":"6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c02","client_name":"Other"});
-    ask(player.port(), "/v1/pair", "", Some(&phone)).unwrap();
+    player.phone().pair("Other").unwrap();
     let port = player.port();
     unsafe { okp_remote_stop(player.remote) };
     assert!(player.drain().is_empty());
@@ -338,8 +302,9 @@ fn a_private_session_silences_the_server_at_once_and_a_restart_keeps_the_phones(
     assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
 
     assert!(unsafe { okp_remote_start(player.remote, ptr::null_mut(), 0) });
-    let (status, _) = ask(player.port(), "/v1/state", &token, None).unwrap();
-    assert_eq!(status, 200);
+    // On another port, with the certificate the phone knows.
+    phone.move_to((Ipv4Addr::LOCALHOST, player.port()).into());
+    assert_eq!(phone.get("/v1/state").unwrap().status, 200);
 }
 
 #[test]
@@ -360,25 +325,17 @@ fn a_second_player_with_the_same_settings_says_why_it_does_not_start() {
 #[test]
 fn the_library_client_is_shared_and_never_kept_alive() {
     let player = Player::started();
-    let token = player.pair();
+    let mut phone = player.pair();
     let client = okp_jellyfin_new();
-    let browse = || {
-        ask(
-            player.port(),
-            "/v1/browse?node=jellyfin.movies",
-            &token,
-            None,
-        )
-        .unwrap()
-    };
+    let mut browse = || phone.get("/v1/browse?node=jellyfin.movies").unwrap();
     unsafe {
         okp_remote_set_jellyfin(player.remote, client);
         assert_eq!(Arc::strong_count(&(*client).client), 1);
-        assert_eq!(browse().0, 503, "nobody is signed in");
+        assert_eq!(browse().status, 503, "nobody is signed in");
         let shared = Arc::downgrade(&(*client).client);
         okp_jellyfin_free(client);
         assert!(shared.upgrade().is_none());
-        assert_eq!(browse().1["error"]["code"], "unavailable");
+        assert_eq!(browse().code(), "unavailable");
         okp_remote_set_jellyfin(player.remote, ptr::null());
     }
 }
@@ -410,8 +367,7 @@ fn cookies_reach_the_server_only_outside_a_private_session() {
 fn a_late_wakeup_hears_of_waiting_events_and_a_removed_one_hears_nothing() {
     let player = Player::started();
     unsafe { okp_remote_set_wakeup(player.remote, None, ptr::null_mut()) };
-    let phone = json!({"client_id":"6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01","client_name":"Phone"});
-    ask(player.port(), "/v1/pair", "", Some(&phone)).unwrap();
+    player.phone().pair("Phone").unwrap();
     assert!(player.rings.try_recv().is_err());
     unsafe {
         okp_remote_set_wakeup(

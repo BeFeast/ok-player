@@ -7,7 +7,7 @@ final class SignerTests: XCTestCase {
     private let desk = RememberedPlayer(id: "p1", name: "Desk", addresses: [PlayerAddress(host: "10.0.0.2", port: 1)])
 
     private func link(_ transport: Transport) -> PlayerLink {
-        PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), tokens: MemoryTokens(["p1": "secret"]), transport: transport,
+        PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret"])), transport: transport,
                    sleep: { _ in try await Task.sleep(for: .milliseconds(10)) })
     }
 
@@ -21,8 +21,8 @@ final class SignerTests: XCTestCase {
         let start = ContinuousClock.now
         let early = try signer(now: 100, clock: { start })
         let late = try signer(now: 100, clock: { start + .seconds(3601) })
-        XCTAssertEqual(Signature(early.sign(HTTPRequest(target: "/")))?.at, 100)
-        XCTAssertEqual(Signature(late.sign(HTTPRequest(target: "/")))?.at ?? 0, 3700, accuracy: 1)
+        XCTAssertEqual(Signature(try early.sign(HTTPRequest(target: "/")))?.at, 100)
+        XCTAssertEqual(Signature(try late.sign(HTTPRequest(target: "/")))?.at ?? 0, 3700, accuracy: 1)
     }
 
     func testAStaleSignatureIsMadeAgainWithANewSession() async throws {
@@ -80,14 +80,14 @@ final class SignerTests: XCTestCase {
         XCTAssertTrue(told, "\(link.phase)")
         link.suspend()
 
-        let pairing = Pairing(name: "Desk", expected: nil, candidates: [endpoint], memory: PlayerMemory(defaults: freshDefaults()),
-                              tokens: MemoryTokens(["p1": "secret"]), transport: transport)
+        let pairing = Pairing(expected: nil, candidates: [endpoint], memory: PlayerMemory(defaults: freshDefaults()),
+                              secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret"])), transport: transport)
         await pairing.start(clientName: "Test phone")
-        XCTAssertEqual(pairing.phase, .failed(title: RemoteProblem.updateNeeded("Desk").title, detail: RemoteProblem.updateNeeded("Desk").detail))
+        XCTAssertEqual(pairing.phase, .failed(title: "Update needed", detail: "The player and this app have different versions of remote control. Update both."))
 
         // What Forget does.
         do {
-            try await PlayerClient.paired(with: desk, at: [endpoint], token: "secret", phone: "phone", transport: transport).unpair()
+            try await PlayerClient.paired(with: desk, at: [endpoint], credential: .token("secret"), phone: "phone", transport: transport).unpair()
             XCTFail("expected a failure")
         } catch { XCTAssertEqual(error as? RemoteProblem, .updateNeeded("Desk")) }
         XCTAssertTrue(transport.requests.allSatisfy { $0.request.target == "/v1/info" && $0.request.authorization == nil })
@@ -102,11 +102,11 @@ final class SignerTests: XCTestCase {
         let connected = await eventually { link.phase == .connected }
         XCTAssertTrue(connected)
         link.suspend()
-        let pairing = Pairing(name: "Desk", expected: nil, candidates: [endpoint], memory: PlayerMemory(defaults: freshDefaults()),
-                              tokens: MemoryTokens(["p1": "secret"]), transport: transport)
+        let pairing = Pairing(expected: nil, candidates: [endpoint], memory: PlayerMemory(defaults: freshDefaults()),
+                              secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret"])), transport: transport)
         await pairing.start(clientName: "Test phone")
         guard case .done = pairing.phase else { return XCTFail("\(pairing.phase)") }
-        try await PlayerClient.paired(with: desk, at: [endpoint], token: "secret", phone: "phone", transport: transport).unpair()
+        try await PlayerClient.paired(with: desk, at: [endpoint], credential: .token("secret"), phone: "phone", transport: transport).unpair()
         for (request, _) in transport.requests {
             XCTAssertFalse(String(decoding: try request.encoded(), as: UTF8.self).contains("secret"))
             XCTAssertTrue(request.authorization == nil ? request.target == "/v1/info" : isSigned(request), request.target)
@@ -117,11 +117,5 @@ final class SignerTests: XCTestCase {
         for (id, now) in [("a.b", 1), (#"a\r\nX: y"#, 1), ("", 1), (String(repeating: "a", count: 65), 1), ("a", -1), ("a", Int.max)] {
             XCTAssertThrowsError(try JSONDecoder().decode(PlayerInfo.self, from: Data(infoJSON(paired: true, session: id, now: now).utf8)), id)
         }
-    }
-
-    func testAPausedPairingSaysHowLong() {
-        XCTAssertEqual([1, 45, 60, 61, 3600].map(Pairing.wait),
-                       ["Try again in 1 second.", "Try again in 45 seconds.", "Try again in 1 minute.", "Try again in 2 minutes.", "Try again in 60 minutes."])
-        XCTAssertEqual([nil, 0, -5].map(Pairing.wait), Array(repeating: "Try again later.", count: 3))
     }
 }

@@ -18,6 +18,7 @@ mod server;
 mod signed;
 #[cfg(test)]
 mod tests;
+mod tls;
 
 pub use net::{AddressKind, address_kind};
 pub use profile::{PairedPhone, ProfileError, RemoteProfile};
@@ -32,7 +33,11 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// What a phone gets without TLS, and what the advertisement says: a phone that
+/// knows only version 1 looks for it there.
 pub const PROTOCOL_VERSION: u32 = 1;
+/// What a phone gets over TLS on the same port.
+pub const SECURE_PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_PORT: u16 = 44650;
 /// The DNS-SD service type a shell advertises through its system's responder.
 pub const SERVICE_TYPE: &str = "_okplayer._tcp";
@@ -208,14 +213,25 @@ pub enum PlayMedia {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingPrompt {
     pub pairing_id: String,
     pub client_name: String,
-    /// Six digits.
+    /// Six letters, which a shell only shows.
     pub code: String,
     /// Seconds.
     pub expires_in: u64,
+}
+
+/// Without the code, so that a shell which logs its events does not log it.
+impl std::fmt::Debug for PairingPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingPrompt")
+            .field("pairing_id", &self.pairing_id)
+            .field("client_name", &self.client_name)
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

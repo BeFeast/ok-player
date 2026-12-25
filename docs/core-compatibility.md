@@ -519,7 +519,8 @@ cover the Windows reader/writer and legacy-settings upgrade.
 - **`remote_control` is read by Linux so far.** `enabled` (absent means off) and `name` (absent
   means the computer's own name) belong to the server for paired phones
   (`docs/remote-protocol.md`). Paired phones are not settings: they live beside the document in
-  `remote/phones.json`, which only its owner can read.
+  `remote/phones.json`, with the player's certificate and its key in `remote/identity.json`, and only
+  their owner can read them.
 
 ### Video adjustment parity ledger
 

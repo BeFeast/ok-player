@@ -1,16 +1,13 @@
 //! One bounded HTTP/1.1 request per connection. Written by hand because the
 //! contract allows so little: no chunked bodies, no keep-alive, no upgrades.
+use super::tls::Channel;
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
-use std::time::{Duration, Instant};
+use std::net::TcpStream;
 
 /// Head and body together.
 pub(super) const MAX_REQUEST: usize = 64 * 1024;
 const MAX_HEADERS: usize = 100;
-/// A slow or silent client gives its place back after this long.
-const READ_DEADLINE: Duration = Duration::from_secs(8);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug)]
 pub(super) struct ApiError {
@@ -55,10 +52,14 @@ impl ApiError {
 
 pub(super) enum Reply {
     Json(u16, Value),
+    /// The same, already written: its exact bytes count for something.
+    Written(u16, Vec<u8>),
     Jpeg(Vec<u8>),
 }
 
 pub(super) struct Request {
+    /// It came over TLS, so the rules of version 2 apply.
+    pub(super) secure: bool,
     pub(super) method: String,
     /// As it was sent, for the signature.
     pub(super) target: String,
@@ -98,8 +99,8 @@ impl From<ApiError> for ReadError {
     }
 }
 
-pub(super) fn read(stream: &mut TcpStream) -> Result<Request, ReadError> {
-    let deadline = Instant::now() + READ_DEADLINE;
+/// The channel ends every read at its own deadline.
+pub(super) fn read(channel: &mut Channel) -> Result<Request, ReadError> {
     let mut data = Vec::with_capacity(2048);
     let head_end = loop {
         if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -108,7 +109,7 @@ pub(super) fn read(stream: &mut TcpStream) -> Result<Request, ReadError> {
         if data.len() >= MAX_REQUEST {
             return Err(too_large().into());
         }
-        fill(stream, &mut data, deadline)?;
+        fill(channel, &mut data)?;
     };
     let (mut request, length) = parse_head(&data[..head_end])?;
     let total = (head_end + 4)
@@ -116,20 +117,17 @@ pub(super) fn read(stream: &mut TcpStream) -> Result<Request, ReadError> {
         .filter(|total| *total <= MAX_REQUEST)
         .ok_or_else(too_large)?;
     while data.len() < total {
-        fill(stream, &mut data, deadline)?;
+        fill(channel, &mut data)?;
     }
+    request.secure = channel.secure();
     request.body = data[head_end + 4..total].to_vec();
     Ok(request)
 }
 
-fn fill(stream: &mut TcpStream, data: &mut Vec<u8>, deadline: Instant) -> Result<(), ReadError> {
+fn fill(channel: &mut Channel, data: &mut Vec<u8>) -> Result<(), ReadError> {
     let mut chunk = [0; 8192];
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return Err(ReadError::Gone);
-        }
-        match stream.read(&mut chunk) {
+        match channel.read(&mut chunk) {
             Ok(0) => return Err(ReadError::Gone),
             Ok(count) => {
                 data.extend_from_slice(&chunk[..count]);
@@ -218,6 +216,7 @@ fn parse_head(head: &[u8]) -> Result<(Request, usize), ApiError> {
         .ok_or_else(bad)?;
     Ok((
         Request {
+            secure: false,
             method: method.to_owned(),
             target: target.to_owned(),
             path: path.to_owned(),
@@ -246,41 +245,29 @@ fn decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub(super) fn write(stream: &mut TcpStream, reply: &Result<Reply, ApiError>) {
-    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    if stream.write_all(&render(reply)).is_err() {
-        return;
-    }
-    // Closing with unread input resets the connection and can destroy the
-    // reply on its way. Take what is left, within bounds.
-    let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let end = Instant::now() + Duration::from_secs(1);
-    let mut sink = [0; 8192];
-    while Instant::now() < end && matches!(stream.read(&mut sink), Ok(count) if count > 0) {}
-}
-
-/// A short refusal that fits the empty send buffer of a new connection.
+/// A short refusal that fits the empty send buffer of a new connection. It is
+/// never encrypted: the thread that accepts everyone else cannot wait for a
+/// handshake. To a phone that expects TLS it is a player that does not answer.
 pub(super) fn write_and_leave(stream: &mut TcpStream, error: &ApiError) {
     let _ = stream.set_nonblocking(true);
     let _ = stream.write(&error.render());
 }
 
-fn render(reply: &Result<Reply, ApiError>) -> Vec<u8> {
+pub(super) fn render(reply: &Result<Reply, ApiError>) -> Vec<u8> {
     match reply {
         Ok(Reply::Json(status, value)) => json_message(*status, value),
+        Ok(Reply::Written(status, json)) => json_bytes(*status, json),
         Ok(Reply::Jpeg(bytes)) => message(200, "image/jpeg", "private, max-age=3600", bytes),
         Err(error) => error.render(),
     }
 }
 
 fn json_message(status: u16, value: &Value) -> Vec<u8> {
-    message(
-        status,
-        "application/json; charset=utf-8",
-        "no-store",
-        value.to_string().as_bytes(),
-    )
+    json_bytes(status, value.to_string().as_bytes())
+}
+
+fn json_bytes(status: u16, json: &[u8]) -> Vec<u8> {
+    message(status, "application/json; charset=utf-8", "no-store", json)
 }
 
 fn message(status: u16, kind: &str, cache: &str, body: &[u8]) -> Vec<u8> {
