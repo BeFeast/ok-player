@@ -1418,6 +1418,32 @@ fn a_film_of_a_refused_library_is_asked_for_when_only_the_window_lists_it() {
     calls.join().unwrap();
 }
 
+/// Two libraries list the film, and one of them is refused.
+#[test]
+fn a_film_chosen_on_the_phone_stays_with_the_library_that_is_open() {
+    let film = |library: u128| page(vec![row(library, 11, "Film", "Movie")], 1);
+    let (client, calls) = library(
+        &[],
+        vec![root(1, "Movies", "movies"), root(4, "Lectures", "movies")],
+        vec![film(1), film(4), denied(), denied()],
+    );
+    let (player, token) = Player::with_library(&client);
+    let lectures = format!("/v1/browse?node=jellyfin.movies.{}", hex(4));
+    for list in ["/v1/browse?node=jellyfin.movies", &lectures] {
+        assert_eq!(player.get(list, &token).status, 200);
+    }
+    assert_eq!(player.taps(&token, 11), 202);
+    let row = || {
+        let row = json!({"action":"row","id":hex(11)});
+        window(&mut client.lock().unwrap(), row)
+    };
+    opens(&client, 1, 1);
+    assert!(row()["error"].is_null(), "the other library lists it");
+    opens(&client, 4, 4);
+    assert!(row()["error"].is_string());
+    calls.join().unwrap();
+}
+
 /// Nobody knows where the queued film is from, and a phone has chosen many others since.
 #[test]
 fn a_refusal_leaves_a_queued_film_that_is_not_from_there() {

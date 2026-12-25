@@ -306,9 +306,6 @@ impl Jellyfin {
     }
 
     fn remember(&mut self, fresh: Vec<(Value, Option<(Uuid, Uuid)>)>) -> Result<(), Failure> {
-        for id in fresh.iter().filter_map(|(row, _)| row["id"].as_str()) {
-            self.remote.doubted.remove(id);
-        }
         let fresh = fresh
             .into_iter()
             .map(|(row, folder)| (row, Source::listed(folder)));
