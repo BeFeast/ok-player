@@ -317,6 +317,8 @@ impl Phone {
     fn dial(&self) -> Result<Timed, Failure> {
         let stream =
             TcpStream::connect_timeout(&self.address, LIMIT).map_err(Failure::Unreachable)?;
+        // Or the request waits until the player has confirmed the end of the handshake.
+        let _ = stream.set_nodelay(true);
         Ok(Timed::new(stream, LIMIT))
     }
 

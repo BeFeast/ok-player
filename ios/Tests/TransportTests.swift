@@ -182,6 +182,13 @@ final class TransportTests: XCTestCase {
         }
     }
 
+    func testARequestDoesNotWaitForTheEndOfTheHandshakeToBeConfirmed() throws {
+        for tls in [NWProtocolTLS.Options(), nil] {
+            let options = NetworkTransport.parameters(tls: tls).defaultProtocolStack.transportProtocol
+            XCTAssertTrue(try XCTUnwrap(options as? NWProtocolTCP.Options).noDelay)
+        }
+    }
+
     func testWithoutACheckThereIsNoFingerprint() throws {
         let known = try XCTUnwrap(Fingerprint(certificate: Data([1])))
         XCTAssertNil(CertificateCheck(.first).fingerprint)

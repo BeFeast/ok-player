@@ -143,6 +143,15 @@ public struct NetworkTransport: Transport {
         }, DispatchQueue(label: "okplayer.remote.certificate"))
         return tls
     }
+
+    static func parameters(tls: NWProtocolTLS.Options?) -> NWParameters {
+        let parameters = tls.map { NWParameters(tls: $0) } ?? .tcp
+        // The player listens on IPv4 only.
+        (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
+        // Or the request waits about 40 ms, until the player has confirmed the end of the handshake.
+        (parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.noDelay = true
+        return parameters
+    }
 }
 
 /// One request on one connection. All state lives on `queue`.
@@ -164,10 +173,7 @@ private final class Exchange: @unchecked Sendable {
         self.bytes = bytes
         self.timeout = timeout
         parser = ResponseParser(bodyLimit: bodyLimit)
-        let parameters = tls.map { NWParameters(tls: $0.options) } ?? .tcp
-        // The player listens on IPv4 only.
-        (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
-        connection = NWConnection(to: endpoint.network, using: parameters)
+        connection = NWConnection(to: endpoint.network, using: NetworkTransport.parameters(tls: tls?.options))
     }
 
     func run() async throws -> HTTPReply {
