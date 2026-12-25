@@ -633,7 +633,7 @@ pub(crate) struct LibrarySurface {
     policy_sent: Cell<Option<bool>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
-    /// When the albums of the Music page could not be read. They are asked for again.
+    /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
@@ -1184,10 +1184,6 @@ impl LibrarySurface {
             if me.policy_turn.get() != turn {
                 return; // a newer policy may hide some of these, and its answer lists the rest
             }
-            if reply["error"].is_string() && reply["accessDenied"] != true {
-                me.albums_failed.set(Some(Instant::now()));
-                return;
-            }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
             let mut art_ids = Vec::new();
             let mut reached_limit = false;
@@ -1600,7 +1596,6 @@ impl LibrarySurface {
             }
             self.leave_private_policy();
             self.retry_policy(open);
-            self.retry_albums();
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);

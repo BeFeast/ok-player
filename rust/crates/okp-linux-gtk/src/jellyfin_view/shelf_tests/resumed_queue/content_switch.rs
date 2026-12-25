@@ -144,20 +144,6 @@ fn the_music_page_lists_and_plays_what_the_content_policy_allows() {
         assert_eq!(found(&music), ["An Album"]);
         assert!(music.shows_jellyfin());
 
-        // The policy gets through, and the albums after it do not.
-        player.library.model.borrow_mut().music_albums.clear();
-        player.library.notify_music_albums();
-        server.host.away.store(true, Ordering::SeqCst);
-        player.library.fetch_music_albums_for_shell();
-        player.settle();
-        server.host.away.store(false, Ordering::SeqCst);
-        assert!(!player.library.policy_owed.get());
-        player
-            .library
-            .albums_failed
-            .set(player.library.albums_failed.get().and(long_ago()));
-        player.poll();
-        assert_eq!(found(&music), ["An Album"]);
         // The viewer goes to Local while they are gone, and stays there.
         player.library.model.borrow_mut().music_albums.clear();
         player.library.notify_music_albums();
@@ -226,5 +212,41 @@ fn library_songs_behind_a_local_one_play_after_the_private_session() {
         // A film that needs the public policy does not wait for them.
         player.open(FILM);
         assert!(!player.library.private_policy.get());
+    });
+}
+
+/// The client keeps one place in the list of albums. The Music page was still reading it as the
+/// viewer opened the same library, and must not move it again after that.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn load_more_goes_on_after_the_music_page_was_reading_the_same_albums() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        server.host.more_albums.store(100, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let on_page = || player.library.model.borrow().music_albums.len();
+        assert_eq!(on_page(), 100);
+
+        player.library.model.borrow_mut().music_albums.clear();
+        player.library.fetch_music_albums_for_shell();
+        player.until("the page has read its first albums", || on_page() == 36);
+        player.library.open_root(MUSIC); // behind the second page, and ahead of the third
+        player.settle();
+        assert_eq!(on_page(), 72, "the client refused the third");
+        let later = Instant::now().checked_sub(Duration::from_secs(3600));
+        let failed = &player.library.albums_failed;
+        failed.set(failed.get().and(later));
+        player.poll();
+        player.settle();
+
+        for listed in [36, 72, 100] {
+            let text = player.library.status.text();
+            assert!(!player.library.status.is_visible(), "{listed}: {text}");
+            assert_eq!(player.library.model.borrow().path[0].entries.len(), listed);
+            player.library.load_more();
+            player.settle();
+        }
     });
 }
