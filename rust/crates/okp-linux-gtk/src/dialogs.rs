@@ -1,15 +1,19 @@
 use super::*;
 
+pub(crate) fn file_dialog(title: &str) -> gtk::FileDialog {
+    gtk::FileDialog::builder()
+        .title(title)
+        .accept_label("Open")
+        .modal(true)
+        .build()
+}
+
 pub(crate) fn open_media_dialog(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Open media")
-        .accept_label("Open")
-        .modal(true)
-        .build();
+    let dialog = file_dialog("Open media");
     let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
     let media_filter = media_file_filter();
     for filter in [
@@ -46,11 +50,7 @@ pub(crate) fn open_folder_dialog(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Open folder")
-        .accept_label("Open")
-        .modal(true)
-        .build();
+    let dialog = file_dialog("Open folder");
 
     dialog.select_multiple_folders(
         Some(parent),
@@ -250,7 +250,17 @@ pub(crate) fn open_go_to_time_dialog(
         status_toast.show("Open media first");
         return;
     };
+    show_go_to_time_dialog(parent, state, status_toast, position, duration);
+}
 
+#[allow(deprecated)]
+pub(crate) fn show_go_to_time_dialog(
+    parent: &gtk::ApplicationWindow,
+    state: Rc<RefCell<PlayerState>>,
+    status_toast: Rc<StatusToast>,
+    position: f64,
+    duration: f64,
+) {
     let dialog = gtk::Dialog::builder()
         .title("Go to Time")
         .transient_for(parent)
