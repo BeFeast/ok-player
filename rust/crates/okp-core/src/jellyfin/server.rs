@@ -82,7 +82,7 @@ impl Failure {
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
-            Self::NotKept => "Your place in this film is not kept from here on.",
+            Self::NotKept => super::NOT_KEPT,
             Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {

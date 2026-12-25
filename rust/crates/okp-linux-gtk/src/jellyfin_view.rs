@@ -631,6 +631,8 @@ pub(crate) struct LibrarySurface {
     policy_owed: Cell<bool>,
     /// It was sent, and its answer is on its way. Whether it is that of a private session.
     policy_sent: Cell<Option<bool>>,
+    /// How many films and albums were asked for to play and not answered yet.
+    plays_asked: Cell<u32>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
@@ -895,6 +897,7 @@ impl LibrarySurface {
             private_policy: Cell::new(false),
             policy_owed: Cell::new(false),
             policy_sent: Cell::new(None),
+            plays_asked: Cell::new(0),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
@@ -1595,7 +1598,7 @@ impl LibrarySurface {
                 okp_core::jellyfin::film_in_public(open);
             }
             self.leave_private_policy();
-            self.retry_policy();
+            self.retry_policy(open);
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);
@@ -1826,6 +1829,7 @@ impl LibrarySurface {
                 .set(crate::jellyfin_viewing::keeps_places(&reply, private));
             me.viewing.go_on();
             crate::queue_resume::wait_again(&me.state, false);
+            crate::music_lane::drop_withdrawn_album(&mut me.state.borrow_mut());
             if reply["error"].is_string() || reply["expired"] == true {
                 me.restored.set(false);
                 me.unusable_client.set(me.model.borrow().user.is_none());
@@ -1920,6 +1924,7 @@ impl LibrarySurface {
         self.viewing.stop(false);
         self.viewing_writable.set(false);
         self.policy_sent.set(None);
+        self.plays_asked.set(0);
         self.returning.take();
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
@@ -3144,13 +3149,18 @@ impl LibrarySurface {
         // Started over here, a film stays in the edition its place was kept in.
         } else if (phone.is_none() || matches!(start, VideoStart::Resume(_)))
             && !self.state.borrow().private_session
-            && let Some(edition) = self.model.borrow().shelves.edition(&id)
         {
-            request["edition"] = edition.into();
+            if let Some(edition) = self.model.borrow().shelves.edition(&id) {
+                request["edition"] = edition.into();
+            } // or the core knows it
+        } else {
+            request["edition"] = "".into();
         }
         self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
+        self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(request, move |me, reply| {
+            me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
             if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
                 return;
             }
@@ -3231,6 +3241,11 @@ impl LibrarySurface {
             chosen: self.state.borrow().chosen_open_serial,
         });
         self.show_toast("Opening…");
+        // Not when it would end the song that plays over a film of the private session. The place in
+        // any other film is kept only when it opens under the public policy.
+        if okp_core::jellyfin::keeps_place(&film.stream) || self.takes_a_policy() {
+            self.send_due_policy();
+        }
         // The client plays only what it has listed since the sign-in. A film it no longer
         // lists is in the history, where its place was kept when the song parked it.
         self.send(json!({"action":"row","id":film.id}), move |me, reply| {
@@ -3254,11 +3269,13 @@ impl LibrarySurface {
     }
 
     fn reopen_film(&self, film: PlayingVideo) {
-        let mut request = json!({"action":"play","id":film.id});
+        let mut request = json!({"action":"play","id":film.id,"lookup":true});
         if let Some(version) = &film.version {
             request["version"] = Value::String(version.clone());
         }
+        self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(request, move |me, reply| {
+            me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
             if !me.still_returns(&film.stream) {
                 return;
             }
@@ -3429,9 +3446,11 @@ impl LibrarySurface {
         if !append {
             self.returning.take();
         }
+        self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
+                me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
                 let urls: Vec<_> = reply["streams"]
                     .as_array()
                     .into_iter()
