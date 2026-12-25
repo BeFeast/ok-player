@@ -244,15 +244,6 @@ public sealed partial class JellyfinService
         Dispose();
     }
 
-    /// <summary>The process is about to end without <see cref="Shutdown"/>, as when an update restarts the app: save the last
-    /// place and wait for it.</summary>
-    /// <returns>False when that took longer than <paramref name="limit"/>.</returns>
-    public bool SaveNow(TimeSpan limit)
-    {
-        StopWatching();
-        return Saved(limit);
-    }
-
     private void Keep(Task saving) => _saving = [.. _saving.Where(earlier => !earlier.IsCompleted), saving];
 
     /// <summary>Wait for the last place, which <see cref="StopWatching"/> sends on its way, for a consent that was taken back

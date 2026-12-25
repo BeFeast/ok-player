@@ -112,8 +112,9 @@ public sealed class UpdateService
     /// fire OFF the UI thread — marshal before touching XAML.</summary>
     public event Action? Changed;
 
-    /// <summary>The process is about to be replaced, without the window closing first: stop what would leave something
-    /// behind. Raised on the UI thread, and the restart waits for the handlers.</summary>
+    /// <summary>The process is replaced now, without the window closing first: save what the next start needs, and stop what
+    /// would leave something behind. The updater waits already, so there is no way back. Raised on the UI thread, and the
+    /// restart waits for the handlers; the updater gives up after a minute.</summary>
     public event Action? Restarting;
 
     /// <summary>Ask the update feed for a newer release and, if found, download it in the background.
@@ -207,14 +208,14 @@ public sealed class UpdateService
         if (!Transition(life => life.StartApply()))
             return; // nothing to apply from this state
         string target = staged.Version?.ToString() ?? string.Empty;
-        // Written before the apply, because a successful ApplyUpdatesAndRestart never returns: the
+        // Written before the apply, because this process ends with it: the
         // next process reads it to settle whether the restart actually landed on the new build.
         PendingRestartMarker.Write(target);
-        try { Restarting?.Invoke(); }
-        catch (Exception ex) { Log.Warn("UpdateService.Restarting: " + ex.Message); } // no reason to stay
         try
         {
-            _mgr.ApplyUpdatesAndRestart(staged);
+            // It waits until this process is gone. When it does not start, nothing was closed or saved for the end yet, and
+            // the player goes on as it was.
+            _mgr.WaitExitThenApplyUpdates(staged, silent: false, restart: true);
         }
         catch (Exception ex)
         {
@@ -223,7 +224,11 @@ public sealed class UpdateService
             PendingRestartMarker.Clear();
             Log.Error("UpdateService.ApplyAndRestart: " + ex.Message);
             Transition(life => life.ApplyFailed(ex.Message));
+            return;
         }
+        try { Restarting?.Invoke(); }
+        catch (Exception ex) { Log.Warn("UpdateService.Restarting: " + ex.Message); } // no reason to stay
+        Environment.Exit(0);
     }
 
     /// <summary>Run a transition under the lock and announce it. Returns whether the state moved —

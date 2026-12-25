@@ -1057,7 +1057,8 @@ public sealed class JellyfinViewingTests : IDisposable
             Thread.Sleep(200);
             return """{"saved":true}""";
         };
-        Assert.True(Service.SaveNow(Soon));
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
         Assert.Equal(new(Film.Stream, 640, false, true, false), Observed[^1]);
         Assert.Equal(0, Core.Closed);
     }

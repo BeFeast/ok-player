@@ -222,7 +222,7 @@ public sealed partial class PlayerView : UserControl
         ApplyCaptionPalette(false); // start on the light welcome shell
         WireLyrics();
         WireKaraoke();
-        App.Updates.Restarting += SaveJellyfinBeforeRestart;
+        App.Updates.Restarting += SaveBeforeRestart;
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
         _history.Cleared += ForgetRemovedPlace;
@@ -275,6 +275,7 @@ public sealed partial class PlayerView : UserControl
         _history.Removed -= OnHistoryRemoved;
         App.Settings.Changed -= OnSettingsChanged;
         App.Updates.Changed -= OnUpdateStateChanged;
+        App.Updates.Restarting -= SaveBeforeRestart;
         Vm.PropertyChanged -= OnVmPropertyChanged;
         Vm.ToastRequested -= ShowToast;
         Vm.EndReached -= OnEndReached;
@@ -313,6 +314,21 @@ public sealed partial class PlayerView : UserControl
         Log.Step("player shutdown: done");
     }
 
+    /// <summary>An update replaces the process, and <see cref="Shutdown"/> does not come. What that saves is saved here: the
+    /// place, Up Next, and what was told to a server.</summary>
+    private void SaveBeforeRestart()
+    {
+        if (_viewUnloaded)
+            return;
+        Log.Step("restart for an update: saving progress");
+        try { SaveProgress(); }
+        catch (Exception ex) { Log.Exception("restart for an update: save progress", ex); }
+        _youTubeWatch.Finish(YouTubeWatchLimit);
+        SaveQueueForNextStart();
+        _jellyfin?.StopWatching();
+        SaveWithoutTheEngine();
+    }
+
     /// <summary>How long the video engine may take to end. It needs a fraction of a second. When it is stuck it waits up to
     /// 5 s for its event thread and up to 5 s more for the calls that have begun, which can be longer than this. Everything is
     /// saved then all the same, and the viewer waits less.</summary>
@@ -321,7 +337,7 @@ public sealed partial class PlayerView : UserControl
     /// <summary>The same for the engines of the small pictures; <see cref="OkPlayer.Core.PosterQueue"/> takes up to 3 s.</summary>
     private static readonly TimeSpan ThumbnailCloseLimit = TimeSpan.FromSeconds(4);
 
-    /// <summary>The UI thread is stuck in the engine, and the process ends after this. The place, History, the settings and the
+    /// <summary>The UI thread is stuck in the engine, or an update replaces the process, which ends after this. The place, History, the settings and the
     /// YouTube sign-in are saved by then. What follows the engine in <see cref="Shutdown"/> and matters after the process is
     /// done here, on other threads.</summary>
     private void SaveWithoutTheEngine() => OkPlayer.Core.ClosingWork.Finish(TimeSpan.FromSeconds(7), Log.Warn,

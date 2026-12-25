@@ -265,12 +265,8 @@ public sealed partial class PlayerView
         }
     }
 
-    /// <summary>An update ends the process, and <see cref="Shutdown"/> does not come.</summary>
-    private void SaveJellyfinBeforeRestart() => _jellyfin?.SaveNow(JellyfinCloseLimit);
-
     private void CloseJellyfin()
     {
-        App.Updates.Restarting -= SaveJellyfinBeforeRestart;
         CloseJellyfinShelf();
         _jellyfinWindow?.Close();
         _jellyfin?.Shutdown(JellyfinCloseLimit);
