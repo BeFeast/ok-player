@@ -399,6 +399,8 @@ fn the_videos_of_a_private_queue_are_looked_up_without_the_sign_in_after_the_ses
             assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
         }
         set_private_session(&mut state.borrow_mut(), false);
+        // At once: the video that plays may have to be looked up again.
+        assert!(state.borrow().url_resolver.is_private());
         settle_playlist(&state);
         settle(&state);
         // The session is off, so the card does not ask to turn it off, and a retry stays private.
