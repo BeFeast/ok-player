@@ -106,10 +106,11 @@ pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
             mpv.is_some_and(|mpv| mpv.observed_playback_state().paused)
         };
         let plays_on = follows.as_ref().is_some_and(|next| next.plays_on);
+        let row = follows.as_ref().map(|next| next.open.item().clone());
         // Nobody chose the next one, so a film that was asked for still opens.
         if follows.is_some_and(|next| crate::playlist_ops::play_planned(state, next.open)) {
             set_paused(state, paused || !plays_on);
-        } else {
+        } else if row.is_none_or(|row| !crate::queue_resume::video_failed(&state.borrow(), &row)) {
             if let Some(mpv) = state.borrow().mpv.as_ref() {
                 let _ = mpv.stop();
             }

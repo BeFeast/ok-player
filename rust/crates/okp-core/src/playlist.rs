@@ -821,8 +821,13 @@ impl Playlist {
         &mut self,
         unavailable: impl Fn(&PlaylistItem) -> bool,
     ) -> usize {
+        let keep = self.items.iter().map(|item| !unavailable(item)).collect();
+        self.keep_rows(keep)
+    }
+
+    /// Leave the rows that `keep` says. Returns how many went.
+    fn keep_rows(&mut self, keep: Vec<bool>) -> usize {
         let before = self.items.len();
-        let keep: Vec<_> = self.items.iter().map(|item| !unavailable(item)).collect();
         let mut place = 0;
         let places: Vec<_> = keep
             .iter()
@@ -852,22 +857,21 @@ impl Playlist {
         gone: impl Fn(&PlaylistItem) -> bool,
         playable: impl Fn(&PlaylistItem) -> bool,
     ) -> Option<Follower> {
-        let at = self.current_index.filter(|&at| gone(&self.items[at]));
+        // Once for each row: the answer can change meanwhile.
+        let keep: Vec<_> = self.items.iter().map(|item| !gone(item)).collect();
+        let at = self.current_index.filter(|&at| !keep[at]);
         let at = at.and_then(|at| self.order.iter().position(|&index| index == at));
         let next = at.and_then(|at| {
             let after = self.order[at..].iter().map(|&index| (index, false));
             let before = self.order[..at].iter().map(|&index| (index, true));
             let mut rows = after.chain(before);
-            rows.find(|&(index, _)| !gone(&self.items[index]) && playable(&self.items[index]))
+            rows.find(|&(index, _)| keep[index] && playable(&self.items[index]))
         });
-        let next = next.map(|(index, wraps)| {
-            let before = self.items[..index].iter().filter(|item| !gone(item));
-            Follower {
-                index: before.count(),
-                wraps,
-            }
+        let next = next.map(|(index, wraps)| Follower {
+            index: keep[..index].iter().filter(|&&stays| stays).count(),
+            wraps,
         });
-        self.remove_unavailable_matching(gone);
+        self.keep_rows(keep);
         if let Some(next) = next {
             self.current_index = Some(next.index);
         }
@@ -2169,6 +2173,22 @@ mod tests {
             assert_eq!(list.current(), after.or(rest.first()));
             assert_eq!(list.current_index(), Some(follower.index));
         }
+    }
+
+    /// Another refusal ends more songs while this one is carried out.
+    #[test]
+    fn a_row_is_asked_about_once_as_the_others_are_withdrawn() {
+        let rows = ["/media/1.flac", "/media/2.flac", "/media/3.flac"].map(local);
+        let mut list = Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let gone = |row: &PlaylistItem| {
+            let again = asked.borrow().contains(row);
+            asked.borrow_mut().push(row.clone());
+            *row == rows[0] || again
+        };
+        let follower = list.withdraw_matching(gone, |_| true);
+        assert_eq!(follower.map(|next| next.index), Some(0));
+        assert_eq!((list.items(), list.current()), (&rows[1..], Some(&rows[1])));
     }
 
     #[test]

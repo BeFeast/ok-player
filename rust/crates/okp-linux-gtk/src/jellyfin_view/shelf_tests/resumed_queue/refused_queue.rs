@@ -140,19 +140,26 @@ fn a_refused_song_leaves_the_others_in_up_next_and_the_next_one_follows() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_refusal_draws_no_new_shuffled_order() {
     on_gtk_thread(|| {
-        // Whatever comes after the refused song in the drawn order comes after it now.
-        for seed in 1..=6 {
-            let queue = Queue::of([REFUSED, SECOND, THIRD]);
-            let expected = {
-                let mut state = queue.player.state.borrow_mut();
-                state.playlist.reshuffle(true, seed);
-                let next = state.playlist.list().peek_next().cloned().unwrap();
-                Queue::titles(&[next]).remove(0)
-            };
-            queue.refuse();
-            assert_eq!(queue.current(), Some(expected), "{seed}");
-            queue.is_in_front(true);
-        }
+        let queue = Queue::of([REFUSED, SECOND, THIRD]);
+        let state = &queue.player.state;
+        assert!(crate::music_lane::jump_music(state, 1));
+        assert_eq!(queue.current().as_deref(), Some(SECOND));
+        // An order in which the refused song is the second of three.
+        let drawn = (1..100).any(|seed| {
+            let mut state = state.borrow_mut();
+            state.playlist.reshuffle(true, seed);
+            let next = state.playlist.list().peek_next().cloned().unwrap();
+            Queue::titles(&[next]) == [REFUSED]
+        });
+        assert!(drawn);
+        assert!(crate::playlist_ops::advance_playlist_on_eof(state));
+        assert_eq!(queue.current().as_deref(), Some(REFUSED));
+        queue.player.is_on_screen(&queue.player.stream());
+        queue.refuse();
+        assert_eq!(queue.current().as_deref(), Some(THIRD));
+        queue.is_in_front(true);
+        let state = state.borrow();
+        assert_eq!(state.playlist.list().peek_next(), None, "it was heard");
     });
 }
 
@@ -255,7 +262,7 @@ fn the_notice_of_a_refusal_goes_with_the_next_click() {
         let folder = tempfile::tempdir().unwrap();
         let player = Player::plain_start(folder.path());
         player.sign_in(&server);
-        for by in ["a folder", "back", "a film"] {
+        for by in ["a folder", "a film"] {
             player.library.open_root(MUSIC);
             player.settle();
             let entry = |id: &str| json!({"id":id,"title":"An album","folder":true});
@@ -265,7 +272,6 @@ fn the_notice_of_a_refusal_goes_with_the_next_click() {
             assert!(player.library.notice.is_visible(), "{by}");
             match by {
                 "a folder" => player.library.open_folder(&entry(ALBUM)),
-                "back" => player.library.back(),
                 _ => {
                     let film = json!({"id":FILM,"title":"A film"});
                     player.library.open_details(film, FILM.to_owned(), 0.0);
@@ -274,5 +280,15 @@ fn the_notice_of_a_refusal_goes_with_the_next_click() {
             player.settle();
             assert!(!player.library.notice.is_visible(), "{by}");
         }
+        // Something else was refused while an album is open.
+        player.library.open_root(MUSIC);
+        player.settle();
+        let album = json!({"id":ALBUM,"title":"An album","folder":true});
+        player.library.open_folder(&album);
+        player.settle();
+        player.library.set_notice(Some("It was refused."));
+        player.library.back();
+        assert_eq!(player.path(), ["Music"]);
+        assert!(!player.library.notice.is_visible());
     });
 }
