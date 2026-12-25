@@ -533,7 +533,7 @@ public sealed class JellyfinQueueReturn(
         if (waits && player.Queue is { } now && away.Queue is { } before && now.Items.SequenceEqual(before.Items)
             && now.CurrentIndex == before.CurrentIndex && (PlaceOf(player.Shown!) ?? 0) == place)
         {
-            resume.GiveBack(away, parked: false); // nothing of it was played or changed
+            GiveBack(away); // nothing of it was played or changed
             if (_pageReason.Length > 0 && !LooksUpPage)
             {
                 _pageReason = ""; // it may be about the private session
@@ -565,8 +565,15 @@ public sealed class JellyfinQueueReturn(
         WaitsAgain(away);
         _places[away.Source] = away.Position ?? 0;
         (_choice, _wish) = (player.Choice, null);
-        resume.GiveBack(away, parked: false);
+        GiveBack(away);
         player.PutBack(away, parked: false);
+    }
+
+    private void GiveBack(ParkedLane away)
+    {
+        resume.GiveBack(away, parked: false);
+        if (!away.Guest) // else it is of an earlier session
+            titles.History?.OnlyWaited(away.Source);
     }
 
     private void WaitsAgain(ParkedLane away)
@@ -582,6 +589,22 @@ public sealed class JellyfinQueueReturn(
         if (!resume.InPrivate && !resume.Across && resume.PutAway is { } away && away.Lane != lane)
             PutUnderASong(away);
         resume.QueueOpened(resume.InPrivate);
+    }
+
+    /// <summary>The viewer chose what is in front once more, on Home, in History or in a list. After a private session its
+    /// queue is one like any other then when it holds nothing else, as on Linux. A longer one may hold more of the session: it
+    /// stays private, and the next start does not bring it back.</summary>
+    /// <param name="lane">The one in front.</param>
+    /// <returns>Whether the queue is one like any other.</returns>
+    public bool ChosenAnew(MediaLane lane)
+    {
+        if (resume.InPrivate || resume.Across || player.Queue is not { Count: 1 })
+            return false;
+        if (Unplayed(player.Shown) || resume.PutAway is { } away && away.Lane != lane)
+            resume.QueueReturned(withheld: false); // what is on disk or put away stays
+        else
+            resume.QueueOpened(privateSession: false);
+        return true;
     }
 
     /// <summary>The player closes. Nothing opens any more.</summary>
@@ -677,6 +700,7 @@ public sealed class JellyfinQueueReturn(
             player.Queue?.Rename(stream, row);
             player.ParkedQueue?.Rename(stream, row);
             resume.PutAway?.Queue?.Rename(stream, row);
+            titles.History?.Renamed(stream, row);
             if (shown)
             {
                 double place = (player.Active ? player.Place : null) ?? known ?? 0;
@@ -866,6 +890,7 @@ public sealed class JellyfinQueueReturn(
         {
             if (!queue.Rename(row, stream))
                 continue;
+            titles.History?.Renamed(row, stream);
             _waiting.Remove(row);
             _refused.Remove(row);
             _opened[stream] = row;

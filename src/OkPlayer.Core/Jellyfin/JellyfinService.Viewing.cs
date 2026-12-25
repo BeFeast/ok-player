@@ -40,6 +40,8 @@ public sealed partial class JellyfinService
     private int _viewingEpoch;      // what was observed in an earlier one is not sent any more
     private bool _changingConsent;
     private bool _policyDue;
+    private int _policies;          // how many were applied
+    private int _openedUnder;       // of these, when the film was opened
     private int _retentionDays;
     private Task _saving = Task.CompletedTask;
 
@@ -129,6 +131,7 @@ public sealed partial class JellyfinService
         if (playback.Audio)
             return;
         (_open, _openAt, _staysOut) = (playback.Stream, null, false);
+        _openedUnder = _policies;
         if (!isPrivate() && FromPrivate?.Invoke(playback.Stream) == true)
         {
             // It neither begins nor is followed, and the core keeps its place out until the viewer opens it anew.
@@ -141,6 +144,11 @@ public sealed partial class JellyfinService
             (_watching, _checking, _checkedAt, _unsaved, _onlyShown) =
                 (playback.Stream, false, long.MinValue / 2, false, playback.FromPlaylist);
     }
+
+    /// <summary>The film is open, and the viewer wants its place kept from now on. A private session has ended its location
+    /// for the core, which follows it only from a new one.</summary>
+    public bool NeedsNewLocation(string stream) =>
+        !isPrivate() && _open == stream && _openedUnder != _policies && _viewing is not { Writable: false };
 
     /// <summary>The playhead moved. Cheap enough to call for every frame.</summary>
     public void Observe(double position, double duration, bool playing)

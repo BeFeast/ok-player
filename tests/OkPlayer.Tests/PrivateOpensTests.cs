@@ -266,26 +266,64 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal(100, Saved().Get(Film)!.Position);
     }
 
-    /// <summary>The policy after the session gives a Jellyfin title a new location, which is not known to be private.</summary>
-    [Fact]
-    public void A_title_of_a_private_queue_is_private_under_its_new_location_too()
-    {
-        const string Again = "okpjellyfin://new/Jellyfin.mkv", Other = "okpjellyfin://other/Jellyfin.mkv";
-        var queue = new Playlist([Again, Film], Again, sort: false);
-        Private(true);
-        Open("okpjellyfin://old/Jellyfin.mkv");
-        Private(false);
-        Assert.True(_queue.OpensFromPrivate(Again, inQueue: false, queue, returning: null));
-        Assert.False(_queue.OpensFromPrivate(Other, inQueue: false, queue, returning: null)); // chosen now
-        Assert.False(_queue.OpensFromPrivate(Film, inQueue: false, queue, returning: null));
-        Assert.True(_queue.OpensFromPrivate(Film, inQueue: true, queue, returning: null));
+    private bool FromPrivate(string path, Playlist queue, string? front, bool inQueue = false, bool returning = false) =>
+        _queue.OpensFromPrivate(path, inQueue, queue, front, returning, _history.IsFromPrivate(path));
 
-        _queue.QueueOpened(privateSession: false); // a song, and the film waits under it
-        Assert.False(_queue.OpensFromPrivate(Again, inQueue: false, queue, returning: null));
-        ParkedLane Waits(string path, bool guest) => new(MediaLane.Video, path, queue) { Guest = guest };
-        Assert.True(_queue.OpensFromPrivate(Again, inQueue: false, queue, Waits(Again, guest: true)));
-        Assert.False(_queue.OpensFromPrivate(Again, inQueue: false, queue, Waits(Again, guest: false)));
-        Assert.False(_queue.OpensFromPrivate(Film, inQueue: false, queue, Waits(Film, guest: true))); // History knows it
+    /// <summary>The policy after the session gives a Jellyfin title a new location. The next one of a private queue is
+    /// private, and the one in front is what it was.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // it only waited in the session, or was chosen since
+    public void A_title_of_a_private_queue_is_private_under_its_new_location_too(bool played)
+    {
+        const string Old = "okpjellyfin://old/Jellyfin.mkv", New = "okpjellyfin://new/Jellyfin.mkv";
+        const string Later = "okpjellyfin://later/Jellyfin.mkv", Other = "okpjellyfin://other/Jellyfin.mkv";
+        Private(true);
+        if (played)
+            Open(Old);
+        Private(false);
+        Assert.True(_queue.Guest);
+        var queue = new Playlist([New, Later, Film], New, sort: false);
+        _history.Renamed(Old, New);
+        Assert.Equal(played, FromPrivate(New, queue, front: Old));
+        Assert.False(_history.IsFromPrivate(Old));
+        Assert.True(FromPrivate(Later, queue, front: New));
+        Assert.True(FromPrivate(Film, queue, front: New, inQueue: true));
+        Assert.False(FromPrivate(Film, queue, front: New));  // from outside
+        Assert.False(FromPrivate(Other, queue, front: New)); // chosen now
+
+        Assert.False(FromPrivate(New, queue, front: Song, returning: true)); // from under a song: History knows
+        _history.Opened(New, byViewer: true, again: true);
+        Assert.Equal(played, _history.IsFromPrivate(New));
+    }
+
+    /// <summary>As after a YouTube sign-in, and when YouTube does not play the first video: the queue has gone on to the next
+    /// one before that opens.</summary>
+    [Fact]
+    public void A_video_of_a_private_queue_that_was_chosen_since_stays_public_and_the_next_one_private()
+    {
+        const string After = "https://www.youtube.com/watch?v=bbbbbbbbbbb";
+        Private(true);
+        Open(Video);
+        Private(false);
+        var queue = new Playlist([Video, After], Video, sort: false);
+        Assert.True(FromPrivate(Video, queue, front: Video, inQueue: true));
+        _history.ChosenAgain(Video);
+        Assert.False(FromPrivate(Video, queue, front: Video, inQueue: true));
+        queue.SetCurrent(After);
+        Assert.True(FromPrivate(After, queue, front: Video, inQueue: true));
+    }
+
+    [Fact]
+    public void A_title_that_waits_is_released_when_the_viewer_chooses_it_but_not_in_the_session()
+    {
+        Private(true);
+        Open(Film);
+        _history.Chosen(Film);
+        Private(false);
+        Assert.True(_history.IsFromPrivate(Film));
+        _history.Chosen(Film);
+        Assert.False(_history.IsFromPrivate(Film));
     }
 
     [Fact]

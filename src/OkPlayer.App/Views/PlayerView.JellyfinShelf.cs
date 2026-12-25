@@ -90,18 +90,55 @@ public sealed partial class PlayerView
         {
             case JellyfinCardClick.Show:
                 Choose(); // a playlist that is still being read does not replace it
+                if (_currentPath is { } open && ChosenAgain(open))
+                    _ = KeepPlaceFromNowAsync(open, card.Film);
                 ReturnToVideo();
                 break;
             case JellyfinCardClick.Retry:
+                if (_queueReturn.Front is { } waiting)
+                    ChosenWaiting(waiting.Row);
                 RetryWaiting();
                 break;
             case JellyfinCardClick.BringBack:
-                _ = ReturnToParkedAsync();
+                _ = ReturnToParkedAsync(chosen: true);
                 break;
             default:
                 _ = OpenJellyfinFilmAsync(card.Film);
                 break;
         }
+    }
+
+    /// <summary>The film that is open was of a private session that is over, and the viewer has chosen it since. One that was
+    /// open in the session itself needs a new location for that: it is loaded once more, at the place it has.</summary>
+    private async Task KeepPlaceFromNowAsync(string stream, JellyfinVideo film)
+    {
+        if (_jellyfin is not { } jellyfin)
+            return;
+        if (!jellyfin.NeedsNewLocation(stream))
+        {
+            if (_jellyfinQueue.Find(stream) is { } title)
+                jellyfin.Watch(title);
+            return;
+        }
+        int choice = _opens.Choice, open = _openGeneration;
+        var (playback, problem) = await _jellyfinQueue.ReopenAsync(stream, () => _playlist, film);
+        if (_viewUnloaded || choice != _opens.Choice || open != _openGeneration)
+            return; // something else was opened meanwhile
+        if (playback is null)
+        {
+            if (problem is not null)
+                ShowToast("Your place in this film is not kept. Open it again from the Jellyfin window.");
+            return;
+        }
+        bool paused = Vm.IsPaused;
+        double? place = ((IQueueReturnPlayer)this).Place;
+        PlayJellyfin(playback);
+        if (_currentPath != playback.Stream)
+            return; // it did not open, and the viewer has been told
+        if (place is > 0)
+            _resume.Exact = place;
+        if (paused)
+            Vm.Pause();
     }
 
     private void CloseJellyfinShelf()

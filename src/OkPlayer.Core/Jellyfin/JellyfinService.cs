@@ -284,6 +284,7 @@ public sealed partial class JellyfinService(
     {
         EndWatching(finished: false); // the core starts over
         (_viewing, _policyDue) = (null, false);
+        _policies++;
         try
         {
             JellyfinLibrariesReply reply;

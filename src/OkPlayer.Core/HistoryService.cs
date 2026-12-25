@@ -305,9 +305,39 @@ public sealed class HistoryService
         lock (_lock)
         {
             Opened(path, byViewer: true, again: true);
+            Chosen(path);
+        }
+    }
+
+    /// <summary>The viewer chose what waits to be opened, as a Jellyfin title does for its account: written down again from
+    /// then on.</summary>
+    public void Chosen(string path)
+    {
+        lock (_lock)
+        {
+            _removedWhilePlaying.Remove(Key(path));
             if (!_private)
                 _openedInPrivate.Remove(Key(path));
         }
+    }
+
+    /// <summary>An entry of a queue is another location now, and the same media: it is private if it was.</summary>
+    public void Renamed(string from, string to)
+    {
+        lock (_lock)
+        {
+            if (_openedInPrivate.Remove(Key(from)))
+                _openedInPrivate.Add(Key(to));
+            else
+                _openedInPrivate.Remove(Key(to));
+        }
+    }
+
+    /// <summary>It was closed when a private session began, and waits again as it did before it.</summary>
+    public void OnlyWaited(string path)
+    {
+        lock (_lock)
+            _openedInPrivate.Remove(Key(path));
     }
 
     /// <summary>Nothing is open in the player any more.</summary>

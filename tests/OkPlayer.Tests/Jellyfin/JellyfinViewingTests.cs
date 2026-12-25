@@ -383,10 +383,18 @@ public sealed class JellyfinViewingTests : IDisposable
         Core.FilmEvents.Clear();
 
         var film = new JellyfinPlayback("okpjellyfin://next/Jellyfin.mkv", "Next", 0) { FromPlaylist = fromPlaylist };
-        var queue = new Playlist([film.Stream], film.Stream, sort: false);
-        var returning = begins ? null : new ParkedLane(MediaLane.Video, film.Stream, queue) { Guest = resume.Guest };
+        // The title before it in the queue, or the location it had itself in the session.
+        const string Before = "okpjellyfin://before/Jellyfin.mkv";
+        var queue = begins ? new Playlist([Before, film.Stream], Before, sort: false)
+            : new Playlist([film.Stream], film.Stream, sort: false);
+        if (!begins)
+        {
+            history.Opened(Before, byViewer: true, fromPrivate: true);
+            history.Renamed(Before, film.Stream);
+        }
         history.Opened(film.Stream, byViewer: true, again: !begins,
-            fromPrivate: resume.OpensFromPrivate(film.Stream, inQueue: begins, queue, returning));
+            fromPrivate: resume.OpensFromPrivate(
+                film.Stream, inQueue: begins, queue, Before, returning: !begins, history.IsFromPrivate(film.Stream)));
         Service.Watch(film, begins);
         Service.Observe(100, Length, playing: true);
         await Service.ActivatePlaylistAsync(new JellyfinPlaylist(Guid.NewGuid(), [film.Stream]));
@@ -405,12 +413,39 @@ public sealed class JellyfinViewingTests : IDisposable
         // Chosen in the library, on Home or in a saved playlist, it has another location and another queue.
         Core.FilmEvents.Clear();
         var anew = film with { Stream = "okpjellyfin://anew/Jellyfin.mkv" };
-        history.Opened(anew.Stream, byViewer: true, fromPrivate: resume.OpensFromPrivate(anew.Stream, inQueue: false, queue, returning: null));
+        history.Opened(anew.Stream, byViewer: true, fromPrivate: resume.OpensFromPrivate(
+            anew.Stream, inQueue: false, queue, film.Stream, returning: false, history.IsFromPrivate(anew.Stream)));
         Service.Watch(anew);
         Service.Observe(300, Length, playing: true);
         await Until(() => Observed.Count == 1);
         Assert.Equal(new Told(anew.Stream, 300, true, false, false), Observed[0]);
         Assert.Equal("begins", JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement.GetProperty("event").GetString());
+    }
+
+    /// <summary>The core follows nothing of a session, so a film that was open in it needs another location first.</summary>
+    [Fact]
+    public async Task A_film_that_was_open_in_a_private_session_needs_a_new_location_to_be_followed()
+    {
+        await _app.SignInAsync();
+        Service.Watch(Film);
+        Assert.False(Service.NeedsNewLocation(Film.Stream));
+        _app.Private = true;
+        await Service.PrivateChangedAsync();
+        Assert.False(Service.NeedsNewLocation(Film.Stream)); // it is not followed there anyhow
+        _app.Private = false;
+        var policy = Service.PrivateChangedAsync();
+        Assert.True(Service.NeedsNewLocation(Film.Stream)); // also before the server has answered
+        await policy;
+        Assert.True(Service.NeedsNewLocation(Film.Stream));
+        Assert.False(Service.NeedsNewLocation("okpjellyfin://another/Jellyfin.mkv"));
+
+        _app.FromPrivate = _ => true;
+        Service.Watch(Film); // the next one of the queue, after the session
+        Assert.False(Service.NeedsNewLocation(Film.Stream));
+        _app.FromPrivate = _ => false;
+        Service.Watch(Film); // chosen on Home since
+        Service.Observe(300, Length, playing: true);
+        await Until(() => Observed.Count == 1);
     }
 
     // ---- 2. telling the server ----

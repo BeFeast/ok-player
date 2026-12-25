@@ -72,16 +72,22 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <param name="inQueue">It is opened from Up Next, or because the entry before has ended.</param>
     public bool OpensFromPrivate(bool inQueue) => _across || (inQueue && _guest);
 
-    /// <summary>The same for <paramref name="path"/>. After a private session a Jellyfin title plays from a new location, which
-    /// nothing remembers: it is private when its queue is.</summary>
-    /// <param name="queue">The queue in front, which has the new location by now.</param>
-    /// <param name="returning">What waited and is brought back, or null.</param>
-    public bool OpensFromPrivate(string path, bool inQueue, Playlist? queue, ParkedLane? returning)
+    /// <summary>The same for <paramref name="path"/>, as the player opens it. The next entry of a queue is private when the
+    /// queue is. The one in front, opened once more, is what it was: it may only have waited during the session, or the viewer
+    /// has chosen it since.</summary>
+    /// <param name="queue">The queue in front. A Jellyfin title has its new location there by now.</param>
+    /// <param name="front">What is open or waits until now.</param>
+    /// <param name="returning">What was parked is brought back. History knows about it.</param>
+    /// <param name="wasPrivate"><see cref="OkPlayer.App.Services.HistoryService.IsFromPrivate"/> of it.</param>
+    public bool OpensFromPrivate(string path, bool inQueue, Playlist? queue, string? front, bool returning, bool wasPrivate)
     {
+        if (returning)
+            return false;
         bool stream = Jellyfin.JellyfinPlayback.IsStream(path);
-        return returning is not null
-            ? stream && returning.Guest
-            : OpensFromPrivate(inQueue || (stream && queue?.Contains(path) == true));
+        bool entry = inQueue || (stream && queue?.Contains(path) == true);
+        // Not the cursor of the queue for anything else: it may have moved on already.
+        bool same = MediaPathComparer.Instance.Equals(path, front) || (stream && queue?.Current == path);
+        return _across || (entry && (same ? wasPrivate : _guest));
     }
 
     /// <summary>The viewer opens something that the queue in front may hold too. That queue is of a private session which is

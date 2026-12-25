@@ -1,3 +1,4 @@
+using OkPlayer.App.Services;
 using OkPlayer.Core;
 using OkPlayer.Core.Ffi;
 using OkPlayer.Core.Jellyfin;
@@ -16,6 +17,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     private readonly JellyfinFixture _app = new();
     private readonly FakeQueueCore _core = new();
     private readonly Player _player;
+    private readonly HistoryService _history = new(null);
     private readonly JellyfinQueue _titles;
     private readonly JellyfinQueueReturn _return;
     private readonly string _film, _later;
@@ -33,7 +35,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     public JellyfinQueueReturnTests()
     {
         _player = new Player();
-        _titles = new JellyfinQueue(() => _app.Service, () => _canPlay);
+        _titles = new JellyfinQueue(() => _app.Service, () => _canPlay) { History = _history };
         _return = new JellyfinQueueReturn(() => _app.Service, Resume, _titles, () => _canPlay, () => _app.Private, _player);
         (_player.Return, _player.Resume) = (_return, Resume);
         (_film, _later) = (_core.Row(Mine, 1), _core.Row(Mine, 2));
@@ -1373,6 +1375,75 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _player.Opens("/films/private.mkv", new Playlist(["/films/private.mkv"], "/films/private.mkv", sort: false));
         Resume.QueueOpened(privateSession: true);
         _return.Plays(5, 600);
+    }
+
+    /// <summary>The account ends every location, and its titles wait until it gives them new ones.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task A_title_that_waited_for_its_account_is_as_private_as_it_was(bool isPrivate) => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string before = _player.Shown!;
+        _history.Opened(before, byViewer: true, fromPrivate: isPrivate);
+        await _app.Service.SignOutAsync();
+        Assert.Equal(_film, _return.Front!.Row);
+        Assert.Equal(isPrivate, _history.IsFromPrivate(_film));
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.NotEqual(before, _player.Shown);
+        Assert.Equal(isPrivate, _history.IsFromPrivate(_player.Shown!));
+        Assert.False(_history.IsFromPrivate(_film));
+        Assert.False(_history.IsFromPrivate(_player.Queue!.Items[2]));
+    });
+
+    /// <summary>The session closed it at once, and nothing of it was seen in there.</summary>
+    [Fact]
+    public Task A_film_that_a_private_session_put_away_comes_back_as_it_was() => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        _history.Opened(_player.Shown!, byViewer: true);
+        _history.Private = true;
+        Private(true);
+        Assert.True(_history.IsFromPrivate(_film));
+        _history.Private = false;
+        Private(false);
+        Assert.False(_history.IsFromPrivate(_film));
+        Assert.False(Resume.Guest);
+    });
+
+    /// <summary>As on Linux: a queue that holds more than what was chosen may hold more of the session.</summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public void What_the_viewer_chooses_once_more_has_a_queue_like_any_other_when_it_is_alone(int entries, bool released)
+    {
+        string[] films = [.. new[] { "/films/private.mkv", "/films/next.mkv" }.Take(entries)];
+        Private(true);
+        _player.Opens(films[0], new Playlist(films, films[0], sort: false));
+        Resume.QueueOpened(privateSession: true);
+        Assert.False(_return.ChosenAnew(MediaLane.Video)); // not in the session
+        Private(false);
+        Assert.Equal((true, true), (Resume.Withheld, Resume.Guest));
+        Assert.Equal(released, _return.ChosenAnew(MediaLane.Video));
+        Assert.Equal((!released, !released), (Resume.Withheld, Resume.Guest));
+        Assert.Equal(!released, Resume.OpensFromPrivate(inQueue: true));
+        Assert.Equal(released, Quit() is { } kept && kept.Items.SequenceEqual(films));
+    }
+
+    /// <summary>A song of the session, and the video from before it waits. That is of the other lane, and stays.</summary>
+    [Fact]
+    public void Choosing_a_song_once_more_does_not_cost_the_video_that_was_put_away()
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        Assert.True(_return.ChosenAnew(MediaLane.Music));
+        Assert.False(Resume.Guest);
+        Assert.NotNull(Resume.PutAway);
+        _player.Closes();
+        AssertTheVideoWaits();
     }
 
     private void AssertTheVideoWaits(double position = Left)
