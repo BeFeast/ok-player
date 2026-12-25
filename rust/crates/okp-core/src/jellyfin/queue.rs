@@ -48,10 +48,17 @@ impl Queue {
         json!(self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>())
     }
 
-    pub(super) fn revoke_folders(&mut self, closed: &HashSet<(Uuid, Uuid)>, catalogue: &Catalogue) {
+    /// These folders are closed, and `titles` are what they have listed.
+    pub(super) fn revoke_folders(
+        &mut self,
+        closed: &HashSet<(Uuid, Uuid)>,
+        titles: &HashSet<String>,
+        catalogue: &Catalogue,
+    ) {
         // Preserve unrelated titles, including queued searches no longer on screen.
-        self.0
-            .retain_mut(|entry| entry.source.survives(closed, catalogue, &entry.id));
+        self.0.retain_mut(|entry| {
+            !titles.contains(&entry.id) || entry.source.survives(closed, catalogue, &entry.id)
+        });
     }
 
     pub(super) fn insert(

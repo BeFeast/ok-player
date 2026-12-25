@@ -1157,8 +1157,7 @@ impl Jellyfin {
             }
         }
         self.music.close(&self.libraries.gone(&closed));
-        self.queue
-            .revoke_folders(&closed, &titles, &self.catalogue);
+        self.queue.revoke_folders(&closed, &titles, &self.catalogue);
         self.remote.doubted.extend(titles);
         closed
     }
