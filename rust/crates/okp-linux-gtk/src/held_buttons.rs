@@ -11,10 +11,12 @@
 use super::*;
 
 /// The mouse buttons whose press this window has seen and whose release it has not.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HeldButtons(gdk::ModifierType);
 
 impl HeldButtons {
+    const NONE: Self = Self(gdk::ModifierType::empty());
+
     fn mask(button: u32) -> gdk::ModifierType {
         match button {
             1 => gdk::ModifierType::BUTTON1_MASK,
@@ -47,7 +49,7 @@ impl HeldButtons {
 /// Keep the made-up motion events that run ahead of a release from every gesture in `window`.
 /// Call it after the other controllers of the window are added: GTK asks the newest one first.
 pub(crate) fn keep_presses_until_release(window: &impl IsA<gtk::Widget>) {
-    let held = Cell::new(HeldButtons::default());
+    let held = Cell::new(HeldButtons::NONE);
     let events = gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);
     events.connect_event(move |_, event| {
@@ -62,7 +64,7 @@ pub(crate) fn keep_presses_until_release(window: &impl IsA<gtk::Widget>) {
         } else if event.event_type() == gdk::EventType::MotionNotify {
             early = buttons.motion_is_early(event.time(), event.modifier_state());
         } else if event.event_type() == gdk::EventType::GrabBroken {
-            buttons = HeldButtons::default();
+            buttons = HeldButtons::NONE;
         }
         held.set(buttons);
         if early {
@@ -85,7 +87,7 @@ mod tests {
 
     #[test]
     fn only_a_made_up_motion_before_the_release_is_early() {
-        let mut held = HeldButtons::default();
+        let mut held = HeldButtons::NONE;
         assert!(!held.motion_is_early(0, NONE), "nothing is pressed");
         held.press(1);
         assert!(!held.motion_is_early(0, LEFT), "the button is still down");
@@ -97,7 +99,7 @@ mod tests {
 
     #[test]
     fn a_real_motion_ends_a_press_whose_release_never_came() {
-        let mut held = HeldButtons::default();
+        let mut held = HeldButtons::NONE;
         held.press(1);
         assert!(!held.motion_is_early(1234, NONE));
         assert!(!held.motion_is_early(0, NONE));
