@@ -54,6 +54,21 @@ public sealed class JellyfinPage
         Sections = [new JellyfinSection(null, _entries.ToArray())];
         return _entries.Count - before;
     }
+
+    /// <summary>Take rows away. Without an id, all of them, and they may come again.</summary>
+    internal void Remove(string? id = null)
+    {
+        if (id is null)
+        {
+            _entries.Clear();
+            _seen.Clear();
+        }
+        else if (_entries.RemoveAll(entry => entry.Id == id) == 0)
+        {
+            return;
+        }
+        Sections = [new JellyfinSection(null, _entries.ToArray())];
+    }
 }
 
 /// <summary>
@@ -79,6 +94,7 @@ public sealed class JellyfinBrowser : IDisposable
         (_service, _canPlay, _whyNot) = (service, canPlay, whyNot);
         _service.Changed += Restart;
         _service.ViewingSaved += RefreshShelves;
+        _service.Refused += ListAgain;
         if (_service.User is not null)
             Restart();
     }
@@ -230,6 +246,7 @@ public sealed class JellyfinBrowser : IDisposable
     {
         _service.Changed -= Restart;
         _service.ViewingSaved -= RefreshShelves;
+        _service.Refused -= ListAgain;
     }
 
     private static JellyfinPage NewHome() => new(JellyfinPageKind.Home, "Home");
@@ -296,6 +313,40 @@ public sealed class JellyfinBrowser : IDisposable
         }
     }
 
+    /// <summary>Home and the results of a search may show titles of a folder that is closed now. The server lists them
+    /// again.</summary>
+    private void ListAgain(IReadOnlyCollection<string> songs)
+    {
+        Background = Task.WhenAll(_pages.Where(page => page.Kind != JellyfinPageKind.Folder).Select(AgainAsync).ToArray());
+
+        async Task AgainAsync(JellyfinPage page)
+        {
+            await page.Work; // it may have been asked for before
+            if (!_pages.Contains(page))
+                return;
+            if (page.Kind == JellyfinPageKind.Search)
+                page.Remove();
+            await (page.Kind == JellyfinPageKind.Search ? FillSearchAsync(page) : FillHomeAsync(page));
+        }
+    }
+
+    /// <summary>The server refuses the folder of this page: it is left, with what was opened from it, and its row goes. A
+    /// library keeps its row, and is asked again when it is opened.</summary>
+    private void Leave(JellyfinPage refused, string reason)
+    {
+        int at = _pages.IndexOf(refused);
+        if (at >= 0)
+        {
+            _playRequest++; // a title chosen there must not start
+            foreach (var page in _pages.Skip(at).Where(page => page.Root == refused.Root).ToArray())
+                _pages.Remove(page);
+        }
+        if (refused.Parent != refused.Root)
+            foreach (var page in _pages.Where(page => page.Kind == JellyfinPageKind.Folder))
+                page.Remove(refused.Parent);
+        Notice = reason;
+    }
+
     private static JellyfinSection[] Shelves(params (string Title, IReadOnlyList<JellyfinEntry> Entries)[] shelves) =>
         [.. shelves.Where(shelf => shelf.Entries.Count > 0).Select(shelf => new JellyfinSection(shelf.Title, shelf.Entries))];
 
@@ -343,8 +394,8 @@ public sealed class JellyfinBrowser : IDisposable
         catch (JellyfinException e)
         {
             page.Error = e.Message;
-            if (!_pages.Contains(page) && e.Kind == JellyfinFailureKind.AccessDenied)
-                Notice = e.Message; // the libraries were read again, which closed the page
+            if (e.Kind == JellyfinFailureKind.AccessDenied)
+                Leave(page, e.Message);
         }
         finally
         {

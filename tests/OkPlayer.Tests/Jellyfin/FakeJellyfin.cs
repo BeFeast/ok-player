@@ -73,8 +73,14 @@ internal sealed class FakeJellyfin
 
     public Func<JsonElement, string> this[string action]
     {
+        get => _answers[action];
         set => _answers[action] = value;
     }
+
+    public const string Refusal = """{"accessDenied":true,"error":"This Jellyfin account cannot access that resource."}""";
+
+    /// <summary>The songs that open no more.</summary>
+    public HashSet<string> WithdrawnSongs { get; } = [];
 
     public IJellyfinTransport Connect()
     {
@@ -189,7 +195,7 @@ internal sealed class JellyfinFixture : IDisposable
         {
             lock (Log)
                 Log.Add(line);
-        }, history, Core.FilmEvent)
+        }, history, Core.FilmEvent, Core.WithdrawnSongs.Contains)
     {
         FromPrivate = stream => FromPrivate(stream),
     };

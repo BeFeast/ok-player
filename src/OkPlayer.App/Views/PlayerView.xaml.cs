@@ -3383,6 +3383,8 @@ public sealed partial class PlayerView : UserControl
         }
         if (atRealEof)
             MoveOn();
+        else
+            OnStoppedShort();
     }
 
     /// <summary>What is loaded has ended: play what follows it in the queue.</summary>

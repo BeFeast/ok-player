@@ -58,6 +58,12 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
     /// <summary>What is known of a location, or null.</summary>
     public JellyfinPlayback? Find(string? location) => location is null ? null : _titles.GetValueOrDefault(location);
 
+    /// <summary>A song, or a title of a saved playlist, whose location the core has withdrawn: another account, another policy
+    /// or a refused library. It opens no more, and one that plays stops where it was read to. The location of a film is given
+    /// for one opening and says nothing about that.</summary>
+    public bool Ended(string? location) =>
+        Find(location) is { OpensAgain: true } && service()?.OpensAgain(location!) != true;
+
     /// <summary>The title behind a location. Null for everything that is not from Jellyfin.</summary>
     public string? TitleOf(string? location) =>
         !JellyfinPlayback.IsStream(location) ? null

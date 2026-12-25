@@ -44,16 +44,74 @@ public sealed partial class PlayerView
     /// <summary>How long closing the player may wait for the last place in a film, as on macOS.</summary>
     private static readonly TimeSpan JellyfinCloseLimit = TimeSpan.FromSeconds(4);
 
-    private JellyfinService Jellyfin => _jellyfin ??= new JellyfinService(
-        () => new CoreJellyfinTransport(),
-        NewJellyfinSessionFile(),
-        () => _history.Private, Log.Step,
-        new JellyfinHistoryPlace( // next to history.json
-            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
+    private JellyfinService Jellyfin => _jellyfin ??= NewJellyfin();
+
+    private JellyfinService NewJellyfin()
     {
-        PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
-        FromPrivate = _history.IsPrivate,
-    };
+        var jellyfin = new JellyfinService(
+            () => new CoreJellyfinTransport(),
+            NewJellyfinSessionFile(),
+            () => _history.Private, Log.Step,
+            new JellyfinHistoryPlace( // next to history.json
+                AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
+        {
+            PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
+            FromPrivate = _history.IsPrivate,
+        };
+        jellyfin.Refused += OnJellyfinRefused;
+        return jellyfin;
+    }
+
+    /// <summary>The server refuses a library, or a folder of one: its songs leave the queues. When one of them plays, the queue
+    /// goes on with what is not from there, or the player closes it.</summary>
+    private void OnJellyfinRefused(IReadOnlyCollection<string> songs)
+    {
+        if (_viewUnloaded || songs.Count == 0)
+            return;
+        var gone = songs.ToHashSet();
+        if (_currentPath is { } open && gone.Contains(open))
+        {
+            if (!GoOnWithout(gone, Vm.IsPaused))
+                Unload();
+            ShowToast("Your Jellyfin account cannot open this album any more", TimeSpan.FromSeconds(7));
+        }
+        bool listed = false, waited = false;
+        foreach (string song in gone)
+        {
+            listed |= _playlist?.RemoveMedia(song) == true;
+            waited |= _lanes.RemoveMedia(song);
+            _queueReturn.RemoveMedia(song);
+        }
+        if (listed)
+            RebuildUpNext();
+        if (waited)
+            ApplyPage(); // the way back to it goes
+    }
+
+    /// <summary>The queue goes on with the next entry that is none of these.</summary>
+    /// <param name="paused">It waits there.</param>
+    /// <returns>False when there is none, or the viewer has turned that off.</returns>
+    private bool GoOnWithout(IReadOnlySet<string> gone, bool paused)
+    {
+        if (!_autoAdvance || _playlist?.NextWithout(gone) is not { } next)
+            return false;
+        _opens.Open(movesOn: true, () => PlayFromPlaylist(next, keepPage: true));
+        if (paused)
+            Vm.Pause();
+        return true;
+    }
+
+    /// <summary>What plays has stopped before its end. When the account or its policy has changed, the core reads no more of it,
+    /// and it would stand there without a word.</summary>
+    private void OnStoppedShort()
+    {
+        if (!_jellyfinQueue.Ended(_currentPath))
+            return;
+        var gone = (_playlist?.Items ?? []).Where(_jellyfinQueue.Ended).Append(_currentPath!).ToHashSet();
+        GoOnWithout(gone, paused: false); // the engine pauses at the end by itself
+        ShowToast("This title stopped: the Jellyfin account or the private session has changed. Open it again to go on",
+            TimeSpan.FromSeconds(7));
+    }
 
     private static JellyfinSessionFile NewJellyfinSessionFile() =>
         new(AppFolder(Environment.SpecialFolder.LocalApplicationData));

@@ -16,9 +16,11 @@ namespace OkPlayer.Core.Jellyfin;
 /// <param name="log">Takes one line about what happened, without addresses, names or titles.</param>
 /// <param name="history">Where to keep what was watched, or null to keep nothing.</param>
 /// <param name="filmEvent">Tells the core what happens to a film, for tests.</param>
+/// <param name="songWithdrawn">Asks the core whether a song opens no more, for tests.</param>
 public sealed partial class JellyfinService(
     Func<IJellyfinTransport> connect, IJellyfinSessionStore store, Func<bool> isPrivate, Action<string> log,
-    JellyfinHistoryPlace? history = null, Func<string, bool>? filmEvent = null) : IDisposable
+    JellyfinHistoryPlace? history = null, Func<string, bool>? filmEvent = null,
+    Func<string, bool>? songWithdrawn = null) : IDisposable
 {
     internal const string SignInFirst = "Sign in to Jellyfin first.";
     internal const string StillSaved = " Your sign-in is still saved.";
@@ -40,6 +42,11 @@ public sealed partial class JellyfinService(
 
     /// <summary>The account or its libraries changed: everything listed before is void.</summary>
     public event Action? Changed;
+
+    /// <summary>The server refuses a folder that it had listed. The account and everything of its other folders stay. Told
+    /// with the songs that came from there, which open no more. What the server lists itself, such as what to continue, may
+    /// have had titles of it.</summary>
+    public event Action<IReadOnlyCollection<string>>? Refused;
 
     /// <summary>The name of the signed-in account, or null.</summary>
     public string? User => _ready ? _session?.User : null;
@@ -185,14 +192,11 @@ public sealed partial class JellyfinService(
         }
         catch (JellyfinException e) when (e.Kind == JellyfinFailureKind.AccessDenied)
         {
-            // The core has withdrawn every folder: ask for the libraries again. That ends the watching of a film,
-            // so it waits for one that plays.
-            if (_watching is null)
-                await ApplyPolicyAsync(Current());
-            else
-                _policyDue = true;
-            _viewing?.PlaylistStreams.Clear(); // these are withdrawn as well
-            _viewing?.SongStreams.Clear();
+            // The core has closed this folder and what only it led to. No new policy: that would end all the rest too.
+            // The titles of a saved playlist came from no folder, and a film that is open goes on.
+            string[] ended = [.. (_viewing?.SongStreams ?? []).Where(songWithdrawn ?? JellyfinClient.SongWithdrawn)];
+            _viewing?.SongStreams.ExceptWith(ended);
+            Refused?.Invoke(ended);
             throw;
         }
     }
@@ -284,7 +288,7 @@ public sealed partial class JellyfinService(
     private async Task ApplyPolicyAsync(Session session)
     {
         EndWatching(finished: false); // the core starts over
-        (_viewing, _policyDue) = (null, false);
+        _viewing = null;
         _policies++;
         try
         {

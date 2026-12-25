@@ -48,6 +48,22 @@ pub unsafe extern "C" fn okp_jellyfin_film_event(event_json: *const c_char) -> b
         && okp_core::jellyfin::film_event(unsafe { CStr::from_ptr(event_json) }.to_bytes())
 }
 
+/// Whether a song that a `queuemusic` request returned opens no more: its folder was refused, or a
+/// content policy or a sign-out has withdrawn it. Needs no client and waits for no server.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_song_withdrawn(location: *const c_char) -> bool {
+    if location.is_null() {
+        return false;
+    }
+    let location = unsafe { CStr::from_ptr(location) };
+    location
+        .to_str()
+        .is_ok_and(okp_core::jellyfin::is_withdrawn_song)
+}
+
 /// Blocking request. Release a non-null JSON response with `okp_string_free`.
 /// No request or response should be logged.
 ///

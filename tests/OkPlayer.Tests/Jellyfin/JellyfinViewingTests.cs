@@ -251,13 +251,24 @@ public sealed class JellyfinViewingTests : IDisposable
         await WatchAsync();
         var error = await Assert.ThrowsAsync<JellyfinException>(Service.RefreshAsync);
         Assert.Contains("after playback finishes", error.Message);
+    }
 
-        Core["children"] = _ => FakeJellyfin.Error("No access.", more: ""","accessDenied":true""");
+    /// <summary>A new policy makes the core forget the film, and nothing asks for one, not after the film either.</summary>
+    [Fact]
+    public async Task A_library_that_is_refused_ends_neither_the_film_nor_its_place()
+    {
+        await WatchAsync();
+        int saved = 0;
+        Service.ViewingSaved += () => saved++;
+        Core["children"] = _ => FakeJellyfin.Refusal;
         await Assert.ThrowsAsync<JellyfinException>(() => Service.ChildrenAsync("r", "p", 0));
-        Assert.Single(Core.Requests("visibility")); // a new policy makes the core forget the film
+        int before = Observed.Count;
+        Service.Observe(700, Length, playing: true);
         Service.StopWatching();
-        await Until(() => Core.Requests("visibility").Count == 2);
-        Assert.Equal(["children", "observe", "visibility"], Core.Actions.TakeLast(3));
+        await Until(() => saved == 1);
+        Assert.True(Observed.Count > before);
+        Assert.Equal(700, Observed[^1].Position);
+        Assert.Single(Core.Requests("visibility"));
     }
 
     [Fact]

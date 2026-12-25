@@ -39,7 +39,6 @@ public sealed partial class JellyfinService
     private int _clearings;         // how often the viewer deleted the places
     private int _viewingEpoch;      // what was observed in an earlier one is not sent any more
     private bool _changingConsent;
-    private bool _policyDue;
     private int _policies;          // how many were applied
     private int _openedUnder;       // of these, when the film was opened
     private int _retentionDays;
@@ -339,8 +338,8 @@ public sealed partial class JellyfinService
             return;
         }
         ViewingChanged?.Invoke();
-        if (stopped)
-            await StoppedAsync(session);
+        if (stopped && _session == session)
+            ViewingSaved?.Invoke();
     }
 
     /// <summary>Paused while the request was running: no later one would say so.</summary>
@@ -348,25 +347,6 @@ public sealed partial class JellyfinService
     {
         if (_last is { } last && last.Stream == sample.Stream && last.Playing != sample.Playing)
             Checkpoint(last);
-    }
-
-    private async Task StoppedAsync(Session session)
-    {
-        if (_policyDue && _watching is null && _session == session)
-        {
-            try
-            {
-                await ApplyPolicyAsync(session); // which lists home again
-            }
-            catch (Exception e) when (e is JellyfinException or OperationCanceledException)
-            {
-                // The notice says why the account is closed.
-            }
-        }
-        else if (_session == session)
-        {
-            ViewingSaved?.Invoke();
-        }
     }
 
     private static JellyfinObserveReply? Observed(JellyfinReply reply)

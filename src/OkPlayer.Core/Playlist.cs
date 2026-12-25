@@ -295,6 +295,24 @@ public sealed class Playlist
         return removed;
     }
 
+    /// <summary>What plays when the current entry and all of <paramref name="gone"/> open no more: the next one that is not of
+    /// them. Null when there is none.</summary>
+    public string? NextWithout(IReadOnlySet<string> gone)
+    {
+        int from = _order.IndexOf(CurrentIndex);
+        for (int step = 1; from >= 0 && step < _order.Count; step++)
+        {
+            if (from + step >= _order.Count && Repeat != RepeatMode.All)
+                return null;
+            int index = _order[(from + step) % _order.Count];
+            if (gone.Contains(_items[index]))
+                continue;
+            _steppedTo = index;
+            return _items[index];
+        }
+        return null;
+    }
+
     /// <summary>The player has made it of the folder of the file that was opened, and nothing was put into it since. Opening
     /// one of its files would make the same again.</summary>
     public bool OfFolder { get; set; }
