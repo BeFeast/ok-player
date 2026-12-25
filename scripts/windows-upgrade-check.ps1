@@ -15,7 +15,8 @@ param(
   [Parameter(Mandatory)] [string]$New,         # a folder with the new packages, at any depth
   [Parameter(Mandatory)] [string]$SilentVideo, # a folder with silent-video-old and silent-video-new
   [Parameter(Mandatory)] [ValidateSet('full', 'delta')] [string]$Package,
-  [Parameter(Mandatory)] [string]$Out
+  [Parameter(Mandatory)] [string]$Out,
+  [string]$Scenarios = '*'
 )
 $ErrorActionPreference = 'Stop'
 if ($env:CI -ne 'true') { throw 'This installs the player and changes the hosts file. It runs on a throwaway machine only.' }
@@ -93,7 +94,7 @@ if ($answer.Assets[0].FileName -ne $OldAssets[0].FileName) { throw 'The update a
 # --- the steps of the other check ---------------------------------------------------------------------------------
 $OutHere = $Out
 . (Join-Path $PSScriptRoot 'windows-ui-check.ps1') -App (Join-Path $Work 'new\lib\app\OkPlayer.exe') -Out $OutHere -Only 'only its functions'
-$Only = @('*')
+$Only = @($Scenarios -split ',')
 $App = $Installed
 New-NetFirewallRule -DisplayName 'OK Player upgrade check' -Direction Outbound -Program $Installed -Action Block | Out-Null
 Write-Line "From $OldVersion to $NewVersion by the $Package package$($Package -eq 'delta' ? ", $DeltaFrom" : '')"
@@ -450,6 +451,62 @@ Scenario '5-forward-again' {
     Write-Line "  the place in History was $([Math]::Round($place, 1)), is $([Math]::Round($now, 1))"
     Save-Data '5-started'
     Assert ($now -ge $place - 1) "The place went back from $place to $now."
+  }
+}
+
+# Both packages have to play without a picture by themselves: the film is open in the new version at once.
+Scenario '6-queue' {
+  if ($env:OKP_UI_CHECK_STAND_IN -ne '1') { Skip 'Up Next over an update' 'It needs packages that play without a picture.'; return }
+  Step 'Restart now brings Up Next, the place and Repeat to the new version' {
+    Stop-Player
+    $setup = Start-Process $OldSetup '--silent' -PassThru -Wait
+    Assert ($setup.ExitCode -eq 0) "Setup ended with $($setup.ExitCode)."
+    $list = Join-Path $Media 'over-an-update.m3u'
+    '#EXTM3U', $One, $Two, (Get-FilmPath $Films[3]) | Set-Content $list
+    $shows = {
+      $time = Get-PlayingTime
+      Assert (Open-UpNext) 'There is no queue.'
+      [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+      $all = [pscustomobject]@{ Time = $time; Rows = (Get-UpNext) -join ' / '; Repeat = Get-Mark 'RepeatButton' }
+      Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500
+      $all
+    }
+    Set-Feed -WithNew
+    Start-Fresh
+    Set-Size $MainWindow 1280 800
+    $was = $Player.Id
+    Open-InPlayer @($list) $Films[0]
+    Step-Forward 3
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'Space'
+    Start-Sleep -Seconds 1
+    $off = (& $shows).Repeat
+    Assert (Open-UpNext) 'There is no queue.'
+    Press (Find-Id 'RepeatButton' $MainWindow); Start-Sleep -Milliseconds 700
+    Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500
+    $before = & $shows
+    Save-Picture 'Up Next before the restart'
+    Write-Line "  before: $($before.Rows), at $($before.Time) s"
+    Assert ((Get-Difference $off $before.Repeat) -gt 0) 'Repeat is not on.'
+    Get-PlayingTime | Out-Null
+    Press (Find 'Home' 'Button' $MainWindow)
+    $button = Find 'Restart now' 'Button' $MainWindow -Seconds 240
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    try { Press $button } catch { Write-Line "  the answer to the press did not come: $($_.Exception.InnerException.Message)" }
+    Wait-For 'the end of the old version' { -not (Get-Process -Id $was -ErrorAction Ignore) } 60 | Out-Null
+    Write-Line "  the old version ended after $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s; on disk: $(@(Get-ChildItem $Data -Filter 'queue-resume*.json' | ForEach-Object Name) -join ', ')"
+    Adopt-Player 'the player after the restart' 180 $was
+    $is = (Get-Item $Installed).VersionInfo.ProductVersion
+    Assert ($is -like "$NewVersion*") "It is $is and not $NewVersion."
+    Set-Size $MainWindow 1280 800
+    Start-Sleep -Seconds 3
+    Save-Picture 'the new version'
+    $after = & $shows
+    Save-Picture 'Up Next after the restart'
+    Write-Line "  after:  $($after.Rows), at $($after.Time) s, Repeat differs by $(Get-Difference $before.Repeat $after.Repeat)"
+    Assert ($after.Rows -eq $before.Rows) 'The queue is another one.'
+    Assert ([Math]::Abs($after.Time - $before.Time) -le 2) 'The place is another one.'
+    Assert ((Get-Difference $before.Repeat $after.Repeat) -eq 0) 'Repeat is off.'
   }
 }
 
