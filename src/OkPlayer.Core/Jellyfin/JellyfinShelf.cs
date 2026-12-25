@@ -118,8 +118,12 @@ public sealed class JellyfinShelf : IDisposable
 
     private void Reload()
     {
-        if (!_isPrivate())
-            Background = LoadAsync(++_turn);
+        if (_isPrivate())
+            return;
+        Task before = Background;
+        Task load = LoadAsync(++_turn);
+        if (Background == before) // else another one has begun inside it, as when an account is restored at once
+            Background = load;
     }
 
     private async Task LoadAsync(int turn)
