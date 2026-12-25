@@ -101,7 +101,8 @@ public sealed class MpvRenderContext : IDisposable
     /// <summary>Take the current frame without drawing it, where there is nothing to draw on. Left alone, the engine waits
     /// 200 ms for each before it drops it. Does not wait for the time of the frame. <see cref="ReportSwap"/> follows as
     /// after any other.</summary>
-    public void Skip()
+    /// <returns>Null, or the error of an engine that did not do it, and so goes on waiting for each frame.</returns>
+    public string? Skip()
     {
         IntPtr values = Marshal.AllocHGlobal(2 * sizeof(int));
         Marshal.WriteInt32(values, 1);
@@ -112,7 +113,11 @@ public sealed class MpvRenderContext : IDisposable
             new MpvRenderParam { Type = MpvRenderParamType.BlockForTargetTime, Data = values + sizeof(int) },
             new MpvRenderParam { Type = MpvRenderParamType.Invalid, Data = IntPtr.Zero },
         };
-        try { MpvNative.mpv_render_context_render(_context, parameters); }
+        try
+        {
+            MpvError error = MpvNative.mpv_render_context_render(_context, parameters);
+            return error == MpvError.Success ? null : MpvNative.ErrorString(error);
+        }
         finally { Marshal.FreeHGlobal(values); }
     }
 

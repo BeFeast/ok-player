@@ -5621,6 +5621,17 @@ Scenario 'closing-sign-in' {
         Stop-Player
       }
     }
+    Step 'a profile that is still held at the start goes soon after it is let go' {
+      New-Profile
+      $file = Join-Path (New-Item -ItemType Directory -Force (Join-Path $Accounts 'left\EBWebView')) 'Cookies'
+      $held = [IO.File]::Open($file, 'Create', 'ReadWrite', 'None') # as the browser of the player before does
+      try {
+        Start-Player
+        Start-Sleep -Seconds 3
+        Assert (Test-Path $file) 'The held file is gone already.'
+      } finally { $held.Dispose() }
+      Wait-For 'the player to remove it' { (Get-ProfileCount) -eq 0 } 5 | Out-Null
+    }
     # Without the wait at the exit it stayed every time; with it, 3 times of 45.
     Step 'the profile is seldom left for the next start' {
       Write-Line "  left after $Kept of $Closed closings"

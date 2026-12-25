@@ -26,7 +26,7 @@ public sealed class NativeCallsTests
     }
 
     [Fact]
-    public void A_command_does_not_wait_for_a_read()
+    public async Task A_command_does_not_wait_for_a_read()
     {
         using var answer = new ManualResetEventSlim();
         Thread read = Read(answer);
@@ -36,15 +36,14 @@ public sealed class NativeCallsTests
             _calls.Exit();
             return entered;
         });
-        Assert.True(command.Wait(Soon / 2)); // the read ends only later
-        Assert.True(command.Result);
+        Assert.True(await command.WaitAsync(Soon / 2)); // the read ends only later
         Assert.True(read.IsAlive);
         answer.Set();
         Assert.True(read.Join(Soon));
     }
 
     [Fact]
-    public void Closing_waits_for_every_call_that_has_begun_and_lets_no_other_begin()
+    public async Task Closing_waits_for_every_call_that_has_begun_and_lets_no_other_begin()
     {
         using var first = new ManualResetEventSlim();
         using var second = new ManualResetEventSlim();
@@ -59,10 +58,9 @@ public sealed class NativeCallsTests
             return false;
         }, Soon)); // it has begun
         first.Set();
-        Assert.False(close.Wait(Blink));
+        await Assert.ThrowsAsync<TimeoutException>(() => close.WaitAsync(Blink));
         second.Set();
-        Assert.True(close.Wait(Soon));
-        Assert.True(close.Result);
+        Assert.True(await close.WaitAsync(Soon));
         Assert.False(_calls.TryEnter());
     }
 

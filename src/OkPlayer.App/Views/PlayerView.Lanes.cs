@@ -37,6 +37,7 @@ public sealed partial class PlayerView
             Title = ParkedLane.DisplayTitle(string.IsNullOrWhiteSpace(title) ? DisplayNameFor(path) : title),
             Withheld = _queueResume.Withheld,
             Guest = _queueResume.Guest,
+            Private = _history.IsFromPrivate(path),
         };
     }
 

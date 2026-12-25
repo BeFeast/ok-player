@@ -26,6 +26,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     private bool _disposed;
     private bool _renderingHooked;
     private volatile bool _forceRender;
+    private bool _skipFailed;  // it has been logged
     private int _updateQueued; // 1 while an answer to the engine waits for its turn on the UI thread
     private TimeSpan _lastRenderTime = TimeSpan.FromSeconds(-1);
     // Reply ids are shared across this ONE MpvContext (the VM attaches to the same engine): keep them distinct
@@ -63,6 +64,11 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     public static Action<string, string, string>? MpvLogMessage;
 
     private static void Diag(string s) { try { Diagnostics?.Invoke(s); } catch { } }
+
+    private static void LogMpv(string level, string prefix, string text)
+    {
+        try { MpvLogMessage?.Invoke(level, prefix, text); } catch { }
+    }
 
     public MpvVideoPanel()
     {
@@ -103,7 +109,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
             // Route mpv's own log messages to the host's logger (engine warnings around a freeze are gold).
             _mpv.LogMessageReceived += (lvl, prefix, text) =>
             {
-                try { MpvLogMessage?.Invoke(lvl.ToString(), prefix, text); } catch { }
+                LogMpv(lvl.ToString(), prefix, text);
             };
             _mpv.SetOption("vo", "libmpv");        // mandatory: the render API drives output
             _mpv.SetOption("hwdec", HardwareDecoding ? "auto-safe" : "no"); // hw decode (Settings -> Video)
@@ -295,7 +301,11 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
         if (!hasFrame || _swapChain != null)
             return hasFrame;
         // The video page has not been shown yet. The first swap chain draws the last frame that was taken here.
-        render.Skip();
+        if (render.Skip() is { } error && !_skipFailed)
+        {
+            _skipFailed = true; // once: it would be the same for every frame
+            LogMpv("Error", "render", $"a frame out of sight was not skipped, so the engine waits 200 ms for each: {error}");
+        }
         render.ReportSwap();
         return false;
     }

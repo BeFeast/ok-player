@@ -56,6 +56,12 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     /// <summary>It is a queue of a private session: see <see cref="QueueResume.Guest"/>.</summary>
     public bool Guest { get; set; }
 
+    /// <summary>What is parked was open in a private session itself: see
+    /// <see cref="OkPlayer.App.Services.HistoryService.IsFromPrivate"/> when it was parked. It is so again when it comes back,
+    /// also when an ordinary queue has come to the same file since. Unlike <see cref="Guest"/>, not what only waited here
+    /// during the session.</summary>
+    public bool Private { get; init; }
+
     /// <summary>The same with a queue of its own, which changes to this one do not reach.</summary>
     internal ParkedLane Copy(double? position)
     {
@@ -77,6 +83,7 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
             Title = Title,
             Withheld = Withheld,
             Guest = Guest,
+            Private = Private,
         };
     }
 

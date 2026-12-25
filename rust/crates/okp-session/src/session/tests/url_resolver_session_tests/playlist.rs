@@ -542,3 +542,99 @@ impl Drop for ReleaseFile {
         let _ = fs::write(&self.0, "");
     }
 }
+
+fn kept_in_history(session: &Session) -> Vec<String> {
+    let QueryResult::History {
+        result: HistoryQueryResult::WelcomeShelf { entries, .. },
+    } = session.query(&Query::History {
+        query: HistoryQuery::WelcomeShelf {
+            limit: 5,
+            utc_offset_seconds: 0,
+        },
+    })
+    else {
+        panic!("expected history");
+    };
+    entries
+        .into_iter()
+        .map(|entry| entry.source.location)
+        .collect()
+}
+
+/// The page is read only once the file `go` is there. Its first video is gone.
+fn a_page_with_a_gate(root: &Path) -> String {
+    write_fake_yt_dlp(
+        root,
+        r#"
+case "$*" in
+  *--flat-playlist*)
+    while [ ! -f "$(dirname "$0")/go" ]; do sleep 0.02; done
+    echo '{"entries":[{"id":"fixture0001"},{"id":"fixture0002"}]}' ;;
+  *fixture0001*) echo 'ERROR: Video unavailable' >&2; exit 1 ;;
+  *) echo '{"title":"Song","url":"http://127.0.0.1:9/item.mp4"}' ;;
+esac"#,
+    )
+}
+
+#[test]
+fn a_page_chosen_in_a_private_session_leaves_no_trace_when_its_video_starts_after_it() {
+    let tmp = TestDir::new();
+    let (session, engine) = fake_session();
+    configure_fake(&session, a_page_with_a_gate(tmp.path()));
+    let set_private = |enabled| {
+        session.dispatch(&Command::History {
+            action: HistoryAction::SetPrivate { enabled },
+        })
+    };
+    set_private(true);
+    session.dispatch(&open_url_cmd(PAGE));
+    set_private(false);
+    fs::write(tmp.path().join("go"), "").unwrap();
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert!(kept_in_history(&session).is_empty());
+}
+
+#[test]
+fn a_removed_video_stays_out_when_a_queue_comes_to_the_page_that_begins_with_it() {
+    let tmp = TestDir::new();
+    fs::write(tmp.path().join("go"), "").unwrap();
+    let (session, engine) = fake_session();
+    configure_fake(&session, a_page_with_a_gate(tmp.path()));
+    let video = "https://www.youtube.com/watch?v=fixture0002";
+    let before = "https://example.com/before.mp4";
+    session.dispatch(&open_url_cmd(video));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 1));
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| kept_in_history(&session) == [video]));
+    let source = |url: &str| MediaSource::from_item(&PlaylistItem::Url(url.to_owned()));
+    session.dispatch(&Command::History {
+        action: HistoryAction::Remove {
+            source: source(video),
+        },
+    });
+    assert!(kept_in_history(&session).is_empty());
+
+    session.dispatch(&Command::Playlist {
+        action: PlaylistAction::Open {
+            sources: vec![source(before), source(PAGE)],
+            subtitles: Vec::new(),
+        },
+    });
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| kept_in_history(&session) == [before]));
+    engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+    assert_eq!(lock(&engine.resolved_opens)[1].0.original_url, video);
+    loaded(&engine, 180.0);
+    assert!(wait_for(|| session.snapshot().status == Status::Playing));
+    assert_eq!(kept_in_history(&session), [before]);
+
+    session.dispatch(&open_url_cmd(video));
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 3));
+    loaded(&engine, 180.0);
+    assert!(wait_for(
+        || kept_in_history(&session).contains(&video.to_owned())
+    ));
+}

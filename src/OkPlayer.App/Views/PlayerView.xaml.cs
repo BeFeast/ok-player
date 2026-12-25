@@ -365,7 +365,10 @@ public sealed partial class PlayerView : UserControl
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
         if (has)
+        {
+            _history.Loaded(); // before anything asks whether it may be written down
             _navigation.Loaded();
+        }
         TellPosters();
         // While a load is in flight the spinner owns the canvas, unless the user went to Home or History.
         var page = ApplyPage();
@@ -2773,7 +2776,7 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             bool fromPrivate = _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, front: _currentPath,
-                returning: _returning is not null, _history.IsFromPrivate(pathOrUrl));
+                returning: _returning is not null, _returning?.Private ?? _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;
             // After the outgoing file, maybe this very one, was saved.
             _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null,

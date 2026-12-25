@@ -38,6 +38,19 @@ extension PlayerApp {
     // Restore when the normal profile opens, so Continue and History work
     // without forcing a visit to the Library tab first.
     func configureJellyfinSignIn(directory: URL) {
+        // A phone can start a film before Library has ever been shown.
+        jellyfinLibrary.libraryVisible = { [weak self] in
+            guard let self else { return false }
+            return navigation.section == .library && browser.chrome.librarySource == .jellyfin
+        }
+        jellyfinLibrary.stopDirectPlay = { [weak self] in
+            // A profile change can follow a new Open before its batch drains.
+            if case .snapshot(let current)? = self?.client?.query(.snapshot),
+               current.source?.isJellyfinStream == true {
+                self?.navigation.clear()
+                self?.closeMedia()
+            }
+        }
         jellyfinLibrary.musicSession.suspendPlayer = { [weak self] in
             guard let client = self?.client else { return .unavailable }
             let snapshot = client.store.snapshot
@@ -127,18 +140,6 @@ extension PlayerApp {
     }
 
     @MainActor private func makeJellyfinHost() -> NSView {
-        jellyfinLibrary.libraryVisible = { [weak self] in
-            guard let self else { return false }
-            return navigation.section == .library && browser.chrome.librarySource == .jellyfin
-        }
-        jellyfinLibrary.stopDirectPlay = { [weak self] in
-            // A profile change can follow a new Open before its batch drains.
-            if case .snapshot(let current)? = self?.client?.query(.snapshot),
-               current.source?.isJellyfinStream == true {
-                self?.navigation.clear()
-                self?.closeMedia()
-            }
-        }
         guard let localCatalog else { return NSView() }
         let content = LibraryBrowser(library: jellyfinLibrary, catalog: localCatalog, chrome: browser.chrome, close: { [weak self] in
             self?.closeJellyfinLibrary()

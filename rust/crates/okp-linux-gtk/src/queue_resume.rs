@@ -9,6 +9,7 @@
 //! stopped in a YouTube video waits for Play (#1313): a start asks YouTube for nothing.
 
 use super::*;
+use okp_core::history::HistoryMarks;
 use okp_core::queue_handoff::same_row;
 use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
 
@@ -315,7 +316,7 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
             || state.remote.is_unnamed(state.source_generation)
             || !chosen && names_nothing(&state)
     };
-    let loads = copy || load_chosen_item(state, row.clone(), chosen, private);
+    let loads = copy || load_chosen_item(state, row.clone(), open_intent(chosen), private);
     // It is saved while it plays, as any page the viewer opens.
     if loads
         && !copy
@@ -1044,9 +1045,13 @@ fn history_source(row: &PlaylistItem) -> PlaylistItem {
 
 /// What is under a song, or about to come back from there, when History is not told of it. Its
 /// return is no new open of the viewer's.
-pub(crate) fn kept_out_row(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
-    let row = queue.list().current()?;
-    Some(history_source(row)).filter(|source| state.history.is_source_suppressed(source))
+pub(crate) fn kept_out_row(
+    state: &PlayerState,
+    queue: &SessionPlaylist,
+) -> Option<(PlaylistItem, HistoryMarks)> {
+    let source = history_source(queue.list().current()?);
+    let marks = state.history.marks(&source);
+    (marks != HistoryMarks::default()).then_some((source, marks))
 }
 
 /// What was removed from History, or all of it, held the video under a song: it stays out until

@@ -100,21 +100,24 @@ final class BookmarkThumbnails: @unchecked Sendable {
         if let cached = images.object(forKey: nsKey) { return cached }
 
         let fileURL = cacheDir?.appendingPathComponent("bookmark-\(key).png")
-        if let fileURL, let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-           let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            let image = NSImage(cgImage: cgImage, size: NSSize(width: 56, height: 32))
-            lock.withLock {
-                if generation == expectedGeneration { images.setObject(image, forKey: nsKey) }
-            }
-            return image
+        let saved = fileURL.flatMap { CGImageSourceCreateWithURL($0 as CFURL, nil) }
+            .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        var turned: Bool?
+        if let fileURL, saved != nil, !privateNow, UprightPicture.isUnchecked(fileURL, of: path) {
+            turned = UprightPicture.isTurned(path)
         }
-
-        guard let cgImage = decode(path: path, time: time) else { return nil }
+        // An old picture on its side is made again, and serves on if that fails.
+        let made = saved == nil || turned == true ? decode(path: path, time: time) : nil
+        guard let cgImage = made ?? saved else { return nil }
         let image = NSImage(cgImage: cgImage, size: NSSize(width: 56, height: 32))
         let canPersist = lock.withLock { !isPrivate && generation == expectedGeneration }
-        if !privateNow && canPersist, let cacheDir, let fileURL, let png = pngData(cgImage) {
-            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-            try? png.write(to: fileURL, options: .atomic)
+        if !privateNow && canPersist, let cacheDir, let fileURL {
+            if let made, let png = pngData(made) {
+                try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                if (try? png.write(to: fileURL, options: .atomic)) != nil { UprightPicture.markChecked(fileURL) }
+            } else if turned == false {
+                UprightPicture.markChecked(fileURL)
+            }
         }
         // A decode may have overlapped a source or privacy change. Never
         // reinsert its image into a cache that the panel has already cleared.
