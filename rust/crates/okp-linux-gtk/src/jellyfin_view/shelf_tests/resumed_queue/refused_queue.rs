@@ -384,6 +384,8 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
             crate::playback::toggle_play_pause(state);
             queue.is_loaded(false);
             assert!(!state.borrow().history.awaiting_play(), "{what}");
+            let listed = queue.in_history(&item).is_some();
+            assert!(listed, "{what}: from the moment it plays");
             queue.player.until("it plays", || {
                 queue
                     .player
