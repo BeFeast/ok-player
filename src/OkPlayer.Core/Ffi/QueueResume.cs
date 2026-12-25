@@ -77,13 +77,13 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// has chosen it since.</summary>
     /// <param name="queue">The queue in front. A Jellyfin title has its new location there by now.</param>
     /// <param name="front">What is open or waits until now.</param>
-    /// <param name="returning">What was parked is brought back. History knows about it, unless it was chosen in a private
-    /// session that is over by now.</param>
-    /// <param name="wasPrivate"><see cref="OkPlayer.App.Services.HistoryService.IsFromPrivate"/> of it.</param>
+    /// <param name="returning">What was parked is brought back.</param>
+    /// <param name="wasPrivate"><see cref="OkPlayer.App.Services.HistoryService.IsFromPrivate"/> of it, or
+    /// <see cref="ParkedLane.Private"/> when it is brought back.</param>
     public bool OpensFromPrivate(string path, bool inQueue, Playlist? queue, string? front, bool returning, bool wasPrivate)
     {
         if (returning)
-            return _across;
+            return _across || wasPrivate;
         bool stream = Jellyfin.JellyfinPlayback.IsStream(path);
         bool entry = inQueue || (stream && queue?.Contains(path) == true);
         // Not the cursor of the queue for anything else: it may have moved on already.

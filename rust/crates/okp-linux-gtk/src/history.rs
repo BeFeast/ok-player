@@ -92,6 +92,17 @@ impl HistoryStore {
         self.0.dispatched(source, loaded, intent);
     }
 
+    /// How the open media was opened; see [`ShellHistory::current_intent`].
+    pub fn current_intent(&self) -> HistoryOpenIntent {
+        self.0.current_intent()
+    }
+
+    /// Keep `source` out as something of a private session; see
+    /// [`ShellHistory::suppress_private`].
+    pub fn suppress_private(&mut self, source: &PlaylistItem) {
+        self.0.suppress_private(source);
+    }
+
     /// Bring back the queue of the last start; see [`ShellHistory::restored`].
     pub fn restored(
         &mut self,

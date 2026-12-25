@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use okp_core::history::{
-    History, HistoryOpenIntent, HistoryOpenUpdate, HistoryProgressUpdate, HistoryRecordingSession,
-    HistoryWriteMode, HistoryWriteResult, Preferences,
+    History, HistoryMarks, HistoryOpenIntent, HistoryOpenUpdate, HistoryProgressUpdate,
+    HistoryRecordingSession, HistoryWriteMode, HistoryWriteResult, Preferences,
 };
 use okp_core::nfo_metadata::HistoryTitleUpdate;
 use okp_core::playlist::PlaylistItem;
@@ -304,8 +304,29 @@ impl HistoryStore {
         self.recording_session.suppress(source);
     }
 
+    /// Keep `source` out of History as something of a private session: until the viewer opens
+    /// it, or an ordinary queue comes to it.
+    pub fn suppress_private(&mut self, source: &PlaylistItem) {
+        self.recording_session.suppress_private(source);
+    }
+
+    /// See [`HistoryRecordingSession::queue_reached`].
+    pub(crate) fn queue_reached(&mut self, source: &PlaylistItem) {
+        self.recording_session.queue_reached(source);
+    }
+
+    /// Why `source` is kept out of History.
+    pub fn marks(&self, source: &PlaylistItem) -> HistoryMarks {
+        self.recording_session.marks(source)
+    }
+
+    /// See [`HistoryRecordingSession::restore_marks`].
+    pub fn restore_marks(&mut self, source: &PlaylistItem, marks: HistoryMarks) {
+        self.recording_session.restore_marks(source, marks);
+    }
+
     /// Whether lifecycle writes for `source` are suppressed for the rest of this
-    /// playback session (after removing or trashing the media that plays).
+    /// playback session (after removing or trashing the media that plays, or a private session).
     pub fn is_source_suppressed(&self, source: &PlaylistItem) -> bool {
         self.recording_session.is_suppressed(source)
     }

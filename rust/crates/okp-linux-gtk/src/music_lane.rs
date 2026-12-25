@@ -316,8 +316,8 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let before = state.borrow().source_generation;
     let opened = open_current(state, position, private);
     state.borrow_mut().opening_from_private = asked;
-    if let Some(row) = kept_out {
-        state.borrow_mut().history.suppress_source(&row);
+    if let Some((row, marks)) = kept_out {
+        state.borrow_mut().history.restore_marks(&row, marks);
     }
     if opened {
         {
