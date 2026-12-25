@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-image="${1:?usage: assert-linux-idle-osc-absent.sh IMAGE [LABEL]}"
+image="${1:?usage: assert-linux-idle-osc-absent.sh IMAGE [LABEL [BAND]]}"
 label="${2:-Idle canvas}"
+# The middle of the bar, WxH+X+Y. The default is its place in the 1120x680 window.
+band="${3:-1088x18+16+610}"
 
 if ! command -v magick >/dev/null 2>&1; then
   echo "Missing required tool: magick" >&2
@@ -13,13 +15,12 @@ if [[ ! -f "$image" ]]; then
   exit 2
 fi
 
-# The standard OSC occupies this band at the canonical 1120x680 window size.
 # Compare each pixel with a locally blurred version of the same band: approved
 # light and dark idle gradients have almost no high-frequency residual, while
 # the OSC pill edges and control glyphs remain strong regardless of theme.
 residual_mean="$(
   magick "$image" \
-    -crop 1088x18+16+610 +repage \
+    -crop "$band" +repage \
     -colorspace gray \
     \( +clone -blur 0x6 \) \
     -compose difference -composite \
