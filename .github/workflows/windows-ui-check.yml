@@ -139,6 +139,8 @@ jobs:
           - { name: captions, scenarios: "'captions', 'jellyfin-form'" }
           - { name: contrast, scenarios: "'settings-contrast'" }
           - { name: high-contrast, scenarios: "'high-contrast'" }
+          - { name: closing, scenarios: "'closing'" }
+          - { name: closing-sign-in, scenarios: "'closing-sign-in'" }
           - { name: light, scenarios: "'windows-light'" }
           - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
     steps:
