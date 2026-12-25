@@ -528,6 +528,9 @@ impl Model {
 /// An album was asked for, and then "Show adult content" was turned off.
 const CHOOSE_ALBUM_AGAIN: &str = "“Show adult content” was turned off. Choose the album again.";
 
+/// The same for a film that was on its way back from under a song.
+const CHOOSE_FILM_AGAIN: &str = "“Show adult content” was turned off. Choose the video again.";
+
 /// Where a film starts.
 #[derive(Clone, Copy)]
 pub(crate) enum VideoStart {
@@ -652,6 +655,12 @@ pub(crate) struct LibrarySurface {
     hidings: Cell<u64>,
     /// The libraries that the server lists without adult content.
     plain_roots: RefCell<HashSet<String>>,
+    /// The songs of an album are not told because adult content was turned off meanwhile.
+    songs_hidden: Cell<bool>,
+    /// Bumps with every film and album that is chosen here or from a phone.
+    choice: Cell<u64>,
+    /// The photo that is open in a window of its own.
+    photo_window: glib::WeakRef<gtk::Window>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
     /// When the albums of the Music page could not be read. They are asked for again.
@@ -922,6 +931,9 @@ impl LibrarySurface {
             policy_sent: Cell::new(None),
             hidings: Cell::new(0),
             plain_roots: RefCell::default(),
+            songs_hidden: Cell::new(false),
+            choice: Cell::new(0),
+            photo_window: glib::WeakRef::new(),
             plays_asked: Cell::new(0),
             albums_failed: Cell::new(None),
             policy_failed: Cell::new(None),
@@ -1311,7 +1323,9 @@ impl LibrarySurface {
         let hidings = self.hidings.get();
         self.send(request, move |me, reply| {
             if me.hidings.get() != hidings {
+                me.songs_hidden.set(true);
                 done(Vec::new());
+                me.songs_hidden.set(false);
                 return;
             }
             if let Some(error) = reply["error"].as_str() {
@@ -1354,7 +1368,7 @@ impl LibrarySurface {
         shuffle: bool,
         enqueue_only: bool,
     ) {
-        if tracks.is_empty() && self.policy_owed.get() {
+        if self.songs_hidden.get() {
             self.show_toast(CHOOSE_ALBUM_AGAIN);
         }
         if start_index >= tracks.len() {
@@ -1636,6 +1650,7 @@ impl LibrarySurface {
             if let (Some(open), Some(at)) = (open, playhead) {
                 okp_core::jellyfin::film_in_private(open, at.position, at.playing);
             }
+            self.retry_private_policy();
         } else {
             if let Some(open) = open {
                 okp_core::jellyfin::film_in_public(open);
@@ -1832,6 +1847,9 @@ impl LibrarySurface {
             crate::music_lane::retire_jellyfin(&self.state);
             self.hidings.set(self.hidings.get() + 1);
             self.hide_catalogue();
+            if self.returning.take().is_some() {
+                self.tell(CHOOSE_FILM_AGAIN);
+            }
         }
         let user = self.model.borrow().user.clone();
         if let Some(user) = user {
@@ -1857,6 +1875,10 @@ impl LibrarySurface {
         while let Some(child) = self.details_box.first_child() {
             self.details_box.remove(&child);
         }
+        if let Some(photo) = self.photo_window.upgrade() {
+            photo.destroy();
+        }
+        self.status.set_visible(false); // nobody hears what was loading
         self.render_collections();
         self.render_grid();
         self.notify_home_movies();
@@ -3062,6 +3084,7 @@ impl LibrarySurface {
             .default_height(720)
             .modal(false)
             .build();
+        self.photo_window.set(Some(&win));
         if let Some(parent) = self
             .page
             .root()
@@ -3224,6 +3247,7 @@ impl LibrarySurface {
         phone: Option<PhonePlay>,
     ) {
         let private = self.state.borrow().private_session;
+        self.choice.set(self.choice.get() + 1);
         self.open_chosen_video(id, version, start, phone, private);
     }
 
@@ -3257,6 +3281,7 @@ impl LibrarySurface {
         }
         self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
+        let (choice, chosen) = (self.choice.get(), self.state.borrow().chosen_open_serial);
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(request, move |me, reply| {
@@ -3264,7 +3289,22 @@ impl LibrarySurface {
             if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
                 return;
             }
+            // A place that was cleared while the server answered is gone.
+            let start = match start {
+                VideoStart::Resume(_) if me.viewing.clearings() != clearings => {
+                    VideoStart::Beginning
+                }
+                start => start,
+            };
             if me.hidings.get() != hidings {
+                let later =
+                    me.choice.get() != choice || me.state.borrow().chosen_open_serial != chosen;
+                if later {
+                    if let Some(phone) = &phone {
+                        phone.fail("Something else was chosen on the player.");
+                    }
+                    return;
+                }
                 // The new policy decides whether it opens, and says so when it does not.
                 me.open_chosen_video(id, version, start, phone, private);
                 return;
@@ -3289,13 +3329,6 @@ impl LibrarySurface {
             }
             let late = private && !me.state.borrow().private_session;
             let private = private || me.state.borrow().private_session;
-            // A place that was cleared while the server answered is gone.
-            let start = match start {
-                VideoStart::Resume(_) if me.viewing.clearings() != clearings => {
-                    VideoStart::Beginning
-                }
-                start => start,
-            };
             let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
             match reply["stream"].as_str() {
                 Some(stream) => {
@@ -3560,6 +3593,7 @@ impl LibrarySurface {
         append: bool,
     ) {
         if !append {
+            self.choice.set(self.choice.get() + 1);
             self.returning.take();
         }
         let private = self.state.borrow().private_session;

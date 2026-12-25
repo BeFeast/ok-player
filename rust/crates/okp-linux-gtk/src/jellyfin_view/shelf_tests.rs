@@ -203,6 +203,9 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
 }
 
 fn reply(host: &Host, route: &str, query: &str) -> Value {
+    if route.ends_with("/Ancestors") {
+        return json!([{"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}]);
+    }
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
     let rows: Vec<Value> = if route.ends_with("/Users/AuthenticateByName") {

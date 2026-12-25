@@ -342,18 +342,24 @@ fn an_album_that_was_chosen_before_the_switch_does_not_play() {
         let server = two_films_and_an_album();
         let folder = tempfile::tempdir().unwrap();
         let player = Player::plain_start(folder.path());
-        let (music, _given) = music_page(&player);
         player.sign_in(&server);
         for from_the_page in [false, true] {
             player.library.set_show_adult(true);
             player.settle();
             player.play_album(); // the client has listed it
             player.open_local("other.mkv");
+            player.library.show_toast("Next."); // the same text twice is no new toast
             player.toasts.borrow_mut().clear();
             if from_the_page {
-                let album = player.library.model.borrow().music_albums[0].clone();
-                assert_eq!(album.id, ALBUM);
-                music.play_remote_album(&album, 0, false, false);
+                // Its songs are not read yet: the page asks for them first, and then plays.
+                let library = Rc::clone(&player.library);
+                let (root, id) = (MUSIC.to_owned(), ALBUM.to_owned());
+                player
+                    .library
+                    .load_music_album_tracks(root, id, move |tracks| {
+                        let (root, id) = (MUSIC.to_owned(), ALBUM.to_owned());
+                        library.play_remote_music_album(root, id, tracks, 0, false, false);
+                    });
             } else {
                 let ids = vec![SONG.to_owned()];
                 player
@@ -479,5 +485,161 @@ fn a_cover_that_the_old_policy_owed_is_asked_for_again() {
         player.library.set_show_adult(true);
         player.settle();
         assert!(asked() > before);
+    });
+}
+
+/// The server did not answer the policy of a private session: it is asked again in it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_lost_policy_is_sent_again_in_a_private_session() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = shown_all(&server, folder.path());
+        player.set_private(true);
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.set_show_adult(false);
+        player.settle();
+        server.host.away.store(false, Ordering::SeqCst);
+        player.poll();
+        assert!(player.library.policy_owed.get(), "not at every poll");
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(31));
+        player.library.policy_failed.set(long_ago);
+        player.poll();
+        assert_eq!(player.lists_in_library(), [FILM]);
+        assert!(player.library.private_policy.get(), "that of the session");
+        player.keeps_no_place();
+    });
+}
+
+/// An album whose songs cannot be read says why, and is asked for again at the next click.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_that_the_server_does_not_tell_plays_at_the_next_click() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        let (music, _given) = music_page(&player);
+        player.sign_in(&server);
+        let album = player.library.model.borrow().music_albums[0].clone();
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.set_show_adult(true); // the page forgets the songs it has read
+        player.settle();
+        player.library.model.borrow_mut().music_albums.clear();
+        player.library.notify_music_albums();
+        music.play_remote_album(&album, 0, false, false);
+        player.settle();
+        assert!(player.shows_nothing());
+        assert_eq!(player.told(CHOOSE_ALBUM_AGAIN), 0, "nothing was turned off");
+
+        server.host.away.store(false, Ordering::SeqCst);
+        player.library.set_show_adult(false);
+        player.settle();
+        player.play_album(); // lists it again
+        player.open_local("other.mkv");
+        music.play_remote_album(&album, 0, false, false);
+        player.settle();
+        player.is_on_screen(&player.stream());
+    });
+}
+
+/// What the viewer chose after the switch is not replaced by what they chose before it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_later_choice_wins_over_one_from_before_the_switch() {
+    on_gtk_thread(|| {
+        for from_a_phone in [false, true] {
+            let server = Server::start(vec![film(FILM, "A Night at Sea"), film(OTHER, "Harbour")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.library.set_show_adult(true);
+            player.settle();
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            let hears = Rc::clone(&heard);
+            let phone = from_a_phone.then(|| {
+                PhonePlay::new(
+                    || true,
+                    move |message| hears.borrow_mut().push(message.to_owned()),
+                )
+            });
+            let start = VideoStart::Beginning;
+            player
+                .library
+                .open_video(FILM.to_owned(), None, start, phone);
+            player.library.set_show_adult(false);
+            player.library.play_home_movie(OTHER.to_owned(), 0.0);
+            player.settle();
+            let playing = player.library.playing_item(&player.stream());
+            assert_eq!(playing.as_deref(), Some(OTHER));
+            let expected: &[&str] = if from_a_phone {
+                &["Something else was chosen on the player."]
+            } else {
+                &[]
+            };
+            assert_eq!(*heard.borrow(), expected);
+        }
+    });
+}
+
+/// The history is cleared and the switch turned off before the server answers.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_cleared_place_stays_cleared_when_the_film_is_asked_for_again() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![reported(film(FILM, "A Night at Sea"), 60.0)]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.set_show_adult(true);
+        player.settle();
+        player.library.play_home_movie(FILM.to_owned(), 60.0);
+        player.library.viewing.places_cleared();
+        player.library.set_show_adult(false);
+        player.settle();
+        player.is_on_screen(&player.stream());
+        assert!(player.playback().time_pos.is_some_and(|time| time < 30.0));
+    });
+}
+
+/// A film on its way back from under a song, and a page that was still loading.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_switch_says_what_it_ended_and_leaves_no_loading_page() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        server.host.library.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = shown_all(&server, folder.path());
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.poll_at(20.0);
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.play_song("song.wav");
+        player.poll();
+        player.return_to_film();
+        player.library.open_root(MOVIES);
+        assert_eq!(player.library.status.text(), "Loading…");
+        player.library.set_show_adult(false);
+        assert_ne!(player.library.status.text(), "Loading…");
+        assert_eq!(player.told(CHOOSE_FILM_AGAIN), 1);
+        player.settle();
+        assert_ne!(player.library.status.text(), "Loading…");
+
+        // A photo in a window of its own.
+        player.library.set_show_adult(true);
+        player.settle();
+        player.library.open_root(MOVIES);
+        player.settle();
+        let photo = json!({"id":EPISODE,"title":"A photo","kind":"Photo"});
+        if let Some(folder) = player.library.model.borrow_mut().path.last_mut() {
+            folder.entries.push(photo.clone());
+        }
+        player.library.open_photo(&photo);
+        let window = player.library.photo_window.upgrade().expect("a window");
+        assert!(window.is_visible());
+        player.library.set_show_adult(false);
+        assert!(!window.is_visible());
     });
 }

@@ -203,6 +203,22 @@ impl LibrarySurface {
         }
     }
 
+    /// Nothing is listed in a private session either while the policy that was asked for in it has
+    /// not got through.
+    pub(super) fn retry_private_policy(&self) {
+        let failed = self.policy_failed.get();
+        let user = self.model.borrow().user.clone();
+        if let Some(user) = user
+            && self.policy_owed.get()
+            && self.policy_sent.get().is_none()
+            && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
+            && self.takes_a_policy()
+        {
+            self.epoch.set(self.epoch.get() + 1);
+            self.apply_visibility_mode(user, false, true);
+        }
+    }
+
     /// The Music page has no albums, or not all of them, because the server did not answer.
     pub(super) fn retry_albums(&self) {
         let failed = self.albums_failed.get();

@@ -2064,7 +2064,9 @@ impl MusicSurface {
         let Some(lib) = self.library.borrow().as_ref().and_then(|w| w.upgrade()) else {
             return;
         };
-        if let Some(tracks) = self.remote_tracks.borrow().get(&album.id).cloned() {
+        // An album without songs is one that the server did not tell: ask again.
+        let read = self.remote_tracks.borrow().get(&album.id).cloned();
+        if let Some(tracks) = read.filter(|tracks| !tracks.is_empty()) {
             lib.play_remote_music_album(
                 album.root_id.clone(),
                 album.id.clone(),
