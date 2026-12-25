@@ -512,8 +512,9 @@ pub(crate) fn mpris_tracklist_from_state(
 }
 
 pub(crate) fn mpris_tracklist_items_from_state(state: &PlayerState) -> Vec<PlaylistItem> {
-    // The queue names what plays, so a private session keeps it to itself.
-    if names_nothing(state) {
+    // The queue names what plays, so a private session keeps it to itself. What plays can be public
+    // while the rows around it are not, so it is all of them or none: `GoToTrack` counts them.
+    if names_nothing(state) || state.playlist.is_private() {
         return Vec::new();
     }
 

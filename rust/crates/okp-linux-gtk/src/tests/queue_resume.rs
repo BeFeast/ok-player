@@ -2633,6 +2633,8 @@ fn retry_repeats_the_choice_of_the_viewer_as_private_as_it_was() {
             );
             // The rest of a queue that a session went through is private.
             let rest = session_after && what == "a video in a queue";
+            let listed = mpris_snapshot_from_state(&state, None).tracklist;
+            assert_eq!(listed.is_empty(), private || rest, "{case}");
             assert_eq!(
                 state.playlist.is_kept_from_next_start(),
                 private || rest,
@@ -2841,8 +2843,10 @@ fn a_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up_as_it_
             assert_eq!(state.current_url.as_deref(), Some(PAGE));
             assert_eq!(state.url_resolver.is_private(), private);
             assert_eq!(names_nothing(&state), private);
-            let title = mpris_snapshot_from_state(&state, None).title;
-            assert_eq!(title == "OK Player", private, "{title}");
+            let desktop = mpris_snapshot_from_state(&state, None);
+            assert_eq!(desktop.title == "OK Player", private, "{}", desktop.title);
+            // The rows after it are private, so none is listed.
+            assert!(desktop.tracklist.is_empty() && desktop.can_go_next);
             drop(state);
             sync_queue_prefetch(&run.state);
         }
@@ -2900,4 +2904,67 @@ fn a_private_film_under_a_song_stays_unnamed_when_another_film_does_not_start() 
         Some(folder.item(0))
     );
     run.is_told_to_nobody();
+}
+
+#[test]
+fn a_private_row_that_takes_the_place_of_a_parked_title_that_is_gone_is_told_to_nobody() {
+    for session in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        assert!(play_list(&run.state, vec![folder.item(0)]));
+        run.until_loaded();
+        run.play_a_song(&folder);
+        {
+            // A title of the library, with a file behind it.
+            let gone = PlaylistItem::Url("okpjellyfin://later/film.mkv".to_owned());
+            let rows = vec![gone.clone(), folder.item(1)];
+            let list = okp_core::playlist::Playlist::from_items(rows, Some(&gone), false);
+            let mut state = run.state.borrow_mut();
+            state.lanes.parked_mut().unwrap().queue = SessionPlaylist::from(list);
+        }
+        run.session(session);
+        run.session(false);
+        crate::music_lane::retire_jellyfin(&run.state);
+        let _ = crate::music_lane::swap_lanes(&run.state);
+        run.until_loaded();
+        assert_eq!(
+            current_history_source(&run.state.borrow()),
+            Some(folder.item(1))
+        );
+        if session {
+            run.is_told_to_nobody();
+            assert!(names_nothing(&run.state.borrow()));
+        } else {
+            run.is_public();
+        }
+    }
+}
+
+#[test]
+fn a_late_private_request_for_the_video_that_is_put_away_leaves_its_queue_to_the_viewer() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        let public = run.items();
+        run.answer_with(&folder, NEVER);
+        run.private(true);
+        assert!(play_list(&run.state, vec![folder.item(4)]));
+        run.until_loaded();
+        run.private(false);
+        assert!(run.state.borrow().put_away.is_some());
+        let request = LaunchRequest::Open(PlaylistItem::Url(PAGE.to_owned()));
+        let request = if private {
+            LaunchRequest::Private(Box::new(request))
+        } else {
+            request
+        };
+        deliver_launch_request(&run.delivery, &run.state, request);
+        assert_eq!(run.state.borrow().current_url.as_deref(), Some(PAGE));
+        assert_eq!(names_nothing(&run.state.borrow()), private);
+        assert_eq!(run.state.borrow().put_away.is_some(), private);
+        assert_eq!(run.items() == public, !private);
+        run.poll();
+        run.stop();
+        folder.comes_back(&public);
+    }
 }
