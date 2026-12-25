@@ -268,6 +268,7 @@ impl ShellHistory {
     pub fn close(&mut self) {
         self.history.save_progress(&mut self.queue, Instant::now());
         self.history.current = None;
+        self.history.behind_refusal = None;
         self.status = PlaybackStatus::Idle;
         self.observed_choices = None;
     }

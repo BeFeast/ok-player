@@ -2568,7 +2568,18 @@ fn only_a_file_that_another_one_leads_to_and_that_loads_loses_the_mark_of_a_priv
         change(&mut opened);
         history.returned_as(&opened);
     }
-    let ways: [(&str, bool, Then); 13] = [
+    let ways: [(&str, bool, Then); 14] = [
+        (
+            "the engine refuses another one before the song",
+            false,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, QueueAdvance);
+                let gone = PlaylistItem::Local("/media/gone.mkv".into());
+                history.open_dispatched(gone, false, Explicit);
+                a_song_comes_and_goes(history, film, queue, |_| {});
+                loads(history, queue);
+            },
+        ),
         (
             "a song plays over it before it loads",
             false,

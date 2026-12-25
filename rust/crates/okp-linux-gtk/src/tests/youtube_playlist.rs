@@ -385,7 +385,32 @@ fn a_removed_video_stays_out_when_a_queue_comes_to_the_page_that_begins_with_it(
 /// #1641: a song is played before the page is read.
 #[test]
 fn the_first_video_of_a_page_that_comes_back_from_under_a_song_opens_as_the_page_did() {
-    for (chosen, refused) in [(false, false), (false, true), (true, false)] {
+    /// When the player refuses another open at once.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Refused {
+        Never,
+        BeforeTheSong,
+        OverTheSong,
+    }
+    // An address of the library that is gone.
+    let refuse = |state: &Rc<RefCell<PlayerState>>| {
+        let gone = PlaylistItem::Url("okpjellyfin://later/film.mkv".to_owned());
+        let lane = okp_core::media_lanes::MediaLane::Video;
+        assert!(!crate::music_lane::start_lane(
+            state,
+            lane,
+            vec![gone],
+            0,
+            0.0
+        ));
+    };
+    for (chosen, refused) in [
+        (false, Refused::Never),
+        (false, Refused::BeforeTheSong),
+        (false, Refused::OverTheSong),
+        (true, Refused::Never),
+        (true, Refused::BeforeTheSong),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let state = player(root.path());
         let video = PlaylistItem::Url("https://www.youtube.com/watch?v=fixture0001".to_owned());
@@ -406,6 +431,9 @@ fn the_first_video_of_a_page_that_comes_back_from_under_a_song_opens_as_the_page
         }
         // As the poll of the window does.
         crate::music_lane::sync_loaded(&state, has_loaded_media(&state));
+        if refused == Refused::BeforeTheSong {
+            refuse(&state);
+        }
         let lane = okp_core::media_lanes::MediaLane::Music;
         assert!(crate::music_lane::start_lane(
             &state,
@@ -414,17 +442,8 @@ fn the_first_video_of_a_page_that_comes_back_from_under_a_song_opens_as_the_page
             0,
             0.0
         ));
-        if refused {
-            // An address of the library that is gone.
-            let gone = PlaylistItem::Url("okpjellyfin://later/film.mkv".to_owned());
-            let lane = okp_core::media_lanes::MediaLane::Video;
-            assert!(!crate::music_lane::start_lane(
-                &state,
-                lane,
-                vec![gone],
-                0,
-                0.0
-            ));
+        if refused == Refused::OverTheSong {
+            refuse(&state);
         }
         assert_eq!(
             crate::music_lane::swap_lanes(&state),
@@ -433,7 +452,7 @@ fn the_first_video_of_a_page_that_comes_back_from_under_a_song_opens_as_the_page
         settle(&state);
         assert_eq!(current_history_source(&state.borrow()), Some(video.clone()));
         let removed = state.borrow().history.marks(&video).removed;
-        assert_eq!(removed, !chosen, "refused: {refused}");
+        assert_eq!(removed, !chosen, "refused: {refused:?}");
     }
 }
 

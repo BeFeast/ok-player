@@ -80,6 +80,9 @@ pub(crate) struct SessionHistory {
     retention: HistoryRetention,
     resume_enabled: bool,
     current: Option<Current>,
+    /// The engine refused an open, so the history follows nothing. What was open then is in
+    /// front still, and this is how that came about.
+    behind_refusal: Option<OpenedAs>,
     /// The remembered position [`SessionHistory::prepare`] gave the open being
     /// dispatched.
     prepared_resume: Option<f64>,
@@ -180,6 +183,14 @@ impl OpenedAs {
 }
 
 impl Current {
+    fn opened_as(&self) -> OpenedAs {
+        OpenedAs {
+            source: self.source.clone(),
+            intent: self.intent,
+            reached: self.reached,
+        }
+    }
+
     /// Nothing the history knew about it is applied or announced once it has loaded.
     fn forget_remembered(&mut self) {
         self.resumed_at = None;
@@ -236,6 +247,7 @@ impl SessionHistory {
             retention,
             resume_enabled: true,
             current: None,
+            behind_refusal: None,
             prepared_resume: None,
             save_failing,
             unsaved_since,
@@ -250,6 +262,11 @@ impl SessionHistory {
     /// Navigation within a guest queue can outlive the private-mode toggle.
     pub(crate) fn suppress_guest_item(&mut self, source: &PlaylistItem) {
         self.store.suppress_private(source);
+        if let Some(behind) = &mut self.behind_refusal
+            && behind.source == *source
+        {
+            behind.reached = false;
+        }
         if let Some(current) = self.current.as_mut()
             && current.source == *source
         {
@@ -454,8 +471,12 @@ impl SessionHistory {
         // `prepare_open` saved the progress of the media this replaces.
         let replaced = self.current.take();
         if !accepted {
+            if let Some(replaced) = replaced {
+                self.behind_refusal = Some(replaced.opened_as());
+            }
             return None;
         }
+        self.behind_refusal = None;
         if self.private_session {
             // It says nothing about what the viewer removed: that stays out after the session.
             self.store.suppress_private(&source);
@@ -497,11 +518,8 @@ impl SessionHistory {
 
     /// How the media the history follows came to be open.
     pub(crate) fn opened_as(&self) -> Option<OpenedAs> {
-        self.current.as_ref().map(|current| OpenedAs {
-            source: current.source.clone(),
-            intent: current.intent,
-            reached: current.reached,
-        })
+        let current = self.current.as_ref().map(Current::opened_as);
+        current.or_else(|| self.behind_refusal.clone())
     }
 
     /// What was set aside is open again: it goes on as it was `opened` at first. The first video
@@ -520,9 +538,8 @@ impl SessionHistory {
     /// How the media the history follows was opened. The first video of a playlist page opens
     /// in the place of the page, and in the same way.
     pub(crate) fn current_intent(&self) -> HistoryOpenIntent {
-        self.current
-            .as_ref()
-            .map_or(HistoryOpenIntent::Explicit, |current| current.intent)
+        self.opened_as()
+            .map_or(HistoryOpenIntent::Explicit, |opened| opened.intent)
     }
 
     /// The open just dispatched continues the page that was playing, as a copy that
@@ -591,6 +608,7 @@ impl SessionHistory {
             Command::Close {} => {
                 self.save_progress(queue, now);
                 self.current = None;
+                self.behind_refusal = None;
                 return;
             }
             Command::SetPaused { .. } | Command::TogglePause {} => {
@@ -1244,6 +1262,9 @@ impl SessionHistory {
                     return HistoryActionResult::Unchanged {};
                 }
                 self.private_session = *enabled;
+                if let Some(behind) = &mut self.behind_refusal {
+                    behind.reached = false;
+                }
                 if *enabled && let Some(current) = self.current.as_mut() {
                     // Saving a guest sample after switching back would reveal it.
                     // Only a later explicit open can release the write guard.
@@ -1580,6 +1601,8 @@ impl SessionHistory {
     }
 
     pub(crate) fn forget_current_if(&mut self, source: &PlaylistItem) {
+        self.behind_refusal
+            .take_if(|behind| behind.source == *source);
         if self
             .current
             .as_ref()
