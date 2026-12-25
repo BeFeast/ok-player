@@ -17,7 +17,10 @@ impl LibrarySurface {
         let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
             return;
         };
-        if (self.private_policy.get() || self.policy_owed.get()) && self.takes_a_policy() {
+        // What the viewer chose goes ahead of what a policy would end.
+        if (self.private_policy.get() || self.policy_owed.get())
+            && (chosen.is_some() || self.takes_a_policy())
+        {
             self.private_policy.set(false);
             self.policy_owed.set(false);
             // Signed in during a private session. What follows comes back here.
@@ -65,15 +68,25 @@ impl LibrarySurface {
         }
     }
 
-    /// Whether a new policy would end nothing that plays. A film of the library goes on. A song
-    /// that began in the private session would end with that policy, which is applied when the
-    /// song is over.
-    fn takes_a_policy(&self) -> bool {
+    /// Whether a new policy would end nothing that plays or is set aside. A film of the library goes
+    /// on. A song that began in the private session would end with that policy, which is applied
+    /// when the song is over, or once an album under a film is gone. A film that is on its way to
+    /// the screen would not open. Whatever the viewer opens that needs the policy does not wait:
+    /// see [`Self::send_due_policy`].
+    pub(super) fn takes_a_policy(&self) -> bool {
+        use okp_core::jellyfin::{
+            awaits_opening, is_direct_play, is_withdrawn_song, outlives_policy,
+        };
         let state = self.state.borrow();
-        let ends = state.current_url.as_deref().is_some_and(|open| {
-            okp_core::jellyfin::is_direct_play(open) && !okp_core::jellyfin::outlives_policy(open)
+        let open = state.current_url.as_deref();
+        if self.plays_asked.get() > 0 || open.is_some_and(awaits_opening) {
+            return false;
+        }
+        let ends = open.is_some_and(|open| {
+            is_direct_play(open) && !outlives_policy(open) && !is_withdrawn_song(open)
         });
-        !ends || queue_resume::title_waits(&state)
+        queue_resume::title_waits(&state)
+            || !(ends || crate::music_lane::parks_library_album(&state))
     }
 
     /// Whether [`Self::resume_queue`] would send a policy that did not get through.
@@ -174,11 +187,15 @@ impl LibrarySurface {
     }
 
     /// A film plays, and the core keeps no place of it until a policy gets through.
-    pub(super) fn retry_policy(&self) {
+    pub(super) fn retry_policy(&self, open: Option<&str>) {
+        // One that was paused through a private session is not followed while the core has no policy.
+        let film = open.is_some_and(|open| {
+            self.playing_item(open).is_some() && okp_core::jellyfin::keeps_place(open)
+        });
         let failed = self.policy_failed.get();
         if self.policy_sent.get().is_none()
             && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
-            && self.viewing.followed().is_some()
+            && (film || self.viewing.followed().is_some())
             && self.sends_owed_policy()
         {
             self.resume_queue(None);
@@ -206,8 +223,12 @@ impl LibrarySurface {
             && !self.viewing.has_refused(stream)
             && okp_core::jellyfin::keeps_place(stream)
         {
-            self.viewing
-                .watch(self.client(), stream, false, self.viewing_writable.get());
+            let writable = self.viewing_writable.get();
+            if okp_core::jellyfin::is_saved_playlist_stream(stream) {
+                self.viewing.watch(self.client(), stream, false, writable);
+            } else {
+                self.viewing.watch_again(self.client(), stream, writable);
+            }
         }
     }
 

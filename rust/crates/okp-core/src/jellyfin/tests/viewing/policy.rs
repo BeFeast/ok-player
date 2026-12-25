@@ -1,7 +1,7 @@
 //! A new content policy over a film that plays (#1606), and a film that the viewer chose before
 //! the policy that opens it (#1605).
 use super::*;
-use crate::jellyfin::{film_event, outlives_policy};
+use crate::jellyfin::{awaits_opening, film_event, is_withdrawn_song, outlives_policy};
 use std::fs;
 use std::path::Path;
 
@@ -328,4 +328,58 @@ fn a_film_opened_by_its_id_in_a_private_session_starts_at_zero_and_leaves_no_tra
     assert!(dir.path().read_dir().unwrap().next().is_none());
     let asked = &calls.join().unwrap()[1].line;
     assert!(asked.contains("enableUserData=false"), "{asked}");
+}
+
+/// #1618: the shelf that lists it may be there before the history, which names the edition.
+#[test]
+fn a_listed_film_opens_in_the_edition_its_place_was_kept_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = || (200, original(&["edit", "cut"]), "");
+    let mut listed = unseen();
+    listed["MediaSourceCount"] = json!(2);
+    let (url, _) = serve_with_headers(vec![
+        (200, account(1), ""),
+        rows(&json!([listed])),
+        two(),
+        (206, vec![0], PROBE),
+        two(),
+        (206, vec![0], PROBE),
+        two(),
+        two(),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let ask = json!({"action":"play","id":ID,"version":"cut"});
+    let play = request(&mut client, ask);
+    request(&mut client, observe(&play["stream"], 1199.0, false));
+    request(&mut client, observe(&play["stream"], 1200.0, true));
+
+    let ask = json!({"action":"play","id":ID,"lookup":true});
+    let play = request(&mut client, ask);
+    assert_eq!(play["version"], "cut", "{play}");
+    assert_eq!(play["resumeAt"], 1200.0);
+    // The first of them, as asked for, and as every shell that does not look up.
+    for ask in [
+        json!({"action":"play","id":ID,"lookup":true,"edition":""}),
+        json!({"action":"play","id":ID}),
+    ] {
+        let play = request(&mut client, ask);
+        assert_eq!(play["versions"][0]["id"], "edit", "{play}");
+    }
+}
+
+#[test]
+fn a_policy_takes_back_an_address_that_was_not_opened_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = serve_with_headers(opened());
+    let (mut client, stream) = plays(dir.path(), &url);
+    let stream = stream.as_str().unwrap();
+    assert!(awaits_opening(stream));
+    assert!(!awaits_opening("okpjellyfin://another/Jellyfin.mkv"));
+    request(&mut client, policy(dir.path(), true, false));
+    assert!(!awaits_opening(stream));
+    assert!(is_withdrawn_song("okpjellyfin://gone/Music.audio"));
+    assert!(!is_withdrawn_song(stream));
 }

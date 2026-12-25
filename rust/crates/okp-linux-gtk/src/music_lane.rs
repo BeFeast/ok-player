@@ -48,8 +48,13 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
     if keep_parked_film && parked_library_film(&state).is_some() {
         return;
     }
+    drop_parked_rows(&mut state, remote);
+}
+
+/// Take the rows that `gone` names out of the parked queue, and the queue with its last one.
+fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
     if let Some(parked) = state.lanes.parked_mut()
-        && parked.queue.remove_unavailable_matching(remote)
+        && parked.queue.remove_unavailable_matching(gone)
         && parked.queue.list().current().is_none()
     {
         if parked.queue.select_first_remaining() {
@@ -60,6 +65,26 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
             state.lanes.drop_parked();
         }
     }
+}
+
+/// A content policy has withdrawn the songs of a library album. The return pill does not offer
+/// what cannot play.
+pub(crate) fn drop_withdrawn_album(state: &mut PlayerState) {
+    drop_parked_rows(
+        state,
+        |item| matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_withdrawn_song(url)),
+    );
+}
+
+/// Whether an album of the library is set aside that a new content policy would end.
+pub(crate) fn parks_library_album(state: &PlayerState) -> bool {
+    state.lanes.parked().is_some_and(|parked| {
+        let mut rows = parked.queue.list().items().iter();
+        rows.any(|row| {
+            matches!(row, PlaylistItem::Url(url)
+                if okp_core::jellyfin::queued_music_track(url).is_some())
+        })
+    })
 }
 
 /// Append to Music even while the video lane is in front.
@@ -357,6 +382,7 @@ fn video_or_album_starts(
         crate::queue_resume::parked_queue_goes(state);
     }
     state.lanes.started(lane, outgoing);
+    drop_withdrawn_album(state);
 }
 
 /// The lanes follow the engine: a closed source leaves nothing loaded.
