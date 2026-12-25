@@ -3190,7 +3190,7 @@ public sealed partial class PlayerView : UserControl
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
-            (_queueReturn.Front?.Row == path || !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath)))
+            (_queueReturn.Front?.Row == path || QueueWaits || !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath)))
         {
             PlayFromPlaylist(path, keepPage: false);
         }

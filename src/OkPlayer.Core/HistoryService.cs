@@ -357,6 +357,14 @@ public sealed class HistoryService
         }
     }
 
+    /// <summary>A queue of a private session waits at this one, which has not been open: it is of the session as well
+    /// (<see cref="IsFromPrivate"/>).</summary>
+    internal void WaitsFromPrivate(string path)
+    {
+        lock (_lock)
+            _openedInPrivate.Add(Key(path));
+    }
+
     /// <summary>It was closed when a private session began, and waits again as it did before it.</summary>
     public void OnlyWaited(string path)
     {

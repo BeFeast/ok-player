@@ -5,6 +5,9 @@ namespace OkPlayer.Core;
 /// <summary>The numbers of the tracks to play: -1 for none, null where libmpv chooses.</summary>
 public sealed record TrackChoice(int? Audio = null, int? Subtitle = null, int? SecondSubtitle = null)
 {
+    /// <summary>In place of a number, once a file has loaded: libmpv chooses again.</summary>
+    public const int Auto = int.MinValue;
+
     /// <summary>This one, and <paramref name="other"/> where it says nothing.</summary>
     public TrackChoice Or(TrackChoice other) =>
         new(Audio ?? other.Audio, Subtitle ?? other.Subtitle, SecondSubtitle ?? other.SecondSubtitle);
@@ -26,6 +29,7 @@ public sealed record TrackChoice(int? Audio = null, int? Subtitle = null, int? S
     {
         var (sounds, texts) = (audio.ToHashSet(), subtitles.ToHashSet());
         return [.. All.Where(track => track.Number < 0 || (track.Name == "aid" ? sounds : texts).Contains(track.Number))
+            .OrderBy(track => track.Number == Auto) // it does not choose what the second subtitles have
             .Select(track => (track.Name, Text(track.Number)))];
     }
 
@@ -34,7 +38,7 @@ public sealed record TrackChoice(int? Audio = null, int? Subtitle = null, int? S
         new[] { ("aid", Audio), ("sid", Subtitle), ("secondary-sid", SecondSubtitle) }
             .Where(track => track.Item2 is < 0 or > 0).Select(track => (track.Item1, track.Item2!.Value));
 
-    private static string Text(int number) => number < 0 ? "no" : number.ToString(CultureInfo.InvariantCulture);
+    private static string Text(int number) => number == Auto ? "auto" : number < 0 ? "no" : number.ToString(CultureInfo.InvariantCulture);
 }
 
 /// <summary>What the viewer has changed for the film that is open. When the same film has to be loaded once more, it is to go
@@ -105,7 +109,8 @@ public sealed record MediaTrack(long Number, string? Language = null, bool Defau
 
 /// <summary>A track the viewer has chosen by hand, or -1 for none.</summary>
 /// <param name="Among">All that the file had to choose from.</param>
-public sealed record HandTrack(int Number, IReadOnlyList<MediaTrack> Among)
+/// <param name="Recorded">It is from History: the viewer goes on with a series where they have left it.</param>
+public sealed record HandTrack(int Number, IReadOnlyList<MediaTrack> Among, bool Recorded = false)
 {
     /// <summary>The number for a file with these tracks. "None" fits every file, as in libmpv.</summary>
     internal int? For(IReadOnlyList<MediaTrack> tracks) => Number < 0 || Among.SequenceEqual(tracks) ? Number : null;
@@ -123,7 +128,9 @@ public sealed record HandTracks(HandTrack? Audio = null, HandTrack? Subtitle = n
 /// <param name="ByHand">What the entries after it go on with.</param>
 /// <param name="Follows">This one goes on with that too.</param>
 /// <param name="First">The tracks to load it with.</param>
-public sealed record FilmOpen(TrackChoice Choice, FilmLook? Look, HandTracks ByHand, bool Follows, TrackChoice First);
+/// <param name="Recorded">Its own are from History.</param>
+public sealed record FilmOpen(
+    TrackChoice Choice, FilmLook? Look, HandTracks ByHand, bool Follows, TrackChoice First, bool Recorded);
 
 /// <summary>The tracks of the film that is open: which are to play, and the subtitle files the viewer adds. libmpv answers for
 /// each file in the order they were given to it, perhaps when another film is open. Call it from the UI thread.</summary>
@@ -136,6 +143,9 @@ public sealed class FilmTracks
     private int _film;
     private bool _choseAudio, _choseSubtitle;
     private bool _follows; // it has no tracks of its own, and goes on with those of ByHand
+    private bool _recorded; // its own tracks are from History
+    private bool _loaded;
+    private TrackChoice _first = new(); // what libmpv was given with it
     private IReadOnlyList<MediaTrack> _sounds = [], _texts = []; // of the last file that loaded
 
     /// <summary>The files that were loaded.</summary>
@@ -144,7 +154,8 @@ public sealed class FilmTracks
     /// <summary>The film's own, to be set once it has loaded.</summary>
     public TrackChoice Choice { get; private set; } = new();
 
-    /// <summary>What the viewer has chosen by hand in this queue.</summary>
+    /// <summary>What the viewer has chosen by hand in this queue. Where they have not, what History had for the last entry that
+    /// was watched before: they chose it then.</summary>
     public HandTracks ByHand { get; private set; } = new();
 
     /// <summary>A file is about to open. Nothing changes before <see cref="Opens"/>.</summary>
@@ -158,15 +169,15 @@ public sealed class FilmTracks
         TrackChoice choice = look?.OfFilm ?? own;
         HandTracks byHand = back is not null ? back.ByHand ?? new() : look is not null || inQueue ? ByHand : new();
         bool follows = inQueue && !recorded && look is null && back is null;
-        // A number that may be wrong is not given along: libmpv drops it only when the file before had other tracks.
-        return new(choice, look, byHand, follows, follows ? choice.Or(byHand.For(_sounds, _texts)) : choice);
+        // A number that may be wrong is not given along. Loaded takes back one that was.
+        return new(choice, look, byHand, follows, follows ? choice.Or(byHand.For(_sounds, _texts)) : choice, recorded && look is null);
     }
 
     /// <summary>It is opened.</summary>
     public void Opens(FilmOpen film)
     {
         Opened(film.Choice, film.Look);
-        (ByHand, _follows) = (film.ByHand, film.Follows);
+        (ByHand, _follows, _first, _recorded) = (film.ByHand, film.Follows, film.First, film.Recorded);
     }
 
     /// <summary>Another film is opened, or the same once more. Or none.</summary>
@@ -177,6 +188,7 @@ public sealed class FilmTracks
         _files.Clear();
         _again.Clear();
         (Choice, _look, ByHand, _follows) = (choice ?? new(), look, new(), false);
+        (_first, _recorded, _loaded) = (Choice, false, false);
         (_choseAudio, _choseSubtitle) = (false, false);
         foreach (string file in look?.SubtitleFiles ?? [])
             _again.Enqueue(file);
@@ -186,15 +198,41 @@ public sealed class FilmTracks
     /// <returns>What to set.</returns>
     public TrackChoice Loaded(IEnumerable<MediaTrack> sounds, IEnumerable<MediaTrack> texts)
     {
-        (_sounds, _texts) = (Listed(sounds), Listed(texts));
-        return _follows ? Choice.Or(ByHand.For(_sounds, _texts)) : Choice;
+        (_sounds, _texts, _loaded) = (Listed(sounds), Listed(texts), true);
+        TrackChoice choice = _follows ? Choice.Or(ByHand.For(_sounds, _texts)) : Choice;
+        TakeRecorded();
+        // A number that came with it is not taken back by libmpv when a song or the like has played since it was chosen.
+        return new(
+            choice.Audio ?? (_first.Audio > 0 && !_choseAudio ? TrackChoice.Auto : null),
+            choice.Subtitle ?? (_first.Subtitle > 0 && !_choseSubtitle ? TrackChoice.Auto : null),
+            choice.SecondSubtitle ?? (_first.SecondSubtitle > 0 && !_choseSubtitle ? -1 : null));
+    }
+
+    /// <summary>What History had for this one is for the next entries what the viewer chose, unless they have chosen something
+    /// since.</summary>
+    private void TakeRecorded()
+    {
+        if (!_recorded || !_loaded)
+            return;
+        ByHand = ByHand with
+        {
+            Audio = Choice.Audio < 0 ? ByHand.Audio : Of(ByHand.Audio, Choice.Audio, _sounds),
+            Subtitle = Of(ByHand.Subtitle, Choice.Subtitle, _texts),
+        };
+
+        // "None" of a file that has none says nothing.
+        static HandTrack? Of(HandTrack? before, int? number, IReadOnlyList<MediaTrack> tracks) =>
+            (before is null or { Recorded: true }) && number is { } own && (own < 0 ? tracks.Count > 0 : tracks.Any(track => track.Number == own))
+                ? new(own, tracks, Recorded: true) : before;
     }
 
     /// <summary>History was read only now, and has this for the film.</summary>
     public void Remembered(TrackChoice choice)
     {
-        _follows &= choice is { Audio: null, Subtitle: null };
+        _recorded |= choice is not { Audio: null, Subtitle: null };
+        _follows &= !_recorded;
         Choice = Choice.Or(new(_choseAudio ? null : choice.Audio, _choseSubtitle ? null : choice.Subtitle));
+        TakeRecorded();
     }
 
     /// <summary>The viewer chooses a sound. The subtitles stay as they are, also those that are still to come back.</summary>

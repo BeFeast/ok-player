@@ -32,7 +32,13 @@ public sealed record QueueRowsAnswer(IReadOnlyList<QueueRowChange> Rows, double?
 /// <param name="PutAway">It waited before a private session and was put away for it, so it is kept in the session too.</param>
 public sealed record FrontQueue(
     Playlist? Playlist, string? Source, double? Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video,
-    bool PutAway = false);
+    bool PutAway = false)
+{
+    /// <summary>A queue that has stopped before its current entry: the next start goes on with that.</summary>
+    /// <param name="remembered">Its place in History. Without one it starts at its beginning.</param>
+    public static FrontQueue Stopped(Playlist queue, double? remembered, bool autoAdvance, MediaLane lane) =>
+        new(queue, queue.Current, remembered ?? 0, autoAdvance, lane);
+}
 
 /// <summary>
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
@@ -89,6 +95,15 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         // Not the cursor of the queue for anything else: it may have moved on already.
         bool same = MediaPathComparer.Instance.Equals(path, front) || (stream && queue?.Current == path);
         return _across || (entry && _guest && (!same || wasPrivate));
+    }
+
+    /// <summary>The queue in front has stopped before this entry, which opens when the viewer presses Play, perhaps after the
+    /// private session the queue is of. It is as private then as if the queue had come to it by itself. One of an ordinary queue
+    /// stays ordinary, also when it waits through a private session.</summary>
+    public void StopsAt(OkPlayer.App.Services.HistoryService history, string path)
+    {
+        if (OpensFromPrivate(inQueue: true))
+            history.WaitsFromPrivate(path);
     }
 
     /// <summary>Whether YouTube must not be asked with the viewer's sign-in for the video that opens now: during a private

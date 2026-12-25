@@ -178,8 +178,8 @@ public sealed class FilmLookTests
         Assert.Equal(new TrackChoice(1, 1, 2), _tracks.Loaded(Sounds, Texts));
 
         Next();
-        _tracks.Remembered(new(2, -1)); // History was read only now
-        Assert.Equal(new TrackChoice(2, -1), _tracks.Loaded(Sounds, Texts));
+        _tracks.Remembered(new(2, -1)); // History was read only now, and the second subtitles were given with it
+        Assert.Equal(new TrackChoice(2, -1, -1), _tracks.Loaded(Sounds, Texts));
         Next();
         _tracks.Remembered(new()); // and knows nothing of it
         Assert.Equal(new TrackChoice(1, 1, 2), _tracks.Loaded(Sounds, Texts));
@@ -202,11 +202,72 @@ public sealed class FilmLookTests
         };
         Choose();
         Next();
-        Assert.Equal(new TrackChoice(Audio: 1), _tracks.Loaded(Sounds, others));
+        Assert.Equal(new TrackChoice(1, TrackChoice.Auto, -1), _tracks.Loaded(Sounds, others));
         Assert.Equal(new TrackChoice(Audio: 1), Next().First); // perhaps that one is like this
         Assert.Equal(new TrackChoice(1, 1, 2), _tracks.Loaded(Sounds, Texts));
         Next();
-        Assert.Equal(new TrackChoice(null, 1, 2), _tracks.Loaded(others, Texts));
+        Assert.Equal(new TrackChoice(TrackChoice.Auto, 1, 2), _tracks.Loaded(others, Texts));
+    }
+
+    /// <summary>From Home, from History or after a restart. The viewer chose its tracks when they watched it before.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // History is read only after it has loaded
+    public void A_series_goes_on_with_the_tracks_that_History_has_for_the_episode_it_goes_on_with(bool late)
+    {
+        void Continue(TrackChoice own)
+        {
+            Next(late ? null : own, recorded: !late, inQueue: false);
+            _tracks.Loaded(Sounds, Texts);
+            if (late)
+                _tracks.Remembered(own);
+        }
+        Continue(new(1, -1));
+        Assert.Equal(new TrackChoice(1, -1), Next().First);
+        Assert.Equal(new TrackChoice(1, -1), _tracks.Loaded(Sounds, Texts));
+        Next(new(2, 1), recorded: true); // another one that was watched
+        _tracks.Loaded(Sounds, Texts);
+        Assert.Equal(new TrackChoice(2, 1), Next().First);
+
+        // What the viewer chooses now comes before all of that.
+        _tracks.Loaded(Sounds, Texts);
+        _tracks.ChoseAudio(1, Sounds);
+        Next(new(2, 2), recorded: true);
+        _tracks.Loaded(Sounds, Texts);
+        Assert.Equal(new TrackChoice(1, 2), Next().First);
+
+        Continue(new(1, -1));
+        Assert.Equal(new TrackChoice(), Next(inQueue: false).First); // a film from elsewhere
+    }
+
+    [Fact]
+    public void What_History_has_for_tracks_that_are_not_there_is_no_choice()
+    {
+        Next(new(-1, -1), recorded: true, inQueue: false);
+        _tracks.Loaded([], []);
+        Assert.Equal(new TrackChoice(), Next().First);
+        Assert.Equal(new TrackChoice(), _tracks.Loaded(Sounds, Texts));
+        Next(new(-1), recorded: true); // the viewer cannot turn the sound off that way
+        _tracks.Loaded(Sounds, Texts);
+        Assert.Equal(new TrackChoice(), Next().First);
+        Next(new(5, 5), recorded: true);
+        _tracks.Loaded(Sounds, Texts);
+        Assert.Equal(new TrackChoice(), Next().First);
+    }
+
+    /// <summary>libmpv keeps the number it was given when a song has played since the track was chosen.</summary>
+    [Fact]
+    public void A_number_that_came_with_a_file_of_other_tracks_is_taken_back()
+    {
+        MediaTrack[] others = [new(1, "fra"), new(2, "eng", Default: true)];
+        Choose();
+        Assert.Equal(new TrackChoice(1, 1, 2), Next().First);
+        TrackChoice set = _tracks.Loaded(others, others);
+        Assert.Equal(new TrackChoice(TrackChoice.Auto, TrackChoice.Auto, -1), set);
+        // It would not choose the one that the second subtitles still have.
+        Assert.Equal([("secondary-sid", "no"), ("aid", "auto"), ("sid", "auto")], set.Among([1, 2], [1, 2]));
+        Next();
+        Assert.Equal(new TrackChoice(), _tracks.Loaded(others, others)); // none was given with it
     }
 
     [Fact]
@@ -226,7 +287,7 @@ public sealed class FilmLookTests
         _tracks.ChoseSubtitle(-1, Texts);
         _tracks.ChoseSubtitle(-1, Texts, second: true);
         Assert.Equal(new TrackChoice(1, -1, -1), Next().First);
-        Assert.Equal(new TrackChoice(null, -1, -1), _tracks.Loaded([], [new(1)]));
+        Assert.Equal(new TrackChoice(TrackChoice.Auto, -1, -1), _tracks.Loaded([], [new(1)]));
     }
 
     [Fact]

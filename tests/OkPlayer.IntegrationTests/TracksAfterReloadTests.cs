@@ -136,6 +136,47 @@ public sealed class TracksAfterReloadTests : IDisposable
         Assert.Equal(("2", "2", "no"), Chosen());
     }
 
+    /// <summary>libmpv forgets the tracks of the episode then, and does not see that the numbers are of no use for the next
+    /// one.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the tracks are from History
+    public void After_a_song_the_next_file_of_other_tracks_has_its_own(bool byHand)
+    {
+        string song = Path.Combine(_folder, "song.wav"), french = Path.Combine(_folder, "french.mkv");
+        MakeSong(song);
+        byte[] film = File.ReadAllBytes(_two); // the first sound and the first subtitles in another language
+        int[] languages = [.. Enumerable.Range(0, 1000).Where(at => film.AsSpan(at, 3).SequenceEqual("und"u8))];
+        Assert.Equal(5, languages.Length); // the picture, two sounds, two subtitles
+        "fra"u8.CopyTo(film.AsSpan(languages[1]));
+        "fra"u8.CopyTo(film.AsSpan(languages[3]));
+        File.WriteAllBytes(french, film);
+        Load(french);
+        Assert.Equal(("2", "2", "no"), Chosen());
+
+        Load(_two, byHand ? null : new(1, 1));
+        if (byHand)
+            Choose(1, 1, 2);
+        var chosen = Chosen();
+        var parked = new ParkedLane(MediaLane.Video, _two, null) { ByHand = _player.ByHand };
+        Load(song);
+        Load(_two, new(1, 1), back: parked);
+        Load(french, inQueue: true);
+        Assert.Equal(("2", "2", "no"), Chosen());
+        Load(_other, inQueue: true); // of the same series
+        Assert.Equal(chosen, Chosen());
+    }
+
+    private static void MakeSong(string path)
+    {
+        const int Rate = 8000, Bytes = Rate * 2 * 5;
+        using var wave = new BinaryWriter(File.Create(path));
+        wave.Write("RIFF"u8); wave.Write(36 + Bytes); wave.Write("WAVEfmt "u8);
+        wave.Write(16); wave.Write((short)1); wave.Write((short)1); wave.Write(Rate); wave.Write(Rate * 2);
+        wave.Write((short)2); wave.Write((short)16);
+        wave.Write("data"u8); wave.Write(Bytes); wave.Write(new byte[Bytes]);
+    }
+
     /// <summary>It has one subtitle and no sound, and still plays when the next one is asked for.</summary>
     [Theory]
     [InlineData(false)]
@@ -179,9 +220,9 @@ public sealed class TracksAfterReloadTests : IDisposable
     }
 
     /// <summary>As the player opens a film.</summary>
-    private void Load(string film, TrackChoice? choice = null, FilmLook? look = null, bool inQueue = false)
+    private void Load(string film, TrackChoice? choice = null, FilmLook? look = null, bool inQueue = false, ParkedLane? back = null)
     {
-        FilmOpen open = _player.Next(choice ?? new(), recorded: choice is not null, inQueue, look);
+        FilmOpen open = _player.Next(choice ?? new(), recorded: choice is not null, inQueue, look, back);
         _mpv.Loadfile(film, open.First.LoadOptions);
         _player.Opens(open);
         Assert.True(_loaded.TryTake(out _, Soon), "The film did not load.");

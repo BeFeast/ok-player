@@ -31,7 +31,7 @@ public sealed partial class PlayerView
                 Title = ParkedLane.DisplayTitle(WaitingName(next)),
                 Withheld = _queueResume.Withheld,
                 Guest = _queueResume.Guest,
-                Private = _queueResume.Guest || _history.IsFromPrivate(next),
+                Private = _history.IsFromPrivate(next),
             };
         if (!MediaActive || _currentPath is not { } path)
             return null;

@@ -1571,6 +1571,25 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(left, _player.Queue?.Items);
     }
 
+    /// <summary>The server refused what played in it. Its next entry may never have been open.</summary>
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData(95.0, 95)]
+    public void A_queue_that_has_stopped_is_there_after_a_restart(double? remembered, double starts)
+    {
+        string own = Path.GetFullPath("/music/own.flac");
+        var queue = new Playlist([Path.GetFullPath("/music/one.flac"), own], own, sort: false);
+        void Leave() => Resume.Quit(FrontQueue.Stopped(queue, remembered, autoAdvance: false, MediaLane.Music),
+            privateSession: false, resume: true, TimeSpan.FromSeconds(1));
+        Leave();
+        Assert.Equal((own, starts), (_core.Kept!.Value.Current, _core.Kept.Value.Position));
+        Assert.Equal(queue.Items, _core.Kept.Value.Items);
+
+        Resume.QueueOpened(privateSession: true); // one of a private session leaves nothing
+        Leave();
+        Assert.Null(_core.Kept);
+    }
+
     /// <summary>The viewer has opened it after the session, and so it has a location in the queue in front. The copy that was put
     /// away has none.</summary>
     [Theory]

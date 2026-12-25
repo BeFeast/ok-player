@@ -177,6 +177,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private void ShowQueueWaiting(string row)
     {
         _stoppedAt = row;
+        _queueResume.StopsAt(_history, row);
         ((IQueueReturnPlayer)this).ShowWaiting(row);
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty); // the Play key of the system works too
     }
@@ -334,13 +335,13 @@ public sealed partial class PlayerView : IQueueReturnPlayer
                 position = _resume.Exact;
             else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
-            else if (QueueWaits)
-                position = _history.Get(_currentPath!)?.Position;
             FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance,
                 _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null,
                 startsAt: position, kept: _history.KeptPlace);
             _queueResume.Quit(
-                waiting ?? new FrontQueue(_playlist, MediaActive || QueueWaits ? _currentPath : null, position, _autoAdvance, _lanes.Active),
+                waiting ?? (QueueWaits && _playlist is { } stopped
+                    ? FrontQueue.Stopped(stopped, _history.Get(_currentPath!)?.Position, _autoAdvance, _lanes.Active)
+                    : new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active)),
                 _history.Private, App.Settings.Current.ResumePlayback, QueueSaveLimit);
         }
         catch (Exception ex) { Log.Exception("player shutdown: save the queue", ex); }
