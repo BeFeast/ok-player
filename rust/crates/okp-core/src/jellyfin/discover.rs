@@ -30,6 +30,9 @@ pub(super) enum Shelf {
     // Songs listed by any other directory, such as a playlist. They keep the
     // server's order and, like Music, only authorize the audio handoff.
     Tracks(uuid::Uuid, uuid::Uuid, u32),
+    /// The titles whose page was opened, as they were listed then. What listed them decides whether
+    /// they are still open: see [`Catalogue::opened`].
+    Opened,
     /// Rows a paired phone was given or chose. Last, so that a row the window
     /// lists itself always wins.
     Offered,
@@ -185,6 +188,8 @@ impl MovieIdentity {
 pub(super) struct Catalogue {
     generation: u64,
     pages: BTreeMap<Shelf, Page>,
+    /// Where each row of [`Shelf::Opened`] comes from.
+    opened: HashMap<String, Source>,
 }
 
 #[derive(Default, Deserialize)]
@@ -487,6 +492,9 @@ impl Catalogue {
             return Err(Failure::InvalidReply);
         }
         self.pages.retain(|&key, _| keep(key));
+        if shelf == Shelf::Single {
+            self.opened.clear();
+        }
         // A final page can be empty after filtering a denied or duplicate
         // track. Keep the completion marker for the preceding pages.
         if !rows.is_empty()
@@ -536,8 +544,9 @@ impl Catalogue {
         found: Vec<(Value, Option<MovieIdentity>)>,
         viewing: &Viewing,
     ) -> Result<Value, Failure> {
-        let source = self.row(id)?.clone();
-        let own = source["movieKey"].as_str().map(str::to_owned);
+        let row = self.row(id)?.clone();
+        let source = self.source(id);
+        let own = row["movieKey"].as_str().map(str::to_owned);
         let mut seen = HashSet::new();
         let mut identities = HashMap::new();
         let mut items = Vec::new();
@@ -555,9 +564,16 @@ impl Catalogue {
             items.push(row);
         }
         let mut rows = items.clone();
-        rows.push(source);
         rows.extend(self.rows(Shelf::Related).iter().take(240).cloned());
         self.update_with_identities(Shelf::Related, json!({"items":rows}), identities, viewing)?;
+        // The server did not list this one here.
+        let mut rows = vec![row];
+        rows.extend(self.rows(Shelf::Opened).iter().take(240).cloned());
+        self.update(Shelf::Opened, json!({"items":rows}), viewing)?;
+        self.opened.insert(id.to_owned(), source);
+        let rows = self.pages.get(&Shelf::Opened).map(|page| &page.rows);
+        let kept = |id: &String| rows.is_some_and(|rows| rows.iter().any(|row| row["id"] == *id));
+        self.opened.retain(|id, _| kept(id));
         Ok(json!({"items":items}))
     }
 
@@ -909,9 +925,11 @@ impl Catalogue {
             }
             _ => None,
         });
+        let opened = self.opened.get(id);
+        let before = opened.into_iter().flat_map(|source| &source.folders);
         Source {
-            folder_only: self.folder_only(id),
-            folders: folders.collect(),
+            folder_only: self.folder_only(id) && opened.is_none_or(|source| source.folder_only),
+            folders: folders.chain(before.copied()).collect(),
         }
     }
 
@@ -919,7 +937,11 @@ impl Catalogue {
         !self.pages.iter().any(|(shelf, page)| {
             !matches!(
                 shelf,
-                Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..) | Shelf::Offered
+                Shelf::Children(..)
+                    | Shelf::Music(..)
+                    | Shelf::Tracks(..)
+                    | Shelf::Opened
+                    | Shelf::Offered
             ) && page.rows.iter().any(|row| row["id"] == id)
         })
     }
@@ -932,6 +954,17 @@ impl Catalogue {
             | Shelf::Tracks(root, parent, _) => !closed.contains(&(root, parent)),
             _ => true,
         });
+        // The page of an opened title is a copy. It goes with the last folder that listed the title,
+        // unless something else lists it now.
+        let copies = self.pages.remove(&Shelf::Opened);
+        let mut opened = std::mem::take(&mut self.opened);
+        opened.retain(|id, source| source.survives(closed, self, id));
+        self.opened = opened;
+        if let Some(mut page) = copies {
+            let open = |row: &Value| row["id"].as_str().map(|id| self.opened.contains_key(id));
+            page.rows.retain(|row| open(row) == Some(true));
+            self.pages.insert(Shelf::Opened, page);
+        }
     }
 
     pub(super) fn forget_children(&mut self) {

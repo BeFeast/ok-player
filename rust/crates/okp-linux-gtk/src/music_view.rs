@@ -193,7 +193,7 @@ pub(crate) struct MusicSurface {
     remote_tracks: RefCell<HashMap<String, Vec<RemoteMusicTrack>>>,
     remote_tracks_loading: RefCell<HashSet<String>>,
     /// The open album whose songs the server did not tell.
-    remote_tracks_failed: RefCell<Option<String>>,
+    remote_tracks_failed: RefCell<Option<(String, &'static str)>>,
     tracks_rev: Cell<u64>,
     revision: Cell<u64>,
     scanning: Cell<bool>,
@@ -213,6 +213,9 @@ pub(crate) struct MusicSurface {
     nav: RefCell<Option<MusicNavigator>>,
     weak_self: RefCell<std::rc::Weak<MusicSurface>>,
 }
+
+const TRACKS_FAILED: &str = "Jellyfin did not answer. Press Play to try again.";
+const TRACKS_NOT_ASKED: &str = "Press Play to read the songs of this album.";
 
 /// Where the local library lives: `OKP_MUSIC_LIBRARY_DIR`, else the XDG Music folder.
 pub(crate) fn music_library_root() -> Option<PathBuf> {
@@ -933,7 +936,19 @@ impl MusicSurface {
             self.update();
             return;
         }
-        *self.remote_albums.borrow_mut() = albums;
+        let shown = {
+            let page = self.detail_key.borrow();
+            page.as_ref().and_then(|key| key.selected.clone())
+        };
+        let before = self.remote_albums.replace(albums);
+        {
+            // The client plays only what it has listed since a library was refused.
+            let known = |id: &String| before.iter().any(|album| album.id == *id);
+            self.remote_tracks.borrow_mut().retain(|id, _| known(id));
+            self.remote_tracks_failed
+                .borrow_mut()
+                .take_if(|(id, _)| !known(id));
+        }
         if has_remote && !had_remote {
             // An album that the viewer opened on Local meanwhile stays.
             let album = match self.before_empty.take() {
@@ -965,6 +980,17 @@ impl MusicSurface {
             self.selected.borrow_mut().take();
             self.source.set(MusicSource::Local);
             self.sync_source_buttons();
+        }
+        // The open album was refused, and another one takes its place. Nobody chose that, and it may
+        // be refused as well: only the viewer asks for its songs.
+        let listed = |id: &String| self.remote_albums.borrow().iter().any(|a| a.id == *id);
+        if has_remote
+            && shown.is_some_and(|id| before.iter().any(|album| album.id == id) && !listed(&id))
+            && let Some(SelectedAlbum::Remote(next)) = self.selected_album(None)
+            && !self.remote_tracks.borrow().contains_key(&next.id)
+        {
+            self.remote_tracks_failed
+                .replace(Some((next.id, TRACKS_NOT_ASKED)));
         }
         self.source_switch.set_visible(has_remote);
         self.revision.set(self.revision.get() + 1);
@@ -1758,8 +1784,17 @@ impl MusicSurface {
         }
     }
 
+    /// What the page says of an album whose songs it does not ask for by itself.
+    fn why_no_tracks(&self, album: &str) -> Option<&'static str> {
+        let failed = self.remote_tracks_failed.borrow();
+        failed
+            .as_ref()
+            .filter(|(id, _)| id == album)
+            .map(|(_, why)| *why)
+    }
+
     fn ensure_remote_tracks(&self, album: &RemoteMusicAlbum) {
-        if self.remote_tracks_failed.borrow().as_ref() == Some(&album.id) {
+        if self.why_no_tracks(&album.id).is_some() {
             return; // it is on screen with that, and every page drawn would ask again
         }
         self.remote_tracks_failed.take();
@@ -2086,6 +2121,9 @@ impl MusicSurface {
             let select_me = Rc::clone(&me);
             select.connect_clicked(move |_| {
                 *select_me.selected.borrow_mut() = Some(select_id.clone());
+                if select_me.remote_tracks_failed.take().is_some() {
+                    select_me.tracks_rev.set(select_me.tracks_rev.get() + 1); // asks again
+                }
                 select_me.narrow_shows_grid.set(false);
                 select_me.render();
             });
@@ -2153,17 +2191,16 @@ impl MusicSurface {
     fn take_remote_tracks(&self, album: String, tracks: Option<Vec<RemoteMusicTrack>>) {
         match tracks {
             Some(tracks) => {
-                let mut failed = self.remote_tracks_failed.borrow_mut();
-                if failed.as_ref() == Some(&album) {
-                    *failed = None;
+                if self.why_no_tracks(&album).is_some() {
+                    self.remote_tracks_failed.take();
                 }
                 self.remote_tracks.borrow_mut().insert(album, tracks);
             }
             None => {
                 // That of the open album stays: without it the page would ask by itself again.
                 let mut failed = self.remote_tracks_failed.borrow_mut();
-                if failed.is_none() {
-                    *failed = Some(album);
+                if failed.as_ref().is_none_or(|(id, _)| *id == album) {
+                    *failed = Some((album, TRACKS_FAILED));
                 }
             }
         }
@@ -2526,14 +2563,10 @@ impl MusicSurface {
             }
             SelectedAlbum::Remote(remote) => {
                 let tracks_opt = self.remote_tracks.borrow().get(&remote.id).cloned();
-                let failed = self.remote_tracks_failed.borrow().as_ref() == Some(&remote.id);
+                let failed = self.why_no_tracks(&remote.id);
                 match tracks_opt {
                     None => {
-                        let text = if failed {
-                            "Jellyfin did not answer. Press Play to try again."
-                        } else {
-                            "Loading tracks…"
-                        };
+                        let text = failed.unwrap_or("Loading tracks…");
                         let loading = label(text, "okp-music-empty-text");
                         loading.set_margin_top(16);
                         loading.set_margin_start(12);

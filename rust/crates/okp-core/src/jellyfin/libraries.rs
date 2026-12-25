@@ -25,7 +25,7 @@ type Cursor = (u32, bool, Option<Sort>);
 
 /// Who reads a folder. Each keeps a place of its own, so a page that lists all albums and a viewer
 /// who opens the same library do not stop each other.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Reader {
     #[default]
@@ -72,11 +72,56 @@ impl Sort {
     }
 }
 
+/// One way to list a folder: what a search found in it, or who reads it and whether it is read as
+/// music. A library of music lists albums then, and otherwise what its directory holds.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Listing {
+    Search,
+    Read(Reader, bool),
+}
+
+/// The folders in one listing. A listing that begins anew says nothing of what its later pages hold,
+/// so what was there before stays until the new one has come to its end.
+#[derive(Default)]
+struct Listed {
+    before: HashSet<Uuid>,
+    now: HashSet<Uuid>,
+    /// How far `now` goes without a gap.
+    end: u32,
+}
+
+impl Listed {
+    /// The rows from `offset` to `end` hold these folders, and `last` when no row follows.
+    fn read(&mut self, offset: u32, end: u32, last: bool, folders: impl Iterator<Item = Uuid>) {
+        if offset == 0 {
+            self.before.extend(self.now.drain());
+            self.end = 0;
+        }
+        self.now.extend(folders);
+        if offset > self.end {
+            return; // a phone can read out of turn
+        }
+        self.end = self.end.max(end);
+        if last {
+            self.before.clear();
+        }
+    }
+
+    fn folders(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.before.iter().chain(&self.now).copied()
+    }
+
+    fn remove(&mut self, folder: Uuid) {
+        self.before.remove(&folder);
+        self.now.remove(&folder);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Libraries {
     folders: HashMap<(Uuid, Uuid), Folder>,
-    /// The folders that were listed in a folder, all under the library that comes first.
-    inside: HashMap<(Uuid, Uuid), HashSet<Uuid>>,
+    /// The folders that each folder lists, all under the library that comes first.
+    inside: HashMap<(Uuid, Uuid), HashMap<Listing, Listed>>,
     /// What refusals have closed since [`Libraries::take_refused`].
     refused: HashSet<(Uuid, Uuid)>,
 }
@@ -283,14 +328,14 @@ impl Libraries {
         if root != parent {
             // Listed again by one of them, it is open through that one only.
             let folders = self.inside.iter_mut().filter(|(key, _)| key.0 == root);
-            folders.for_each(|(_, children)| {
-                children.remove(&parent);
-            });
+            let listings = folders.flat_map(|(_, listings)| listings.values_mut());
+            listings.for_each(|listed| listed.remove(parent));
         }
         let mut open = HashSet::from([root]);
         let mut next = vec![root];
         while let Some(folder) = next.pop() {
-            for &child in self.inside.get(&(root, folder)).into_iter().flatten() {
+            let listings = self.inside.get(&(root, folder)).into_iter().flatten();
+            for child in listings.flat_map(|(_, listed)| listed.folders()) {
                 if open.insert(child) {
                     next.push(child);
                 }
@@ -396,7 +441,9 @@ impl Libraries {
                 next: [None; 2],
                 songs: 0,
             });
-            self.inside.entry((root, root)).or_default().insert(series);
+            let listings = self.inside.entry((root, root)).or_default();
+            let search = listings.entry(Listing::Search).or_default();
+            search.now.insert(series);
             found.push(node);
         }
         Ok(found)
@@ -679,9 +726,11 @@ impl Libraries {
                 viewing,
             )?;
         }
-        if !grants.is_empty() {
-            let children = grants.iter().map(|((_, child), _)| *child);
-            self.inside.entry(key).or_default().extend(children);
+        if !songs {
+            let listings = self.inside.entry(key).or_default();
+            let listed = listings.entry(Listing::Read(reader, music)).or_default();
+            let inside = grants.iter().map(|((_, child), _)| *child);
+            listed.read(offset, end, next.is_none(), inside);
         }
         for (key, grant) in grants {
             self.folders

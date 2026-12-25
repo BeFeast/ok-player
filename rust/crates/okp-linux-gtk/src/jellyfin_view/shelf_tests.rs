@@ -19,6 +19,7 @@ const MOVIES: &str = "00000000000000000000000000000901";
 const MUSIC: &str = "00000000000000000000000000000902";
 const ALBUM: &str = "00000000000000000000000000000903";
 const SONG: &str = "00000000000000000000000000000904";
+const OTHER_SONG: &str = "00000000000000000000000000000914";
 /// An album that the server labels for adults.
 const HIDDEN: &str = "00000000000000000000000000000905";
 const LENGTH: f64 = 120.0;
@@ -77,6 +78,8 @@ struct Host {
     /// The page of albums that starts there is answered with this status, unless it is 0.
     bad_page: AtomicUsize,
     bad_status: AtomicUsize,
+    /// The account may not open these folders.
+    refused: Mutex<HashSet<String>>,
     /// It does not tell its libraries.
     no_views: AtomicBool,
     /// More libraries, and what is in these folders.
@@ -85,6 +88,14 @@ struct Host {
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
+}
+
+impl Host {
+    fn refuses(&self, query: &str) -> bool {
+        let refused = self.refused.lock().unwrap();
+        let mut folders = refused.iter();
+        folders.any(|id| query.contains(&format!("parentId={id}")))
+    }
 }
 
 struct Server {
@@ -110,6 +121,7 @@ impl Server {
             more_albums: AtomicUsize::new(0),
             bad_page: AtomicUsize::new(0),
             bad_status: AtomicUsize::new(0),
+            refused: Mutex::default(),
             no_views: AtomicBool::new(false),
             more_views: Mutex::default(),
             folders: Mutex::default(),
@@ -194,6 +206,8 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
     {
         (bad as u16, String::new(), Vec::new())
+    } else if host.refuses(query) {
+        (403, String::new(), Vec::new())
     } else if host.away.load(Ordering::SeqCst)
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
@@ -253,7 +267,7 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),
             "Name":"Viewer"},"ServerId":"00000000-0000-0000-0000-000000000801",
             "AccessToken":"private-token"});
-    } else if route.contains(SONG) {
+    } else if route.contains(SONG) || route.contains(OTHER_SONG) {
         return json!({"MediaSources":[{"Id":"song","Protocol":"File","SupportsDirectPlay":true,
             "Container":"wav","MediaStreams":[{"Type":"Audio"}]}]});
     } else if route.ends_with("/UserViews") && host.music.load(Ordering::SeqCst) {
