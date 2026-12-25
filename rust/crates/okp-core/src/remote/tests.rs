@@ -548,7 +548,7 @@ fn a_private_session_answers_nobody_and_closing_cuts_everyone() {
     player.server.close();
     assert_eq!(player.shell.hidden.lock().unwrap().len(), 1);
     assert_eq!(silent.read(&mut [0; 8]).unwrap_or(0), 0);
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    okp_test_fixtures::assert_port_closes((Ipv4Addr::LOCALHOST, port));
     drop(player);
     assert!(started.elapsed() < Duration::from_secs(5));
 }

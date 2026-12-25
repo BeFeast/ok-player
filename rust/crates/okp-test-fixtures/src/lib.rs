@@ -7,8 +7,10 @@
 //! this crate stays engine- and media-free.
 
 use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,6 +60,20 @@ pub fn unique_temp_dir(prefix: &str) -> TempDir {
         .prefix(&format!("{prefix}-"))
         .tempdir_in(std::env::temp_dir())
         .expect("temporary fixture directory should be created")
+}
+
+/// Wait until nothing listens at `address`, for a server that was just stopped.
+///
+/// Its port can take one more connection for a moment. A child that another test thread forks
+/// while the server listens inherits the socket and keeps it until its own exec, and that takes
+/// long enough on a loaded machine. Nobody answers there. A server that goes on listening fails.
+#[track_caller]
+pub fn assert_port_closes(address: impl ToSocketAddrs) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(&address).is_ok() {
+        assert!(Instant::now() < deadline, "the port is still open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Write a script or program that the test starts afterwards, and make it executable.
@@ -192,6 +208,34 @@ fn velopack_cli() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_did_not_start_yet_keeps_a_closed_port_open_and_the_wait_outlasts_it() {
+        use std::io::{Read, Write};
+        use std::os::unix::{net::UnixStream, process::CommandExt};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (mut here, there) = UnixStream::pair().unwrap();
+        let mut child = Command::new("true");
+        // SAFETY: between fork and exec the child only writes and reads one byte.
+        unsafe {
+            child.pre_exec(move || {
+                (&there).write_all(b"f")?;
+                (&there).read_exact(&mut [0])
+            });
+        }
+        let child = std::thread::spawn(move || child.status().unwrap());
+        here.read_exact(&mut [0]).unwrap(); // forked, and waits before its exec
+        drop(listener);
+        assert!(TcpStream::connect(address).is_ok(), "the child has no copy");
+
+        let wait = std::thread::spawn(move || assert_port_closes(address));
+        here.write_all(b"e").unwrap();
+        assert!(child.join().unwrap().success());
+        wait.join().unwrap();
+    }
 
     #[test]
     fn assert_close_accepts_a_difference_inside_the_tolerance() {

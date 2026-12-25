@@ -299,7 +299,7 @@ fn a_private_session_silences_the_server_at_once_and_a_restart_keeps_the_phones(
     unsafe { okp_remote_stop(player.remote) };
     assert!(player.drain().is_empty());
     assert!(player.status()["port"].is_null());
-    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    okp_test_fixtures::assert_port_closes((Ipv4Addr::LOCALHOST, port));
 
     assert!(unsafe { okp_remote_start(player.remote, ptr::null_mut(), 0) });
     // On another port, with the certificate the phone knows.

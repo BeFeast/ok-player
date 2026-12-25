@@ -654,7 +654,7 @@ mod tests {
         );
         drop(proxy);
         stopped.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(TcpStream::connect(url.authority().unwrap().as_str()).is_err());
+        okp_test_fixtures::assert_port_closes(url.authority().unwrap().as_str());
     }
 
     #[test]
