@@ -250,6 +250,11 @@ impl Profile {
         folders().get(folder).copied().unwrap_or(0)
     }
 
+    /// How often the folder had been cleared when the places here were read.
+    pub(super) fn read_at(&self) -> u64 {
+        self.clearings
+    }
+
     pub(super) fn cleared_since(&self, clearings: u64) -> bool {
         self.clearings() != clearings
     }

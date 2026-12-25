@@ -3,12 +3,27 @@ name: Windows Release
 # Versioned Windows release: Velopack channel `win`, GitHub (pre-)release on tag
 # v<version>, consumed by installed apps through the static Pages feed (#131).
 # Operator-dispatched ONLY - nothing here runs on merges, and workers never tag
-# or release. The build and every gate mirror the Windows Installer lane: the
-# packaged Setup.exe is installed, the installed tree asserted complete, the
-# bundled ffmpeg exercised, and the installed app launched with the
-# engine-init-outcome and no-FATAL assertions (#653), so a build that cannot
-# survive launch cannot be published. Publish uploads the exact gated artifacts;
-# it never rebuilds.
+# or release.
+#
+# A release takes two runs, so that people get exactly the files that were
+# checked, with the libmpv, yt-dlp and Deno that were in them:
+#
+#   1. version, publish: false. Builds the packages, with the delta against the
+#      published release, installs them and starts the player. The gates mirror
+#      the Windows Installer lane: the installed tree is complete, the bundled
+#      programs are the pinned ones and run, the installed app passes the
+#      engine-init-outcome and no-FATAL assertions (#653). The packages stay in
+#      the run as an artifact, for windows-upgrade-check.yml and for people.
+#   2. The same version, from-run: the number of the first run, publish: true.
+#      Takes the packages of that run and builds nothing. The tag goes on the
+#      commit of that run, wherever main is by then.
+#
+# With from-run and publish: false the second run only says whether that run
+# could be published. scripts/gated-windows-release.ps1 has the rules.
+#
+# The tag is made here on GitHub alone. Where the repository is mirrored from
+# another server, the tag has to be there too, or the mirror takes it away and
+# the release with it. A tag that is on the commit already is kept.
 #
 # v0.10.x releases were manual local packs (installer/build-velopack.ps1
 # -Publish) from the operator's Windows machine; that surface stays valid, but
@@ -22,14 +37,18 @@ on:
         required: true
         type: string
       publish:
-        description: 'Publish to GitHub Releases after all gates pass'
+        description: 'Publish the packages of from-run to GitHub Releases'
         required: true
         default: false
         type: boolean
+      from-run:
+        description: 'The green run on main (publish: false) whose packages to publish; its number'
+        required: false
+        default: ''
+        type: string
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 concurrency:
   group: windows-release
@@ -37,17 +56,15 @@ concurrency:
 
 jobs:
   windows-release:
-    name: Build, gate, and publish the versioned win channel
+    name: Build and gate the versioned win channel
+    if: inputs.from-run == ''
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      # A workflow_dispatch caller picks the ref. Gate-only dry runs may come
-      # from any ref, but publication writes the stable win channel and must
-      # only ever ship reviewed code: publish requires main.
-      - name: Refuse to publish from a non-main ref
-        if: inputs.publish == true && github.ref != 'refs/heads/main'
+      - name: Refuse to publish what this run would build
+        if: inputs.publish == true
         shell: pwsh
-        run: throw "Publishing is only allowed from refs/heads/main (got '${{ github.ref }}'). Dispatch with publish:false to gate a branch build."
+        run: throw 'Publishing takes the packages of a checked run - pass its number as from-run. Run this with publish false first.'
 
       - uses: actions/checkout@v4
 
@@ -64,7 +81,7 @@ jobs:
           cache-workspaces: rust
           rustflags: ''
 
-      - name: Fetch libmpv
+      - name: Fetch libmpv, ffmpeg, yt-dlp and Deno
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -73,18 +90,15 @@ jobs:
       - name: Install Velopack CLI
         run: dotnet tool install -g vpk --version 1.2.0
 
-      # On a publishing run the prior win releases are downloaded first (via
-      # -DownloadPrior) so vpk pack computes a binary delta against the real
-      # feed; without it every release would force existing users onto the
-      # full self-contained download.
+      # The published win release is downloaded first (via -DownloadPrior), so
+      # that vpk pack makes the delta against what people have; without it every
+      # release would force them onto the full self-contained download.
       - name: Build the Velopack installer
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $buildArgs = @{ Version = '${{ inputs.version }}' }
-          if ('${{ inputs.publish }}' -eq 'true') { $buildArgs.DownloadPrior = $true }
-          ./installer/build-velopack.ps1 @buildArgs
+          VERSION: ${{ inputs.version }}
+        run: ./installer/build-velopack.ps1 -Version $env:VERSION -DownloadPrior
 
       - name: Assert the shipping installer artifacts exist
         shell: pwsh
@@ -122,13 +136,18 @@ jobs:
           ./scripts/assert-windows-installed-tree.ps1 `
             -InstallRoot (Join-Path $env:LOCALAPPDATA 'OkPlayer\current')
 
+      # The launch below passes on a runner without OpenGL before the player has
+      # made an engine at all, so it does not tell one libmpv from another.
+      - name: Assert the bundled libmpv is the pinned build
+        shell: pwsh
+        run: ./scripts/fetch-libmpv.ps1 -Verify (Join-Path $env:LOCALAPPDATA 'OkPlayer\current\libmpv-2.dll')
+
       # A size floor separates "present" from "empty or obviously truncated"; it
       # cannot separate a complete ffmpeg from a partial one that is still over
       # 1 MB, and nothing else in this lane ever runs ffmpeg - the app only
       # reaches it for Save Video, Export Clip and subtitle auto-sync, which the
       # idle-window launch below does not exercise. So run it and require it to
-      # identify itself. libmpv-2.dll needs no equivalent step: the launch below
-      # fails without a working engine.
+      # identify itself.
       - name: Assert the bundled ffmpeg is the pinned build and runs
         shell: pwsh
         run: |
@@ -332,68 +351,6 @@ jobs:
           $fatal = Select-String -Path $newest.FullName -Pattern '\[FATAL' | Select-Object -First 1
           if ($fatal) { throw "The app log recorded a FATAL entry: $($fatal.Line)" }
 
-      # Publish only the exact artifact set the gates above just verified. The
-      # upload mirrors installer/build-velopack.ps1 -Publish, but runs here as a
-      # separate step so a rebuild can never slip between gate and publish.
-      - name: Publish the versioned release (tag v<version>, channel win)
-        if: inputs.publish == true
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vpk = Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'
-          & $vpk upload github `
-            --repoUrl 'https://github.com/${{ github.repository }}' `
-            --outputDir (Join-Path $PWD 'artifacts\releases') `
-            --channel win `
-            --publish `
-            --pre `
-            --tag "v${{ inputs.version }}" `
-            --releaseName "OK Player ${{ inputs.version }}" `
-            --token $env:GH_TOKEN
-          if ($LASTEXITCODE -ne 0) { throw "vpk upload github failed ($LASTEXITCODE)" }
-          # A release published by the workflow token does not fire the release
-          # event, so refresh the static Pages feed explicitly (issue #131) -
-          # and wait for it: the feed is what installed apps actually poll, so
-          # a release is not delivered until the refresh run succeeds and the
-          # public feed serves this version.
-          $dispatchedAfter = (Get-Date).ToUniversalTime().AddSeconds(-5).ToString('o')
-          gh workflow run publish-update-feeds.yml
-          if ($LASTEXITCODE -ne 0) { throw 'Could not dispatch the Update Feeds workflow' }
-          $feedRun = $null
-          $findDeadline = (Get-Date).AddMinutes(3)
-          # jq filter built in a variable: escaping embedded quotes inline is
-          # exactly what silently broke the first publishing run's discovery.
-          $feedRunFilter = '[.[] | select(.createdAt >= "' + $dispatchedAfter + '")][0].databaseId'
-          while ((Get-Date) -lt $findDeadline -and -not $feedRun) {
-            Start-Sleep -Seconds 10
-            $feedRun = gh run list --workflow publish-update-feeds.yml `
-              --json databaseId,createdAt,status --jq $feedRunFilter
-          }
-          if (-not $feedRun) { throw 'The dispatched Update Feeds run never appeared' }
-          $waitDeadline = (Get-Date).AddMinutes(15)
-          while ((Get-Date) -lt $waitDeadline) {
-            $state = gh run view $feedRun --json status,conclusion --jq '"\(.status) \(.conclusion)"'
-            if ($state -like 'completed*') { break }
-            Start-Sleep -Seconds 20
-          }
-          if ($state -ne 'completed success') { throw "Update Feeds run $feedRun finished as '$state' - the public feed was not refreshed" }
-          # Pages/CDN propagation: require the live feed to actually serve this
-          # version before calling the release delivered.
-          $feedUrl = 'https://befeast.github.io/ok-player/updates/win/releases.win.json'
-          $served = $false
-          $cdnDeadline = (Get-Date).AddMinutes(10)
-          while ((Get-Date) -lt $cdnDeadline) {
-            try {
-              $feed = Invoke-RestMethod -Uri "$feedUrl`?nocache=$(Get-Random)" -TimeoutSec 30
-              if (($feed.Assets | Where-Object { $_.Version -eq '${{ inputs.version }}' })) { $served = $true; break }
-            } catch { }
-            Start-Sleep -Seconds 30
-          }
-          if (-not $served) { throw "The public feed never served version ${{ inputs.version }} within the deadline" }
-          Write-Host "Release delivered: feed serves ${{ inputs.version }}"
-
       # Runs on the failure path as well - that is the point. The app's own log
       # is written per line and flushed, so it survives both a crash and a hard
       # hang, and it is printed into the run log rather than only uploaded: an
@@ -431,10 +388,135 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ok-player-windows-installer-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ok-player-windows-release-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            artifacts/releases/**
             ${{ runner.temp }}/okplayer-*.log
             ${{ runner.temp }}/okplayer-applogs/**
             ${{ runner.temp }}/okplayer-dumps/**
           if-no-files-found: warn
+
+      # Only after every gate: a run that leaves packages has passed. The
+      # published package that vpk made the delta from stays behind.
+      - name: Record what was checked
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          ./scripts/gated-windows-release.ps1 -Record -Folder artifacts/releases -Version $env:VERSION `
+            -Commit $env:GITHUB_SHA -Run $env:GITHUB_RUN_ID -Attempt $env:GITHUB_RUN_ATTEMPT
+
+      - name: Keep the checked packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: ok-player-windows-installer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/releases/OkPlayer-win-*
+            artifacts/releases/OkPlayer-${{ inputs.version }}-*.nupkg
+            artifacts/releases/*.json
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish the packages of a checked run
+    if: inputs.from-run != ''
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      # A workflow_dispatch caller picks the ref. The stable win channel only
+      # ever gets reviewed code, and that includes the code that publishes.
+      - name: Refuse to publish from a non-main ref
+        if: inputs.publish == true && github.ref != 'refs/heads/main'
+        shell: pwsh
+        run: throw "Publishing is only allowed from refs/heads/main (got '${{ github.ref }}')."
+
+      - uses: actions/checkout@v4
+
+      - name: Take the packages of the checked run
+        id: checked
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          FROM_RUN: ${{ inputs.from-run }}
+        run: |
+          ./scripts/gated-windows-release.ps1 -FromRun $env:FROM_RUN -Folder artifacts/releases `
+            -Version $env:VERSION -Repository $env:GITHUB_REPOSITORY
+
+      - name: Install Velopack CLI
+        run: dotnet tool install -g vpk --version 1.2.0
+
+      # The upload mirrors installer/build-velopack.ps1 -Publish.
+      - name: Publish the versioned release (tag v<version>, channel win)
+        if: inputs.publish == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ steps.checked.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vpk = Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'
+          & $vpk upload github `
+            --repoUrl 'https://github.com/${{ github.repository }}' `
+            --outputDir (Join-Path $PWD 'artifacts\releases') `
+            --channel win `
+            --publish `
+            --pre `
+            --tag "v$env:VERSION" `
+            --targetCommitish $env:COMMIT `
+            --releaseName "OK Player $env:VERSION" `
+            --token $env:GH_TOKEN
+          if ($LASTEXITCODE -ne 0) { throw "vpk upload github failed ($LASTEXITCODE)" }
+          # What people can load now has to be what was checked. The feed is not
+          # refreshed otherwise, so no installed player is sent to it.
+          $tagged = gh api "repos/$env:GITHUB_REPOSITORY/commits/v$env:VERSION" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $tagged -ne $env:COMMIT) { throw "The tag v$env:VERSION is on '$tagged' and not on $env:COMMIT. Withdraw the release." }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:VERSION" | ConvertFrom-Json
+          foreach ($file in Get-ChildItem artifacts\releases -File | Where-Object Extension -In '.nupkg', '.exe', '.zip') {
+            $digest = "sha256:$((Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant())"
+            $asset = @($release.assets | Where-Object { $_.name -eq $file.Name })
+            if ($asset.Count -ne 1 -or $asset[0].digest -ne $digest) { throw "$($file.Name) of the release is not the checked file. Withdraw the release." }
+          }
+          # A release published by the workflow token does not fire the release
+          # event, so refresh the static Pages feed explicitly (issue #131) -
+          # and wait for it: the feed is what installed apps actually poll, so
+          # a release is not delivered until the refresh run succeeds and the
+          # public feed serves this version.
+          $dispatchedAfter = (Get-Date).ToUniversalTime().AddSeconds(-5).ToString('o')
+          gh workflow run publish-update-feeds.yml
+          if ($LASTEXITCODE -ne 0) { throw 'Could not dispatch the Update Feeds workflow' }
+          $feedRun = $null
+          $findDeadline = (Get-Date).AddMinutes(3)
+          # jq filter built in a variable: escaping embedded quotes inline is
+          # exactly what silently broke the first publishing run's discovery.
+          $feedRunFilter = '[.[] | select(.createdAt >= "' + $dispatchedAfter + '")][0].databaseId'
+          while ((Get-Date) -lt $findDeadline -and -not $feedRun) {
+            Start-Sleep -Seconds 10
+            $feedRun = gh run list --workflow publish-update-feeds.yml `
+              --json databaseId,createdAt,status --jq $feedRunFilter
+          }
+          if (-not $feedRun) { throw 'The dispatched Update Feeds run never appeared' }
+          $waitDeadline = (Get-Date).AddMinutes(15)
+          while ((Get-Date) -lt $waitDeadline) {
+            $state = gh run view $feedRun --json status,conclusion --jq '"\(.status) \(.conclusion)"'
+            if ($state -like 'completed*') { break }
+            Start-Sleep -Seconds 20
+          }
+          if ($state -ne 'completed success') { throw "Update Feeds run $feedRun finished as '$state' - the public feed was not refreshed" }
+          # Pages/CDN propagation: require the live feed to actually serve this
+          # version before calling the release delivered.
+          $feedUrl = 'https://befeast.github.io/ok-player/updates/win/releases.win.json'
+          $served = $false
+          $cdnDeadline = (Get-Date).AddMinutes(10)
+          while ((Get-Date) -lt $cdnDeadline) {
+            try {
+              $feed = Invoke-RestMethod -Uri "$feedUrl`?nocache=$(Get-Random)" -TimeoutSec 30
+              if (($feed.Assets | Where-Object { $_.Version -eq $env:VERSION })) { $served = $true; break }
+            } catch { }
+            Start-Sleep -Seconds 30
+          }
+          if (-not $served) { throw "The public feed never served version $env:VERSION within the deadline" }
+          Write-Host "Release delivered: feed serves $env:VERSION"

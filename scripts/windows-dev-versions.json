@@ -71,6 +71,6 @@
   },
   "natives": {
     "fetchScript": "scripts/fetch-natives.ps1",
-    "note": "libmpv (GPL, x86_64) and ffmpeg (GPL, win64) track their own upstream release cadence and are fetched, not version-pinned here. The report records the resolved libmpv-2.dll product version at scan time."
+    "note": "libmpv (GPL, x86_64) and ffmpeg (GPL, win64) are pinned in scripts/fetch-libmpv.ps1 and scripts/fetch-ffmpeg.ps1, not here. The report records the resolved libmpv-2.dll product version at scan time."
   }
 }

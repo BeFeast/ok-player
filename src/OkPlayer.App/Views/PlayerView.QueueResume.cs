@@ -101,7 +101,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     };
 
     /// <summary>After a start only History knows what a YouTube video is called.</summary>
-    private string WaitingName(string row) => TitleOf(row) ?? _history.VideoTitle(row) ?? DisplayNameFor(row);
+    private string WaitingName(string row) => TitleOf(row) ?? _history.VideoLabel(row) ?? DisplayNameFor(row);
 
     /// <summary>Bring back a parked queue whose title still waits for its account. The song in front is parked.</summary>
     private void BringBackWaiting(ParkedLane parked, string row)

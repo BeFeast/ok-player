@@ -63,6 +63,12 @@ pub(super) struct Playback {
     last_save: Option<Instant>,
     was_playing: bool,
     observed_playing: bool,
+    /// Its address is that of a saved row, which ends with the content policy.
+    pub(super) saved_row: bool,
+    /// The content policy changed since this film was opened, and has not been asked about it.
+    pub(super) unproven: bool,
+    /// How often the places had been cleared when `main` was read.
+    pub(super) read_at: u64,
 }
 
 pub(in crate::jellyfin) struct Original<'a> {
@@ -94,6 +100,29 @@ impl Viewing {
     /// Whether places are kept and nobody follows the stream of this sample yet.
     pub(in crate::jellyfin) fn may_follow(&self, sample: &Sample) -> bool {
         self.writable() && self.active.iter().all(|open| open.stream != sample.stream)
+    }
+
+    /// The film behind `stream`, when it was opened under an earlier content policy and the one
+    /// in force has not allowed it yet.
+    pub(in crate::jellyfin) fn unproven(&self, stream: &str) -> Option<Uuid> {
+        let mut open = self.active.iter();
+        open.find(|open| open.unproven && open.stream == stream)
+            .map(|open| open.item)
+    }
+
+    /// Whether the content policy in force allows the film behind `stream`. One that it does not
+    /// allow is not followed any more.
+    pub(in crate::jellyfin) fn prove(&mut self, stream: &str, allowed: bool) {
+        self.active.retain(|open| allowed || open.stream != stream);
+        for open in &mut self.active {
+            open.unproven &= open.stream != stream;
+        }
+    }
+
+    /// The edition the place in `item` was kept in, unless it was seen to the end.
+    pub(in crate::jellyfin) fn kept_edition(&self, item: Uuid) -> Option<String> {
+        let mark = self.profile.as_ref()?.latest(item)?;
+        (!mark.finished).then(|| mark.revision.clone())
     }
 
     /// `stream` plays, but the server could not say anything about it.
@@ -210,6 +239,11 @@ impl Viewing {
             last_save: None,
             was_playing: false,
             observed_playing: false,
+            saved_row: reply["stream"]
+                .as_str()
+                .is_some_and(crate::jellyfin::is_saved_playlist_stream),
+            unproven: false,
+            read_at: profile.read_at(),
         });
         // Keep an existing reader until the new handoff is actually consumed.
         if self.active.len() > 3 {
@@ -379,7 +413,8 @@ impl Playback {
     }
 
     /// The places were cleared. Returns whether this film goes on being followed.
-    pub(super) fn starts_over(&mut self) -> bool {
+    pub(super) fn starts_over(&mut self, read_at: Option<u64>) -> bool {
+        self.read_at = read_at.unwrap_or(self.read_at);
         self.main = 0.0;
         self.guard = PreviewGuard::new(None);
         !self.observed_playing

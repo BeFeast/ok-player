@@ -3,6 +3,7 @@ use super::*;
 mod cancellation;
 mod films;
 mod missed;
+mod policy;
 mod posters;
 
 fn account(user: u128) -> Vec<u8> {

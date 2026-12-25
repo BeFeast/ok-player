@@ -131,6 +131,10 @@ jobs:
         shell: pwsh
         run: ./scripts/tests/windows-installed-tree.Tests.ps1
 
+      - name: Test the pinned libmpv fetch
+        shell: pwsh
+        run: ./scripts/tests/fetch-libmpv.Tests.ps1
+
       - name: Test the pinned ffmpeg fetch
         shell: pwsh
         run: ./scripts/tests/fetch-ffmpeg.Tests.ps1
@@ -142,6 +146,10 @@ jobs:
       - name: Test the pinned Deno fetch
         shell: pwsh
         run: ./scripts/tests/fetch-deno.Tests.ps1
+
+      - name: Test the check of a gated Windows release
+        shell: pwsh
+        run: ./scripts/tests/gated-windows-release.Tests.ps1
 
       - name: Test the Windows release lane invariants
         shell: pwsh

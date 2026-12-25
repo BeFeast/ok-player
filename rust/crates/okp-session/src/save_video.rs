@@ -340,8 +340,8 @@ impl SessionSaveVideo {
         }
     }
 
-    /// Optionally attach the core [`ReplayCache`] so off-lock verification failures
-    /// during export can also persist a versioned quarantine tombstone directly.
+    /// The cache the next pinned copy comes from. A copy found damaged while it is saved is
+    /// quarantined there; without it the next save would take the same copy and fail again.
     pub fn set_replay_cache(&mut self, cache: Option<ReplayCache>) {
         self.replay_cache = cache;
     }

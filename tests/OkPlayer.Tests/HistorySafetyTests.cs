@@ -391,6 +391,7 @@ public sealed class HistorySafetyTests : IDisposable
         h.SetPoster(path, "poster.png");
         Assert.False(h.AddBookmark(path, 5));
         Assert.False(h.AddUserChapter(path, 5, "x"));
+        Assert.False(h.RenameUserChapter(path, 5, "y"));
     }
 
     [Theory]
@@ -634,5 +635,8 @@ public sealed class HistorySafetyTests : IDisposable
         Assert.Equal("Private session — bookmark not saved", HistoryFormat.NotAddedLabel(true, true, "bookmark"));
         Assert.Equal("Removed from history — reopen the file to save bookmarks", HistoryFormat.NotAddedLabel(false, true, "bookmark"));
         Assert.Null(HistoryFormat.NotAddedLabel(false, false, "chapter"));
+        Assert.Equal("Private session — chapter not renamed", HistoryFormat.NotRenamedLabel(true, true, "chapter"));
+        Assert.Equal("Removed from history — reopen the file to rename chapters", HistoryFormat.NotRenamedLabel(false, true, "chapter"));
+        Assert.Null(HistoryFormat.NotRenamedLabel(false, false, "chapter"));
     }
 }

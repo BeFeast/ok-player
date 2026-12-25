@@ -56,10 +56,23 @@ public static class Program
         {
             var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
             SynchronizationContext.SetSynchronizationContext(context);
+            DispatcherQueue.GetForCurrentThread().ShutdownStarting += (_, _) => EndProcess();
             _ = new App();
         });
         Log.Step("Application.Start returned (process shutting down)");
         return 0;
+    }
+
+    /// <summary>The last window has closed and the player has saved what it had to (<c>PlayerView.Shutdown</c>). End here,
+    /// before Windows App SDK takes XAML apart, which it does next: it can end the process with 0xC0000005 when a tooltip
+    /// outlives the control it belongs to (<c>ToolTip::UnhookFromXamlIslandRoot</c>). The process goes away with
+    /// everything in it anyway, as it does when an update restarts the player.</summary>
+    private static void EndProcess()
+    {
+        // Else the next start removes it. Not Wait: that would throw what went wrong in the removal, here at the exit.
+        Task.WaitAny(new[] { YouTubeSignInWindow.ProfileRemoval }, TimeSpan.FromSeconds(2));
+        Log.Step("the last window has closed; this process exits");
+        Environment.Exit(0);
     }
 
     /// <summary>Claim (or find) the single-instance key. If another instance already owns it, forward this

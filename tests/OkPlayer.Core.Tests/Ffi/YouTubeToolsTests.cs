@@ -23,7 +23,9 @@ public sealed class YouTubeToolsTests : IDisposable
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
-    private YouTubeTools Tools => new(_data, _log.Add, _release);
+    private bool _automatic = true;
+
+    private YouTubeTools Tools => new(_data, () => _automatic, _log.Add, _release);
 
     /// <summary>A program that answers <c>--version</c>, on Windows a copy of the command processor.</summary>
     private static byte[] Program => OperatingSystem.IsWindows()
@@ -102,9 +104,30 @@ public sealed class YouTubeToolsTests : IDisposable
     }
 
     [Fact]
+    public void While_updates_are_off_nothing_is_downloaded_and_only_the_bundled_programs_are_used()
+    {
+        if (OperatingSystem.IsMacOS() || !OnX64)
+            return; // as above
+        Publish();
+        _automatic = false;
+        Tools.Check();
+        Tools.Check(refused: true); // YouTube refused a video: no reason to go against the setting
+        Assert.Null(Tools.Paths());
+        _automatic = true;
+        Assert.Equal(new YouTubeToolPaths(null, null, Updating: false), Settled());
+        Assert.False(Directory.Exists(Path.Combine(_data, "tools")), "Something was looked for.");
+
+        Tools.Check();
+        Assert.NotNull(Settled().YtDlp);
+        _automatic = false; // the copy is there, and is no longer kept up to date
+        Assert.Null(Tools.Paths());
+        Assert.Empty(_log);
+    }
+
+    [Fact]
     public void A_folder_the_core_cannot_take_is_said_once_and_names_no_copy()
     {
-        var tools = new YouTubeTools("relative", _log.Add);
+        var tools = new YouTubeTools("relative", () => true, _log.Add);
         tools.Check();
         Assert.Null(tools.Paths());
         Assert.Single(_log);

@@ -7,8 +7,9 @@ lane (windows-package.yml). Copies drift: someone hardens the installer lane's
 launch gate and the release lane silently keeps shipping through the weaker
 copy. This test extracts each shared gate step from both workflows and fails
 on any difference, and asserts the release lane's structural safety rules:
-dispatch-only triggering, publish gated on the input, and no build or pack
-step after the gates (publish must upload the exact gated artifacts).
+dispatch-only triggering, and publishing that takes the packages of a checked
+run and builds nothing. What such a run has to be is tested in
+gated-windows-release.Tests.ps1.
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -18,8 +19,8 @@ $releaseLane = Get-Content -Raw (Join-Path $root '.github/workflows/release-wind
 function Get-Step {
   param([string]$Yaml, [string]$Name)
   # A step body runs from its "- name:" line to the next "- name:" at the same
-  # list level (6 spaces in both these files) or end of file.
-  $pattern = "(?ms)^      - name: $([regex]::Escape($Name))\r?\n(.*?)(?=^      - name: |\z)"
+  # list level (6 spaces in both these files), the next job or end of file.
+  $pattern = "(?ms)^      - name: $([regex]::Escape($Name))\r?\n(.*?)(?=^      - |^  \S|\z)"
   $m = [regex]::Match($Yaml, $pattern)
   if (-not $m.Success) { throw "Step '$Name' not found" }
   # Normalize line endings and trailing whitespace so only content differences
@@ -36,7 +37,8 @@ $sharedGates = @(
   'Assert the shipping installer artifacts exist',
   'Install the packaged application',
   'Assert the installed tree is complete',
-  'Assert the bundled ffmpeg runs',
+  'Assert the bundled libmpv is the pinned build',
+  'Assert the bundled ffmpeg is the pinned build and runs',
   'Assert the bundled yt-dlp runs',
   'Assert the bundled Deno runs',
   'Arm crash-dump collection for the installed app',
@@ -63,64 +65,102 @@ foreach ($trigger in @('push:', 'pull_request:', 'schedule:')) {
 if ($onBlock -notmatch 'workflow_dispatch:') { throw 'release-windows.yml lost its workflow_dispatch trigger' }
 Write-Host 'ok: release lane is dispatch-only'
 
-# Publish must be opt-in and must come after every gate with no rebuild or
-# repack in between - the uploaded bytes must be the gated bytes.
-$publishStep = Get-Step -Yaml $releaseLane -Name 'Publish the versioned release (tag v<version>, channel win)'
-if ($publishStep -notmatch 'if:\s*inputs\.publish\s*==\s*true') { throw 'Publish step is not gated on inputs.publish' }
+function Get-Job([string]$Name) {
+  $m = [regex]::Match($releaseLane, "(?ms)^  $([regex]::Escape($Name)):\r?\n(.*?)(?=^  \S|\z)")
+  if (-not $m.Success) { throw "Job '$Name' not found" }
+  return ($m.Groups[1].Value -split "\r?\n" | Where-Object { -not $_.TrimStart().StartsWith('#') }) -join "`n" # what is said is not done
+}
+$gateJob = Get-Job 'windows-release'
+$publishJob = Get-Job 'publish'
+$publishName = 'Publish the versioned release (tag v<version>, channel win)'
+
+# One run either builds and checks, or takes the packages of a run that did.
+if ($gateJob -notmatch "(?m)^    if: inputs\.from-run == ''\r?$") { throw 'The building job must not run with from-run' }
+if ($publishJob -notmatch "(?m)^    if: inputs\.from-run != ''\r?$") { throw 'The publishing job must only run with from-run' }
+foreach ($forbidden in @('build-velopack', 'vpk pack', 'dotnet publish', 'dotnet build', 'cargo', 'fetch-')) {
+  if ($publishJob -match [regex]::Escape($forbidden)) { throw "Found '$forbidden' in the publishing job - it must upload the checked packages, never build" }
+}
+foreach ($forbidden in @('vpk upload', 'upload github', 'contents: write', 'gh release')) {
+  if ($gateJob -match [regex]::Escape($forbidden)) { throw "Found '$forbidden' in the building job - it must not be able to publish" }
+}
+if ($releaseLane -notmatch '(?ms)^permissions:\r?\n  contents: read\r?\n\r?\n') { throw 'Only the publishing job may write to the repository' }
+
+# publish: true without from-run must end before anything else happens.
+$firstGate = [regex]::Match($gateJob, '(?m)^      - (?:name|uses): (.+?)\r?$').Groups[1].Value
+if ($firstGate -ne 'Refuse to publish what this run would build') { throw "The building job starts with '$firstGate'" }
+$buildGuard = Get-Step -Yaml $gateJob -Name $firstGate
+if ($buildGuard -notmatch 'if:\s*inputs\.publish\s*==\s*true' -or $buildGuard -notmatch 'run: throw ') { throw 'The building job must refuse publish: true' }
 
 # Publication must be pinned to main: a dispatch from a feature branch with
-# publish:true would ship unreviewed code to the stable win channel.
-$refGuard = Get-Step -Yaml $releaseLane -Name 'Refuse to publish from a non-main ref'
+# publish:true would publish by unreviewed code.
+$firstPublish = [regex]::Match($publishJob, '(?m)^      - (?:name|uses): (.+?)\r?$').Groups[1].Value
+if ($firstPublish -ne 'Refuse to publish from a non-main ref') { throw "The publishing job starts with '$firstPublish'" }
+$refGuard = Get-Step -Yaml $publishJob -Name $firstPublish
 if ($refGuard -notmatch [regex]::Escape("github.ref != 'refs/heads/main'")) { throw 'Ref guard does not compare against refs/heads/main' }
-if ($refGuard -notmatch 'inputs\.publish\s*==\s*true') { throw 'Ref guard must only fire on publishing runs' }
-if ($releaseLane.IndexOf('Refuse to publish from a non-main ref') -gt $releaseLane.IndexOf('actions/checkout')) { throw 'Ref guard must run before checkout' }
-$publishIdx = $releaseLane.IndexOf('Publish the versioned release')
-$tail = $releaseLane.Substring($publishIdx)
-foreach ($forbidden in @('build-velopack.ps1', 'vpk pack', 'dotnet publish')) {
-  if ($tail -match [regex]::Escape($forbidden)) { throw "Found '$forbidden' after the publish step - publish must upload the gated artifacts, never rebuild" }
+if ($refGuard -notmatch 'inputs\.publish\s*==\s*true' -or $refGuard -notmatch 'run: throw ') { throw 'Ref guard must refuse publishing runs' }
+
+$publishStep = Get-Step -Yaml $publishJob -Name $publishName
+if ($publishStep -notmatch 'if:\s*inputs\.publish\s*==\s*true') { throw 'Publish step is not gated on inputs.publish' }
+if ($publishStep -notmatch '--targetCommitish \$env:COMMIT ' -or $publishStep -notmatch 'COMMIT: \$\{\{ steps\.checked\.outputs\.commit \}\}') { throw 'The tag must go on the commit of the checked run' }
+if ([regex]::Matches($publishStep, '\$vpk upload github').Count -ne 1 -or [regex]::Matches($publishJob, '\$vpk upload github').Count -ne 1) { throw 'Only the publish step may upload, once' }
+$takeIdx = $publishJob.IndexOf('- name: Take the packages of the checked run')
+if ($takeIdx -lt 0 -or $takeIdx -gt $publishJob.IndexOf("- name: $publishName")) { throw 'The packages must be taken before they are published' }
+Write-Host 'ok: publishing takes the packages of a checked run, on its commit, and builds nothing'
+
+# The packages are recorded and kept only when every gate has passed.
+$lastGate = $gateJob.IndexOf('- name: Launch the installed application')
+foreach ($name in 'Record what was checked', 'Keep the checked packages') {
+  if ($gateJob.IndexOf("- name: $name") -lt $lastGate -or $lastGate -lt 0) { throw "'$name' must come after the gates" }
+  if ((Get-Step -Yaml $gateJob -Name $name) -match '(?m)^\s*(if|continue-on-error):') { throw "'$name' must not run after a failed gate" }
 }
-$launchIdx = $releaseLane.IndexOf('Launch the installed application')
-if ($launchIdx -lt 0 -or $launchIdx -gt $publishIdx) { throw 'Publish step must come after the launch gate' }
-Write-Host 'ok: publish is opt-in, after the gates, with no rebuild after gating'
+Write-Host 'ok: only a run that passed every gate leaves packages'
 
-# Execute the Build step's actual run script against a stub build-velopack.ps1
-# and verify the version and the publish-only DownloadPrior switch bind by
-# name - the first live dispatch failed exactly here (array splatting bound
-# the literal '-Version' as the version value).
-$buildStep = Get-Step -Yaml $releaseLane -Name 'Build the Velopack installer'
-$runIdx = $buildStep.IndexOf('run: |')
-if ($runIdx -lt 0) { throw 'Build step has no multiline run script' }
-$runScript = (($buildStep.Substring($runIdx + 6) -split "`n" | ForEach-Object { $_.Trim() }) | Where-Object { $_ }) -join "`n"
-
+# Execute the scripts of the steps that hand arguments to a script, against
+# stubs that write down what they got - the first live dispatch failed exactly
+# here (array splatting bound the literal '-Version' as the version value).
+function Get-Script([string]$Yaml, [string]$Name) {
+  $step = Get-Step -Yaml $Yaml -Name $Name
+  $m = [regex]::Match($step, '(?s)\brun: (?:\|\n)?(.+)$')
+  if (-not $m.Success) { throw "Step '$Name' has no run script" }
+  return $m.Groups[1].Value
+}
 $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) ("okp-release-lane-test-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Force -Path (Join-Path $sandbox 'installer') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $sandbox 'installer'), (Join-Path $sandbox 'scripts') | Out-Null
 @'
 param([string]$Version, [switch]$Publish, [switch]$DownloadPrior)
-"$Version|$($DownloadPrior.IsPresent)" | Set-Content -Path (Join-Path $PSScriptRoot '..' 'bound.txt')
+"$Version|$($Publish.IsPresent)|$($DownloadPrior.IsPresent)" | Set-Content -Path (Join-Path $PSScriptRoot '..' 'bound.txt')
 '@ | Set-Content -Path (Join-Path $sandbox 'installer' 'build-velopack.ps1')
+$parameters = [regex]::Match((Get-Content -Raw (Join-Path $root 'scripts/gated-windows-release.ps1')), '(?ms)^\[CmdletBinding\(\)\]\r?\nparam\(.*?^\)').Value
+if (-not $parameters) { throw 'gated-windows-release.ps1 has no parameters to bind' }
+"$parameters`n" + @'
+"$($PSCmdlet.ParameterSetName)|$Folder|$Version|$Commit|$Run|$Attempt|$FromRun|$Repository" | Set-Content -Path (Join-Path $PSScriptRoot '..' 'bound.txt')
+'@ | Set-Content -Path (Join-Path $sandbox 'scripts' 'gated-windows-release.ps1')
 
-function Invoke-BuildStep([string]$Publish) {
-  $script = $runScript.Replace('${{ inputs.version }}', '9.9.9-test.1').Replace('${{ inputs.publish }}', $Publish)
-  Push-Location $sandbox
-  try { Invoke-Expression $script } finally { Pop-Location }
-  return (Get-Content (Join-Path $sandbox 'bound.txt')).Trim()
-}
-
+$values = @{ VERSION = '9.9.9-test.1'; FROM_RUN = '4711'; GITHUB_SHA = 'abc'; GITHUB_RUN_ID = '42'; GITHUB_RUN_ATTEMPT = '3'; GITHUB_REPOSITORY = 'o/r' }
+$kept = @{}
+foreach ($name in $values.Keys) { $kept[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $values[$name]) }
+Push-Location $sandbox
 try {
-  $bound = Invoke-BuildStep 'true'
-  if ($bound -ne '9.9.9-test.1|True') { throw "publishing run bound '$bound', want '9.9.9-test.1|True'" }
-  $bound = Invoke-BuildStep 'false'
-  if ($bound -ne '9.9.9-test.1|False') { throw "gate-only run bound '$bound', want '9.9.9-test.1|False'" }
+  foreach ($case in @(
+      @{ Job = $gateJob; Step = 'Build the Velopack installer'; Want = '9.9.9-test.1|False|True' },
+      @{ Job = $gateJob; Step = 'Record what was checked'; Want = 'Record|artifacts/releases|9.9.9-test.1|abc|42|3||' },
+      @{ Job = $publishJob; Step = 'Take the packages of the checked run'; Want = 'FromRun|artifacts/releases|9.9.9-test.1|||0|4711|o/r' })) {
+    Remove-Item 'bound.txt' -ErrorAction SilentlyContinue
+    Invoke-Expression (Get-Script -Yaml $case.Job -Name $case.Step)
+    $bound = (Get-Content 'bound.txt').Trim()
+    if ($bound -ne $case.Want) { throw "'$($case.Step)' bound '$bound', want '$($case.Want)'" }
+  }
 } finally {
+  Pop-Location
+  foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $kept[$name]) }
   Remove-Item -Recurse -Force $sandbox -ErrorAction SilentlyContinue
 }
-Write-Host 'ok: build step binds Version by name and DownloadPrior only on publishing runs'
+Write-Host 'ok: the steps hand their arguments over by name, and every build fetches the published release for the delta'
 
 # Execute the publish step's feed-run discovery filter construction against
 # real jq: inline quote-escaping once garbled this argument silently and the
 # first publishing run failed AFTER a successful upload (run 30272655758).
-$publishBody = Get-Step -Yaml $releaseLane -Name 'Publish the versioned release (tag v<version>, channel win)'
-$filterLine = [regex]::Match($publishBody, '\$feedRunFilter = (.+)')
+$filterLine = [regex]::Match($publishStep, '\$feedRunFilter = (.+)')
 if (-not $filterLine.Success) { throw 'Publish step no longer builds $feedRunFilter' }
 $dispatchedAfter = '2026-07-27T14:00:00.0000000Z'
 $feedRunFilter = Invoke-Expression $filterLine.Groups[1].Value

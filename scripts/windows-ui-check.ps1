@@ -256,11 +256,14 @@ function Get-MainWindow {
   $script:MainWindow
 }
 
+$Before = $null # what waited at first
 $Kept = $null # what waited, from one step to the next
 $Told = 0 # the process whose end was seen to
 $DumpKey = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$(Split-Path $App -Leaf)"
 New-Item -ItemType Directory -Force $Dumps | Out-Null
 New-Item $DumpKey -Force | Out-Null
+# With OKP_UI_CHECK_DEBUGGER=1 a debugger on every player writes the dump: Windows itself wrote one for a crash in four at best.
+if ($env:OKP_UI_CHECK_DEBUGGER) { Remove-Item $DumpKey -Recurse -Force; New-Item 'HKCU:\ui-check' -Force | Out-Null; $DumpKey = 'HKCU:\ui-check' }
 Set-ItemProperty $DumpKey DumpFolder $Dumps -Type ExpandString
 Set-ItemProperty $DumpKey DumpType 2 -Type DWord
 
@@ -299,6 +302,12 @@ function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media) {
   $start.UseShellExecute = $false
   Start-Service WerSvc -ErrorAction Ignore # it stops when idle, and two of four crashes came before it was back
   $script:Player = [Diagnostics.Process]::Start($start)
+  if ($env:OKP_UI_CHECK_DEBUGGER) {
+    # Second chances alone: the first ones are the app's own business.
+    $orders = Join-Path $env:TEMP "cdb-$($Player.Id).txt"
+    "sxd *`nsxd av`nsxn ld`n.childdbg 0`ng`n.lastevent`n.exr -1`n.dump /ma /o `"$(Join-Path $Dumps "$(Split-Path $App -Leaf).$($Player.Id).dmp")`"`ngn`nq" | Set-Content $orders -Encoding ascii
+    Start-Process "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe" -WindowStyle Hidden -ArgumentList "-G -p $($Player.Id) -logo `"$(Join-Path $Out "cdb-$($Player.Id).txt")`" -cf `"$orders`""
+  }
   $script:MainWindow = Wait-For 'the window of the player' {
     if ($Player.HasExited) { Save-Crash | Out-Null; throw "The player ended with code $($Player.ExitCode)." }
     Get-AppWindows | Select-Object -First 1
@@ -785,9 +794,12 @@ public sealed class FakeServer : IDisposable
                 Rule rule;
                 lock (Rules) rule = Rules.Find(r => Regex.IsMatch(asked, r.Pattern) && (r.Inside == null || Regex.IsMatch(sent.ToString(), r.Inside))) ?? new Rule { Status = 404, Type = "application/json", Body = Encoding.UTF8.GetBytes("{\"detail\":\"Not Found\"}") };
                 while (Silent) Thread.Sleep(100);
-                var answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + rule.Status + " X\r\nContent-Type: " + rule.Type + "\r\nContent-Length: " + rule.Body.Length + "\r\nConnection: close\r\n\r\n");
+                var part = Regex.Match(head.ToString(), @"(?im)^range:\s*bytes=(\d+)-\s*\r"); // a player that seeks
+                int from = rule.Type.StartsWith("video/") && part.Success ? Math.Min(int.Parse(part.Groups[1].Value), rule.Body.Length) : 0;
+                string range = part.Success && rule.Type.StartsWith("video/") ? "Accept-Ranges: bytes\r\nContent-Range: bytes " + from + "-" + (rule.Body.Length - 1) + "/" + rule.Body.Length + "\r\n" : "";
+                var answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + (range == "" ? rule.Status : 206) + " X\r\nContent-Type: " + rule.Type + "\r\n" + range + "Content-Length: " + (rule.Body.Length - from) + "\r\nConnection: close\r\n\r\n");
                 stream.Write(answer, 0, answer.Length);
-                stream.Write(rule.Body, 0, rule.Body.Length);
+                stream.Write(rule.Body, from, rule.Body.Length - from);
             }
         }
         catch (IOException) { } catch (SocketException) { }
@@ -4165,9 +4177,75 @@ Scenario 'youtube-returns-names' {
       $bar = (Find-Id 'WaitingReason' $MainWindow).Current.Name
       $time = (Find-Id 'WaitingTime' $MainWindow).Current.Name
       Write-Line "  the bar says '$bar', $time"
-      Assert ($bar -like '*watch?v=uicheck0001' -and $time -eq '0:00') 'The bar keeps the name or the place.'
+      Assert ($bar -eq 'YouTube video' -and $time -eq '0:00') 'The bar keeps the name or the place.'
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
+# What the bar of the video that waits says, and the rows of its queue.
+function Get-Waiting {
+  Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+  $says = foreach ($id in 'WaitingTime', 'WaitingReason', 'WaitingButtonText') { (Find-Id $id $MainWindow).Current.Name }
+  Press (Find-Id 'WaitingUpNextButton' $MainWindow)
+  Start-Sleep -Milliseconds 700
+  $rows = @(Get-UpNext) -join ' / '
+  Press (Find-Id 'WaitingUpNextButton' $MainWindow)
+  Start-Sleep -Milliseconds 500
+  [pscustomobject]@{ Place = Get-Seconds $says[0]; Rows = $rows; All = "$($says -join ' ') | $rows" }
+}
+
+function Get-Seconds([string]$Time) { $all = 0; foreach ($part in $Time -split ':') { $all = $all * 60 + [int]$part }; $all }
+
+function Get-PlayingTime { # in seconds, from the controls at the bottom
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  $frame = [Desk]::FrameOf($MainWindow)
+  [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 200)); [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 220))
+  $text = Wait-For 'the time' { Find-All '' 'Text' $MainWindow | Where-Object { $_.Current.Name -match '^(\d+:)?\d+:\d\d$' -and $_.Current.AutomationId -ne 'PreviewTime' -and $_.Current.BoundingRectangle.Y -gt $frame.Bottom - 120 } |
+      Sort-Object { $_.Current.BoundingRectangle.X } | Select-Object -First 1 } 10
+  Get-Seconds $text.Current.Name
+}
+
+function Step-Forward([int]$Times) { # by the arrow, as a viewer does; the film has few whole pictures, so each step is long
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  foreach ($turn in 1..$Times) { Send-Key 'Right'; Start-Sleep -Milliseconds 250 }
+  Start-Sleep -Seconds 2
+}
+
+function Assert-Waits($Before) {
+  $now = Get-Waiting
+  Write-Line "  before: $($Before.All)"
+  Write-Line "  now:    $($now.All)"
+  Assert ($now.All -eq $Before.All) 'It is not as it was.'
+}
+
+# The player was closed in a YouTube video with one more in its queue, and is started again.
+function Start-InWaitingVideo([FakeServer]$Server, [int]$Forward = 0) {
+  $name = 'The page of uicheck0001'
+  New-Profile
+  Save-YouTubeSignIn
+  Set-YouTubeAnswers $Server
+  $Server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+  Save-YtDlp $Server.Port 300
+  Start-Player
+  $window = Open-Other 'YouTube'
+  Open-Feed 'Subscriptions' $window
+  Press (Find-Video 'Fog over the harbour' $window)
+  Wait-For 'the video' { Find-All $name 'Text' $MainWindow } 20 | Out-Null
+  Press (Get-Inside (Find-Video 'Marram' $window) 'Video and channel options' 'Button')
+  Press (Find 'Add to Up Next' 'MenuItem')
+  Start-Sleep -Seconds 7
+  if ($Forward) { Close-Window $window; Step-Forward $Forward }
+  Stop-Player
+  Start-Player
+  Set-Size $MainWindow 1280 800
+  $script:Before = Get-Waiting
+  Assert ($Before.All -match '^\d+:\d\d The page of uicheck0001 Play \| The page of uicheck0001 / YouTube video$' -and $Before.Place -gt 0) "It begins with: $($Before.All)."
+}
+
+function Start-Waiting { # Play on the bar, until it plays
+  Press (Find-All 'Play' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
+  Wait-Gone 'You stopped in a YouTube video' 'Text' 10
+  Start-Sleep -Seconds 4
 }
 
 # A private session puts the video that waits away whole, and gives it back when nothing of the session is open (#1313).
@@ -4178,47 +4256,9 @@ Scenario 'youtube-returns-private' {
   $heading = 'You stopped in a YouTube video'
   $name = 'The page of uicheck0001'
   $said = { param([string]$Id) (Find-Id $Id $MainWindow).Current.Name }
-  $waits = { # the place, the name and the queue
-    Find $heading 'Text' $MainWindow | Out-Null
-    $says = "$(& $said 'WaitingTime') $(& $said 'WaitingReason') $(& $said 'WaitingButtonText')"
-    Press (Find-Id 'WaitingUpNextButton' $MainWindow)
-    Start-Sleep -Milliseconds 700
-    $rows = @(Get-UpNext) -join ' / '
-    Press (Find-Id 'WaitingUpNextButton' $MainWindow)
-    Start-Sleep -Milliseconds 500
-    "$says | $rows"
-  }
-  $same = {
-    param([string]$Before)
-    $now = & $waits | Select-Object -Last 1
-    Write-Line "  before: $Before"
-    Write-Line "  now:    $now"
-    Assert ($now -eq $Before) 'It is not as it was.'
-  }
-  $leave = { # the player is closed in the video, with one more in its queue
-    New-Profile
-    Save-YouTubeSignIn
-    Set-YouTubeAnswers $server
-    $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
-    Save-YtDlp $server.Port 300
-    Start-Player
-    $window = Open-Other 'YouTube'
-    Open-Feed 'Subscriptions' $window
-    Press (Find-Video 'Fog over the harbour' $window)
-    Wait-For 'the video' { Find-All $name 'Text' $MainWindow } 20 | Out-Null
-    Press (Get-Inside (Find-Video 'Marram' $window) 'Video and channel options' 'Button')
-    Press (Find 'Add to Up Next' 'MenuItem')
-    Start-Sleep -Seconds 7
-    Stop-Player
-    Start-Player
-    Set-Size $MainWindow 1280 800
-    $before = & $waits | Select-Object -Last 1
-    Assert ($before -match '^0:(0[1-9]|1\d) The page of uicheck0001 Play \| The page of uicheck0001 / YouTube video$') "It begins with: $before."
-    $before
-  }
   try {
     Step 'a file that was opened in a private session is closed after it' {
-      $before = & $leave | Select-Object -Last 1
+      Start-InWaitingVideo $server
       Switch-Private
       Find 'Private session on*' 'Text' $MainWindow -Seconds 2 | Out-Null
       Save-Picture 'the video waits in a private session' $MainWindow
@@ -4231,20 +4271,20 @@ Scenario 'youtube-returns-private' {
       Assert (-not (Test-Shown $heading 'Text' $MainWindow)) 'The file was closed with the session.'
       Save-Picture 'the file after the private session' $MainWindow
       Send-Key 'X'
-      & $same $before
+      Assert-Waits $Before
       Save-Picture 'the video waits again' $MainWindow
-      $script:Kept = $before
+      $script:Kept = $Before
     }
     Step 'it waits after the next start too' {
       Assert $Kept 'The step before has not come so far.'
       Stop-Player
       Start-Player
       Set-Size $MainWindow 1280 800
-      & $same $Kept
+      Assert-Waits $Kept
     }
     Step 'a video that a private session has added under a song goes with the session' {
       $script:Kept = $null
-      $before = & $leave | Select-Object -Last 1
+      Start-InWaitingVideo $server
       $music = Open-Other 'Music'
       Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
       (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
@@ -4266,16 +4306,181 @@ Scenario 'youtube-returns-private' {
       Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
       Save-Picture 'the song after the private session' $MainWindow
       Press (Find-Id 'ParkedButton' $MainWindow)
-      & $same $before
+      Assert-Waits $Before
       Save-Picture 'back to the video, without the one that was added' $MainWindow
-      $script:Kept = $before
+      $script:Kept = $Before
     }
     Step 'and it stays away after the next start' {
       Assert $Kept 'The step before has not come so far.'
       Stop-Player
       Start-Player
       Set-Size $MainWindow 1280 800
-      & $same $Kept
+      Assert-Waits $Kept
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
+# The video that waited is played on after the private session, or opened by its card while a file of the session is
+# still open (#1313).
+Scenario 'youtube-returns-later' {
+  if (-not $StandIn) { Skip 'the video that waited is played after a private session' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $name = 'The page of uicheck0001'
+  $near = {
+    param([string]$What, [int]$Is, [int]$Expected, [int]$Later = 6)
+    Write-Line "  ${What}: $Is s, expected $Expected s"
+    Assert ($Is -ge $Expected - 3 -and $Is -le $Expected + $Later) "$What is $Is s and not $Expected s."
+  }
+  $playOn = { # begun in the private session, and gone on with after it
+    Start-InWaitingVideo $server
+    Switch-Private
+    Start-Waiting
+    Write-Line "  in the private session it plays at $(Get-PlayingTime) s"
+    Switch-Private -Playing
+    Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
+    Step-Forward 4
+    Start-Sleep -Seconds 11 # History is written every ten
+    $script:Reached = Get-PlayingTime
+    Write-Line "  it waited at $($Before.Place) s, and was played to $Reached s after the private session"
+    Assert ($Reached -gt $Before.Place + 50) 'It has not moved.'
+  }
+  try {
+    Step 'played on after the private session and closed, it waits at the new place' {
+      $script:Reached = $null
+      & $playOn
+      Save-Picture 'it plays on after the private session' $MainWindow
+      Send-Key 'X'
+      $now = Get-Waiting
+      Save-Picture 'it was closed at a later place' $MainWindow
+      Write-Line "  $($now.All)"
+      Assert ($now.Rows -eq $Before.Rows) 'The queue has changed.'
+      & $near 'the place' $now.Place $Reached
+    }
+    Step 'the next start has the new place too' {
+      Assert $Reached 'The step before has not come so far.'
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      $now = Get-Waiting
+      Write-Line "  $($now.All)"
+      Assert ($now.Rows -eq $Before.Rows) 'The queue has changed.'
+      & $near 'the place' $now.Place $Reached
+    }
+    Step 'Play begins at the new place' {
+      Assert $Reached 'The step before has not come so far.'
+      Start-Waiting
+      $at = Get-PlayingTime
+      Save-Picture 'Play from the new place' $MainWindow
+      & $near 'it plays at' $at $Reached 12
+    }
+    Step 'played on after the private session, and the player is closed in it' {
+      $script:Reached = $null
+      & $playOn
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      $now = Get-Waiting
+      Write-Line "  $($now.All)"
+      Assert ($now.Rows -eq $Before.Rows) 'The queue has changed.'
+      & $near 'the place' $now.Place $Reached
+    }
+    foreach ($from in 'its card on Home', 'its row in History') {
+      Step "$from opens it with its queue while a file of the private session is open" {
+        $script:Opened = $false
+        Start-InWaitingVideo $server -Forward 4
+        Switch-Private
+        Press (Find "$($Films[1])*" 'Button' $MainWindow)
+        Wait-Gone 'You stopped in a YouTube video' 'Text' 10
+        Start-Sleep -Seconds 3
+        Switch-Private -Playing
+        Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
+        [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+        Press (Find 'Home' 'Button' $MainWindow)
+        Start-Sleep -Seconds 1
+        if ($from -like '*History') {
+          Press (Find 'History' 'Button' $MainWindow)
+          Press (Find 'Show as list' 'Button' $MainWindow)
+          Find "More, $name" 'Button' $MainWindow | Out-Null
+          Start-Sleep -Milliseconds 700
+          Save-Picture 'History, with a file of the private session' $MainWindow
+          Click (Find-All $name 'Text' $MainWindow | Where-Object { -not $_.Current.IsOffscreen } | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1)
+        } else {
+          Save-Picture 'Home, with a file of the private session' $MainWindow
+          $card = Wait-For 'the card of the video' { Find-All "*$name*" 'Button' $MainWindow | Where-Object { $_.Current.Name -notlike 'More actions*' } | Select-Object -First 1 } 5
+          Write-Line "  the card is '$($card.Current.Name)'"
+          Press $card
+        }
+        Start-Sleep -Seconds 6
+        $at = Get-PlayingTime
+        $script:Opened = $true
+        $rows = (Open-UpNext) ? (@(Get-UpNext) -join ' / ') : '(it has no Up Next)'
+        Save-Picture "the video was opened by $from" $MainWindow
+        Write-Line "  before: $($Before.All)"
+        Write-Line "  now:    at $at s | $rows"
+        Assert ($rows -eq $Before.Rows) 'Its queue is gone.'
+        & $near 'it plays at' $at $Before.Place 14
+      }
+      Step "$from, and the next start has its queue too" {
+        Assert $Opened 'The step before has not come so far.'
+        Stop-Player
+        Start-Player
+        Set-Size $MainWindow 1280 800
+        Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+        Save-Picture "the start after $from" $MainWindow
+        $button = Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'WaitingUpNextButton' }
+        Assert $button 'The video waits alone, without a queue.'
+        $now = Get-Waiting
+        Write-Line "  $($now.All)"
+        Assert ($now.Rows -eq $Before.Rows) 'The queue has changed.'
+      }
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
+# A song never replaces a video that waits, also after a private session whose file is still open (#1313).
+Scenario 'youtube-returns-song' {
+  if (-not $StandIn) { Skip 'a song after a private session' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $heading = 'You stopped in a YouTube video'
+  try {
+    Step 'a song after a private session plays over the video that waited' {
+      $script:Kept = $null
+      Start-InWaitingVideo $server
+      Switch-Private
+      Press (Find "$($Films[1])*" 'Button' $MainWindow)
+      Wait-Gone $heading 'Text' 10
+      Start-Sleep -Seconds 3
+      Switch-Private -Playing
+      Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
+      [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+      Press (Find 'Home' 'Button' $MainWindow)
+      $music = Open-Other 'Music'
+      Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+      (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+      Press (Find 'Play First Light' 'Button' $music)
+      Start-Sleep -Seconds 3
+      Close-Window $music
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      if (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ParkedButton' })) {
+        [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+        Press (Find 'Home' 'Button' $MainWindow)
+      }
+      $back = Find-Id 'ParkedButton' $MainWindow
+      Save-Picture 'a song over the video that waited' $MainWindow
+      Write-Line "  '$($back.Current.Name)'"
+      Press $back
+      Assert-Waits $Before
+      Save-Picture 'back from the song' $MainWindow
+      $script:Kept = $Before
+    }
+    Step 'the next start has the same queue' {
+      Assert $Kept 'The step before has not come so far.'
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Assert-Waits $Kept
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
