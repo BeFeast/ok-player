@@ -2273,3 +2273,90 @@ fn what_can_be_continued_is_listed_while_an_album_of_the_private_session_is_set_
         }
     });
 }
+
+/// #1629: the film leaves the queue under a song with its account, or with adult content, and the
+/// file behind it comes in front in the private session.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_file_behind_a_film_that_left_in_a_private_session_is_of_that_session() {
+    on_gtk_thread(|| {
+        for signs_out in [true, false] {
+            for shown in [true, false] {
+                let server = two_films_and_an_album();
+                let folder = tempfile::tempdir().unwrap();
+                let player = Player::plain_start(folder.path());
+                player.sign_in(&server);
+                player.library.set_show_adult(true);
+                player.settle();
+                let film = player.open(FILM);
+                player.is_on_screen(&film);
+                let behind = folder.path().join("behind.wav");
+                fs::write(&behind, wav(LENGTH as u32)).unwrap();
+                let item = PlaylistItem::Local(behind.clone());
+                crate::playlist_ops::queue_playlist_items(
+                    &player.state,
+                    vec![item.clone()],
+                    QueueInsertMode::Append,
+                );
+                player.play_song("song.wav");
+                player.set_private(true);
+                if signs_out {
+                    player.library.sign_out();
+                } else {
+                    player.library.set_show_adult(false);
+                }
+                player.settle();
+                if shown {
+                    player.return_to_film();
+                }
+                player.set_private(false);
+                if !shown {
+                    player.return_to_film();
+                }
+                assert!(player.plays(&behind));
+                let state = player.state.borrow();
+                assert_eq!(state.remote.is_unnamed(state.source_generation), shown);
+                assert_eq!(names_nothing(&state), shown);
+                assert_eq!(state.history.is_source_suppressed(&item), shown);
+            }
+        }
+    });
+}
+
+/// #1636: the server refuses the album that is set aside, and the songs of another one behind it
+/// are there first in the private session.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_song_behind_a_withdrawn_one_is_of_the_private_session_that_shows_it() {
+    on_gtk_thread(|| {
+        for shown in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album();
+            let behind = folder.path().join("behind.wav");
+            fs::write(&behind, wav(LENGTH as u32)).unwrap();
+            let item = PlaylistItem::Local(behind.clone());
+            assert!(matches!(
+                crate::music_lane::append_album(&player.state, vec![item]),
+                QueueOutcome::Queued(1)
+            ));
+            player.open_local("film.mkv");
+            player.set_private(true);
+            player.library.set_show_adult(true); // a new policy ends the songs of the one before
+            player.settle();
+            if shown {
+                player.return_to_film();
+            }
+            player.set_private(false);
+            if !shown {
+                player.return_to_film();
+            }
+            assert!(player.plays(&behind));
+            let state = player.state.borrow();
+            assert_eq!(state.remote.is_unnamed(state.source_generation), shown);
+            assert_eq!(names_nothing(&state), shown);
+        }
+    });
+}

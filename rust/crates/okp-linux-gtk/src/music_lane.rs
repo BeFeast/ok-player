@@ -8,6 +8,7 @@
 use super::*;
 use okp_core::media_lanes::{LaneChange, MediaLane, ParkedLane};
 use okp_core::music_library::MusicAlbum;
+use okp_session::history::OpenedAs;
 
 pub(crate) type Lanes = okp_core::media_lanes::MediaLanes<SessionPlaylist>;
 
@@ -342,11 +343,39 @@ pub(crate) fn return_parked_film(
     swap_loaded(state)
 }
 
+/// Whether the current row of `queue`, which is set aside, is another one than was open there: the
+/// row that was is gone from the queue since. Nobody has opened this one in it yet.
+fn is_new_in_front(queue: &SessionPlaylist, opened_as: Option<&OpenedAs>) -> bool {
+    let (Some(row), Some(opened)) = (queue.list().current(), opened_as) else {
+        return false; // a title that only waited, and is the same one
+    };
+    // The address of a film of the library changes, and it leaves the queue with its account.
+    let film = |item: &PlaylistItem| {
+        is_library_stream(item)
+            && !matches!(item, PlaylistItem::Url(url) if url.ends_with("/Music.audio"))
+    };
+    let mut row = crate::queue_resume::history_source(row);
+    if let PlaylistItem::Url(url) = &mut row
+        && let Some(page) = okp_core::url_resolver::youtube_playlist::PlaylistPage::parse(url)
+    {
+        *url = page.into_url();
+    }
+    row != *opened.source() && !(film(&row) && film(opened.source()))
+}
+
 fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if state.borrow().lanes.parked().is_none() {
         return false;
     }
-    let unnamed = state.borrow().remote.parks_unnamed();
+    // What a private session is the first to bring in front is of that session, also after it. The
+    // rest of a queue that it has only passed is not.
+    let first_shown = {
+        let state = state.borrow();
+        let parked = state.lanes.parked().map(|parked| &parked.queue);
+        state.private_session
+            && parked.is_some_and(|queue| is_new_in_front(queue, state.parked_opened_as.as_ref()))
+    };
+    let unnamed = first_shown || state.borrow().remote.parks_unnamed();
     let opened_as = state.borrow_mut().parked_opened_as.take();
     let outgoing = park_loaded(state);
     let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
