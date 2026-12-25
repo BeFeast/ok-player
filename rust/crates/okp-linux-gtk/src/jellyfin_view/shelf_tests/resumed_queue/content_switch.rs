@@ -684,6 +684,12 @@ fn an_album_that_was_opened_during_an_outage_has_its_songs_later() {
             music.update();
             player.settle();
             assert_eq!(asked(), before, "one question");
+            for read in [true, false] {
+                music.another_album_is_answered(read);
+                music.update();
+                player.settle();
+                assert_eq!(asked(), before, "nobody looks at it");
+            }
 
             server.host.away.store(false, Ordering::SeqCst);
             if by_play {
@@ -1072,5 +1078,141 @@ fn a_film_gives_way_to_an_album_that_was_chosen_after_it_and_has_not_opened() {
                 "{step}"
             );
         }
+    });
+}
+
+/// A film in several editions is asked for twice, and the viewer chooses something else between.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_in_several_editions_gives_way_to_what_was_chosen_after_the_click() {
+    on_gtk_thread(|| {
+        for another_film in [false, true] {
+            let films = [film(FILM, "A Night at Sea"), film(OTHER, "Harbour")];
+            let films = films.map(|mut film| {
+                film["MediaSourceCount"] = 2.into();
+                film
+            });
+            let server = Server::start(films.to_vec());
+            server.host.music.store(true, Ordering::SeqCst);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.library.set_show_adult(true);
+            player.settle();
+            let next = if another_film { OTHER } else { ALBUM };
+            let asked = || {
+                let lines = server.host.lines.lock().unwrap();
+                lines.iter().filter(|line| line.contains(next)).count()
+            };
+            let before = asked();
+            player.library.play_home_movie(FILM.to_owned(), 0.0);
+            if another_film {
+                player.library.play_home_movie(OTHER.to_owned(), 0.0);
+            } else {
+                let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+                let library = &player.library;
+                library.read_and_play_album(root, album, 0, false, false, |_| {});
+            }
+            // The first answer about the film is taken by then: it names its editions.
+            player.until("the later choice is asked for", || asked() > before);
+            player.library.set_show_adult(false);
+            player.settle();
+            let open = player.state.borrow().current_url.clone();
+            let film = open.and_then(|open| player.library.playing_item(&open));
+            assert_eq!(film.as_deref(), another_film.then_some(OTHER));
+        }
+    });
+}
+
+/// The drawer of the Music page and the window about the open title.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn up_next_and_media_information_do_not_go_on_naming_what_is_hidden() {
+    on_gtk_thread(|| {
+        for sign_out in [false, true] {
+            let leave = |player: &Player| {
+                if sign_out {
+                    player.library.sign_out();
+                } else {
+                    player.library.set_show_adult(false);
+                }
+            };
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = shown_all(&server, folder.path());
+            let (music, _given) = music_page(&player);
+            player.play_album();
+            music.update();
+            assert!(music.queue_text().contains(&"A Song".to_owned()));
+            leave(&player);
+            music.update();
+            let texts = music.queue_text();
+            assert!(!texts.contains(&"A Song".to_owned()), "{texts:?}");
+
+            for of_the_library in [true, false] {
+                let folder = tempfile::tempdir().unwrap();
+                let player = shown_all(&server, folder.path());
+                if of_the_library {
+                    let film = player.open(OTHER);
+                    player.is_on_screen(&film);
+                } else {
+                    player.open_local("own.mkv");
+                }
+                let parent = gtk::ApplicationWindow::builder()
+                    .application(&crate::tests::test_application())
+                    .build();
+                let sheet = crate::media_info_sheet(&crate::media_info_preview_sample(), None);
+                let toast = Rc::new(crate::StatusToast::new());
+                crate::show_media_info_window(&parent, &player.state, &sheet, toast);
+                let kind = crate::CompanionWindowKind::MediaInfo;
+                let window = crate::existing_companion_window(&player.state, kind).unwrap();
+                assert!(window.is_visible());
+                leave(&player);
+                player.settle();
+                assert_eq!(window.is_visible(), !of_the_library);
+                window.destroy();
+            }
+        }
+    });
+}
+
+/// "Choose it again" is for who still waits for it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_switch_asks_for_no_choice_that_was_already_replaced() {
+    on_gtk_thread(|| {
+        for songs_known in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = shown_all(&server, folder.path());
+            player.play_album();
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            if songs_known {
+                let ids = vec![SONG.to_owned()];
+                player.library.queue_songs(root, album, ids, 0, false);
+            } else {
+                let library = &player.library;
+                library.read_and_play_album(root, album, 0, false, false, |_| {});
+            }
+            player.open_local("later.mkv");
+            player.library.set_show_adult(false);
+            player.settle();
+            assert_eq!(player.told(CHOOSE_ALBUM_AGAIN), 0, "{songs_known}");
+        }
+
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = shown_all(&server, folder.path());
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.poll_at(20.0);
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.play_song("song.wav");
+        player.poll();
+        player.return_to_film();
+        player.play_song("later.wav");
+        player.library.set_show_adult(false);
+        player.settle();
+        assert_eq!(player.told(CHOOSE_FILM_AGAIN), 0);
     });
 }

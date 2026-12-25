@@ -987,9 +987,26 @@ impl MusicSurface {
         self.remote_tracks_loading.borrow_mut().clear();
     }
 
+    /// The songs of an album that is not open arrive, or do not.
+    #[cfg(test)]
+    pub(crate) fn another_album_is_answered(&self, read: bool) {
+        self.take_remote_tracks("another".to_owned(), read.then(Vec::new));
+    }
+
     /// Every text of the open album.
     #[cfg(test)]
     pub(crate) fn detail_text(&self) -> Vec<String> {
+        Self::texts(self.detail_host.upcast_ref())
+    }
+
+    /// Every text of the Up Next drawer.
+    #[cfg(test)]
+    pub(crate) fn queue_text(&self) -> Vec<String> {
+        Self::texts(self.queue_list.upcast_ref())
+    }
+
+    #[cfg(test)]
+    fn texts(widget: &gtk::Widget) -> Vec<String> {
         fn collect(widget: &gtk::Widget, texts: &mut Vec<String>) {
             if let Some(label) = widget.downcast_ref::<gtk::Label>() {
                 texts.push(label.text().to_string());
@@ -1001,7 +1018,7 @@ impl MusicSurface {
             }
         }
         let mut texts = Vec::new();
-        collect(self.detail_host.upcast_ref(), &mut texts);
+        collect(widget, &mut texts);
         texts
     }
 
@@ -1465,6 +1482,7 @@ impl MusicSurface {
         // Hide the entire bottom bar when nothing is playing/parked or on non-Music pages.
         let Some(now) = now else {
             self.bar.set_visible(false);
+            self.update_queue(); // an open drawer names nothing that is gone
             return;
         };
         self.bar.set_visible(self.page_shown.get());
@@ -2131,11 +2149,18 @@ impl MusicSurface {
     fn take_remote_tracks(&self, album: String, tracks: Option<Vec<RemoteMusicTrack>>) {
         match tracks {
             Some(tracks) => {
-                self.remote_tracks_failed.take();
+                let mut failed = self.remote_tracks_failed.borrow_mut();
+                if failed.as_ref() == Some(&album) {
+                    *failed = None;
+                }
                 self.remote_tracks.borrow_mut().insert(album, tracks);
             }
             None => {
-                self.remote_tracks_failed.replace(Some(album));
+                // That of the open album stays: without it the page would ask by itself again.
+                let mut failed = self.remote_tracks_failed.borrow_mut();
+                if failed.is_none() {
+                    *failed = Some(album);
+                }
             }
         }
         self.tracks_rev.set(self.tracks_rev.get() + 1);
