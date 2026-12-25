@@ -358,6 +358,24 @@ fn load_media_url_with_intent(
     open_url_with_intent(state, split_start_time(&url), intent, arm_replay, private);
 }
 
+/// Pictures of the chapters and of the timeline are kept on the disk only for a file that History
+/// may name, or for the saved copy of such a page.
+pub(crate) fn keep_pictures_with_history(state: &mut PlayerState) {
+    let file = state
+        .current_file
+        .as_ref()
+        .or(state.replay_engine_path.as_ref());
+    // What was open in a private session carries its mark, so History would not record it.
+    let ordinary =
+        current_history_source(state).is_some_and(|source| state.history.records(&source));
+    let next = file.filter(|_| ordinary);
+    if state.kept_pictures.as_ref() != next {
+        let next = next.cloned();
+        thumbnails::keep_pictures_of(state.kept_pictures.as_deref(), next.as_deref());
+        state.kept_pictures = next;
+    }
+}
+
 /// Look pages up without the viewer's YouTube sign-in from now on, or with it again. A switch
 /// ends what the resolver has under way with it, so only a change is one.
 pub(crate) fn look_up_in_private(state: &mut PlayerState, private: bool) {
@@ -1181,8 +1199,10 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     let split = UrlStart { url, start };
     let private = queue_is_private(&state.borrow());
     let intent = state.borrow().history.current_intent();
+    let chosen = state.borrow().chosen_open_serial;
     let loaded = load_media_url_source(state, &split, intent, Some(request_id), private);
     let mut player = state.borrow_mut();
+    player.chosen_open_serial = chosen; // the page was chosen, maybe before something else
     if player.playlist.is_private() {
         chosen_in_private(&mut player); // only the page was, so far
     }
@@ -2365,6 +2385,7 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
 /// What the engine shows of the open media, for the session history: its status, position
 /// and title. Runs on every engine poll; the history decides when to save.
 pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
+    keep_pictures_with_history(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);

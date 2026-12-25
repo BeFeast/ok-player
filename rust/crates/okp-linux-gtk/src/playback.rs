@@ -1044,6 +1044,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     if let Some(posters) = &state.url_posters {
         posters.set_private(enabled);
     }
+    crate::playlist_ops::keep_pictures_with_history(state);
 }
 
 /// Switch the private session. Returns whether it is on now.
@@ -1108,10 +1109,12 @@ pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &Sta
 pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<usize> {
     let playing = current_history_source(state);
     let removed = state.history.clear_persisted(playing.as_ref())?;
+    crate::playlist_ops::keep_pictures_with_history(state); // none of what plays from here on
     let posters = url_posters(state);
     posters.history_cleared();
     if let Some(cache_dir) = posters.cache_dir() {
         thumbnails::clear_local_posters(cache_dir);
+        thumbnails::clear_media_pictures(cache_dir);
     }
     crate::queue_resume::forget_queues(state, |_| true);
     crate::queue_resume::forget_places(state);

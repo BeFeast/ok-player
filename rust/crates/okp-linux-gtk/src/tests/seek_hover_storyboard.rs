@@ -63,7 +63,7 @@ fn worker(fetches: &Arc<AtomicUsize>) -> SessionPreviewWorker<HoverFrame> {
     );
     SessionPreviewWorker::with_hover_decoders(
         Arc::new(|| {}),
-        |path, time| thumbnails::decode_hover_thumbnail(path, time).map(HoverFrame::File),
+        file_hover_frame,
         move |timeline, time| storyboard_hover_frame(&cells, timeline, time),
         8,
     )
@@ -95,7 +95,7 @@ fn hovering_a_youtube_stream_at_27_37_shows_the_storyboard_frame_with_the_chapte
         .thumbnail_key
         .expect("a YouTube stream with a storyboard requests a preview frame");
 
-    let Some(HoverFrame::Jpeg(bytes)) = frame_within(&worker, &key) else {
+    let Some(HoverFrame(bytes)) = frame_within(&worker, &key) else {
         panic!("the storyboard cell must arrive as an in-memory JPEG");
     };
     let cell = image::load_from_memory(&bytes).unwrap().to_rgb8();
@@ -164,7 +164,7 @@ fn a_local_file_keeps_its_own_frames_and_private_session_is_a_new_storyboard_sou
     // The private frame is memory-only: a JPEG, never a cache file path.
     assert!(matches!(
         frame_within(&worker, &private_key),
-        Some(HoverFrame::Jpeg(_))
+        Some(HoverFrame(_))
     ));
     // Leaving Private Session drops what it showed.
     crate::playback::set_private_session(&mut state, false);

@@ -661,6 +661,10 @@ pub(crate) fn request_chapter_thumbnail_warm(
         return;
     };
 
+    crate::playlist_ops::keep_pictures_with_history(&mut state.borrow_mut());
+    if !thumbnails::keeps_pictures(media_path) {
+        return;
+    }
     let key = thumbnails::request_key(media_path, &snapshot.chapters);
     let should_start = {
         let mut state = state.borrow_mut();

@@ -435,6 +435,8 @@ struct PlayerState {
     /// Set while something is loaded that a private session chose before it ended: see
     /// `open_from_private`.
     opening_from_private: bool,
+    /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
+    kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
     pending_resume: Option<PendingResume>,
     pending_launch_tracks: Option<PendingLaunchTracks>,
@@ -2524,12 +2526,13 @@ impl StatusToast {
     }
 }
 
-/// One seek hover frame: a decoded file thumbnail on disk, or a YouTube
-/// storyboard cell that only ever lives in memory (#1441).
+/// One seek hover frame, in memory: a frame of the file, or a YouTube storyboard cell (#1441).
 #[derive(Clone, Debug, PartialEq)]
-enum HoverFrame {
-    File(PathBuf),
-    Jpeg(glib::Bytes),
+struct HoverFrame(glib::Bytes);
+
+fn file_hover_frame(path: &Path, time: f64) -> Option<HoverFrame> {
+    let jpeg = thumbnails::decode_hover_thumbnail(path, time)?;
+    Some(HoverFrame(glib::Bytes::from_owned(jpeg)))
 }
 
 /// Decode a storyboard cell for the hover worker. The result never touches the
@@ -2541,7 +2544,7 @@ fn storyboard_hover_frame(
 ) -> Option<HoverFrame> {
     cells
         .decode(timeline, time)
-        .map(|jpeg| HoverFrame::Jpeg(glib::Bytes::from_owned(jpeg)))
+        .map(|jpeg| HoverFrame(glib::Bytes::from_owned(jpeg)))
 }
 
 struct SeekHoverPreview {
@@ -2593,9 +2596,7 @@ impl SeekHoverPreview {
                 let cells = okp_session::storyboard_hover::StoryboardCells::new();
                 SessionPreviewWorker::with_hover_decoders(
                     Arc::new(|| {}),
-                    |path, time| {
-                        thumbnails::decode_hover_thumbnail(path, time).map(HoverFrame::File)
-                    },
+                    file_hover_frame,
                     move |timeline, time| storyboard_hover_frame(&cells, timeline, time),
                     okp_core::seek_preview::DEFAULT_CACHE_CAPACITY,
                 )
@@ -2656,16 +2657,13 @@ impl SeekHoverPreview {
     fn set_thumbnail(&self, frame: HoverFrame) {
         let mut snapshot = self.thumbnail_snapshot.borrow_mut();
         if snapshot.as_ref() != Some(&frame) {
-            match &frame {
-                HoverFrame::File(path) => self.thumbnail.set_filename(Some(path)),
-                HoverFrame::Jpeg(bytes) => match gdk::Texture::from_bytes(bytes) {
-                    Ok(texture) => self.thumbnail.set_paintable(Some(&texture)),
-                    Err(_) => {
-                        snapshot.take();
-                        self.thumbnail.set_visible(false);
-                        return;
-                    }
-                },
+            match gdk::Texture::from_bytes(&frame.0) {
+                Ok(texture) => self.thumbnail.set_paintable(Some(&texture)),
+                Err(_) => {
+                    snapshot.take();
+                    self.thumbnail.set_visible(false);
+                    return;
+                }
             }
             *snapshot = Some(frame);
         }

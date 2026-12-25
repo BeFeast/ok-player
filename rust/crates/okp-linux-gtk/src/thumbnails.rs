@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -85,6 +85,9 @@ pub fn warm_chapter_thumbnails(
     thread::spawn(move || {
         let mut wrote_any = false;
         for chapter in chapters {
+            if !keeps_pictures(&media_path) {
+                break;
+            }
             let output = thumbnail_path(&media_path, &chapter);
             if output.exists() {
                 continue;
@@ -109,33 +112,78 @@ pub fn warm_chapter_thumbnails(
     });
 }
 
-/// Decode a frame using the existing Linux image cache and ffmpeg backend.
-pub fn decode_hover_thumbnail(media_path: &Path, seconds: f64) -> Option<PathBuf> {
-    let output = hover_thumbnail_path(media_path, seconds);
-    if !output.is_file() {
-        fs::create_dir_all(output.parent()?).ok()?;
-        if !generate_thumbnail(media_path, seconds, &output) {
-            return None;
-        }
+/// Decode a frame with ffmpeg, or take it from the image cache. It is kept there only when
+/// [`keeps_pictures`] says so; otherwise it never touches the disk.
+pub fn decode_hover_thumbnail(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
+    let kept = hover_thumbnail_path(media_path, seconds);
+    if let Ok(picture) = fs::read(&kept) {
+        return Some(picture);
     }
-    Some(output)
+    let picture = decode_frame(media_path, seconds)?;
+    if keeps_pictures(media_path)
+        && kept
+            .parent()
+            .is_some_and(|folder| fs::create_dir_all(folder).is_ok())
+    {
+        keep_picture(media_path, &kept, &picture);
+    }
+    Some(picture)
+}
+
+/// The files whose pictures may stay on the disk: what plays, unless History must not know of it.
+static KEPT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn kept() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    KEPT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn keeps_pictures(media_path: &Path) -> bool {
+    kept().contains(media_path)
+}
+
+/// Pictures of `next` may be kept from now on, and none of `last`, also when one is under way.
+pub(crate) fn keep_pictures_of(last: Option<&Path>, next: Option<&Path>) {
+    let mut kept = kept();
+    if let Some(last) = last {
+        kept.remove(last);
+    }
+    kept.extend(next.map(Path::to_owned));
+}
+
+/// Put a picture into the cache, while that is allowed.
+fn keep_picture(media_path: &Path, output: &Path, picture: &[u8]) -> bool {
+    let kept = kept(); // held, so that nothing is written once it no longer is
+    if !kept.contains(media_path) {
+        return false;
+    }
+    let tmp = output.with_extension("tmp.jpg");
+    if fs::write(&tmp, picture).is_ok() && fs::rename(&tmp, output).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 fn generate_thumbnail(media_path: &Path, seconds: f64, output: &Path) -> bool {
+    decode_frame(media_path, seconds)
+        .is_some_and(|picture| keep_picture(media_path, output, &picture))
+}
+
+/// One frame as a JPEG, in memory.
+fn decode_frame(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
     if !seconds.is_finite() || seconds < 0.0 {
-        return false;
+        return None;
     }
 
-    let tmp = output.with_extension("tmp.jpg");
     let timestamp = format!("{:.3}", seconds.max(0.0));
     let filter = format!(
         "scale={THUMB_WIDTH}:{THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop={THUMB_WIDTH}:{THUMB_HEIGHT}"
     );
-    let status = Command::new("ffmpeg")
+    let output = Command::new("ffmpeg")
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
-        .arg("-y")
         .arg("-ss")
         .arg(&timestamp)
         .arg("-i")
@@ -146,26 +194,39 @@ fn generate_thumbnail(media_path: &Path, seconds: f64, output: &Path) -> bool {
         .arg(filter)
         .arg("-q:v")
         .arg("4")
-        .arg(&tmp)
-        .status();
+        .args(["-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output();
 
-    match status {
-        Ok(status) if status.success() => fs::rename(&tmp, output).is_ok(),
-        Ok(status) => {
-            eprintln!("ffmpeg thumbnail generation failed with status {status}");
-            let _ = fs::remove_file(&tmp);
-            false
+    match output {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => Some(output.stdout),
+        Ok(output) => {
+            eprintln!(
+                "ffmpeg thumbnail generation failed with status {}",
+                output.status
+            );
+            None
         }
         Err(error) => {
             eprintln!("ffmpeg thumbnail generation failed: {error}");
-            let _ = fs::remove_file(&tmp);
-            false
+            None
         }
     }
 }
 
+const PICTURES_DIR: &str = "chapter-thumbnails";
+
+/// Delete the pictures of chapters and timelines: History was cleared.
+pub(crate) fn clear_media_pictures(cache_dir: &Path) {
+    let folder = cache_dir.join(PICTURES_DIR);
+    if fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir()) {
+        let _ = fs::remove_dir_all(folder);
+    }
+}
+
 fn cache_root() -> PathBuf {
-    cache_base().join("chapter-thumbnails")
+    cache_base().join(PICTURES_DIR)
 }
 
 /// The `ok-player` root under the XDG cache home (with `$HOME/.cache` and the system temp dir
@@ -185,10 +246,14 @@ pub(crate) fn cache_base() -> PathBuf {
 }
 
 fn media_fingerprint(path: &Path) -> String {
+    fingerprint_of(path, fs::metadata(path).ok().as_ref())
+}
+
+fn fingerprint_of(path: &Path, metadata: Option<&fs::Metadata>) -> String {
     let mut hasher = DefaultHasher::new();
     path.to_string_lossy().hash(&mut hasher);
 
-    if let Ok(metadata) = fs::metadata(path) {
+    if let Some(metadata) = metadata {
         metadata.len().hash(&mut hasher);
         if let Ok(modified) = metadata.modified()
             && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
@@ -770,6 +835,8 @@ fn forget_local_poster_with(
         .spawn(move || {
             if let Ok(metadata) = look(&media_path) {
                 remove_posters_named(&cache_dir, &poster_keys_of(&media_path, &metadata));
+                let name = fingerprint_of(&media_path, Some(&metadata));
+                let _ = fs::remove_dir_all(cache_dir.join(PICTURES_DIR).join(name));
             }
         });
 }
@@ -1174,6 +1241,47 @@ mod tests {
         fs::remove_dir_all(cache).unwrap();
     }
 
+    #[test]
+    fn a_picture_that_is_ready_late_is_kept_only_while_history_may_name_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let film = root.path().join("film.mkv");
+        let output = root.path().join("chapter-0000-0.jpg");
+        assert!(!keep_picture(&film, &output, b"picture"));
+        keep_pictures_of(None, Some(&film));
+        assert!(keep_picture(&film, &output, b"picture"));
+        assert_eq!(fs::read(&output).unwrap(), b"picture");
+        fs::remove_file(&output).unwrap();
+        keep_pictures_of(Some(&film), None);
+        assert!(!keep_picture(&film, &output, b"picture"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_film_removed_from_history_takes_the_pictures_of_its_timeline_along() {
+        let cache = tempfile::tempdir().unwrap();
+        let [film, other] = ["film.mkv", "other.mkv"].map(|name| {
+            let path = cache.path().join(name);
+            fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let folder = |film: &Path| {
+            cache
+                .path()
+                .join(PICTURES_DIR)
+                .join(media_fingerprint(film))
+        };
+        for film in [&film, &other] {
+            fs::create_dir_all(folder(film).join("hover")).unwrap();
+            fs::write(folder(film).join("hover/hover-5000.jpg"), b"picture").unwrap();
+        }
+        forget_local_poster(cache.path(), &film);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while folder(&film).exists() {
+            assert!(std::time::Instant::now() < deadline, "its pictures stayed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(folder(&other).join("hover/hover-5000.jpg").is_file());
+    }
     #[test]
     fn resolve_serves_a_cached_poster_without_enqueuing() {
         let dir = unique_dir("cached");
