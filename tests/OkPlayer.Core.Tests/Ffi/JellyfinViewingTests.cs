@@ -260,6 +260,27 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.Equal(1900, (await OpenAsync(await StartAsync())).Start);
     }
 
+    /// <summary>The viewer stops the sharing while a shelf is loading from a server that is gone, and closes the player.</summary>
+    [Fact]
+    public async Task A_consent_that_was_taken_back_before_closing_is_not_there_at_the_next_start()
+    {
+        var player = await StartAsync();
+        await player.SetSyncAsync(true, player.ConsentScope);
+        Assert.True(player.SyncEnabled);
+        int answered = _server.Calls.Count;
+        _held.Add(_alive = new ManualResetEventSlim(initialState: false));
+        var shelf = player.RecentAsync();
+        for (var clock = Stopwatch.StartNew(); _server.Calls.Count == answered; await Task.Delay(5))
+            Assert.True(clock.Elapsed < Limit, "The server was not asked for the shelf.");
+        var off = player.SetSyncAsync(false, player.ConsentScope);
+        player.Shutdown(CloseLimit);
+        Assert.False(shelf.IsCompleted, "The request did not hang.");
+
+        _alive = new ManualResetEventSlim(initialState: true); // for new requests only
+        Assert.False((await StartAsync()).SyncEnabled);
+        await Record.ExceptionAsync(() => off);
+    }
+
     [Fact]
     public async Task Only_a_film_seen_to_its_end_starts_over()
     {

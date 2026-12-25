@@ -979,6 +979,86 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.NotEmpty(await Service.RecentAsync());
     }
 
+    /// <summary>The viewer stops the sharing and closes the player or signs out at once. The core is still busy with something
+    /// before that.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_consent_that_is_taken_back_reaches_the_core_before_the_account_is_gone(bool closes)
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        Assert.True(Service.SyncEnabled);
+        using var arrived = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        Core.OnAhead = request =>
+        {
+            switch (request.GetProperty("action").GetString())
+            {
+                case "recent":
+                    arrived.Set();
+                    Assert.True(goOn.Wait(Soon));
+                    return null;
+                case "consent":
+                    Thread.Sleep(200); // the disk
+                    return """{"sync":false}""";
+                default:
+                    return null;
+            }
+        };
+        var recent = Service.RecentAsync();
+        Assert.True(await Task.Run(() => arrived.Wait(Soon)));
+        var off = Service.SetSyncAsync(false, Service.ConsentScope);
+        if (closes)
+        {
+            var closing = Task.Run(() => Service.Shutdown(Soon));
+            await Task.Delay(100);
+            Assert.False(closing.IsCompleted, "It closed before that was saved.");
+            goOn.Set();
+            await closing;
+        }
+        else
+        {
+            var left = Service.SignOutAsync();
+            goOn.Set();
+            await left;
+            await Service.Retiring;
+        }
+        Assert.Contains("consent", Core.Passed);
+        Assert.Empty(Core.Requests("consent")); // that was all
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recent);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => off);
+    }
+
+    [Fact]
+    public async Task Closing_does_not_fail_with_a_consent_that_could_not_be_taken_back()
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        Core.OnAhead = request => request.GetProperty("action").GetString() == "consent"
+            ? throw new InvalidOperationException() : null;
+        var off = Service.SetSyncAsync(false, Service.ConsentScope);
+        Assert.True(Service.Saved(Soon));
+        await Assert.ThrowsAsync<JellyfinException>(() => off);
+        Assert.True(Service.RevokePending);
+    }
+
+    /// <summary>An update restarts the app: nothing else is called after this.</summary>
+    [Fact]
+    public async Task The_place_is_saved_before_the_process_ends_without_a_shutdown()
+    {
+        await WatchAsync(600);
+        Service.Observe(640, Length, playing: true);
+        Core["observe"] = _ =>
+        {
+            Thread.Sleep(200);
+            return """{"saved":true}""";
+        };
+        Assert.True(Service.SaveNow(Soon));
+        Assert.Equal(new(Film.Stream, 640, false, true, false), Observed[^1]);
+        Assert.Equal(0, Core.Closed);
+    }
+
     // ---- 5. only the end is the end ----
 
     [Fact]

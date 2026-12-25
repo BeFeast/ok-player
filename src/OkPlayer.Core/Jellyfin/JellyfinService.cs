@@ -426,13 +426,18 @@ public sealed partial class JellyfinService(
 
     /// <summary>The reply may hold an error. An expired sign-in does not get that far.</summary>
     /// <param name="wanted">Asked on a worker when the request gets its turn. False cancels it unsent.</param>
-    private async Task<JellyfinReply> ExchangeAsync(Session session, string request, Func<bool>? wanted = null)
+    /// <param name="saves">It decides what is kept on this computer. It is done also when the account is left meanwhile, and
+    /// <see cref="Saved"/> waits for it.</param>
+    private async Task<JellyfinReply> ExchangeAsync(
+        Session session, string request, Func<bool>? wanted = null, bool saves = false)
     {
         JellyfinReply reply;
         try
         {
-            reply = await InTurn(session, request, () => _session == session && wanted?.Invoke() != false)
-                ?? throw new OperationCanceledException();
+            var sent = InTurn(session, request, () => saves || (_session == session && wanted?.Invoke() != false));
+            if (saves)
+                Keep(sent);
+            reply = await sent ?? throw new OperationCanceledException();
         }
         catch (OkpCoreException e)
         {

@@ -222,6 +222,7 @@ public sealed partial class PlayerView : UserControl
         ApplyCaptionPalette(false); // start on the light welcome shell
         WireLyrics();
         WireKaraoke();
+        App.Updates.Restarting += SaveJellyfinBeforeRestart;
         // "Clear history" / retention prune can fire from the Settings window — refresh when it does.
         _history.Changed += OnHistoryChanged;
         _history.Cleared += ForgetRemovedPlace;

@@ -88,7 +88,7 @@ public sealed partial class JellyfinService
         string? error = null;
         try
         {
-            var reply = await ExchangeAsync(session, JellyfinRequests.Consent(enabled));
+            var reply = await ExchangeAsync(session, JellyfinRequests.Consent(enabled), saves: !enabled);
             error = reply.Error;
             state = Decode(reply, JellyfinContract.Default.JellyfinConsentReply);
         }
@@ -244,14 +244,32 @@ public sealed partial class JellyfinService
         Dispose();
     }
 
-    /// <summary>Wait for the last place, which <see cref="StopWatching"/> sends on its way, and for a sign-out. Any thread may
-    /// do so.</summary>
+    /// <summary>The process is about to end without <see cref="Shutdown"/>, as when an update restarts the app: save the last
+    /// place and wait for it.</summary>
+    /// <returns>False when that took longer than <paramref name="limit"/>.</returns>
+    public bool SaveNow(TimeSpan limit)
+    {
+        StopWatching();
+        return Saved(limit);
+    }
+
+    private void Keep(Task saving) => _saving = [.. _saving.Where(earlier => !earlier.IsCompleted), saving];
+
+    /// <summary>Wait for the last place, which <see cref="StopWatching"/> sends on its way, for a consent that was taken back
+    /// and for a sign-out. Any thread may do so.</summary>
     /// <returns>False when they took longer.</returns>
     public bool Saved(TimeSpan limit)
     {
         // Not on one task that ends after all of them: that would need a thread of the pool.
-        if (Task.WaitAll([.. _saving, Retiring], limit))
-            return true;
+        try
+        {
+            if (Task.WaitAll([.. _saving, Retiring], limit))
+                return true;
+        }
+        catch (AggregateException)
+        {
+            return true; // it is over, and whoever asked for it is told
+        }
         log("jellyfin: closed without waiting for the server");
         return false;
     }
@@ -294,7 +312,7 @@ public sealed partial class JellyfinService
             log($"jellyfin: the place was not saved ({e.GetType().Name})");
             return new JellyfinReply(default, "Could not save your place in this film.", false, false);
         });
-        _saving = [.. _saving.Where(place => !place.IsCompleted), sent];
+        Keep(sent);
         var reply = await sent;
 
         if (!stopped)
