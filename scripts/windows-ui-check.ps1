@@ -4114,6 +4114,57 @@ Scenario 'youtube-returns' {
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
 }
 
+# The names in Up Next after a start come from History, and what it does not know keeps its address.
+Scenario 'youtube-returns-names' {
+  if (-not $StandIn) { Skip 'the names in Up Next after a start' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $name = 'The page of uicheck0001'
+  try {
+    New-Profile
+    Save-YouTubeSignIn
+    Set-YouTubeAnswers $server
+    $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+    Save-YtDlp $server.Port 300
+    Start-Player
+    $window = Open-Other 'YouTube'
+    Open-Feed 'Subscriptions' $window
+    Press (Find-Video 'Fog over the harbour' $window)
+    Wait-For 'the video' { Find-All $name 'Text' $MainWindow } 20 | Out-Null
+    Press (Get-Inside (Find-Video 'Marram' $window) 'Video and channel options' 'Button')
+    Press (Find 'Add to Up Next' 'MenuItem')
+    Start-Sleep -Seconds 7
+    Stop-Player
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Press (Find-Id 'WaitingUpNextButton' $MainWindow)
+    Start-Sleep -Milliseconds 700
+    Step 'the tooltip of a video without a name has its address' {
+      $box = (Find 'YouTube video' 'Text' $MainWindow).Current.BoundingRectangle
+      [Desk]::Move([int]($box.X + 30), [int]($box.Y + $box.Height / 2))
+      $tip = Find '*watch?v=uicheck0003*' '' -Seconds 5
+      Save-Picture 'the tooltip of a video without a name' $MainWindow
+      Write-Line "  '$($tip.Current.Name)'"
+      [Desk]::Move(300, 600)
+    }
+    Step 'the search finds it by its address' {
+      $search = (Find 'Search Up Next' 'Edit' $MainWindow).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+      $search.SetValue('uicheck0003')
+      Wait-For 'one row' { (Get-UpNext).Count -eq 1 } 5 | Out-Null
+      $search.SetValue('')
+      Wait-For 'both rows' { (Get-UpNext).Count -eq 2 } 5 | Out-Null
+      Assert ((Get-UpNext)[0] -eq $name) "It is called '$((Get-UpNext)[0])'."
+    }
+    Step 'a video that is removed from History loses its name at once' {
+      Press (Find "More actions, $name" 'Button' $MainWindow)
+      Remove-ByMenu
+      Wait-For 'the name to go' { (Get-UpNext)[0] -eq 'YouTube video' } 5 | Out-Null
+      Save-Picture 'Up Next after the video was removed from History' $MainWindow
+      Assert ((Get-UpNext).Count -eq 2) 'The queue has changed.'
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
+}
+
 Scenario 'save-video-chapters' {
   if (-not $StandIn) { Skip 'the progress of Save Video' $NoStandIn; return }
   $folder = [Environment]::GetFolderPath('MyDocuments') # where the dialog of Windows begins
