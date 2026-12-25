@@ -2031,8 +2031,6 @@ fn the_music_page_lists_and_plays_what_the_content_policy_allows() {
         player.sign_in(&server);
         assert_eq!(found(&music), ["An Album"]);
         assert!(music.shows_jellyfin());
-        music.pick_source(false);
-        music.pick_source(true); // the viewer goes back to it, which is no choice that sticks
         let play = || {
             let album = {
                 let model = player.library.model.borrow();
@@ -2072,11 +2070,53 @@ fn the_music_page_lists_and_plays_what_the_content_policy_allows() {
         assert_eq!(found(&music).len(), 2);
         assert!(!music.shows_jellyfin());
 
-        // The server is away: what the switch hides is hidden all the same.
+        // An album that the viewer opened from the command field is still open after a policy.
+        let again = || {
+            let user = player.library.model.borrow().user.clone().unwrap();
+            player.library.apply_visibility_mode(user, false, true);
+            player.settle();
+        };
+        music.open_album_by_id(HIDDEN);
+        again();
+        assert!(music.shows_jellyfin());
+        assert_eq!(music.open_album().as_deref(), Some(HIDDEN));
+
+        // The server is away: what the switch hides is hidden all the same. The rest comes later.
+        let long_ago = || Instant::now().checked_sub(Duration::from_secs(31));
         server.host.away.store(true, Ordering::SeqCst);
         player.library.set_show_adult(false);
         player.settle();
         assert!(found(&music).is_empty());
+        server.host.away.store(false, Ordering::SeqCst);
+        player.poll();
+        assert!(found(&music).is_empty(), "not at every poll");
+        player.library.policy_failed.set(long_ago());
+        player.poll();
+        assert_eq!(found(&music), ["An Album"]);
+        assert!(music.shows_jellyfin());
+
+        // The policy gets through, and the albums after it do not.
+        player.library.model.borrow_mut().music_albums.clear();
+        player.library.notify_music_albums();
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.fetch_music_albums_for_shell();
+        player.settle();
+        server.host.away.store(false, Ordering::SeqCst);
+        assert!(!player.library.policy_owed.get());
+        player
+            .library
+            .albums_failed
+            .set(player.library.albums_failed.get().and(long_ago()));
+        player.poll();
+        assert_eq!(found(&music), ["An Album"]);
+        // The viewer goes to Local while they are gone, and stays there.
+        player.library.model.borrow_mut().music_albums.clear();
+        player.library.notify_music_albums();
+        music.pick_source(false);
+        player.library.fetch_music_albums_for_shell();
+        player.settle();
+        assert_eq!(found(&music), ["An Album"]);
+        assert!(!music.shows_jellyfin());
     });
 }
 
