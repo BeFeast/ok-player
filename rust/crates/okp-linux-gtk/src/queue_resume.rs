@@ -771,6 +771,8 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         }
         if front {
             state.remote.nothing_private_is_open(); // a Play in the session came to nothing
+        } else {
+            state.remote.parked_again(false); // and the song was played over it
         }
         // The row as it is on screen: a Jellyfin title has another address in the copy.
         let shown = waiting_playlist(state).and_then(|queue| queue.list().current().cloned());

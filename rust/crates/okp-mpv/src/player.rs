@@ -1658,6 +1658,9 @@ impl Mpv {
         self.set_option("sub-ass-override", "scale")?;
         self.set_option_if_supported("secondary-sub-ass-override", "scale")?;
         self.apply_options(options)?;
+        // The sound server shows this beside the stream, in every volume mixer. The default is the
+        // title of the media, which a private session must not tell, so no preset brings it back.
+        self.set_option("title", "OK Player")?;
         Ok(())
     }
 
@@ -2037,6 +2040,13 @@ impl Mpv {
         }
     }
 
+    /// The song that was open is not shown any more: its tags are not those of what comes next.
+    pub fn forget_audio_metadata(&self) {
+        if let Some(pump) = self.pump.as_ref() {
+            pump.forget_audio_metadata();
+        }
+    }
+
     /// Tell the pump which local path backs the current media so `media-info`
     /// reports the same title/path the shell used to pass synchronously.
     pub fn set_media_source(&self, source: Option<PathBuf>) {
@@ -2160,7 +2170,7 @@ impl Mpv {
     /// against [`EntryEvent::playlist_entry_id`].
     pub fn load_file_entry(&self, path: &Path) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(Some(path));
         }
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
@@ -2192,7 +2202,7 @@ impl Mpv {
         queue: impl FnOnce(&[*const c_char]) -> Result<(), MpvError>,
     ) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(Some(path));
         }
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
@@ -2219,7 +2229,7 @@ impl Mpv {
         ytdl_format: Option<&str>,
     ) -> Result<(), MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(None);
         }
 
         let args = load_url_command_args(url, ytdl_format, self.loadfile_has_index);
@@ -2238,7 +2248,7 @@ impl Mpv {
         options: &[(&str, String)],
     ) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(None);
         }
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -2310,12 +2320,14 @@ impl Mpv {
     }
 
     pub fn stop(&self) -> Result<(), MpvError> {
+        self.forget_audio_metadata();
         self.command_async(&["stop"])
     }
 
     /// Synchronously stop playback so a subsequent synchronous `loadfile`
     /// cannot race an earlier queued async `stop`.
     pub fn stop_sync(&self) -> Result<(), MpvError> {
+        self.forget_audio_metadata();
         self.command(&["stop"])
     }
 
@@ -4982,6 +4994,119 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+    }
+
+    /// Two seconds of silence with a performer, an album and a title.
+    fn write_tagged_song(path: &Path) {
+        let mut list = b"INFO".to_vec();
+        for (id, text) in [
+            (b"INAM", "Private Title"),
+            (b"IART", "Private Artist"),
+            (b"IPRD", "Private Album"),
+        ] {
+            let mut text = text.as_bytes().to_vec();
+            text.resize((text.len() + 2) & !1, 0);
+            list.extend_from_slice(id);
+            list.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            list.extend_from_slice(&text);
+        }
+        let sound = vec![0_u8; 32_000];
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&((36 + 8 + list.len() + sound.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&8_000_u32.to_le_bytes());
+        wav.extend_from_slice(&16_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        for (id, bytes) in [(b"LIST", &list), (b"data", &sound)] {
+            wav.extend_from_slice(id);
+            wav.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            wav.extend_from_slice(bytes);
+        }
+        fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn the_tags_of_a_song_go_with_it_and_its_title_stays_out_of_the_sound_stream() {
+        if !enter_real_mpv_case(
+            "song-tags",
+            "player::tests::the_tags_of_a_song_go_with_it_and_its_title_stays_out_of_the_sound_stream",
+        ) {
+            return;
+        }
+        let root = unique_temp_dir("okp-mpv-song-tags");
+        let song = root.path().join("song.wav");
+        write_tagged_song(&song);
+        let options = [
+            ("ao".to_owned(), "null".to_owned()),
+            ("pause".to_owned(), "yes".to_owned()),
+            // A preset does not bring the name back.
+            ("title".to_owned(), "${media-title}".to_owned()),
+        ];
+        let mut mpv = Mpv::new_headless_with_options(&options).unwrap();
+        mpv.start_event_pump_without_audio_devices();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "never happened: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let is_tagged = || {
+            mpv.observed_audio_metadata()
+                .is_some_and(|tags| tags.artist.as_deref() == Some("Private Artist"))
+        };
+        // Repeat One: the same song again keeps them all the way.
+        mpv.load_file_async(&song).unwrap();
+        mpv.set_media_source(Some(song.clone()));
+        until("the tags are read", &is_tagged);
+        let _ = mpv.take_lifecycle_events();
+        mpv.set_paused(false).unwrap();
+        until("it ends", &|| {
+            let mut events = mpv.take_lifecycle_events().into_iter();
+            events.any(|event| matches!(event, MpvEvent::EndFile { reason, .. } if reason.is_eof()))
+        });
+        assert!(is_tagged());
+        mpv.load_file_async(&song).unwrap();
+        assert!(is_tagged());
+        mpv.set_paused(true).unwrap();
+        mpv.stop_sync().unwrap();
+        mpv.set_media_source(None);
+
+        type Leave = fn(&Mpv, &Path);
+        let ways: [(&str, bool, Leave); 4] = [
+            ("stopped", true, |mpv, _| mpv.stop().unwrap()),
+            ("stopped at once", true, |mpv, _| mpv.stop_sync().unwrap()),
+            ("another load", true, |mpv, root| {
+                // Whatever comes of it, the song is over.
+                let _ = mpv.load_file_async(&root.join("gone.wav"));
+            }),
+            // As a read that was under way sees it.
+            ("the engine alone", false, |mpv, _| {
+                mpv.command(&["stop"]).unwrap();
+            }),
+        ];
+        for (how, at_once, leave) in ways {
+            mpv.load_file_async(&song).unwrap();
+            until("the tags are read", &is_tagged);
+            let reader = RawReader::new(mpv.handle);
+            assert_eq!(
+                reader.get_string("media-title").unwrap().as_deref(),
+                Some("Private Title")
+            );
+            assert_eq!(
+                reader.get_string("title").unwrap().as_deref(),
+                Some("OK Player")
+            );
+            leave(&mpv, root.path());
+            if at_once {
+                assert!(mpv.observed_audio_metadata().is_none(), "{how}");
+            }
+            until(how, &|| mpv.observed_audio_metadata().is_none());
         }
     }
 

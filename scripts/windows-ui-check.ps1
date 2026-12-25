@@ -796,12 +796,13 @@ public sealed class FakeServer : IDisposable
                 Rule rule;
                 lock (Rules) rule = Rules.Find(r => Regex.IsMatch(asked, r.Pattern) && (r.Inside == null || Regex.IsMatch(sent.ToString(), r.Inside))) ?? new Rule { Status = 404, Type = "application/json", Body = Encoding.UTF8.GetBytes("{\"detail\":\"Not Found\"}") };
                 while (Silent || Hold) Thread.Sleep(100);
-                var part = Regex.Match(head.ToString(), @"(?im)^range:\s*bytes=(\d+)-\s*\r"); // a player that seeks
+                var part = Regex.Match(head.ToString(), @"(?im)^range:\s*bytes=(\d+)-(\d*)\s*\r"); // a player that seeks
                 int from = rule.Type.StartsWith("video/") && part.Success ? Math.Min(int.Parse(part.Groups[1].Value), rule.Body.Length) : 0;
-                string range = part.Success && rule.Type.StartsWith("video/") ? "Accept-Ranges: bytes\r\nContent-Range: bytes " + from + "-" + (rule.Body.Length - 1) + "/" + rule.Body.Length + "\r\n" : "";
-                var answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + (range == "" ? rule.Status : 206) + " X\r\nContent-Type: " + rule.Type + "\r\n" + range + "Content-Length: " + (rule.Body.Length - from) + "\r\nConnection: close\r\n\r\n");
+                int past = rule.Type.StartsWith("video/") && part.Success && part.Groups[2].Value != "" ? (int)Math.Min(long.Parse(part.Groups[2].Value) + 1, rule.Body.Length) : rule.Body.Length;
+                string range = part.Success && rule.Type.StartsWith("video/") ? "Accept-Ranges: bytes\r\nContent-Range: bytes " + from + "-" + (past - 1) + "/" + rule.Body.Length + "\r\n" : "";
+                var answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + (range == "" ? rule.Status : 206) + " X\r\nContent-Type: " + rule.Type + "\r\n" + range + "Content-Length: " + (past - from) + "\r\nConnection: close\r\n\r\n");
                 stream.Write(answer, 0, answer.Length);
-                stream.Write(rule.Body, from, rule.Body.Length - from);
+                stream.Write(rule.Body, from, past - from);
             }
         }
         catch (IOException) { } catch (SocketException) { }
@@ -814,7 +815,7 @@ public sealed class FakeServer : IDisposable
 function Get-Item32([int]$Number) { '{0:d32}' -f $Number }
 
 # A Jellyfin server with one library of films and two of music, one of them empty.
-function New-JellyfinServer {
+function New-JellyfinServer([switch]$Playable) { # -Playable: with a film first that can be played
   $server = [FakeServer]::new()
   $id = { param($n) Get-Item32 $n }
   $json = { param($value) ConvertTo-Json $value -Depth 8 -Compress }
@@ -838,6 +839,15 @@ function New-JellyfinServer {
     & $film 108 'Marram' 101 33
     & $film 109 'Slack Water' 99 44
   )
+  if ($Playable) {
+    $films = @(& $film 110 'Harbour Bell' 10 2) + $films
+    $server.Json("^GET /Items/$(& $id 110)/PlaybackInfo", (& $json @{ PlaySessionId = 'play'; MediaSources = @(@{ Id = (& $id 110); Protocol = 'File'; Type = 'Default'; VideoType = 'VideoFile'
+            Container = 'mkv'; SupportsDirectPlay = $true; IsRemote = $false; RunTimeTicks = 6000000000L; Size = (Get-Item (Get-FilmPath $script:Films[0])).Length; Name = 'Harbour Bell'
+            MediaStreams = @(@{ Type = 'Video'; Index = 0; Height = 720; Codec = 'h264' }, @{ Type = 'Audio'; Index = 1; Codec = 'aac'; IsExternal = $false }) }) }))
+    $server.Bytes("^GET /Videos/$(& $id 110)/stream", 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $script:Films[0])))
+    $server.Json("^GET /UserItems/$(& $id 110)/UserData", (& $json @{ ItemId = (& $id 110); PlaybackPositionTicks = 1200000000L; PlayCount = 1; Played = $false }))
+    $server.Bytes("^GET /Items/$(& $id 110)/Images/", 'image/jpeg', [IO.File]::ReadAllBytes((Join-Path $Media 'poster-2.jpg')))
+  }
   $view = { param($n, $name, $kind) @{ Id = (& $id $n); Name = $name; Type = 'CollectionFolder'; CollectionType = $kind; IsFolder = $true } }
   $album = { param($n, $name, $artist, $year) @{ Id = (& $id $n); Name = $name; Type = 'MusicAlbum'; IsFolder = $true; ParentId = (& $id 2); AlbumArtists = @(@{ Name = $artist }); AlbumArtist = $artist; ProductionYear = $year; ImageTags = @{ Primary = "t$n" } } }
   $song = { param($n, $in, $number, $name, $artist, $seconds) @{ Id = (& $id $n); Name = $name; Type = 'Audio'; MediaType = 'Audio'; ParentId = (& $id $in); IndexNumber = $number; Artists = @($artist); RunTimeTicks = $seconds * 10000000L } }
@@ -4798,6 +4808,19 @@ Scenario 'private-opens' {
     Close-Media
     foreach ($name in 'Copper Sky', 'Glass Mountain') { Assert (Get-Place (Get-FilmPath $name)) "'$name' has no place in History." }
   }
+  Step 'a path that was pasted in the session is not in History after it' {
+    Start-WithOneFilm
+    Switch-PrivateTo $true
+    Set-Clipboard (Get-FilmPath $private)
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'Ctrl+V'
+    Find "$private*" 'Text' $MainWindow -Seconds 20 | Out-Null
+    Start-Sleep -Seconds 3
+    Switch-PrivateTo $false -Playing
+    Step-Forward 2
+    Close-Media
+    Assert-NoTrace $private 'after the pasted film'
+  }
   Step 'a film that played before the session keeps the place it had, until it is opened again' {
     Start-WithOneFilm
     $film = Get-FilmPath 'Signal Hill'
@@ -5267,6 +5290,194 @@ Scenario 'playing-state' {
       Assert ($wrong -eq 0) "At $wrong of 10 starts the sound was shown as on."
     }
   } finally { Remove-Item (Join-Path $Profiles 'mpv.conf') -ErrorAction Ignore; if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+# A choice of the viewer after a private session counts as opening it anew (#1627).
+Scenario 'chosen-youtube' {
+  if (-not $StandIn) { Skip 'a YouTube video chosen after a private session' $NoStandIn; return }
+  Start-PanelReader
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $heading = 'You stopped in a YouTube video'
+  $begin = {
+    param([string[]]$Open)
+    New-Profile
+    Save-YouTubeSignIn
+    Set-YouTubeAnswers $server
+    $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+    Save-YtDlp $server.Port 300
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Switch-PrivateTo $true
+    Open-InPlayer $Open 'The page of uicheck0002'
+    Step-Forward 1
+    Switch-PrivateTo $false -Playing
+    Assert-Unnamed 'the session is over'
+  }
+  $choose = { # the same video, in the YouTube window
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    $frame = [Desk]::FrameOf($MainWindow)
+    [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 300)); Start-Sleep -Milliseconds 300
+    Press (Find 'Home' 'Button' $MainWindow)
+    $window = Open-Other 'YouTube'
+    Open-Feed 'Subscriptions' $window
+    Press (Find-Video 'How a tide clock' $window)
+    Start-Sleep -Seconds 3
+    Close-Window $window
+    Assert-Named 'The page of uicheck0002' 'chosen in the YouTube window'
+  }
+  try {
+    Step 'a video of the session that is chosen after it waits at its place after the next start' {
+      & $begin @('https://www.youtube.com/watch?v=uicheck0002')
+      & $choose
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      $time = Get-PlayingTime
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Find $heading 'Text' $MainWindow | Out-Null
+      $place = Get-Seconds (Find-Id 'WaitingTime' $MainWindow).Current.Name
+      Save-Picture 'the video waits' $MainWindow
+      Write-Line "  closed at $time s, it waits at $place s"
+      Assert ($time -gt 30 -and $place -ge $time - 2 -and $place -le $time + 15) "It was closed at $time s and waits at $place s."
+    }
+    Step 'of a playlist of the session the chosen video has a name, the next one has not, and the queue does not come back' {
+      $list = Join-Path $Media 'chosen.m3u'
+      '#EXTM3U', 'https://www.youtube.com/watch?v=uicheck0002', 'https://www.youtube.com/watch?v=uicheck0003' | Set-Content $list
+      & $begin @($list)
+      & $choose
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find 'The page of uicheck0003' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Assert-Unnamed 'after Next' 3
+      Stop-Player
+      Start-Player
+      Find 'Pick up where you left off*' 'Text' $MainWindow | Out-Null
+      Start-Sleep -Seconds 2
+      Save-Picture 'nothing waits' $MainWindow
+      Assert (-not (Test-Shown $heading 'Text' $MainWindow)) 'The queue came back.'
+      Assert (-not (Read-History).ContainsKey('https://www.youtube.com/watch?v=uicheck0003')) 'The next video is in History.'
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+# A video that waits from the last start, and a private session (#1627).
+Scenario 'waiting-private' {
+  if (-not $StandIn) { Skip 'a video that waits and is played in a private session' $NoStandIn; return }
+  Start-PanelReader
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  try {
+    Step 'the video that waits, played in a session that ends at once, has no name and no new place' {
+      Start-InWaitingVideo $server
+      $address = 'https://www.youtube.com/watch?v=uicheck0001'
+      $was = Get-Place $address
+      Switch-PrivateTo $true
+      Press (Find-All 'Play' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
+      Wait-Gone 'You stopped in a YouTube video' 'Text' 10
+      Switch-PrivateTo $false -Playing
+      Start-Sleep -Seconds 2
+      Assert-Unnamed 'the session is over' 3
+      Step-Forward 2
+      $time = Get-PlayingTime
+      Close-Media
+      Write-Line "  the place $was, played on to $time s, after it $(Get-Place $address)"
+      Assert ($time -gt $was + 30) 'It was not played on.'
+      Assert ((Get-Place $address) -eq $was) "Its place was $was and is $(Get-Place $address)."
+    }
+    Step 'a private queue that comes to the video that waited gives it no name, until it is chosen on Home' {
+      New-Profile
+      Save-YouTubeSignIn
+      Set-YouTubeAnswers $server
+      $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+      Save-YtDlp $server.Port 300
+      $list = Join-Path $Media 'two-videos.m3u'
+      '#EXTM3U', 'https://www.youtube.com/watch?v=uicheck0002', 'https://www.youtube.com/watch?v=uicheck0003' | Set-Content $list
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Open-InPlayer @($list) 'The page of uicheck0002'
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find 'The page of uicheck0003' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Start-Sleep -Seconds 3
+      Step-Forward 1
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+      Switch-PrivateTo $true
+      Press (Find-Id 'WaitingUpNextButton' $MainWindow)
+      Start-Sleep -Milliseconds 700
+      Save-Picture 'Up Next of the video that waits' $MainWindow
+      $rows = Find-Id 'UpNextList' $MainWindow
+      $texts = [System.Windows.Automation.PropertyCondition]::new($ByType, [System.Windows.Automation.ControlType]::Text)
+      $first = $rows.FindAll($Descendants, $texts) | Where-Object { $_.Current.Name -match '[a-z]' -and $_.Current.Name -cne 'NEXT' -and $_.Current.Name -ne 'Drag to reorder' } |
+        Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1
+      Assert $first 'Up Next has no rows.'
+      Write-Line "  the first row: '$($first.Current.Name)'"
+      Click $first
+      Find 'The page of uicheck0002' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Start-Sleep -Seconds 3
+      Assert-Unnamed 'the first one, in the session'
+      if (Test-UpNext) { Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 700 }
+      Switch-PrivateTo $false -Playing
+      Assert (Read-Panel 'seek 592').Taken 'The place was not taken.'
+      Find 'The page of uicheck0003' 'Text' $MainWindow -Seconds 40 | Out-Null # the first has ended
+      Start-Sleep -Seconds 2
+      Assert-Unnamed 'the one that waited, after the session' 3
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      $frame = [Desk]::FrameOf($MainWindow)
+      [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 300)); Start-Sleep -Milliseconds 300
+      Press (Find 'Home' 'Button' $MainWindow)
+      $card = Wait-For 'its card' { Find-All '*uicheck0003*' 'Button' $MainWindow | Where-Object { $_.Current.Name -notlike 'More*' } | Select-Object -First 1 } 10
+      Write-Line "  the card: '$($card.Current.Name)'"
+      Press $card
+      Assert-Named 'The page of uicheck0003' 'chosen on Home'
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+Scenario 'chosen-jellyfin' {
+  if (-not $StandIn) { Skip 'a Jellyfin film chosen after a private session' $NoStandIn; return }
+  Start-PanelReader
+  $server = New-JellyfinServer -Playable
+  try {
+    foreach ($paused in $false, $true) {
+      Step "the card of a Jellyfin film of the session gives its name back, $($paused ? 'and it stays paused' : 'and it plays on at its place')" {
+        New-Profile
+        Start-Player
+        Set-Size $MainWindow 1280 800
+        $window = Open-JellyfinSignedIn $server
+        Find 'Harbour Bell*' 'ListItem' $window -Seconds 15 | Out-Null
+        Switch-PrivateTo $true
+        [Desk]::SetForegroundWindow($window) | Out-Null
+        $row = Find 'Harbour Bell*' 'ListItem' $window
+        $row.SetFocus(); Send-Key 'Enter'
+        Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
+        Start-Sleep -Seconds 3
+        Close-Window $window
+        Assert-Unnamed 'in the session'
+        Step-Forward 2
+        Switch-PrivateTo $false -Playing
+        Assert-Unnamed 'the session is over'
+        if ($paused) { Assert (Read-Panel 'pause').Taken 'Pause was not taken.'; Start-Sleep -Seconds 1 }
+        $time = Get-PlayingTime
+        Press (Find 'Home' 'Button' $MainWindow)
+        $card = Find 'Harbour Bell*' 'Button' $MainWindow -Seconds 15
+        Write-Line "  the card: '$($card.Current.Name)'"
+        Save-Picture 'Home with the card' $MainWindow
+        Press $card
+        Assert-Named 'Harbour Bell' 'its card was chosen'
+        Start-Sleep -Seconds 2
+        $now = Get-PlayingTime; Start-Sleep -Seconds 2; $later = Get-PlayingTime
+        Save-Picture 'the film after its card' $MainWindow
+        Write-Line "  it was at $time s, is at $now s, and two seconds later at $later s"
+        Assert ($time -gt 30 -and $now -ge $time - 2 -and $now -le $time + 25) "It was at $time s and is at $now s."
+        Assert (($later -gt $now) -eq (-not $paused)) ($paused ? 'It plays.' : 'It is paused.')
+      }
+    }
+    Write-Calls $server
+  } finally { $server.Dispose(); if (-not $Panel.HasExited) { $Panel.Kill() } }
 }
 
 Scenario 'media-panel-youtube' {

@@ -52,7 +52,9 @@ public sealed partial class PlayerView
     /// <summary>The main window closes, and this one must not outlive it.</summary>
     internal void CloseYouTubeWindow()
     {
+        Log.Step("close: the YouTube window, open: " + (_youTubeWindow is not null));
         _youTubeWindow?.Close();
+        Log.Step("close: the YouTube sign-in window");
         YouTubeSignIn.Shutdown(); // no yt-dlp outlives the player with the sign-in
     }
 
