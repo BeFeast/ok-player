@@ -320,24 +320,58 @@ public sealed class FilmLookTests
     public void The_viewer_is_told_of_the_loop_only_when_they_change_it()
     {
         var loop = new AbLoop { From = 65 };
-        Assert.Equal("A\u2013B loop: start at 1:05", loop.News());
+        Assert.Equal("A\u2013B loop: start at 1:05", loop.News(loaded: true));
         loop.To = 3700;
-        Assert.Equal("A\u2013B loop: 1:05 \u2013 1:01:40", loop.News());
+        Assert.Equal("A\u2013B loop: 1:05 \u2013 1:01:40", loop.News(loaded: true));
         loop.From = loop.To = null;
-        Assert.Equal("A\u2013B loop cleared", loop.News());
-        Assert.Null(loop.News());
+        Assert.Equal("A\u2013B loop cleared", loop.News(loaded: true));
+        Assert.Null(loop.News(loaded: true));
 
         (loop.From, loop.To) = (1, 2);
-        loop.News();
+        loop.News(loaded: true);
         loop.Ends(); // the film is closed, and libmpv says so a little later
-        Assert.Null(loop.News());
+        Assert.Null(loop.News(loaded: true));
 
         loop.Returns(new FilmLook { LoopFrom = 1, LoopTo = 2 });
         (loop.From, loop.To) = (1, 2);
-        Assert.Null(loop.News());
+        Assert.Null(loop.News(loaded: true));
         loop.Toggled();
         loop.From = loop.To = null;
-        Assert.Equal("A\u2013B loop cleared", loop.News());
+        Assert.Equal("A\u2013B loop cleared", loop.News(loaded: true));
+    }
+
+    /// <summary>It is the reason of the failure that the viewer has to read.</summary>
+    [Fact]
+    public void Nothing_is_said_of_the_loop_when_the_file_has_failed()
+    {
+        var loop = new AbLoop { From = 1, To = 2 };
+        loop.News(loaded: true);
+        loop.From = loop.To = null;
+        Assert.Null(loop.News(loaded: false));
+        Assert.Null(loop.News(loaded: true)); // nor with the next one
+    }
+
+    /// <summary>YouTube asks for a sign-in first, or the server did not give the file.</summary>
+    [Fact]
+    public void A_film_that_did_not_load_has_at_the_second_attempt_what_it_was_to_have_at_the_first()
+    {
+        FilmLook look = Look("/a.srt") with { SubtitleDelay = 0.5, Speed = 1.25 };
+        Choose();
+        HandTracks byHand = _tracks.ByHand;
+        Next(inQueue: false, back: new ParkedLane(MediaLane.Video, "/films/1.mkv", null) { ByHand = byHand }, look: look);
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            FilmOpen again = _tracks.Next(new(1), recorded: true, inQueue: true, same: true);
+            Assert.Same(look, again.Look);
+            Assert.Equal(look.OfFilm, again.First);
+            _tracks.Opens(again);
+        }
+        Assert.Same(byHand, _tracks.ByHand);
+        Assert.Equal("/a.srt", _tracks.NextAgain());
+
+        Assert.Null(_tracks.Next(new(), recorded: false, inQueue: true).Look); // another one
+        _tracks.Loaded(Sounds, Texts);
+        Assert.Null(_tracks.Next(new(), recorded: false, inQueue: true, same: true).Look); // it is the viewer's from here on
     }
 
     [Fact]

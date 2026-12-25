@@ -310,6 +310,7 @@ public partial class PlayerViewModel : ObservableObject
                 return; // the previous file failed, and another one has replaced it
             HasMedia = false;
             MediaTitle = string.Empty;
+            EndAbLoop();
             _nfoTitle = null; // so a late media-title after the failure can't restore the dead file's .nfo title
             LoadFailed?.Invoke();
             ToastRequested?.Invoke("Couldn't play this file");
@@ -924,7 +925,7 @@ public partial class PlayerViewModel : ObservableObject
 
     private void AnnounceAbLoop()
     {
-        if (_abLoop.News() is { } news)
+        if (_abLoop.News(HasMedia) is { } news)
             ToastRequested?.Invoke(news);
     }
 

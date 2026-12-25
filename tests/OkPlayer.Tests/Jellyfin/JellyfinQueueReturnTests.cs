@@ -1601,6 +1601,75 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal((left.Look, left.ByHand), (_player.LoadedWith!.Look, _player.LoadedWith.ByHand));
     });
 
+    private static readonly FilmLeft Loop = new(new FilmLook { SubtitleDelay = 0.5, LoopFrom = 3 }, new HandTracks(new HandTrack(2, [])));
+
+    /// <summary>The film plays, as the viewer has set it, and a private session begins and ends.</summary>
+    /// <param name="away">The server is, once the session is over.</param>
+    private async Task WaitThroughASessionAsync(bool away = false)
+    {
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        _player.Left = Loop;
+        _return.Plays(300, 7200);
+        SetPrivate(true);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _player.Left = null;
+        _away = away;
+        SetPrivate(false);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+    }
+
+    /// <summary>The server did not give the file, and the viewer presses Retry.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the account has given it another location meanwhile
+    public Task A_film_that_did_not_load_is_as_the_viewer_left_it_at_the_second_attempt_too(bool moved) => Ui.RunAsync(async () =>
+    {
+        await WaitThroughASessionAsync();
+        Assert.Equal(Loop, _player.LoadedWith);
+        string first = _player.Shown!;
+        _player.Active = false; // it failed
+        if (moved)
+        {
+            _player.Choice++; // else it loads by itself
+            await _app.Service.RefreshAsync();
+            await SettledAsync();
+        }
+        int loads = _player.Loads.Count;
+        _player.Choice++;
+        _return.Open(_player.Shown!);
+        await SettledAsync();
+        Assert.Equal(loads + 1, _player.Loads.Count);
+        Assert.Equal(moved, first != _player.Shown);
+        Assert.Equal(Loop, _player.LoadedWith);
+
+        _return.Plays(310, 7200); // from here on it is what the viewer makes of it now
+        _return.Open(_player.Shown!);
+        Assert.Null(_player.LoadedWith);
+    });
+
+    [Fact]
+    public Task What_was_kept_for_a_film_does_not_replace_what_is_chosen_in_another_one_since() => Ui.RunAsync(async () =>
+    {
+        await WaitThroughASessionAsync(away: true);
+        Assert.Equal(_film, _return.Front!.Row);
+        _away = false;
+        _player.Choice++;
+        _return.Open(_later);
+        await SettledAsync();
+        Assert.Equal(_player.Queue!.Items[2], _player.Shown);
+        Assert.Null(_player.LoadedWith);
+        _return.Plays(5, 7200);
+        _player.Choice++;
+        _return.Open(_player.Queue.Items[1]); // Previous
+        await SettledAsync();
+        Assert.Equal(_player.Queue.Items[1], _player.Shown);
+        Assert.Null(_player.LoadedWith);
+    });
+
     /// <summary>The server refused what played in it. Its next entry may never have been open.</summary>
     [Theory]
     [InlineData(null, 0)]

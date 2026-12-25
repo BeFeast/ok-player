@@ -164,6 +164,7 @@ public sealed class FilmTracks
     private readonly Queue<(string Path, int Film, bool Again)> _asked = new();
     private readonly Queue<string> _again = new();
     private FilmLook? _look; // while its files come back
+    private FilmLook? _with; // what it was opened with
     private int _film;
     private bool _choseAudio, _choseSubtitle;
     private bool _follows; // it has no tracks of its own, and goes on with those of ByHand
@@ -189,8 +190,11 @@ public sealed class FilmTracks
     /// <param name="inQueue">It is an entry of the queue in front, and was not chosen elsewhere.</param>
     /// <param name="look">What the same one had, when it is loaded once more.</param>
     /// <param name="back">What was parked and comes back, or null.</param>
-    public FilmOpen Next(TrackChoice own, bool recorded, bool inQueue, FilmLook? look = null, ParkedLane? back = null)
+    /// <param name="same">It is what was opened last. When that did not load, this one has what that one was to have.</param>
+    public FilmOpen Next(TrackChoice own, bool recorded, bool inQueue, FilmLook? look = null, ParkedLane? back = null, bool same = false)
     {
+        if (same && !_loaded)
+            look ??= _with;
         TrackChoice choice = look?.OfFilm ?? own;
         HandTracks byHand = back is not null ? back.ByHand ?? new() : look is not null || inQueue ? ByHand : new();
         bool follows = inQueue && look is null && back is null;
@@ -225,7 +229,7 @@ public sealed class FilmTracks
         _film++;
         _files.Clear();
         _again.Clear();
-        (Choice, _look, ByHand, _follows) = (choice ?? new(), look, new(), false);
+        (Choice, _look, _with, ByHand, _follows) = (choice ?? new(), look, look, new(), false);
         (_first, _recorded, _loaded, _adds) = (Choice, false, false, false);
         (_choseAudio, _choseSubtitle) = (false, false);
         foreach (string file in look?.SubtitleFiles ?? [])

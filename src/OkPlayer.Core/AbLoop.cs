@@ -22,9 +22,15 @@ public sealed class AbLoop
     public void Toggled() => _returns = false;
 
     /// <summary>libmpv has reported a change.</summary>
+    /// <param name="loaded">A file is. Without one the loop has gone with it, and there may be something else to say.</param>
     /// <returns>For the viewer, or null.</returns>
-    public string? News()
+    public string? News(bool loaded)
     {
+        if (!loaded)
+        {
+            _wasSet = false;
+            return null;
+        }
         string? news = (From, To) switch
         {
             ({ } from, { } to) => $"A–B loop: {Clock(from)} – {Clock(to)}",

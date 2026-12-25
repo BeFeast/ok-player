@@ -127,7 +127,7 @@ public sealed class JellyfinQueueReturn(
     private int _refusedAt;  // the choice of then: once something else has opened, they are asked for again
     private bool _goesOn;    // the question is over, and the queue looks for the next entry
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
-    private readonly Dictionary<string, FilmLeft> _left = []; // of those that wait after they have played
+    private readonly Dictionary<string, FilmLeft> _left = []; // of those that wait after they have played, until they play again
     private bool _signInWaits; // it is saved, and the server did not answer
     private readonly HashSet<string> _cleared = []; // rows that were loaded or parked when the history was cleared
     private ParkedLane? _startsOver; // it waited when the history was cleared
@@ -333,9 +333,9 @@ public sealed class JellyfinQueueReturn(
                 resume.SetAside();
             else
                 EndAside(front.Row, front.Position); // for a song that did not open
-            if (!parks)
-                _left.Clear();
         }
+        if (!parks)
+            _left.Clear(); // from here on what the viewer chooses counts. A parked queue has its own.
         resume.Cancel();
         _lastPlayed = null;
         if (!parks && !_pageOpens && IsPage(player.Shown))
@@ -473,6 +473,8 @@ public sealed class JellyfinQueueReturn(
         }
         if (!_opened.ContainsKey(row))
             return;
+        if (player.Active)
+            _left.Remove(row);
         _played.Add(row);
         if (duration > 0 && position >= duration - 1)
             _places.Remove(row);
@@ -764,6 +766,8 @@ public sealed class JellyfinQueueReturn(
             player.ParkedQueue?.Rename(stream, row);
             resume.PutAway?.Queue?.Rename(stream, row);
             titles.History?.Renamed(stream, row, ofPrivate.Contains(row));
+            if (_left.Remove(stream, out FilmLeft? kept))
+                _left[row] = kept; // it did not load
             if (shown)
             {
                 double place = (player.Active ? player.Place : null) ?? known ?? 0;
@@ -996,6 +1000,8 @@ public sealed class JellyfinQueueReturn(
             with { Start = start };
         _left.Remove(stream, out FilmLeft? left);
         bool loads = player.Load(playback, paused, keepPage, left);
+        if (left is not null)
+            _left[stream] = left; // it may still fail
         titles.Remember(playback with { Start = 0 }); // the place counts once
         _places[stream] = start;
         if (!loads)

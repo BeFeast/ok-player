@@ -2772,13 +2772,14 @@ public sealed partial class PlayerView : UserControl
             SaveProgress();        // persist the outgoing file's position before we replace it
             // The tracks a launch names, then those of the previous viewing. Nothing recorded: what the viewer has chosen by
             // hand in the queue so far. Else the engine chooses.
-            OkPlayer.Core.FilmLook? look = _lookAgain ?? _returning?.Look;
             var before = _history.Get(pathOrUrl);
             bool inQueue = _queueStep
                 || (OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(pathOrUrl) && _playlist?.Contains(pathOrUrl) == true);
             OkPlayer.Core.FilmOpen film = _filmTracks.Next(
                 new OkPlayer.Core.TrackChoice(tracks.Audio, tracks.Subtitle).Or(new(before?.AudioId, before?.SubtitleId)),
-                recorded: before is { AudioId: not null } or { SubtitleId: not null }, inQueue, look, _returning);
+                recorded: before is { AudioId: not null } or { SubtitleId: not null }, inQueue, _lookAgain ?? _returning?.Look, _returning,
+                same: OkPlayer.Core.HomeLead.IsSameMedia(pathOrUrl, _currentPath));
+            OkPlayer.Core.FilmLook? look = film.Look;
             App.Karaoke.Leave();   // before the engine is told
             _opens.Begin();        // from here on, events of the outgoing file that still wait are stale
             if (youTube is null)
