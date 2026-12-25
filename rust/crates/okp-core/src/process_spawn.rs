@@ -40,8 +40,9 @@ fn start(command: &mut Command) -> io::Result<Child> {
 /// descriptor usually goes away within milliseconds, so a short retry
 /// succeeds. Every other error returns at once.
 ///
-/// The player starts every program through here: on macOS one start must not
-/// overlap another (see `STARTING`).
+/// The core starts every program through here: on macOS one start must not
+/// overlap another (see `STARTING`). The macOS app starts its own helpers
+/// without this lock, with pipes that are closed on exec (`Pipe.forProcess`).
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
     spawn_waiting(command, BUSY_WAIT)
 }

@@ -730,6 +730,7 @@ impl SessionUrlResolver {
             self.clear_standby();
             self.clear_ejs_brokers();
             self.clear_account_ejs_disk_cache();
+            self.drop_signed_in_answers();
             if let Some(job) = signed_in {
                 self.go_on_without_account(job);
             }
@@ -771,6 +772,18 @@ impl SessionUrlResolver {
             job.request_id,
             SignIn::Withheld,
         );
+    }
+
+    /// A stream found with the viewer's sign-in and not played yet. The one kept behind a
+    /// guest stream goes. The one that is to open now is looked up again without it.
+    fn drop_signed_in_answers(&mut self) {
+        let signed_in = |answer: &mut ResolveCompletion| answer.signed_in && answer.outcome.is_ok();
+        if self.guest_fallback.take_if(signed_in).is_some() {
+            self.guest_metadata = None;
+        }
+        if let Some(answer) = self.ready.take_if(signed_in) {
+            self.start_when_ready(answer.original_url, answer.resume_from, answer.request_id);
+        }
     }
 
     fn withhold_viewer_cookies(&mut self) {
@@ -2838,6 +2851,14 @@ impl SessionUrlResolver {
         completion(self.generation, &candidate.job, Ok(candidate.stream))
     }
 
+    /// The extractor behind the staged guest stream failed as well.
+    #[cfg(all(test, unix))]
+    pub(crate) fn fail_guest_fallback(&mut self) {
+        let detail = "The extractor failed too.".to_owned();
+        let fallback = self.guest_fallback.as_mut().unwrap();
+        fallback.outcome = Err(UrlResolveError::Failed { detail });
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn stage_guest_fallback(
         &mut self,
@@ -3299,6 +3320,11 @@ impl SessionUrlResolver {
                 SignInOffer::PrivateSession
             } else if job.tried.contains(&AccessStep::SignedIn) {
                 SignInOffer::AlreadySignedIn
+            } else if self.cookies_withheld
+                && self.account_open(&job.original_url)
+                && self.trusted_extractor(&job.executable)
+            {
+                SignInOffer::LeftOut
             } else if job.asked_cookies
                 && self.account_open(&job.original_url)
                 && self.trusted_extractor(&job.executable)
@@ -3317,6 +3343,8 @@ impl SessionUrlResolver {
                 SignInOffer::PrivateSession
             } else if job.tried.contains(&AccessStep::SignedIn) {
                 SignInOffer::AlreadySignedIn
+            } else if self.cookies_withheld && self.external_cookies.is_some() {
+                SignInOffer::LeftOut
             } else {
                 SignInOffer::ConfigureSettings
             }
@@ -4185,6 +4213,104 @@ printf '{"title":"%s","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4
                 assert_eq!(calls.matches("signed").count(), 1, "{calls}");
                 assert!(calls.ends_with("signed\npublic\n"), "{calls}");
             }
+        }
+    }
+
+    /// A guest stream plays, and the extractor needed the viewer's cookies for its answer.
+    fn guest_before_a_signed_in_answer(directory: &Path) -> SessionUrlResolver {
+        let exe = directory.join("yt-dlp");
+        // Only the first run without cookies is refused.
+        okp_test_fixtures::write_executable(
+            &exe,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *--cookies*) echo signed >> calls; title=Signed ;;
+  *)
+    echo public >> calls; title=Public
+    if [ ! -e refused ]; then
+      : > refused
+      echo 'ERROR: [youtube] fixture0001: Sign in to confirm your age.' >&2
+      exit 1
+    fi ;;
+esac
+printf '{"title":"%s","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4102444800"}' "$title"
+"#,
+        );
+        let reply = r#"{"title":"Guest","duration":50,"url":"http://127.0.0.1:9/guest.mp4"}"#;
+        let guest = okp_core::url_resolver::parse_yt_dlp_json(reply, ACCOUNT_PAGE).unwrap();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.set_external_cookies(Some(ExternalCookies::Browser("firefox".to_owned())));
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(guest.clone())));
+        resolver.resolve_guest_ephemeral = Some(Arc::new(|_, _, _| None));
+        resolver.start(exe, ACCOUNT_PAGE.to_owned(), Some(31.0), 7);
+        let first = wait_for(|| resolver.poll());
+        assert_eq!(first.outcome.unwrap().title.as_deref(), Some("Guest"));
+        wait_for(|| {
+            assert!(resolver.poll().is_none());
+            resolver.guest_fallback.is_some().then_some(())
+        });
+        assert!(resolver.guest_fallback.as_ref().unwrap().signed_in);
+        resolver
+    }
+
+    #[test]
+    fn a_signed_in_answer_behind_a_guest_stream_is_dropped_when_a_private_session_begins() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-fallback");
+        let mut resolver = guest_before_a_signed_in_answer(directory.path());
+        resolver.set_private(true);
+        resolver.set_private(false);
+        assert!(resolver.take_guest_metadata().is_none());
+        // The guest stream fails: the page is to be looked up again.
+        assert!(!resolver.fall_back_from_guest(ACCOUNT_PAGE));
+        assert!(resolver.poll().is_none());
+    }
+
+    #[test]
+    fn a_signed_in_answer_that_is_to_open_is_looked_up_again_in_a_private_session() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-ready");
+        let mut resolver = guest_before_a_signed_in_answer(directory.path());
+        assert!(resolver.fall_back_from_guest(ACCOUNT_PAGE));
+        resolver.set_private(true);
+        let done = wait_for(|| resolver.poll());
+        assert!(!done.signed_in);
+        assert_eq!((done.request_id, done.resume_from), (7, Some(31.0)));
+        assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Public"));
+        let calls = fs::read_to_string(directory.path().join("calls")).unwrap();
+        assert_eq!(calls.matches("signed").count(), 1, "{calls}");
+        assert!(calls.ends_with("signed\npublic\n"), "{calls}");
+    }
+
+    #[test]
+    fn a_failure_after_a_short_private_session_says_that_the_sign_in_was_left_out() {
+        for account in [false, true] {
+            let directory = okp_test_fixtures::unique_temp_dir("okp-private-card");
+            let exe = directory.path().join("yt-dlp");
+            let mut resolver = connected_resolver(&exe);
+            hangs_with_cookies(directory.path(), REFUSES);
+            resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+            resolver.resolve_guest_ephemeral = Some(Arc::new(|_, _, _| None));
+            if account {
+                let generation = ask_account(&mut resolver, &exe, 7);
+                answer_account(&mut resolver, generation);
+            } else {
+                resolver.configure_access(false, false);
+                resolver.config.managed_executable = Some(exe.clone());
+                resolver.set_settings_recovery(true);
+                let firefox = ExternalCookies::Browser("firefox".to_owned());
+                resolver.set_external_cookies(Some(firefox));
+                resolver.start(exe, ACCOUNT_PAGE.to_owned(), Some(31.0), 7);
+            }
+            signed_run(directory.path());
+            resolver.set_private(true);
+            resolver.set_private(false);
+            let done = wait_for(|| resolver.poll());
+            let Err(UrlResolveError::BotWall { sign_in, .. }) = done.outcome else {
+                panic!("{:?}", done.outcome);
+            };
+            assert_eq!(sign_in, SignInOffer::LeftOut, "account: {account}");
         }
     }
 

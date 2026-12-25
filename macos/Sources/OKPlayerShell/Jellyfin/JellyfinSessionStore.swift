@@ -118,8 +118,8 @@ final class JellyfinKeychainStore: JellyfinSessionStore {
         let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/okp-jellyfin-keychain")
         guard let signer = Self.trustedSigner(at: executable) else { return .failed }
         let process = Process()
-        let input = Pipe()
-        let output = Pipe()
+        let input = Pipe.forProcess()
+        let output = Pipe.forProcess()
         let writer = input.fileHandleForWriting
         let reader = output.fileHandleForReading
         process.executableURL = executable

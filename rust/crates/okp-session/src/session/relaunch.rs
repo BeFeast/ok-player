@@ -771,8 +771,10 @@ impl State {
             status => status.is_active(),
         };
         // The engine drops the position of a copy that ran out before it reports the end.
+        // Nor does it know the place while another stream takes over from a broken one.
         let position = current
             .time_pos
+            .or(self.pending_guest_resume)
             .or_else(|| self.playing_partial().and(self.last_vod_position));
         if !self.history.can_resume()
             || self.relaunch.forgotten
@@ -785,7 +787,9 @@ impl State {
         }
         // A live broadcast has a position that means nothing the next time.
         // A page that goes on from a copy has no length for a moment either.
-        let from_copy = self.continues_playback || self.playing_partial().is_some();
+        let from_copy = self.continues_playback
+            || self.playing_partial().is_some()
+            || self.pending_guest_resume.is_some();
         let live = self.resolved_is_live
             || (!from_copy && current.duration.is_none_or(|length| length <= 0.0));
         let queue = ResumeQueue::capture(list, position?)?;
@@ -820,17 +824,18 @@ impl State {
         {
             return None;
         }
-        let place = if self.resolved_is_live {
-            None
-        } else if self.end_failed {
+        let place = if self.end_failed {
             self.failed_at
+        } else if self.resolved_is_live {
+            Some(0.0)
         } else {
             current
                 .time_pos
                 .or(self.last_vod_position)
                 .or(self.resolved_resume_from)
-                .or_else(|| self.history.saved_position(list.current()?))
         };
+        // Not a guess of 0: Play would write that over the place in History.
+        let place = place.or_else(|| self.history.saved_position(list.current()?));
         let queue = ResumeQueue::capture_waiting(list, place.unwrap_or(0.0))
             .filter(ResumeQueue::current_is_youtube)?;
         Some((self.relaunch.profile.clone()?, queue))

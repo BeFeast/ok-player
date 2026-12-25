@@ -515,6 +515,7 @@ fn the_bot_wall_card_says_what_was_tried_and_offers_sign_in_only_when_it_can() {
     for offer in [
         SignInOffer::Unavailable,
         SignInOffer::PrivateSession,
+        SignInOffer::LeftOut,
         SignInOffer::AlreadySignedIn,
     ] {
         let diagnostic = bot_wall_diagnostic(&tried, offer);

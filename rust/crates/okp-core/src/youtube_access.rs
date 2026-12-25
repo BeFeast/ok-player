@@ -147,6 +147,8 @@ pub enum SignInOffer {
     ConfigureSettings,
     /// A private session never uses the sign-in.
     PrivateSession,
+    /// A private session was on during the lookup, which left the sign-in out. A retry uses it.
+    LeftOut,
     /// Not signed in yet: the card offers it.
     Offered,
     /// Playback was authorized but the app's store has no live session.
@@ -2285,6 +2287,12 @@ pub fn bot_wall_diagnostic(
             PlaybackFailureKind::Application,
             format!(
                 "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. A private session does not use your YouTube sign-in; turn Private session off and retry."
+            ),
+        ),
+        SignInOffer::LeftOut => (
+            PlaybackFailureKind::Application,
+            format!(
+                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. Your YouTube sign-in was not used because a private session was on. Retry to use it."
             ),
         ),
         SignInOffer::AccountUnavailable => (

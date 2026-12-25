@@ -328,3 +328,111 @@ fn a_public_folder_replaces_the_video_whatever_is_forgotten_during_its_read() {
     assert_eq!(playlist(&session).waiting_at, None);
     assert_eq!(after_quit(session, root), None);
 }
+
+/// The video plays from its direct stream up to second 40, and that breaks off. The engine
+/// reports the unloaded file first, and then the end of it.
+fn broken_guest_stream(root: &Path, extractor_fails: bool) -> (Session, Arc<FakeState>) {
+    let (session, engine) = session_at(root);
+    open_mix(&session, &engine, root);
+    use_yt_dlp(&session, root, &format!("printf '%s' '{PAGE_REPLY}'"));
+    let DispatchResult::Accepted { request_id } = next(&session) else {
+        panic!("expected an open");
+    };
+    assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+    let at = |state: &mut Observation| {
+        state.playback.time_pos = Some(40.0);
+        state.playback.duration = Some(90.0);
+    };
+    engine.publish(at, vec![file_loaded()]);
+    assert!(wait_for(|| session.snapshot().time_pos == Some(40.0)));
+    let mut stream = lock(&engine.resolved_opens)[0].0.clone();
+    stream.media_url = "http://127.0.0.1:9/other.mp4".into();
+    {
+        let resolver = &mut lock(&session.shared.state).url_resolver;
+        resolver.stage_guest_fallback(stream, request_id, None);
+        if extractor_fails {
+            resolver.fail_guest_fallback();
+        }
+    }
+    let unloaded = |state: &mut Observation| {
+        state.playback.time_pos = None;
+        state.playback.duration = None;
+    };
+    engine.publish(unloaded, vec![]);
+    assert!(wait_for(|| session.snapshot().time_pos.is_none()));
+    let end = MpvEvent::EndFile {
+        reason: EndFileReason::Eof,
+        path: None,
+        diagnostic_messages: vec![],
+        last_duration: Some(90.0),
+    };
+    engine.publish(unloaded, vec![end]);
+    (session, engine)
+}
+
+#[test]
+fn a_quit_while_another_stream_takes_over_from_a_broken_one_keeps_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, engine) = broken_guest_stream(dir.path(), false);
+    assert!(wait_for(|| lock(&engine.resolved_opens).len() == 2));
+    assert_eq!(session.snapshot().time_pos, None);
+    assert_eq!(after_quit(session, dir.path()), Some((5, 40.0)));
+}
+
+#[test]
+fn a_video_whose_streams_both_failed_waits_at_the_place_it_was_at() {
+    use okp_core::history::{FileEntry, History};
+    for only_history_knows in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if only_history_knows {
+            let mut history = History::default();
+            let entry = FileEntry {
+                position: 40.0,
+                duration: 90.0,
+                updated_at_unix: std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64,
+                ..FileEntry::default()
+            };
+            history.files.insert(PAGE.to_owned(), entry);
+            fs::create_dir_all(root.join("data")).unwrap();
+            let file = root.join("data").join(crate::history::HISTORY_FILE_NAME);
+            fs::write(file, serde_json::to_vec(&history).unwrap()).unwrap();
+        }
+        let (session, _) = broken_guest_stream(root, true);
+        assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        {
+            let known = &mut lock(&session.shared.state).failed_at;
+            assert_eq!(*known, Some(40.0));
+            if only_history_knows {
+                *known = None;
+            }
+        }
+        assert_eq!(
+            after_quit(session, root),
+            Some((5, 40.0)),
+            "only History knows: {only_history_knows}"
+        );
+    }
+}
+
+#[test]
+fn a_live_broadcast_that_failed_waits_without_a_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (session, engine) = session_at(root);
+    open_mix(&session, &engine, root);
+    use_yt_dlp(&session, root, &format!("printf '%s' '{PAGE_REPLY}'"));
+    next(&session);
+    assert!(wait_for(|| !lock(&engine.resolved_opens).is_empty()));
+    let at = |state: &mut Observation| state.playback.time_pos = Some(60.0);
+    engine.publish(at, vec![file_loaded()]);
+    assert!(wait_for(|| session.snapshot().time_pos == Some(60.0)));
+    {
+        let mut state = lock(&session.shared.state);
+        state.resolved_is_live = true;
+        state.stream_recovery_used = true;
+    }
+    engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+    assert!(wait_for(|| session.snapshot().status == Status::Ended));
+    assert_eq!(after_quit(session, root), Some((5, 0.0)));
+}

@@ -5252,16 +5252,30 @@ impl State {
         }
     }
 
+    /// Where what fails now was, or was to open. The engine may have reported the unloaded
+    /// file already, and then says nothing more about it.
+    fn place_of_failure(&self) -> Option<f64> {
+        if self.resolved_is_live {
+            return Some(0.0);
+        }
+        let reported = self.machine.machine().snapshot().time_pos;
+        reported
+            .filter(|position| *position > 1.0)
+            .or(self.pending_guest_resume)
+            .or(self.last_vod_position)
+            .or(self.resolved_resume_from)
+            .or(reported)
+    }
+
     fn fail_resolved_open(
         &mut self,
         original_url: &str,
         request_id: u64,
         diagnostic: &okp_core::playback_failure::PlaybackFailureDiagnostic,
     ) {
-        let asked = self.machine.machine().snapshot().time_pos;
-        let asked = asked.filter(|_| !self.resolved_is_live);
+        let place = self.place_of_failure();
         self.clear_resolved_url();
-        self.failed_at = asked;
+        self.failed_at = place;
         self.pending_subtitles = None;
         self.pending_tracks.clear();
         self.load = None;
@@ -9696,16 +9710,7 @@ impl State {
                 self.pending_subtitles = None;
                 self.pending_guest_resume = None;
                 self.end_failed = error.is_some();
-                self.failed_at = if self.end_failed {
-                    let snapshot = self.machine.machine().snapshot();
-                    snapshot
-                        .time_pos
-                        .filter(|position| *position > 1.0)
-                        .or(self.last_vod_position)
-                        .or(self.resolved_resume_from)
-                } else {
-                    None
-                };
+                self.failed_at = self.end_failed.then(|| self.place_of_failure()).flatten();
                 if (reason == EndFileReason::Eof || skipped)
                     && error.is_none()
                     && !self.history.awaiting_play()

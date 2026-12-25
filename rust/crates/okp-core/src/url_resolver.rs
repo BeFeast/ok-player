@@ -996,6 +996,22 @@ fn run_yt_dlp_with_env(
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    // yt-dlp copies the whole cookie database of the browser into its temporary folder, and
+    // leaves the copy there when it is stopped. The folder goes when this function returns:
+    // whatever ran in it has ended by then.
+    let own_temp = args
+        .iter()
+        .any(|arg| arg == "--cookies-from-browser")
+        .then(|| tempfile::Builder::new().prefix("okp-yt-dlp-").tempdir())
+        .transpose()
+        .map_err(|error| UrlResolveError::Failed {
+            detail: format!("Could not make a temporary folder for yt-dlp: {error}"),
+        })?;
+    if let Some(own) = &own_temp {
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            command.env(key, own.path());
+        }
+    }
 
     #[cfg(unix)]
     {
@@ -2716,6 +2732,65 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// As yt-dlp does it: a copy of the cookies in the temporary folder, for as long as it runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_reads_a_browser_leaves_no_copy_of_its_cookies() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            ByItself,
+            Cancelled,
+            Withdrawn,
+            TimedOut,
+        }
+        for end in [End::ByItself, End::Cancelled, End::Withdrawn, End::TimedOut] {
+            let folder = tempfile::tempdir().unwrap();
+            let tool = folder.path().join("yt-dlp");
+            let hold = if end == End::ByItself {
+                "exit 0"
+            } else {
+                "exec sleep 600"
+            };
+            okp_test_fixtures::write_executable(
+                &tool,
+                format!(
+                    r#"#!/bin/sh
+copy=$(mktemp -d "$TMPDIR/copy.XXXXXX") || exit 1
+echo secret > "$copy/temporary.sqlite"
+cd "$(dirname "$0")" || exit 1
+printf '%s' "$copy" > where.part
+mv where.part where
+{hold}
+"#
+                ),
+            );
+            let control = Arc::new(ResolveControl::new());
+            let (stop, begun) = (Arc::clone(&control), folder.path().join("where"));
+            let viewer = thread::spawn(move || {
+                let limit = Instant::now() + Duration::from_secs(20);
+                while !begun.exists() && Instant::now() < limit {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                match end {
+                    End::Cancelled => {
+                        stop.cancel();
+                    }
+                    End::Withdrawn => stop.withdraw_viewer_cookies(),
+                    End::ByItself | End::TimedOut => {}
+                }
+            });
+            let args = ["--cookies-from-browser", "firefox"].map(str::to_owned);
+            let timeout = Duration::from_secs(if end == End::TimedOut { 2 } else { 30 });
+            let result = run_yt_dlp(&tool, &args, timeout, &control, 1024);
+            viewer.join().unwrap();
+            assert_eq!(result.is_ok(), end == End::ByItself, "{end:?}: {result:?}");
+            let copy = PathBuf::from(fs::read_to_string(folder.path().join("where")).unwrap());
+            let left = copy.exists();
+            let _ = fs::remove_dir_all(&copy);
+            assert!(!left, "{end:?} left {copy:?}");
+        }
+    }
 
     #[test]
     fn a_run_with_the_viewers_cookies_does_not_start_once_they_are_withdrawn() {
