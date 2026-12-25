@@ -797,6 +797,11 @@ impl SessionReplayCache {
         PinLookup::Hit(Box::new(candidate))
     }
 
+    /// The cache a pinned candidate came from, or `None` while none was opened.
+    pub(crate) fn opened(&self) -> Option<&ReplayCache> {
+        self.cache.as_ref()
+    }
+
     pub(crate) fn confirm_pinned(
         &self,
         candidate: PinnedReplayCandidate,
