@@ -1000,3 +1000,221 @@ fn a_saved_copy_read_by_a_shell_keeps_its_youtube_name() {
     assert_eq!(view.rows[1].title, VIDEO_NAME);
     assert_labels_are_clean(&view);
 }
+
+/// Says that a file is there, or not, or fails, when the test sends that. Its folders are listed
+/// when the test drops `folders`.
+struct SilentDisk {
+    answers: Mutex<std::sync::mpsc::Receiver<Option<bool>>>,
+    folders: Mutex<std::sync::mpsc::Receiver<()>>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Filesystem for SilentDisk {
+    fn read_dir(&self, dir: &Path) -> std::io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+        let _ = self.folders.lock().unwrap().recv_timeout(crate::WAIT_LIMIT);
+        let files = ["1.mkv", "2.mkv"].map(|name| dir.join(name));
+        Ok(Box::new(files.into_iter()))
+    }
+
+    fn is_dir(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn read_to_string(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    fn file_is_there(&self, _: &Path) -> Option<bool> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let answers = self.answers.lock().unwrap();
+        answers.recv_timeout(crate::WAIT_LIMIT).unwrap_or(None)
+    }
+}
+
+struct Remembering {
+    playlist: SessionPlaylist,
+    disk: std::sync::mpsc::Sender<Option<bool>>,
+    folders: std::sync::mpsc::Sender<()>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const NO_WAIT: Duration = Duration::ZERO;
+
+/// `/m/1.mkv` plays, and its folder is being listed.
+fn remembering() -> Remembering {
+    let (disk, answers) = std::sync::mpsc::channel();
+    let (folders, listed) = std::sync::mpsc::channel();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = SilentDisk {
+        answers: Mutex::new(answers),
+        folders: Mutex::new(listed),
+        asked: Arc::clone(&asked),
+    };
+    let mut playlist = SessionPlaylist::with_reader(Arc::new(|| {}), Arc::new(reader));
+    playlist.followed_open(local("/m/1.mkv"), OpenOutcome::Opened);
+    Remembering {
+        playlist,
+        disk,
+        folders,
+        asked,
+    }
+}
+
+fn poll_until(playlist: &mut SessionPlaylist, done: impl Fn(&[Background]) -> bool) -> bool {
+    let deadline = Instant::now() + crate::WAIT_LIMIT;
+    let mut steps = Vec::new();
+    while Instant::now() < deadline {
+        steps.extend(playlist.poll(Some(&local("/m/1.mkv"))));
+        if done(&steps) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+fn opens(steps: &[Background], path: &str) -> bool {
+    matches!(steps, [Background::Open(open)] if *open.item() == local(path) && open.opens_new_queue())
+}
+
+#[test]
+fn a_remembered_file_opens_when_its_disk_answers_and_the_queue_stays_until_then() {
+    let mut on = remembering();
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    assert!(on.playlist.poll(None).is_empty(), "the disk is silent");
+    assert!(on.playlist.is_opening());
+    assert_eq!(on.playlist.looks_for(), Some(&local("/nas/a.mkv")));
+    let kept = on.playlist.for_next_start().expect("the queue in front");
+    assert_eq!(kept.items(), [local("/m/1.mkv")]);
+
+    // The viewer is told once, and again when they ask again. The disk is not.
+    assert!(!on.playlist.waits_for_disk(crate::WAIT_LIMIT));
+    assert!(on.playlist.waits_for_disk(NO_WAIT));
+    assert!(!on.playlist.waits_for_disk(NO_WAIT));
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    assert!(on.playlist.waits_for_disk(NO_WAIT));
+
+    on.disk.send(Some(true)).unwrap();
+    assert!(poll_until(&mut on.playlist, |steps| opens(
+        steps,
+        "/nas/a.mkv"
+    )));
+    assert_eq!(on.asked.load(Ordering::SeqCst), 1);
+    assert_eq!(on.playlist.looks_for(), None);
+
+    // One that is awake has answered when the open returns.
+    let mut on = remembering();
+    on.disk.send(Some(true)).unwrap();
+    on.playlist
+        .open_remembered("/nas/a.mkv".into(), crate::WAIT_LIMIT);
+    assert!(opens(&on.playlist.poll(None), "/nas/a.mkv"));
+}
+
+#[test]
+fn a_remembered_file_is_gone_only_when_its_disk_says_so_and_then_nothing_changes() {
+    let mut on = remembering();
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    on.disk.send(None).unwrap();
+    assert!(
+        poll_until(&mut on.playlist, |steps| opens(steps, "/nas/a.mkv")),
+        "an error is for the engine to explain"
+    );
+
+    let mut on = remembering();
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    on.disk.send(Some(false)).unwrap();
+    assert!(poll_until(&mut on.playlist, |steps| {
+        matches!(steps, [Background::NothingPlayable { .. }])
+    }));
+    // The folder of what plays was still being listed, and is.
+    assert!(on.playlist.is_reading() && !on.playlist.is_opening());
+    drop(on.folders);
+    assert!(settle(&mut on.playlist).is_empty());
+    assert_eq!(
+        on.playlist.list().items(),
+        [local("/m/1.mkv"), local("/m/2.mkv")]
+    );
+}
+
+#[test]
+fn whatever_is_chosen_after_a_remembered_file_wins() {
+    let late = |choose: &dyn Fn(&mut SessionPlaylist)| {
+        let mut on = remembering();
+        on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+        choose(&mut on.playlist);
+        on.disk.send(Some(true)).unwrap();
+        on.disk.send(Some(true)).unwrap();
+        on.playlist.checks.settle(crate::WAIT_LIMIT);
+        let steps = on.playlist.poll(None);
+        (on, steps)
+    };
+    let (mut on, steps) = late(&|playlist| playlist.stop_opening());
+    assert_eq!(steps, []);
+    assert!(
+        on.playlist.is_reading(),
+        "the listing of what plays goes on"
+    );
+    drop(on.folders);
+    settle(&mut on.playlist);
+    assert_eq!(on.playlist.list().len(), 2);
+
+    let (_, steps) = late(&|playlist| {
+        playlist.followed_open(local("/x/other.mkv"), OpenOutcome::Opened);
+    });
+    assert_eq!(steps, []);
+    let (_, steps) = late(&|playlist| playlist.closed());
+    assert_eq!(steps, []);
+    let (_, steps) = late(&|playlist| playlist.open_remembered("/nas/b.mkv".into(), NO_WAIT));
+    assert!(opens(&steps, "/nas/b.mkv"));
+}
+
+#[test]
+fn a_silent_disk_does_not_hold_up_what_is_next() {
+    let mut on = remembering();
+    drop(on.folders);
+    settle(&mut on.playlist);
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    on.playlist.end_of_file();
+    let next = |steps: &[Background]| {
+        matches!(steps, [Background::Open(open)]
+            if open.is_automatic() && *open.item() == local("/m/2.mkv"))
+    };
+    assert!(next(&on.playlist.poll(Some(&local("/m/1.mkv")))));
+
+    // It ended with nothing behind it: the film that was chosen may still come.
+    let (disk, answers) = std::sync::mpsc::channel();
+    let (_folders, listed) = std::sync::mpsc::channel();
+    let reader = SilentDisk {
+        answers: Mutex::new(answers),
+        folders: Mutex::new(listed),
+        asked: Arc::default(),
+    };
+    let only = local("/m/1.mkv");
+    let list = Playlist::from_items(vec![only.clone()], Some(&only), false);
+    let mut playlist = SessionPlaylist::with_reader(Arc::new(|| {}), Arc::new(reader));
+    playlist.list = list;
+    playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    playlist.end_of_file();
+    assert_eq!(playlist.poll(Some(&only)), []);
+    disk.send(Some(false)).unwrap();
+    assert!(poll_until(&mut playlist, |steps| {
+        matches!(
+            steps,
+            [Background::NothingPlayable { .. }, Background::NothingNext]
+        )
+    }));
+}
+
+#[test]
+fn a_remembered_file_belongs_to_the_session_it_was_chosen_in() {
+    let mut on = remembering();
+    on.playlist.private_session_changed(true);
+    on.playlist.open_remembered("/nas/a.mkv".into(), NO_WAIT);
+    on.playlist.private_session_changed(false);
+    on.disk.send(Some(true)).unwrap();
+    assert!(poll_until(&mut on.playlist, |steps| opens(
+        steps,
+        "/nas/a.mkv"
+    )));
+    assert!(on.playlist.take_open_across_private());
+}

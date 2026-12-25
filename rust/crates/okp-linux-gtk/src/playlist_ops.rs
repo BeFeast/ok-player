@@ -665,6 +665,9 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
     let ended = current_history_source(&state.borrow());
     let steps = state.borrow_mut().playlist.poll(ended.as_ref());
     let mut outcome = PlaylistPoll::default();
+    if state.borrow_mut().playlist.waits_for_disk(TELL_OF_DISK) {
+        outcome.toast = Some(WAITING_FOR_DISK_NOTICE);
+    }
     for step in steps {
         match step {
             Background::Open(open) => {
@@ -723,6 +726,10 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     );
     state.url_resolver.prefetch_queue(target.as_deref());
 }
+
+/// The viewer is told after this time why the file they chose does not open.
+const TELL_OF_DISK: Duration = Duration::from_secs(1);
+pub(crate) const WAITING_FOR_DISK_NOTICE: &str = "Waiting for the disk…";
 
 /// What a [`poll_playlist`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

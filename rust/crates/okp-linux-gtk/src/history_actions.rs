@@ -81,6 +81,9 @@ fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std:
         }
     }
     crate::queue_resume::forget_source(state, source);
+    if state.playlist.looks_for() == Some(source) {
+        state.playlist.stop_opening(); // it would come back into History
+    }
     Ok(removed)
 }
 
@@ -180,8 +183,9 @@ pub(crate) fn open_move_to_trash_dialog(
 pub(crate) const MOVING_TO_TRASH: &str = "Moving to Trash…";
 const ALREADY_MOVING_TO_TRASH: &str = "Already moving to Trash";
 
-/// Open `source` from a list, or say why not. The disk is not asked for a file that is on its way
-/// to the Trash: it may be the one that does not answer.
+/// Open `source` from a list, or say why not. Returns whether it is open now; one whose disk is
+/// slow opens later and comes to the front by itself. The disk is not asked for a file that is on
+/// its way to the Trash: it may be the one that does not answer.
 pub(crate) fn open_listed(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
@@ -193,11 +197,11 @@ pub(crate) fn open_listed(
         status_toast.show(ALREADY_MOVING_TO_TRASH);
         return false;
     }
-    let opened = load_history_source(state, source.clone());
-    if !opened {
-        status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+    let answer = open_history_source(state, source.clone());
+    if let Some(notice) = answer.toast {
+        status_toast.show(notice);
     }
-    opened
+    answer.played
 }
 
 /// Move `source` to the Trash and drop its poster and its place in a saved queue. `look` names
@@ -1149,6 +1153,144 @@ mod tests {
             finish_writes.join().unwrap();
             assert_eq!(rows(), Some(left));
         }
+    }
+
+    /// Says whether a file is there when the test sends it.
+    struct SilentDisk(Mutex<mpsc::Receiver<Option<bool>>>);
+
+    impl okp_session::playlist::FolderReader for SilentDisk {
+        fn read_dir(&self, _: &Path) -> std::io::Result<Box<dyn Iterator<Item = PathBuf> + '_>> {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+
+        fn is_dir(&self, _: &Path) -> bool {
+            false
+        }
+
+        fn read_to_string(&self, _: &Path) -> std::io::Result<String> {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+
+        fn file_is_there(&self, _: &Path) -> Option<bool> {
+            let answers = self.0.lock().unwrap();
+            answers
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or(None)
+        }
+    }
+
+    const FILM: &str = "/media/share/film.mkv";
+    const OTHER: &str = "/media/share/other.mkv";
+
+    /// "other" plays, and "film" is clicked in History on a disk that is silent.
+    fn clicked(
+        before: impl FnOnce(&Rc<RefCell<PlayerState>>),
+    ) -> (
+        tempfile::TempDir,
+        Rc<RefCell<PlayerState>>,
+        mpsc::Sender<Option<bool>>,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let film = PlaylistItem::Local(FILM.into());
+        let state = player_with(root.path(), &film);
+        let (disk, answers) = mpsc::channel();
+        state.borrow_mut().playlist = SessionPlaylist::with_reader(
+            Arc::new(|| {}),
+            Arc::new(SilentDisk(Mutex::new(answers))),
+        );
+        load_media_path(&state, OTHER.into());
+        crate::playlist_ops::settle_playlist(&state);
+        before(&state);
+        let chosen = state.borrow().chosen_open_serial;
+        let answer = open_history_source(&state, film);
+        assert_eq!(answer, crate::playlist_ops::PlaylistPoll::default());
+        assert_ne!(state.borrow().chosen_open_serial, chosen, "it is a choice");
+        assert_eq!(playing(&state), OTHER, "it plays on");
+        (root, state, disk)
+    }
+
+    fn playing(state: &Rc<RefCell<PlayerState>>) -> String {
+        let state = state.borrow();
+        let file = state.current_file.as_ref();
+        file.map_or_else(String::new, |file| file.display().to_string())
+    }
+
+    #[test]
+    fn a_click_on_a_film_of_a_silent_disk_leaves_the_window_alone_and_opens_it_later() {
+        let (_root, state, disk) = clicked(|_| {});
+        thread::sleep(Duration::from_secs(1));
+        let toast = crate::playlist_ops::poll_playlist(&state).toast;
+        assert_eq!(toast, Some(crate::playlist_ops::WAITING_FOR_DISK_NOTICE));
+        assert_eq!(crate::playlist_ops::poll_playlist(&state).toast, None);
+        let links = state.borrow().window_open_serial;
+        let shown = state.borrow().player_open_serial;
+        disk.send(Some(true)).unwrap();
+        assert_eq!(crate::playlist_ops::settle_playlist(&state), None);
+        assert_eq!(playing(&state), FILM);
+        let state = state.borrow();
+        assert_ne!(state.player_open_serial, shown, "it comes to the front");
+        assert_eq!(state.window_open_serial, links, "the choice was the click");
+        assert!(state.history.records(&PlaylistItem::Local(FILM.into())));
+    }
+
+    #[test]
+    fn a_film_that_is_gone_is_said_to_be_gone_and_an_error_of_the_disk_is_not_that() {
+        let (_root, state, disk) = clicked(|_| {});
+        disk.send(Some(false)).unwrap();
+        let toast = crate::playlist_ops::settle_playlist(&state);
+        assert_eq!(toast, Some(MISSING_HISTORY_FILE_NOTICE));
+        assert_eq!(playing(&state), OTHER);
+
+        let (_root, state, disk) = clicked(|_| {});
+        disk.send(None).unwrap();
+        assert_eq!(crate::playlist_ops::settle_playlist(&state), None);
+        assert_eq!(playing(&state), FILM);
+    }
+
+    #[test]
+    fn a_later_action_wins_over_a_film_whose_disk_answers_late() {
+        let film = PlaylistItem::Local(FILM.into());
+        type Act<'a> = &'a dyn Fn(&Rc<RefCell<PlayerState>>);
+        let third: Act = &|state| load_media_path(state, "/media/share/third.mkv".into());
+        let removed: Act = &|state| {
+            assert!(forget_history_source(&mut state.borrow_mut(), &film).unwrap());
+        };
+        let cleared: Act = &|state| {
+            clear_history_state(&mut state.borrow_mut()).unwrap();
+        };
+        let library: Act = &|state| crate::playlist_ops::drop_earlier_open(state);
+        let closed: Act = &|state| crate::playlist_ops::clear_loaded_media_state(state);
+        for (what, act, plays) in [
+            ("another file", third, "/media/share/third.mkv"),
+            ("its row removed", removed, OTHER),
+            ("History cleared", cleared, OTHER),
+            ("a film of the library", library, OTHER),
+            ("closed", closed, ""),
+        ] {
+            let (_root, state, disk) = clicked(|_| {});
+            act(&state);
+            assert!(!state.borrow().playlist.is_opening(), "{what}");
+            disk.send(Some(true)).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            crate::playlist_ops::settle_playlist(&state);
+            assert_eq!(playing(&state), plays, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_film_clicked_in_a_private_session_stays_private_when_it_opens_after_it() {
+        let private = |state: &Rc<RefCell<PlayerState>>, on: bool| {
+            crate::playback::set_private_session(&mut state.borrow_mut(), on);
+        };
+        let (_root, state, disk) = clicked(|state| private(state, true));
+        private(&state, false);
+        disk.send(Some(true)).unwrap();
+        crate::playlist_ops::settle_playlist(&state);
+        assert_eq!(playing(&state), FILM);
+        let state = state.borrow();
+        assert!(crate::playlist_ops::names_nothing(&state));
+        assert!(!state.history.records(&PlaylistItem::Local(FILM.into())));
+        assert!(state.playlist.for_next_start().is_none());
     }
 
     /// The folder may have been read before the film was gone from it.

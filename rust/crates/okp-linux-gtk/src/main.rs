@@ -118,6 +118,7 @@ mod karaoke;
 mod keyboard;
 mod link_dispatch;
 mod load_steps;
+mod local_art;
 mod lyrics;
 mod media_info;
 mod mimeapps;
@@ -286,10 +287,6 @@ const LINUX_GAPLESS_CAPABILITY: GaplessPlaybackCapability =
         PlaylistTransitionPath::ShellManagedAfterEndFile,
     );
 
-static MPRIS_SIDECAR_ART_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
-static MPRIS_EMBEDDED_ART_CACHE: OnceLock<
-    Mutex<HashMap<MprisEmbeddedArtCacheKey, MprisEmbeddedArtCacheEntry>>,
-> = OnceLock::new();
 static MPRIS_APP_ICON_ART_URL: OnceLock<Option<String>> = OnceLock::new();
 
 /// The session screenshot coordinator, polled on the shell's own tick (no wake-up needed).
@@ -454,6 +451,11 @@ struct PlayerState {
     next_launch_directives: Option<LaunchDirectives>,
     pending_preferences: Option<(PlaylistItem, history::PlaybackPreferences)>,
     thumbnail_request_key: Option<String>,
+    /// Where the pictures of the file that plays are kept, and since which open it is that file.
+    /// Its disk is asked for the name of the place, so it is known only later.
+    pictures_folder: Option<(u64, PathBuf)>,
+    /// The pictures of local files for the media panel of the desktop.
+    local_art: local_art::LocalArt,
     storyboard: Option<okp_core::youtube_storyboard::Storyboard>,
     storyboard_frames: HashMap<i64, Vec<u8>>,
     storyboard_fetch_started: bool,
@@ -611,12 +613,6 @@ struct MprisEmbeddedArtCacheKey {
     path: PathBuf,
     len: u64,
     modified_ns: u128,
-}
-
-#[derive(Clone, Debug)]
-enum MprisEmbeddedArtCacheEntry {
-    Pending,
-    Ready(Option<PathBuf>),
 }
 
 impl PendingAudioDeviceRestore {

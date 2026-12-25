@@ -36,6 +36,11 @@ const EARLIER_POSTER_SUFFIXES: [&str; 2] = [".p960", ""];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThumbnailEvent {
+    /// Where the pictures of the open file are kept: its disk has answered.
+    Folder {
+        generation: u64,
+        folder: PathBuf,
+    },
     ChapterReady,
     StoryboardBatch {
         generation: u64,
@@ -43,9 +48,11 @@ pub enum ThumbnailEvent {
     },
 }
 
+/// Touches no disk: an open forgets the key of the one before, so a file that changed since is
+/// asked for anew.
 pub fn request_key(media_path: &Path, chapters: &[Chapter]) -> String {
     let mut hasher = DefaultHasher::new();
-    media_fingerprint(media_path).hash(&mut hasher);
+    media_path.hash(&mut hasher);
     for chapter in chapters {
         chapter.index.hash(&mut hasher);
         chapter_time_key(chapter.time).hash(&mut hasher);
@@ -55,24 +62,27 @@ pub fn request_key(media_path: &Path, chapters: &[Chapter]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-pub fn thumbnail_path(media_path: &Path, chapter: &Chapter) -> PathBuf {
-    cache_root()
-        .join(media_fingerprint(media_path))
-        .join(format!(
-            "chapter-{:04}-{}.jpg",
-            chapter.index.max(0),
-            chapter_time_key(chapter.time)
-        ))
+/// The place in the cache for the pictures of a file. Asks its disk: never on the window's thread.
+fn pictures_folder(media_path: &Path) -> PathBuf {
+    cache_root().join(media_fingerprint(media_path))
 }
 
-pub fn existing_thumbnail_path(media_path: &Path, chapter: &Chapter) -> Option<PathBuf> {
-    let path = thumbnail_path(media_path, chapter);
+fn thumbnail_path(folder: &Path, chapter: &Chapter) -> PathBuf {
+    folder.join(format!(
+        "chapter-{:04}-{}.jpg",
+        chapter.index.max(0),
+        chapter_time_key(chapter.time)
+    ))
+}
+
+/// The picture of `chapter` in the [`ThumbnailEvent::Folder`] of its file.
+pub fn existing_thumbnail_path(folder: &Path, chapter: &Chapter) -> Option<PathBuf> {
+    let path = thumbnail_path(folder, chapter);
     path.exists().then_some(path)
 }
 
 pub fn hover_thumbnail_path(media_path: &Path, seconds: f64) -> PathBuf {
-    cache_root()
-        .join(media_fingerprint(media_path))
+    pictures_folder(media_path)
         .join("hover")
         .join(format!("hover-{}.jpg", chapter_time_key(seconds)))
 }
@@ -108,11 +118,18 @@ fn make_chapter_pictures(
     decode: impl Fn(&Path, f64) -> Option<Vec<u8>>,
     send: impl Fn(ThumbnailEvent),
 ) {
+    let folder = pictures_folder(media_path);
+    if !cancel.load(Ordering::Acquire) {
+        send(ThumbnailEvent::Folder {
+            generation,
+            folder: folder.clone(),
+        });
+    }
     for chapter in chapters {
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let output = thumbnail_path(media_path, chapter);
+        let output = thumbnail_path(&folder, chapter);
         let keeps = keeps_pictures(media_path);
         if keeps && output.exists() {
             continue;
@@ -775,7 +792,8 @@ fn poster_shelf() -> &'static PosterShelf {
 }
 
 /// Lookup-only poster check for the active playback surface. Never initializes or resumes
-/// the idle `PosterShelf` worker and never enqueues ffmpeg generation (#1090).
+/// the idle `PosterShelf` worker and never enqueues ffmpeg generation (#1090). Asks the disk for
+/// the media: never on the window's thread.
 pub(crate) fn lookup_cached_poster(item: &HistoryItem) -> Option<String> {
     lookup_cached_poster_in_dir(&poster_cache_dir(), item)
 }
@@ -1379,8 +1397,12 @@ mod tests {
             generation: 7,
             frames: vec![(i64::from(time) * 1000, vec![time])],
         };
-        assert_eq!(made(false), [alone(0), alone(60)]);
-        assert!(!thumbnail_path(&film, &chapters[0]).exists());
+        let place = ThumbnailEvent::Folder {
+            generation: 7,
+            folder: pictures_folder(&film),
+        };
+        assert_eq!(made(false), [place, alone(0), alone(60)]);
+        assert!(!thumbnail_path(&pictures_folder(&film), &chapters[0]).exists());
         assert_eq!(made(true), [], "it has closed");
     }
 

@@ -1121,6 +1121,9 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     }
     crate::queue_resume::forget_queues(state, |_| true);
     crate::queue_resume::forget_places(state);
+    if state.playlist.looks_for().is_some() {
+        state.playlist.stop_opening(); // the row it was chosen from is gone
+    }
     // The places in Jellyfin films are part of the history (#1584).
     let films = crate::queue_resume::open_films(state);
     let library = state.library.upgrade();

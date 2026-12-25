@@ -1952,10 +1952,7 @@ fn mpris_sidecar_art_prefers_same_named_image() {
     write_png_header(&same_named);
 
     assert_eq!(mpris_sidecar_art_path(&media), Some(same_named.clone()));
-    assert_eq!(
-        mpris_sidecar_art_url(&media),
-        Some(local_file_uri(&same_named))
-    );
+    assert_eq!(find_local_art(&media), Some(local_file_uri(&same_named)));
 
     root.close().expect("test folder should be removed");
 }
@@ -1983,38 +1980,10 @@ fn mpris_local_art_prefers_sidecar_before_embedded_art() {
     let media = root.path().join("Song.flac");
     let sidecar = root.path().join("Song.jpg");
     fs::write(&media, b"not a real flac").expect("test media should be written");
+    assert_eq!(find_local_art(&media), None);
+
     write_jpeg_header(&sidecar);
-
-    assert_eq!(mpris_local_art_url(&media), Some(local_file_uri(&sidecar)));
-
-    let key = mpris_embedded_art_cache_key(&media).expect("media key should be available");
-    let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    assert!(
-        !cache
-            .lock()
-            .expect("embedded art cache should lock")
-            .contains_key(&key)
-    );
-
-    root.close().expect("test folder should be removed");
-}
-
-#[test]
-fn mpris_embedded_art_is_audio_only() {
-    let root = unique_temp_dir("okp-mpris-art-video-skip");
-    let media = root.path().join("Movie.mkv");
-    fs::write(&media, b"not a real video").expect("test media should be written");
-
-    assert_eq!(mpris_embedded_art_url(&media), None);
-    // A song has no answer at first either: its picture is still being read. A video never is.
-    let key = mpris_embedded_art_cache_key(&media).expect("media key should be available");
-    let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    assert!(
-        !cache
-            .lock()
-            .expect("embedded art cache should lock")
-            .contains_key(&key)
-    );
+    assert_eq!(find_local_art(&media), Some(local_file_uri(&sidecar)));
 
     root.close().expect("test folder should be removed");
 }

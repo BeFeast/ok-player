@@ -43,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okp_core::m3u::{self, SaveM3uError, SavedM3u};
 use okp_core::media_formats;
@@ -51,6 +51,7 @@ use okp_core::playlist::{Playlist, PlaylistItem, QueueInsertMode, RepeatMode as 
 use okp_core::url_resolver::youtube_playlist::{FlatEntry, PlaylistPage};
 use serde::{Deserialize, Serialize};
 
+use crate::history::disk::DiskQuestions;
 use crate::protocol::{Command, DispatchResult, MediaSource, RejectReason};
 use scan::{Classified, Filesystem, Finished, HostFilesystem, Inbox, Job, Outcome};
 
@@ -404,6 +405,14 @@ struct ActiveJob {
     kind: JobKind,
     /// Files that have left since it began.
     gone: Vec<PlaylistItem>,
+    /// Since when the disk is asked for a remembered file, until the viewer was told of the wait.
+    check: Option<Check>,
+}
+
+#[derive(Clone, Copy)]
+struct Check {
+    since: Instant,
+    told: bool,
 }
 
 enum JobKind {
@@ -435,6 +444,11 @@ pub struct SessionPlaylist {
     /// first track turns out to be unavailable. Any queue edit ends this.
     initial_candidates: Option<(u64, usize)>,
     active: Option<ActiveJob>,
+    /// The listing of the current file's folder, while a remembered file is looked for. It goes on:
+    /// the file may be gone, and then nothing changes.
+    listing: Option<ActiveJob>,
+    /// Looks for remembered files, on one thread for each volume.
+    checks: DiskQuestions<scan::Check, ()>,
     next_job: u64,
     /// The current item reached its end; what plays next is decided as soon
     /// as no folder or playlist file is being read.
@@ -553,6 +567,9 @@ impl SessionPlaylist {
     /// An empty playlist that reads folders and playlist files through
     /// `reader`; tests pass a slow or huge one.
     pub fn with_reader(notify: Notify, reader: Arc<dyn FolderReader>) -> Self {
+        let inbox = scan::Inbox::default();
+        let (to, tell) = (Arc::clone(&inbox), Arc::clone(&notify));
+        let checks = DiskQuestions::new(move |check: &scan::Check| scan::check(check, &to, &tell));
         let mut list = Playlist::default();
         list.reseed(clock_seed());
         Self {
@@ -564,13 +581,15 @@ impl SessionPlaylist {
             guest_open: false,
             initial_candidates: None,
             active: None,
+            listing: None,
+            checks,
             next_job: 0,
             advance_due: false,
             automatic_open: false,
             revision: 0,
             published: 0,
             fs: reader,
-            inbox: Arc::new(Mutex::new(Vec::new())),
+            inbox,
             notify,
         }
     }
@@ -650,10 +669,16 @@ impl SessionPlaylist {
 
     /// The queue the next start may bring back, for
     /// [`FrontQueue`](crate::queue_handoff::FrontQueue): none while it is kept
-    /// away, or while an open that replaces it is being read.
+    /// away, or while an open that replaces it is being read. A remembered file that is still
+    /// looked for replaces nothing yet: its disk may stay silent.
     #[must_use]
     pub fn for_next_start(&self) -> Option<&Playlist> {
-        (!self.guest && !self.is_opening()).then_some(&self.list)
+        (!self.guest && (!self.is_opening() || self.is_checking())).then_some(&self.list)
+    }
+
+    fn is_checking(&self) -> bool {
+        let active = self.active.as_ref();
+        active.is_some_and(|active| active.check.is_some())
     }
 
     /// A shell that opens the media itself switched the private session. What
@@ -949,7 +974,7 @@ impl SessionPlaylist {
     /// Leave the local file `gone` out of what is being read, for a queue whose rows are taken out
     /// in another way.
     pub fn read_without(&mut self, gone: &PlaylistItem) {
-        if let Some(active) = &mut self.active {
+        for active in self.active.iter_mut().chain(&mut self.listing) {
             active.gone.push(gone.clone());
         }
     }
@@ -1237,6 +1262,84 @@ impl SessionPlaylist {
         }
     }
 
+    /// Open a file that a list of the shell remembers, such as History, once the disk says that it
+    /// is there. As with [`Self::open`] of a folder, what plays goes on until then, and whatever
+    /// the viewer opens later wins. [`Self::poll`] hands out the open, or
+    /// [`Background::NothingPlayable`] when the file is gone.
+    ///
+    /// Waits for the disk no longer than `patience`, so that one which is awake has answered by the
+    /// next [`Self::poll`]. The same file asked for again asks nothing anew.
+    pub fn open_remembered(&mut self, file: PathBuf, patience: Duration) {
+        let sources = vec![PlaylistItem::Local(file.clone())];
+        if let Some(ActiveJob {
+            kind:
+                JobKind::Resolve {
+                    sources: asked,
+                    queued,
+                },
+            check: Some(check),
+            ..
+        }) = &mut self.active
+            && *asked == sources
+        {
+            // The new choice, as in `open`, and the viewer is told again why nothing opens.
+            check.told = false;
+            if std::mem::take(&mut self.guest_open) {
+                queued.clear();
+            }
+            return;
+        }
+        self.leave_opening();
+        self.guest_open = false;
+        self.listing = self.active.take();
+        self.next_job += 1;
+        let job = self.next_job;
+        self.active = Some(ActiveJob {
+            id: job,
+            cancel: Arc::default(),
+            subtitles: Vec::new(),
+            kind: JobKind::Resolve {
+                sources,
+                queued: Vec::new(),
+            },
+            gone: Vec::new(),
+            check: Some(Check {
+                since: Instant::now(),
+                told: false,
+            }),
+        });
+        self.touch();
+        self.checks.retain(|_| false); // what was asked before is not wanted any more
+        let about = (Arc::clone(&self.fs), job, file.clone());
+        self.checks.ask([(job.to_string(), Some(file), about)]);
+        self.checks.settle(patience);
+    }
+
+    /// Whether the disk has not said for `limit` if the remembered file is there. True once for
+    /// each time that the viewer asked for it.
+    pub fn waits_for_disk(&mut self, limit: Duration) -> bool {
+        let check = self
+            .active
+            .as_mut()
+            .and_then(|active| active.check.as_mut());
+        check.is_some_and(|check| {
+            check.since.elapsed() >= limit && !std::mem::replace(&mut check.told, true)
+        })
+    }
+
+    /// The remembered file that is looked for, to be opened.
+    #[must_use]
+    pub fn looks_for(&self) -> Option<&PlaylistItem> {
+        match self.active.as_ref()? {
+            ActiveJob {
+                kind: JobKind::Resolve { sources, .. },
+                check: Some(_),
+                ..
+            } => sources.first(),
+            _ => None,
+        }
+    }
+
     /// Play `items` in this order, starting with the first: a playlist file a
     /// shell has read, or a launch's list. Unlike [`Self::open`] nothing is
     /// expanded and repeats stay; entries that cannot play are dropped.
@@ -1444,8 +1547,17 @@ impl SessionPlaylist {
     /// it has ended meanwhile, the next item follows.
     pub fn stop_opening(&mut self) {
         if self.is_opening() {
-            self.supersede();
+            self.leave_opening();
             self.touch();
+        }
+    }
+
+    /// Drop the open that is being read. The listing it was put before goes on.
+    fn leave_opening(&mut self) {
+        if self.is_opening() {
+            let listing = self.listing.take();
+            self.supersede();
+            self.active = listing;
         }
     }
 
@@ -1507,6 +1619,7 @@ impl SessionPlaylist {
                 }
             }
             Effect::Folder { queued } => {
+                self.leave_opening();
                 self.original_url = None;
                 self.url_titles.clear();
                 let file = match &open.item {
@@ -1585,10 +1698,16 @@ impl SessionPlaylist {
     /// `ended` is the media the caller is at the end of, if it is.
     pub fn poll(&mut self, ended: Option<&PlaylistItem>) -> Vec<Background> {
         let finished = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|p| p.into_inner()));
+        self.checks.take(); // they are in the inbox
         let mut steps = Vec::new();
         for Finished { job, outcome } in finished {
             // A job superseded by a newer open is no longer the active one.
-            let Some(active) = self.active.take_if(|active| active.id == job) else {
+            let active = if let Some(active) = self.active.take_if(|active| active.id == job) {
+                self.active = self.listing.take();
+                active
+            } else if let Some(listing) = self.listing.take_if(|listing| listing.id == job) {
+                listing
+            } else {
                 continue;
             };
             self.touch();
@@ -1616,8 +1735,15 @@ impl SessionPlaylist {
             }
         }
         // An end of file waits for a read in flight: the rest of the folder,
-        // or the open being read, decides what plays next.
-        if !self.advance_due || self.active.is_some() {
+        // or the open being read, decides what plays next. Not for a disk that may never say
+        // whether a remembered file is there, unless there is nothing else to play.
+        let waits = match &self.active {
+            Some(active) if active.check.is_some() => {
+                self.listing.is_some() || self.next_available_index().is_none()
+            }
+            active => active.is_some(),
+        };
+        if !self.advance_due || waits {
             return steps;
         }
         self.advance_due = false;
@@ -1858,6 +1984,7 @@ impl SessionPlaylist {
                 subtitles: Vec::new(),
                 kind,
                 gone: Vec::new(),
+                check: None,
             });
         }
         started
@@ -1866,7 +1993,7 @@ impl SessionPlaylist {
     /// Stop the job in flight; whatever it reports is ignored.
     fn supersede(&mut self) {
         self.guest_open = false;
-        if let Some(active) = self.active.take() {
+        for active in self.active.take().into_iter().chain(self.listing.take()) {
             active.cancel.store(true, Ordering::Release);
         }
     }

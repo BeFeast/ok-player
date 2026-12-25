@@ -7,7 +7,9 @@ use crate::video_redraw::{
 use gtk::glib::translate::ToGlibPtr;
 use okp_core::network_wait::{NetworkWaitFacts, buffering_label};
 use okp_core::playback_failure::PlaybackFailureDiagnostic;
+use okp_core::recents_shelf::HistoryItem;
 use okp_mpv::PlaybackDiagnostics;
+use okp_session::history::disk::DiskQuestions;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2250,7 +2252,7 @@ pub(crate) fn connect_state_poll(
                                     state_ref.current_url.as_deref(),
                                 )
                             })
-                            .and_then(thumbnails::lookup_cached_poster)
+                            .cloned()
                     } else {
                         None
                     }
@@ -2530,15 +2532,43 @@ pub(crate) fn connect_state_poll(
 /// Caches the active playback item's poster path across 200 ms state polls so
 /// steady playback does not re-stat the cache directory or wake the idle poster
 /// worker on every tick (#1090).
-#[derive(Default)]
+/// The disk of the media is asked on a thread, as it may never answer; the bar shows
+/// what is known (#1663).
 struct PlaybackPosterCache {
     key: Option<(u64, u64)>,
     poster: Option<String>,
     /// When the file at `poster` was written.
     modified: Option<std::time::SystemTime>,
+    questions: DiskQuestions<HistoryItem, FoundPoster>,
+    /// The number of the last question. An answer to an earlier one shows nothing.
+    asked: u64,
+}
+
+/// A poster and when it was written.
+type FoundPoster = Option<(String, Option<std::time::SystemTime>)>;
+
+impl Default for PlaybackPosterCache {
+    fn default() -> Self {
+        Self::new(|item| {
+            let poster = thumbnails::lookup_cached_poster(item)?;
+            let modified = thumbnails::poster_modified(Path::new(&poster));
+            Some((poster, modified))
+        })
+    }
 }
 
 impl PlaybackPosterCache {
+    fn new(find: impl Fn(&HistoryItem) -> FoundPoster + Send + Sync + 'static) -> Self {
+        Self {
+            key: None,
+            poster: None,
+            modified: None,
+            questions: DiskQuestions::new(find),
+            asked: 0,
+        }
+    }
+
+    /// `lookup` gives the row of what plays, when it has one.
     fn resolve<F>(
         &mut self,
         has_media: bool,
@@ -2548,22 +2578,40 @@ impl PlaybackPosterCache {
         lookup: F,
     ) -> Option<String>
     where
-        F: FnOnce() -> Option<String>,
+        F: FnOnce() -> Option<HistoryItem>,
     {
         if !has_media {
             self.key = None;
-            self.poster = None;
-            self.modified = None;
+            (self.poster, self.modified) = (None, None);
             return None;
         }
         let next_key = (source_generation, posters_finished);
         if poster_changed || self.key != Some(next_key) {
+            // The poster of the same source stays until the answer is there.
+            let item = lookup();
+            if item.is_none()
+                || self
+                    .key
+                    .is_none_or(|(source, _)| source != source_generation)
+            {
+                (self.poster, self.modified) = (None, None);
+            }
             self.key = Some(next_key);
-            self.poster = lookup();
-            self.modified = self
-                .poster
-                .as_deref()
-                .and_then(|path| thumbnails::poster_modified(Path::new(path)));
+            self.asked += 1;
+            self.questions.retain(|_| false);
+            self.questions.ask(item.map(|item| {
+                let file = match item.source() {
+                    PlaylistItem::Local(path) => Some(path),
+                    PlaylistItem::Url(_) => None, // its poster is in the cache
+                };
+                (self.asked.to_string(), file, item)
+            }));
+        }
+        for (question, found) in self.questions.take() {
+            if question == self.asked.to_string() {
+                (self.poster, self.modified) =
+                    found.map_or((None, None), |(poster, modified)| (Some(poster), modified));
+            }
         }
         self.poster.clone()
     }
@@ -3661,71 +3709,92 @@ mod native_engine_start_tests {
         assert!(accessible_dri_render_device_exists(dir.path()));
     }
 
+    fn film() -> Option<HistoryItem> {
+        Some(crate::tests::recents_fixture_item("film", "/media"))
+    }
+
+    /// Let the disk answer what `cache` has asked.
+    fn answered(cache: &PlaybackPosterCache) {
+        assert!(cache.questions.settle(Duration::from_secs(20)));
+    }
+
     #[test]
     fn playback_poster_cache_avoids_repeated_lookups_during_steady_playback() {
-        let mut cache = PlaybackPosterCache::default();
-        let mut lookups = 0usize;
-
-        let first = cache.resolve(true, 1, 0, false, || {
-            lookups += 1;
-            Some("/cache/poster-a.jpg".to_owned())
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let mut cache = PlaybackPosterCache::new(move |_| {
+            let number = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some((format!("/cache/poster-{number}.jpg"), None))
         });
-        assert_eq!(first.as_deref(), Some("/cache/poster-a.jpg"));
-        assert_eq!(lookups, 1);
+        let mut shown = |generation, finished, changed| {
+            cache.resolve(true, generation, finished, changed, film);
+            answered(&cache);
+            let poster = cache.resolve(true, generation, finished, false, film);
+            let lookups = asked.load(std::sync::atomic::Ordering::SeqCst);
+            (poster.unwrap(), lookups)
+        };
 
         // Steady-state 200 ms polls with unchanged source and poster counter do zero I/O.
         for _ in 0..20 {
-            let repeated = cache.resolve(true, 1, 0, false, || {
-                lookups += 1;
-                Some("/cache/unexpected.jpg".to_owned())
-            });
-            assert_eq!(repeated.as_deref(), Some("/cache/poster-a.jpg"));
+            assert_eq!(shown(1, 0, false), ("/cache/poster-0.jpg".to_owned(), 1));
         }
-        assert_eq!(lookups, 1);
-
         // URL poster arrival or background poster completion invalidates the cache.
-        let updated = cache.resolve(true, 1, 0, true, || {
-            lookups += 1;
-            Some("/cache/poster-a-ready.jpg".to_owned())
-        });
-        assert_eq!(updated.as_deref(), Some("/cache/poster-a-ready.jpg"));
-        assert_eq!(lookups, 2);
-
-        let after_finish = cache.resolve(true, 1, 1, false, || {
-            lookups += 1;
-            Some("/cache/poster-a-sharp.jpg".to_owned())
-        });
-        assert_eq!(after_finish.as_deref(), Some("/cache/poster-a-sharp.jpg"));
-        assert_eq!(lookups, 3);
-
+        assert_eq!(shown(1, 0, true), ("/cache/poster-1.jpg".to_owned(), 2));
+        assert_eq!(shown(1, 1, false), ("/cache/poster-2.jpg".to_owned(), 3));
         // Source switch and return to idle both invalidate the cache.
-        let next_source = cache.resolve(true, 2, 1, false, || {
-            lookups += 1;
-            None
-        });
-        assert_eq!(next_source, None);
-        assert_eq!(lookups, 4);
+        assert_eq!(shown(2, 1, false), ("/cache/poster-3.jpg".to_owned(), 4));
+        assert_eq!(cache.resolve(false, 2, 1, false, film), None);
+        answered(&cache);
+        assert_eq!(cache.resolve(true, 3, 1, false, || None), None);
+        answered(&cache);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
 
-        let idle = cache.resolve(false, 2, 1, false, || {
-            lookups += 1;
-            Some("/cache/unused.jpg".to_owned())
+    #[test]
+    fn the_poster_of_what_plays_never_waits_for_its_disk_and_comes_only_to_its_own_film() {
+        let (disk, answers) = mpsc::channel::<&str>();
+        let answers = Mutex::new(answers);
+        let mut cache = PlaybackPosterCache::new(move |_| {
+            let answer = answers.lock().unwrap();
+            let poster = answer.recv_timeout(Duration::from_secs(60)).ok()?;
+            Some((poster.to_owned(), None))
         });
-        assert_eq!(idle, None);
-        assert_eq!(lookups, 4);
+        // The disk is silent: this returns all the same.
+        assert_eq!(cache.resolve(true, 1, 0, false, film), None);
+        // Another film is open when it wakes up.
+        assert_eq!(cache.resolve(true, 2, 0, false, film), None);
+        disk.send("/cache/first.jpg").unwrap();
+        disk.send("/cache/second.jpg").unwrap();
+        answered(&cache);
+        let poster = cache.resolve(true, 2, 0, false, film);
+        assert_eq!(poster.as_deref(), Some("/cache/second.jpg"));
+        // A new one is looked for, and the one that is there stays meanwhile.
+        let poster = cache.resolve(true, 2, 0, true, film);
+        assert_eq!(poster.as_deref(), Some("/cache/second.jpg"));
     }
 
     #[test]
     fn a_poster_replaced_during_playback_is_a_new_picture_for_the_bar() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("url-poster.jpg");
+        let path = dir.path().join("poster.jpg");
         fs::write(&path, b"dim frame").unwrap();
         let mut cache = PlaybackPosterCache::default();
-        let lookup = || path.to_str().map(str::to_owned);
-        let before = (cache.resolve(true, 1, 0, false, lookup), cache.modified);
+        let row = || {
+            let mut item = film()?;
+            item.poster_path = path.to_str().map(str::to_owned);
+            Some(item)
+        };
+        let mut shown = |changed| {
+            cache.resolve(true, 1, 0, changed, row);
+            answered(&cache);
+            (cache.resolve(true, 1, 0, false, row), cache.modified)
+        };
+        let before = shown(false);
+        assert_eq!(before.0.as_deref(), path.to_str());
         let file = fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
             .unwrap();
-        let after = (cache.resolve(true, 1, 0, true, lookup), cache.modified);
+        let after = shown(true);
         assert_eq!(before.0, after.0);
         assert_ne!(before, after);
     }

@@ -302,13 +302,14 @@ pub(crate) fn render_chapters_panel(
     actions: &mut Vec<SidePanelAction>,
 ) {
     let mut view = snapshot.chapters_view.clone();
-    if let Some(path) = snapshot.current_file.as_ref() {
+    let folder = pictures_folder(&state.borrow()).filter(|_| snapshot.current_file.is_some());
+    if let Some(folder) = &folder {
         // The cached frame lookup is platform I/O; the session view only carries the result.
         view.attach_thumbnails(|row| {
             snapshot
                 .chapters
                 .get(row.index)
-                .and_then(|chapter| thumbnails::existing_thumbnail_path(path, chapter))
+                .and_then(|chapter| thumbnails::existing_thumbnail_path(folder, chapter))
                 .map(|thumbnail| thumbnail.to_string_lossy().into_owned())
         });
     }
@@ -566,11 +567,21 @@ fn chapter_frame(state: &PlayerState, time: f64) -> Option<&[u8]> {
         .flatten()
 }
 
+/// Where the pictures of the open file are, once its disk has said so.
+fn pictures_folder(state: &PlayerState) -> Option<PathBuf> {
+    let (generation, folder) = state.pictures_folder.as_ref()?;
+    (*generation == state.source_generation).then(|| folder.clone())
+}
+
 pub(crate) fn drain_thumbnail_events(controls: &Controls, state: &Rc<RefCell<PlayerState>>) {
     let mut dirty = false;
     let events: Vec<_> = controls.thumbnail_events.borrow().try_iter().collect();
     for event in events {
         match event {
+            thumbnails::ThumbnailEvent::Folder { generation, folder } => {
+                state.borrow_mut().pictures_folder = Some((generation, folder));
+                dirty = true;
+            }
             thumbnails::ThumbnailEvent::ChapterReady => {
                 dirty = true;
             }
