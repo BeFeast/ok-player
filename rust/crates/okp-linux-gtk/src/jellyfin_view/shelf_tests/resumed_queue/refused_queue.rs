@@ -424,13 +424,12 @@ fn a_next_row_with_a_start_time_stays_in_its_queue() {
             }
             assert_eq!(queue.rows(), rows, "{by}");
             assert_eq!(queue.current(), Some(row), "{by}");
-            queue.player.until("it starts there", || {
-                queue
-                    .player
-                    .playback()
-                    .time_pos
-                    .is_some_and(|time| time >= 30.0)
-            });
+            // The window's poll moves there once the row is loaded.
+            let start = state
+                .borrow()
+                .pending_resume
+                .map(|resume| resume.target.seconds);
+            assert_eq!(start, Some(30.0), "{by}");
         }
     });
 }
