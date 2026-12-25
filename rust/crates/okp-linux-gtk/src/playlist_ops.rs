@@ -1706,10 +1706,7 @@ pub(crate) fn note_choice(state: &Rc<RefCell<PlayerState>>) {
 /// A file or a folder that is still being read was chosen before what the viewer chooses now, so
 /// it does not open any more. The files beside the one that plays are still listed.
 pub(crate) fn drop_earlier_open(state: &Rc<RefCell<PlayerState>>) {
-    let mut state = state.borrow_mut();
-    if state.playlist.is_opening() {
-        state.playlist.stop_reading();
-    }
+    state.borrow_mut().playlist.stop_opening();
 }
 
 /// Run `open` for what was chosen earlier and is there only now. It is no choice of this moment,
@@ -3833,6 +3830,29 @@ mod folder_up_next_tests {
             expected,
             "ordering and content match the old open"
         );
+    }
+
+    /// The folder gives way to an album, and the album is refused.
+    #[test]
+    fn a_file_that_ended_while_a_dropped_folder_was_read_leads_to_the_next_one() {
+        let history = tempfile::tempdir().expect("history directory");
+        let folder = folder_with(&["E1.mkv"]);
+        let playing = folder_with(&["first.mkv", "second.mkv"]);
+        let reader = HeldReader::new(folder.path());
+        let state = state_reading_through(history.path(), Arc::clone(&reader) as _);
+        let files = ["first.mkv", "second.mkv"].map(|name| playing.path().join(name));
+        let rows = files.iter().cloned().map(PlaylistItem::Local).collect();
+        assert!(play_list(&state, rows));
+        open_selection_while_held(&state, &reader, vec![folder.path().to_path_buf()]);
+        wait_until_entered(&reader, 1);
+        assert!(!advance_playlist_on_eof(&state), "the folder may follow");
+
+        drop_earlier_open(&state);
+        assert!(poll_playlist(&state).played);
+        assert_eq!(state.borrow().current_file, Some(files[1].clone()));
+        reader.release();
+        settle_playlist(&state);
+        assert_eq!(state.borrow().current_file, Some(files[1].clone()));
     }
 
     #[test]
