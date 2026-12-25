@@ -437,7 +437,7 @@ public partial class PlayerViewModel : ObservableObject
     /// <summary>Read the playing track's tag metadata (artist/title/album) off the UI thread — a libmpv read on
     /// the render/UI thread can deadlock a busy core. mpv's <c>metadata/by-key</c> lookup is case-insensitive.
     /// Returns whatever is present (nulls when absent) plus the known duration; falls back to <c>album_artist</c>
-    /// when there's no track artist. Safe after dispose (the read no-ops to null behind the engine handle lock).</summary>
+    /// when there's no track artist. Safe after dispose: a closed engine takes no more calls, and the read gives null.</summary>
     public System.Threading.Tasks.Task<TrackMetadata> ReadMetadataAsync(System.Threading.CancellationToken ct = default)
     {
         MpvContext? e = _engine;

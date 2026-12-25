@@ -137,6 +137,32 @@ namespace OkPlayer.Mpv
     public class MpvException : Exception;
     public sealed class MpvContext : IDisposable
     {
+        public event EventHandler? FileLoaded, PlaybackRestart;
+        public event EventHandler EndFile { add { } remove { } }
+
+        /// <summary>Told of every call that a decoder without a window gets, on the thread of that call.</summary>
+        public static Action<string>? OnCall;
+
+        public MpvContext() => OnCall?.Invoke("create");
+
+        /// <summary>A decoder that does at once what it is told.</summary>
+        public void Command(params string[] args)
+        {
+            OnCall?.Invoke(args[0]);
+            if (args[0] == "loadfile")
+                FileLoaded?.Invoke(this, EventArgs.Empty);
+            else if (args[0] == "seek")
+                PlaybackRestart?.Invoke(this, EventArgs.Empty);
+            else if (args[0] == "screenshot-to-file")
+                File.WriteAllText(args[1], "picture");
+        }
+
+        public double? GetPropertyDouble(string name)
+        {
+            OnCall?.Invoke(name);
+            return 100;
+        }
+
         public event Action<ulong, bool> CommandReply { add { } remove { } }
         public event Action<MpvLogLevel, string, string> LogMessageReceived { add { } remove { } }
         /// <summary>The options of the one that was made last, as they stood when it was initialized.</summary>
@@ -186,7 +212,14 @@ namespace OkPlayer.Mpv
         }
 
         public void Render(int handle, int width, int height) => Take("render");
-        public void Skip() => Take("skip");
+        /// <summary>What the engine says to a skipped frame. Null when it did it.</summary>
+        public string? SkipError { get; set; }
+
+        public string? Skip()
+        {
+            Take("skip");
+            return SkipError;
+        }
         private void Take(string how)
         {
             _frame = false;
