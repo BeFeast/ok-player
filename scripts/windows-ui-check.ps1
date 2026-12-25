@@ -6089,11 +6089,16 @@ Scenario 'stopped-queue-later' {
         Wait-For 'the song' { (Find-Id 'TitleText' $MainWindow).Current.Name -match 'Evening Tide' } 15 | Out-Null
         Start-Sleep -Seconds 4
         Save-Picture 'the file of the session plays after it' $MainWindow
-        Write-Line "  the panel: $(Get-PanelText (Read-Panel))"
+        $said = Get-PanelText (Read-Panel)
+        $status = (Read-Panel).Status
+        $unnamed = try { Assert-Unnamed 'the file of the session plays after it' 3; $true } catch { $false }
         Stop-Player
         $there = @((Read-History).Keys | Where-Object { $_ -like '*Evening Tide*' })
-        Write-Line "  History has '$($there -join ', ')'"
-        Assert (-not $there) 'The file is in History.'
+        $traces = (Get-Content (Join-Path $Profiles 'history.json') -Raw) -match 'Evening Tide'
+        Write-Line "  the panel: $said; History has '$($there -join ', ')'"
+        Assert ($status -eq 'Playing') 'It does not play.'
+        Assert (-not $there -and -not $traces) 'The file is in History.'
+        Assert $unnamed "The panel of Windows names it: $said"
       }
     } finally { Stop-Player; $server.Dispose() }
     $server = New-JellyfinServer -Refusing
@@ -6233,6 +6238,30 @@ Scenario 'tracks-after-restart' {
     Write-Line "  the fourth episode: $fourth"
     Save-Picture 'the fourth episode' $MainWindow
     Assert ($fourth -eq $chosen) 'The fourth episode has other tracks.'
+  }
+  Step 'what was chosen by hand in the queue wins over what History has for the next episode' {
+    New-Profile
+    $folder = Join-Path $Media 'Season'
+    $next = Join-Path $folder 'Tidewater S01E04.mkv'
+    $file = Join-Path $Profiles 'history.json'
+    $history = Get-Content $file -Raw | ConvertFrom-Json -AsHashtable
+    $history[$next] = [ordered]@{ Position = 30; Duration = 600; Finished = $false; LastOpenedUtc = [DateTime]::UtcNow.AddDays(-2).ToString('o'); Title = 'Tidewater S01E04'
+      AudioId = 1; SubtitleId = 1; Bookmarks = @(); UserChapters = @() }
+    $history | ConvertTo-Json -Depth 6 | Set-Content $file
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @((Join-Path $folder 'Tidewater S01E03.mkv')) 'Tidewater S01E03'
+    Get-Tracks 'Audio' 'fra'
+    Get-Tracks 'Subtitles' 'Off'
+    $chosen = & $all
+    Write-Line "  the third episode: $chosen"
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Tidewater S01E04*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    $fourth = & $all
+    Write-Line "  the fourth episode, for which History has the first sound: $fourth"
+    Assert ($chosen -match "$mark\s+fra" -and $fourth -eq $chosen) 'The fourth episode has the tracks of History.'
   }
 }
 
