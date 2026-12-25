@@ -520,7 +520,7 @@ fn publish(state: &PlayerState, name: &str, mpris: &Mutex<MprisSnapshot>) {
         let library = state.library.upgrade()?;
         library.playing_item(stream)
     });
-    if state.remote.private_source.is(playing.source) {
+    if state.remote.is_unnamed(playing.source) {
         playing.title = None;
         playing.media = None;
         playing.item = None;
