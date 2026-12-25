@@ -2318,3 +2318,68 @@ fn a_private_video_whose_copy_the_engine_refuses_after_the_session_is_told_to_no
     assert!(fallback_cached_replay_to_url(&run.state, copy.to_str()));
     run.is_told_to_nobody();
 }
+
+#[test]
+fn a_page_of_a_private_queue_that_cannot_open_after_the_session_is_not_named_to_the_phone() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    let page = "https://vimeo.com/76979871";
+    let rows = vec![folder.item(0), PlaylistItem::Url(page.to_owned())];
+    run.private(true);
+    assert!(play_list(&run.state, rows));
+    run.until_loaded();
+    run.private(false);
+    assert!(!navigate_playlist(&run.state, 1));
+    let state = run.state.borrow();
+    assert_eq!(state.current_url.as_deref(), Some(page));
+    assert!(state.remote.is_unnamed(state.source_generation));
+}
+
+#[test]
+fn a_public_film_that_repeats_after_a_private_session_is_still_named_to_the_phone() {
+    let folder = Folder::new();
+    let run = folder.start();
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    run.state.borrow_mut().playlist.set_repeat(RepeatMode::One);
+    run.private(true);
+    run.private(false);
+    assert!(advance_playlist_on_eof(&run.state));
+    let state = run.state.borrow();
+    assert!(!state.remote.is_unnamed(state.source_generation));
+}
+
+#[test]
+fn a_video_that_waits_again_after_a_private_session_is_named_to_the_phone() {
+    let unnamed = |run: &Run| {
+        let state = run.state.borrow();
+        state.remote.is_unnamed(state.source_generation)
+    };
+    for song in [false, true] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        run.private(true);
+        assert!(play_list(&run.state, vec![folder.item(4)]));
+        run.until_loaded();
+        run.private(false);
+        assert!(unnamed(&run));
+        if song {
+            run.play_a_song(&folder);
+            run.until("the queue is back under the song", |run| {
+                run.state.borrow().put_away.is_none()
+            });
+            let _ = crate::music_lane::swap_lanes(&run.state);
+        } else {
+            clear_loaded_media_state(&run.state);
+        }
+        run.until_the_video_waits();
+        assert!(!unnamed(&run));
+    }
+}

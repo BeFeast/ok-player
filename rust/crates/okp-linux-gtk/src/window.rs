@@ -689,7 +689,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let startup_request = match launch {
         CommandLineLaunch::Args(launch_args) => LaunchRequest::Args(launch_args),
         // The cold start presents the window itself; a later present needs no token.
-        CommandLineLaunch::Link(link) => LaunchRequest::Link(link.without_startup_id()),
+        CommandLineLaunch::Link(link) => {
+            let mut link = link.without_startup_id();
+            link.arrive(&state.borrow());
+            LaunchRequest::Link(link)
+        }
     };
     let launch_delivery: LaunchDeliveryGate = Rc::new(RefCell::new(
         launch_args::LaunchDelivery::with_startup(startup_request),

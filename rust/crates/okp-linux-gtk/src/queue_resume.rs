@@ -686,6 +686,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         {
             state.queue_resume.give_back(row, away.position, true);
             state.lanes.park(away);
+            state.remote.parked_again(false);
             return true;
         }
         state.put_away = None;
@@ -737,6 +738,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     state.queue_resume.give_back(row, position, true);
     if let Some(parked) = state.lanes.parked_mut() {
         *parked = before;
+        state.remote.parked_again(false);
     }
     true
 }
@@ -751,6 +753,7 @@ fn show_in_front(state: &mut PlayerState, away: PutAway) -> bool {
     state.playlist.stop_reading();
     state.playlist = before.queue;
     state.lanes.started(before.lane, None);
+    state.remote.nothing_private_is_open();
     state.queue_resume.give_back(row.clone(), position, false);
     if is_video(&row) {
         show_waiting_page(state, row, position);
