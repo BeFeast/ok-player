@@ -251,8 +251,10 @@ public sealed class JellyfinViewingTests : IDisposable
         for (var clock = Stopwatch.StartNew(); _server.Calls.Count == answered; await Task.Delay(5))
             Assert.True(clock.Elapsed < Limit, "The server was not asked for the shelf.");
         player.Observe(1900, Length, playing: true);
+        var closing = Stopwatch.StartNew();
         player.Shutdown(CloseLimit);
         Assert.False(shelf.IsCompleted, "The request did not hang.");
+        Assert.True(closing.Elapsed < CloseLimit, "Closing waited for the server.");
 
         _alive = new ManualResetEventSlim(initialState: true); // for new requests only
         Assert.Equal(1900, (await OpenAsync(await StartAsync())).Start);

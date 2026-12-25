@@ -140,6 +140,10 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial OwnedUtf8Handle okp_jellyfin_ahead(JellyfinHandle client, byte* requestJson);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial void okp_jellyfin_free(nint client);
 
     [LibraryImport(Library)]

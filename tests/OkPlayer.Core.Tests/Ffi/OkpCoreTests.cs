@@ -30,7 +30,7 @@ public sealed class OkpCoreTests : IDisposable
             var names = typeof(NativeMethods).GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
                 .Select(method => method.Name).Where(name => name.StartsWith("okp_")).ToList();
 
-            Assert.Equal(61, names.Count);
+            Assert.Equal(62, names.Count);
             Assert.All(names, name => Assert.True(NativeLibrary.TryGetExport(library, name, out _), name));
         }
         finally

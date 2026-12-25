@@ -834,6 +834,151 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.True(Observed[^1].Stopped);
     }
 
+    // ---- the place goes ahead of requests that wait for the server (#1661) ----
+
+    /// <summary>The core writes places at once.</summary>
+    private void PlacesGoAhead() =>
+        Core.OnAhead = request => request.GetProperty("action").GetString() == "observe" ? """{"saved":true}""" : null;
+
+    [Fact]
+    public async Task Closing_the_app_saves_the_place_although_another_request_hangs()
+    {
+        PlacesGoAhead();
+        await _app.SignInAsync();
+        using var stuck = new Stuck(Core, "recent", FakeJellyfin.Items());
+        var recent = Service.RecentAsync();
+        await stuck.Arrived;
+        Service.Watch(Film); // it has only just opened
+        Service.Observe(600, Length, playing: true);
+        Service.Observe(640, Length, playing: true);
+        var clock = Stopwatch.StartNew();
+        await Task.Run(() => Service.Shutdown(Soon * 2)).WaitAsync(Soon * 3);
+
+        Assert.True(clock.Elapsed < Soon, $"It waited for the server for {clock.Elapsed}.");
+        Assert.Equal(["observe", "observe"], Core.Passed.Where(action => action == "observe"));
+        Assert.Empty(Observed); // nothing was left for the request that waits
+        Assert.DoesNotContain("jellyfin: closed without waiting for the server", _app.Log);
+        stuck.Release();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recent);
+    }
+
+    [Fact]
+    public async Task Nothing_overtakes_a_place_that_is_being_written()
+    {
+        await WatchAsync(600);
+        using var arrived = new ManualResetEventSlim();
+        using var written = new ManualResetEventSlim();
+        Core.OnAhead = request =>
+        {
+            if (request.GetProperty("action").GetString() != "observe")
+                return null;
+            arrived.Set();
+            Assert.True(written.Wait(Soon)); // a slow disk
+            return """{"saved":true}""";
+        };
+        Service.StopWatching();
+        var recent = Service.RecentAsync();
+        var left = Service.SignOutAsync();
+        Assert.True(await Task.Run(() => arrived.Wait(Soon)));
+        await Task.Delay(100);
+        Assert.DoesNotContain("recent", Core.Actions);
+        Assert.DoesNotContain("logout", Core.Actions);
+        Assert.Equal("observe", Core.Passed[^1]);
+
+        written.Set();
+        await left;
+        await Service.Retiring;
+        Assert.Equal(["observe", "logout"], Core.Passed.TakeLast(2));
+        Assert.Equal("logout", Core.Actions[^1]);
+        Assert.DoesNotContain("recent", Core.Actions); // its account was left meanwhile
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recent);
+    }
+
+    [Fact]
+    public async Task A_request_that_the_core_gave_a_number_is_sent_with_it_and_that_answer_counts()
+    {
+        int number = 0;
+        Core.OnAhead = request => request.GetProperty("action").GetString() switch
+        {
+            "observe" => $$"""{"saved":true,"ask":{{Interlocked.Increment(ref number)}}}""",
+            "visibility" or "logout" => $$"""{"ask":{{Interlocked.Increment(ref number)}}}""",
+            _ => null,
+        };
+        Core["observe"] = _ => """{"saved":true,"reported":false}""";
+        await WatchAsync(600);
+        await Until(() => Service.Notice is not null);
+        Assert.Equal("The Jellyfin edition or progress changed. Your local position is saved.", Service.Notice);
+        await Service.SignOutAsync();
+        await Service.Retiring;
+
+        ulong[] sent = [.. Core.Requests().Where(r => r.TryGetProperty("ask", out _)).Select(r => r.GetProperty("ask").GetUInt64())];
+        Assert.Equal([1, 2, 3, 4], sent); // the policy, the place, the stop and the logout
+        Assert.All(Core.Requests("login"), request => Assert.False(request.TryGetProperty("ask", out _)));
+    }
+
+    [Fact]
+    public async Task A_place_that_is_not_wanted_any_more_is_neither_written_nor_sent()
+    {
+        await WatchAsync(600);
+        using var arrived = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        Core.OnAhead = request =>
+        {
+            if (request.GetProperty("action").GetString() == "recent")
+            {
+                arrived.Set();
+                Assert.True(goOn.Wait(Soon));
+            }
+            return null;
+        };
+        var recent = Service.RecentAsync();
+        Assert.True(await Task.Run(() => arrived.Wait(Soon)));
+        int passed = Core.Passed.Count(action => action == "observe");
+        Service.StopWatching();
+        _app.Private = true; // and nobody has told the service yet
+        goOn.Set();
+        await recent;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(Service.RecentAsync);
+
+        Assert.Equal(passed, Core.Passed.Count(action => action == "observe"));
+        Assert.Single(Observed);
+    }
+
+    /// <summary>The pool can be busy when the player closes, and then it gives out no thread for seconds.</summary>
+    [Fact]
+    public async Task Neither_the_place_nor_a_request_needs_a_thread_of_the_pool()
+    {
+        ConcurrentBag<bool> pool = [];
+        Core.OnAhead = _ =>
+        {
+            pool.Add(Thread.CurrentThread.IsThreadPoolThread);
+            return null;
+        };
+        Core["observe"] = _ =>
+        {
+            pool.Add(Thread.CurrentThread.IsThreadPoolThread);
+            return """{"saved":true}""";
+        };
+        await WatchAsync(600);
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
+        Assert.True(pool.Count >= 4);
+        Assert.DoesNotContain(true, pool);
+    }
+
+    [Fact]
+    public async Task A_place_that_cannot_be_written_ahead_is_told_and_does_not_end_the_queue()
+    {
+        await WatchAsync(600);
+        Core.OnAhead = request => request.GetProperty("action").GetString() == "observe"
+            ? throw new InvalidOperationException() : null;
+        Service.StopWatching();
+        Assert.True(Service.Saved(Soon));
+        await Until(() => Service.Notice is not null);
+        Assert.Equal("Could not save your place in this film.", Service.Notice);
+        Assert.NotEmpty(await Service.RecentAsync());
+    }
+
     // ---- 5. only the end is the end ----
 
     [Fact]
