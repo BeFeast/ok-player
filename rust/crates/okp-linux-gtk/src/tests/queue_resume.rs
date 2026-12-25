@@ -2467,3 +2467,120 @@ fn what_a_private_session_chose_opens_after_it_without_costing_the_waiting_queue
         folder.comes_back(&public);
     }
 }
+
+#[test]
+fn a_folder_that_a_private_session_chose_and_the_viewer_gave_up_leaves_no_mark_behind() {
+    type Instead = fn(&Run, &Folder, &Path);
+    let choose = |run: &Run, path: &Path| {
+        assert!(open_selected_local_paths(
+            &run.state,
+            vec![path.to_path_buf()],
+            ""
+        ));
+    };
+    let ways: [(&str, Instead); 5] = [
+        ("Open File", |run, folder, _| {
+            assert!(open_selected_local_paths(
+                &run.state,
+                vec![folder.files[4].clone()],
+                ""
+            ));
+        }),
+        ("several files", |run, folder, _| {
+            assert!(play_list(&run.state, vec![folder.item(3), folder.item(4)]));
+        }),
+        ("a card of the history", |run, folder, _| {
+            load_media_path(&run.state, folder.files[3].clone());
+            settle_playlist(&run.state);
+        }),
+        ("the same folder again", |run, _, films| {
+            assert!(open_selected_local_paths(
+                &run.state,
+                vec![films.to_path_buf()],
+                ""
+            ));
+            run.until("it opens", |run| !run.state.borrow().playlist.is_opening());
+        }),
+        ("an empty folder, and a file after it", |run, folder, _| {
+            let empty = folder.root.path().join("empty");
+            fs::create_dir(&empty).unwrap();
+            run.private(true);
+            assert!(open_selected_local_paths(&run.state, vec![empty], ""));
+            run.private(false);
+            run.until("it was read", |run| {
+                !run.state.borrow().playlist.is_opening()
+            });
+            assert!(play_list(&run.state, vec![folder.item(3), folder.item(4)]));
+        }),
+    ];
+    for (how, instead) in ways {
+        let folder = Folder::new();
+        let films = folder.root.path().join("films");
+        fs::create_dir(&films).unwrap();
+        for name in ["1.wav", "2.wav"] {
+            tone(&films.join(name), 120);
+        }
+        let run = folder.start();
+        assert!(play_list(&run.state, vec![folder.item(0)]));
+        run.until_loaded();
+        run.private(true);
+        choose(&run, &films);
+        // Behind the folder, as it is still being read.
+        assert_eq!(
+            queue_playlist_items(&run.state, vec![folder.item(2)], QueueInsertMode::PlayNext),
+            QueueOutcome::Queued(1)
+        );
+        assert!(run.state.borrow().playlist.is_opening());
+        run.private(false);
+
+        instead(&run, &folder, &films);
+        run.until_loaded();
+        assert!(!run.state.borrow().playlist.is_private(), "{how}");
+        if how == "the same folder again" {
+            assert!(!run.items().contains(&folder.item(2)), "it was private");
+        }
+        run.is_public();
+        if run.items().len() > 1 {
+            assert!(navigate_playlist(&run.state, 1), "{how}");
+            run.until_loaded();
+            run.is_public();
+        }
+    }
+}
+
+#[test]
+fn the_desktop_is_told_nothing_of_a_private_queue_that_plays_on() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let shown = |run: &Run| {
+        let mut state = run.state.borrow_mut();
+        state.now_playing.details.artist = Some("Someone".to_owned());
+        mpris_snapshot_from_state(&state, Some(run_playback(&state)))
+    };
+    fn run_playback(state: &PlayerState) -> PlaybackState {
+        state.mpv.as_ref().unwrap().observed_playback_state()
+    }
+    run.private(true);
+    let rows = [0, 1, 2].map(|index| folder.item(index)).to_vec();
+    assert!(play_list(&run.state, rows.clone()));
+    run.until_loaded();
+    run.private(false);
+    for _ in 0..2 {
+        let desktop = shown(&run);
+        assert_eq!(desktop.title, "OK Player");
+        assert_eq!((desktop.uri.clone(), desktop.artist.clone()), (None, None));
+        assert!(desktop.tracklist.is_empty());
+        assert!(desktop.can_go_next && desktop.can_go_previous && desktop.duration_us.is_some());
+        crate::now_playing::refresh(&run.state, true, None, Some("/covers/private.jpg"));
+        assert_eq!(run.state.borrow().now_playing.details, Default::default());
+        assert!(navigate_playlist(&run.state, 1));
+        run.until_loaded();
+    }
+    // Opened anew, it has its name again.
+    assert!(play_list(&run.state, rows));
+    run.until_loaded();
+    let desktop = shown(&run);
+    assert_ne!(desktop.title, "OK Player");
+    assert_eq!(desktop.tracklist.len(), 3);
+    assert!(desktop.uri.is_some() && desktop.artist.is_some());
+}

@@ -3214,8 +3214,11 @@ impl LibrarySurface {
                         return;
                     }
                     okp_core::jellyfin::film_begins(stream);
-                    if late {
+                    if private {
+                        // Now, and not once it plays: the session may end while it loads.
                         okp_core::jellyfin::film_in_private(stream, pos, true);
+                    }
+                    if late {
                         crate::playlist_ops::chosen_in_private(&mut me.state.borrow_mut());
                     }
                     me.viewing
