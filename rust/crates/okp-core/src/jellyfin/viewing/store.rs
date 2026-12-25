@@ -61,6 +61,25 @@ pub(super) fn clearings_of(folder: &Path) -> u64 {
     folders().get(folder).copied().unwrap_or(0)
 }
 
+/// Take the consent back in the document of a profile that is not loaded. One that is not there
+/// has none.
+pub(super) fn withdraw_consent(file: &Path) -> Result<(), Failure> {
+    let _folders = folders();
+    if matches!(file.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    let identity = file
+        .file_stem()
+        .and_then(|name| name.to_str()?.strip_prefix(PREFIX))
+        .ok_or(Failure::HistoryStore)?;
+    let mut book = Profile::read(file, identity).ok_or(Failure::HistoryStore)?;
+    if !book.sync {
+        return Ok(());
+    }
+    book.sync = false;
+    write(file, &book)
+}
+
 /// Remove the places of every account in `directory`. With `consents` the answer whether a
 /// server may be told stays. Returns whether all of them went.
 pub(in crate::jellyfin) fn clear_all(directory: &Path, consents: bool) -> bool {

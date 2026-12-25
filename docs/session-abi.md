@@ -1356,7 +1356,14 @@ An `observe` has to ask while an earlier one of its film does, for a film the
 server has not answered for yet or whose content policy has changed, for an
 `okpverified://` copy, and behind a `visibility`, `connect`, `login`,
 `disconnect`, `logout`, `clearviewing` or `retainviewing` that is still on its
-way. Those always get a number. The numbers go up. When a request with a
+way. Those always get a number.
+
+`consent {enabled: false}` needs no server. It is on disk when the call
+returns, and that reply is final unless the account is already being left.
+`consent {enabled: true}` always asks, and does nothing when the viewer has
+taken the consent back since.
+
+The numbers go up. When a request with a
 number is over, all earlier numbers are over too, so a request that is dropped
 after its turn here needs no message. A shell that never calls
 `okp_jellyfin_ahead` sends every request as it is.

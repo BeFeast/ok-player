@@ -296,6 +296,14 @@ impl Action {
                 | Self::RetainViewing { .. }
         )
     }
+
+    /// Of these, what decides whose the places are.
+    fn changes_the_account(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect { .. } | Self::Login { .. } | Self::Disconnect | Self::Logout
+        )
+    }
 }
 
 /// How a shell is told of a failure. Never the server's own words.
@@ -814,7 +822,9 @@ impl Jellyfin {
                         result["queued"] = self.queue.remove(&id);
                         return Ok(result);
                     }
-                    Action::Consent { enabled } => return self.viewing.configure_sync(enabled),
+                    Action::Consent { enabled } => {
+                        return self.viewing.configure_sync(enabled, ask);
+                    }
                     Action::Observe(sample) => {
                         // A shell cannot tell a song from a film that was unavailable before.
                         if direct::saved::is_music(sample.stream()) {
