@@ -3,6 +3,9 @@ use std::process::Output;
 use std::rc::Weak;
 
 const CHECKING: &str = "Checking…";
+const NO_ANSWER: &str = "No answer";
+const XDG_MIME_IS_SILENT: &str =
+    "xdg-mime does not answer, so whether it names OK Player for them is not known.";
 /// How long one answer of a desktop tool is waited for, on a thread of its own. The tools are
 /// scripts that ask other programs: some seconds on a busy machine, or never.
 const TOOL_LIMIT: Duration = Duration::from_secs(15);
@@ -48,7 +51,7 @@ impl IntegrationPage {
 
     fn show(&self, snapshot: &LinuxIntegrationSnapshot) {
         self.desktop.show(snapshot);
-        self.scheme.show(snapshot.uri_scheme);
+        self.scheme.show(snapshot);
         let (value, detail) = &self.tools;
         let silent = snapshot.xdg_mime_is_silent();
         let good = snapshot.xdg_mime_available && snapshot.update_desktop_database_available;
@@ -237,16 +240,34 @@ pub(crate) fn settings_integration_section(
             Rc::clone(&copy_page),
             Rc::clone(&status_toast),
         );
+        // What the viewer copies until the answer is there is theirs.
+        let clipboard = button.clipboard();
+        let taken = Rc::new(Cell::new(false));
+        let watched = {
+            let taken = Rc::clone(&taken);
+            clipboard.connect_changed(move |_| taken.set(true))
+        };
         glib::spawn_future_local(async move {
-            let snapshot = gtk::gio::spawn_blocking(LinuxIntegrationSnapshot::capture).await;
-            button.set_sensitive(true);
-            if let (Ok(snapshot), Some(display)) = (snapshot, gdk::Display::default()) {
-                display
-                    .clipboard()
-                    .set_text(&linux_integration_diagnostics(&snapshot));
-                page.status.set_text("Integration diagnostics copied.");
-                toast.show("Diagnostics copied");
+            while MAKING_DEFAULT.get() {
+                page.status.set_text(STILL_MAKING_DEFAULT);
+                glib::timeout_future(Duration::from_millis(100)).await;
             }
+            let snapshot = gtk::gio::spawn_blocking(LinuxIntegrationSnapshot::capture).await;
+            clipboard.disconnect(watched);
+            button.set_sensitive(true);
+            let Ok(snapshot) = snapshot else {
+                return;
+            };
+            if taken.get() {
+                page.status.set_text(
+                    "Diagnostics not copied: something else was copied meanwhile. Choose Copy Diagnostics again.",
+                );
+                toast.show("Diagnostics not copied");
+                return;
+            }
+            clipboard.set_text(&linux_integration_diagnostics(&snapshot));
+            page.status.set_text("Integration diagnostics copied.");
+            toast.show("Diagnostics copied");
         });
     });
     actions.append(&copy);
@@ -328,7 +349,7 @@ impl DesktopIntegrationRows {
                 ));
             }
         } else if snapshot.xdg_mime_is_silent() {
-            set_integration_state_pill(defaults, "No answer", IntegrationStatus::Warning);
+            set_integration_state_pill(defaults, NO_ANSWER, IntegrationStatus::Warning);
             detail.set_text("xdg-mime does not answer, so default handlers cannot be checked.");
         } else {
             set_integration_state_pill(defaults, "Unavailable", IntegrationStatus::Warning);
@@ -389,7 +410,7 @@ pub(crate) fn linux_integration_tools_value(snapshot: &LinuxIntegrationSnapshot)
         snapshot.xdg_mime_available,
         snapshot.update_desktop_database_available,
     ) {
-        (true, _) if snapshot.xdg_mime_is_silent() => "No answer",
+        (true, _) if snapshot.xdg_mime_is_silent() => NO_ANSWER,
         (true, true) => "Available",
         (true, false) | (false, true) => "Partial",
         (false, false) => "Missing",
@@ -582,6 +603,22 @@ impl XdgMime {
     }
 }
 
+/// The process groups of the tools that run now.
+static RUNNING_TOOLS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+fn running_tools() -> std::sync::MutexGuard<'static, Vec<libc::pid_t>> {
+    RUNNING_TOOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The player ends: nobody would end a tool that is silent after it.
+pub(crate) fn end_tools() {
+    for group in running_tools().drain(..) {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
 /// Run `command` and take what it prints, or end it with everything it started when it has not
 /// ended after `limit`.
 fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<Output>> {
@@ -593,7 +630,22 @@ fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Opti
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // The player may also end without a word. The kernel ends the tool with this thread, which
+    // waits for it here; what the tool has started is left to [`end_tools`].
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() == 1 {
+                libc::raise(libc::SIGKILL);
+            }
+            Ok(())
+        });
+    }
     let mut child = okp_core::process_spawn::spawn(command)?;
+    let group = libc::pid_t::try_from(child.id()).map_err(std::io::Error::other)?;
+    running_tools().push(group);
     let mut pipe = child.stdout.take().expect("the output is piped");
     let (send, printed) = mpsc::channel();
     thread::spawn(move || {
@@ -601,27 +653,35 @@ fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Opti
         let _ = pipe.read_to_end(&mut stdout);
         let _ = send.send(stdout);
     });
-    if let Ok(stdout) = printed.recv_timeout(limit) {
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(Some(Output {
-                    status,
-                    stdout,
-                    stderr: Vec::new(),
-                }));
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
+    // Its number belongs to the group until it is waited for: under the lock of the list, so
+    // that no other group is ended for it.
+    let mut ended = || -> std::io::Result<Option<ExitStatus>> {
+        let mut running = running_tools();
+        let status = child.try_wait()?;
+        if status.is_some() {
+            running.retain(|running| *running != group);
         }
+        Ok(status)
+    };
+    let mut silent = false;
+    let stdout = printed.recv_timeout(limit).unwrap_or_else(|_| {
+        silent = true;
+        Vec::new()
+    });
+    loop {
+        if silent || Instant::now() >= deadline {
+            silent = true;
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        if let Some(status) = ended()? {
+            return Ok((!silent).then_some(Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            }));
+        }
+        thread::sleep(Duration::from_millis(2));
     }
-    // Not waited for yet, so the number still names this group.
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    }
-    child.wait()?;
-    Ok(None)
 }
 
 /// The `ok-player://` contract version this shell executes (epic #845).
@@ -768,8 +828,23 @@ impl UriSchemeRow {
         self.detail.set_text("");
     }
 
-    fn show(&self, state: UriSchemeState) {
-        let (value, detail, status) = state.row_content();
+    fn show(&self, snapshot: &LinuxIntegrationSnapshot) {
+        let state = snapshot.uri_scheme;
+        let (value, detail, status) =
+            if state.advertised && state.default.is_none() && snapshot.xdg_mime_is_silent() {
+                let links = if state.handling {
+                    "advertised"
+                } else {
+                    "off for GIO"
+                };
+                (
+                    NO_ANSWER,
+                    format!("{LINUX_RESERVED_URI_SCHEME} links are {links}. {XDG_MIME_IS_SILENT}"),
+                    IntegrationStatus::Warning,
+                )
+            } else {
+                state.row_content()
+            };
         set_integration_state_pill(&self.value, value, status);
         self.detail.set_text(&detail);
     }
@@ -846,11 +921,8 @@ fn uri_links_toggle_row(
                 status.set_text(CHECKING);
                 page.scheme.show_checking();
                 page.read(move |page, snapshot| {
-                    page.status.set_text(&link_toggle_status(
-                        enabled,
-                        outcome.change,
-                        snapshot.uri_scheme,
-                    ));
+                    page.status
+                        .set_text(&link_toggle_answer(enabled, outcome.change, snapshot));
                 });
             }
             Err(error) => {
@@ -973,6 +1045,20 @@ pub(crate) fn apply_link_toggle(
         change,
         settings_saved: save_integration_settings(settings),
     })
+}
+
+/// [`link_toggle_status`], or that the links are off as far as anybody can tell.
+fn link_toggle_answer(
+    enabled: bool,
+    change: UriSchemeHandlingChange,
+    snapshot: &LinuxIntegrationSnapshot,
+) -> String {
+    if !enabled && snapshot.uri_scheme.default.is_none() && snapshot.xdg_mime_is_silent() {
+        return format!(
+            "{LINUX_RESERVED_URI_SCHEME} links turned off for GIO. {XDG_MIME_IS_SILENT}"
+        );
+    }
+    link_toggle_status(enabled, change, snapshot.uri_scheme)
 }
 
 /// The status line after the link switch changed, from the change and a fresh reading.
@@ -1370,14 +1456,23 @@ pub(crate) fn linux_integration_diagnostics(snapshot: &LinuxIntegrationSnapshot)
     let defaults = snapshot
         .default_key_mimes
         .map(|count| format!("{count}/{}", LINUX_KEY_MEDIA_MIME_TYPES.len()))
-        .unwrap_or_else(|| "unavailable".to_owned());
-    let uri_scheme = snapshot.uri_scheme.diagnostics();
+        .unwrap_or_else(|| {
+            let silent = snapshot.xdg_mime_is_silent();
+            if silent { "no answer" } else { "unavailable" }.to_owned()
+        });
+    let mut uri_scheme = snapshot.uri_scheme.diagnostics();
+    if snapshot.uri_scheme.default.is_none()
+        && snapshot.xdg_mime_is_silent()
+        && let Some((handling, _)) = uri_scheme.split_once("; ")
+    {
+        uri_scheme = format!("{handling}; no answer");
+    }
     format!(
         "OK Player Linux Integration\nVersion: {APP_BUILD_VERSION}\nBuild: {APP_BUILD_SHA}\nDesktop ID: {LINUX_DESKTOP_ID}\nDesktop entry: {desktop_entry}\nRegistered key MIME types: {}/{}\nDefault key MIME types: {defaults}\nURI scheme ({LINUX_RESERVED_URI_SCHEME}): {uri_scheme}\nxdg-mime: {}\nupdate-desktop-database: {}\n",
         snapshot.registered_key_mimes,
         LINUX_KEY_MEDIA_MIME_TYPES.len(),
         if snapshot.xdg_mime_is_silent() {
-            "does not answer"
+            "no answer"
         } else if snapshot.xdg_mime_available {
             "available"
         } else {
@@ -1442,6 +1537,78 @@ mod tests {
             assert!(Instant::now() < deadline, "a program was left behind");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// What the page and Copy Diagnostics say without an answer claims nothing.
+    #[test]
+    fn a_silent_xdg_mime_is_nowhere_taken_for_an_answer() {
+        let snapshot = |handling| LinuxIntegrationSnapshot {
+            desktop_entry_path: None,
+            registered_key_mimes: 0,
+            default_key_mimes: None,
+            uri_scheme: UriSchemeState {
+                advertised: true,
+                handling,
+                default: None,
+            },
+            xdg_mime_available: true,
+            update_desktop_database_available: true,
+        };
+        for handling in [true, false] {
+            let snapshot = snapshot(handling);
+            assert_eq!(linux_integration_tools_value(&snapshot), NO_ANSWER);
+            let report = linux_integration_diagnostics(&snapshot);
+            assert_eq!(report.matches("no answer").count(), 3, "{report}");
+            for claim in ["unavailable", "missing", "unknown"] {
+                let lines = report
+                    .lines()
+                    .filter(|line| !line.starts_with("Desktop entry"));
+                assert!(
+                    !lines.into_iter().any(|line| line.contains(claim)),
+                    "{report}"
+                );
+            }
+        }
+        let change = UriSchemeHandlingChange {
+            restore_default_on_enable: false,
+            restored_default: false,
+        };
+        let said = link_toggle_answer(false, change, &snapshot(false));
+        assert!(
+            said.contains("does not answer") && !said.contains("removed"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_tool_that_is_silent_ends_with_the_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = waiting_xdg_mime(dir.path());
+        let asks = thread::spawn(move || XdgMime::find_at(program).query_default("video/mp4"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ours = || {
+            let asked = asked(dir.path());
+            let first = asked.first()?.split(' ').next()?.parse().ok()?;
+            let running = running_tools();
+            running
+                .iter()
+                .position(|group| *group == first)
+                .map(|_| first)
+        };
+        let group: libc::pid_t = loop {
+            if let Some(group) = ours() {
+                break group;
+            }
+            assert!(Instant::now() < deadline, "it never started");
+            thread::sleep(Duration::from_millis(5));
+        };
+        end_tools();
+        assert_eq!(asks.join().unwrap(), None);
+        while unsafe { libc::kill(-group, 0) } == 0 {
+            assert!(Instant::now() < deadline, "a program was left behind");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!dir.path().join("gave-up").exists(), "it ended by itself");
     }
 
     #[test]
@@ -1574,6 +1741,19 @@ mod tests {
             let (window, section) = open();
             assert!(says(&section, STILL_MAKING_DEFAULT));
             assert!(!ended.is_finished());
+
+            // Copy Diagnostics waits for it too, and leaves alone what is copied meanwhile.
+            let copy = |section: &gtk::Box| {
+                descendants_with_class(section.upcast_ref(), "okp-settings-button")
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|button| button.label().as_deref() == Some("Copy Diagnostics"))
+                    .unwrap()
+            };
+            copy(&section).emit_clicked();
+            section.clipboard().set_text("of the viewer");
+            settle_main_loop(20);
+            assert!(!copy(&section).is_sensitive());
             fs::rename(&held, &go).unwrap();
             until("the outcome is shown", || {
                 says(&section, "OK Player set as default")
@@ -1582,6 +1762,23 @@ mod tests {
             until("the new page has its answers", || {
                 pills(&section).contains(&all)
             });
+            until("the copy has ended", || copy(&section).is_sensitive());
+            let copied = || {
+                let text = Rc::new(RefCell::new(None));
+                let read = Rc::clone(&text);
+                section
+                    .clipboard()
+                    .read_text_async(gtk::gio::Cancellable::NONE, move |answer| {
+                        *read.borrow_mut() = answer.ok().flatten();
+                    });
+                until("the clipboard is read", || text.borrow().is_some());
+                text.take().unwrap().to_string()
+            };
+            assert_eq!(copied(), "of the viewer");
+            assert!(says(&section, "Diagnostics not copied"));
+            copy(&section).emit_clicked();
+            until("it is copied", || copy(&section).is_sensitive());
+            assert!(copied().starts_with("OK Player Linux Integration"));
             window.destroy();
         });
     }

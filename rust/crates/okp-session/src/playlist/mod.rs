@@ -1370,6 +1370,16 @@ impl SessionPlaylist {
         self.advance_due = false;
     }
 
+    /// [`Self::stop_reading`] when the viewer has not asked for anything since: what they have
+    /// opened meanwhile is read to its end and plays.
+    pub fn media_left(&mut self) {
+        if self.is_opening() {
+            self.advance_due = false;
+        } else {
+            self.stop_reading();
+        }
+    }
+
     /// Record how the session's open of `open` went.
     pub(crate) fn opened_with(&mut self, open: PlannedOpen, result: &DispatchResult) {
         if let Some(outcome) = Self::outcome_of(result) {

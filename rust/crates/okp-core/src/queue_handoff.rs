@@ -44,6 +44,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -156,6 +157,17 @@ pub struct ShellQueueResume {
     /// Films the viewer opened from the library. They play on when a new policy withdraws
     /// what they were opened with.
     films: HashMap<String, JellyfinRef>,
+    /// What [`Self::quit`] keeps, until the process ends.
+    saved: Option<Saved>,
+}
+
+/// The queue that is written, or was, for the next start.
+#[derive(Debug)]
+struct Saved {
+    /// Nothing when it is the one of the last start, which nobody has seen.
+    list: Option<Playlist>,
+    /// It must not come back. Held while the document is published.
+    taken_back: Arc<Mutex<bool>>,
 }
 
 impl ShellQueueResume {
@@ -580,6 +592,11 @@ impl ShellQueueResume {
             }
             return None;
         }
+        let taken_back = Arc::<Mutex<bool>>::default();
+        self.saved = Some(Saved {
+            list: front.playlist.filter(|_| queue.is_some()).cloned(),
+            taken_back: Arc::clone(&taken_back),
+        });
         thread::Builder::new()
             .name("queue-quit".into())
             .spawn(move || {
@@ -588,11 +605,29 @@ impl ShellQueueResume {
                 else {
                     return;
                 };
-                if let Err(error) = save(&profile, &queue, deadline) {
+                if let Err(error) = save(&profile, &queue, deadline, &taken_back) {
                     eprintln!("Could not keep the queue: {}", error.kind());
                 }
             })
             .ok()
+    }
+
+    /// `source` left History after [`Self::quit`]: as before it, a queue that holds it does not
+    /// come back.
+    pub fn forget_saved(&mut self, source: &PlaylistItem) {
+        let holds = |saved: &mut Saved| {
+            let list = saved.list.as_ref();
+            list.is_none_or(|list| queue_resume::contains_source(list, source))
+        };
+        let Some(saved) = self.saved.take_if(holds) else {
+            return;
+        };
+        let mut taken_back = lock(&saved.taken_back);
+        *taken_back = true;
+        if let Some(profile) = &self.profile {
+            drop_all(queue_resume::clear(profile));
+            drop_waiting(profile);
+        }
     }
 
     /// The title that waited is not the current row any more: the viewer chose another one.
@@ -672,10 +707,23 @@ fn drop_waiting(profile: &Path) {
     }
 }
 
+fn lock(taken_back: &Mutex<bool>) -> MutexGuard<'_, bool> {
+    taken_back.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// One quit leaves one document.
-fn save(profile: &Path, queue: &ResumeQueue, deadline: Instant) -> std::io::Result<()> {
+fn save(
+    profile: &Path,
+    queue: &ResumeQueue,
+    deadline: Instant,
+    taken_back: &Mutex<bool>,
+) -> std::io::Result<()> {
     let slot = queue.slot();
     let prepared = queue_resume::prepare_in(profile, slot, queue)?;
+    let taken_back = lock(taken_back);
+    if *taken_back {
+        return Ok(());
+    }
     if Instant::now() >= deadline {
         return Err(std::io::ErrorKind::TimedOut.into());
     }
@@ -795,6 +843,40 @@ mod tests {
         quit(&mut side, &playing);
         let (list, position) = start(dir.path()).1.unwrap();
         assert_eq!((position, list.current_index()), (5.0, Some(1)));
+    }
+
+    #[test]
+    fn what_leaves_history_after_the_quit_does_not_come_back() {
+        let film = |name: &str| PlaylistItem::Local(std::env::temp_dir().join(name));
+        let (one, two) = (film("one.mkv"), film("two.mkv"));
+        let list = Playlist::from_items(vec![one.clone(), two.clone()], Some(&one), false);
+        for (gone, comes_back) in [(&one, false), (&two, false), (&film("other.mkv"), true)] {
+            // The document is published before the file leaves, or would be after it.
+            for early in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut side = ShellQueueResume::default();
+                side.launch(Some(dir.path()), false, false, true);
+                side.player_ready();
+                let front = FrontQueue {
+                    playlist: Some(&list),
+                    lane: MediaLane::Video,
+                    source: Some(&one),
+                    position: Some(30.0),
+                    private_session: false,
+                    resume_enabled: true,
+                };
+                let writer = side.quit(&front, WAIT).unwrap();
+                if early {
+                    side.forget_saved(gone);
+                    writer.join().unwrap();
+                } else {
+                    writer.join().unwrap();
+                    side.forget_saved(gone);
+                }
+                let saved = queue_resume::take(dir.path()).unwrap();
+                assert_eq!(saved.is_some(), comes_back, "{gone:?} {early}");
+            }
+        }
     }
 
     #[test]

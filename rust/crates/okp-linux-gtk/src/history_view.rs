@@ -976,10 +976,8 @@ fn home_continuation_card(
         let open_toast = Rc::clone(&status_toast);
         let open_source = source.clone();
         button.connect_clicked(move |_| {
-            if load_history_source(&open_state, open_source.clone()) {
+            if open_listed(&open_state, &open_toast, &open_source) {
                 open_surface.close_browse();
-            } else {
-                open_toast.show(MISSING_HISTORY_FILE_NOTICE);
             }
         });
     }
@@ -1178,9 +1176,7 @@ pub(crate) fn recent_card(
 
     let source = item.source();
     button.connect_clicked(move |_| {
-        if !load_history_source(&state, source.clone()) {
-            status_toast.show(MISSING_HISTORY_FILE_NOTICE);
-        }
+        open_listed(&state, &status_toast, &source);
     });
     button
 }
@@ -2312,8 +2308,7 @@ fn history_row(
     let play_toast = Rc::clone(&status_toast);
     let play_surface = surface.clone();
     button.connect_clicked(move |_| {
-        if !load_history_source(&play_state, source.clone()) {
-            play_toast.show(MISSING_HISTORY_FILE_NOTICE);
+        if !open_listed(&play_state, &play_toast, &source) {
             return;
         }
         play_surface.close_browse();

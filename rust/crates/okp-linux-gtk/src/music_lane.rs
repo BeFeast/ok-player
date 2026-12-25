@@ -53,6 +53,7 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
 
 /// Take the rows that `gone` names out of the parked queue, and the queue with its last one.
 pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
+    let resumes = state.settings.resume_enabled() && !state.private_session;
     if let Some(parked) = state.lanes.parked_mut()
         && parked.queue.remove_unavailable_matching(gone)
         && parked.queue.list().current().is_none()
@@ -60,7 +61,9 @@ pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistI
         if parked.queue.select_first_remaining() {
             let first = parked.queue.list().current().expect("selected item");
             parked.title = display_title(&first.display_name());
-            parked.position = 0.0;
+            // It opens where History has it, as from Up Next.
+            let place = state.history.resume_position_for_source(first);
+            parked.position = place.filter(|_| resumes).unwrap_or(0.0);
             // Another row than the one that was set aside. In a private queue it has not been
             // open in public.
             if parked.queue.is_private() {

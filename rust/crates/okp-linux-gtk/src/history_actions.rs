@@ -180,6 +180,26 @@ pub(crate) fn open_move_to_trash_dialog(
 pub(crate) const MOVING_TO_TRASH: &str = "Moving to Trash…";
 const ALREADY_MOVING_TO_TRASH: &str = "Already moving to Trash";
 
+/// Open `source` from a list, or say why not. The disk is not asked for a file that is on its way
+/// to the Trash: it may be the one that does not answer.
+pub(crate) fn open_listed(
+    state: &Rc<RefCell<PlayerState>>,
+    status_toast: &StatusToast,
+    source: &PlaylistItem,
+) -> bool {
+    if let PlaylistItem::Local(path) = source
+        && state.borrow().trashing.contains_key(path)
+    {
+        status_toast.show(ALREADY_MOVING_TO_TRASH);
+        return false;
+    }
+    let opened = load_history_source(state, source.clone());
+    if !opened {
+        status_toast.show(MISSING_HISTORY_FILE_NOTICE);
+    }
+    opened
+}
+
 /// Move `source` to the Trash and drop its poster and its place in a saved queue. `look` names
 /// the posters while the file is still there. The file may be on a volume that does not answer,
 /// so a thread asks and moves, and the window does not wait. Until the answer the file stays
@@ -338,7 +358,7 @@ pub(crate) fn reconcile_player_after_trash(
             .borrow_mut()
             .playlist
             .remove_unavailable_source(source);
-        retire_loaded_media(state);
+        crate::playlist_ops::retire_trashed_media(state);
         return;
     }
 
@@ -1041,6 +1061,15 @@ mod tests {
                 refresh();
                 assert!(shows(MOVING_TO_TRASH) && !shows("Missing"));
 
+                // Its row opens nothing, and does not ask the disk whether it is there.
+                rows()[0]
+                    .downcast_ref::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+                assert_eq!(toast.label.text(), ALREADY_MOVING_TO_TRASH);
+                assert!(state.borrow().current_file.is_none());
+                toast.show("");
+
                 // Asked for once more: there is no second question.
                 let question = || {
                     gtk::Window::list_toplevels()
@@ -1081,29 +1110,112 @@ mod tests {
     }
 
     #[test]
+    fn a_film_that_reaches_the_trash_as_the_player_closes_is_not_in_the_next_start() {
+        for (moved, comes_back) in [(Ok(()), false), (Err("refused".to_owned()), true)] {
+            let root = tempfile::tempdir().unwrap();
+            let film = PlaylistItem::Local(root.path().join("film.mkv"));
+            let plays = PlaylistItem::Local(root.path().join("plays.mkv"));
+            let state = player_with(root.path(), &film);
+            {
+                let mut state = state.borrow_mut();
+                state
+                    .queue_resume
+                    .launch(Some(root.path()), false, false, true);
+                state.queue_resume.player_ready();
+                state.playlist =
+                    test_playlist(vec![plays.clone(), film.clone()], Some(&plays), false);
+                state.queue_resume.wait(plays, 30.0);
+            }
+            let context = glib::MainContext::new();
+            let (trash, answer, asked) = slow_trash();
+            let result = begin(&context, &state, &film, trash);
+            until(&context, "the trash is asked", || {
+                asked.load(Ordering::SeqCst) == 1
+            });
+            let grace = Duration::from_secs(20);
+            let writer = crate::queue_resume::save_queue_for_next_start(&state, grace);
+            writer.expect("the queue is saved").join().unwrap();
+            answer.send(moved).unwrap();
+            until(&context, "the answer", || result.borrow().is_some());
+            let saved = okp_core::queue_resume::take(root.path()).unwrap();
+            assert_eq!(saved.is_some(), comes_back);
+        }
+    }
+
+    #[test]
+    fn a_folder_opened_while_the_film_moves_plays_after_it() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("a.mkv");
+        fs::write(&first, b"fixture").unwrap();
+        fs::write(folder.join("b.mkv"), b"fixture").unwrap();
+        let path = root.path().join("film.mkv");
+        let film = PlaylistItem::Local(path.clone());
+        let state = player_with(root.path(), &film);
+        {
+            let mut state = state.borrow_mut();
+            state.current_file = Some(path);
+            state.playlist = test_playlist(vec![film.clone()], Some(&film), false);
+            let opening = state
+                .playlist
+                .open(&[PlaylistItem::Local(folder)], Vec::new());
+            assert!(matches!(opening, okp_session::playlist::Opening::Reading));
+        }
+        reconcile_player_after_trash(&state, &film, true);
+        assert!(current_history_source(&state.borrow()).is_none());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let plays = loop {
+            assert!(Instant::now() < deadline, "the folder never opened");
+            let mut steps = state.borrow_mut().playlist.poll(None).into_iter();
+            if let Some(step) = steps.next() {
+                break step;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        let okp_session::playlist::Background::Open(open) = plays else {
+            panic!("the folder was not opened");
+        };
+        assert_eq!(open.item(), &PlaylistItem::Local(first));
+    }
+
+    #[test]
     fn a_film_set_aside_behind_a_song_leaves_with_its_file() {
         let film = PlaylistItem::Local(PathBuf::from("/media/film.mkv"));
         let next = PlaylistItem::Local(PathBuf::from("/media/next.mkv"));
-        let state = Rc::new(RefCell::new(PlayerState::default()));
-        let queue = test_playlist(vec![film.clone(), next.clone()], Some(&film), false);
         use okp_core::media_lanes::{MediaLane, ParkedLane};
-        state.borrow_mut().lanes.started(
-            MediaLane::Music,
-            Some(ParkedLane {
-                lane: MediaLane::Video,
-                queue,
-                position: 30.0,
-                arrived: true,
-                private: false,
-                paused: false,
-                title: "film".to_owned(),
-            }),
-        );
-        reconcile_player_after_trash(&state, &film, false);
-        let state = state.borrow();
-        let parked = state.lanes.parked().expect("the rest of the queue stays");
-        assert_eq!(parked.queue.list().items(), std::slice::from_ref(&next));
-        assert_eq!(parked.queue.list().current(), Some(&next));
+        for (private, place) in [(false, 2700.0), (true, 0.0)] {
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            state.borrow_mut().history.record_source_with_title(
+                &next,
+                2700.0,
+                5400.0,
+                false,
+                false,
+                okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+            );
+            state.borrow_mut().private_session = private;
+            let queue = test_playlist(vec![film.clone(), next.clone()], Some(&film), false);
+            state.borrow_mut().lanes.started(
+                MediaLane::Music,
+                Some(ParkedLane {
+                    lane: MediaLane::Video,
+                    queue,
+                    position: 30.0,
+                    arrived: true,
+                    private: false,
+                    paused: false,
+                    title: "film".to_owned(),
+                }),
+            );
+            reconcile_player_after_trash(&state, &film, false);
+            let state = state.borrow();
+            let parked = state.lanes.parked().expect("the rest of the queue stays");
+            assert_eq!(parked.queue.list().items(), std::slice::from_ref(&next));
+            assert_eq!(parked.queue.list().current(), Some(&next));
+            // Its own place, and not the one of the film that left.
+            assert_eq!(parked.position, place);
+        }
     }
 
     /// The task bar and the window list show the title, also after a private session.

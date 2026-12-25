@@ -1220,6 +1220,7 @@ pub(crate) fn save_queue_for_next_start(
 
 /// The viewer removed `source` from History: a queue that holds it is not kept.
 pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
+    state.queue_resume.forget_saved(source); // the player may be closing
     forget_queues(state, |queue| {
         queue.is_reading() || okp_core::queue_resume::contains_source(queue.list(), source)
     });

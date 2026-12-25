@@ -3127,7 +3127,8 @@ impl LinuxIntegrationSnapshot {
 
     /// `xdg-mime` is installed, and did not answer in time.
     fn xdg_mime_is_silent(&self) -> bool {
-        self.xdg_mime_available && self.default_key_mimes.is_none()
+        self.xdg_mime_available
+            && (self.default_key_mimes.is_none() || self.uri_scheme.default.is_none())
     }
 }
 
