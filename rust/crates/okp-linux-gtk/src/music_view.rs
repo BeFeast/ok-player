@@ -192,6 +192,8 @@ pub(crate) struct MusicSurface {
     remote_covers: RefCell<HashMap<String, gtk::Overlay>>,
     remote_tracks: RefCell<HashMap<String, Vec<RemoteMusicTrack>>>,
     remote_tracks_loading: RefCell<HashSet<String>>,
+    /// The open album whose songs the server did not tell.
+    remote_tracks_failed: RefCell<Option<String>>,
     tracks_rev: Cell<u64>,
     revision: Cell<u64>,
     scanning: Cell<bool>,
@@ -848,6 +850,7 @@ impl MusicSurface {
             remote_covers: RefCell::new(HashMap::new()),
             remote_tracks: RefCell::new(HashMap::new()),
             remote_tracks_loading: RefCell::new(HashSet::new()),
+            remote_tracks_failed: RefCell::new(None),
             tracks_rev: Cell::new(0),
             revision: Cell::new(0),
             scanning: Cell::new(false),
@@ -950,6 +953,7 @@ impl MusicSurface {
         if has_remote != had_remote {
             self.remote_tracks.borrow_mut().clear();
             self.remote_tracks_loading.borrow_mut().clear();
+            self.remote_tracks_failed.take();
             self.bar_thumb_key.borrow_mut().take();
             self.queue_key.borrow_mut().take();
         }
@@ -974,6 +978,48 @@ impl MusicSurface {
         } else {
             self.source_local_btn.emit_clicked();
         }
+    }
+
+    /// As if no album had been read yet.
+    #[cfg(test)]
+    pub(crate) fn forget_tracks(&self) {
+        self.remote_tracks.borrow_mut().clear();
+        self.remote_tracks_loading.borrow_mut().clear();
+    }
+
+    /// The songs of an album that is not open arrive, or do not.
+    #[cfg(test)]
+    pub(crate) fn another_album_is_answered(&self, read: bool) {
+        self.take_remote_tracks("another".to_owned(), read.then(Vec::new));
+    }
+
+    /// Every text of the open album.
+    #[cfg(test)]
+    pub(crate) fn detail_text(&self) -> Vec<String> {
+        Self::texts(self.detail_host.upcast_ref())
+    }
+
+    /// Every text of the Up Next drawer.
+    #[cfg(test)]
+    pub(crate) fn queue_text(&self) -> Vec<String> {
+        Self::texts(self.queue_list.upcast_ref())
+    }
+
+    #[cfg(test)]
+    fn texts(widget: &gtk::Widget) -> Vec<String> {
+        fn collect(widget: &gtk::Widget, texts: &mut Vec<String>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                texts.push(label.text().to_string());
+            }
+            let mut child = widget.first_child();
+            while let Some(next) = child {
+                collect(&next, texts);
+                child = next.next_sibling();
+            }
+        }
+        let mut texts = Vec::new();
+        collect(widget, &mut texts);
+        texts
     }
 
     #[cfg(test)]
@@ -1194,6 +1240,9 @@ impl MusicSurface {
     pub(crate) fn set_page_shown(&self, shown: bool) {
         if self.page_shown.replace(shown) != shown {
             self.update_bar(self.now_playing.borrow().as_ref());
+            if shown && self.remote_tracks_failed.take().is_some() {
+                self.tracks_rev.set(self.tracks_rev.get() + 1); // draws it, and so asks
+            }
         }
     }
 
@@ -1433,6 +1482,7 @@ impl MusicSurface {
         // Hide the entire bottom bar when nothing is playing/parked or on non-Music pages.
         let Some(now) = now else {
             self.bar.set_visible(false);
+            self.update_queue(); // an open drawer names nothing that is gone
             return;
         };
         self.bar.set_visible(self.page_shown.get());
@@ -1705,6 +1755,10 @@ impl MusicSurface {
     }
 
     fn ensure_remote_tracks(&self, album: &RemoteMusicAlbum) {
+        if self.remote_tracks_failed.borrow().as_ref() == Some(&album.id) {
+            return; // it is on screen with that, and every page drawn would ask again
+        }
+        self.remote_tracks_failed.take();
         if self.remote_tracks.borrow().contains_key(&album.id)
             || !self
                 .remote_tracks_loading
@@ -1722,9 +1776,7 @@ impl MusicSurface {
         let root_id = album.root_id.clone();
         lib.load_music_album_tracks(root_id, album_id.clone(), move |tracks| {
             me.remote_tracks_loading.borrow_mut().remove(&album_id);
-            me.remote_tracks.borrow_mut().insert(album_id, tracks);
-            me.tracks_rev.set(me.tracks_rev.get() + 1);
-            me.render();
+            me.take_remote_tracks(album_id, tracks);
         });
     }
 
@@ -2064,30 +2116,10 @@ impl MusicSurface {
         let Some(lib) = self.library.borrow().as_ref().and_then(|w| w.upgrade()) else {
             return;
         };
-        if let Some(tracks) = self.remote_tracks.borrow().get(&album.id).cloned() {
+        let known = self.remote_tracks.borrow().get(&album.id).cloned();
+        let (root_id, album_id) = (album.root_id.clone(), album.id.clone());
+        if let Some(tracks) = known {
             lib.play_remote_music_album(
-                album.root_id.clone(),
-                album.id.clone(),
-                tracks,
-                start_index,
-                shuffle,
-                enqueue_only,
-            );
-            return;
-        }
-        let lib_c = Rc::clone(&lib);
-        let root_id = album.root_id.clone();
-        let album_id = album.id.clone();
-        let me_opt = self.me();
-        lib.load_music_album_tracks(root_id.clone(), album_id.clone(), move |tracks| {
-            if let Some(me) = me_opt {
-                me.remote_tracks
-                    .borrow_mut()
-                    .insert(album_id.clone(), tracks.clone());
-                me.tracks_rev.set(me.tracks_rev.get() + 1);
-                me.render();
-            }
-            lib_c.play_remote_music_album(
                 root_id,
                 album_id,
                 tracks,
@@ -2095,7 +2127,44 @@ impl MusicSurface {
                 shuffle,
                 enqueue_only,
             );
-        });
+            return;
+        }
+        let (me, id) = (self.me(), album.id.clone());
+        lib.read_and_play_album(
+            root_id,
+            album_id,
+            start_index,
+            shuffle,
+            enqueue_only,
+            move |tracks| {
+                if let Some(me) = me {
+                    me.take_remote_tracks(id, tracks.cloned());
+                }
+            },
+        );
+    }
+
+    /// The songs of `album`, or none when the server did not tell them: that is not an album
+    /// without songs, and it is asked for again when the viewer looks at it anew.
+    fn take_remote_tracks(&self, album: String, tracks: Option<Vec<RemoteMusicTrack>>) {
+        match tracks {
+            Some(tracks) => {
+                let mut failed = self.remote_tracks_failed.borrow_mut();
+                if failed.as_ref() == Some(&album) {
+                    *failed = None;
+                }
+                self.remote_tracks.borrow_mut().insert(album, tracks);
+            }
+            None => {
+                // That of the open album stays: without it the page would ask by itself again.
+                let mut failed = self.remote_tracks_failed.borrow_mut();
+                if failed.is_none() {
+                    *failed = Some(album);
+                }
+            }
+        }
+        self.tracks_rev.set(self.tracks_rev.get() + 1);
+        self.render();
     }
 
     fn build_detail(
@@ -2453,9 +2522,15 @@ impl MusicSurface {
             }
             SelectedAlbum::Remote(remote) => {
                 let tracks_opt = self.remote_tracks.borrow().get(&remote.id).cloned();
+                let failed = self.remote_tracks_failed.borrow().as_ref() == Some(&remote.id);
                 match tracks_opt {
                     None => {
-                        let loading = label("Loading tracks…", "okp-music-empty-text");
+                        let text = if failed {
+                            "Jellyfin did not answer. Press Play to try again."
+                        } else {
+                            "Loading tracks…"
+                        };
+                        let loading = label(text, "okp-music-empty-text");
                         loading.set_margin_top(16);
                         loading.set_margin_start(12);
                         list_wrap.append(&loading);

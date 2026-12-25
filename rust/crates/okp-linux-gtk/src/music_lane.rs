@@ -245,6 +245,15 @@ pub(crate) fn parked_library_film(state: &PlayerState) -> Option<String> {
     }
 }
 
+/// The return pill does not name the film until it is back.
+pub(crate) fn unname_parked_film(state: &mut PlayerState) {
+    if parked_library_film(state).is_some()
+        && let Some(parked) = state.lanes.parked_mut()
+    {
+        parked.title = "Jellyfin title".to_owned();
+    }
+}
+
 /// Bring the parked film back under its `fresh` address, where it stopped.
 pub(crate) fn return_parked_film(
     state: &Rc<RefCell<PlayerState>>,

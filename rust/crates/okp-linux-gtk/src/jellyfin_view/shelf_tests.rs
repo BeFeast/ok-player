@@ -15,6 +15,7 @@ use std::time::Instant;
 const FILM: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
 const OTHER: &str = "51d0a6ed629f4ef78fbe19b4c451952c";
 const EPISODE: &str = "51d0a6ed629f4ef78fbe19b4c451952d";
+const MOVIES: &str = "00000000000000000000000000000901";
 const MUSIC: &str = "00000000000000000000000000000902";
 const ALBUM: &str = "00000000000000000000000000000903";
 const SONG: &str = "00000000000000000000000000000904";
@@ -73,6 +74,9 @@ struct Host {
     library: AtomicBool,
     /// So many more albums are in its library of music.
     more_albums: AtomicUsize,
+    /// More libraries, and what is in these folders.
+    more_views: Mutex<Vec<Value>>,
+    folders: Mutex<HashMap<String, Vec<Value>>>,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
@@ -99,6 +103,8 @@ impl Server {
             slow: AtomicBool::new(false),
             library: AtomicBool::new(false),
             more_albums: AtomicUsize::new(0),
+            more_views: Mutex::default(),
+            folders: Mutex::default(),
             music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -208,6 +214,22 @@ fn first_row(query: &str) -> usize {
 }
 
 fn reply(host: &Host, route: &str, query: &str) -> Value {
+    if route.ends_with("/Ancestors") {
+        return json!([{"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}]);
+    }
+    let more = host.more_views.lock().unwrap();
+    if route.ends_with("/UserViews") && !more.is_empty() {
+        return json!({"TotalRecordCount":more.len(),"Items":*more});
+    }
+    let folders = host.folders.lock().unwrap();
+    let inside = folders
+        .iter()
+        .find(|(id, _)| query.contains(&format!("parentId={id}")));
+    if let Some((_, rows)) = inside {
+        let start = first_row(query);
+        let page: Vec<_> = rows.iter().skip(start).take(36).collect();
+        return json!({"TotalRecordCount":rows.len(),"StartIndex":start,"Items":page});
+    }
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
     let rows: Vec<Value> = if route.ends_with("/Users/AuthenticateByName") {
@@ -230,7 +252,8 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         return json!({"TotalRecordCount":total,"StartIndex":start,"Items":rows});
     } else if query.contains(&format!("parentId={MUSIC}")) {
         vec![
-            json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true}),
+            json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true,
+                "ImageTags":{"Primary":"one"}}),
             json!({"Id":HIDDEN,"Name":"Another Album","Type":"MusicAlbum","IsFolder":true,
                 "Tags":["Adult"]}),
         ]
@@ -255,6 +278,8 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             sources.reverse();
         }
         return json!({"MediaSources":sources});
+    } else if query.contains(&format!("parentId={MOVIES}")) {
+        items
     } else if route.ends_with("/UserViews") && host.library.load(Ordering::SeqCst) {
         vec![
             json!({"Id":"00000000-0000-0000-0000-000000000901","Name":"Movies","Type":"CollectionFolder",
