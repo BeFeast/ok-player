@@ -1881,3 +1881,40 @@ fn an_album_chosen_in_a_private_session_is_not_named_to_the_phone_after_it() {
         }
     });
 }
+
+/// #1621: the next film of a queue that a private session has played.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_next_film_of_a_private_queue_keeps_no_place_after_the_session() {
+    on_gtk_thread(|| {
+        for private in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            let streams = Rc::new(RefCell::new(Vec::new()));
+            for id in [FILM, OTHER] {
+                let streams = Rc::clone(&streams);
+                let play = json!({"action":"play","id":id,"lookup":true,"edition":""});
+                player.library.send(play, move |_, reply| {
+                    let stream = reply["stream"].as_str().expect("an address").to_owned();
+                    streams.borrow_mut().push(PlaylistItem::Url(stream));
+                });
+            }
+            player.settle();
+            let films = streams.borrow().clone();
+            let start = crate::music_lane::start_lane;
+            assert!(start(&player.state, MediaLane::Video, films, 0, 0.0));
+            let first = player.stream();
+            player.is_on_screen(&first);
+            if private {
+                player.set_private(true);
+                player.set_private(false);
+            }
+            assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
+            let next = player.stream();
+            assert_ne!(next, first);
+            assert_eq!(okp_core::jellyfin::keeps_place(&next), !private);
+        }
+    });
+}
