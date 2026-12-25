@@ -1,3 +1,5 @@
+using OkPlayer.App.Services;
+
 namespace OkPlayer.Core;
 
 /// <summary>Where the media being opened is to start. It is held until that media is loaded and long enough to go
@@ -26,6 +28,15 @@ public sealed class ResumePlace
     /// and only a place the viewer has just found is kept.</param>
     public static bool StaysInHistory(double place, double position, bool found, bool resume) =>
         place > position && (found ? !resume : resume && !GoesToLate(place, position, found));
+
+    /// <summary>The viewer cleared History or removed an entry. If that was the one of what is open, its place is gone
+    /// too, and a film that is still loading starts at its beginning. A place somebody named stays.</summary>
+    /// <param name="open">What is open, or null.</param>
+    public void HistoryRemoved(HistoryService history, string? open)
+    {
+        if (open is not null && history.IsRemoved(open))
+            Remembered = null;
+    }
 
     /// <summary>The media goes away, and its place with it.</summary>
     public void Clear() => Exact = Remembered = null;
