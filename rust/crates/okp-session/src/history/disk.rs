@@ -11,8 +11,9 @@ use std::ffi::OsString;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 /// Called when there is something to take.
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -32,6 +33,14 @@ struct Shared<Q, T> {
     volumes: Box<dyn Fn() -> Volumes + Send + Sync>,
     waker: Mutex<Option<Waker>>,
     state: Mutex<State<Q, T>>,
+    /// Told when nothing is awaited any more.
+    settled: Condvar,
+}
+
+impl<Q, T> std::fmt::Debug for DiskQuestions<Q, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskQuestions").finish_non_exhaustive()
+    }
 }
 
 struct State<Q, T> {
@@ -78,13 +87,17 @@ impl<Q: Send + 'static, T: Send + 'static> DiskQuestions<Q, T> {
                     told: Vec::new(),
                     count: 0,
                 }),
+                settled: Condvar::new(),
             }),
         }
     }
 
     /// `waker` is called on one of the threads when there are answers to [`Self::take`].
     pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
-        *lock(&self.shared.waker) = Some(waker);
+        *lock(&self.shared.waker) = Some(Arc::clone(&waker));
+        if self.has_answers() {
+            waker(); // they came before anybody listened
+        }
     }
 
     /// Ask about each `(key, file, question)`. What has no file is asked together, as a volume
@@ -108,6 +121,14 @@ impl<Q: Send + 'static, T: Send + 'static> DiskQuestions<Q, T> {
 
     pub fn has_answers(&self) -> bool {
         !lock(&self.shared.state).told.is_empty()
+    }
+
+    /// Wait until everything is answered, but not longer than `limit`. True when it is.
+    pub fn settle(&self, limit: Duration) -> bool {
+        let state = lock(&self.shared.state);
+        let waits = |state: &mut State<Q, T>| !state.asked.is_empty();
+        let waited = self.shared.settled.wait_timeout_while(state, limit, waits);
+        !waited.unwrap_or_else(PoisonError::into_inner).1.timed_out()
     }
 
     /// Whether the answer about `key` is still to come.
@@ -210,6 +231,9 @@ impl<Q: Send + 'static, T: Send + 'static> Shared<Q, T> {
             }
             if let Some((file, about)) = after {
                 self.begin(&mut state, &volumes, key, file, about);
+            }
+            if state.asked.is_empty() {
+                self.settled.notify_all();
             }
             drop(state);
             if first && answered {
@@ -380,7 +404,6 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -491,6 +514,17 @@ mod tests {
             told,
             [("/nas/film".to_owned(), 2), ("/nas/next".to_owned(), 1)]
         );
+    }
+
+    #[test]
+    fn a_wait_for_all_ends_with_the_last_answer_or_at_its_limit() {
+        let disk = disk();
+        assert!(disk.questions.settle(Duration::ZERO), "nothing is asked");
+        disk.ask(&["/a", "/nas/film"]);
+        assert!(!disk.questions.settle(Duration::from_millis(20)));
+        disk.nas.send(()).unwrap();
+        assert!(disk.questions.settle(PATIENCE));
+        assert_eq!(disk.questions.take().len(), 2);
     }
 
     #[test]
