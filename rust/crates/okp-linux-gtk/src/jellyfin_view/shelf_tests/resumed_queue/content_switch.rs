@@ -956,3 +956,59 @@ fn a_late_page_with_hidden_films_does_not_fill_the_folder() {
         assert!(!library.status.is_visible(), "{}", library.status.text());
     });
 }
+
+/// The film is asked for once more under the new policy, and the viewer opens a file meanwhile.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_is_asked_for_again_does_not_replace_a_later_choice() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = shown_all(&server, folder.path());
+        let policies = || {
+            let lines = server.host.lines.lock().unwrap();
+            lines
+                .iter()
+                .filter(|line| line.contains("/UserViews"))
+                .count()
+        };
+        let before = policies();
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        player.library.set_show_adult(false);
+        // Its first answer is taken before the policy is sent.
+        player.until("the policy is asked for", || policies() > before);
+        let file = player.open_local("later.mkv");
+        player.settle();
+        assert!(
+            player.shows_nothing(),
+            "{:?}",
+            player.state.borrow().current_url
+        );
+        let open = crate::current_history_source(&player.state.borrow());
+        assert_eq!(open, Some(PlaylistItem::Local(file)));
+    });
+}
+
+/// The private session begins while the songs of the album are read.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_that_begins_in_a_private_session_is_one_of_it() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let (root, id) = (MUSIC.to_owned(), ALBUM.to_owned());
+        player
+            .library
+            .read_and_play_album(root, id, 0, false, false, |_| {});
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), true);
+        player.settle();
+        player.is_on_screen(&player.stream());
+        player.set_private(false);
+        let state = player.state.borrow();
+        let song = crate::current_history_source(&state).expect("a song plays");
+        assert!(state.history.is_source_suppressed(&song), "after Previous");
+        assert!(crate::playlist_ops::names_nothing(&state));
+    });
+}

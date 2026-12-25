@@ -2320,12 +2320,12 @@ impl LibrarySurface {
                 .map(str::to_owned)
         };
         let Some(root_id) = root_id else { return };
-        let turn = self.policy_turn.get();
+        let hidings = self.hidings.get();
         self.send(
             json!({"action":"children","root":root_id,"parent":root_id,"offset":0}),
             move |me, reply| {
-                if me.policy_turn.get() != turn {
-                    return; // a newer policy may hide some of these
+                if me.hidings.get() != hidings {
+                    return; // some of these may be hidden now
                 }
                 let entries = reply["entries"].as_array().cloned().unwrap_or_default();
                 me.model.borrow_mut().shelves.movies = entries
@@ -3342,7 +3342,12 @@ impl LibrarySurface {
     ) {
         let private = self.state.borrow().private_session;
         self.choice.set(self.choice.get() + 1);
-        self.open_chosen_video(id, version, start, phone, private);
+        self.open_chosen_video(id, version, start, phone, private, None);
+    }
+
+    /// What the viewer has chosen until now, here, on a phone or outside the library.
+    fn choices(&self) -> (u64, u64) {
+        (self.choice.get(), self.state.borrow().chosen_open_serial)
     }
 
     /// `private`: it was chosen in a private session. That may be over when the server answers,
@@ -3354,6 +3359,7 @@ impl LibrarySurface {
         start: VideoStart,
         phone: Option<PhonePlay>,
         private: bool,
+        again: Option<(u64, u64)>,
     ) {
         // The later choice wins over a film that is still coming back.
         self.returning.take();
@@ -3375,7 +3381,7 @@ impl LibrarySurface {
         }
         self.show_toast("Opening…");
         let clearings = self.viewing.clearings();
-        let (choice, chosen) = (self.choice.get(), self.state.borrow().chosen_open_serial);
+        let since = again.unwrap_or_else(|| self.choices());
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(request, move |me, reply| {
@@ -3390,17 +3396,16 @@ impl LibrarySurface {
                 }
                 start => start,
             };
-            if me.hidings.get() != hidings {
-                let later =
-                    me.choice.get() != choice || me.state.borrow().chosen_open_serial != chosen;
-                if later {
-                    if let Some(phone) = &phone {
-                        phone.fail("Something else was chosen on the player.");
-                    }
-                    return;
+            let hidden = me.hidings.get() != hidings;
+            if (hidden || again.is_some()) && me.choices() != since {
+                if let Some(phone) = &phone {
+                    phone.fail("Something else was chosen on the player.");
                 }
+                return;
+            }
+            if hidden {
                 // The new policy decides whether it opens, and says so when it does not.
-                me.open_chosen_video(id, version, start, phone, private);
+                me.open_chosen_video(id, version, start, phone, private, Some(since));
                 return;
             }
             let failed = |message: &str| {
@@ -3418,7 +3423,14 @@ impl LibrarySurface {
             if version.is_none()
                 && let Some(first) = reply["versions"][0]["id"].as_str()
             {
-                me.open_chosen_video(id.clone(), Some(first.to_owned()), start, phone, private);
+                me.open_chosen_video(
+                    id.clone(),
+                    Some(first.to_owned()),
+                    start,
+                    phone,
+                    private,
+                    again,
+                );
                 return;
             }
             let late = private && !me.state.borrow().private_session;
@@ -3744,6 +3756,7 @@ impl LibrarySurface {
                     me.append_album(items);
                     return;
                 }
+                let private = private || me.state.borrow().private_session;
                 if late {
                     crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
                 }
