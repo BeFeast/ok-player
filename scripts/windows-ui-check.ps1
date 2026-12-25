@@ -3462,6 +3462,18 @@ Scenario 'newer-settings' {
         Find "Your settings are from a newer OK Player, so your shortcuts can't be shown or changed here. They are kept." 'Text' $Settings -Seconds 3 | Out-Null
         Assert (-not (Test-Shown 'Try again' 'Button' $Settings)) 'It offers to try again.'
       }
+      Step "${where}: the keys that cannot be changed look like it" {
+        [Desk]::SetCursorPos(5, 1000) | Out-Null
+        Start-Sleep -Milliseconds 400
+        $faults = foreach ($name in 'Space', 'Add', 'Reset') {
+          $button = Find-All $name 'Button' $Settings | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1
+          $ratio = (Get-Contrast $button).Ratio
+          Write-Line ("  {0}: {1:0.0}, enabled: {2}" -f $name, $ratio, $button.Current.IsEnabled)
+          if ($ratio -gt 4) { "$name ({0:0.0})" -f $ratio }
+          if ($ratio -lt 1.5) { "$name cannot be seen" }
+        }
+        Assert (-not $faults) "These look as if they could be pressed: $($faults -join ', ')."
+      }
       Step "${where}: every other page says that changes are not saved" {
         foreach ($page in 'Appearance', 'Playback', 'Subtitles', 'Video', 'Audio', 'Integration', 'Advanced', 'About') {
           Select-Page $page $Settings
