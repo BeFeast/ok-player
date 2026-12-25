@@ -233,9 +233,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             _navigation.ShowHistory(active: true);
         Vm.Pause(); // before the file is there, so that it never starts
         _awaitingPlay = false; // OpenMedia would end that pause
-        _keepPage = stay;
-        try { OpenMedia(playback.Stream, fromStart: true); }
-        finally { _keepPage = false; }
+        _opens.OpenOnPage(stay, () => OpenMedia(playback.Stream, fromStart: true));
         if (_currentPath != playback.Stream || !MediaActive)
         {
             if (stay)
