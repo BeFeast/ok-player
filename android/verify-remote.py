@@ -15,6 +15,9 @@ from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socket
+import ssl
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,7 @@ SPEC.loader.exec_module(tv)
 APP = "com.befeast.okplayer.tv"
 TEST = "com.befeast.okplayer.tvtest"
 PLAYER_PORT = 44650
+LETTERS = "[BCDFGHJKLMNPQRSTVWXZ]{6}"
 JELLYFIN_TOKEN = f"jellyfin-{uuid.uuid4().hex}"
 check = tv.check
 
@@ -103,9 +107,9 @@ class Emulator:
         self.secrets = [("the film's title", "Last Local"), ("the film's id", tv.MOVIE),
                         ("the server's address", f"127.0.0.1:{server_port}"), ("the Jellyfin token", JELLYFIN_TOKEN)]
 
-    def run(self, *command):
+    def run(self, *command, check=True):
         done = subprocess.run([*self.adb, *command], text=True, errors="replace", capture_output=True)
-        if done.returncode:
+        if check and done.returncode:
             raise SystemExit(f"FAIL adb {command[0]}: {done.stdout}{done.stderr}")
         return done.stdout
 
@@ -157,6 +161,18 @@ class Emulator:
         that Media3 and Android keep for the next one."""
         pid = self.run("shell", "pidof", APP).strip()
         return sorted(set(re.findall(r"ExoPlayer:(?!Frame)\S+|MediaCodec_loop", self.run("shell", "ps", "-T", "-p", pid))))
+
+    def private(self, *command):
+        """In the app's own folder, which only a debug package opens."""
+        return self.run("shell", "run-as", APP, *command)
+
+    def identity(self):
+        """The certificate and key of this player: what is in the file, and which file it is."""
+        file = "no_backup/remote/identity.json"
+        kept = json.loads(self.private("cat", file))
+        self.secrets += [secret for secret in [("the key of the TV's certificate", kept["key"])] if secret not in self.secrets]
+        # No spaces in the format: adb joins the words again, and the shell on the TV would split it.
+        return kept, self.private("stat", "-c", "%a,%U,%i,%Y", file).strip().split(",")
 
     def why_awake(self):
         lines = (self.run("shell", "dumpsys", "power") + self.run("shell", "dumpsys", "window")).splitlines()
@@ -240,6 +256,7 @@ def pair(phone, emulator):
     ask_for_code(phone)
     step = emulator.step("readTheCode")
     code = step.told("code")
+    check(re.fullmatch(LETTERS, code), "the code is six letters")
     emulator.secrets += [("a pairing code", code), ("a pairing code as shown", f"{code[:3]} {code[3:]}")]
     paired = phone.run("code", code=code)
     check(paired["ok"], f"the code from the screen pairs the phone ({paired.get('error', 'yes')})")
@@ -248,6 +265,48 @@ def pair(phone, emulator):
     check(phone.ask("/v1/state")[0] == 200, "a signed request is accepted")
     status, reply = phone.ask("/v1/state", signature="bearer")
     check((status, reply["error"]["code"]) == (401, "unpaired"), "the bare key is not")
+
+
+def median(times):
+    return f"{statistics.median(times) * 1000:.0f} ms (of {len(times)}, up to {max(times) * 1000:.0f})"
+
+
+def timed(what):
+    start = time.monotonic()
+    what()
+    return time.monotonic() - start
+
+
+def handshake(port):
+    """Of TLS alone, on a connection that is open already."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as plain:
+        start = time.monotonic()
+        with context.wrap_socket(plain, server_hostname="okplayer.local"):
+            return time.monotonic() - start
+
+
+def how_fast(phone, port, version):
+    phone.ask("/v1/state")
+    if version == 2:
+        print(f"TIME TLS handshake {median([handshake(port) for _ in range(20)])}", flush=True)
+    times = [timed(lambda: phone.ask("/v1/state")) for _ in range(20)]
+    print(f"TIME signed request of version {version} {median(times)}", flush=True)
+    plain = [timed(lambda: phone.ask("/v1/info", channel="plain", signature="none")) for _ in range(20)]
+    print(f"TIME unsigned request without TLS {median(plain)}", flush=True)
+
+
+def has_its_own_identity(emulator):
+    """Nobody else can read it, and Android backs up neither the file nor the app."""
+    kept, (mode, owner, *_) = identity = emulator.identity()
+    check(set(kept) == {"cert", "key"}, "the TV has one certificate and its key")
+    check(mode == "600" and owner == emulator.private("id", "-un").strip(), f"only the app reads them ({mode} {owner})")
+    folder = emulator.private("stat", "-c", "%a", "no_backup/remote").strip()
+    check(folder[-2:] == "00", f"nor their folder ({folder})")
+    flags = re.search(r"\bflags=\[(.*?)\]", emulator.run("shell", "dumpsys", "package", APP))[1]
+    check("ALLOW_BACKUP" not in flags, "and Android does not back the app up")
+    return identity
 
 
 def plays(phone, what, film, start="beginning", reached=0.5):
@@ -476,6 +535,30 @@ def after_reboot(phone, emulator, server, film):
     phone.command("stop")
 
 
+def serve(args, server, folder):
+    server.film = Film(args.ffmpeg, folder / "film")
+    server.mislabelled = Film(args.ffmpeg, folder / "mislabelled", mislabelled=True)
+    server.fixture = (tv.fake.movie(tv.SECONDS), {}, b"", b"")
+    server.stopped, server.sheets, server.subtitle_requests, server.devices = 0, 0, [], set()
+    Thread(target=server.serve_forever, daemon=True).start()
+
+
+def prepare(args, server, app):
+    """A fresh app on an emulator that has calmed down."""
+    emulator = Emulator(args.adb, args.serial, server.server_port)
+    emulator.run("wait-for-device")
+    subprocess.run([*emulator.adb, "uninstall", APP], capture_output=True)
+    emulator.run("install", "-r", str(app))
+    emulator.run("install", "-r", "-t", str(args.test))
+    # It updates itself and other apps after every start.
+    subprocess.run([*emulator.adb, "shell", "pm", "disable-user", "--user", "0", "com.android.vending"],
+                   capture_output=True)
+    emulator.settle()
+    emulator.roomy_logs()
+    emulator.connect()
+    return emulator
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--phone", required=True, help="the program okp-remote-check")
@@ -492,30 +575,19 @@ def main():
     if not args.serial.startswith("emulator-"):
         parser.error("only an emulator: this replaces the app and reboots")
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin) as server:
-        server.film = Film(args.ffmpeg, Path(folder) / "film")
-        server.mislabelled = Film(args.ffmpeg, Path(folder) / "mislabelled", mislabelled=True)
-        server.fixture = (tv.fake.movie(tv.SECONDS), {}, b"", b"")
-        server.stopped, server.sheets, server.subtitle_requests, server.devices = 0, 0, [], set()
-        Thread(target=server.serve_forever, daemon=True).start()
-        emulator = Emulator(args.adb, args.serial, server.server_port)
-        emulator.run("wait-for-device")
-        subprocess.run([*emulator.adb, "uninstall", APP], capture_output=True)
-        emulator.run("install", "-r", str(args.app))
-        emulator.run("install", "-r", "-t", str(args.test))
-        # It updates itself and other apps after every start.
-        subprocess.run([*emulator.adb, "shell", "pm", "disable-user", "--user", "0", "com.android.vending"],
-                       capture_output=True)
-        emulator.settle()
-        emulator.roomy_logs()
-        emulator.connect()
+        serve(args, server, Path(folder))
+        emulator = prepare(args, server, args.app)
         phone = tv.Phone(args.phone, emulator.port, Path(folder) / "phone.json")
         try:
             first_use(phone, emulator, server)
             emulator.look_for_secrets("after the sign-in")
             film = without_permission(phone, emulator)
             emulator.look_for_secrets("after a pairing")
+            how_fast(phone, emulator.port, 2)
             if not args.shipped:
+                identity = has_its_own_identity(emulator)
                 after_a_kill(phone, emulator)
+                check(emulator.identity() == identity, "the certificate was not written again after the kill")
                 emulator.look_for_secrets("after a kill")
             with_permission(phone, emulator, server, film)
             emulator.look_for_secrets("after films and a second pairing")
@@ -527,6 +599,7 @@ def main():
             emulator.look_for_secrets("after an encoded film")
             if not args.shipped:
                 after_reboot(phone, emulator, server, film)
+                check(emulator.identity() == identity, "nor after the reboot")
                 emulator.look_for_secrets("after the reboot")
             emulator.step("turnOff").done()
             check(not listens(phone), "nothing listens once the switch is off")
