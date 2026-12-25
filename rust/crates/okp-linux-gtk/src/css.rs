@@ -7212,7 +7212,6 @@ pub(crate) const OKP_STYLESHEET: &str = "
 
         /* Reset GTK4 default 3px FlowBoxChild padding & focus outline across all shelves/grids. */
         .okp-music-grid-host > flowboxchild,
-        .okp-stage-controls > flowboxchild,
         .okp-recents-shelf > flowboxchild,
         .okp-history-cover-grid > flowboxchild {
             padding: 0;

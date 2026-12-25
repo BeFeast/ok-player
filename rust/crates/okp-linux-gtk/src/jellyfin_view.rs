@@ -751,24 +751,13 @@ impl LibrarySurface {
         sign_in.append(&quick_connect_code);
 
         // Side by side while both fit, one under the other in a narrow window.
-        let sources = gtk::FlowBox::new();
-        sources.add_css_class("okp-library-sources");
-        sources.set_selection_mode(gtk::SelectionMode::None);
-        sources.set_homogeneous(false);
-        sources.set_min_children_per_line(1);
-        sources.set_max_children_per_line(2);
-        sources.set_column_spacing(20);
-        sources.set_row_spacing(16);
-        sources.set_halign(gtk::Align::Center);
+        let sources = crate::wrap_row::WrapRow::new(
+            "okp-library-sources",
+            20,
+            16,
+            &[local.upcast_ref(), sign_in.upcast_ref()],
+        );
         sources.set_valign(gtk::Align::Start);
-        sources.append(&local);
-        sources.append(&sign_in);
-        let mut child = sources.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            widget.set_focusable(false);
-            widget.set_valign(gtk::Align::Start);
-        }
         let sources_scroller = gtk::ScrolledWindow::new();
         sources_scroller.add_css_class("okp-music-scroller");
         sources_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -4223,8 +4212,7 @@ pub(crate) const LIBRARY_CSS: &str = "
         /* OK Player III Library and Jellyfin (jellyfin_view.rs). */
         .okp-library-page { padding: 0; }
         /* Not connected: the two sources as two quiet cards under the bar. */
-        flowbox.okp-library-sources { padding: 72px 20px 32px 20px; background: transparent; }
-        flowbox.okp-library-sources > flowboxchild { padding: 0; background: transparent; border: none; outline: none; }
+        .okp-library-sources { padding: 72px 20px 32px 20px; background: transparent; }
         .okp-library-source { padding: 24px 24px 22px 24px; border-radius: 16px; }
         .okp-idle-canvas.is-light .okp-library-source { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; }
         .okp-idle-canvas.is-dark .okp-library-source { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }
