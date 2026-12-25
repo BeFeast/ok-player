@@ -3034,7 +3034,7 @@ public sealed partial class PlayerView : UserControl
         _loadWatchdog.Start();
         ApplyMediaPresence();
         int chosen = _opens.Choice; // OpenMedia has just counted this one; whatever is chosen meanwhile wins over it
-        int switches = _queueResume.PrivateSwitches;
+        int switches = _queueResume.ReadsList(_queueStep);
 
         System.Collections.Generic.List<string> valid;
         try

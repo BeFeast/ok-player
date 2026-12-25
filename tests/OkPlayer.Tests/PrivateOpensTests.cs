@@ -191,6 +191,54 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal([Film], Kept);
     }
 
+    /// <summary>A list whose first entry is a list, or a list that is an entry of the queue.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_list_in_a_list_of_the_session_is_one_of_it(bool inQueue)
+    {
+        Private(true);
+        int outer = _queue.ReadsList(inQueue: false);
+        if (inQueue)
+            Open(Film);
+        Private(false);
+        if (!inQueue)
+            _queue.OpensAcross(outer);
+        int inner = _queue.ReadsList(inQueue);
+        _queue.OpensAcross(inner);
+        Open(Next);
+        _queue.OpenedSince(inner);
+        Watch();
+        Open(Third, inQueue: true, byViewer: false);
+        Assert.Empty(Kept);
+    }
+
+    [Fact]
+    public void What_is_opened_while_a_list_of_the_session_is_read_is_not_one_of_it()
+    {
+        Private(true);
+        int outer = _queue.ReadsList(inQueue: false);
+        Private(false);
+        _queue.OpensAcross(outer);
+        _queue.ReadsList(inQueue: false); // the list in it
+        Open(Film);
+        Assert.Equal([Film], Kept);
+    }
+
+    [Fact]
+    public void A_list_that_is_chosen_after_the_session_is_like_any_other()
+    {
+        Private(true);
+        Open(Film);
+        Private(false);
+        int switches = _queue.ReadsList(inQueue: false);
+        _queue.OpensAcross(switches);
+        Open(Next);
+        _queue.OpenedSince(switches);
+        Assert.Equal([Next], Kept);
+        Assert.False(_queue.Guest);
+    }
+
     [Fact]
     public void Coming_back_to_what_waited_is_not_opening_it_but_choosing_it_on_Home_is()
     {

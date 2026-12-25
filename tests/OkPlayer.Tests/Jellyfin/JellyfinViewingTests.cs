@@ -381,6 +381,24 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.False(Core.Requests("consent").Single().GetProperty("enabled").GetBoolean());
     }
 
+    /// <summary>It withdraws no location, unlike another policy.</summary>
+    [Fact]
+    public Task Switching_off_does_not_stop_a_film_that_was_chosen_before_it() => Ui.RunAsync(async () =>
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        using var stuck = new Stuck(Core, "play", $$"""{"stream":"{{FakeJellyfin.Stream}}"}""");
+        var play = Service.PlayAsync(new JellyfinVideo("a1", "Film", "Movie"));
+        await stuck.Arrived;
+
+        var off = Service.SetSyncAsync(false, Service.ConsentScope);
+        Assert.False(Service.SyncEnabled);
+        stuck.Release();
+
+        Assert.NotNull((await play.WaitAsync(Soon)).Playback);
+        await off.WaitAsync(Soon);
+    });
+
     [Theory]
     [InlineData(""","sync":false,"revokePending":true""")]
     [InlineData("")]
