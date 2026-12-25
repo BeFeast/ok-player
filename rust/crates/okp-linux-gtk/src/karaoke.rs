@@ -380,7 +380,7 @@ pub(crate) fn toggle_stage_two_line_loop(
     if currently_active {
         let cleared = with_mpv(state, |mpv| mpv.clear_ab_loop());
         if cleared {
-            state.borrow_mut().ab_loop = AbLoopState::default();
+            crate::file_choices::looped(&mut state.borrow_mut(), AbLoopState::default());
         }
         return false;
     }
@@ -396,10 +396,11 @@ pub(crate) fn toggle_stage_two_line_loop(
         Ok(())
     });
     if applied {
-        state.borrow_mut().ab_loop = AbLoopState {
+        let points = AbLoopState {
             a: Some(start),
             b: Some(end),
         };
+        crate::file_choices::looped(&mut state.borrow_mut(), points);
     }
     applied
 }

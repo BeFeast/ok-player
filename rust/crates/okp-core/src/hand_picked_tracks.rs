@@ -12,7 +12,14 @@
 //!
 //! What was picked in a private session goes no further than the queue of that session.
 
+use crate::history::Preferences;
 use crate::player::{TrackInfo, TrackKind};
+
+/// What belongs to one file, for `reset-on-next-file`. libmpv keeps these as options of the
+/// engine, so without it a track turned off, or a delay set, would carry into the next file (which
+/// may then have nothing to play).
+pub const PER_FILE_OPTIONS: &str =
+    "aid,sid,secondary-sid,sub-delay,audio-delay,ab-loop-a,ab-loop-b";
 
 /// Which of the three selections of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +70,49 @@ fn layout(tracks: &[TrackInfo]) -> Vec<Track> {
     layout
 }
 
+impl From<PickedTracks> for Preferences {
+    /// As History keeps them. A slot that was not picked is left as it is.
+    fn from(picks: PickedTracks) -> Self {
+        Self {
+            audio_enabled: picks.audio.map(|id| id.is_some()),
+            audio_track_id: picks.audio.flatten(),
+            subtitle_enabled: picks.subtitle.map(|id| id.is_some()),
+            subtitle_track_id: picks.subtitle.flatten(),
+            secondary_subtitle_enabled: picks.secondary_subtitle.map(|id| id.is_some()),
+            secondary_subtitle_track_id: picks.secondary_subtitle.flatten(),
+            ..Self::default()
+        }
+    }
+}
+
 impl PickedTracks {
+    #[must_use]
+    pub fn only(slot: TrackSlot, id: Option<i64>) -> Self {
+        let mut picks = Self::default();
+        match slot {
+            TrackSlot::Audio => picks.audio = Some(id),
+            TrackSlot::Subtitle => picks.subtitle = Some(id),
+            TrackSlot::SecondarySubtitle => picks.secondary_subtitle = Some(id),
+        }
+        picks
+    }
+
+    /// One track is not both: the first subtitles may be the choice of the file, which has loaded
+    /// with `tracks`.
+    #[must_use]
+    pub fn fitting(self, tracks: &[TrackInfo]) -> Self {
+        let own = || {
+            let mut subtitles = tracks.iter().filter(|t| t.kind == TrackKind::Subtitle);
+            subtitles.find(|track| track.selected).map(|track| track.id)
+        };
+        let first = self.subtitle.unwrap_or_else(own);
+        let secondary = self.secondary_subtitle;
+        Self {
+            secondary_subtitle: secondary.filter(|id| id.is_none() || *id != first),
+            ..self
+        }
+    }
+
     /// What does not depend on the tracks of a file.
     fn off(self) -> Self {
         Self {

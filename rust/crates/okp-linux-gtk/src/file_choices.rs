@@ -1,0 +1,230 @@
+//! What the viewer chose for the file that is open: its tracks, delays and A-B loop (#1662).
+//!
+//! They belong to that file. libmpv starts every file with its own
+//! (`okp_core::hand_picked_tracks::PER_FILE_OPTIONS`), and History is told what the viewer chose,
+//! never what the engine happens to show: that could be another file's, or of a private session.
+//! A track that was picked by hand goes on along the queue by the rules of
+//! `okp_core::hand_picked_tracks`.
+//!
+//! The engine forgets the choices also when it loads the same file once more: a stream that broke
+//! off, Retry, a repeat, a film that comes back from under a song. They are kept here for that,
+//! and only in memory, because History may know nothing of the file.
+
+use super::*;
+use okp_core::hand_picked_tracks::{HandPickedTracks, Opens, PickedTracks, TrackSlot};
+use okp_core::history::{HistoryOpenIntent, Preferences};
+
+#[derive(Debug, Default)]
+pub(crate) struct ViewerChoices {
+    hand_picked: HandPickedTracks,
+    file: OfFile,
+    /// The file these are about comes back from under the other lane.
+    returns: bool,
+}
+
+/// The choices for the one file.
+#[derive(Debug, Default)]
+struct OfFile {
+    /// The engine has loaded it. Whatever loads now is the same file once more.
+    loaded: bool,
+    /// Some of them were made in a private session.
+    private: bool,
+    chosen: Preferences,
+    ab_loop: AbLoopState,
+}
+
+impl ViewerChoices {
+    /// For a queue that is brought back: its picks go with it. What was chosen for its file is
+    /// given back once that is open.
+    /// `same_file`: it is the one that was open there.
+    pub(crate) fn split(self, same_file: bool) -> (Self, impl FnOnce(&mut PlayerState)) {
+        let Self {
+            hand_picked, file, ..
+        } = self;
+        let queue = Self {
+            hand_picked,
+            file: OfFile::default(),
+            returns: same_file,
+        };
+        (queue, move |state: &mut PlayerState| {
+            state.choices.file = OfFile {
+                loaded: false,
+                ..file
+            };
+        })
+    }
+}
+
+/// What of `choices` belongs to one file.
+fn per_file(choices: &Preferences) -> Preferences {
+    Preferences {
+        audio_enabled: choices.audio_enabled,
+        audio_track_id: choices.audio_track_id,
+        subtitle_enabled: choices.subtitle_enabled,
+        subtitle_track_id: choices.subtitle_track_id,
+        secondary_subtitle_enabled: choices.secondary_subtitle_enabled,
+        secondary_subtitle_track_id: choices.secondary_subtitle_track_id,
+        subtitle_delay: choices.subtitle_delay,
+        audio_delay: choices.audio_delay,
+        ..Preferences::default()
+    }
+}
+
+/// Whether what the viewer chooses now is of a private session, which may be over.
+fn in_private(state: &PlayerState) -> bool {
+    state.playlist.is_private() || names_nothing(state)
+}
+
+/// `source` opens in the place of what was open, which `state` still shows. `private`: it opens in
+/// a private session, or as something of one.
+pub(crate) fn opens(
+    state: &mut PlayerState,
+    source: &PlaylistItem,
+    intent: HistoryOpenIntent,
+    private: bool,
+) {
+    let private = private
+        || state.private_session
+        || state.opening_from_private
+        || state.queue_step && state.playlist.is_private();
+    // The player loads it again, or the viewer does after a failure.
+    let again = (intent != HistoryOpenIntent::Explicit
+        || state.media_load_state == network_media::MediaLoadState::Failed)
+        && current_history_source(state)
+            .is_some_and(|open| crate::queue_resume::same_title(&open, source));
+    let queue_step = state.queue_step;
+    let choices = &mut state.choices;
+    let opens = if std::mem::take(&mut choices.returns) || again {
+        Opens::Again
+    } else if queue_step {
+        Opens::InQueue
+    } else {
+        Opens::NewQueue
+    };
+    choices.hand_picked.opening(opens, private);
+    if again && (private || !choices.file.private) {
+        choices.file.loaded = false;
+    } else {
+        choices.file = OfFile::default();
+    }
+}
+
+/// The engine has loaded `source`, maybe once more. `remembered` is what History has for it. All
+/// that is to be applied now waits in `pending_preferences`.
+pub(crate) fn loaded(
+    state: &mut PlayerState,
+    source: PlaylistItem,
+    remembered: Option<Preferences>,
+) {
+    let tracks: Vec<_> = state
+        .mpv
+        .as_ref()
+        .map(Mpv::observed_tracks)
+        .unwrap_or_default()
+        .iter()
+        .map(okp_session::core_track)
+        .collect();
+    let again = std::mem::replace(&mut state.choices.file.loaded, true);
+    // A repeat has asked History already.
+    let waiting = state.pending_preferences.take();
+    let waiting = waiting.filter(|(of, _)| *of == source).map(|(_, it)| it);
+    let mut choices = remembered.or(waiting).unwrap_or_default();
+    if !again {
+        // What a link names for this open wins over the picks.
+        let named = state
+            .pending_launch_tracks
+            .as_ref()
+            .filter(|named| named.source_generation == state.source_generation);
+        let (audio, subtitle) = named.map_or((false, false), |it| {
+            (it.audio.is_some(), it.subtitle.is_some())
+        });
+        let without_named = |picks: PickedTracks| PickedTracks {
+            audio: picks.audio.filter(|_| !audio),
+            subtitle: picks.subtitle.filter(|_| !subtitle),
+            ..picks
+        };
+        let known = state.history.own_tracks(&tracks).map(without_named);
+        let given = without_named(state.choices.hand_picked.loaded(&tracks, known));
+        let given = Preferences::from(given.fitting(&tracks));
+        if !given.is_empty() {
+            state.history.choose(given.clone()); // they are its own from now on
+            choices.merge(given);
+        }
+    }
+    choices.merge(state.choices.file.chosen.clone());
+    state.choices.file.chosen = per_file(&choices);
+    let ab_loop = state.choices.file.ab_loop;
+    if ab_loop.is_active()
+        && let Some(Err(error)) = state.mpv.as_ref().map(|mpv| mpv.restore_ab_loop(ab_loop))
+    {
+        eprintln!("Failed to restore the A-B loop: {error}");
+    }
+    if choices.is_empty() {
+        return;
+    }
+    if again && choices.video_geometry.is_none() {
+        choices.video_geometry = Some(state.video_transform); // the picture stays as it is
+    }
+    state.pending_preferences = Some((source, choices));
+}
+
+/// The viewer picks track `id`, or turns `slot` off.
+pub(crate) fn pick_track(
+    state: &Rc<RefCell<PlayerState>>,
+    slot: TrackSlot,
+    id: Option<i64>,
+) -> bool {
+    let picked = with_mpv(state, |mpv| match slot {
+        TrackSlot::Audio => mpv.select_audio(id),
+        TrackSlot::Subtitle => mpv.select_subtitle(id),
+        TrackSlot::SecondarySubtitle => mpv.select_secondary_subtitle(id),
+    });
+    if picked {
+        let mut state = state.borrow_mut();
+        let private = in_private(&state);
+        state.choices.hand_picked.picked(slot, id, private);
+        chose(&mut state, PickedTracks::only(slot, id).into());
+    }
+    picked
+}
+
+/// The viewer chose this for the open file. History hears of it with its next save.
+pub(crate) fn chose(state: &mut PlayerState, choice: Preferences) {
+    if current_history_source(state).is_none() {
+        return;
+    }
+    let own = per_file(&choice);
+    if !own.is_empty() {
+        state.choices.file.private |= in_private(state);
+        state.choices.file.chosen.merge(own);
+    }
+    state.history.choose(choice);
+}
+
+/// A link named these tracks for this open only: History does not hear of them.
+pub(crate) fn named_by_link(state: &mut PlayerState, slot: TrackSlot, id: Option<i64>) {
+    let named = PickedTracks::only(slot, id);
+    state.choices.file.chosen.merge(named.into());
+}
+
+/// The viewer added a file of subtitles to the open file.
+pub(crate) fn subtitle_added(state: &mut PlayerState) {
+    let private = in_private(state);
+    state.choices.hand_picked.subtitle_added(private);
+    let chosen = &mut state.choices.file.chosen;
+    (chosen.subtitle_enabled, chosen.subtitle_track_id) = (None, None);
+}
+
+/// The viewer set, moved or cleared the A-B loop.
+pub(crate) fn looped(state: &mut PlayerState, ab_loop: AbLoopState) {
+    state.ab_loop = ab_loop;
+    state.choices.file.private |= in_private(state);
+    state.choices.file.ab_loop = ab_loop;
+}
+
+/// The subtitle delay that the next step goes on from: the engine reports a new one later.
+pub(crate) fn subtitle_delay(state: &PlayerState) -> f64 {
+    let observed = || state.mpv.as_ref().map(Mpv::observed_subtitle_delay);
+    let chosen = state.choices.file.chosen.subtitle_delay;
+    chosen.or_else(observed).unwrap_or(0.0)
+}

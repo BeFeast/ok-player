@@ -746,6 +746,14 @@ pub(crate) fn settle_playlist(state: &Rc<RefCell<PlayerState>>) -> Option<&'stat
     poll_playlist(state).toast.or(toast)
 }
 
+/// Run `open` for an entry of the queue in front: what the viewer picked in it goes on.
+pub(crate) fn in_queue<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce() -> T) -> T {
+    let before = std::mem::replace(&mut state.borrow_mut().queue_step, true);
+    let result = open();
+    state.borrow_mut().queue_step = before;
+    result
+}
+
 /// Carry out an open the session playlist planned: load its item the way the shell loads any
 /// source, then tell the playlist how it went so that the cursor moves only when it loaded.
 pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) -> bool {
@@ -778,10 +786,12 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
             okp_core::history::HistoryOpenIntent::QueueAdvance
         };
         // A row can name the time it starts at, and its open does not: the list does not tell.
-        state.borrow_mut().queue_step = !new_media;
-        let loaded = load_chosen_item(state, open.item().clone(), intent, private);
-        state.borrow_mut().queue_step = false;
-        loaded
+        let load = || load_chosen_item(state, open.item().clone(), intent, private);
+        if new_media {
+            load()
+        } else {
+            in_queue(state, load)
+        }
     };
     let subtitles = open.subtitles().to_vec();
     {
@@ -1032,6 +1042,8 @@ fn remember_opened_media_source(
     let retry_source = network_media::LoadFailureSource::local(path.clone());
     let nfo_path = path.clone();
     let mut state = state.borrow_mut();
+    let source = PlaylistItem::Local(path.clone());
+    crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, None);
     count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
@@ -1213,7 +1225,9 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     let private = queue_is_private(&state.borrow());
     let intent = state.borrow().history.current_intent();
     let chosen = state.borrow().chosen_open_serial;
-    let loaded = load_media_url_source(state, &split, intent, Some(request_id), private);
+    let loaded = in_queue(state, || {
+        load_media_url_source(state, &split, intent, Some(request_id), private)
+    });
     let mut player = state.borrow_mut();
     player.chosen_open_serial = chosen; // the page was chosen, maybe before something else
     if player.playlist.is_private() {
@@ -1650,6 +1664,8 @@ fn remember_url_source(
     resolves: bool,
 ) {
     let mut state = state.borrow_mut();
+    let source = PlaylistItem::Url(url.clone());
+    crate::file_choices::opens(&mut state, &source, intent, private);
     advance_source_generation(&mut state, resolves.then_some(url.as_str()));
     count_chosen_open(&mut state, intent);
     let told = history_intent(&state, intent, private);
@@ -2139,20 +2155,20 @@ pub(crate) fn try_pending_launch_tracks(state: &Rc<RefCell<PlayerState>>) {
         return;
     }
 
-    let state = state.borrow();
-    let Some(mpv) = state.mpv.as_ref() else {
-        return;
-    };
+    use okp_core::hand_picked_tracks::TrackSlot;
+    let state = &mut *state.borrow_mut();
     if let Some(selection) = pending.audio {
         let id = track_selection_id(selection);
-        if let Err(error) = mpv.select_audio(id) {
-            eprintln!("Failed to apply launch audio track hint: {error}");
+        match state.mpv.as_ref().map(|mpv| mpv.select_audio(id)) {
+            Some(Err(error)) => eprintln!("Failed to apply launch audio track hint: {error}"),
+            _ => crate::file_choices::named_by_link(state, TrackSlot::Audio, id),
         }
     }
     if let Some(selection) = pending.subtitle {
         let id = track_selection_id(selection);
-        if let Err(error) = mpv.select_subtitle(id) {
-            eprintln!("Failed to apply launch subtitle track hint: {error}");
+        match state.mpv.as_ref().map(|mpv| mpv.select_subtitle(id)) {
+            Some(Err(error)) => eprintln!("Failed to apply launch subtitle track hint: {error}"),
+            _ => crate::file_choices::named_by_link(state, TrackSlot::Subtitle, id),
         }
     }
 }
@@ -2299,24 +2315,18 @@ fn save_current_preferences_impl(
     subtitle_scale_override: Option<f64>,
     audio_delay_override: Option<f64>,
 ) {
-    let snapshot = {
-        let state = state.borrow();
-        if current_history_source(&state).is_none() {
-            return;
-        }
-        let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
-            return;
-        };
-        playback_preferences_with_overrides(
-            preferences,
-            subtitle_delay_override,
-            subtitle_scale_override,
-            audio_delay_override,
-        )
+    let mut state = state.borrow_mut();
+    let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
+        return;
     };
-
+    let choice = playback_preferences_with_overrides(
+        preferences,
+        subtitle_delay_override,
+        subtitle_scale_override,
+        audio_delay_override,
+    );
     // Written with the history's next save, as on macOS: a slider or a held key sends many.
-    state.borrow_mut().history.choose(snapshot);
+    crate::file_choices::chose(&mut state, choice);
 }
 
 pub(crate) fn save_current_video_geometry(
@@ -2353,37 +2363,15 @@ pub(crate) fn playback_preferences_with_overrides(
     preferences
 }
 
+/// What the engine shows of the choices that hold for every file. Tracks and delays are not among
+/// them: they belong to one file, and History hears of them when the viewer chooses them.
 pub(crate) fn read_current_playback_preferences(mpv: &Mpv) -> history::PlaybackPreferences {
-    let tracks = mpv.observed_tracks();
-    let selected_audio = tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Audio && track.selected);
-    let selected_subtitle = tracks
-        .iter()
-        .find(|track| track.kind == TrackKind::Subtitle && track.selected);
-    let secondary_subtitle_id = mpv.observed_secondary_subtitle_id().filter(|id| {
-        tracks
-            .iter()
-            .any(|track| track.kind == TrackKind::Subtitle && track.id == *id)
-    });
-    let has_audio_tracks = tracks.iter().any(|track| track.kind == TrackKind::Audio);
-    let has_subtitle_tracks = tracks.iter().any(|track| track.kind == TrackKind::Subtitle);
-
     history::PlaybackPreferences {
-        audio_enabled: has_audio_tracks.then_some(selected_audio.is_some()),
-        audio_track_id: selected_audio.map(|track| track.id),
-        subtitle_enabled: has_subtitle_tracks.then_some(selected_subtitle.is_some()),
-        subtitle_track_id: selected_subtitle.map(|track| track.id),
-        secondary_subtitle_enabled: has_subtitle_tracks.then_some(secondary_subtitle_id.is_some()),
-        secondary_subtitle_track_id: secondary_subtitle_id,
-        subtitle_delay: finite_option(mpv.observed_subtitle_delay()),
         subtitle_scale: finite_option(mpv.observed_subtitle_scale()),
-        audio_delay: finite_option(mpv.observed_audio_delay()),
         speed: finite_option(mpv.observed_speed()),
         // Volume stays global on Linux; a per-file volume another shell recorded is
         // left as it is by the merge.
-        volume: None,
-        video_geometry: None,
+        ..history::PlaybackPreferences::default()
     }
 }
 
@@ -2517,7 +2505,7 @@ fn history_title_update(
     }
 }
 
-/// Every 10 s: the tracks, delays and speed the engine shows for the loaded media go to the
+/// Every 10 s: the speed and the subtitle size the engine shows go to the
 /// history, which remembers them for its next open (a change only, written with its next
 /// save), and its progress goes to the companion reporter.
 pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
@@ -2638,9 +2626,8 @@ pub(crate) fn history_media_loaded(state: &Rc<RefCell<PlayerState>>) {
     if matches!(source, PlaylistItem::Url(_)) {
         state.url_history_load_confirmed = true;
     }
-    if let Some(choices) = state.history.refresh(report).apply {
-        state.pending_preferences = Some((source, choices));
-    }
+    let remembered = state.history.refresh(report).apply;
+    crate::file_choices::loaded(&mut state, source, remembered);
 }
 
 /// Capture only after the engine has presented the loaded source. FileLoaded can
@@ -3100,7 +3087,10 @@ pub(crate) fn load_subtitle_import(
     };
 
     match result {
-        Some(Ok(())) => true,
+        Some(Ok(())) => {
+            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+            true
+        }
         Some(Err(error)) => {
             eprintln!(
                 "Subtitle queued until media is ready '{}': {error}",
@@ -3138,7 +3128,9 @@ pub(crate) fn try_pending_subtitles(state: &Rc<RefCell<PlayerState>>) {
             state.mpv.as_ref().map(|mpv| mpv.add_subtitle_file(&path))
         };
 
-        if !matches!(result, Some(Ok(()))) {
+        if matches!(result, Some(Ok(()))) {
+            crate::file_choices::subtitle_added(&mut state.borrow_mut());
+        } else {
             retry.push(path);
         }
     }

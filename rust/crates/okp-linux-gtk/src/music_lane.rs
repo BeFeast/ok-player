@@ -235,6 +235,7 @@ pub(crate) fn start_lane(
     let parks_unnamed = state.borrow().remote.parks_unnamed();
     let parked_opened_as = state.borrow().parked_opened_as.clone();
     let parked_row_is_new = state.borrow().parked_row_is_new;
+    let parked_choices = std::mem::take(&mut state.borrow_mut().parked_choices);
     let outgoing = match change {
         LaneChange::ParkAndStart => park_loaded(state),
         _ => None,
@@ -247,9 +248,14 @@ pub(crate) fn start_lane(
         std::mem::replace(&mut state.playlist, queue)
     };
     let private = state.borrow().private_session;
+    // Those of the queue it takes the place of: the engine may refuse it.
+    let before = std::mem::take(&mut state.borrow_mut().choices);
     let loaded = open_current(state, start, private);
     let mut state_mut = state.borrow_mut();
     if loaded {
+        if outgoing.is_none() {
+            state_mut.parked_choices = parked_choices; // still the same one
+        }
         video_or_album_starts(&mut state_mut, lane, outgoing);
         drop(state_mut);
         set_paused(state, false);
@@ -259,6 +265,12 @@ pub(crate) fn start_lane(
         state_mut.remote.parked_again(parks_unnamed);
         state_mut.parked_opened_as = parked_opened_as;
         state_mut.parked_row_is_new = parked_row_is_new;
+        let set_aside = std::mem::replace(&mut state_mut.parked_choices, parked_choices);
+        state_mut.choices = if outgoing.is_some() {
+            set_aside
+        } else {
+            before
+        };
         state_mut.playlist = previous;
         if let Some(outgoing) = outgoing {
             state_mut.playlist = outgoing.queue;
@@ -388,6 +400,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let first_shown = row_is_new && state.borrow().private_session;
     let unnamed = first_shown || state.borrow().remote.parks_unnamed();
     let opened_as = state.borrow_mut().parked_opened_as.take();
+    let choices = std::mem::take(&mut state.borrow_mut().parked_choices);
     let outgoing = park_loaded(state);
     let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
         return false;
@@ -407,6 +420,8 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         asked
     };
     let before = state.borrow().source_generation;
+    let (of_queue, give_back) = choices.split(!row_is_new);
+    state.borrow_mut().choices = of_queue;
     let opened = open_current(state, position, private);
     state.borrow_mut().opening_from_private = asked;
     if let Some((row, marks)) = kept_out {
@@ -415,6 +430,9 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if opened {
         {
             let mut state = state.borrow_mut();
+            if !row_is_new {
+                give_back(&mut state);
+            }
             if state.private_session {
                 state.playlist.keep_private(); // the session shows it from now on
             }
@@ -441,6 +459,9 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let mut state = state.borrow_mut();
     state.parked_opened_as = opened_as;
     state.parked_row_is_new = row_is_new;
+    give_back(&mut state);
+    let state = &mut *state;
+    std::mem::swap(&mut state.choices, &mut state.parked_choices);
     state.remote.parked_again(unnamed);
     if state.source_generation != before {
         // Its failure card is in front, and names it.
@@ -690,6 +711,7 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     state.remote.source_parked(state.source_generation);
     state.parked_opened_as = state.history.opened_as();
     state.parked_row_is_new = false;
+    state.parked_choices = std::mem::take(&mut state.choices);
     let queue = std::mem::take(&mut state.playlist);
     Some(ParkedLane {
         lane,

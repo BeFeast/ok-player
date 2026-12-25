@@ -1,4 +1,5 @@
 use super::*;
+use okp_core::hand_picked_tracks::TrackSlot;
 use okp_session::audio_settings::{AudioSettingsAction, edit_mpv_audio_settings, output_devices};
 
 pub(crate) fn settings_subtitles_page(
@@ -942,15 +943,12 @@ pub(crate) fn connect_settings_subtitle_track_button(
     let selected_button = button.clone();
     let buttons = Rc::clone(buttons);
     button.connect_clicked(move |_| {
-        let ok = with_mpv(&state, |mpv| {
-            if secondary {
-                mpv.select_secondary_subtitle(track_id)
-            } else {
-                mpv.select_subtitle(track_id)
-            }
-        });
-        if ok {
-            save_current_preferences(&state);
+        let slot = if secondary {
+            TrackSlot::SecondarySubtitle
+        } else {
+            TrackSlot::Subtitle
+        };
+        if crate::file_choices::pick_track(&state, slot, track_id) {
             mark_settings_track_selected(&buttons, &selected_button);
             status_toast.show("Subtitle track updated");
         }
@@ -967,8 +965,7 @@ pub(crate) fn connect_settings_audio_track_button(
     let selected_button = button.clone();
     let buttons = Rc::clone(buttons);
     button.connect_clicked(move |_| {
-        if with_mpv(&state, |mpv| mpv.select_audio(track_id)) {
-            save_current_preferences(&state);
+        if crate::file_choices::pick_track(&state, TrackSlot::Audio, track_id) {
             mark_settings_track_selected(&buttons, &selected_button);
             status_toast.show("Audio track updated");
         }
