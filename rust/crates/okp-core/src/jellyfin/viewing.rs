@@ -586,3 +586,27 @@ impl Viewing {
         Ok(json!({"items":[projected]}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The document was read for the new policy, and is not in use yet.
+    #[test]
+    fn a_consent_that_is_taken_back_beside_the_reading_of_the_document_stays_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || store::Profile::load("account", dir.path().to_owned(), 0);
+        let mut viewing = Viewing::default();
+        viewing.go_on(read());
+        assert_eq!(viewing.configure_sync(true, None).unwrap()["sync"], true);
+        viewing.hold(false);
+        let from_before = read();
+        assert!(from_before.sync_enabled());
+        let reply = viewing
+            .places
+            .ahead(br#"{"action":"consent","enabled":false}"#);
+        assert_eq!(reply, Some(json!({"sync":false})));
+        assert_eq!(viewing.go_on(from_before)["sync"], false);
+        assert!(!read().sync_enabled());
+    }
+}
