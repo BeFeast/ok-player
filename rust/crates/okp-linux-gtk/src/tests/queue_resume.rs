@@ -2457,6 +2457,7 @@ fn what_a_private_session_chose_opens_after_it_without_costing_the_waiting_queue
             ));
         }
         run.poll();
+        assert!(folder.page_document().exists(), "a crash loses nothing");
         assert_eq!((run.items(), run.place()), (public.clone(), Some(77.0)));
         assert!(!run.state.borrow().playlist.is_kept_from_next_start());
         run.stop();
