@@ -291,7 +291,7 @@ async fn apply_confirmed_trash(
     let look = crate::thumbnails::local_poster_keys;
     let result = trash_history_source(&state, &source, look, trash, || {
         status_toast.show(MOVING_TO_TRASH);
-        surface.show_files_on_their_way(&state, &status_toast);
+        surface.mark_stale(); // its row says so
     })
     .await;
     match result {
@@ -314,7 +314,7 @@ async fn apply_confirmed_trash(
         }
         TrashHistoryResult::TrashFailed(error) => {
             eprintln!("Native Trash operation failed: {error}");
-            surface.show_files_on_their_way(&state, &status_toast);
+            surface.mark_stale();
             status_toast.show("Could not move file to Trash; check file permissions");
         }
         TrashHistoryResult::Cancelled => status_toast.show(ALREADY_MOVING_TO_TRASH),
@@ -1042,23 +1042,18 @@ mod tests {
                 until(&context, "the trash is asked", || {
                     asked.load(Ordering::SeqCst) == 1
                 });
-                assert!(shows(MOVING_TO_TRASH));
                 assert_eq!(toast.label.text(), MOVING_TO_TRASH);
+                refresh();
+                assert!(shows(MOVING_TO_TRASH));
 
-                // A list that asked the disk now would find the file gone.
+                // The file may be gone from the disk before the system has answered.
                 let aside = root.path().join("aside");
                 fs::rename(&path, &aside).unwrap();
                 refresh();
                 assert!(shows(MOVING_TO_TRASH) && !shows("Missing"));
-                // Nor when both pages are built anew for another width.
-                for width in [400, 1200] {
-                    surface.sync_page_layout(width, &window, &state, Rc::clone(&toast));
-                    assert!(shows(MOVING_TO_TRASH) && !shows("Missing"));
-                }
-                // Nor while the player closes.
-                let _waits = finish_trash(&state);
-                refresh();
+                crate::tests::settle_main_loop(20);
                 assert!(shows(MOVING_TO_TRASH) && !shows("Missing"));
+                fs::rename(&aside, &path).unwrap();
 
                 // Its row opens nothing, and does not ask the disk whether it is there.
                 rows()[0]
@@ -1091,8 +1086,8 @@ mod tests {
                     until(&context, "the refusal", || {
                         toast.label.text().starts_with("Could not move file")
                     });
-                    // The disk that refused is not asked for the row.
-                    assert!(!surface.stale.get());
+                    refresh();
+                    crate::tests::settle_main_loop(20);
                     assert!(!shows(MOVING_TO_TRASH) && !shows("Missing"));
                     assert!(!rows().is_empty());
                 } else {

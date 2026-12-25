@@ -23,6 +23,7 @@
 //! The file is written on a thread of its own (`writer.rs`); the session lock
 //! is held only to serialise the document.
 
+pub mod disk;
 mod karaoke_badges;
 mod missing;
 mod shell;

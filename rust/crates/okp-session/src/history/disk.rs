@@ -1,0 +1,584 @@
+//! Questions to the disk about remembered files, for a caller that must not wait: a drive that
+//! sleeps, hangs or is gone answers late or never.
+//!
+//! Each volume has a thread of its own while something is asked of it, so a silent one keeps
+//! nothing of the others back. A file has one question at a time. When it is asked for again
+//! meanwhile, it is looked at once more afterwards, as the first answer may be older than that.
+//! What to find out is up to the caller. Nothing waits for these threads, the exit included.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+/// Called when there is something to take.
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// As many links as Linux follows in one path.
+const MOST_LINKS: usize = 40;
+/// How often a question goes on to another volume before it is asked where it is.
+const MOST_MOVES: u8 = 8;
+
+/// `Q` is what is asked about a file and `T` the answer.
+pub struct DiskQuestions<Q, T> {
+    shared: Arc<Shared<Q, T>>,
+}
+
+struct Shared<Q, T> {
+    look: Box<dyn Fn(&Q) -> T + Send + Sync>,
+    volumes: Box<dyn Fn() -> Volumes + Send + Sync>,
+    waker: Mutex<Option<Waker>>,
+    state: Mutex<State<Q, T>>,
+}
+
+struct State<Q, T> {
+    asked: HashMap<String, Asked<Q>>,
+    /// What each volume is still to answer. It has a thread as long as it is in here.
+    queues: HashMap<PathBuf, VecDeque<Question<Q>>>,
+    told: Vec<(String, T)>,
+    count: u64,
+}
+
+struct Asked<Q> {
+    number: u64,
+    after: Option<(Option<PathBuf>, Q)>,
+}
+
+struct Question<Q> {
+    key: String,
+    /// The one of [`Asked`], unless it was forgotten.
+    number: u64,
+    /// Where the volume is told from. A link on the way to the file replaces it.
+    file: Option<PathBuf>,
+    about: Q,
+    moves: u8,
+}
+
+impl<Q: Send + 'static, T: Send + 'static> DiskQuestions<Q, T> {
+    /// `look` finds out one answer. It runs on the threads of the volumes.
+    pub fn new(look: impl Fn(&Q) -> T + Send + Sync + 'static) -> Self {
+        Self::with_volumes(look, Volumes::of_this_system)
+    }
+
+    fn with_volumes(
+        look: impl Fn(&Q) -> T + Send + Sync + 'static,
+        volumes: impl Fn() -> Volumes + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                look: Box::new(look),
+                volumes: Box::new(volumes),
+                waker: Mutex::default(),
+                state: Mutex::new(State {
+                    asked: HashMap::new(),
+                    queues: HashMap::new(),
+                    told: Vec::new(),
+                    count: 0,
+                }),
+            }),
+        }
+    }
+
+    /// `waker` is called on one of the threads when there are answers to [`Self::take`].
+    pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.shared.waker) = Some(waker);
+    }
+
+    /// Ask about each `(key, file, question)`. What has no file is asked together, as a volume
+    /// of its own. Touches no disk itself.
+    pub fn ask(&self, questions: impl IntoIterator<Item = (String, Option<PathBuf>, Q)>) {
+        let volumes = (self.shared.volumes)();
+        let mut state = lock(&self.shared.state);
+        for (key, file, about) in questions {
+            if let Some(asked) = state.asked.get_mut(&key) {
+                asked.after = Some((file, about));
+                continue;
+            }
+            self.shared.begin(&mut state, &volumes, key, file, about);
+        }
+    }
+
+    /// The answers since the last call.
+    pub fn take(&self) -> Vec<(String, T)> {
+        std::mem::take(&mut lock(&self.shared.state).told)
+    }
+
+    pub fn has_answers(&self) -> bool {
+        !lock(&self.shared.state).told.is_empty()
+    }
+
+    /// Whether the answer about `key` is still to come.
+    pub fn awaits(&self, key: &str) -> bool {
+        lock(&self.shared.state).asked.contains_key(key)
+    }
+
+    /// Forget what `keep` does not name: an answer about it goes nowhere. True when one was
+    /// still to come.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) -> bool {
+        let mut state = lock(&self.shared.state);
+        let before = state.asked.len();
+        state.asked.retain(|key, _| keep(key));
+        state.told.retain(|(key, _)| keep(key));
+        for queue in state.queues.values_mut() {
+            queue.retain(|question| keep(&question.key));
+        }
+        state.asked.len() < before
+    }
+}
+
+impl<Q: Send + 'static, T: Send + 'static> Shared<Q, T> {
+    fn begin(
+        self: &Arc<Self>,
+        state: &mut State<Q, T>,
+        volumes: &Volumes,
+        key: String,
+        file: Option<PathBuf>,
+        about: Q,
+    ) {
+        state.count += 1;
+        let number = state.count;
+        let asked = Asked {
+            number,
+            after: None,
+        };
+        state.asked.insert(key.clone(), asked);
+        let volume = file.as_deref().map_or_else(PathBuf::new, |f| volumes.of(f));
+        let question = Question {
+            key,
+            number,
+            file,
+            about,
+            moves: 0,
+        };
+        self.queue(state, volume, question);
+    }
+
+    fn queue(self: &Arc<Self>, state: &mut State<Q, T>, volume: PathBuf, question: Question<Q>) {
+        if let Some(queue) = state.queues.get_mut(&volume) {
+            queue.push_back(question);
+            return;
+        }
+        let key = question.key.clone();
+        state.queues.insert(volume.clone(), [question].into());
+        let (shared, of) = (Arc::clone(self), volume.clone());
+        let thread = thread::Builder::new()
+            .name("okp-disk".to_owned())
+            .spawn(move || shared.answer(&of));
+        if thread.is_err() {
+            // Asked again with the next list.
+            state.queues.remove(&volume);
+            state.asked.remove(&key);
+        }
+    }
+
+    /// The thread of `volume`: answers what is asked of it and ends.
+    fn answer(self: &Arc<Self>, volume: &Path) {
+        let volumes = (self.volumes)();
+        loop {
+            let mut question = {
+                let mut state = lock(&self.state);
+                let next = state.queues.get_mut(volume).and_then(VecDeque::pop_front);
+                let Some(next) = next else {
+                    state.queues.remove(volume);
+                    return;
+                };
+                next
+            };
+            if question.moves < MOST_MOVES
+                && let Some(file) = &question.file
+                && let Some((other, file)) = volumes.behind_link(file, volume, read_link)
+            {
+                question.file = Some(file);
+                question.moves += 1;
+                self.queue(&mut lock(&self.state), other, question);
+                continue;
+            }
+            let answer = catch_unwind(AssertUnwindSafe(|| (self.look)(&question.about)));
+            let mut state = lock(&self.state);
+            let Question { key, number, .. } = question;
+            if state.asked.get(&key).map(|asked| asked.number) != Some(number) {
+                continue; // forgotten
+            }
+            let after = state.asked.remove(&key).and_then(|asked| asked.after);
+            let first = state.told.is_empty();
+            let answered = answer.is_ok();
+            if let Ok(answer) = answer {
+                state.told.push((key.clone(), answer));
+            }
+            if let Some((file, about)) = after {
+                self.begin(&mut state, &volumes, key, file, about);
+            }
+            drop(state);
+            if first && answered {
+                let waker = lock(&self.waker).clone();
+                if let Some(waker) = waker {
+                    waker();
+                }
+            }
+        }
+    }
+}
+
+/// The places where volumes are mounted.
+#[derive(Clone, Debug, Default)]
+struct Volumes(Vec<PathBuf>);
+
+impl Volumes {
+    /// Read from the kernel: no disk is asked.
+    #[cfg(target_os = "linux")]
+    fn of_this_system() -> Self {
+        Self::parse(&std::fs::read("/proc/self/mountinfo").unwrap_or_default())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn of_this_system() -> Self {
+        Self::default()
+    }
+
+    /// The fifth field of a line is the place, with blanks and backslashes as octal numbers.
+    #[cfg(target_os = "linux")]
+    fn parse(mountinfo: &[u8]) -> Self {
+        use std::os::unix::ffi::OsStringExt;
+
+        let plain = |field: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut rest = field;
+            while let Some((&first, after)) = rest.split_first() {
+                let code = after
+                    .get(..3)
+                    .filter(|_| first == b'\\')
+                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+                bytes.push(code.unwrap_or(first));
+                rest = if code.is_some() { &after[3..] } else { after };
+            }
+            PathBuf::from(OsString::from_vec(bytes))
+        };
+        let lines = mountinfo.split(|byte| *byte == b'\n');
+        let places = lines.filter_map(|line| line.split(|byte| *byte == b' ').nth(4));
+        Self(places.map(plain).collect())
+    }
+
+    /// The volume of `path`, by its names alone.
+    fn of(&self, path: &Path) -> PathBuf {
+        let mounted = self.0.iter().filter(|place| path.starts_with(place));
+        if let Some(deepest) = mounted.max_by_key(|place| place.components().count()) {
+            // The desktop mounts all its shares at one place, each in a folder of its own.
+            let share = path
+                .strip_prefix(deepest)
+                .ok()
+                .filter(|_| deepest.ends_with("gvfs"));
+            return match share.and_then(|share| share.components().next()) {
+                Some(share) => deepest.join(share),
+                None => deepest.clone(),
+            };
+        }
+        // Without a table: a drive or a share on Windows, and what macOS mounts.
+        let names = if path.starts_with("/Volumes") { 3 } else { 1 };
+        path.components().take(names).collect()
+    }
+
+    /// Where `file`, asked of `volume`, really is, when a link on the way leads to another
+    /// volume: that one and the path there. Only `volume` itself is touched.
+    fn behind_link(
+        &self,
+        file: &Path,
+        volume: &Path,
+        read_link: impl Fn(&Path) -> io::Result<PathBuf>,
+    ) -> Option<(PathBuf, PathBuf)> {
+        if !cfg!(unix) {
+            return None;
+        }
+        let steps = |path: &Path| -> Vec<OsString> {
+            let names = path.components().rev();
+            names.map(|name| name.as_os_str().to_owned()).collect()
+        };
+        let mut rest = steps(file);
+        let mut here = PathBuf::new();
+        let mut links = 0;
+        while let Some(name) = rest.pop() {
+            match Path::new(&name).components().next() {
+                Some(Component::Normal(_)) => {}
+                Some(Component::ParentDir) => {
+                    here.pop();
+                    continue;
+                }
+                Some(Component::RootDir) => {
+                    here = PathBuf::from("/");
+                    continue;
+                }
+                _ => continue,
+            }
+            let next = here.join(&name);
+            if self.of(&next) != volume {
+                let whole: PathBuf = [next.as_os_str().to_owned()]
+                    .into_iter()
+                    .chain(rest.iter().rev().cloned())
+                    .collect();
+                let other = self.of(&whole);
+                if other != volume {
+                    return Some((other, whole));
+                }
+                here = next; // on the way to where the volume is mounted
+                continue;
+            }
+            if next == volume {
+                here = next;
+                continue;
+            }
+            match read_link(&next) {
+                Ok(target) => {
+                    links += 1;
+                    if links > MOST_LINKS {
+                        return None;
+                    }
+                    rest.extend(steps(&target));
+                }
+                Err(_) => here = next,
+            }
+        }
+        None
+    }
+}
+
+fn read_link(path: &Path) -> io::Result<PathBuf> {
+    std::fs::read_link(path)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    fn volumes(places: &[&str]) -> Volumes {
+        Volumes(places.iter().map(PathBuf::from).collect())
+    }
+
+    /// `/nas/…` answers when the test says so, everything else at once. The answer is how often
+    /// a file was looked at.
+    struct Disk {
+        questions: DiskQuestions<&'static str, usize>,
+        begun: mpsc::Receiver<&'static str>,
+        nas: mpsc::Sender<()>,
+        woken: mpsc::Receiver<()>,
+    }
+
+    fn disk() -> Disk {
+        let (begin, begun) = mpsc::channel();
+        let (nas, answers) = mpsc::channel::<()>();
+        let answers = Mutex::new(answers);
+        let looks = Mutex::new(HashMap::new());
+        let questions = DiskQuestions::with_volumes(
+            move |file: &&'static str| {
+                let _ = begin.send(*file);
+                if file.starts_with("/nas") {
+                    let _ = lock(&answers).recv_timeout(PATIENCE);
+                }
+                let mut looks = lock(&looks);
+                let count = looks.entry(*file).or_insert(0);
+                *count += 1;
+                *count
+            },
+            || volumes(&["/", "/nas"]),
+        );
+        let (wake, woken) = mpsc::channel();
+        questions.set_waker(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        Disk {
+            questions,
+            begun,
+            nas,
+            woken,
+        }
+    }
+
+    impl Disk {
+        fn ask(&self, files: &[&'static str]) {
+            let about = |file: &&'static str| ((*file).to_owned(), Some((*file).into()), *file);
+            self.questions.ask(files.iter().map(about));
+        }
+
+        fn next(&self, count: usize) -> Vec<(String, usize)> {
+            let mut told = Vec::new();
+            while told.len() < count {
+                self.woken.recv_timeout(PATIENCE).expect("an answer");
+                told.extend(self.questions.take());
+            }
+            told.sort();
+            told
+        }
+    }
+
+    #[test]
+    fn a_silent_volume_keeps_nothing_of_the_others_back() {
+        let disk = disk();
+        disk.ask(&["/nas/film", "/a", "/nas/other", "/b"]);
+        assert_eq!(disk.next(2), [("/a".to_owned(), 1), ("/b".to_owned(), 1)]);
+        assert!(disk.questions.awaits("/nas/film") && disk.questions.awaits("/nas/other"));
+        assert!(!disk.questions.awaits("/a"));
+        disk.nas.send(()).unwrap();
+        disk.nas.send(()).unwrap();
+        assert_eq!(disk.next(2).len(), 2);
+    }
+
+    #[test]
+    fn a_file_asked_for_again_is_looked_at_once_more_and_not_twice_at_a_time() {
+        let disk = disk();
+        disk.ask(&["/nas/film"]);
+        assert_eq!(disk.begun.recv_timeout(PATIENCE), Ok("/nas/film"));
+        for _ in 0..3 {
+            disk.ask(&["/nas/film"]);
+        }
+        assert!(disk.begun.try_recv().is_err());
+        disk.nas.send(()).unwrap();
+        assert_eq!(disk.next(1), [("/nas/film".to_owned(), 1)]);
+        assert_eq!(disk.begun.recv_timeout(PATIENCE), Ok("/nas/film"));
+        disk.nas.send(()).unwrap();
+        assert_eq!(disk.next(1), [("/nas/film".to_owned(), 2)]);
+        assert!(!disk.questions.awaits("/nas/film"));
+    }
+
+    #[test]
+    fn an_answer_about_a_forgotten_file_goes_nowhere() {
+        let disk = disk();
+        disk.ask(&["/nas/film", "/nas/next"]);
+        assert_eq!(disk.begun.recv_timeout(PATIENCE), Ok("/nas/film"));
+        assert!(disk.questions.retain(|key| key == "/nas/next"));
+        assert!(!disk.questions.retain(|_| true));
+        // Listed anew before the old answer came: only the new one counts.
+        disk.ask(&["/nas/film"]);
+        for _ in 0..3 {
+            disk.nas.send(()).unwrap();
+        }
+        let told = disk.next(2);
+        assert_eq!(
+            told,
+            [("/nas/film".to_owned(), 2), ("/nas/next".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn a_look_that_fails_does_not_stop_the_next_one() {
+        let questions = DiskQuestions::new(|fail: &bool| assert!(!fail, "broken file"));
+        let (wake, woken) = mpsc::channel();
+        questions.set_waker(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        questions.ask([
+            ("bad".to_owned(), None, true),
+            ("good".to_owned(), None, false),
+        ]);
+        woken.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(questions.take(), [("good".to_owned(), ())]);
+        assert!(!questions.awaits("bad"));
+    }
+
+    #[test]
+    fn the_table_of_the_kernel_names_the_volume_of_a_path() {
+        let table = "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+                     40 22 0:44 / /mnt/My\\040Films rw - nfs4 server:/films rw\n\
+                     41 22 8:3 / /home rw - ext4 /dev/sda3 rw";
+        let table = [
+            table.as_bytes(),
+            b"\n50 22 0:50 / /mnt/\xff rw - nfs4 server:/odd rw",
+            b"\n51 22 0:51 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
+        ]
+        .concat();
+        let volumes = Volumes::parse(&table);
+        let of = |path: &str| volumes.of(Path::new(path));
+        assert_eq!(of("/mnt/My Films/a.mkv"), Path::new("/mnt/My Films"));
+        assert_eq!(of("/mnt/My Films 2/a.mkv"), Path::new("/"));
+        assert_eq!(of("/home/user/a.mkv"), Path::new("/home"));
+        let gvfs = Path::new("/run/user/1000/gvfs");
+        assert_eq!(
+            of("/run/user/1000/gvfs/smb-share:a/b.mkv"),
+            gvfs.join("smb-share:a")
+        );
+        assert_eq!(of("/run/user/1000/gvfs"), gvfs);
+    }
+
+    #[test]
+    fn a_link_is_followed_to_the_volume_it_leads_to_and_that_one_is_not_touched() {
+        let volumes = volumes(&["/", "/home", "/mnt/nas"]);
+        let links = [
+            ("/home/user/Videos", "/mnt/nas/films"),
+            ("/home/user/Near", "../user/Films"),
+            ("/home/user/Round", "Round"),
+            ("/mnt/nas/films/back", "/home/user/Films"),
+        ];
+        let touched = RefCell::new(Vec::new());
+        let read = |path: &Path| {
+            touched.borrow_mut().push(path.to_owned());
+            let link = links.iter().find(|(link, _)| Path::new(link) == path);
+            link.map(|(_, target)| PathBuf::from(target))
+                .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+        };
+        let behind = |file: &str, volume: &str| {
+            touched.borrow_mut().clear();
+            let place = volumes.behind_link(Path::new(file), Path::new(volume), read);
+            for path in touched.borrow().iter() {
+                assert_eq!(volumes.of(path), Path::new(volume), "{path:?} was touched");
+            }
+            place
+        };
+        assert_eq!(
+            behind("/home/user/Videos/a.mkv", "/home"),
+            Some(("/mnt/nas".into(), "/mnt/nas/films/a.mkv".into()))
+        );
+        assert_eq!(behind("/home/user/Films/a.mkv", "/home"), None);
+        assert_eq!(behind("/home/user/Near/a.mkv", "/home"), None);
+        assert_eq!(behind("/home/user/Round/a.mkv", "/home"), None);
+        assert_eq!(behind("/mnt/nas/films/a.mkv", "/mnt/nas"), None);
+        assert_eq!(
+            behind("/mnt/nas/films/back/a.mkv", "/mnt/nas"),
+            Some(("/home".into(), "/home/user/Films/a.mkv".into()))
+        );
+    }
+
+    #[test]
+    fn a_film_behind_a_link_is_asked_of_the_volume_that_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (home, nas) = (root.join("home"), root.join("nas"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&nas).unwrap();
+        std::os::unix::fs::symlink(&nas, home.join("Videos")).unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let places = vec![PathBuf::from("/"), home.clone(), nas];
+        let questions = DiskQuestions::with_volumes(
+            move |silent: &bool| {
+                if *silent {
+                    let _ = lock(&held).recv_timeout(PATIENCE);
+                }
+            },
+            move || Volumes(places.clone()),
+        );
+        let (wake, woken) = mpsc::channel();
+        questions.set_waker(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        questions.ask([
+            ("nas".to_owned(), Some(home.join("Videos/a.mkv")), true),
+            ("home".to_owned(), Some(home.join("b.mkv")), false),
+        ]);
+        woken.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(questions.take(), [("home".to_owned(), ())]);
+        assert!(questions.awaits("nas"));
+        drop(release);
+        woken.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(questions.take(), [("nas".to_owned(), ())]);
+    }
+}

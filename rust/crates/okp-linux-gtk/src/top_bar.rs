@@ -662,6 +662,22 @@ impl CommandField {
         self.results.queue_resize();
     }
 
+    /// Rebuild the results that are on screen, and keep the one that is selected.
+    pub(crate) fn refresh_in_place(&self) {
+        if !self.active.get() || self.entry.text().trim().is_empty() {
+            return;
+        }
+        let selected = self.actions.borrow().get(self.selected.get()).cloned();
+        self.refresh();
+        let place = selected.and_then(|selected| {
+            let actions = self.actions.borrow();
+            actions.iter().position(|action| *action == selected)
+        });
+        if let Some(place) = place {
+            self.select(place);
+        }
+    }
+
     fn select(&self, index: usize) {
         let rows = self.rows.borrow();
         let index = index.min(rows.len().saturating_sub(1));
@@ -675,7 +691,7 @@ impl CommandField {
         }
     }
 
-    fn move_selection(&self, delta: i32) {
+    pub(crate) fn move_selection(&self, delta: i32) {
         let count = self.rows.borrow().len() as i32;
         if count == 0 {
             return;

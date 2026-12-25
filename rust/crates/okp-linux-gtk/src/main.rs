@@ -99,6 +99,7 @@ mod controls;
 mod css;
 mod desktop_theme;
 mod dialogs;
+mod disk_facts;
 mod feedback;
 mod file_reveal;
 mod geometry_diagnostics;
@@ -1403,8 +1404,8 @@ struct EmptySurface {
     history_scrolled: Rc<Cell<bool>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
-    /// What the disk last told of the listed media, and whether it was there.
-    known: Rc<RefCell<HashMap<String, (okp_core::recents_shelf::HistoryItem, bool)>>>,
+    /// What the disk told of the media in Home, History and the search.
+    facts: Rc<disk_facts::DiskFacts>,
     /// Shows a newer list on the History page as it is, with its filter, search and scroll.
     history_update: Rc<RefCell<Option<HistoryUpdate>>>,
     /// Builds the next rows of a page that is prepared ahead; true once it has them all.
