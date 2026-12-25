@@ -111,7 +111,7 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: 
             format!("Content-Range: bytes 0-0/{LENGTH}\r\nETag: \"one\"\r\n"),
             vec![0],
         )
-    } else if away && route.ends_with("/PlaybackInfo") {
+    } else if away && (route.ends_with("/PlaybackInfo") || route.ends_with("/Items")) {
         (503, String::new(), Vec::new())
     } else {
         let json = if route.ends_with("/Users/AuthenticateByName") {
@@ -619,4 +619,27 @@ fn a_film_a_new_content_policy_hides_is_let_go_and_the_viewer_is_told_once() {
     server.gone.store(false, Ordering::SeqCst);
     let again = Player::start(&server, folder.path(), false);
     assert_eq!(again.play(false).1, 1205.0);
+}
+
+/// The outage before it was said already. That the film is let go is something else.
+#[test]
+fn the_viewer_is_told_that_a_film_is_let_go_also_after_an_outage() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 1200.0, true, false);
+    server.away.store(true, Ordering::SeqCst);
+    player.new_policy(Some(&stream));
+    player.poll(Some(&stream), 2400.0, true, false);
+    assert_eq!(player.notices.borrow().len(), 1);
+    server.away.store(false, Ordering::SeqCst);
+    server.gone.store(true, Ordering::SeqCst);
+    player.poll(Some(&stream), 2500.0, false, false);
+    let notices = player.notices.borrow();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(
+        notices[1],
+        "Your place in this film is not kept from here on."
+    );
 }

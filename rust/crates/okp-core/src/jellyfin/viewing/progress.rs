@@ -63,6 +63,8 @@ pub(super) struct Playback {
     last_save: Option<Instant>,
     was_playing: bool,
     observed_playing: bool,
+    /// Its address is that of a saved row, which ends with the content policy.
+    pub(super) saved_row: bool,
     /// The content policy changed since this film was opened, and has not been asked about it.
     pub(super) unproven: bool,
     /// How often the places had been cleared when `main` was read.
@@ -237,6 +239,9 @@ impl Viewing {
             last_save: None,
             was_playing: false,
             observed_playing: false,
+            saved_row: reply["stream"]
+                .as_str()
+                .is_some_and(crate::jellyfin::is_saved_playlist_stream),
             unproven: false,
             read_at: profile.read_at(),
         });

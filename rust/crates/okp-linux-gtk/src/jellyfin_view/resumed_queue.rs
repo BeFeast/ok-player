@@ -6,6 +6,9 @@ use super::*;
 use crate::queue_resume::{self, Chosen, Waits};
 use okp_session::queue_handoff::JellyfinRows;
 
+/// How long a content policy that did not get through waits, while a film needs it.
+const POLICY_RETRY: Duration = Duration::from_secs(30);
+
 impl LibrarySurface {
     /// Ask the signed-in account for the titles that wait for it. `chosen` is the one the
     /// viewer asked for.
@@ -54,7 +57,9 @@ impl LibrarySurface {
         let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
             return;
         };
-        if self.private_policy.take() || (self.policy_owed.get() && !self.policy_sent.get()) {
+        if self.private_policy.take()
+            || (self.policy_owed.get() && self.policy_sent.get() != Some(false))
+        {
             self.epoch.set(self.epoch.get() + 1);
             self.apply_visibility_mode(user, false, true);
         }
@@ -164,6 +169,18 @@ impl LibrarySurface {
     /// The private session is over, and so is what the policy asked for in it would end.
     pub(super) fn leave_private_policy(&self) {
         if self.private_policy.get() && self.is_signed_in() && self.takes_a_policy() {
+            self.resume_queue(None);
+        }
+    }
+
+    /// A film plays, and the core keeps no place of it until a policy gets through.
+    pub(super) fn retry_policy(&self) {
+        let failed = self.policy_failed.get();
+        if self.policy_sent.get().is_none()
+            && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
+            && self.viewing.followed().is_some()
+            && self.sends_owed_policy()
+        {
             self.resume_queue(None);
         }
     }

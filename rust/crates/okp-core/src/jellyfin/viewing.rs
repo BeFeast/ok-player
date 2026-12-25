@@ -121,7 +121,7 @@ impl Viewing {
         }
         self.active.retain_mut(|open| {
             open.unproven = true;
-            !super::is_saved_playlist_stream(open.stream())
+            !open.saved_row
         });
         self.private = private;
         self.posters = None;

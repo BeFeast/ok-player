@@ -497,10 +497,10 @@ impl Viewing {
         }
         // `unknown`: its place is not to be kept, which is no failure.
         if let Some(error) = error
-            && !said
+            && !(said && goes_on)
             && reply["unknown"] != true
         {
-            self.say(error); // once, not at every attempt
+            self.say(error); // once, not at every attempt, and again when it is the last one
         }
         if goes_on {
             self.catch_up(stream, sample);

@@ -98,6 +98,19 @@ fn a_film_the_new_policy_hides_is_not_followed_and_that_is_said_without_its_name
 }
 
 #[test]
+fn nothing_is_said_of_a_hidden_film_that_is_closed_already() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = opened();
+    answers.extend([rows(&json!([])), rows(&json!([for_adults()]))]);
+    let (url, _) = serve_with_headers(answers);
+    let (mut client, stream) = plays(dir.path(), &url);
+    request(&mut client, policy(dir.path(), false, false));
+    let closed = request(&mut client, observe(&stream, 2400.0, true));
+    assert_eq!(closed["unknown"], true, "{closed}");
+    assert_eq!(kept(dir.path()), [1200.0]);
+}
+
+#[test]
 fn a_private_policy_ends_the_following_for_good() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _) = serve_with_headers(opened());
@@ -182,6 +195,7 @@ fn a_saved_row_ends_with_its_policy_and_a_library_film_does_not() {
         (200, account(1), ""),
         rows(&json!([row])),
         (200, original(&["edit"]), ""),
+        rows(&json!([row])),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);
@@ -190,6 +204,7 @@ fn a_saved_row_ends_with_its_policy_and_a_library_film_does_not() {
     let stream = saved_film(&mut client, &profile);
     assert!(!outlives_policy(stream.as_str().unwrap()));
     request(&mut client, observe(&stream, 1200.0, false));
+    saved_film(&mut client, &profile); // another queue: the address is dead before the policy
     request(&mut client, public);
     let after = request(&mut client, observe(&stream, 4800.0, true));
     assert_eq!(after["unknown"], true, "{after}");

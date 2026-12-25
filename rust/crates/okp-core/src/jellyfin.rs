@@ -763,6 +763,11 @@ impl Jellyfin {
                             match answer {
                                 Ok(allowed) => {
                                     self.viewing.prove(sample.stream(), allowed);
+                                    if !allowed && sample.stopped() {
+                                        // It is closed already: there is nothing left to say.
+                                        return Ok(json!({"error":Failure::NotKept.message(),
+                                            "expired":false, "unknown":true}));
+                                    }
                                     if !allowed {
                                         return Err(Failure::NotKept);
                                     }

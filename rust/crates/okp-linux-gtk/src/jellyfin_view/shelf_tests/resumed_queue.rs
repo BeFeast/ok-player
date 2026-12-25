@@ -1186,7 +1186,8 @@ fn a_library_film_keeps_its_place_when_the_content_policy_changes_over_it() {
 fn a_film_opened_over_a_private_one_has_its_place_after_the_session() {
     on_gtk_thread(|| {
         // The viewer chooses before the player noticed that the session is over, or after it.
-        for noticed in [false, true] {
+        // Or while the policy that was asked for in the session is still on its way.
+        for (noticed, late) in [(false, false), (true, false), (false, true)] {
             let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Harbour")];
             let server = Server::start(films);
             let folder = tempfile::tempdir().unwrap();
@@ -1197,6 +1198,9 @@ fn a_film_opened_over_a_private_one_has_its_place_after_the_session() {
             player.sign_in(&server);
             let private = player.open(FILM);
             player.poll_at(70.0);
+            if late {
+                player.library.set_show_adult(true);
+            }
             crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
             if noticed {
                 player.poll_at(75.0);
@@ -1239,5 +1243,43 @@ fn a_film_the_public_policy_hides_is_not_opened_over_a_private_one() {
         let toasts = player.toasts.borrow();
         assert!(toasts.iter().all(|toast| !toast.contains("Harbour")));
         player.keeps_no_place();
+    });
+}
+
+/// #1606: the server was away as the policy was switched. The film plays on, and its place is kept
+/// once the policy gets through, without closing the film for that.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_policy_that_did_not_get_through_is_sent_again_over_the_film() {
+    on_gtk_thread(|| {
+        for by_itself in [false, true] {
+            let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::start(&server, folder.path());
+            let stream = player.open(FILM);
+            player.poll_at(20.0);
+            server.host.away.store(true, Ordering::SeqCst);
+            player.library.set_show_adult(true);
+            player.settle();
+            player.poll_at(30.0);
+            server.host.away.store(false, Ordering::SeqCst);
+            assert!(player.library.policy_owed.get());
+            if by_itself {
+                player.poll_at(40.0);
+                assert!(player.library.policy_owed.get(), "not at every poll");
+                let long_ago = Instant::now().checked_sub(Duration::from_secs(31));
+                player.library.policy_failed.set(long_ago);
+                player.poll_at(41.0);
+            } else {
+                player.library.shown();
+                player.settle();
+            }
+            assert!(!player.library.policy_owed.get());
+            assert_eq!(player.stream(), stream, "the film plays on");
+            player.poll_at(80.0);
+            player.open_local("other.mkv");
+            player.poll();
+            player.continues(&[(FILM, 80)]);
+        }
     });
 }
