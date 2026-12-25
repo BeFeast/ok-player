@@ -255,7 +255,12 @@ public sealed class JellyfinBrowserTests : IDisposable
         await _browser.OpenAsync(Row("Shows"));
         await _browser.OpenAsync(Row("Space"));
         await _browser.OpenAsync(Row("Season 1"));
-        Core["children"] = _ => Refusal;
+        using var chosen = new ManualResetEventSlim(); // else the page can be gone before anything is chosen on it
+        Core["children"] = _ =>
+        {
+            chosen.Wait(TimeSpan.FromSeconds(30));
+            return Refusal;
+        };
         Core["play"] = _ =>
         {
             SpinWait.SpinUntil(() => _browser.Notice is not null, TimeSpan.FromSeconds(30));
@@ -263,6 +268,7 @@ public sealed class JellyfinBrowserTests : IDisposable
         };
         var more = _browser.LoadMoreAsync(); // the server gets this one first
         var play = _browser.PlayAsync(Row("One").Video!);
+        chosen.Set();
         await more;
         Assert.Null(await play);
     }
