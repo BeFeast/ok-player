@@ -631,7 +631,7 @@ pub(crate) struct LibrarySurface {
     policy_owed: Cell<bool>,
     /// It was sent, and its answer is on its way. Whether it is that of a private session.
     policy_sent: Cell<Option<bool>>,
-    /// How many films were asked for and not answered yet.
+    /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
@@ -3241,8 +3241,9 @@ impl LibrarySurface {
             chosen: self.state.borrow().chosen_open_serial,
         });
         self.show_toast("Opening…");
-        // Not when it would end the song that plays: the film comes back under either policy.
-        if self.takes_a_policy() {
+        // Not when it would end the song that plays over a film of the private session. The place in
+        // any other film is kept only when it opens under the public policy.
+        if okp_core::jellyfin::keeps_place(&film.stream) || self.takes_a_policy() {
             self.send_due_policy();
         }
         // The client plays only what it has listed since the sign-in. A film it no longer
@@ -3445,9 +3446,11 @@ impl LibrarySurface {
         if !append {
             self.returning.take();
         }
+        self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
+                me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
                 let urls: Vec<_> = reply["streams"]
                     .as_array()
                     .into_iter()

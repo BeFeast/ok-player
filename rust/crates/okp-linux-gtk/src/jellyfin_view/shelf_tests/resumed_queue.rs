@@ -1349,9 +1349,11 @@ fn an_album_under_a_film_plays_again_after_the_private_session() {
         let song = player.play_album();
         let film = player.open(FILM);
         player.is_on_screen(&film);
+        player.poll_at(20.0);
         player.set_private(false);
-        player.poll();
-        player.poll();
+        player.poll_at(21.0);
+        player.poll_at(22.0);
+        assert_eq!(player.told("Your place in this film"), 0, "it was private");
         assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
         player.return_to_film(); // the pill
         player.settle();
@@ -1387,6 +1389,7 @@ fn another_film_does_not_wait_for_an_album_that_is_set_aside() {
             if under_a_film {
                 let film = player.open(FILM);
                 player.is_on_screen(&film);
+                player.poll_at(20.0);
             }
             player.set_private(false);
             for _ in 0..5 {
@@ -1591,9 +1594,95 @@ fn a_private_session_asks_for_no_kept_edition() {
             playing.as_ref().unwrap().version.clone()
         };
         player.open(FILM);
-        assert_eq!(version(), None, "the kept one, which the core names");
+        assert_eq!(version().as_deref(), Some("edit2"), "the kept one");
         player.set_private(true);
         player.open(FILM);
         assert_eq!(version().as_deref(), Some("edit1"), "the first of two");
+    });
+}
+
+/// #1618: an album of the private session was played over a public film.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_public_film_keeps_its_place_when_it_returns_from_under_a_private_album() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.poll_at(20.0);
+        player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        player.set_private(true);
+        player.library.set_show_adult(true);
+        player.settle();
+        player.play_album();
+        player.set_private(false);
+        player.poll();
+        assert!(player.library.private_policy.get(), "the song plays on");
+        player.return_to_film();
+        player.settle();
+        let back = player.stream();
+        assert_ne!(back, film);
+        player.is_on_screen(&back);
+        player.poll_at(30.0);
+        player.poll_at(80.0);
+        assert_eq!(player.told("Your place in this film"), 0);
+        assert_eq!(player.lanes(), (MediaLane::Video, None));
+        player.open_local("other.mkv");
+        player.poll();
+        player.continues(&[(FILM, 80)]);
+    });
+}
+
+/// #1618: the policy waits for an album, and the film over it is a public one by now. The core has
+/// no place for it, and the viewer hears that at once and not when the album goes.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_opens_over_a_private_album_as_the_session_ends_says_that_it_has_no_place() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::signed_in_private(&server, folder.path());
+        player.play_album();
+        server.host.slow.store(true, Ordering::SeqCst);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+        player.library.resume_queue(None);
+        server.host.slow.store(false, Ordering::SeqCst);
+        player.settle();
+        let film = player.stream();
+        player.is_on_screen(&film);
+        for at in [5.0, 6.0, 7.0] {
+            player.poll_at(at);
+        }
+        assert_eq!(player.told("Your place in this film"), 1);
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+    });
+}
+
+/// #1618: the same for an album that is asked for as the session ends.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_policy_waits_for_an_album_that_was_asked_for() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::signed_in_private(&server, folder.path());
+        let song = player.play_album();
+        player.open_local("other.mkv");
+        player.poll();
+        let ids = vec![SONG.to_owned()];
+        player
+            .library
+            .queue_songs(MUSIC.to_owned(), ALBUM.to_owned(), ids, 0, false);
+        player.state.borrow_mut().lanes.drop_parked(); // only the request holds the policy back
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+        player.library.resume_queue(None);
+        assert!(player.library.private_policy.get());
+        player.settle();
+        assert_eq!(player.stream(), song);
+        assert!(!okp_core::jellyfin::is_withdrawn_song(&song));
     });
 }
