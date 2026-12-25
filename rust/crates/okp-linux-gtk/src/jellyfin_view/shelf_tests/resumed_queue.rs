@@ -2492,3 +2492,98 @@ fn a_link_gives_way_only_to_what_was_asked_for_after_it() {
         }
     });
 }
+
+/// Play on the card of an album whose songs are not known yet. It is chosen at the click, so what
+/// the viewer does while they are read is the later choice.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_whose_songs_are_read_first_is_chosen_at_the_click() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.play_album(); // the client has listed it
+        let play_the_card = || {
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            player
+                .library
+                .read_and_play_album(root, album, 0, false, false, |_| {});
+        };
+        let films = folder.path().join("films");
+        fs::create_dir(&films).unwrap();
+        let film_there = films.join("film.mkv");
+        fs::write(&film_there, b"media").unwrap();
+        let shows = |id: &str| {
+            let item = player.library.playing_item(&player.stream());
+            assert_eq!(item.as_deref(), Some(id));
+        };
+
+        // Back to the film under the song, before and after the click.
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.play_song("song.wav");
+        play_the_card();
+        player.return_to_film();
+        player.settle();
+        shows(FILM);
+        player.play_song("song.wav");
+        player.return_to_film();
+        play_the_card();
+        player.settle();
+        assert!(player.stream().ends_with("/Music.audio"));
+
+        // Another film of the library, and a file that opens at once.
+        play_the_card();
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        player.settle();
+        shows(OTHER);
+        play_the_card();
+        let file = player.open_local("other.mkv");
+        player.settle();
+        assert!(player.plays(&file));
+
+        // A folder is read later than the songs, and was chosen before them.
+        assert!(crate::load_selected_local_paths(
+            &player.state,
+            vec![films.clone()]
+        ));
+        play_the_card();
+        player.settle();
+        settle_playlist(&player.state);
+        assert!(player.stream().ends_with("/Music.audio"));
+        // The folder is read before the album is there, or once the file that was in front when it
+        // was chosen is back.
+        for read_first in [true, false] {
+            let file = player.open_local("other.mkv");
+            assert!(crate::load_selected_local_paths(
+                &player.state,
+                vec![films.clone()]
+            ));
+            play_the_card();
+            if read_first {
+                settle_playlist(&player.state);
+            }
+            player.settle();
+            assert!(player.stream().ends_with("/Music.audio"), "{read_first}");
+            player.return_to_film();
+            settle_playlist(&player.state);
+            assert!(player.plays(&file), "{read_first}");
+            player.play_album();
+        }
+        let links = player.state.borrow().window_open_serial;
+        play_the_card();
+        let since = player.state.borrow().window_open_serial;
+        assert_ne!(since, links, "a link from before the click gives way");
+        player.settle();
+        assert_eq!(player.state.borrow().window_open_serial, since);
+        play_the_card();
+        assert!(crate::load_selected_local_paths(
+            &player.state,
+            vec![films.clone()]
+        ));
+        player.settle();
+        settle_playlist(&player.state);
+        assert!(player.plays(&film_there));
+    });
+}

@@ -1434,7 +1434,7 @@ impl LibrarySurface {
         let private = self.state.borrow().private_session;
         // An album without songs replaces nothing.
         if !enqueue_only && start_index < tracks.len() {
-            self.choice.set(self.choice.get() + 1);
+            self.choose_album();
         }
         self.play_chosen_album(
             root_id,
@@ -1444,7 +1444,16 @@ impl LibrarySurface {
             shuffle,
             enqueue_only,
             private,
+            self.film_asked(),
         );
+    }
+
+    /// The viewer chose an album: it counts from now on, and not once its songs are there.
+    fn choose_album(&self) {
+        crate::playlist_ops::note_window_open(&self.state); // as for a film
+        crate::playlist_ops::drop_earlier_open(&self.state);
+        self.returning.take();
+        self.choice.set(self.choice.get() + 1);
     }
 
     /// The same for an album whose songs are not known yet: read them, tell `read`, and play. It
@@ -1461,7 +1470,7 @@ impl LibrarySurface {
         let Some(me) = self.me() else { return };
         let private = self.state.borrow().private_session;
         if !enqueue_only {
-            self.choice.set(self.choice.get() + 1); // at the click, not once the songs are read
+            self.choose_album();
         }
         let asked = self.film_asked();
         self.plays_asked.set(self.plays_asked.get() + 1);
@@ -1470,7 +1479,9 @@ impl LibrarySurface {
             if me.songs_hidden.get() && (enqueue_only || me.film_asked() == asked) {
                 me.show_toast(CHOOSE_ALBUM_AGAIN);
             }
-            if let Some(tracks) = tracks {
+            // Whatever was chosen while they were read is the later choice.
+            let chosen = enqueue_only || me.film_asked() == asked;
+            if let Some(tracks) = tracks.filter(|_| chosen) {
                 me.play_chosen_album(
                     root_id,
                     album_id,
@@ -1479,6 +1490,7 @@ impl LibrarySurface {
                     shuffle,
                     enqueue_only,
                     private,
+                    asked,
                 );
             }
             // Not before the album itself is asked for: a policy waits for that too.
@@ -1496,6 +1508,7 @@ impl LibrarySurface {
         shuffle: bool,
         enqueue_only: bool,
         private: bool,
+        asked: (u64, u64, u64),
     ) {
         if start_index >= tracks.len() {
             self.show_toast("No playable tracks in this album.");
@@ -1512,6 +1525,7 @@ impl LibrarySurface {
             start_index,
             enqueue_only,
             private,
+            asked,
         );
     }
 
@@ -3962,14 +3976,15 @@ impl LibrarySurface {
     ) {
         let private = self.state.borrow().private_session;
         if !append {
-            crate::playlist_ops::note_window_open(&self.state); // as for a film
-            crate::playlist_ops::drop_earlier_open(&self.state);
-            self.choice.set(self.choice.get() + 1);
+            self.choose_album();
         }
-        self.queue_chosen_songs(root, parent, ids, index, append, private);
+        let asked = self.film_asked();
+        self.queue_chosen_songs(root, parent, ids, index, append, private, asked);
     }
 
-    /// `private`: they were chosen in a private session, which may be over by now.
+    /// `private`: they were chosen in a private session, which may be over by now. `asked`:
+    /// [`Self::film_asked`] when they were chosen.
+    #[expect(clippy::too_many_arguments)]
     fn queue_chosen_songs(
         &self,
         root: String,
@@ -3978,11 +3993,9 @@ impl LibrarySurface {
         index: usize,
         append: bool,
         private: bool,
+        asked: (u64, u64, u64),
     ) {
-        if !append {
-            self.returning.take();
-        }
-        let (hidings, asked) = (self.hidings.get(), self.film_asked());
+        let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
