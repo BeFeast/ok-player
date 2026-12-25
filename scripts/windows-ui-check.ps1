@@ -5899,6 +5899,97 @@ Scenario 'jellyfin-refused-own' {
   } finally { if (-not $Panel.HasExited) { $Panel.Kill() } }
 }
 
+function Start-Album($Server) { # and its window, with the album open
+  New-Profile
+  Start-Player
+  Set-Size $MainWindow 1280 800
+  $script:JellyfinBrowser = Open-JellyfinSignedIn $Server
+  Open-Row 'Records' $JellyfinBrowser
+  Open-Row 'Evening Tide' $JellyfinBrowser
+  Open-Row 'First Light' $JellyfinBrowser
+  Assert-Named 'First Light' 'chosen'
+}
+function Add-OwnSong { # "Evening Tide" of this computer, at the end of the queue of songs
+  $music = Open-Other 'Music'
+  (Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  Find 'Play Evening Tide' 'Button' $music | Out-Null
+  (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -Last 1).SetFocus(); Send-Key 'Menu'
+  Press (Find 'Add to Queue' 'MenuItem')
+  Start-Sleep -Seconds 1
+  Close-Window $music
+}
+function Open-HomePage {
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  $frame = [Desk]::FrameOf($MainWindow)
+  foreach ($y in 280, 300) { [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + $y)) }
+  Start-Sleep -Milliseconds 300
+  if (-not (Test-Shown 'Pick up where you left off*' 'Text' $MainWindow)) { Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700 }
+}
+function Refuse-Album($Server) {
+  [Desk]::SetForegroundWindow($JellyfinBrowser) | Out-Null
+  foreach ($press in 1..2) { Press (Find 'Back' 'Button' $JellyfinBrowser); Start-Sleep -Milliseconds 500 }
+  $Server.Refuse("^GET /Items\?.*parentId=$(Get-Item32 2)\b")
+  Open-Row 'Records' $JellyfinBrowser
+  Find $Refused 'Text' $JellyfinBrowser | Out-Null
+  Start-Sleep -Seconds 1
+}
+
+# What the viewer has put beside an album stays when its library is refused (#1646).
+Scenario 'jellyfin-refused-own-kept' {
+  if (-not $StandIn) { Skip 'a file beside an album that is refused' $NoStandIn; return }
+  Start-PanelReader
+  try {
+    Step 'without auto-advance the song ends, and the file of the viewer stays in Up Next' {
+      $server = New-JellyfinServer -Refusing
+      try {
+        Start-Album $server
+        Open-HomePage
+        Add-OwnSong
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Click (Find 'Open Now Playing' 'Text' $MainWindow); Start-Sleep -Seconds 1
+        Assert (Open-UpNext) 'Up Next has not opened.'
+        Press (Find-Id 'AutoAdvanceButton' $MainWindow); Start-Sleep -Milliseconds 700
+        $before = Get-UpNext
+        Write-Line "  before: $($before -join ' / ')"
+        Save-Picture 'Up Next before the refusal' $MainWindow
+        Assert ($before -contains 'Evening Tide') 'The file was not added.'
+        Refuse-Album $server
+        $panel = Get-PanelText (Read-Panel)
+        Save-Picture 'after the refusal, without auto-advance' $MainWindow
+        Write-Line "  after: the panel $panel"
+        Assert ($panel -notlike '*Playing*') 'Something plays.'
+        $rows = (Open-UpNext) ? (Get-UpNext) : @()
+        Save-Picture 'Up Next after the refusal, without auto-advance' $MainWindow
+        Write-Line "  Up Next: '$($rows -join ' / ')'"
+        Assert (($rows -contains 'Evening Tide') -or (Test-Shown 'Evening Tide' 'Text' $MainWindow)) 'The file of the viewer is gone from the queue.'
+        foreach ($song in 'First Light', 'Slow Water', 'A Very Long Name*') { Assert (-not (Test-Shown $song 'Text' $MainWindow)) "'$song' is still in the window." }
+      } finally { Stop-Player; $server.Dispose() }
+    }
+    Step 'an album that waits under a film leaves the file of the viewer behind the way back' {
+      $server = New-JellyfinServer -Refusing
+      try {
+        Start-Album $server
+        Open-HomePage
+        Add-OwnSong
+        Open-InPlayer @((Get-FilmPath $Films[1])) $Films[1]
+        Open-HomePage
+        $back = Find-Id 'ParkedButton' $MainWindow
+        Write-Line "  before: '$($back.Current.Name)'"
+        Save-Picture 'the album waits' $MainWindow
+        Refuse-Album $server
+        Open-HomePage
+        Save-Picture 'the album was refused while it waited' $MainWindow
+        $back = Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ParkedButton' -and -not $_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
+        Assert $back 'There is no way back to the music.'
+        Write-Line "  after: '$($back.Current.Name)'"
+        Press $back
+        Assert-Named 'Evening Tide' 'the way back'
+        Save-Picture 'back at the file of the viewer' $MainWindow
+      } finally { Stop-Player; $server.Dispose() }
+    }
+  } finally { if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
 Scenario 'jellyfin-song-private' {
   if (-not $StandIn) { Skip 'an album and a private session' $NoStandIn; return }
   Start-PanelReader
@@ -5958,6 +6049,27 @@ Scenario 'tracks-of-a-film' {
     $again = & $all
     Write-Line "  the first film again: $again"
     Assert ($again -eq $first) 'The first film has lost its tracks.'
+  }
+  Step 'the next episode of a queue goes on with the tracks that were chosen' {
+    New-Profile
+    $folder = New-Item -ItemType Directory -Force (Join-Path $Media 'Episodes')
+    foreach ($number in 1, 2) { Copy-Item (Get-FilmPath $Films[0]) (Join-Path $folder "Tidewater S01E0$number.mkv") -Force }
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Open-InPlayer @((Join-Path $folder 'Tidewater S01E01.mkv')) 'Tidewater S01E01'
+    Get-Tracks 'Audio' 'fra'
+    Get-Tracks 'Subtitles' 'Off'
+    $first = & $all
+    Write-Line "  the first episode: $first"
+    Assert ($first -match "$mark\s+fra" -and $first -notmatch "subtitles '[^']*$mark") 'The tracks were not chosen.'
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Tidewater S01E02*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    $second = & $all
+    Write-Line "  the second episode: $second"
+    Save-Picture 'the second episode' $MainWindow
+    Assert ($second -eq $first) 'The second episode has other tracks.'
   }
   Step 'a film with its second sound comes after a video with one' {
     New-Profile

@@ -124,7 +124,7 @@ jobs:
           - { name: jellyfin-shelf, scenarios: "'jellyfin-shelf'" }
           - { name: jellyfin-server, scenarios: "'jellyfin-server'" }
           - { name: jellyfin-refused, scenarios: "'jellyfin-refused', 'jellyfin-refused-film', 'jellyfin-refused-song', 'jellyfin-refused-song-end', 'jellyfin-refused-playlist'" }
-          - { name: jellyfin-refused-own, scenarios: "'jellyfin-refused-own', 'jellyfin-song-private'" }
+          - { name: jellyfin-refused-own, scenarios: "'jellyfin-refused-own', 'jellyfin-refused-own-kept', 'jellyfin-song-private'" }
           - { name: tracks, scenarios: "'tracks-of-a-film', 'chosen-jellyfin-tracks', 'waiting-queue-kept'" }
           - { name: play-next, scenarios: "'play-next'" }
           - { name: karaoke, scenarios: "'karaoke'" }
