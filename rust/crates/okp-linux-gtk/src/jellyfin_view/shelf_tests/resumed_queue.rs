@@ -2120,6 +2120,7 @@ fn a_film_that_the_server_answers_late_replaces_nothing_that_was_opened_since() 
             let folder = tempfile::tempdir().unwrap();
             let player = Player::plain_start(folder.path());
             player.sign_in(&server);
+            player.play_album(); // the client plays only what it has listed
 
             server.host.slow.store(true, Ordering::SeqCst);
             player.library.play_home_movie(FILM.to_owned(), 0.0);
@@ -2130,6 +2131,7 @@ fn a_film_that_the_server_answers_late_replaces_nothing_that_was_opened_since() 
             assert_eq!(current, Some(PlaylistItem::Local(file)));
 
             // A song asked for before the film is no later choice.
+            let albums = player.library.albums_opened.get();
             player.library.queue_songs(
                 MUSIC.to_owned(),
                 ALBUM.to_owned(),
@@ -2140,6 +2142,10 @@ fn a_film_that_the_server_answers_late_replaces_nothing_that_was_opened_since() 
             player.library.play_home_movie(FILM.to_owned(), 0.0);
             player.settle();
             assert_eq!(opened(&player), (FILM.to_owned(), player.stream()));
+            assert!(
+                player.library.albums_opened.get() > albums,
+                "the song played"
+            );
 
             // Of two films the last one opens, also when both were asked for at once.
             player.library.play_home_movie(OTHER.to_owned(), 0.0);
