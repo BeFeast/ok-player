@@ -3590,7 +3590,9 @@ impl LibrarySurface {
         let private = self.state.borrow().private_session;
         crate::playlist_ops::note_window_open(&self.state); // a link clicked before it gives way
         self.choice.set(self.choice.get() + 1);
-        self.pending_collection.take();
+        if self.pending_collection.take().is_some() {
+            self.epoch.set(self.epoch.get() + 1); // the library stays on its page behind the film
+        }
         let asked = self.film_asked();
         self.open_chosen_video(id, version, start, phone, private, asked);
     }
