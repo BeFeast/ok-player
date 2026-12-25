@@ -59,6 +59,32 @@ if [[ "${1:-}" == "--inner" ]]; then
     '
   }
 
+  # "X Y W H" of a part of the window, whole pixels, as the player last published it.
+  part() {
+    awk -v prefix="interaction: geometry part=$1 " '
+      index($0, prefix) == 1 {
+        for (i = 1; i <= NF; i++) { split($i, pair, "="); value[pair[1]] = pair[2] }
+        found = 1
+      }
+      END { printf "%d %d %d %d\n", value["local-x"], value["local-y"], value["w"], value["h"]; exit !found }
+    ' "$2" || { echo "the player published no place for $1" >&2; return 1; }
+  }
+
+  # Whether a page, and not the video, takes the pointer, by what was published from line $2 on.
+  home_is_shown() {
+    tail -n +"$2" "$1" | awk '
+      index($0, "interaction: geometry part=welcome ") == 1 { shown = / interactive=1( |$)/ }
+      END { exit !shown }
+    '
+  }
+
+  # Whether the window left the place "X Y" it had before.
+  moved_from() {
+    local x y
+    read -r x y _ _ < <(window_geometry "$1")
+    (( x - $2 > 10 || $2 - x > 10 || y - $3 > 10 || $3 - y > 10 ))
+  }
+
   wait_for_window() {
     local id=""
     for _ in $(seq 1 80); do
@@ -131,7 +157,8 @@ if [[ "${1:-}" == "--inner" ]]; then
 
   drag_and_assert_handoff() {
     local id="$1" x="$2" y="$3" label="$4" log="$5"
-    local sequence
+    local sequence from_x from_y
+    read -r from_x from_y _ _ < <(window_geometry "$id")
     sequence="$(begin_drag_sequence "$id" "$x" "$y" "$log")" || {
       echo "$label did not begin a fresh GTK drag sequence" >&2
       exit 1
@@ -148,6 +175,10 @@ if [[ "${1:-}" == "--inner" ]]; then
     assert_alive "$label"
     wait_for_drag_sequence_handoff "$log" "$sequence" || {
       echo "$label sequence $sequence did not produce a native handoff" >&2
+      exit 1
+    }
+    moved_from "$id" "$from_x" "$from_y" || {
+      echo "$label did not move the window" >&2
       exit 1
     }
   }
@@ -169,6 +200,7 @@ if [[ "${1:-}" == "--inner" ]]; then
   xdotool windowmove "$window_id" 80 80
   sleep 0.5
 
+  cancel_from=$(( $(wc -l <"$OUT_DIR/playback-app.log") + 1 ))
   # Cross the threshold, then cancel the compositor-owned move with Escape.
   cancel_sequence="$(begin_drag_sequence \
     "$window_id" "$center_x" "$center_y" "$OUT_DIR/playback-app.log")" || {
@@ -187,7 +219,19 @@ if [[ "${1:-}" == "--inner" ]]; then
     exit 1
   }
 
-  # A fresh drag must still work after cancellation.
+  # A fresh drag must still work after cancellation. Escape reaches the player as well, which
+  # goes from the video to Home; "Return to video" is the first button of its lead. The page
+  # may still settle, so its place is read again for each click.
+  for _ in $(seq 1 20); do
+    home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" && break
+    sleep 0.25
+  done
+  for _ in $(seq 1 20); do
+    home_is_shown "$OUT_DIR/playback-app.log" "$cancel_from" || break
+    read -r actions_x actions_y _ actions_h < <(part idle-actions-0 "$OUT_DIR/playback-app.log")
+    xdotool mousemove --window "$window_id" "$((actions_x + 30))" "$((actions_y + actions_h / 2))" click 1
+    sleep 0.75
+  done
   drag_and_assert_handoff \
     "$window_id" "$center_x" "$center_y" post-cancel-drag "$OUT_DIR/playback-app.log"
   xdotool windowmove "$window_id" 80 80
@@ -221,45 +265,27 @@ if [[ "${1:-}" == "--inner" ]]; then
   }
   xdotool windowactivate "$idle_window_id" >/dev/null 2>&1 || true
   sleep 2
-  # The idle process has its own log; retry once because Xvfb pointer delivery is
-  # synthetic. Every attempt is bound to its own GTK sequence so a late first
-  # handoff cannot satisfy the retry.
-  idle_sequence="$(begin_drag_sequence \
-    "$idle_window_id" 100 300 "$OUT_DIR/idle-app.log")" || {
-    echo "idle-canvas drag did not begin a fresh GTK sequence" >&2
-    exit 1
-  }
+  # Home scrolls, so its canvas does not drag the window; its top bar does. Between the page
+  # tabs and the first control on the right the bar is empty.
+  read -r _ bar_y _ bar_h < <(part idle-footer-0 "$OUT_DIR/idle-app.log")
+  read -r control_x _ _ _ < <(part idle-footer-button-0 "$OUT_DIR/idle-app.log")
+  read -r from_x from_y _ _ < <(window_geometry "$idle_window_id")
+  xdotool mousemove --window "$idle_window_id" "$((control_x - 24))" "$((bar_y + bar_h / 2))" mousedown 1
   sleep 0.2
-  xdotool mousemove_relative --sync 90 65
+  xdotool mousemove_relative --sync 40 30
+  sleep 0.2
+  xdotool mousemove_relative --sync 50 35
   sleep 0.2
   xdotool mouseup 1
   sleep 0.8
-  assert_alive idle-canvas-drag
-  if ! wait_for_drag_sequence_handoff "$OUT_DIR/idle-app.log" "$idle_sequence"; then
-    idle_sequence="$(begin_drag_sequence \
-      "$idle_window_id" 100 300 "$OUT_DIR/idle-app.log")" || {
-      echo "idle-canvas retry did not begin a fresh GTK sequence" >&2
-      exit 1
-    }
-    sleep 0.2
-    xdotool mousemove_relative --sync 90 65
-    sleep 0.2
-    xdotool mouseup 1
-    sleep 0.8
-    assert_alive idle-canvas-retry
-    wait_for_drag_sequence_handoff "$OUT_DIR/idle-app.log" "$idle_sequence" || {
-      echo "idle-canvas retry sequence $idle_sequence did not produce a native handoff" >&2
-      exit 1
-    }
-  fi
+  assert_alive home-top-bar-drag
+  moved_from "$idle_window_id" "$from_x" "$from_y" || {
+    echo "dragging the top bar of Home did not move the window" >&2
+    exit 1
+  }
   kill "$app_pid" 2>/dev/null || true
   wait "$app_pid" 2>/dev/null || true
   app_pid=""
-  idle_moves="$(awk '/interaction: player-window-move sequence=/ { count++ } END { print count + 0 }' "$OUT_DIR/idle-app.log")"
-  [[ "$idle_moves" -ge 1 ]] || {
-    echo "expected an idle-canvas move handoff, observed $idle_moves" >&2
-    exit 1
-  }
   if awk '/panicked at|fatal runtime error|Aborted|core dumped/ { print FILENAME ":" FNR ":" $0; found = 1 } END { exit !found }' \
       "$OUT_DIR/playback-app.log" "$OUT_DIR/idle-app.log"; then
     echo "window-drag smoke observed a fatal process diagnostic" >&2
@@ -275,8 +301,9 @@ if [[ "${1:-}" == "--inner" ]]; then
     'post_cancel_drag_handoff=observed' \
     'fresh_drag_begin_boundaries=observed' \
     'gtk_completion_edge=observed' \
-    'idle_canvas_handoff_survival=pass' \
-    'idle_canvas_drag_handoff=observed' \
+    'video_surface_window_moved=observed' \
+    'home_top_bar_drag_survival=pass' \
+    'home_top_bar_window_moved=observed' \
     'fatal_diagnostics=absent' >"$OUT_DIR/results.txt"
   exit 0
 fi

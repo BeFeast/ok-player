@@ -95,8 +95,8 @@ run_smoke \
   window-drag/results.txt post_cancel_drag_handoff=observed \
   window-drag/results.txt fresh_drag_begin_boundaries=observed \
   window-drag/results.txt gtk_completion_edge=observed \
-  window-drag/results.txt idle_canvas_handoff_survival=pass \
-  window-drag/results.txt idle_canvas_drag_handoff=observed \
+  window-drag/results.txt home_top_bar_drag_survival=pass \
+  window-drag/results.txt home_top_bar_window_moved=observed \
   window-drag/results.txt fatal_diagnostics=absent \
   window-drag/xvfb-evidence.txt xvfb_ready=true \
   window-drag/xvfb-evidence.txt xvfb_alive_before_teardown=true \

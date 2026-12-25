@@ -340,19 +340,20 @@ fn portability_media_smokes_use_isolated_sessions_and_wait_for_xfwm() {
 
 #[test]
 fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
-    // Drags 1-3 are the video surface, the cancelled one and the one after it; 4 is the idle
-    // canvas and 5 its retry.
+    // Drags 1-3 are the video surface, the cancelled one and the one after it, for which the
+    // smoke has to come back from Home; 4 is the top bar of Home.
     for (fault, complaint) in [
         ("", ""),
-        ("lost-4", ""),
+        ("stays-1", "video-surface-drag did not move the window"),
+        ("stays-4", "dragging the top bar of Home did not move"),
+        ("no-way-back", "post-cancel-drag sequence 3 did not"),
         ("lost-1", "video-surface-drag sequence 1 did not"),
         ("lost-2", "Escape-cancelled drag sequence 2 did not"),
         ("lost-3", "post-cancel-drag sequence 3 did not"),
-        ("late-4", "idle-canvas retry sequence 5 did not"),
         ("no-begin-3", "post-cancel-drag did not begin"),
         ("no-end", "expected at least one GTK end/cancel edge"),
         ("crash", "player exited during compositor-cancel"),
-        ("dies-in-4", "player exited during idle-canvas-drag"),
+        ("dies-in-4", "player exited during home-top-bar-drag"),
         ("panicked at x", "a fatal process diagnostic"),
         ("fatal runtime error: x", "a fatal process diagnostic"),
         ("Aborted", "a fatal process diagnostic"),
@@ -372,7 +373,8 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
                  compositor_cancel_survival=pass compositor_cancel_drag_handoff=observed \
                  post_cancel_drag=pass post_cancel_drag_handoff=observed \
                  fresh_drag_begin_boundaries=observed gtk_completion_edge=observed \
-                 idle_canvas_handoff_survival=pass idle_canvas_drag_handoff=observed \
+                 video_surface_window_moved=observed \
+                 home_top_bar_drag_survival=pass home_top_bar_window_moved=observed \
                  fatal_diagnostics=absent"
             );
         }
@@ -944,7 +946,9 @@ case "$name" in
   cc) log "cc $*" ;;
   import|ffmpeg) log "$name $*"; : >"${!#}" ;;
   magick) [[ "$*" == *playing* ]] && echo 0 || echo 1 ;;
-  xwininfo) printf '  Width: 1280\n  Height: 900\n  Map State: IsViewable\n' ;;
+  xwininfo)
+    printf '  Absolute upper-left X:  %s\n' "$(cat "$WORLD/left" 2>/dev/null || echo 0)"
+    printf '  Width: 1280\n  Height: 900\n  Map State: IsViewable\n' ;;
   rg) exec grep -E "$@" ;;
   sleep)
     # Short sleeps are polls; a long one waits for the player to come up, or for the window
@@ -958,6 +962,8 @@ case "$name" in
     mode=software-no-dri; [[ "$FAULT" == hardware ]] && mode=hardware
     echo "Renderer policy: mode=$mode flatpak=true dri-accessible=false backend=libmpv-software hwdec=no render-api=sw gsk-renderer=cairo"
     echo 'Software renderer: backend=libmpv-software format=bgr0 scene-renderer=cairo'
+    echo 'interaction: geometry part=idle-footer-0 local-x=0.0 local-y=0.0 w=1280.0 h=56.0'
+    echo 'interaction: geometry part=idle-footer-button-0 local-x=900.0 local-y=8.0 w=40.0 h=40.0'
     readlink "/proc/$$/fd/1" >"$WORLD/app-log"
     echo "$PPID" >"$WORLD/app-pid"
     log "player flatpak=${FLATPAK_ID:-} dri=${OKP_TEST_DRI_DEVICE_ROOT:-} $*"
@@ -980,13 +986,24 @@ case "$name" in
         drag=$((drag + 1))
         echo "$drag" >"$WORLD/drag"
         [[ "$FAULT" == "no-begin-$drag" ]] || event "-begin sequence=$drag" ;;
-      mouseup*)
-        [[ "$FAULT$drag" == late-45 ]] && drag=4
-        [[ "$FAULT" == "lost-$drag" || "$FAULT$(<"$WORLD/drag")" == late-44 ]] ||
+      mousemove_relative*)
+        [[ "$FAULT" == "lost-$drag" || -e "$WORLD/on-home" || -e "$WORLD/moving-$drag" ]] ||
           event " sequence=$drag"
+        : >"$WORLD/moving-$drag" ;;
+      mouseup*)
+        [[ "$FAULT" == "stays-$drag" ]] || echo "$((drag * 90))" >"$WORLD/left"
         [[ "$FAULT" == no-end ]] || event "-end sequence=$drag"
         [[ "$FAULT" != "dies-in-$drag" ]] || die ;;
-      *Escape*) [[ "$FAULT" != crash ]] || die ;;
+      *Escape*)
+        [[ "$FAULT" != crash ]] || { die; exit; }
+        : >"$WORLD/on-home"
+        actions='geometry part=idle-actions-0 local-x=150.0 local-y=300.0 w=300.0 h=40.0'
+        echo "interaction: $actions" >>"$(<"$WORLD/app-log")"
+        echo 'interaction: geometry part=welcome interactive=1' >>"$(<"$WORLD/app-log")" ;;
+      'mousemove --window 4194310 180 320 click 1')
+        [[ "$FAULT" != no-way-back ]] || exit 0
+        rm "$WORLD/on-home"
+        echo 'interaction: geometry part=welcome interactive=0' >>"$(<"$WORLD/app-log")" ;;
     esac ;;
 esac
 "#;
