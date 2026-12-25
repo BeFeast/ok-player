@@ -4909,7 +4909,7 @@ Scenario 'private-opens-youtube' {
       Assert $HasBar 'YouTube does not show it as watched in part.'
     }
     # The sign-in window of this build gets made-up cookies by itself, and a page of YouTube that no network has given.
-    Step 'a sign-in for a video of a playlist of the session keeps the playlist, and the video out of History' {
+    Step 'a video of a playlist of the session is refused without an offer to sign in, and the playlist stays' {
       New-Profile
       Set-YouTubeAnswers $server
       $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
@@ -4931,22 +4931,36 @@ Scenario 'private-opens-youtube' {
       Switch-PrivateTo $false -Playing
       [Desk]::SetForegroundWindow($MainWindow) | Out-Null
       Send-Key 'PageDown'
-      Find 'Sign in to YouTube to play this video' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Find 'YouTube asks for a sign-in to play this video. It was chosen in a private session, which does not use yours, also when it is over.*' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Save-Picture 'the video of the session is refused' $MainWindow
+      Assert (-not (Test-Shown 'Sign in to YouTube' 'Button' $MainWindow)) 'It offers to sign in.'
+      # The button of the dialog, not that of the window above it.
+      Press (Find-All 'Close' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
+      Start-Sleep -Seconds 1
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find 'Signal Hill*' 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 3
+      Assert (Open-UpNext) 'There is no Up Next.'
+      $rows = @(Get-UpNext) -join ' / '
+      Write-Line "  Up Next: $rows"
+      Save-Picture 'the playlist after the refusal' $MainWindow
+      Assert ($rows -match 'Paper Boats' -and $rows -match 'Signal Hill') "Up Next is: $rows."
+      Press (Find-Id 'ChaptersButton' $MainWindow)
+      Close-Media
+      Assert (-not (Read-History).ContainsKey($address)) 'The video is in History.'
+      Assert (-not (Test-Path (Join-Path $LocalData 'youtube-account.bin'))) 'Somebody is signed in.'
+    }
+    Step 'opened again by its link, the sign-in is offered, and the video plays with it' {
+      Open-InPlayer @($address) 'Sign in to YouTube to play this video'
       Save-Picture 'the video asks for a sign-in' $MainWindow
       Press (Find 'Sign in to YouTube' 'Button' $MainWindow)
       Find $name 'Text' $MainWindow -Seconds 40 | Out-Null
       Start-Sleep -Seconds 3
       Assert (Test-Path (Join-Path $LocalData 'youtube-account.bin')) 'Nobody is signed in.'
       Step-Forward 2
-      Assert (Open-UpNext) 'There is no Up Next.'
-      $rows = @(Get-UpNext) -join ' / '
-      Write-Line "  Up Next: $rows"
-      Save-Picture 'the playlist after the sign-in' $MainWindow
-      Assert ($rows -match 'Paper Boats' -and $rows -match 'Signal Hill') "Up Next is: $rows."
-      Press (Find-Id 'ChaptersButton' $MainWindow)
       Close-Media
-      Assert (-not (Read-History).ContainsKey($address)) 'The video is in History.'
-      Assert (-not (Test-Shown "*$name*" '' $MainWindow)) 'Home shows the video.'
+      Assert ((Get-Place $address) -gt 30) "Its place is $(Get-Place $address)."
     }
   } finally {
     $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null
@@ -4956,6 +4970,263 @@ Scenario 'private-opens-youtube' {
       Remove-Item (Join-Path (Split-Path $OwnYtDlp) 'stand-in.txt') -ErrorAction Ignore
     }
   }
+}
+
+# What the media panel of Windows and the lock screen say. It is read, and its buttons are pressed, by the interface that
+# Windows has for this. PowerShell 7 cannot reach that, so a Windows PowerShell runs beside it for as long as it takes.
+$PanelReader = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+function Await($Operation, [type]$Type) { $task = $asTask.MakeGenericMethod($Type).Invoke($null, @($Operation)); if (-not $task.Wait(8000)) { throw 'Windows does not answer.' }; $task.Result }
+$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
+foreach ($name in 'IRandomAccessStreamWithContentType', 'IRandomAccessStreamReference', 'IRandomAccessStream') { $null = [type]"Windows.Storage.Streams.$name, Windows.Storage.Streams, ContentType = WindowsRuntime" }
+$manager = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $answer = @{ Error = '' }
+  try {
+    $words = $line -split ' '
+    $session = @($manager.GetSessions()) | Where-Object { $_.SourceAppUserModelId -like '*OkPlayer*' -or $_.SourceAppUserModelId -like '*OK*Player*' } | Select-Object -First 1
+    if (-not $session) { $answer.Error = "no session of the player; there are: $(@($manager.GetSessions() | ForEach-Object { $_.SourceAppUserModelId }) -join ', ')" }
+    else {
+      switch ($words[0]) {
+        'pause' { $answer.Taken = Await ($session.TryPauseAsync()) ([bool]) }
+        'play' { $answer.Taken = Await ($session.TryPlayAsync()) ([bool]) }
+        'next' { $answer.Taken = Await ($session.TrySkipNextAsync()) ([bool]) }
+        'seek' { $answer.Taken = Await ($session.TryChangePlaybackPositionAsync([long]$words[1] * 10000000)) ([bool]) }
+      }
+      $media = Await ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+      $answer.Title = $media.Title; $answer.Artist = $media.Artist; $answer.Subtitle = $media.Subtitle
+      $answer.AlbumArtist = $media.AlbumArtist; $answer.Album = $media.AlbumTitle; $answer.Picture = 0
+      if ($null -ne $media.Thumbnail) { # its members are reached by the interfaces alone
+        $opening = [Windows.Storage.Streams.IRandomAccessStreamReference].GetMethod('OpenReadAsync').Invoke($media.Thumbnail, @())
+        $stream = Await $opening ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+        $answer.Picture = [Math]::Max(1, [long][Windows.Storage.Streams.IRandomAccessStream].GetProperty('Size').GetValue($stream)) # 1: a picture of no size
+      }
+      $answer.Status = "$($session.GetPlaybackInfo().PlaybackStatus)"
+      $answer.App = $session.SourceAppUserModelId
+    }
+  } catch { $answer.Error = "$($_.Exception.Message)" }
+  [Console]::Out.WriteLine(($answer | ConvertTo-Json -Compress)); [Console]::Out.Flush()
+}
+'@
+function Start-PanelReader {
+  $file = Join-Path $env:TEMP 'ui-check-panel.ps1'
+  Set-Content $file $PanelReader -Encoding utf8BOM
+  $start = [Diagnostics.ProcessStartInfo]::new('powershell.exe', "-NoProfile -MTA -ExecutionPolicy Bypass -File `"$file`"")
+  $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+  $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
+  $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $script:Panel = [Diagnostics.Process]::Start($start)
+}
+function Read-Panel([string]$Command = 'get') {
+  $Panel.StandardInput.WriteLine($Command)
+  $line = $Panel.StandardOutput.ReadLineAsync()
+  if (-not $line.Wait(30000) -or $null -eq $line.Result) { throw 'The reader of the media panel does not answer.' }
+  $line.Result | ConvertFrom-Json -AsHashtable
+}
+function Get-PanelText($Read) { $Read.Error ? "($($Read.Error))" : "'$($Read.Title)', '$($Read.Subtitle)', '$($Read.Artist)', '$($Read.AlbumArtist)', '$($Read.Album)', a picture of $($Read.Picture) bytes, $($Read.Status)" }
+function Assert-Named([string]$Title, [string]$When) {
+  $script:Read = $null
+  try { Wait-For "the panel to say '$Title'" { $script:Read = Read-Panel; -not $Read.Error -and $Read.Title -like "$Title*" } 15 | Out-Null }
+  finally { Write-Line "  ${When}: $(Get-PanelText $Read)" }
+}
+function Assert-Unnamed([string]$When, [double]$Seconds = 0) { # at once, and at every look for so long
+  $until = [DateTime]::UtcNow.AddSeconds($Seconds); $looks = 0; $fresh = $false
+  do {
+    $read = Read-Panel; $looks++
+    $text = Get-PanelText $read
+    # Between two files the player has no panel, and nothing is named.
+    if ($read.Error -like 'no session*' -and $looks -ge 40 -and -not $fresh) { # is it the player, or a reader that has lost it?
+      $fresh = $true; $Panel.Kill(); Start-PanelReader
+      Write-Line "  ${When}: no panel for $looks looks; a new reader says $(Get-PanelText (Read-Panel))"
+      continue
+    }
+    if ($read.Error -like 'no session*' -and $looks -lt 40) { $until = [DateTime]::UtcNow.AddSeconds([Math]::Max($Seconds, 1)); Start-Sleep -Milliseconds 250; continue }
+    Assert (-not $read.Error -and $read.Title -eq 'OK Player' -and -not "$($read.Subtitle)$($read.Artist)$($read.AlbumArtist)$($read.Album)" -and $read.Picture -eq 0) "${When}, at look ${looks}: the panel says $text."
+    if ($Seconds) { Start-Sleep -Milliseconds 250 }
+  } while ([DateTime]::UtcNow -lt $until)
+  Write-Line "  ${When}: $text, $looks looks"
+}
+function Open-AtOnce([string]$Path, [string]$Title) { # no wait for more than its name
+  $start = [Diagnostics.ProcessStartInfo]::new($App); $start.ArgumentList.Add($Path); $start.UseShellExecute = $false
+  [Diagnostics.Process]::Start($start) | Out-Null
+  Find "$Title*" 'Text' $MainWindow -Seconds 20 | Out-Null
+}
+
+Scenario 'media-panel' {
+  if (-not $StandIn) { Skip 'the media panel of Windows' $NoStandIn; return }
+  Start-PanelReader
+  $song = Join-Path $Media 'Music\Evening Tide\01 First Light.mp3'
+  try {
+    foreach ($kind in @(
+        @{ What = 'a film'; Path = (Get-FilmPath 'Blue Hour'); Title = 'Blue Hour'; Next = 'Copper Sky'; Named = 'Blue Hour'; Artist = '' },
+        @{ What = 'a song'; Path = $song; Title = '*First Light'; Next = '*Slow Water'; Named = 'First Light'; Artist = 'The Harbor Trio' })) {
+      $what = $kind.What
+      Step "the panel names $what, and loses the name as soon as a private session begins" {
+        Start-WithOneFilm
+        Open-InPlayer @($kind.Path) $kind.Title
+        Assert-Named $kind.Named 'before the session'
+        if ($kind.Artist) { Assert ("$($Read.Artist)" -eq $kind.Artist) "The artist is '$($Read.Artist)'." }
+        Wait-For 'a picture' { (Read-Panel).Picture -gt 0 } 20 | Out-Null
+        Start-Sleep -Seconds 4 # its own, after the icon of the player
+        Write-Line "  with its picture: $(Get-PanelText (Read-Panel))"
+        Switch-Private -Playing
+        Assert-Unnamed 'the session has begun'
+        Save-Picture "$what in the private session" $MainWindow
+      }
+      Step "Pause, the place and Next of the panel work for $what in the session" {
+        $paused = Read-Panel 'pause'
+        Assert $paused.Taken 'Pause was not taken.'
+        Start-Sleep -Seconds 1
+        $stands = Get-PlayingTime; Start-Sleep -Seconds 2
+        Assert ((Get-PlayingTime) -eq $stands) 'It plays on after Pause.'
+        Read-Panel 'play' | Out-Null
+        Start-Sleep -Seconds 3
+        Assert ((Get-PlayingTime) -gt $stands) 'It does not play after Play.'
+        $to = $kind.Artist ? 60 : 300
+        $sought = Read-Panel "seek $to"
+        Assert $sought.Taken 'The place was not taken.'
+        Start-Sleep -Seconds 2
+        $time = Get-PlayingTime
+        Write-Line "  sent to $to s, it plays at $time s"
+        Assert ($time -ge $to - 5 -and $time -le $to + 55) "It plays at $time s."
+        Assert (Read-Panel 'next').Taken 'Next was not taken.'
+        Find "$($kind.Next)*" 'Text' $MainWindow -Seconds 15 | Out-Null
+        Assert-Unnamed 'after Next, in the session' 3
+      }
+      Step "after the session $what stays without a name, also the next one, until a file is opened again" {
+        Switch-Private -Playing
+        Find 'Private session off' 'Text' $MainWindow -Seconds 3 | Out-Null
+        Assert-Unnamed 'the session is over' 3
+        Assert (Read-Panel 'next').Taken 'Next was not taken.'
+        Start-Sleep -Seconds 2
+        Assert (-not (Test-Shown "$($kind.Next)*" 'Text' $MainWindow)) 'Next did not go on.'
+        Assert-Unnamed 'after Next, after the session' 3
+        Open-InPlayer @($kind.Path) $kind.Title
+        Assert-Named $kind.Named 'opened again'
+      }
+      Step "a session that begins before the picture of $what is there leaves none" {
+        Start-WithOneFilm
+        Open-AtOnce $kind.Path $kind.Title
+        Write-Line "  just opened: $(Get-PanelText (Read-Panel))"
+        Switch-Private -Playing
+        Assert-Unnamed 'a session at once' 10
+      }
+    }
+    Step 'what the dialog of Windows opens in a private session: whether Windows lists it as recent (only written down)' {
+      $recent = Join-Path $env:APPDATA 'Microsoft\Windows\Recent'
+      $listed = { param([string]$Name)
+        $links = @(Get-ChildItem $recent -Filter "$Name*" -File -ErrorAction Ignore).Count
+        $wide = [Text.Encoding]::Unicode.GetBytes("$Name.mkv")
+        $lists = @(Get-ChildItem (Join-Path $recent 'AutomaticDestinations'), (Join-Path $recent 'CustomDestinations') -File -ErrorAction Ignore | Where-Object {
+            [Convert]::ToHexString([IO.File]::ReadAllBytes($_.FullName)).Contains([Convert]::ToHexString($wide)) } | ForEach-Object Name)
+        "links in Recent: $links; jump lists: $($lists.Count) $($lists -join ', ')" }
+      foreach ($case in @($true, 'Winter Garden'), @($false, 'Low Tide')) {
+        Start-WithOneFilm
+        if ($case[0]) { Switch-PrivateTo $true }
+        $name = $case[1]
+        Write-Line "  $name, before: $(& $listed $name)"
+        Press (Find-Id 'HomeOpenButton' $MainWindow)
+        # Another process of Windows shows it.
+        $dialog = Wait-For 'the dialog of Windows' { $front = [Desk]::GetForegroundWindow(); if ([Desk]::ClassOf($front) -eq '#32770') { $front } } 20
+        Start-Sleep -Seconds 1
+        Set-Clipboard (Get-FilmPath $name) # the field for the name has the focus
+        Send-Key 'Ctrl+V'; Start-Sleep -Milliseconds 500; Send-Key 'Enter'
+        Find "$name*" 'Text' $MainWindow -Seconds 20 | Out-Null
+        Start-Sleep -Seconds 5
+        Write-Line "  $name, opened $($case[0] ? 'in a private session' : 'without a private session'): $(& $listed $name)"
+      }
+    }
+  } finally { if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+# A film that waits under a song while the private session is switched.
+Scenario 'media-panel-parked' {
+  if (-not $StandIn) { Skip 'the media panel of Windows and a film that waits' $NoStandIn; return }
+  Start-PanelReader
+  $toHome = {
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    $frame = [Desk]::FrameOf($MainWindow)
+    [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 300)); Start-Sleep -Milliseconds 300
+    if (-not (Test-Shown 'Pick up where you left off*' 'Text' $MainWindow)) { Press (Find 'Home' 'Button' $MainWindow) }
+    Find 'Pick up where you left off*' 'Text' $MainWindow | Out-Null
+  }
+  $playSong = { # from the Music window: only such a song lets the film wait, one from Explorer takes its place
+    & $toHome
+    $music = Open-Other 'Music'
+    Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+    (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Press (Find 'Play First Light' 'Button' $music)
+    Start-Sleep -Seconds 3
+    Close-Window $music
+    & $toHome
+    Find-Id 'ParkedButton' $MainWindow | Out-Null
+  }
+  try {
+    Step 'a film that only waited during the session has its name again when it comes back' {
+      Start-WithOneFilm
+      Open-InPlayer @(Get-FilmPath 'Blue Hour') 'Blue Hour'
+      & $playSong
+      Switch-PrivateTo $true
+      Switch-PrivateTo $false
+      Assert-Unnamed 'the song, which was open in the session'
+      Press (Find-Id 'ParkedButton' $MainWindow)
+      Find 'Blue Hour*' 'Text' $MainWindow | Out-Null
+      Assert-Named 'Blue Hour' 'the film is back'
+    }
+    Step 'a film of the session that waits has no name when it comes back' {
+      Start-WithOneFilm
+      Switch-PrivateTo $true
+      Open-InPlayer @(Get-FilmPath 'Blue Hour') 'Blue Hour'
+      & $playSong
+      Switch-PrivateTo $false
+      Press (Find-Id 'ParkedButton' $MainWindow)
+      Find 'Blue Hour*' 'Text' $MainWindow | Out-Null
+      Assert-Unnamed 'the film of the session is back' 3
+    }
+    Step 'a film of the session that waits has its name again when it is chosen on Home' {
+      Start-WithOneFilm # Home has this one by its History
+      Switch-PrivateTo $true
+      Open-InPlayer @(Get-FilmPath $Films[0]) $Films[0]
+      & $playSong
+      Switch-PrivateTo $false
+      $card = Wait-For 'its card' { Find-All "*$($Films[0])*" 'Button' $MainWindow | Where-Object { $_.Current.Name -notlike 'More*' } | Select-Object -First 1 } 10
+      Write-Line "  the card: '$($card.Current.Name)'"
+      Save-Picture 'Home with a film that waits' $MainWindow
+      Press $card
+      Find "$($Films[0])*" 'Text' $MainWindow | Out-Null
+      Assert-Named $Films[0] 'chosen on Home'
+    }
+  } finally { if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+Scenario 'media-panel-youtube' {
+  if (-not $StandIn) { Skip 'the media panel of Windows and YouTube' $NoStandIn; return }
+  Start-PanelReader
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  try {
+    Step 'the videos of a playlist of the session have no name in the panel, also after it' {
+      Start-WithOneFilm
+      Set-YouTubeAnswers $server
+      $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+      Save-YtDlp $server.Port 300
+      $list = Join-Path $Media 'videos.m3u'
+      '#EXTM3U', 'https://www.youtube.com/watch?v=uicheck0002', 'https://www.youtube.com/watch?v=uicheck0003' | Set-Content $list
+      Switch-PrivateTo $true
+      Open-InPlayer @($list) 'The page of uicheck0002'
+      Assert-Unnamed 'in the session' 3
+      Switch-PrivateTo $false -Playing
+      Assert-Unnamed 'the session is over'
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find 'The page of uicheck0003' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Assert-Unnamed 'after Next, after the session' 5
+      Open-InPlayer @('https://www.youtube.com/watch?v=uicheck0003') 'The page of uicheck0003'
+      Assert-Named 'The page of uicheck0003' 'opened again'
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; if (-not $Panel.HasExited) { $Panel.Kill() } }
 }
 
 # The film comes from a server on this computer that answers when it is told to, so it loads for as long as it takes to
