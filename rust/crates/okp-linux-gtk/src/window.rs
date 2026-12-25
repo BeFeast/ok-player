@@ -1968,6 +1968,8 @@ pub(crate) fn deliver_launch_request(
 ) {
     if let LaunchRequest::Link(link) = &mut request {
         link.arrive(&state.borrow());
+    } else if state.borrow().private_session {
+        request = LaunchRequest::Private(Box::new(request));
     }
     // Another program asked for something, so a queue of the last start that is still being
     // read stays away even if this request opens nothing in the end. One that is on screen and
@@ -2028,6 +2030,17 @@ fn apply_launch_request(
             LaunchApply::Applied
         }
         LaunchRequest::Link(link) => start_link_request(delivery, state, ticket, link),
+        LaunchRequest::Private(request) => {
+            let released = launch_args::ReleasedLaunch {
+                ticket,
+                request: *request,
+            };
+            if state.borrow().private_session {
+                return apply_launch_request(delivery, state, released);
+            }
+            crate::queue_resume::opens_late_from_private(&mut state.borrow_mut());
+            open_from_private(state, || apply_launch_request(delivery, state, released))
+        }
     }
 }
 

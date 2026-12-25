@@ -1260,7 +1260,7 @@ impl Run {
 }
 
 #[test]
-fn retry_after_a_private_session_goes_on_from_history_and_the_queue_comes_back() {
+fn retry_after_a_private_session_goes_on_at_its_own_place_and_stays_private() {
     // Refused at once, and broken off at a place reached in private.
     for reached in [None, Some(2400.0)] {
         let folder = Folder::new();
@@ -1278,12 +1278,12 @@ fn retry_after_a_private_session_goes_on_from_history_and_the_queue_comes_back()
         }
         run.private(false);
         run.answer_with(&folder, NEVER);
-        assert!(crate::queue_resume::retry(&run.state, PAGE));
-        assert_eq!(run.place(), Some(1200.0));
+        retry_failed_media(&run.state);
+        assert_eq!(run.place(), Some(reached.unwrap_or(0.0)));
+        run.is_told_to_nobody();
+        assert_eq!(run.in_history(), Some(1200.0));
         run.stop();
-        let run = folder.start();
-        run.until_a_video_waits();
-        assert_eq!(run.place(), Some(1200.0));
+        assert!(!folder.page_document().exists());
     }
 }
 
@@ -2584,4 +2584,139 @@ fn the_desktop_is_told_nothing_of_a_private_queue_that_plays_on() {
     assert_ne!(desktop.title, "OK Player");
     assert_eq!(desktop.tracklist.len(), 3);
     assert!(desktop.uri.is_some() && desktop.artist.is_some());
+}
+
+#[test]
+fn retry_repeats_the_choice_of_the_viewer_as_private_as_it_was() {
+    let site = "https://example.com/episode";
+    for what in ["a file", "a page", "a video", "a video in a queue"] {
+        for (private, session_after) in [(true, false), (false, false), (false, true)] {
+            if session_after && what == "a video in a queue" {
+                continue; // the rest of that queue is private by then
+            }
+            let case = format!("{what}, private: {private}, a session after it: {session_after}");
+            let folder = Folder::new();
+            let run = folder.start();
+            run.answer_with(&folder, NEVER);
+            run.session(private);
+            match what {
+                "a file" => load_media_path(&run.state, folder.files[0].clone()),
+                "a page" => load_media_url(&run.state, site.to_owned()),
+                "a video" => load_media_url(&run.state, PAGE.to_owned()),
+                _ => {
+                    let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
+                    assert!(play_list(&run.state, rows));
+                }
+            }
+            run.session(session_after);
+            run.session(false);
+            let before = run.state.borrow().source_generation;
+            retry_failed_media(&run.state);
+
+            let state = run.state.borrow();
+            assert_ne!(state.source_generation, before, "{case}");
+            let source = current_history_source(&state).unwrap();
+            assert_eq!(
+                state.history.is_source_suppressed(&source),
+                private,
+                "{case}"
+            );
+            assert_eq!(state.playlist.is_kept_from_next_start(), private, "{case}");
+            assert_eq!(names_nothing(&state), private, "{case}");
+            assert_eq!(
+                state.remote.is_unnamed(state.source_generation),
+                private,
+                "{case}"
+            );
+            if what != "a file" {
+                assert_eq!(state.url_resolver.is_private(), private, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_waited_in_a_private_session_opens_after_it_as_a_private_one() {
+    for (private, url) in [(true, false), (true, true), (false, false)] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        run.answer_with(&folder, NEVER);
+        let public = run.items();
+        let site = "https://example.com/episode".to_owned();
+        let item = if url {
+            PlaylistItem::Url(site)
+        } else {
+            folder.item(4)
+        };
+        let request = LaunchRequest::Open(item.clone());
+        // As the launch queue kept it while a link before it was checked.
+        let request = if private {
+            LaunchRequest::Private(Box::new(request))
+        } else {
+            request
+        };
+        deliver_launch_request(&run.delivery, &run.state, request);
+        assert_eq!(current_history_source(&run.state.borrow()), Some(item));
+        if url {
+            assert!(run.state.borrow().url_resolver.is_private());
+        } else {
+            run.until_loaded();
+        }
+        if !private {
+            run.is_public();
+            run.poll();
+            assert!(!folder.page_document().exists());
+            continue;
+        }
+        run.is_told_to_nobody();
+        run.stop();
+        folder.comes_back(&public);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Told(Rc<Cell<usize>>);
+
+impl okp_core::progress_report::ProgressSink for Told {
+    fn report(&mut self, _event: okp_core::progress_report::ProgressEvent) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+#[test]
+fn a_companion_hears_nothing_of_a_private_queue_that_plays_on() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let told = Told::default();
+        run.state.borrow_mut().progress_reporter =
+            okp_core::progress_report::ProgressReporter::new(told.clone());
+        run.session(private);
+        let rows = [0, 1].map(|index| folder.item(index)).to_vec();
+        assert!(play_list(&run.state, rows));
+        run.until_loaded();
+        run.session(false);
+        run.until("it plays", |run| run.position() > 0.2);
+        let was = |what: &str| assert_eq!(told.0.take() > 0, !private, "{what}");
+        save_current_progress(&run.state);
+        was("while it plays");
+        let playback = run.playback();
+        record_progress_sample(
+            &mut run.state.borrow_mut(),
+            &folder.item(0),
+            &playback,
+            history::PlaybackPreferences::default(),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        was("a sample");
+        let entry = run.state.borrow().current_engine_entry;
+        assert!(current_item_ended(
+            &run.state,
+            entry,
+            folder.files[0].to_str(),
+            Some(120.0)
+        ));
+        was("at its end");
+    }
 }

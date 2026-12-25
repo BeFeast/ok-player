@@ -738,6 +738,9 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
                 queue.keep_from_next_start();
             }
         }
+        if front {
+            state.remote.nothing_private_is_open(); // a Play in the session came to nothing
+        }
         // The row as it is on screen: a Jellyfin title has another address in the copy.
         let shown = waiting_playlist(state).and_then(|queue| queue.list().current().cloned());
         state
@@ -963,7 +966,8 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
     if is_video(&row) {
         let mut state = state.borrow_mut();
         let state = &mut *state;
-        if chosen && !state.private_session {
+        // One that a private session chose is not public for being tried again.
+        if chosen && !state.private_session && !state.opening_from_private {
             chosen_anew(state);
             if std::mem::take(&mut private) {
                 place = place_in_history(state, &row);
