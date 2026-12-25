@@ -398,6 +398,10 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
                 queue.player.open_local("film.mkv");
                 let lanes = (MediaLane::Video, Some(MediaLane::Music));
                 assert_eq!(queue.player.lanes(), lanes);
+                // The engine takes a local file from its queue, and the way back does not wait there.
+                queue.player.until("the engine left the row", || {
+                    queue.player.playback().time_pos.is_none()
+                });
                 queue.player.return_to_film(); // the pill, and here it brings the music back
                 queue.is_loaded(true);
                 assert!(
