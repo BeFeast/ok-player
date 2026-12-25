@@ -292,6 +292,11 @@ In the profile's `remote` directory, which only the user can read:
   file cannot be read at all, or not be written the first time, Remote control does not
   start.
 
+An Apple TV may empty this directory while the app is closed, so the app keeps a copy in
+the Keychain. A version of the app from before `identity.json` keeps no copy of that
+file. If the directory is emptied while such a version is installed, the next newer one
+makes a new certificate, and every phone of version 2 has to pair once more.
+
 Whoever reads these files can act as the phones and as the player. To give a copy of
 a profile its own identity, delete its `remote` directory.
 

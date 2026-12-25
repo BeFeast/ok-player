@@ -150,6 +150,10 @@ public final class Pairing {
         do {
             info = try await started.client.finish(pairingID: started.id, ke3: ke3)
             guard info.id == id else { throw RemoteProblem.wrongPlayer }
+        } catch ConnectionFailure.otherCertificate {
+            // Seen before anything was sent, so no player has the last step.
+            secrets.dropPending(for: id)
+            throw ConnectionFailure.otherCertificate
         } catch {
             // The player may have taken the key all the same. It knows best.
             guard let winner = try await PendingPairing.signedInfo(key, id, at: [started.client.endpoint], phone: memory.clientID, transport: transport) else {
@@ -224,6 +228,7 @@ public final class Pairing {
             case "pairing_locked": (title, detail) = ("Pairing is paused", "Too many codes were not used. Wait a few minutes. It can take up to an hour.")
             case "busy": (title, detail) = ("The player is busy", "It has too many connections at the moment. Try again.")
             case "private_session": (title, detail) = ("The player is in a Private Session", "Pair when it ends.")
+            case "unavailable": (title, detail) = ("The player could not save this phone", "Its disk may be full. Free some space there, then pair again.")
             default: (title, detail) = ("Pairing did not work", "The player refused. Try again.")
             }
         case is SecretStorageFailure: (title, detail) = ("Pairing did not work", "This phone could not save the key. Unlock it and try again.")
