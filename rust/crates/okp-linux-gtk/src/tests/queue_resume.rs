@@ -2784,28 +2784,82 @@ fn the_waiting_video_that_a_private_session_plays_stays_private_until_it_waits_a
 
 #[test]
 fn a_late_private_page_that_is_refused_leaves_the_queue_of_the_viewer_public() {
+    for song in [false, true] {
+        let folder = Folder::new();
+        let run = folder.playing();
+        let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+        let configured = run
+            .state
+            .borrow_mut()
+            .url_resolver
+            .configure(missing, None, None);
+        configured.unwrap();
+        let page = "https://x.com/someone/status/1234567890".to_owned();
+        let request = LaunchRequest::Open(PlaylistItem::Url(page.clone()));
+        let request = LaunchRequest::Private(Box::new(request));
+        deliver_launch_request(&run.delivery, &run.state, request);
+        {
+            let state = run.state.borrow();
+            assert_eq!(state.current_url, Some(page));
+            assert!(state.remote.is_unnamed(state.source_generation));
+            assert!(!state.playlist.is_private());
+        }
+        if song {
+            // Over the card of the page. The pill brings back the row of the queue.
+            run.a_song_comes_and_goes(&folder);
+            run.until_loaded();
+            let state = run.state.borrow();
+            let row = current_history_source(&state).unwrap();
+            assert_eq!(row, folder.item(1));
+            assert!(!state.playlist.is_private());
+            assert!(!state.playlist.is_kept_from_next_start());
+            assert!(!state.history.is_source_suppressed(&row));
+        }
+        assert!(navigate_playlist(&run.state, 1));
+        run.until_loaded();
+        run.is_public();
+    }
+}
+
+#[test]
+fn the_waiting_video_that_a_session_tried_under_a_song_comes_back_with_its_public_queue() {
     let folder = Folder::new();
-    let run = folder.playing();
-    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
-    let configured = run
-        .state
-        .borrow_mut()
-        .url_resolver
-        .configure(missing, None, None);
-    configured.unwrap();
-    let page = "https://x.com/someone/status/1234567890".to_owned();
-    let request = LaunchRequest::Open(PlaylistItem::Url(page.clone()));
-    let request = LaunchRequest::Private(Box::new(request));
-    deliver_launch_request(&run.delivery, &run.state, request);
+    let run = folder.waiting();
+    let public = run.items();
+    run.answer_with(&folder, "exit 1");
+    run.private(true);
+    toggle_play_pause(&run.state);
+    {
+        // As the timer of the remote control sees it.
+        let mut state = run.state.borrow_mut();
+        let source = state.source_generation;
+        state.remote.keep_unnamed(source);
+    }
+    run.until_refused();
+    run.play_a_song(&folder);
+    run.private(false);
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    run.until_the_video_waits();
+    assert_eq!((run.items(), run.place()), (public.clone(), Some(77.0)));
     {
         let state = run.state.borrow();
-        assert_eq!(state.current_url, Some(page));
-        assert!(state.remote.is_unnamed(state.source_generation));
+        assert!(!state.playlist.is_private());
+        assert!(!names_nothing(&state));
+        assert!(!state.remote.is_unnamed(state.source_generation));
+    }
+    // Play opens it like any other, and History has it again.
+    run.answer_with(&folder, NEVER);
+    toggle_play_pause(&run.state);
+    {
+        let state = run.state.borrow();
+        assert!(state.url_resolver.is_resolving() && !state.url_resolver.is_private());
+        let page = PlaylistItem::Url(PAGE.to_owned());
+        assert!(!state.history.is_source_suppressed(&page));
         assert!(!state.playlist.is_private());
     }
-    assert!(navigate_playlist(&run.state, 1));
-    run.until_loaded();
-    run.is_public();
+    assert_eq!(run.place(), Some(77.0));
+    run.stop();
+    folder.comes_back(&public);
 }
 
 #[test]

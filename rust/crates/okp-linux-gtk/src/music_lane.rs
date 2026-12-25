@@ -312,11 +312,12 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if opened {
         {
             let mut state = state.borrow_mut();
-            if unnamed {
+            // The film is unnamed, but the viewer's own queue stays theirs.
+            if unnamed && state.playlist.is_private() {
                 crate::playlist_ops::chosen_in_private(&mut state);
             } else {
                 let source = state.source_generation;
-                state.remote.same_media(false, source);
+                state.remote.same_media(unnamed, source);
             }
         }
         drop_withdrawn_album(&mut state.borrow_mut());
