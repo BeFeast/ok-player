@@ -228,3 +228,256 @@ fn library_songs_behind_a_local_one_play_after_the_private_session() {
         assert!(!player.library.private_policy.get());
     });
 }
+
+/// A film anyone may see, one for adults, and a library of each kind. Adult content is shown.
+fn shown_all(server: &Server, folder: &Path) -> Player {
+    server.change(OTHER, |item| item["Tags"] = json!(["Adult"]));
+    let player = Player::plain_start(folder);
+    player.sign_in(server);
+    player.library.set_show_adult(true);
+    player.settle();
+    player
+}
+
+impl Player {
+    fn lists_on_home(&self) -> Vec<String> {
+        let model = self.library.model.borrow();
+        let mut ids: Vec<_> = model
+            .home_movies
+            .iter()
+            .map(|movie| movie.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn lists_in_library(&self) -> Vec<String> {
+        let model = self.library.model.borrow();
+        let ids = model.overview.iter().filter_map(|row| row["id"].as_str());
+        let mut ids: Vec<_> = ids.map(str::to_owned).collect();
+        ids.sort();
+        ids
+    }
+
+    fn collections(&self) -> Vec<String> {
+        let model = self.library.model.borrow();
+        let titles = model.roots.iter().filter_map(|root| root["title"].as_str());
+        titles.map(str::to_owned).collect()
+    }
+
+    fn shows_nothing(&self) -> bool {
+        self.state.borrow().current_url.is_none()
+    }
+}
+
+/// Adult content is turned off between the click on a film and the answer of the server.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_was_chosen_before_the_switch_opens_only_when_it_is_allowed() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = shown_all(&server, folder.path());
+        player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        player.library.set_show_adult(false);
+        player.settle();
+        assert!(player.shows_nothing());
+        assert_eq!(player.told("This title is not in"), 1);
+
+        // From a phone: it hears the same.
+        player.library.set_show_adult(true);
+        player.settle();
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let hears = Rc::clone(&heard);
+        let phone = PhonePlay::new(
+            || true,
+            move |message| hears.borrow_mut().push(message.to_owned()),
+        );
+        let start = VideoStart::Beginning;
+        player
+            .library
+            .play_for_phone(OTHER.to_owned(), start, phone);
+        player.library.set_show_adult(false);
+        player.settle();
+        assert!(player.shows_nothing());
+        assert_eq!(
+            *heard.borrow(),
+            ["This title is not in your Jellyfin library now."]
+        );
+
+        // The server does not answer the policy: nothing opens unchecked.
+        player.library.set_show_adult(true);
+        player.settle();
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        let asked = || server.host.lines.lock().unwrap().len();
+        let before = asked();
+        player.until("the film was asked for", || asked() > before);
+        player.library.set_show_adult(false);
+        server.host.away.store(true, Ordering::SeqCst);
+        player.settle();
+        assert!(player.shows_nothing());
+        server.host.away.store(false, Ordering::SeqCst);
+
+        // One that is allowed opens all the same.
+        player.library.set_show_adult(true);
+        player.settle();
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        player.library.set_show_adult(false);
+        player.settle();
+        player.is_on_screen(&player.stream());
+        assert_eq!(
+            player.library.playing_item(&player.stream()).as_deref(),
+            Some(FILM)
+        );
+        let toasts = player.toasts.borrow();
+        assert!(toasts.iter().all(|toast| !toast.contains("Harbour")));
+    });
+}
+
+/// The same for an album, from the Library and from the Music page.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_that_was_chosen_before_the_switch_does_not_play() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        let (music, _given) = music_page(&player);
+        player.sign_in(&server);
+        for from_the_page in [false, true] {
+            player.library.set_show_adult(true);
+            player.settle();
+            player.play_album(); // the client has listed it
+            player.open_local("other.mkv");
+            player.toasts.borrow_mut().clear();
+            if from_the_page {
+                let album = player.library.model.borrow().music_albums[0].clone();
+                assert_eq!(album.id, ALBUM);
+                music.play_remote_album(&album, 0, false, false);
+            } else {
+                let ids = vec![SONG.to_owned()];
+                player
+                    .library
+                    .queue_songs(MUSIC.to_owned(), ALBUM.to_owned(), ids, 0, false);
+            }
+            player.library.set_show_adult(false);
+            player.settle();
+            assert!(player.shows_nothing(), "{from_the_page}");
+            assert_eq!(player.told(CHOOSE_ALBUM_AGAIN), 1, "{from_the_page}");
+            player.play_album(); // chosen again
+        }
+    });
+}
+
+/// The server is away as adult content is turned off: what it cannot vouch for is not shown.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn hidden_films_leave_every_list_at_once_also_without_the_server() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        server.host.adult_library.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let player = shown_all(&server, folder.path());
+        assert_eq!(player.lists_on_home(), [FILM, OTHER]);
+        assert_eq!(player.lists_in_library(), [FILM, OTHER]);
+        assert_eq!(player.collections(), ["Movies", "Late Night"]);
+        let given = Rc::new(RefCell::new(Vec::new()));
+        let lists = Rc::clone(&given);
+        player.library.set_on_home_movies(Rc::new(move |movies, _| {
+            let ids: Vec<_> = movies.iter().map(|movie| movie.id.clone()).collect();
+            lists.borrow_mut().push(ids);
+        }));
+        let page = json!({"id":OTHER,"title":"Harbour"});
+        player.library.open_details(page, OTHER.to_owned(), 0.0);
+        player.settle();
+
+        // An answer to the old policy is on its way.
+        player.library.fetch_home_movies_fallback();
+        given.borrow_mut().clear();
+        let asked = || server.host.lines.lock().unwrap().len();
+        let before = asked();
+        player.until("the films were asked for", || asked() > before);
+        player.library.set_show_adult(false);
+        let hidden = || {
+            assert!(player.lists_on_home().is_empty());
+            assert!(player.lists_in_library().is_empty());
+            assert_eq!(player.collections(), ["Movies"], "known to be for anyone");
+            assert!(player.library.details_box.first_child().is_none());
+            let shown = player.library.browse_stack.visible_child_name();
+            assert_eq!(shown.as_deref(), Some("grid"));
+            assert!(player.library.grid.first_child().is_none());
+        };
+        hidden();
+        server.host.away.store(true, Ordering::SeqCst);
+        player.settle();
+        assert!(player.library.policy_owed.get());
+        hidden();
+        assert!(given.borrow().iter().all(Vec::is_empty), "{given:?}");
+
+        server.host.away.store(false, Ordering::SeqCst);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(31));
+        player.library.policy_failed.set(long_ago);
+        player.poll();
+        assert_eq!(player.lists_on_home(), [FILM]);
+        assert_eq!(player.lists_in_library(), [FILM]);
+        assert_eq!(player.collections(), ["Movies"]);
+    });
+}
+
+/// The switch is used while the first policy of a sign-in is on its way.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_lists_agree_with_a_switch_that_was_used_during_the_sign_in() {
+    on_gtk_thread(|| {
+        for on in [true, false] {
+            let server = two_films_and_an_album();
+            server.host.adult_library.store(true, Ordering::SeqCst);
+            server.change(OTHER, |item| item["Tags"] = json!(["Adult"]));
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.library.set_show_adult(!on);
+            player.library.server_entry.set_text(&server.url);
+            player.library.user_entry.set_text("Viewer");
+            player.library.password_entry.set_text("a secret");
+            player.library.keep_signed_in.set_active(false);
+            player.library.sign_in();
+            player.until("the policy is on its way", || {
+                player.library.policy_sent.get().is_some()
+            });
+            assert!(!player.library.is_signed_in());
+            player.library.set_show_adult(on);
+            player.settle();
+            assert!(player.library.is_signed_in());
+            let (films, libraries): (&[&str], &[&str]) = if on {
+                (&[FILM, OTHER], &["Movies", "Late Night"])
+            } else {
+                (&[FILM], &["Movies"])
+            };
+            assert_eq!(player.lists_on_home(), films, "{on}");
+            assert_eq!(player.collections(), libraries, "{on}");
+        }
+    });
+}
+
+/// A cover that was asked for as the policy changed is asked for again.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_cover_that_the_old_policy_owed_is_asked_for_again() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let asked = || {
+            let lines = server.host.lines.lock().unwrap();
+            let covers = lines.iter().filter(|line| line.contains("/Images/"));
+            covers.filter(|line| line.contains(ALBUM)).count()
+        };
+        let before = asked();
+        assert!(before > 0, "it has a cover");
+        // The server had no picture for it, so none is there yet.
+        player.library.set_show_adult(true);
+        player.settle();
+        assert!(asked() > before);
+    });
+}

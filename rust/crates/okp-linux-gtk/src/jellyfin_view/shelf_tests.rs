@@ -15,6 +15,7 @@ use std::time::Instant;
 const FILM: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
 const OTHER: &str = "51d0a6ed629f4ef78fbe19b4c451952c";
 const EPISODE: &str = "51d0a6ed629f4ef78fbe19b4c451952d";
+const MOVIES: &str = "00000000000000000000000000000901";
 const MUSIC: &str = "00000000000000000000000000000902";
 const ALBUM: &str = "00000000000000000000000000000903";
 const SONG: &str = "00000000000000000000000000000904";
@@ -71,6 +72,8 @@ struct Host {
     slow: AtomicBool,
     /// It has a library of films, which the viewer can open.
     library: AtomicBool,
+    /// It has another library, which it labels for adults.
+    adult_library: AtomicBool,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
@@ -96,6 +99,7 @@ impl Server {
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             library: AtomicBool::new(false),
+            adult_library: AtomicBool::new(false),
             music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -214,7 +218,8 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             "CollectionType":"music","IsFolder":true})]
     } else if query.contains(&format!("parentId={MUSIC}")) {
         vec![
-            json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true}),
+            json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true,
+                "ImageTags":{"Primary":"one"}}),
             json!({"Id":HIDDEN,"Name":"Another Album","Type":"MusicAlbum","IsFolder":true,
                 "Tags":["Adult"]}),
         ]
@@ -239,6 +244,16 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             sources.reverse();
         }
         return json!({"MediaSources":sources});
+    } else if route.ends_with("/UserViews") && host.adult_library.load(Ordering::SeqCst) {
+        vec![
+            json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder",
+                "CollectionType":"movies","IsFolder":true}),
+            json!({"Id":"00000000000000000000000000000906","Name":"Late Night",
+                "Type":"CollectionFolder","CollectionType":"movies","IsFolder":true,
+                "Tags":["Adult"]}),
+        ]
+    } else if query.contains(&format!("parentId={MOVIES}")) {
+        items
     } else if route.ends_with("/UserViews") && host.library.load(Ordering::SeqCst) {
         vec![
             json!({"Id":"00000000-0000-0000-0000-000000000901","Name":"Movies","Type":"CollectionFolder",
