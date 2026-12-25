@@ -633,6 +633,8 @@ pub(crate) struct LibrarySurface {
     policy_sent: Cell<Option<bool>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
+    /// When the albums of the Music page could not be read. They are asked for again.
+    albums_failed: Cell<Option<Instant>>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
@@ -898,6 +900,7 @@ impl LibrarySurface {
             policy_owed: Cell::new(false),
             policy_sent: Cell::new(None),
             plays_asked: Cell::new(0),
+            albums_failed: Cell::new(None),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
@@ -1171,6 +1174,7 @@ impl LibrarySurface {
     }
 
     fn fetch_music_albums_for_shell(&self) {
+        self.albums_failed.set(None);
         let roots: Vec<String> = self
             .model
             .borrow()
@@ -1186,7 +1190,15 @@ impl LibrarySurface {
 
     fn fetch_music_album_page(&self, root_id: String, offset: u64) {
         let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true});
+        let turn = self.policy_turn.get();
         self.send(request, move |me, reply| {
+            if me.policy_turn.get() != turn {
+                return; // a newer policy may hide some of these, and its answer lists the rest
+            }
+            if reply["error"].is_string() && reply["accessDenied"] != true {
+                me.albums_failed.set(Some(Instant::now()));
+                return;
+            }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
             let mut art_ids = Vec::new();
             let mut reached_limit = false;
@@ -1599,6 +1611,7 @@ impl LibrarySurface {
             }
             self.leave_private_policy();
             self.retry_policy(open);
+            self.retry_albums();
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);
@@ -1786,6 +1799,9 @@ impl LibrarySurface {
         if was && !enabled {
             crate::queue_resume::wait_again(&self.state, true);
             crate::music_lane::retire_jellyfin(&self.state);
+            // Now, also when the server is away. The answer lists what the policy allows.
+            self.model.borrow_mut().music_albums.clear();
+            self.notify_music_albums();
         }
         let user = self.model.borrow().user.clone();
         if let Some(user) = user {
@@ -1835,6 +1851,9 @@ impl LibrarySurface {
                 me.unusable_client.set(me.model.borrow().user.is_none());
                 me.policy_owed.set(me.model.borrow().user.is_some());
                 me.policy_failed.set(Some(Instant::now()));
+                if me.model.borrow().user.is_some() {
+                    me.albums_failed.set(Some(Instant::now())); // they come with the policy
+                }
                 me.queue_still_waits(&reply);
                 if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
                     if me.model.borrow().user.is_none() {
@@ -1867,8 +1886,10 @@ impl LibrarySurface {
                 model.shelves = Shelves::default();
                 model.overview.clear();
                 model.home_movies.clear();
+                model.music_albums.clear();
             }
             me.notify_home_movies();
+            me.notify_music_albums();
             me.set_notice(None);
             me.toolbar.set_account(&user);
             if !stays {
@@ -1925,6 +1946,7 @@ impl LibrarySurface {
         self.viewing_writable.set(false);
         self.policy_sent.set(None);
         self.plays_asked.set(0);
+        self.albums_failed.set(None);
         self.returning.take();
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
@@ -3155,7 +3177,10 @@ impl LibrarySurface {
     ) {
         // The later choice wins over a film that is still coming back.
         self.returning.take();
-        self.send_due_policy();
+        // One chosen in a private session that is over since opens under its policy.
+        if !private {
+            self.send_due_policy();
+        }
         // A new policy drops what was listed before it, and the choice was made from that.
         let mut request = json!({"action":"play","id":id,"lookup":true});
         if let Some(version) = &version {

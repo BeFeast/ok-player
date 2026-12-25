@@ -76,14 +76,14 @@ pub(crate) fn drop_withdrawn_album(state: &mut PlayerState) {
     );
 }
 
-/// Whether an album of the library is set aside that a new content policy would end.
-pub(crate) fn parks_library_album(state: &PlayerState) -> bool {
-    state.lanes.parked().is_some_and(|parked| {
-        let mut rows = parked.queue.list().items().iter();
-        rows.any(|row| {
-            matches!(row, PlaylistItem::Url(url)
-                if okp_core::jellyfin::queued_music_track(url).is_some())
-        })
+/// Whether songs of the library are set aside, or queued in front, that a new content policy
+/// would end.
+pub(crate) fn holds_library_songs(state: &PlayerState) -> bool {
+    let parked = state.lanes.parked().map(|parked| &parked.queue);
+    let queues = parked.into_iter().chain([&state.playlist]);
+    queues.flat_map(|queue| queue.list().items()).any(|row| {
+        matches!(row, PlaylistItem::Url(url)
+            if okp_core::jellyfin::queued_music_track(url).is_some())
     })
 }
 

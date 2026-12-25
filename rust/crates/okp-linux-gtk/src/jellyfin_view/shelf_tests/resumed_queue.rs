@@ -1,5 +1,7 @@
 //! A film of the library that played when the window closed comes back in the next start (#1476).
 
+mod content_switch;
+
 use super::*;
 use crate::queue_resume::{begin_queue_resume, poll_queue_resume, save_queue_for_next_start};
 
@@ -1643,23 +1645,26 @@ fn a_public_film_keeps_its_place_when_it_returns_from_under_a_private_album() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_film_that_opens_over_a_private_album_as_the_session_ends_is_still_a_private_one() {
     on_gtk_thread(|| {
-        let server = two_films_and_an_album();
-        let folder = tempfile::tempdir().unwrap();
-        let player = Player::signed_in_private(&server, folder.path());
-        player.play_album();
-        server.host.slow.store(true, Ordering::SeqCst);
-        player.library.play_home_movie(FILM.to_owned(), 0.0);
-        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
-        player.library.resume_queue(None);
-        server.host.slow.store(false, Ordering::SeqCst);
-        player.settle();
-        let film = player.stream();
-        player.is_on_screen(&film);
-        for at in [5.0, 6.0, 7.0] {
-            player.poll_at(at);
+        for editions in [1, 2] {
+            let server = two_films_and_an_album();
+            server.change(FILM, |item| item["MediaSourceCount"] = editions.into());
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::signed_in_private(&server, folder.path());
+            player.play_album();
+            server.host.slow.store(true, Ordering::SeqCst);
+            player.library.play_home_movie(FILM.to_owned(), 0.0);
+            crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+            player.library.resume_queue(None);
+            server.host.slow.store(false, Ordering::SeqCst);
+            player.settle();
+            let film = player.stream();
+            player.is_on_screen(&film);
+            for at in [5.0, 6.0, 7.0] {
+                player.poll_at(at);
+            }
+            assert_eq!(player.told("Your place in this film"), 0);
+            assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
         }
-        assert_eq!(player.told("Your place in this film"), 0);
-        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
     });
 }
 
