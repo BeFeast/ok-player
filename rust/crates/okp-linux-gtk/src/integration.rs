@@ -1673,13 +1673,11 @@ mod tests {
             let report = linux_integration_diagnostics(&snapshot);
             assert_eq!(report.matches("no answer").count(), 3, "{report}");
             for claim in ["unavailable", "missing", "unknown"] {
-                let lines = report
-                    .lines()
-                    .filter(|line| !line.starts_with("Desktop entry"));
-                assert!(
-                    !lines.into_iter().any(|line| line.contains(claim)),
-                    "{report}"
-                );
+                // Known without the tool. A build outside a checkout has no number.
+                let mut lines = report.lines().filter(|line| {
+                    !line.starts_with("Desktop entry") && !line.starts_with("Build")
+                });
+                assert!(!lines.any(|line| line.contains(claim)), "{report}");
             }
         }
         let change = UriSchemeHandlingChange {
