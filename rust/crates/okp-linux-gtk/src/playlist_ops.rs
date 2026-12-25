@@ -350,7 +350,22 @@ fn load_media_url_with_intent(
     intent: okp_core::history::HistoryOpenIntent,
     arm_replay: bool,
 ) {
-    open_url_with_intent(state, split_start_time(&url), intent, arm_replay);
+    let private = state.borrow().private_session;
+    open_url_with_intent(state, split_start_time(&url), intent, arm_replay, private);
+}
+
+/// Look pages up without the viewer's YouTube sign-in from now on, or with it again. A switch
+/// ends what the resolver has under way with it, so only a change is one.
+pub(crate) fn look_up_in_private(state: &mut PlayerState, private: bool) {
+    if state.url_resolver.is_private() != private {
+        state.url_resolver.set_private(private);
+    }
+}
+
+/// Whether a row of Up Next is looked up in private: as long as the queue of a private session
+/// plays on, as in the shared session.
+fn queue_is_private(state: &PlayerState) -> bool {
+    state.private_session || state.playlist.is_private()
 }
 
 fn open_url_with_intent(
@@ -358,6 +373,7 @@ fn open_url_with_intent(
     url: UrlStart,
     intent: okp_core::history::HistoryOpenIntent,
     arm_replay: bool,
+    private: bool,
 ) {
     let mut url = url;
     let page = PlaylistPage::parse(&url.url);
@@ -365,7 +381,7 @@ fn open_url_with_intent(
     if let Some(page) = page {
         url.url = page.into_url();
     }
-    if load_media_url_source(state, &url, intent, None) {
+    if load_media_url_source(state, &url, intent, None, private) {
         follow_open(state, PlaylistItem::Url(url.url.clone()));
         if arm_replay {
             arm_replay_cache_candidate(state, url.url);
@@ -391,11 +407,13 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     note_window_open(state);
 
     if !load_saved_copy(state, &split, false) {
+        let private = state.borrow().private_session;
         open_url_with_intent(
             state,
             split,
             okp_core::history::HistoryOpenIntent::Explicit,
             true,
+            private,
         );
     }
     true
@@ -652,6 +670,11 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     let mut guard = state.borrow_mut();
     let state = &mut *guard;
     let current = current_history_source(state);
+    // A queue that came back, or a file that needed no lookup, says what the next one is like.
+    if !state.url_resolver.is_resolving() {
+        let private = queue_is_private(state);
+        look_up_in_private(state, private);
+    }
     // Only once the engine took the current source: a URL becomes the source as its resolve
     // starts, and a prefetch then would race that open. The resolver also waits for the
     // open's own `yt-dlp` to finish (`SessionUrlResolver::open_settled`).
@@ -661,7 +684,7 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
         && state.media_load_state == network_media::MediaLoadState::Playing;
     let target = okp_session::queue_prefetch::queue_prefetch_target(
         media_active,
-        state.private_session,
+        queue_is_private(state),
         state.playlist.list(),
         current.as_ref(),
         &state.url_resolver,
@@ -704,7 +727,15 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     } else {
         // An automatic advance does not save the previous item's progress as a user choice:
         // EOF already finished it.
-        load_playlist_item(state, open.item().clone(), !open.is_automatic())
+        let private = {
+            let state = state.borrow();
+            if new_media {
+                state.private_session || across_private
+            } else {
+                queue_is_private(&state)
+            }
+        };
+        load_chosen_item(state, open.item().clone(), !open.is_automatic(), private)
     };
     let subtitles = open.subtitles().to_vec();
     {
@@ -946,6 +977,7 @@ fn load_media_url_source(
     split: &UrlStart,
     intent: okp_core::history::HistoryOpenIntent,
     playlist_request_id: Option<u64>,
+    private: bool,
 ) -> bool {
     let url = &split.url;
     if !is_playable_playlist_url(url) || crate::queue_resume::opens_later(state, url) {
@@ -986,6 +1018,7 @@ fn load_media_url_source(
         }
         let options = configured_raw_mpv_options(&state.settings);
         state.url_resolver.set_mpv_options(options);
+        look_up_in_private(&mut state, private);
         let request_id = playlist_request_id.unwrap_or(state.source_generation);
         state
             .url_resolver
@@ -1048,7 +1081,9 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
         )
     };
     let split = UrlStart { url, start };
-    let loaded = load_media_url_source(state, &split, open_intent(true), Some(request_id));
+    let private = queue_is_private(&state.borrow());
+    let intent = open_intent(true);
+    let loaded = load_media_url_source(state, &split, intent, Some(request_id), private);
     let mut player = state.borrow_mut();
     if player.playlist.is_private() {
         chosen_in_private(&mut player); // only the page was, so far
@@ -1562,6 +1597,17 @@ pub(crate) fn load_playlist_item(
     item: PlaylistItem,
     save_previous: bool,
 ) -> bool {
+    let private = queue_is_private(&state.borrow());
+    load_chosen_item(state, item, save_previous, private)
+}
+
+/// `private`: it is looked up without the viewer's sign-in. The queue it opens is not there yet.
+fn load_chosen_item(
+    state: &Rc<RefCell<PlayerState>>,
+    item: PlaylistItem,
+    save_previous: bool,
+    private: bool,
+) -> bool {
     // Saving the previous item marks a user-driven selection (see below), or a launch the queue
     // applies, which `note_window_open` does not count. EOF auto-advance passes `false`.
     let playable = match &item {
@@ -1580,7 +1626,8 @@ pub(crate) fn load_playlist_item(
             if let Some(page) = page {
                 split.url = page.into_url();
             }
-            let loaded = load_media_url_source(state, &split, open_intent(save_previous), None);
+            let loaded =
+                load_media_url_source(state, &split, open_intent(save_previous), None, private);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
             // Nothing of a private queue is left on the disk.
@@ -2788,11 +2835,13 @@ pub(crate) fn fallback_cached_replay_to_url(
     }
     // A video of the last start keeps its queue and its place.
     if !crate::queue_resume::goes_on_without_copy(state, &url) {
-        load_media_url_with_intent(
+        let looked_up_in_private = queue_is_private(&state.borrow());
+        open_url_with_intent(
             state,
-            url,
+            split_start_time(&url),
             okp_core::history::HistoryOpenIntent::Automatic,
             !private,
+            looked_up_in_private,
         );
     }
     if private {

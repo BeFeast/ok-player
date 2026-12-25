@@ -1036,7 +1036,9 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         crate::queue_resume::private_session_switched(state, false);
     }
     state.karaoke.set_private(enabled);
-    state.url_resolver.set_private(enabled);
+    // Its queue is still looked up without the viewer's sign-in once it is over.
+    let private = enabled || state.playlist.is_private();
+    crate::playlist_ops::look_up_in_private(state, private);
     if let Some(posters) = &state.url_posters {
         posters.set_private(enabled);
     }
