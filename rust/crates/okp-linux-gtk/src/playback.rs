@@ -916,7 +916,9 @@ pub(crate) fn set_repeat_mode_from_ui(
     repeat_mode: RepeatMode,
 ) {
     let mut state = state.borrow_mut();
-    state.playlist.set_repeat(repeat_mode);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_repeat(repeat_mode);
+    });
     state.settings.set_repeat_mode(repeat_mode.settings_value());
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -932,7 +934,9 @@ pub(crate) fn set_shuffle_from_ui(
     enabled: bool,
 ) {
     let mut state = state.borrow_mut();
-    state.playlist.set_shuffle(enabled);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_shuffle(enabled);
+    });
     state.settings.set_shuffle_enabled(enabled);
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -991,7 +995,9 @@ pub(crate) fn set_playback_speed_from_ui(state: &Rc<RefCell<PlayerState>>, speed
 pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     let mut state = state.borrow_mut();
     let enabled = !state.playlist.list().auto_advance();
-    state.playlist.set_auto_advance(enabled);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_auto_advance(enabled);
+    });
     state.settings.set_auto_advance_enabled(enabled);
     save_settings_or_toast(&mut state, status_toast);
 }
