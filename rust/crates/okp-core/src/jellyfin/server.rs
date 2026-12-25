@@ -39,6 +39,10 @@ pub(super) enum Failure {
     DiscImage,
     InvalidRange,
     HistoryStore,
+    /// The content policy in force does not allow the film that plays, or the server has it no more.
+    NotKept,
+    /// A title asked for by its id is not there, or the content policy hides it. Which one is not said.
+    NotListed,
 }
 
 impl Failure {
@@ -78,6 +82,8 @@ impl Failure {
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",
             Self::NoDirectPlay => "Jellyfin did not offer a compatible original for Direct Play.",
             Self::DiscImage => "OK Player cannot play disc images from Jellyfin yet.",
+            Self::NotKept => "Your place in this film is not kept from here on.",
+            Self::NotListed => "This title is not in your Jellyfin library now.",
             Self::HistoryStore => "Could not save this profile’s Jellyfin history or preference.",
             Self::InvalidRange => {
                 "The server did not return the requested media bytes. Direct Play requires HTTP range support."
