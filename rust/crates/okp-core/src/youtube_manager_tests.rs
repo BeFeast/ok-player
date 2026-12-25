@@ -924,3 +924,51 @@ fn the_progress_of_an_account_in_an_older_cache_is_neither_shown_nor_left_by_a_c
     store.clear_watched(NOW).unwrap();
     assert!(!on_disk().contains("yt_watched_percent") && on_disk().contains("vidCached01"));
 }
+
+#[test]
+fn a_clearing_replaces_a_cache_it_cannot_read_and_says_when_it_could_not() {
+    let dir = okp_test_fixtures::unique_temp_dir("okp-yt-manager-unread-cache");
+    let store = YoutubeManagerStore::new(dir.path());
+    let path = store.feed_cache_path();
+    store.clear_watched(NOW).unwrap();
+    assert!(!path.exists(), "nothing there, nothing to clear");
+    let of_another_version = r#"{"version": 99, "yt_watched_percent": 40}"#;
+    for unread in [
+        &b"{\"yt_watched_percent\": 40"[..],
+        of_another_version.as_bytes(),
+        b"\xff\"yt_watched_percent\"",
+    ] {
+        fs::write(&path, unread).unwrap();
+        store.clear_watched(NOW).unwrap();
+        let left = fs::read_to_string(&path).unwrap();
+        assert!(!left.contains("yt_watched_percent"));
+        assert_eq!(store.load_feed_cache(), FeedCache::default());
+    }
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(store.clear_watched(NOW).is_err());
+}
+
+#[test]
+fn the_lists_of_another_channel_go_and_what_was_read_without_the_account_stays() {
+    let mut cache = FeedCache::default();
+    let search = FeedKey::search("jazz");
+    let page = |id: &str| BrowsePage {
+        videos: vec![video(id, id, CH_A)],
+        channels: vec![FeedChannel {
+            channel_id: CH_A.to_owned(),
+            ..FeedChannel::default()
+        }],
+        ..BrowsePage::default()
+    };
+    cache.claim("one");
+    cache.store_page(&FeedKey::Subscriptions, &page("vidOne00001"), true, NOW);
+    cache.store_channels(&page("vidOne00001"), true, NOW);
+    cache.store_page(&search, &page("vidSearch01"), true, NOW);
+    assert!(!cache.claim("one"));
+    assert!(cache.claim("two"));
+    assert_eq!(cache.owner(), "two");
+    assert!(cache.feed(&FeedKey::Subscriptions).is_none());
+    assert!(cache.channels.is_empty() && !cache.channels_fresh(NOW));
+    assert!(cache.feed(&search).is_some());
+}

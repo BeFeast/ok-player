@@ -811,6 +811,7 @@ impl YoutubePage {
             }
             if kept.is_some() {
                 model.channel = kept;
+                self.drop_other_lists(&mut model);
             }
             // A list begun as an unknown channel goes on as it is. The next
             // refresh asks again.
@@ -826,8 +827,26 @@ impl YoutubePage {
         // Two requests may have asked at the same time: the first answer counts.
         if model.channel.is_none() {
             model.channel = found.ok();
+            self.drop_other_lists(&mut model);
         }
         Some(model.channel.clone())
+    }
+
+    /// The channel is known: the lists of another one go at once, here and on the
+    /// disk, whatever becomes of the request for its own.
+    fn drop_other_lists(&self, model: &mut Model) {
+        let Some(channel) = &model.channel else {
+            return;
+        };
+        let owner = model.cache.owner();
+        if owner.is_empty() || owner == channel.lists() {
+            return;
+        }
+        model.cache.drop_account_lists();
+        model.from_disk = false;
+        // The whole cache is written, so what another copy has cleared goes first.
+        model.catch_up(&self.store);
+        let _ = self.store.save_feed_cache(&model.cache, model.private);
     }
 
     fn fetch(

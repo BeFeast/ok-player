@@ -604,9 +604,16 @@ fn an_unknown_channel_shows_the_personal_lists_and_says_so_until_it_is_known() {
         assert_eq!(view(page, "watch_later")["account_note"], Value::Null);
     }
 
-    // Known now, but its list cannot be read: that is no list of the channel.
+    // Known now, but its list cannot be read: the personal one goes all the same.
     let reply = fetch(&page, "subscriptions", None);
     assert!(reply["error"].is_string() && reply["channel"].is_string());
+    assert!(!saved_lists(dir.path()).contains("vidPersonal"));
+    for page in [&page, &YoutubePage::new(dir.path(), false)] {
+        let shown = view(page, "subscriptions");
+        assert_eq!((&shown["loaded"], &shown["total"]), (&json!(false), &json!(0)));
+        assert_eq!(shown["account_note"], Value::Null);
+        assert_eq!(shown["channels_fresh"], false);
+    }
     fetch(&page, "subscriptions", None);
     for page in [&page, &YoutubePage::new(dir.path(), false)] {
         let shown = view(page, "subscriptions");
@@ -652,6 +659,25 @@ fn the_lists_of_an_earlier_version_and_of_another_channel_are_not_shown() {
     assert_eq!(shown["total"], 1);
     assert_eq!(shown["items"][0]["id"], "vidBrand001");
     assert!(!saved_lists(dir.path()).contains("vidPersonal"));
+}
+
+#[test]
+fn a_channel_the_shell_kept_takes_other_lists_away_also_when_its_own_do_not_come() {
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, permit, _requests) = server(vec![
+        reply_with("vidPersonal"),
+        reply_with("vidSearch01"),
+        refused(),
+    ]);
+    let page = page(dir.path(), false, &origin);
+    (0..3).for_each(|_| permit.send(()).unwrap());
+    fetch(&page, "subscriptions", Some(PERSONAL));
+    fetch(&page, "search:jazz", None);
+    assert!(fetch(&page, "subscriptions", Some(BRAND))["error"].is_string());
+    for page in [&page, &YoutubePage::new(dir.path(), false)] {
+        assert_eq!(view(page, "subscriptions")["total"], 0);
+        assert_eq!(view(page, "search:jazz")["total"], 1);
+    }
 }
 
 #[test]

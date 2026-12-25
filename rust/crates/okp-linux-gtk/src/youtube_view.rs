@@ -512,13 +512,7 @@ impl YoutubeView {
     /// Reads the sign-in on another thread, and not once the session has ended.
     fn account(&self) -> impl FnOnce() -> Account + Send + use<> {
         let (path, permit) = (self.path(), self.permit());
-        move || {
-            if permit.holds() {
-                Account::load(path)
-            } else {
-                Account::default()
-            }
-        }
+        move || Account::known(path, &permit)
     }
     fn look(&self) -> u64 {
         self.looks.set(self.looks.get() + 1);
@@ -552,9 +546,9 @@ impl YoutubeView {
         if self.is_private() {
             return false;
         }
-        let (changed, dropped) = self.data.borrow_mut().identify(account);
-        if dropped {
-            self.save_cache();
+        let (changed, written) = self.data.borrow_mut().identify(account, &self.writer);
+        if written == Some(false) {
+            self.toast.show("Could not save the feed cache");
         }
         changed
     }
@@ -639,14 +633,52 @@ impl YoutubeView {
         let permit = self.permit();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = gtk::gio::spawn_blocking(move || {
-                let mut account = match account {
-                    Some(account) => account,
-                    None if of_account => load(),
-                    None => Account::default(),
+            let mut account = account.unwrap_or_default();
+            if of_account && !private {
+                let (naming, file) = (permit.clone(), path.clone());
+                let named = gtk::gio::spawn_blocking(move || {
+                    if !account.signed() {
+                        account = load();
+                    }
+                    account.name_channel(&naming, ask);
+                    let ours = naming.holds() && account.still_at(file);
+                    (account, ours)
+                })
+                .await;
+                let Some(v) = weak.upgrade() else {
+                    return;
                 };
-                let reply =
-                    account.fetch(&permit, ask, key.as_ref(), &name, token.as_deref(), private);
+                let Ok((named, ours)) = named else {
+                    if v.generation.get() == epoch {
+                        v.busy.set(false);
+                        v.toast.show("Could not load YouTube");
+                        v.render();
+                    }
+                    return;
+                };
+                // Also when the viewer has gone on to something else: the lists of another
+                // channel go now, and not only when those of this one have come.
+                if ours && permit.holds() && v.recognise(&named) {
+                    v.render();
+                }
+                if v.generation.get() != epoch {
+                    return;
+                }
+                if !ours {
+                    // The file has another sign-in by now: ask as that one.
+                    v.busy.set(false);
+                    v.reads_channels.set(false);
+                    v.identify(true);
+                    return;
+                }
+                if !v.data.borrow().fits(&named, key.as_ref(), first) {
+                    v.read_anew(named);
+                    return;
+                }
+                account = named;
+            }
+            let result = gtk::gio::spawn_blocking(move || {
+                let reply = account.fetch(&permit, key.as_ref(), &name, token.as_deref(), private);
                 let ours = !of_account || private || !permit.holds() || account.still_at(path);
                 (account, key, reply, ours)
             })
@@ -670,19 +702,13 @@ impl YoutubeView {
                     v.identify(true);
                 }
                 Ok((account, key, Ok(page), true)) => {
-                    let fits = !of_account
-                        || private
-                        || v.data
-                            .borrow_mut()
-                            .accepts(&account, key.as_ref(), first);
-                    if !fits {
-                        // Before YouTube is asked again: that can fail, and the lists of the
-                        // other channel must not come back at the next start.
-                        v.save_cache();
-                        v.reads_channels.set(false);
-                        v.render();
-                        v.fetch_page(Some(FeedKey::Subscriptions), None, Some(account));
-                        return;
+                    if of_account && !private {
+                        if !v.data.borrow().fits(&account, key.as_ref(), first) {
+                            v.read_anew(account);
+                            return;
+                        }
+                        let owner = v.data.borrow().owner_for(&account);
+                        v.data.borrow_mut().cache.claim(&owner);
                     }
                     if !v.data.borrow_mut().page(key.as_ref(), &page, first) {
                         return;
@@ -723,6 +749,13 @@ impl YoutubeView {
                 }
             }
         });
+    }
+    /// The lists there were are gone or of another channel: the videos come first, and the
+    /// channels after them.
+    fn read_anew(self: &Rc<Self>, account: Account) {
+        self.busy.set(false);
+        self.reads_channels.set(false);
+        self.fetch_page(Some(FeedKey::Subscriptions), None, Some(account));
     }
     fn save_cache(self: &Rc<Self>) {
         let m = self.data.borrow();
@@ -1124,12 +1157,6 @@ mod tests {
         on_gtk_thread(|| {
             use okp_core::youtube_channel::{AccountChannel, UNKNOWN_CHANNEL, lists_mark};
             let none = || Box::new(|| ()) as Box<dyn FnOnce() + Send>;
-            // The active channel, its list of channels, and videos that cannot be read.
-            let (client, served) = model::tests::site(vec![
-                (model::tests::WEB_PAGE.into(), none()),
-                ("{}".into(), none()),
-                ("broken".into(), none()),
-            ]);
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("one.txt");
             let line =
@@ -1147,47 +1174,62 @@ mod tests {
             }
             let window = gtk::ApplicationWindow::builder().build();
             let view = YoutubeView::new(&window, &state, Rc::new(StatusToast::new()));
-            view.client.replace(client);
             window.set_child(Some(&view.page));
             view.width.set(1050);
             let other = AccountChannel::parse("1.0.100000000000000000002.lists").unwrap();
-            {
-                let mut data = view.data.borrow_mut();
-                data.signed = true;
-                data.cache.claim(&lists_mark("", &cookies, Some(&other)));
-                let page = okp_core::youtube_browse::BrowsePage {
-                    videos: vec![FeedVideo {
-                        video_id: "vidOther001".into(),
-                        title: "Episode".into(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                };
-                data.page(Some(&FeedKey::Subscriptions), &page, true);
-            }
-            view.save_cache();
-            view.render();
-            settle_main_loop(25);
-            let saved = view.data.borrow().store.feed_cache_path();
-            let on_disk = || {
-                std::fs::read_to_string(&saved)
-                    .unwrap()
-                    .contains("vidOther001")
-            };
-            assert!(on_disk() && view.cards.borrow().len() == 1);
-
-            view.fetch(None, None);
-            for _ in 0..200 {
-                settle_main_loop(1);
-                if served.is_finished() && !view.busy.get() {
-                    break;
+            // The viewer stays and the videos cannot be read, or goes on to something else
+            // while YouTube is asked for the channel.
+            for stays in [true, false] {
+                view.channel.forget();
+                let mut replies = vec![(model::tests::WEB_PAGE.into(), none())];
+                if stays {
+                    replies.push(("broken".into(), none()));
                 }
+                let requests = replies.len();
+                let (client, served) = model::tests::site(replies);
+                view.client.replace(client);
+                {
+                    let mut data = view.data.borrow_mut();
+                    data.signed = true;
+                    data.cache.claim(&lists_mark("", &cookies, Some(&other)));
+                    let page = okp_core::youtube_browse::BrowsePage {
+                        videos: vec![FeedVideo {
+                            video_id: "vidOther001".into(),
+                            title: "Episode".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    data.page(Some(&FeedKey::Subscriptions), &page, true);
+                }
+                view.save_cache();
+                view.render();
+                settle_main_loop(25);
+                let saved = view.data.borrow().store.feed_cache_path();
+                let on_disk = || {
+                    std::fs::read_to_string(&saved)
+                        .unwrap()
+                        .contains("vidOther001")
+                };
+                assert!(on_disk() && view.cards.borrow().len() == 1);
+
+                view.fetch(None, None);
+                if !stays {
+                    view.generation.set(view.generation.get() + 1);
+                    view.busy.set(false);
+                }
+                for _ in 0..200 {
+                    settle_main_loop(1);
+                    if served.is_finished() && !view.busy.get() {
+                        break;
+                    }
+                }
+                settle_main_loop(25);
+                assert!(served.is_finished());
+                assert_eq!(served.join().unwrap().len(), requests);
+                assert!(!on_disk());
+                assert_eq!(view.cards.borrow().len(), 0);
             }
-            settle_main_loop(25);
-            assert!(served.is_finished());
-            assert_eq!(served.join().unwrap().len(), 3);
-            assert!(!on_disk());
-            assert_eq!(view.cards.borrow().len(), 0);
 
             // A group is made of the subscriptions, so it says whose they are as well.
             {
