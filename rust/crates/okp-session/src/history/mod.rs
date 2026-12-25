@@ -183,6 +183,8 @@ pub struct OpenedAs {
     reached: bool,
     /// It waited for the viewer to press Play.
     awaits_play: bool,
+    /// What the viewer has chosen for it before that, which is stored nowhere.
+    choices: Preferences,
 }
 
 impl OpenedAs {
@@ -205,6 +207,7 @@ impl Current {
             intent: self.intent,
             reached: self.reached,
             awaits_play: self.awaiting_play,
+            choices: self.choices.clone(),
         }
     }
 
@@ -528,15 +531,8 @@ impl SessionHistory {
         } else {
             self.store.begin_source_open(&source, intent);
         }
-        let replaced = replaced.filter(|replaced| replaced.source == source);
-        // Its stream was asked for once more, and still nobody has pressed Play.
-        let waiting = replaced
-            .as_ref()
-            .filter(|replaced| replaced.awaiting_play && intent != HistoryOpenIntent::Explicit);
-        let awaiting_play = waiting.is_some();
-        let choices = waiting.map(|replaced| replaced.choices.clone());
         let reached = !self.private_session
-            && match replaced {
+            && match replaced.filter(|replaced| replaced.source == source) {
                 // Not another entry: only one that is still on its way goes on being reached.
                 Some(replaced) => replaced.reached && intent != HistoryOpenIntent::Explicit,
                 None => intent == HistoryOpenIntent::QueueAdvance,
@@ -554,8 +550,8 @@ impl SessionHistory {
             }),
             source,
             loaded: false,
-            awaiting_play,
-            choices: choices.unwrap_or_default(),
+            awaiting_play: false,
+            choices: Preferences::default(),
             duration: None,
             resumed_at,
             file_choices: remembered.clone(),
@@ -589,6 +585,11 @@ impl SessionHistory {
             current.intent = opened.intent;
             current.reached = opened.reached && !self.private_session;
             current.awaiting_play = opened.awaits_play;
+            if !self.private_session && !opened.choices.is_empty() {
+                current.choices = opened.choices.clone();
+                let applied = current.file_choices.get_or_insert_default();
+                applied.merge(opened.choices.clone());
+            }
         }
     }
 
@@ -775,19 +776,12 @@ impl SessionHistory {
 
     /// Record a per-file secondary subtitle selection for the currently loaded media.
     pub(crate) fn record_secondary_subtitle(&mut self, id: Option<i64>, now: Instant) {
-        let Some(current) = &self.current else {
-            return;
-        };
         let choice = Preferences {
             secondary_subtitle_enabled: Some(id.is_some()),
             secondary_subtitle_track_id: id,
             ..Preferences::default()
         };
-        self.store
-            .record_source_preferences(&current.source, choice, self.private_session);
-        if self.store.is_dirty() {
-            self.unsaved_since.get_or_insert(now);
-        }
+        self.record_choice(choice, now);
     }
 
     pub(crate) fn remembered_video_geometry(
@@ -804,18 +798,11 @@ impl SessionHistory {
         geometry: okp_core::video_geometry::VideoGeometry,
         now: Instant,
     ) {
-        let Some(current) = &self.current else { return };
-        self.store.record_source_preferences(
-            &current.source,
-            Preferences {
-                video_geometry: Some(geometry),
-                ..Preferences::default()
-            },
-            self.private_session,
-        );
-        if self.store.is_dirty() {
-            self.unsaved_since.get_or_insert(now);
-        }
+        let choice = Preferences {
+            video_geometry: Some(geometry),
+            ..Preferences::default()
+        };
+        self.record_choice(choice, now);
     }
 
     /// Fold in the session state after the engine's latest report, collect

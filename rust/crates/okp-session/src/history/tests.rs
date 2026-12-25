@@ -2741,19 +2741,14 @@ fn waiting_report(loaded: bool, status: PlaybackStatus) -> EngineReport {
 /// stored, and then it is listed with its title, its length and what the viewer has set.
 #[test]
 fn what_waits_for_play_is_stored_when_it_plays_and_not_before() {
-    use okp_core::history::HistoryOpenIntent::{Automatic, Explicit, QueueAdvance};
+    use okp_core::history::HistoryOpenIntent::{Explicit, QueueAdvance};
     let clip = PlaylistItem::Url("https://media.example/clip.mp4".to_owned());
     let film = PlaylistItem::Local("/media/film.mkv".into());
     let speed = |speed: f64| Preferences {
         speed: Some(speed),
         ..Preferences::default()
     };
-    for way in [
-        "it stays",
-        "set aside",
-        "its stream is asked for again",
-        "played early",
-    ] {
+    for way in ["it stays", "set aside", "played early"] {
         for private_before in [false, true] {
             let mut history = SessionHistory::with_store(HistoryStore::in_memory());
             let mut queue = Coalescer::default();
@@ -2775,6 +2770,10 @@ fn what_waits_for_play_is_stored_when_it_plays_and_not_before() {
                 let loaded = waiting_report(true, PlaybackStatus::Paused);
                 history.observe(loaded, &mut queue, now);
             }
+            history.record_choice(speed(1.25), now);
+            history.record_secondary_subtitle(Some(2), now);
+            let turned = okp_core::video_geometry::VideoGeometry::default();
+            history.record_video_geometry(turned, now);
             if way == "set aside" {
                 let opened = history.opened_as().unwrap();
                 history.open_dispatched(film.clone(), true, Explicit);
@@ -2782,16 +2781,10 @@ fn what_waits_for_play_is_stored_when_it_plays_and_not_before() {
                 history.open_dispatched(clip.clone(), true, Explicit);
                 history.restore_marks(&clip, marks);
                 history.returned_as(&opened);
-            } else if way == "its stream is asked for again" {
-                history.record_choice(speed(1.25), now);
-                history.open_dispatched(clip.clone(), true, Automatic);
-            }
-            if way != "it stays" && way != "played early" {
                 let loaded = waiting_report(true, PlaybackStatus::Paused);
-                history.observe(loaded, &mut queue, now);
-            }
-            if way != "its stream is asked for again" {
-                history.record_choice(speed(1.25), now);
+                let applied = history.observe(loaded, &mut queue, now).apply;
+                let speed = applied.and_then(|choices| choices.speed);
+                assert_eq!(speed, Some(1.25), "it is as the viewer left it");
             }
             history.save_progress(&mut queue, now);
             assert!(history.awaiting_play(), "{way}");
@@ -2811,6 +2804,8 @@ fn what_waits_for_play_is_stored_when_it_plays_and_not_before() {
             assert_eq!(listed.title.as_deref(), Some("A clip"), "{way}");
             assert_eq!(listed.duration, 300.0, "{way}");
             assert_eq!(listed.preferences.speed, Some(1.25), "{way}");
+            assert_eq!(listed.preferences.secondary_subtitle_track_id, Some(2));
+            assert_eq!(listed.preferences.video_geometry, Some(turned));
             assert!(history.keeps_pictures_of(&clip), "{way}");
             let told = queue.drain().into_iter().any(|event| {
                 matches!(
@@ -2836,4 +2831,17 @@ fn a_waiting_row_that_history_lists_keeps_its_pictures() {
     history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
     history.defer_restored_open();
     assert!(history.keeps_pictures_of(&film));
+}
+
+/// The viewer clicks the row that waits, in a queue that a private session has passed: the open is
+/// not said to be theirs, and still nothing waits any more.
+#[test]
+fn an_open_of_the_waiting_row_ends_the_wait() {
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+    history.defer_restored_open();
+    assert!(history.awaiting_play());
+    history.open_dispatched(film, true, HistoryOpenIntent::Automatic);
+    assert!(!history.awaiting_play());
 }
