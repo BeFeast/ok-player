@@ -9036,7 +9036,12 @@ impl State {
     ) -> DispatchResult {
         let guest = !new_queue && self.playlist.is_guest();
         if guest {
-            self.history.suppress_guest_item(open.item());
+            // As it is loaded: a row can name a start time, which History does not know it by.
+            let command = open.command();
+            let loads = split_url_start(&command).unwrap_or(command);
+            if let Command::Open { source, .. } = loads {
+                self.history.suppress_guest_item(&source.to_item());
+            }
         }
         let intent = if open.is_automatic() && !guest && !open.opens_new_queue() {
             HistoryOpenIntent::QueueAdvance

@@ -2621,3 +2621,31 @@ fn only_a_file_that_another_one_leads_to_and_that_loads_loses_the_mark_of_a_priv
         assert_eq!(history.store().marks(&film).private, marked, "{way}");
     }
 }
+
+#[test]
+fn a_row_with_a_start_time_in_a_queue_of_a_private_session_leaves_no_trace_after_it() {
+    let root = unique_temp_dir("okp-session-history-guest-start");
+    let film = root.path().join("film.mkv");
+    fs::write(&film, b"media").unwrap();
+    let page = "https://media.example/talk.mp4";
+    for private in [true, false] {
+        let harness = Harness::new(&root.path().join(format!("data-{private}")));
+        harness.act(HistoryAction::SetPrivate { enabled: private });
+        let mut row = local(&film);
+        row.kind = SourceKind::Url;
+        row.location = format!("{page}#t=90");
+        let _ = harness.dispatch(Command::Playlist {
+            action: crate::protocol::PlaylistAction::Open {
+                sources: vec![local(&film), row],
+                subtitles: vec![],
+            },
+        });
+        harness.load(7200.0, vec![]);
+        harness.act(HistoryAction::SetPrivate { enabled: false });
+        harness.publish(|_| {}, vec![end_of_file(vec![])]);
+        assert_eq!(opened(&harness).location, page);
+        assert_eq!(resume_of(&harness.last_open()), Some(90.0));
+        watches_on(&harness, 3000.0);
+        assert_eq!(harness.saved(page).is_none(), private);
+    }
+}
