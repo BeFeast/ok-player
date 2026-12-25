@@ -2766,13 +2766,7 @@ pub(crate) fn fallback_cached_replay_to_url(
     let Some(url) = url else {
         return false;
     };
-    let (private, unnamed) = {
-        let state = state.borrow();
-        (
-            state.playlist.is_private(),
-            state.remote.is_unnamed(state.source_generation),
-        )
-    };
+    let private = state.borrow().playlist.is_private();
     {
         let mut state = state.borrow_mut();
         // Keep the physical identity until load_media_url saves outgoing progress;
@@ -2789,14 +2783,9 @@ pub(crate) fn fallback_cached_replay_to_url(
             !private,
         );
     }
-    // The viewer opened nothing: a video of a private session is still one.
-    let mut state = state.borrow_mut();
     if private {
-        state.playlist.keep_private();
-    }
-    if unnamed {
-        let source = state.source_generation;
-        state.remote.keep_unnamed(source);
+        // The viewer opened nothing: a queue that a private session played is still one.
+        state.borrow_mut().playlist.keep_private();
     }
     true
 }

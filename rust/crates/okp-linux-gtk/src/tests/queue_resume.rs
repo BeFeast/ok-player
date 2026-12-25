@@ -2304,19 +2304,20 @@ fn a_private_film_that_comes_back_from_under_a_song_is_told_to_nobody() {
 }
 
 #[test]
-fn a_private_video_whose_copy_the_engine_refuses_after_the_session_is_told_to_nobody() {
+fn a_video_that_a_private_session_played_stays_private_when_its_copy_is_refused_after_it() {
     let folder = Folder::new();
     let run = folder.start();
     let copy = run.save_a_copy(&folder);
     assert!(load_history_url(&run.state, PAGE.to_owned()));
     run.until_loaded();
-    {
-        // As the session left it.
-        let mut state = run.state.borrow_mut();
-        chosen_in_private(&mut state);
-    }
+    run.private(true);
+    run.private(false);
     assert!(fallback_cached_replay_to_url(&run.state, copy.to_str()));
-    run.is_told_to_nobody();
+    let state = run.state.borrow();
+    assert_eq!(state.current_url.as_deref(), Some(PAGE));
+    let page = PlaylistItem::Url(PAGE.to_owned());
+    assert!(state.history.is_source_suppressed(&page));
+    assert!(state.playlist.is_kept_from_next_start());
 }
 
 #[test]
@@ -2330,7 +2331,7 @@ fn a_page_of_a_private_queue_that_cannot_open_after_the_session_is_not_named_to_
         .url_resolver
         .configure(missing, None, None);
     configured.unwrap();
-    let page = "https://vimeo.com/76979871";
+    let page = "https://x.com/someone/status/1234567890";
     let rows = vec![folder.item(0), PlaylistItem::Url(page.to_owned())];
     run.private(true);
     assert!(play_list(&run.state, rows));
