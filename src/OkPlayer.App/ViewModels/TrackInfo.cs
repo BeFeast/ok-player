@@ -11,6 +11,7 @@ public sealed class TrackInfo
     public string Label { get; init; } = string.Empty;
     public bool Selected { get; init; }
     public bool External { get; init; }
+    public string? File { get; init; } // of an external subtitle
 }
 
 /// <summary>An audio output device from libmpv's audio-device-list. <see cref="Name"/> is the mpv

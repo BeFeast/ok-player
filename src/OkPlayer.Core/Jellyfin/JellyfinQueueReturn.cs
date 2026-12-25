@@ -44,9 +44,6 @@ public interface IQueueReturnPlayer
     /// <param name="parked">In place of the one under a song. Else in front, where nothing is open.</param>
     void PutBack(ParkedLane queue, bool parked);
 
-    /// <summary>This is the queue in front now. What plays is its current entry, and goes on.</summary>
-    void TakeQueue(ParkedLane queue);
-
     /// <summary>Close what is loaded and show this entry of the queue, which waits.</summary>
     void ShowWaiting(string row);
 
@@ -589,6 +586,12 @@ public sealed class JellyfinQueueReturn(
     {
         if (YouTubeLink.Classify(away.Source, out _) == YouTubeLinkKind.Video)
             (_page, _pageReason) = (away.Source, "");
+        // Its titles may have had their locations from the account in another copy of the queue, and need new ones here.
+        foreach (string row in (away.Queue?.Items ?? []).Where(_opened.ContainsValue))
+        {
+            _waiting.Add(row);
+            Name(row, WaitingName, titles.Find(row)?.SavedItem);
+        }
     }
 
     /// <summary>A new queue replaced the one in front, which is of <paramref name="lane"/> now. A song replaces no film: after a
@@ -603,7 +606,8 @@ public sealed class JellyfinQueueReturn(
     /// <summary>The viewer chose what is in front once more, on Home, in History or in a list. After a private session its
     /// queue is one like any other then when it holds nothing else, as on Linux, or only the folder of the file, which opening
     /// the file would list again. A longer one may hold more of the session: it stays private, and the next start does not
-    /// bring it back. When what is in front had waited with its queue before the session, that queue is back.</summary>
+    /// bring it back. When what is in front had waited with its queue before the session, that one stays put away, unless it is
+    /// the queue in front.</summary>
     /// <param name="lane">The one in front.</param>
     /// <returns>Whether the queue is one like any other.</returns>
     public bool ChosenAnew(MediaLane lane)
@@ -612,7 +616,12 @@ public sealed class JellyfinQueueReturn(
             return false;
         if (player.Active && resume.PutAway is { } before && before.Lane == lane && before.Source == player.Shown)
         {
-            TakeBack(before);
+            if (!IsInFront(before))
+                return false;
+            resume.GiveBack(before, parked: false);
+            _pageOfSession = false;
+            if (!IsPage(before.Source)) // else YouTube has not answered, and it may still fail
+                resume.PagePlaying();
             return !before.Guest;
         }
         // It is null while the folder is still being listed.
@@ -625,14 +634,11 @@ public sealed class JellyfinQueueReturn(
         return true;
     }
 
-    private void TakeBack(ParkedLane before)
-    {
-        resume.GiveBack(before, parked: false);
-        _pageOfSession = false;
-        if (!IsPage(before.Source)) // else YouTube has not answered, and it may still fail
-            resume.PagePlaying();
-        player.TakeQueue(before);
-    }
+    /// <summary>The queue in front has the entries of this one, in the same order. A title may have a location by now.</summary>
+    private bool IsInFront(ParkedLane before) =>
+        (player.Queue?.Items ?? [player.Shown!]).Select(RowOf).SequenceEqual((before.Queue?.Items ?? [before.Source]).Select(RowOf));
+
+    private string RowOf(string entry) => _opened.GetValueOrDefault(entry, entry);
 
     /// <summary>The player closes. Nothing opens any more.</summary>
     /// <param name="remembered">The place in History of the parked entry, when it had still to go there.</param>

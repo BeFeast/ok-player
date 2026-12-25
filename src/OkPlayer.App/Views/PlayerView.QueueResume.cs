@@ -217,13 +217,6 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    void IQueueReturnPlayer.TakeQueue(ParkedLane queue)
-    {
-        _playlist = queue.Queue;
-        (_repeat, _shuffle) = (queue.Repeat, queue.Shuffle);
-        RebuildUpNext();
-    }
-
     string? IQueueReturnPlayer.Shown => _currentPath;
     bool IQueueReturnPlayer.Active => MediaActive;
     double? IQueueReturnPlayer.Place => _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration);

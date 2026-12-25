@@ -5,9 +5,9 @@ using Xunit.Abstractions;
 
 namespace OkPlayer.IntegrationTests;
 
-/// <summary>The same film is loaded once more, and the player gives it back the subtitle files of the viewer and the numbers of
-/// the chosen tracks (<see cref="FilmLook"/>, <see cref="AddedSubtitles"/>). That is right only when libmpv gives every track the
-/// number it had. A copy of libmpv in a test cannot say so; this asks the real one, by the commands of the player.</summary>
+/// <summary>Which tracks play when the next film is loaded, and when the same one is loaded once more with the subtitle files of
+/// the viewer (<see cref="FilmLook"/>, <see cref="FilmTracks"/>). A copy of libmpv in a test cannot say so; this asks the real
+/// one, by the commands of the player.</summary>
 [Trait("Category", "Integration")]
 public sealed class TracksAfterReloadTests : IDisposable
 {
@@ -18,7 +18,8 @@ public sealed class TracksAfterReloadTests : IDisposable
     private readonly string _folder = Directory.CreateTempSubdirectory("okp-tracks-").FullName;
     private readonly MpvContext _mpv = new();
     private readonly BlockingCollection<bool> _loaded = new(), _answers = new();
-    private readonly string _film;
+    private readonly FilmTracks _player = new();
+    private readonly string _film, _two, _other;
 
     public TracksAfterReloadTests(ITestOutputHelper output)
     {
@@ -28,6 +29,10 @@ public sealed class TracksAfterReloadTests : IDisposable
         _film = Path.Combine(_folder, "film.mkv");
         File.Copy(Path.Combine(fixtures, "subtest_text.mkv"), _film);
         File.Copy(Path.Combine(fixtures, "subtest.srt"), Path.Combine(_folder, "film.srt"));
+        // Two sounds and two subtitles, and the second of each is the one to begin with.
+        (_two, _other) = (Path.Combine(_folder, "two.mkv"), Path.Combine(_folder, "other.mkv"));
+        File.Copy(Path.Combine(fixtures, "subtest_tracks.mkv"), _two);
+        File.Copy(_two, _other);
         foreach (string name in new[] { "zebra.srt", "apple.srt" })
             File.Copy(Path.Combine(fixtures, "subtest.srt"), Path.Combine(_folder, name));
         File.Copy(Path.Combine(fixtures, "subtest.ass"), Path.Combine(_folder, "marram.ass"));
@@ -43,6 +48,7 @@ public sealed class TracksAfterReloadTests : IDisposable
                 _answers.Add(ok);
         };
         _mpv.Initialize();
+        _mpv.KeepTracksToTheirFile();
     }
 
     public void Dispose()
@@ -57,70 +63,156 @@ public sealed class TracksAfterReloadTests : IDisposable
     [InlineData("apple.srt", "apple.srt", "zebra.srt")] // one of them twice
     public void Every_track_has_the_number_it_had_when_the_film_is_loaded_once_more(params string[] files)
     {
-        Load(null);
+        Load(_film);
         int own = Tracks().Count;
         foreach (string file in files)
-            Assert.True(Add(file, "select")); // as the viewer does
+            AddByViewer(file);
         List<string> before = Tracks();
         // The first and the last that came with the files. The film and libmpv would not choose them by themselves.
         int first = Number(files[0]), last = Number(files[^1]);
         Assert.NotEqual(first, last);
         Assert.True(before.Count > own);
-        var look = new FilmLook { Subtitle = last, SecondSubtitle = first, SubtitleFiles = files };
-        Choose(look.SubtitleTracks);
-        Assert.Equal((last.ToString(), first.ToString()), Chosen());
+        Set("sid", last);
+        Set("secondary-sid", first);
+        var chosen = Chosen();
+        Assert.Equal((last.ToString(), first.ToString()), (chosen.Subtitle, chosen.Second));
 
-        Load(look);
-        foreach (string file in look.SubtitleFiles)
-            Assert.True(Add(file, "auto"));
-        Choose(look.SubtitleTracks);
-
+        LoadAgain(_film);
         _out.WriteLine("before: " + string.Join(" | ", before));
         _out.WriteLine("after:  " + string.Join(" | ", Tracks()));
         Assert.Equal(before, Tracks());
-        Assert.Equal((last.ToString(), first.ToString()), Chosen());
+        Assert.Equal(chosen, Chosen());
     }
 
-    /// <param name="look">What is set while it loads, as the player does.</param>
-    private void Load(FilmLook? look)
+    [Fact]
+    public void The_next_film_begins_with_its_own_tracks()
     {
-        _mpv.Loadfile(_film);
-        foreach (var (name, value) in look?.Properties ?? [])
-            _mpv.SetProperty(name, value);
+        Load(_two);
+        Assert.Equal(("2", "2", "no"), Chosen());
+        LoadAgain(_two); // names all of them
+        Load(_other);
+        Assert.Equal(("2", "2", "no"), Chosen());
+
+        Load(_two, new(1, -1)); // from History
+        Assert.Equal(("1", "no", "no"), Chosen());
+        Load(_other);
+        Assert.Equal(("2", "2", "no"), Chosen());
+
+        Set("aid", 1); // the viewer
+        Set("sid", 1);
+        Set("secondary-sid", 2);
+        Load(_two);
+        Assert.Equal(("2", "2", "no"), Chosen());
+    }
+
+    /// <summary>It has one subtitle and no sound, and still plays when the next one is asked for.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // then libmpv forgets the numbers that come with a film of other tracks
+    public void The_tracks_from_History_play_after_a_film_that_has_fewer(bool viewerChose)
+    {
+        Load(_film);
+        if (viewerChose)
+        {
+            AddByViewer("zebra.srt");
+            Set("sid", 1);
+        }
+        Load(_two, new(1, 1, 2));
+        Assert.Equal(("1", "1", "2"), Chosen());
+    }
+
+    [Fact]
+    public void The_second_sound_stays_with_a_subtitle_file_of_the_viewer()
+    {
+        Load(_two);
+        AddByViewer("zebra.srt");
+        AddByViewer("apple.srt");
+        Set("aid", 1);
+        Set("sid", 3);
+        LoadAgain(_two);
+        Assert.Equal(("1", "3", "no"), Chosen());
+    }
+
+    [Fact]
+    public void The_chosen_file_comes_back_when_the_one_before_it_is_gone()
+    {
+        Load(_two);
+        AddByViewer("zebra.srt");
+        AddByViewer("apple.srt");
+        Set("aid", 1);
+        Assert.Equal(("1", "4", "no"), Chosen());
+        File.Delete(Path.Combine(_folder, "zebra.srt"));
+        LoadAgain(_two);
+        Assert.Equal(("1", "3", "no"), Chosen());
+        Assert.Equal(3, Number("apple.srt"));
+    }
+
+    /// <summary>As the player opens a film.</summary>
+    private void Load(string film, TrackChoice? choice = null, FilmLook? look = null)
+    {
+        _player.Opened(look?.OfFilm ?? choice, look);
+        _mpv.Loadfile(film, _player.Choice.LoadOptions);
         Assert.True(_loaded.TryTake(out _, Soon), "The film did not load.");
+        Set(_player.Choice);
+        while (_player.NextAgain() is { } file)
+            Add(file, again: true);
+        Set(_player.Returned([.. Entries("sub").Select(track => (track.Number, track.File))]));
     }
 
-    private bool Add(string file, string how)
+    private void LoadAgain(string film)
     {
-        _mpv.CommandAsync(SubtitleReply, "sub-add", Path.Combine(_folder, file), how);
+        var chosen = Chosen();
+        static int Of(string? number) => number is null or "no" ? -1 : int.Parse(number);
+        string? FileOf(string? number) => Entries("sub").FirstOrDefault(track => track.Number == Of(number)).File is { } file
+            && _player.Files.Contains(file) ? file : null;
+        Load(film, look: new FilmLook
+        {
+            Audio = Of(chosen.Audio), Subtitle = Of(chosen.Subtitle), SecondSubtitle = Of(chosen.Second),
+            SubtitleFile = FileOf(chosen.Subtitle), SecondSubtitleFile = FileOf(chosen.Second),
+            SubtitleFiles = [.. _player.Files],
+        });
+    }
+
+    private void AddByViewer(string file)
+    {
+        _player.ViewerChose();
+        Assert.True(Add(Path.Combine(_folder, file), again: false));
+    }
+
+    private bool Add(string file, bool again)
+    {
+        _mpv.CommandAsync(SubtitleReply, "sub-add", file, again ? "auto" : "select");
+        _player.Asked(file, again);
         Assert.True(_answers.TryTake(out bool ok, Soon), "libmpv did not answer.");
+        _player.Answered(ok);
         return ok;
     }
 
-    private void Choose(IReadOnlyList<(string Name, string Value)> tracks)
+    private void Set(TrackChoice choice)
     {
-        foreach (var (name, value) in tracks)
+        foreach (var (name, value) in choice.Among(Entries("audio").Select(track => track.Number), Entries("sub").Select(track => track.Number)))
             _mpv.Command("set", name, value);
     }
 
-    private (string?, string?) Chosen() => (_mpv.GetPropertyString("sid"), _mpv.GetPropertyString("secondary-sid"));
+    private void Set(string name, int track) => _mpv.Command("set", name, track.ToString());
 
-    private List<string> Tracks()
+    private (string? Audio, string? Subtitle, string? Second) Chosen() =>
+        (_mpv.GetPropertyString("aid"), _mpv.GetPropertyString("sid"), _mpv.GetPropertyString("secondary-sid"));
+
+    private List<(string Type, long Number, string? File)> All()
     {
-        var all = new List<string>();
+        var all = new List<(string, long, string?)>();
         long count = _mpv.GetPropertyLong("track-list/count") ?? 0;
         for (long i = 0; i < count; i++)
-        {
-            string? Of(string what) => _mpv.GetPropertyString($"track-list/{i}/{what}");
-            all.Add($"{Of("type")} {Of("id")} {Path.GetFileName(Of("external-filename"))}".TrimEnd());
-        }
+            all.Add((_mpv.GetPropertyString($"track-list/{i}/type")!, _mpv.GetPropertyLong($"track-list/{i}/id") ?? 0,
+                _mpv.GetPropertyString($"track-list/{i}/external-filename")));
         return all;
     }
 
-    private int Number(string file)
-    {
-        string end = " " + file;
-        string track = Tracks().Last(track => track.StartsWith("sub ", StringComparison.Ordinal) && track.EndsWith(end, StringComparison.Ordinal));
-        return int.Parse(track.Split(' ')[1]);
-    }
+    private IEnumerable<(string Type, long Number, string? File)> Entries(string type) => All().Where(track => track.Type == type);
+
+    private List<string> Tracks() =>
+        [.. All().Select(track => $"{track.Type} {track.Number} {Path.GetFileName(track.File)}".TrimEnd())];
+
+    private int Number(string file) => (int)Entries("sub").Last(track => Path.GetFileName(track.File) == file).Number;
 }

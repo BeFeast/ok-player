@@ -129,16 +129,14 @@ public sealed partial class PlayerView
         }
         bool paused = Vm.IsPaused;
         double? place = ((IQueueReturnPlayer)this).Place;
-        FilmLook? look = Vm.HasMedia ? Vm.Look(_addedSubtitles.Files) : null;
-        _opens.OpenAgain(() => PlayJellyfin(playback));
+        FilmLook? look = Vm.HasMedia ? Vm.Look(_filmTracks.Files) : null;
+        _lookAgain = look;
+        try { _opens.OpenAgain(() => PlayJellyfin(playback)); }
+        finally { _lookAgain = null; }
         if (_currentPath != playback.Stream)
             return; // it did not open, and the viewer has been told
         if (look is not null)
-        {
             Vm.Restore(look);
-            _addedSubtitles.Again(look.SubtitleFiles);
-            _lookAgain = look;
-        }
         if (place is > 0)
             _resume.Exact = place;
         if (paused)

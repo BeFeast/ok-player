@@ -307,6 +307,25 @@ public class OpenTrackerTests
         }
     }
 
+    /// <summary>What played has closed. A list the viewer opened comes to nothing, while the queue still reads its own.</summary>
+    [Fact]
+    public void An_empty_list_of_the_viewer_leaves_them_in_History_while_the_queue_reads_its_next_one()
+    {
+        var page = new HomeNavigation();
+        page.ShowHistory(active: true);
+        _opens.Choose();
+        ListOpen own = _opens.BeginList(loading: false);
+        ListOpen next = QueueComesToList();
+        page.Closed(_opens.NextIsRead);
+
+        _opens.EndList(own);
+        page.Closed(_opens.NextIsRead);
+        Assert.True(page.Away);
+        _opens.EndList(next);
+        page.Closed(_opens.NextIsRead);
+        Assert.False(page.Away);
+    }
+
     /// <summary>An item has ended, and the player goes on to the next one.</summary>
     [Fact]
     public void An_entry_that_the_queue_opens_by_itself_keeps_the_page_and_is_no_choice()

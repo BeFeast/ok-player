@@ -129,6 +129,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
             _mpv.SetOption("title", "OK Player"); // after it: libmpv tells the volume mixer this, else the name of the film
             Diag("render init: mpv_initialize");
             _mpv.Initialize();
+            _mpv.KeepTracksToTheirFile();
             if (_disposed) return;
             _mpv.RequestLogMessages(OkPlayer.Mpv.Interop.MpvLogLevel.Warn); // surface engine warnings/errors into the log
             // EnsureInitialized runs on the UI thread (Loaded), which is also where the render loop drives mpv.
@@ -334,10 +335,11 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
 
     // ---------- playback API (thin pass-through to the engine) ----------
 
-    public void Open(string pathOrUrl)
+    /// <param name="options">See <see cref="MpvContext.Loadfile"/>.</param>
+    public void Open(string pathOrUrl, string? options = null)
     {
         EnsureInitialized();
-        if (!_disposed) _mpv?.Loadfile(pathOrUrl);
+        if (!_disposed) _mpv?.Loadfile(pathOrUrl, options);
     }
 
     /// <summary>Take a screenshot to the screenshot directory. <paramref name="includeSubtitles"/> uses mpv's

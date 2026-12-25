@@ -241,6 +241,7 @@ public partial class PlayerViewModel : ObservableObject
                 CurrentChapterIndex = -1; // a shorter/empty new file must not keep the prior index
             OnPropertyChanged(nameof(CurrentChapterIndex)); // re-sync the highlight after repopulation
             ApplyCurrentChapterFlags(); // partial setter doesn't fire on the manual notify above
+            Loaded?.Invoke();
         });
     }
 
@@ -284,6 +285,9 @@ public partial class PlayerViewModel : ObservableObject
     /// signalled by the eof-reached property, since keep-open suppresses the end-file event at EOF. The
     /// view uses it to auto-advance the folder playlist; the last frame is otherwise held.</summary>
     public event Action? EndReached;
+
+    /// <summary>Raised (on the UI thread) when a file has loaded and its tracks are listed.</summary>
+    public event Action? Loaded;
 
     /// <summary>Raised (on the UI thread) when a load attempt fails outright, so the view can tear down any
     /// "Loading…" overlay it put up at open time (otherwise a failed slow URL would spin forever).</summary>
@@ -390,9 +394,10 @@ public partial class PlayerViewModel : ObservableObject
                 bool isSecondary = secondarySid == id.ToString(CultureInfo.InvariantCulture);
                 bool isPrimary = selected && !isSecondary; // 'selected' covers an auto/default pick; exclude the secondary track
                 if (isPrimary) anyPrimary = true;
+                string? file = external ? e.GetPropertyString($"track-list/{i}/external-filename") : null;
                 string ext = external ? $"   {Glyph(0x00B7)} EXT" : string.Empty;
-                subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, Label = Check(isPrimary) + baseName + ext });
-                secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, Label = Check(isSecondary) + baseName + ext });
+                subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, File = file, Label = Check(isPrimary) + baseName + ext });
+                secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, File = file, Label = Check(isSecondary) + baseName + ext });
             }
             else if (type == "audio" && KaraokeSession.IsStem(external, title))
             {
@@ -666,14 +671,20 @@ public partial class PlayerViewModel : ObservableObject
 
     /// <summary>What the viewer has changed for this film.</summary>
     /// <param name="subtitleFiles">Those they have added.</param>
-    public FilmLook Look(IReadOnlyList<string> subtitleFiles) => new()
+    public FilmLook Look(IReadOnlyList<string> subtitleFiles)
     {
-        Speed = Speed, SubtitleScale = SubScale,
-        Rotation = _videoRotate, Aspect = _aspectOverride, Fill = _fillScreen,
-        Audio = CurrentAudioId, Subtitle = CurrentSubtitleId,
-        SecondSubtitle = (int?)SecondarySubtitleTracks.FirstOrDefault(track => track.Selected)?.Id ?? -1,
-        SubtitleFiles = [.. subtitleFiles],
-    };
+        TrackInfo? second = SecondarySubtitleTracks.FirstOrDefault(track => track.Selected);
+        return new()
+        {
+            Speed = Speed, SubtitleScale = SubScale,
+            Rotation = _videoRotate, Aspect = _aspectOverride, Fill = _fillScreen,
+            Audio = CurrentAudioId, Subtitle = CurrentSubtitleId, SecondSubtitle = (int?)second?.Id ?? -1,
+            SubtitleFile = Added(SubtitleTracks.FirstOrDefault(track => track.Selected)), SecondSubtitleFile = Added(second),
+            SubtitleFiles = [.. subtitleFiles],
+        };
+
+        string? Added(TrackInfo? track) => track?.File is { } file && subtitleFiles.Contains(file) ? file : null;
+    }
 
     /// <summary>The same film is loaded once more. Call it when the defaults are set.</summary>
     public void Restore(FilmLook look)
@@ -683,11 +694,32 @@ public partial class PlayerViewModel : ObservableObject
             Set(name, value);
     }
 
-    /// <summary>And its subtitle files are there again.</summary>
-    public void RestoreSubtitles(FilmLook look)
+    /// <summary>Play these tracks of the file that has loaded.</summary>
+    public void SetTracks(TrackChoice choice)
     {
-        foreach (var (name, value) in look.SubtitleTracks)
+        foreach (var (name, value) in choice.Among(AudioTracks.Select(track => track.Id), SubtitleTracks.Select(track => track.Id)))
             Set(name, value);
+    }
+
+    /// <summary>List the tracks again: a file was added without being chosen, which nothing else tells.</summary>
+    /// <param name="listed">Called when that is done, unless something else was opened meanwhile.</param>
+    public void ListTracksAgain(Action<IReadOnlyList<(long Number, string? File)>> listed)
+    {
+        if (_dispatcher is not { } dispatcher)
+            return;
+        int open = Opens.Current;
+        System.Threading.Tasks.Task.Run(() => // a read on the UI thread can deadlock a busy core
+        {
+            List<TrackInfo> subs = [], auds = [], secondarySubs = [];
+            var (subOff, secondaryOff, stemPlays) = ReadTracks(subs, auds, secondarySubs);
+            dispatcher.TryEnqueue(() =>
+            {
+                if (Opens.EngineIsWaiting || open != Opens.Current)
+                    return;
+                ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff, stemPlays);
+                listed([.. subs.Select(track => (track.Id, track.File))]);
+            });
+        });
     }
 
     /// <summary>Undo every video-plane adjustment (rotation, aspect override, fill).</summary>
@@ -896,10 +928,6 @@ public partial class PlayerViewModel : ObservableObject
     public void SelectSecondarySubtitle(TrackInfo track) => Set("secondary-sid", track.Id.ToString(CultureInfo.InvariantCulture));
     public void SelectAudio(TrackInfo track) => Set("aid", track.Id.ToString(CultureInfo.InvariantCulture));
 
-    // Track selection by raw id — used for launch-time preselection (mpv applies sid/aid as the file loads).
-    public void SelectSubtitleId(int id) => Set("sid", id.ToString(CultureInfo.InvariantCulture));
-    public void SelectAudioId(int id) => Set("aid", id.ToString(CultureInfo.InvariantCulture));
-    public void SetAudioOff() => Set("aid", "no");
     public void SetAudioAuto() => Set("aid", "auto");
     public void SeekToChapter(ChapterInfo chapter)
     {

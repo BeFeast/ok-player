@@ -144,11 +144,13 @@ public sealed class Playlist
                 selected.Add(addition);
         if (selected.Count == 0)
             return null;
-        OfFolder = false;
 
         bool hadCurrent = IndexOf(current) >= 0;
         if (!hadCurrent)
+        {
             _items.Insert(0, current);
+            OfFolder = false;
+        }
         List<int>? order = null;
 
         if (mode == QueueInsertMode.Append)
@@ -165,11 +167,14 @@ public sealed class Playlist
             }
             _items.AddRange(selected);
             Origin = Origin.With(selected, current);
+            OfFolder = false;
         }
         else
         {
             var queued = new HashSet<string>(_items, _paths);
-            Origin = Origin.With(selected.FindAll(path => !queued.Contains(path)), current);
+            List<string> added = selected.FindAll(path => !queued.Contains(path));
+            Origin = Origin.With(added, current);
+            OfFolder &= added.Count == 0;
             if (_shuffle && hadCurrent)
                 order = OrderWithNext(IndexOf(current), known, selected.Count);
             _items.RemoveAll(known.Contains);

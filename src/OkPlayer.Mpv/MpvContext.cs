@@ -158,7 +158,23 @@ public sealed class MpvContext : IDisposable
     // Async: a synchronous mpv_command("loadfile") blocks the caller until the core accepts it, which
     // DEADLOCKS the UI thread when the core is briefly busy (e.g. encoding an in-flight screenshot, whose
     // completion needs a render the blocked UI thread can no longer drive). Fire it async like screenshots.
-    public void Loadfile(string pathOrUrl) => CommandAsync("loadfile", pathOrUrl, "replace");
+    /// <param name="options">Of this file alone, as "name=value,name=value".</param>
+    public void Loadfile(string pathOrUrl, string? options = null)
+    {
+        if (options is null)
+            CommandAsync("loadfile", pathOrUrl, "replace");
+        else
+            CommandAsync("loadfile", pathOrUrl, "replace", "-1", options);
+    }
+
+    /// <summary>The tracks that were chosen belong to one file, and the next one begins with the defaults, or with those of the
+    /// viewer's mpv.conf. Without this a number stays for every file after it. The list may hold options of theirs, which stay.
+    /// Call it once, after <see cref="Initialize"/>.</summary>
+    public void KeepTracksToTheirFile()
+    {
+        foreach (string option in new[] { "aid", "sid", "secondary-sid" })
+            CommandAsync("change-list", "reset-on-next-file", "append", option);
+    }
 
     // Property writes go through the async "set" command, never the synchronous mpv_set_property_*: a
     // synchronous write BLOCKS the caller until the core accepts it, which deadlocks the UI thread whenever
