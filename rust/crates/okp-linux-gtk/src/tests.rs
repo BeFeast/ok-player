@@ -1751,13 +1751,78 @@ fn long_lived_surfaces_share_non_modal_single_instance_window_semantics() {
 }
 
 #[test]
-fn command_confirmations_and_file_pickers_remain_modal() {
-    let dialogs = include_str!("dialogs.rs");
-    let subtitle_search = include_str!("track_popovers.rs");
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn command_confirmations_and_file_pickers_are_modal_over_the_player() {
+    on_gtk_thread(|| {
+        let app = test_application();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        parent.present();
+        let root = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(root.path().join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        // The desktop may show the media and folder choosers itself: ask what they are built from.
+        assert!(file_dialog("Open media").is_modal());
 
-    assert!(dialogs.matches(".modal(true)").count() >= 5);
-    assert!(dialogs.matches("dialog.set_modal(true)").count() >= 4);
-    assert!(subtitle_search.contains(".modal(true)"));
+        type Open = fn(&gtk::ApplicationWindow, Rc<RefCell<PlayerState>>, Rc<StatusToast>);
+        let opens: [(&str, Open); 10] = [
+            ("Open URL", |parent, state, _| {
+                open_url_dialog(parent, state)
+            }),
+            ("Go to Time", |parent, state, toast| {
+                show_go_to_time_dialog(parent, state, toast, 5.0, 60.0);
+            }),
+            ("Clear watch history?", open_clear_history_dialog),
+            ("Sure?", |parent, _, _| {
+                open_question_dialog(
+                    Some(parent.upcast_ref()),
+                    "Sure?",
+                    None,
+                    &[("Cancel", gtk::ResponseType::Cancel)],
+                    gtk::ResponseType::Cancel,
+                    |_| {},
+                );
+            }),
+            ("Add subtitle", |parent, state, _| {
+                open_subtitle_dialog(parent, state);
+            }),
+            ("Open playlist", open_playlist_dialog),
+            ("Save playlist", save_playlist_dialog),
+            ("Add to Queue", |parent, state, toast| {
+                open_queue_media_dialog(parent, state, toast, QueueInsertMode::Append);
+            }),
+            ("Play Next", |parent, state, toast| {
+                open_queue_media_dialog(parent, state, toast, QueueInsertMode::PlayNext);
+            }),
+            ("Search Subtitles", |parent, state, toast| {
+                let index = subtitle_search::SubtitleCueIndex::from_path_text(
+                    Path::new("film.srt"),
+                    Some("1\n00:00:01,000 --> 00:00:02,000\nHello\n"),
+                )
+                .expect("a subtitle index");
+                show_subtitle_search_dialog(parent, state, toast, index);
+            }),
+        ];
+        for (title, open) in opens {
+            open(&parent, Rc::clone(&state), Rc::clone(&toast));
+            settle_main_loop(5);
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|window| window.downcast::<gtk::Window>().ok())
+                .find(|window| window.title().as_deref() == Some(title))
+                .unwrap_or_else(|| panic!("{title} did not open"));
+            assert!(dialog.is_modal(), "{title} leaves the player clickable");
+            assert_eq!(
+                dialog.transient_for().as_ref(),
+                Some(parent.upcast_ref()),
+                "{title}"
+            );
+            dialog.destroy();
+        }
+        parent.destroy();
+    });
 }
 
 #[test]
@@ -8890,16 +8955,53 @@ stop_app
     );
 }
 
+/// The video of a Wayland session lies under the window, so what the window paints covers it.
 #[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn native_video_background_is_transparent_only_while_media_is_active() {
-    let css = include_str!("css.rs");
-    let bridge = include_str!("mpv_bridge.rs");
+    on_gtk_thread(|| {
+        let _css = AppStylesheet::install();
+        let app = test_application();
+        let root = gtk::Overlay::new();
+        root.add_css_class("okp-root");
+        root.add_css_class("okp-native-video");
+        let window = gtk::ApplicationWindow::builder()
+            .application(&app)
+            .decorated(false)
+            .default_width(200)
+            .default_height(120)
+            .child(&root)
+            .build();
+        window.add_css_class("okp-player-window");
+        window.add_css_class("okp-native-video");
+        window.present();
+        let alpha_in_the_middle = || {
+            settle_main_loop(20);
+            let snapshot = gtk::Snapshot::new();
+            gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, 200.0, 120.0);
+            let Some(node) = snapshot.to_node() else {
+                return 0; // nothing is painted at all
+            };
+            let bounds = gtk::graphene::Rect::new(0.0, 0.0, 200.0, 120.0);
+            let texture = window
+                .renderer()
+                .expect("a window renderer")
+                .render_texture(&node, Some(&bounds));
+            let stride = texture.width() as usize * 4;
+            let mut pixels = vec![0; stride * texture.height() as usize];
+            texture.download(&mut pixels, stride);
+            // Four bytes a pixel, in the byte order of the machine: alpha is the highest.
+            let middle = stride * (texture.height() as usize / 2) + stride / 2;
+            u32::from_ne_bytes(pixels[middle..middle + 4].try_into().unwrap()) >> 24
+        };
 
-    assert!(css.contains(".okp-root.okp-native-video.has-active-video-plane"));
-    assert!(css.contains("window.okp-player-window.okp-native-video.has-active-video-plane"));
-    assert!(!css.contains("window.okp-player-window.okp-native-video,\n"));
-    assert!(bridge.contains("sync_native_video_background(&window, &root_surface, has_media)"));
-    assert!(bridge.contains("remove_css_class(\"has-active-video-plane\")"));
+        assert_eq!(alpha_in_the_middle(), 255, "Home before any video");
+        sync_native_video_background(&window, &root, true);
+        assert_eq!(alpha_in_the_middle(), 0, "the video would be covered");
+        sync_native_video_background(&window, &root, false);
+        assert_eq!(alpha_in_the_middle(), 255, "Home after the video");
+        window.destroy();
+    });
 }
 
 #[test]
@@ -9420,55 +9522,101 @@ fn fullscreen_toggle_wiring_decides_from_intent_not_the_lagging_platform_state()
     );
 }
 
+/// Settings opens on About, whose versions come from other programs, and the kind of install is
+/// asked of the package manager. Here none of them answers until the window is there. They are
+/// put on the PATH of a process of their own, as the other tests need the real ones.
 #[test]
-fn settings_and_about_open_path_does_not_block_on_metadata_probes() {
-    // The synchronous activation path must not call the expensive metadata probes
-    // that previously stalled the first mapped frame of the Settings window.
-    let settings_window = include_str!("settings_window.rs");
-    let about = include_str!("about.rs");
-    let updates = include_str!("updates.rs");
-
-    for probe in [
-        "pkg_config_version",
-        "ffmpeg_version",
-        "linux_os_label",
-        "detect_process_install_kind",
-    ] {
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn settings_and_about_open_before_the_programs_they_ask_have_answered() {
+    const DIR: &str = "OKP_TEST_SLOW_PROGRAMS";
+    let Some(dir) = env::var_os(DIR).map(PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        for (program, answer) in [
+            ("pkg-config", "echo 9.8.7"),
+            ("ffmpeg", "echo ffmpeg version 6.5.4"),
+            ("dpkg", "exit 1"),
+            ("rpm", "exit 1"),
+        ] {
+            // Gives up after a while, so that a player that waits for it fails and does not hang.
+            okp_test_fixtures::write_executable(
+                &dir.path().join(program),
+                format!(
+                    "#!/bin/sh\ncd '{}'\nn=0\nwhile [ ! -e window-is-there ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done\n: >answered\n{answer}\n",
+                    dir.path().display()
+                ),
+            );
+        }
+        let path = env::join_paths(
+            std::iter::once(dir.path().to_path_buf())
+                .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "tests::settings_and_about_open_before_the_programs_they_ask_have_answered",
+            ])
+            .env(DIR, dir.path())
+            .env("PATH", path)
+            .env_remove("OKP_UPDATE_INSTALL_KIND")
+            .env_remove("OKP_OPEN_SETTINGS_PAGE_ON_STARTUP")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
         assert!(
-            !settings_window.contains(probe),
-            "settings_window.rs must not call {probe} synchronously"
+            output.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-    }
+        return;
+    };
+    on_gtk_thread(move || {
+        let app = test_application();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(dir.join("settings.json")),
+            ..PlayerState::default()
+        }));
+        let toast = Rc::new(StatusToast::new());
+        start_install_kind_probe(Rc::clone(&state), Rc::clone(&toast), false);
+        open_settings_window(&parent, Rc::clone(&state), toast);
+        let window = existing_companion_window(&state, CompanionWindowKind::Settings).unwrap();
+        let shows = |text: &str| {
+            fn any(widget: &gtk::Widget, text: &str) -> bool {
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text().contains(text))
+                    || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                        .any(|child| any(&child, text))
+            }
+            any(window.upcast_ref(), text)
+        };
+        for _ in 0..100 {
+            if window.is_mapped() {
+                break;
+            }
+            settle_main_loop(1);
+        }
+        assert!(window.is_mapped());
+        assert!(
+            !dir.join("answered").exists(),
+            "the window waited for another program"
+        );
+        assert!(!shows("9.8.7") && !shows("6.5.4"));
 
-    // Expensive metadata is captured in a dedicated async helper and dispatched from
-    // a background thread so the UI maps before the probes resolve.
-    assert!(
-        about.contains("AboutDeferredFields"),
-        "about.rs must have a deferred metadata struct"
-    );
-    assert!(
-        about.contains("std::thread::spawn"),
-        "about.rs must spawn the deferred capture"
-    );
-    assert!(
-        about.contains("AboutDeferredFields::capture()"),
-        "about.rs must capture deferred metadata via the helper"
-    );
-    assert!(
-        about.contains("capture_cheap"),
-        "about.rs must use the cheap synchronous snapshot for the first frame"
-    );
-
-    // The install kind costs a package-manager query, so the Updates page
-    // resolves it off the main thread just like the About probes.
-    let updates_after_spawn = updates
-        .split("std::thread::spawn")
-        .nth(1)
-        .expect("updates.rs spawns a thread for the install-kind probe");
-    assert!(
-        updates_after_spawn.contains("install_kind()"),
-        "updates.rs must resolve the install kind in a background thread"
-    );
+        fs::write(dir.join("window-is-there"), "").unwrap();
+        for _ in 0..500 {
+            if shows("9.8.7") && shows("6.5.4") {
+                break;
+            }
+            settle_main_loop(1);
+        }
+        assert!(shows("9.8.7") && shows("6.5.4"), "the versions never came");
+        window.destroy();
+        parent.destroy();
+    });
 }
 
 // --- Toast behaviour that needs a real display -------------------------------------------------
