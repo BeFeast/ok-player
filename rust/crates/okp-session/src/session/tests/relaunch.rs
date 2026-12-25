@@ -347,6 +347,104 @@ fn relaunch_forget_close_and_resume_off_cancel_both_pending_and_future_saves() {
     assert_eq!(session.snapshot().status, Status::Idle);
 }
 
+/// #1650: the drive of the last film is silent at the launch, and the app is closed again.
+#[test]
+fn relaunch_a_queue_whose_disk_has_not_answered_stays_for_the_next_launch() {
+    let cases = [
+        (None, true),
+        (Some(private(true)), true),
+        (Some(resume(false)), false),
+        (
+            Some(Command::History {
+                action: HistoryAction::Clear {},
+            }),
+            false,
+        ),
+    ];
+    for (meanwhile, stays) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        queue_resume::save(dir.path(), &queue).unwrap();
+        let (session, _) = session_at(dir.path());
+        let asks = queue_resume::claim(dir.path()).unwrap().unwrap();
+        let read = lock(&session.shared.state)
+            .relaunch
+            .start_silent_read(asks.claim());
+        if let Some(command) = &meanwhile {
+            session.dispatch(command);
+        }
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
+        assert_eq!(asks.read().unwrap(), None);
+        drop((read, session));
+        let saved = queue_resume::take(dir.path()).unwrap();
+        assert_eq!(saved, stays.then_some(queue), "{meanwhile:?}");
+    }
+}
+
+/// The answer came, and the app is closed before it could be shown.
+#[test]
+fn relaunch_a_queue_that_was_read_and_not_shown_is_saved_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = fixture(dir.path());
+    queue_resume::save(dir.path(), &queue).unwrap();
+    let (session, _) = session_at(dir.path());
+    let asks = queue_resume::claim(dir.path()).unwrap().unwrap();
+    let mut state = lock(&session.shared.state);
+    let read = state.relaunch.start_silent_read(asks.claim());
+    drop(state);
+    let answer = asks.read().unwrap().unwrap();
+    assert!(
+        read.send(crate::session::relaunch::Read::Queue(answer))
+            .is_ok()
+    );
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    drop(session);
+    let saved = queue_resume::take(dir.path()).unwrap().unwrap();
+    assert_eq!((saved.entries, saved.index), (queue.entries, queue.index));
+}
+
+fn trash(session: &Session, source: MediaSource) {
+    session.dispatch(&Command::History {
+        action: HistoryAction::CommitTrashed { source },
+    });
+}
+
+/// #1652: one file in the Trash cost all of Up Next at the next launch.
+#[test]
+fn relaunch_a_file_in_the_trash_takes_only_its_own_rows_out_of_the_saved_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    // Twice in it, before and after what plays.
+    queue.entries[5] = queue.entries[0].clone();
+    let gone = MediaSource::local(queue.entries[0].local_path().unwrap());
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    trash(&session, gone);
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    let saved = queue_resume::take(dir.path()).unwrap().expect("the rest");
+    assert_eq!(saved.entries, queue.entries[1..5]);
+    assert_eq!((saved.index, saved.position), (1, 77.0));
+
+    // Of a private session nothing is kept, as before.
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&private(true));
+    open_queue(&session, &engine, &queue);
+    trash(
+        &session,
+        MediaSource::local(queue.entries[4].local_path().unwrap()),
+    );
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    assert_eq!(queue_resume::take(dir.path()).unwrap(), None);
+}
+
 #[test]
 fn relaunch_unsupported_urls_prevent_a_partial_save() {
     let dir = tempfile::tempdir().unwrap();
