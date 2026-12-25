@@ -197,6 +197,15 @@ pub fn is_resume_placeholder(location: &str) -> bool {
     is_direct_play(location) && resume_placeholders().contains_key(location)
 }
 
+/// Whether a film goes on when the client applies a new content policy: the decoder has it, and
+/// its address was given for one opening. The policy withdraws a song and a saved row.
+pub fn outlives_policy(location: &str) -> bool {
+    is_direct_play(location)
+        && !saved::is_saved_playlist_stream(location)
+        && !is_resume_placeholder(location)
+        && !location.contains("/Music.")
+}
+
 /// Credential-free `(profile, item, edition)` reference for a live,
 /// non-private `okpjellyfin://` stream in this process.
 pub fn resume_pin(location: &str) -> Option<(String, Uuid, String)> {
