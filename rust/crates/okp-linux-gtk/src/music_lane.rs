@@ -289,6 +289,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         state.borrow_mut().history.suppress_source(&video);
     }
     if opened {
+        drop_withdrawn_album(&mut state.borrow_mut());
         set_paused(state, paused);
         log_lane(state, "swap");
         return true;

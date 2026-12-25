@@ -1686,3 +1686,47 @@ fn a_policy_waits_for_an_album_that_was_asked_for() {
         assert!(!okp_core::jellyfin::is_withdrawn_song(&song));
     });
 }
+
+/// #1618: the policy went ahead of a film that it hides, and has ended the album all the same.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_that_a_policy_ended_leaves_the_pill_also_when_no_film_opens() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::signed_in_private(&server, folder.path());
+        player.play_album();
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.poll_at(20.0);
+        player.set_private(false);
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+        server.change(OTHER, |item| item["Tags"] = json!(["Adult"]));
+        assert_eq!(player.open(OTHER), film, "the open film stays");
+        assert_eq!(player.lanes(), (MediaLane::Video, None));
+    });
+}
+
+/// #1618: a player whose engine never opens the film: its address waits, and the policy with it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_policy_does_not_take_back_an_address_the_engine_has_not_opened() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(folder.path().join("settings.json")),
+            history: history::HistoryStore::open_test(folder.path().join("history.json")),
+            ..PlayerState::default()
+        }));
+        let library = LibrarySurface::new(Rc::clone(&state));
+        let player = Player::signed_out(folder.path(), state, library);
+        player.set_private(true);
+        player.sign_in(&server);
+        let film = player.open(FILM);
+        player.set_private(false);
+        player.poll();
+        assert!(player.library.private_policy.get());
+        assert!(okp_core::jellyfin::awaits_opening(&film));
+    });
+}
