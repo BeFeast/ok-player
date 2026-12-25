@@ -3694,6 +3694,21 @@ impl State {
             .records(&PlaylistItem::Url(url.to_owned()))
     }
 
+    /// Keep the picture of a page for History, at once or when it plays.
+    fn store_thumbnail(&self, url: &str, thumbnail: Option<&str>) {
+        if !self.history_records(url) {
+            return;
+        }
+        if self
+            .history
+            .keeps_pictures_of(&PlaylistItem::Url(url.to_owned()))
+        {
+            self.url_posters.fetch(url, thumbnail);
+        } else {
+            self.url_posters.hold(url, thumbnail);
+        }
+    }
+
     fn poll_url_poster(&mut self, engine: &dyn Engine, observation: &Observation) {
         let playing = match self.machine.machine().snapshot().source.as_ref() {
             Some(PlaylistItem::Url(url))
@@ -3702,6 +3717,7 @@ impl State {
                     && !self.history.awaiting_play()
                     && self.history_records(url) =>
             {
+                self.url_posters.fetch_held(url);
                 Some(crate::url_poster::PlayingUrl {
                     url,
                     source_generation: self.source_generation,
@@ -4957,10 +4973,7 @@ impl State {
             if metadata.is_live {
                 meta.authenticated_or_isolated = true;
             }
-            if self.history_records(&metadata.original_url) {
-                self.url_posters
-                    .fetch(&metadata.original_url, metadata.thumbnail_url.as_deref());
-            }
+            self.store_thumbnail(&metadata.original_url, metadata.thumbnail_url.as_deref());
         }
         let Some(mut completion) = completion else {
             return;
@@ -5037,10 +5050,10 @@ impl State {
                     None,
                 ));
                 if !self.history.is_private() && !self.playlist.is_guest() {
-                    if self.history_records(&completion.original_url) {
-                        self.url_posters
-                            .fetch(&completion.original_url, resolved.thumbnail_url.as_deref());
-                    }
+                    self.store_thumbnail(
+                        &completion.original_url,
+                        resolved.thumbnail_url.as_deref(),
+                    );
                     if !self.keeps_chapter_frames() {
                         self.chapter_frames.reset(resolved.storyboard.clone());
                     }
@@ -5249,6 +5262,7 @@ impl State {
         };
         let subtitles = self.pending_subtitles.take();
         let tracks = std::mem::take(&mut self.pending_tracks);
+        let waits = self.history.awaiting_play();
         let intent = if self.playlist.is_guest() {
             self.history.suppress_guest_item(&first);
             HistoryOpenIntent::Automatic
@@ -5261,6 +5275,9 @@ impl State {
         ) {
             self.pending_subtitles = subtitles;
             self.pending_tracks = tracks;
+            if waits {
+                self.history.defer_restored_open(); // as the page did
+            }
         }
     }
 

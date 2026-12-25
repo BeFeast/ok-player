@@ -209,6 +209,13 @@ impl ShellHistory {
         self.history.awaiting_play()
     }
 
+    /// Whether a picture of `source` may be stored on the disk. One that waits for Play leaves
+    /// none unless History has it already.
+    #[must_use]
+    pub fn keeps_pictures_of(&self, source: &PlaylistItem) -> bool {
+        self.history.keeps_pictures_of(source)
+    }
+
     /// The choices to reapply for Repeat One. The shell replays from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<Preferences> {
         self.history
@@ -231,7 +238,7 @@ impl ShellHistory {
             self.status == PlaybackStatus::Playing && report.status == PlaybackStatus::Paused;
         self.status = report.status;
         if report.status == PlaybackStatus::Playing {
-            self.history.play_restored(now);
+            self.history.play_restored(&mut self.queue, now);
         }
         let followed = self.history.observe(report, &mut self.queue, now);
         if paused {

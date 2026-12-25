@@ -51,6 +51,8 @@ struct State {
     /// Downloads whose entry left History meanwhile.
     dropped: HashSet<String>,
     playback: Option<Playback>,
+    /// The address and the picture of a page that waits for Play.
+    held: Option<(String, Option<String>)>,
 }
 
 /// One playback and the frames asked of it.
@@ -142,11 +144,27 @@ impl SessionUrlPosters {
             // A download interrupted by Private stays cancelled after leaving it.
             state.generation = state.generation.wrapping_add(1);
             state.playback = None;
+            state.held = None;
         }
     }
 
     pub fn take_changed(&self) -> bool {
         std::mem::take(&mut lock(&self.state).changed)
+    }
+
+    /// [`Self::fetch`] once `original_url` plays: it waits for Play, and may leave no picture
+    /// before that. See [`Self::fetch_held`].
+    pub fn hold(&self, original_url: &str, thumbnail_url: Option<&str>) {
+        let held = (original_url.to_owned(), thumbnail_url.map(str::to_owned));
+        lock(&self.state).held = Some(held);
+    }
+
+    /// `url` plays now. What was held for another page is over.
+    pub fn fetch_held(&self, url: &str) {
+        let held = lock(&self.state).held.take();
+        if let Some((_, thumbnail)) = held.filter(|(page, _)| page == url) {
+            self.fetch(url, thumbnail.as_deref());
+        }
     }
 
     /// Returns whether a cache check or download started.
@@ -708,5 +726,36 @@ mod tests {
         lock(&posters.state).complete(&key, download, Some(staged));
         assert_eq!(ask(&posters, at(CLIP, 1, 60.0)), None);
         assert!(stored_luma(cache.path(), CLIP).unwrap().abs_diff(90) < 4);
+    }
+
+    #[test]
+    fn the_thumbnail_of_a_waiting_page_is_fetched_when_that_page_plays() {
+        let cache = tempfile::tempdir().unwrap();
+        let posters = SessionUrlPosters::new(Some(cache.path().to_owned()));
+        let dir = cache.path().join(url_poster::URL_POSTER_DIR);
+        fs::create_dir(&dir).unwrap();
+        // What a fetch of SHARED finds and stores for WATCH.
+        let legacy =
+            dir.join("url-aaf7cc7848cf77dcb13b82c1d91eaf54d9744d706d6d253774cef84dbdbd08dc.jpg");
+        fs::write(&legacy, jpeg()).unwrap();
+        let stored = || url_poster::url_poster_path(cache.path(), WATCH).exists();
+        posters.hold(SHARED, None);
+        finish(&posters);
+        assert!(!stored(), "it waits");
+        posters.fetch_held(CLIP); // another page plays instead
+        posters.fetch_held(SHARED);
+        finish(&posters);
+        assert!(!stored());
+        posters.hold(SHARED, None);
+        posters.set_private(true);
+        posters.set_private(false);
+        posters.fetch_held(SHARED);
+        finish(&posters);
+        assert!(!stored());
+
+        posters.hold(SHARED, None);
+        posters.fetch_held(SHARED);
+        finish(&posters);
+        assert!(stored());
     }
 }

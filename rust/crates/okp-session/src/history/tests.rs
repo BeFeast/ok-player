@@ -2723,3 +2723,117 @@ fn a_row_with_a_start_time_in_a_queue_of_a_private_session_leaves_no_trace_after
         assert_eq!(harness.saved(page).is_none(), private);
     }
 }
+
+/// Loaded paused, as the engine reports it, or playing from there.
+fn waiting_report(loaded: bool, status: PlaybackStatus) -> EngineReport {
+    EngineReport {
+        loaded,
+        status,
+        time_pos: Some(0.0),
+        duration: Some(300.0),
+        end_reason: None,
+        end_failed: false,
+        title: Some(HistoryTitleUpdate::Set("A clip".to_owned())),
+    }
+}
+
+/// A row that nobody has chosen waits for Play. Whatever happens to it before that, nothing is
+/// stored, and then it is listed with its title, its length and what the viewer has set.
+#[test]
+fn what_waits_for_play_is_stored_when_it_plays_and_not_before() {
+    use okp_core::history::HistoryOpenIntent::{Automatic, Explicit, QueueAdvance};
+    let clip = PlaylistItem::Url("https://media.example/clip.mp4".to_owned());
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let speed = |speed: f64| Preferences {
+        speed: Some(speed),
+        ..Preferences::default()
+    };
+    for way in [
+        "it stays",
+        "set aside",
+        "its stream is asked for again",
+        "played early",
+    ] {
+        for private_before in [false, true] {
+            let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+            let mut queue = Coalescer::default();
+            let now = Instant::now();
+            let entry = |history: &SessionHistory| {
+                history
+                    .store()
+                    .document()
+                    .files
+                    .get(&clip.history_key())
+                    .cloned()
+            };
+            if private_before {
+                history.store.suppress_private(&clip);
+            }
+            history.open_dispatched(clip.clone(), true, QueueAdvance);
+            history.defer_restored_open();
+            if way != "played early" {
+                let loaded = waiting_report(true, PlaybackStatus::Paused);
+                history.observe(loaded, &mut queue, now);
+            }
+            if way == "set aside" {
+                let opened = history.opened_as().unwrap();
+                history.open_dispatched(film.clone(), true, Explicit);
+                let marks = history.store().marks(&clip);
+                history.open_dispatched(clip.clone(), true, Explicit);
+                history.restore_marks(&clip, marks);
+                history.returned_as(&opened);
+            } else if way == "its stream is asked for again" {
+                history.record_choice(speed(1.25), now);
+                history.open_dispatched(clip.clone(), true, Automatic);
+            }
+            if way != "it stays" && way != "played early" {
+                let loaded = waiting_report(true, PlaybackStatus::Paused);
+                history.observe(loaded, &mut queue, now);
+            }
+            if way != "its stream is asked for again" {
+                history.record_choice(speed(1.25), now);
+            }
+            history.save_progress(&mut queue, now);
+            assert!(history.awaiting_play(), "{way}");
+            assert_eq!(entry(&history), None, "{way}: nobody has played it");
+            assert!(!history.store().is_dirty());
+            assert_eq!(history.store().marks(&clip).private, private_before);
+            assert!(!history.keeps_pictures_of(&clip), "{way}");
+            queue.drain();
+
+            history.play_restored(&mut queue, now);
+            if way == "played early" {
+                assert_eq!(entry(&history), None, "it has not loaded yet");
+                let loaded = waiting_report(true, PlaybackStatus::Playing);
+                history.observe(loaded, &mut queue, now);
+            }
+            let listed = entry(&history).unwrap_or_else(|| panic!("{way} {private_before}"));
+            assert_eq!(listed.title.as_deref(), Some("A clip"), "{way}");
+            assert_eq!(listed.duration, 300.0, "{way}");
+            assert_eq!(listed.preferences.speed, Some(1.25), "{way}");
+            assert!(history.keeps_pictures_of(&clip), "{way}");
+            let told = queue.drain().into_iter().any(|event| {
+                matches!(
+                    event,
+                    Event::History {
+                        event: HistoryEvent::Changed {}
+                    }
+                )
+            });
+            assert!(told, "{way}: an open History page shows it at once");
+        }
+    }
+}
+
+/// History has it already, so its picture is no trace of what waits.
+#[test]
+fn a_waiting_row_that_history_lists_keeps_its_pictures() {
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    let title = HistoryTitleUpdate::Preserve;
+    let store = &mut history.store;
+    store.record_source_with_title(&film, 60.0, 300.0, false, false, title);
+    history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
+    history.defer_restored_open();
+    assert!(history.keeps_pictures_of(&film));
+}

@@ -140,8 +140,13 @@ struct Current {
     source: PlaylistItem,
     /// The engine has loaded it.
     loaded: bool,
-    /// A paused queue restore prepares the decoder without creating a view.
+    /// It was loaded paused and by nobody's choice, as the queue of the last start is. It is no
+    /// view, and nothing is stored about it, until the viewer presses Play.
     awaiting_play: bool,
+    /// What the viewer has chosen for it before that.
+    choices: Preferences,
+    /// The length the engine has told before that.
+    duration: Option<f64>,
     /// The remembered position it was opened at, announced once it has loaded.
     resumed_at: Option<f64>,
     /// Remembered tracks and subtitle delay, applied once it has loaded.
@@ -174,8 +179,10 @@ struct Current {
 pub struct OpenedAs {
     source: PlaylistItem,
     intent: HistoryOpenIntent,
-    /// An ordinary queue came to it, and it has not loaded yet.
+    /// An ordinary queue came to it, and it has not loaded yet, or not played.
     reached: bool,
+    /// It waited for the viewer to press Play.
+    awaits_play: bool,
 }
 
 impl OpenedAs {
@@ -197,6 +204,7 @@ impl Current {
             source: self.source.clone(),
             intent: self.intent,
             reached: self.reached,
+            awaits_play: self.awaiting_play,
         }
     }
 
@@ -303,29 +311,44 @@ impl SessionHistory {
         }
     }
 
-    /// The viewer pressed Play on a restored queue, or on what waited in one: it counts as opened now.
-    pub(crate) fn play_restored(&mut self, now: Instant) {
-        if let Some(current) = &mut self.current
-            && current.awaiting_play
-        {
-            current.awaiting_play = false;
-            current.last_saved = now;
-            let reached = std::mem::take(&mut current.reached);
-            if reached {
-                self.store.queue_reached(&current.source);
-            }
-            self.store
-                .confirmed_open(&current.source, self.private_session);
-            if reached && matches!(current.source, PlaylistItem::Url(_)) {
-                // As when a queue comes to it and it plays at once.
-                self.store.record_source_opened(
-                    &current.source,
-                    None,
-                    self.private_session,
-                    current.title.clone(),
-                );
-            }
+    /// The viewer pressed Play on a restored queue, or on what waited in one: it counts as opened
+    /// now, as if it had just loaded. What has not loaded yet counts once it has.
+    pub(crate) fn play_restored(&mut self, queue: &mut Coalescer, now: Instant) {
+        let private_session = self.private_session;
+        let Some(current) = self.current.as_mut().filter(|now| now.awaiting_play) else {
+            return;
+        };
+        current.awaiting_play = false;
+        current.last_saved = now;
+        if !current.loaded {
+            return;
         }
+        if std::mem::take(&mut current.reached) {
+            self.store.queue_reached(&current.source);
+        }
+        self.store.confirmed_open(&current.source, private_session);
+        if matches!(current.source, PlaylistItem::Url(_)) {
+            self.store.record_source_opened(
+                &current.source,
+                current.duration,
+                private_session,
+                current.title.clone(),
+            );
+        }
+        let choices = std::mem::take(&mut current.choices);
+        self.store
+            .record_source_preferences(&current.source, choices, private_session);
+        self.flush(queue);
+    }
+
+    /// Whether a picture of `source` may be stored for History: History records it, and it is not
+    /// new there while it waits for Play.
+    pub(crate) fn keeps_pictures_of(&self, source: &PlaylistItem) -> bool {
+        let waits = self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.awaiting_play && current.source == *source);
+        self.store.records(source) && (!waits || self.store.knows(source))
     }
 
     pub(crate) fn awaiting_play(&self) -> bool {
@@ -505,8 +528,15 @@ impl SessionHistory {
         } else {
             self.store.begin_source_open(&source, intent);
         }
+        let replaced = replaced.filter(|replaced| replaced.source == source);
+        // Its stream was asked for once more, and still nobody has pressed Play.
+        let waiting = replaced
+            .as_ref()
+            .filter(|replaced| replaced.awaiting_play && intent != HistoryOpenIntent::Explicit);
+        let awaiting_play = waiting.is_some();
+        let choices = waiting.map(|replaced| replaced.choices.clone());
         let reached = !self.private_session
-            && match replaced.filter(|replaced| replaced.source == source) {
+            && match replaced {
                 // Not another entry: only one that is still on its way goes on being reached.
                 Some(replaced) => replaced.reached && intent != HistoryOpenIntent::Explicit,
                 None => intent == HistoryOpenIntent::QueueAdvance,
@@ -524,7 +554,9 @@ impl SessionHistory {
             }),
             source,
             loaded: false,
-            awaiting_play: false,
+            awaiting_play,
+            choices: choices.unwrap_or_default(),
+            duration: None,
             resumed_at,
             file_choices: remembered.clone(),
             sample: None,
@@ -548,14 +580,15 @@ impl SessionHistory {
 
     /// What was set aside is open again: it goes on as it was `opened` at first. The first video
     /// of a page that was not read yet opens as the page did, and a file that an ordinary queue
-    /// had come to loses the mark of a private session once it loads. Nothing changes when
-    /// another source is open.
+    /// had come to loses the mark of a private session once it loads. What waited for Play waits
+    /// again. Nothing changes when another source is open.
     pub(crate) fn returned_as(&mut self, opened: &OpenedAs) {
         if let Some(current) = self.current.as_mut()
             && current.source == opened.source
         {
             current.intent = opened.intent;
             current.reached = opened.reached && !self.private_session;
+            current.awaiting_play = opened.awaits_play;
         }
     }
 
@@ -599,7 +632,11 @@ impl SessionHistory {
     /// track, a delay, the speed). It is written with the next save, not now: a
     /// slider or a held key sends many.
     pub(crate) fn record_choice(&mut self, choice: Preferences, now: Instant) {
-        if let Some(current) = &self.current {
+        if let Some(current) = &mut self.current {
+            if current.awaiting_play {
+                current.choices.merge(choice);
+                return;
+            }
             self.store
                 .record_source_preferences(&current.source, choice, self.private_session);
             if self.store.is_dirty() {
@@ -647,7 +684,7 @@ impl SessionHistory {
                 if machine.status() == PlaybackStatus::Paused {
                     self.save_progress(queue, now);
                 } else if forwarded && machine.status() == PlaybackStatus::Playing {
-                    self.play_restored(now);
+                    self.play_restored(queue, now);
                 }
                 return;
             }
@@ -848,6 +885,13 @@ impl SessionHistory {
         let Some(current) = self.current.as_mut() else {
             return followed;
         };
+        if current.awaiting_play && (loaded || current.loaded) {
+            // For the moment it plays.
+            if let Some(title) = &title {
+                current.title = title.clone();
+            }
+            current.duration = duration.or(current.duration);
+        }
         if loaded && !current.loaded {
             current.loaded = true;
             current.last_saved = now;
@@ -880,7 +924,14 @@ impl SessionHistory {
                 let update = current.title.clone();
                 self.store
                     .record_source_opened(&current.source, duration, private_session, update);
+            }
+            let choices = std::mem::take(&mut current.choices);
+            self.store
+                .record_source_preferences(&current.source, choices, private_session);
+            if matches!(current.source, PlaylistItem::Url(_)) {
                 self.flush(queue);
+            } else if self.store.is_dirty() {
+                self.unsaved_since.get_or_insert(now);
             }
             return followed;
         }

@@ -136,6 +136,11 @@ impl HistoryStore {
         self.0.awaiting_play()
     }
 
+    /// Whether a picture of `source` may be stored; see [`ShellHistory::keeps_pictures_of`].
+    pub fn keeps_pictures_of(&self, source: &PlaylistItem) -> bool {
+        self.0.keeps_pictures_of(source)
+    }
+
     /// Get the remembered choices for a repeat from the start.
     pub fn repeat_choices(&self, source: &PlaylistItem) -> Option<PlaybackPreferences> {
         self.0.repeat_choices(source)
