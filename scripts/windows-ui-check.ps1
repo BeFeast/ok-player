@@ -5878,10 +5878,10 @@ Scenario 'jellyfin-refused-own' {
             Assert ($Read.Status -eq 'Playing') 'The song does not play.'
             [Desk]::SetForegroundWindow($MainWindow) | Out-Null
             Click (Find 'Open Now Playing' 'Text' $MainWindow); Start-Sleep -Seconds 1
-            Assert (Open-UpNext) 'Up Next has not opened.'
-            $rows = Get-UpNext
-            Write-Line "  Up Next: $($rows -join ' / ')"
-            Assert ($rows -and -not ($rows -match 'First Light|Slow Water|Very Long Name')) 'A song of the album is in Up Next.'
+            $rows = (Open-UpNext) ? (Get-UpNext) : @() # one song alone has no list
+            Write-Line "  Up Next: '$($rows -join ' / ')'"
+            Find 'NOW PLAYING' 'Text' $MainWindow | Out-Null
+            foreach ($song in 'First Light', 'Slow Water', 'A Very Long Name*') { Assert (-not (Test-Shown $song 'Text' $MainWindow)) "'$song' is still in the window." }
           } else {
             Start-Sleep -Seconds 1
             $read = Read-Panel
@@ -6034,11 +6034,12 @@ Scenario 'waiting-queue-kept' {
   $server = [FakeServer]::new()
   $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
   try {
-    Step 'what was added after the session, and Repeat, stay when the video is chosen on Home' {
+    foreach ($session in $false, $true) {
+    Step "what was added$($session ? ' after a private session' : ''), and Repeat, stay when the video is chosen on Home" {
       Start-InWaitingVideo $server
-      Switch-PrivateTo $true
+      if ($session) { Switch-PrivateTo $true }
       Start-Waiting
-      Switch-Private -Playing
+      if ($session) { Switch-Private -Playing }
       Start-Sleep -Seconds 2
       $toHome = { [Desk]::SetForegroundWindow($MainWindow) | Out-Null; Get-PlayingTime | Out-Null; Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700 }
       & $toHome
@@ -6048,10 +6049,10 @@ Scenario 'waiting-queue-kept' {
       Write-Line "  '$($said.Current.Name)'"
       Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
       Assert (Open-UpNext) 'Up Next has not opened.'
-      $off = Get-Mark 'RepeatButton'
+      $script:off = Get-Mark 'RepeatButton'
       Press (Find-Id 'RepeatButton' $MainWindow); Start-Sleep -Milliseconds 700
       [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
-      $before = (Get-UpNext) -join ' / '; $on = Get-Mark 'RepeatButton'
+      $before = (Get-UpNext) -join ' / '; $script:on = Get-Mark 'RepeatButton'
       Save-Picture 'Up Next before' $MainWindow
       Write-Line "  before: $before"
       Assert ($before -match [regex]::Escape($Films[1])) 'The film was not added.'
@@ -6068,9 +6069,25 @@ Scenario 'waiting-queue-kept' {
       Write-Line "  after:  $after"
       Assert ($after -eq $before) 'The queue has changed.'
       Stop-Player
-      $kept = Get-ChildItem $Profiles -Filter 'queue-resume*.json' | ForEach-Object { (Get-Content $_ -Raw | ConvertFrom-Json).playback.repeat }
-      Write-Line "  Repeat in the queue that was kept: '$($kept -join ', ')'; its button differs from off by $(Get-Difference $off $now), from before by $(Get-Difference $on $now)"
-      Assert ($kept -contains 'all') 'Repeat is off.'
+      Write-Line "  its button differs from off by $(Get-Difference $off $now), from before by $(Get-Difference $on $now)"
+      Assert ((Get-Difference $on $now) -eq 0 -and (Get-Difference $off $now) -gt 0) 'Repeat has changed.'
+    }
+    Step "the next start has that queue$($session ? ' after a private session' : ''), with Repeat" {
+      foreach ($file in Get-ChildItem $Profiles -Filter 'queue-resume*.json') {
+        $kept = Get-Content $file -Raw | ConvertFrom-Json
+        Write-Line "  $($file.Name): repeat '$($kept.playback.repeat)', at $($kept.index) of: $(@($kept.paths | ForEach-Object { $_ -is [string] ? (Split-Path -Leaf $_) : ($_ | ConvertTo-Json -Compress) }) -join ' / ')"
+      }
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+      Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 700
+      [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+      $rows = (Get-UpNext) -join ' / '
+      Save-Picture 'Up Next of the next start' $MainWindow
+      Write-Line "  the next start: $rows; its button differs from off by $(Get-Difference $off (Get-Mark 'RepeatButton'))"
+      Assert ($rows -match [regex]::Escape($Films[1])) 'What was added is gone.'
+      Assert ((Get-Difference $on (Get-Mark 'RepeatButton')) -eq 0) 'Repeat is off.'
+    }
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
