@@ -28,6 +28,7 @@
     <Compile Include="..\..\src\OkPlayer.Render\MpvVideoPanel.cs" Link="Render\MpvVideoPanel.cs" />
     <Compile Include="..\..\src\OkPlayer.Mpv\NativeCalls.cs" Link="Render\NativeCalls.cs" />
     <Compile Include="..\..\src\OkPlayer.Render\HiddenGlWindow.cs" Link="Render\HiddenGlWindow.cs" />
+    <Compile Include="..\..\src\OkPlayer.App\Services\ThumbnailService.cs" Link="Render\ThumbnailService.cs" />
     <Compile Include="..\..\src\OkPlayer.App\Services\FfmpegRunner.cs" Link="FfmpegRunner.cs" />
     <Compile Include="..\..\src\OkPlayer.App\Services\RecycleBin.cs" Link="RecycleBin.cs" />
     <ProjectReference Include="..\..\src\OkPlayer.Core\OkPlayer.Core.csproj" />
