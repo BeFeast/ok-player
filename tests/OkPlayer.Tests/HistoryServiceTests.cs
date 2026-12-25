@@ -156,7 +156,8 @@ public class HistoryServiceTests : IDisposable
         var h = New();
         h.AddUserChapter(Movie, 10, "other");
         h.AddUserChapter(Movie, 20, "old");
-        h.RenameUserChapter(Movie, 20, "new");
+        Assert.True(h.RenameUserChapter(Movie, 20, "new"));
+        Assert.False(h.RenameUserChapter(Movie, 30, "nothing is there"));
         foreach (var service in new[] { h, New() }) // in memory and from disk
             Assert.Equal(new[] { "other", "new" }, service.GetUserChapters(Movie).Select(c => c.Title));
     }
@@ -215,17 +216,20 @@ public class HistoryServiceTests : IDisposable
         const string known = @"C:\media\known.mkv";
         var h = New();
         h.Record(known, 90, 600);
+        h.AddUserChapter(known, 20, "its name");
         string before = File.ReadAllText(_path);
         h.Private = true;
         h.Record(Movie, 120, 600);
         Assert.False(h.AddBookmark(Movie, 30));
         Assert.False(h.AddUserChapter(Movie, 40, "x"));
+        Assert.False(h.RenameUserChapter(known, 20, "x"));
         h.SetPoster(Movie, @"C:\poster.png");
         h.SetPoster(known, @"C:\poster.png"); // this one has an entry to write it into
 
         Assert.Null(h.Get(Movie));
         Assert.Empty(h.Recents(10));
         Assert.Null(h.Get(known)!.PosterPath);
+        Assert.Equal("its name", h.GetUserChapters(known).Single().Title); // else the next save writes it down
         Assert.Equal(before, File.ReadAllText(_path)); // nothing reached disk
     }
 
@@ -234,10 +238,17 @@ public class HistoryServiceTests : IDisposable
     {
         var seed = New();
         seed.Record(Movie, 90, 600); // recorded normally
+        seed.AddBookmark(Movie, 5);
+        seed.AddUserChapter(Movie, 20, "x");
 
         var h = New();
         h.Private = true;
         Assert.NotNull(h.Get(Movie));    // existing history stays readable in incognito
+        Assert.True(h.RemoveBookmark(Movie, 5));
+        Assert.True(h.RemoveUserChapter(Movie, 20));
+        var saved = New();
+        Assert.Empty(saved.GetBookmarks(Movie));
+        Assert.Empty(saved.GetUserChapters(Movie));
         Assert.Equal(1, h.Clear());      // deletions still apply
         Assert.Null(h.Get(Movie));
     }

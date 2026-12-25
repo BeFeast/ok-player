@@ -52,6 +52,12 @@ public static class HistoryFormat
         : removed ? $"Removed from history — reopen the file to save {mark}s"
         : null;
 
+    /// <summary>The same for a new name that was not taken.</summary>
+    public static string? NotRenamedLabel(bool isPrivate, bool removed, string mark) =>
+        isPrivate ? $"Private session — {mark} not renamed"
+        : removed ? $"Removed from history — reopen the file to rename {mark}s"
+        : null;
+
     /// <summary>Bucket a file by its last-opened day relative to <paramref name="nowLocal"/>:
     /// same day → Today, one day back → Yesterday, 2–6 days → EarlierThisWeek (a rolling week, not the
     /// calendar week), 7+ → Earlier. A future timestamp (clock skew) folds into Today.</summary>

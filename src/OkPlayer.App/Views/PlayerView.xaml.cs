@@ -1375,7 +1375,9 @@ public sealed partial class PlayerView : UserControl
         {
             if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text))
             {
-                _history.RenameUserChapter(path, c.Time, input.Text.Trim());
+                if (!_history.RenameUserChapter(path, c.Time, input.Text.Trim())
+                    && HistoryFormat.NotRenamedLabel(_history.Private, _history.IsRemoved(path), "chapter") is { } why)
+                    ShowToast(why);
                 LoadUserChapters();
             }
         }
