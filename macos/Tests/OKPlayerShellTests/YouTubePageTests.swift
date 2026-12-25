@@ -6,16 +6,19 @@ private final class FakePage: YouTubePageServing {
     var requests: [[String: Any]] = []
     var fetchReply = #"{"signed":true,"signed_out":false,"rotated":[],"error":null}"#
     var fresh = false
+    /// The channels turn out to be of another account channel: the videos go.
+    var channelsDropVideos = false
+    private var videosFresh: Bool?
     var held: [() -> Void] = []
     var holdsFetches = false
 
-    static func view(fresh: Bool) -> String {
+    static func view(fresh: Bool, videosFresh: Bool) -> String {
         """
         {"title":"For Me","items":[{"id":"vidLegacy01","url":"https://www.youtube.com/watch?v=vidLegacy01",
         "title":"Kernel scheduling","channel_id":"UC_x5XG1OV2P6uZZ5FSM9Ttw","channel":"Dev Channel","duration":3723,
         "live":false,"premiere":false,"short":false,"viewed":false,"later":false,"starred":false,"taste":0}],
         "live":[],"total":1,"navigation":[],"prefs":{},"private":false,"damaged":false,"writable":true,
-        "can_undo":false,"has_more":false,"loaded":true,"subscriptions_fresh":\(fresh),"channels_fresh":\(fresh),
+        "can_undo":false,"has_more":false,"loaded":true,"subscriptions_fresh":\(videosFresh),"channels_fresh":\(fresh),
         "saved_topic":false}
         """.replacingOccurrences(of: "\"prefs\":{}", with: """
         "prefs":{"view_mode":"list","rail_visible":true,"hide_shorts":true,"live_mode":"separate",
@@ -26,8 +29,9 @@ private final class FakePage: YouTubePageServing {
     func send(_ request: [String: Any], reply: @escaping (Data?) -> Void) {
         requests.append(request)
         switch request["op"] as? String {
-        case "view": reply(Data(Self.view(fresh: fresh).utf8))
+        case "view": reply(Data(Self.view(fresh: fresh, videosFresh: videosFresh ?? (channelsDropVideos || fresh)).utf8))
         case "fetch":
+            if channelsDropVideos { videosFresh = request["feed"] as? String != "channels" }
             let answer = { [self] in fresh = true; reply(Data(fetchReply.utf8)) }
             if holdsFetches { held.append(answer) } else { answer() }
         default: reply(Data(#"{"changed":true}"#.utf8))
@@ -82,6 +86,50 @@ final class YouTubePageTests: XCTestCase {
         XCTAssertEqual((page.fetches().first?["cookies"] as? [Any])?.count, 0)
     }
 
+    func testTheChannelOfTheAccountGoesWithItsListsOnlyAndIsKept() {
+        let page = FakePage()
+        page.fetchReply = #"{"signed":true,"channel":"1.0.100000000000000000001.lists"}"#
+        var kept: String?
+        let model = YouTubePageModel(service: page, account: YouTubePageAccount(cookies: { [cookie] reply in
+            reply([cookie]) { _ in }
+        }, connect: { $0(true) }, channel: { reply in reply(kept) { kept = $0 } }), isPrivate: false)
+        model.shown()
+        XCTAssertNil(page.fetches().last?["channel"])
+        XCTAssertEqual(kept, "1.0.100000000000000000001.lists")
+        model.reload()
+        XCTAssertEqual(page.fetches().last?["feed"] as? String, "subscriptions")
+        XCTAssertEqual(page.fetches().last?["channel"] as? String, kept)
+        for feed in ["channel:UC_x5XG1OV2P6uZZ5FSM9Ttw", "search:jazz"] {
+            model.open(feed)
+            XCTAssertEqual(page.fetches().last?["feed"] as? String, feed)
+            XCTAssertNil(page.fetches().last?["channel"])
+            XCTAssertEqual((page.fetches().last?["cookies"] as? [Any])?.count, 0)
+        }
+    }
+
+    func testVideosOfAnotherChannelAreReadAgainAfterTheChannels() {
+        let page = FakePage()
+        page.channelsDropVideos = true
+        let model = model(page)
+        model.shown()
+        XCTAssertEqual(page.fetches().map { $0["feed"] as? String }, ["channels", "subscriptions"])
+    }
+
+    func testTheCoreHearsTheKeptChannelBeforeItsSavedListsAreDrawn() {
+        let page = FakePage()
+        let model = YouTubePageModel(service: page, account: YouTubePageAccount(cookies: { [cookie] reply in
+            reply([cookie]) { _ in }
+        }, connect: { $0(true) }, channel: { reply in reply("1.0..lists") { _ in } }), isPrivate: false)
+        model.shown()
+        XCTAssertEqual(page.requests.prefix(2).map { $0["op"] as? String }, ["account", "view"])
+        XCTAssertEqual(page.requests.first?["channel"] as? String, "1.0..lists")
+        model.shown()
+        XCTAssertEqual(page.requests.filter { $0["op"] as? String == "account" }.count, 1)
+        model.accountReplaced()
+        model.shown()
+        XCTAssertEqual(page.requests.filter { $0["op"] as? String == "account" }.count, 2)
+    }
+
     func testAPrivateSessionNeverAsksForTheAccountAndDropsAnEarlierReply() {
         let page = FakePage()
         var asked = 0
@@ -130,16 +178,40 @@ final class YouTubePageTests: XCTestCase {
         snapshot.duration = 100
         for position in stride(from: 1.0, through: 12.0, by: 1) {
             snapshot.timePos = position
-            model.observe(snapshot)
+            model.observe(snapshot, guestQueue: false)
         }
         snapshot.status = .ended
         snapshot.endReason = .eof
         snapshot.duration = nil
-        model.observe(snapshot)
-        model.observe(snapshot)
+        model.observe(snapshot, guestQueue: false)
+        model.observe(snapshot, guestQueue: false)
         let progress = page.requests.filter { $0["op"] as? String == "progress" }
         XCTAssertEqual(progress.map { $0["position"] as? Double }, [1, 6, 11, 100])
         XCTAssertEqual(progress.last?["finished"] as? Bool, true)
+    }
+
+    func testAVideoOfAPrivateSessionIsNotNotedAfterItAndIsWhenOpenedAnew() {
+        let page = FakePage()
+        let model = model(page, isPrivate: true)
+        var snapshot = SessionSnapshot()
+        snapshot.status = .playing
+        snapshot.source = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy01")
+        snapshot.duration = 100
+        snapshot.timePos = 50
+        model.observe(snapshot, guestQueue: true)
+        model.setPrivate(false)
+        model.observe(snapshot, guestQueue: true)
+        // The rows of a list play on.
+        snapshot.source = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy02")
+        snapshot.status = .ended
+        snapshot.endReason = .eof
+        model.observe(snapshot, guestQueue: true)
+        var progress: [[String: Any]] { page.requests.filter { $0["op"] as? String == "progress" } }
+        XCTAssertTrue(progress.isEmpty, "\(progress)")
+        snapshot.status = .playing
+        snapshot.endReason = nil
+        model.observe(snapshot, guestQueue: false)
+        XCTAssertEqual(progress.map { $0["position"] as? Double }, [50])
     }
 
     func testClearingTheHistoryAlsoForgetsWhatWasWatchedHere() {
@@ -149,13 +221,13 @@ final class YouTubePageTests: XCTestCase {
         snapshot.source = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy01")
         snapshot.duration = 100
         snapshot.timePos = 10
-        model.observe(snapshot)
+        model.observe(snapshot, guestQueue: false)
         model.historyCleared()
         model.historyCleared()
         snapshot.timePos = 50
-        model.observe(snapshot) // it plays on and stays out
+        model.observe(snapshot, guestQueue: false) // it plays on and stays out
         snapshot.source = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy02")
-        model.observe(snapshot)
+        model.observe(snapshot, guestQueue: false)
         XCTAssertEqual(page.requests.map { $0["op"] as? String },
                        ["progress", "clear_watched", "clear_watched", "progress"])
     }

@@ -2,12 +2,16 @@
 //! a listener nor a device that poses as the player reads the token from them.
 //! What such a device can still do is in `docs/remote-protocol.md`.
 //!
-//! The key is the SHA-256 of the token, which is what the player keeps. The
+//! The key is the one a version 2 pairing ended with or, for a phone paired by
+//! version 1, the SHA-256 of its token. The player keeps nothing else. The
 //! signature names the player, this run of its server, the time on the server's
-//! own clock and the whole request, and works once.
+//! own clock and the whole request, and works once. In version 2 it also names
+//! the certificate the phone saw, so that nobody in between can pass it on.
 use super::http::{ApiError, Request};
 use super::pairing::same_secret;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
+use okp_pairing::{Fingerprint, SignedRequest, SigningKey};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -54,7 +58,25 @@ impl<'a> Signature<'a> {
         })
     }
 
-    pub(super) fn matches(&self, key: &[u8], player: &str, request: &Request) -> bool {
+    /// `certificate` is the player's own one. Only a request that came over TLS
+    /// has to name it.
+    pub(super) fn matches(
+        &self,
+        key: &[u8; 32],
+        player: &str,
+        certificate: Fingerprint,
+        request: &Request,
+    ) -> bool {
+        if request.secure {
+            self.version_2(player, certificate, request)
+                .verify(&SigningKey::from_bytes(key), self.mac)
+        } else {
+            let expected = URL_SAFE_NO_PAD.encode(self.version_1(key, player, request));
+            same_secret(expected.as_bytes(), self.mac.as_bytes())
+        }
+    }
+
+    fn version_1(&self, key: &[u8; 32], player: &str, request: &Request) -> [u8; 32] {
         let text = format!(
             "okplayer-1\n{player}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.session,
@@ -64,8 +86,28 @@ impl<'a> Signature<'a> {
             request.target,
             crate::sha256sums::sha256_hex(&request.body),
         );
-        let expected = URL_SAFE_NO_PAD.encode(hmac(key, text.as_bytes()));
-        same_secret(expected.as_bytes(), self.mac.as_bytes())
+        hmac(key, text.as_bytes())
+    }
+
+    fn version_2<'b>(
+        &self,
+        player: &'b str,
+        certificate: Fingerprint,
+        request: &'b Request,
+    ) -> SignedRequest<'b>
+    where
+        'a: 'b,
+    {
+        SignedRequest {
+            player_id: player,
+            certificate,
+            session: self.session,
+            at: self.at,
+            nonce: self.nonce,
+            method: &request.method,
+            target: &request.target,
+            body: &request.body,
+        }
     }
 }
 
@@ -111,7 +153,7 @@ impl Session {
     }
 }
 
-/// The `Authorization` header a phone sends, given the player's `info` reply.
+/// The `Authorization` header a version 1 phone sends, given the player's `info` reply.
 /// Phones sign in their own code; this is for the tests of the shells.
 #[doc(hidden)]
 pub fn phone_authorization(
@@ -134,25 +176,10 @@ pub fn phone_authorization(
     format!("{SCHEME} {phone}.{session}.{at}.{nonce}.{mac}")
 }
 
-/// HMAC-SHA-256, RFC 2104.
+/// HMAC-SHA-256.
 pub(super) fn hmac(key: &[u8], text: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut block = [0_u8; BLOCK];
-    if key.len() > BLOCK {
-        block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let pad = |with: u8| block.map(|byte| byte ^ with);
-    let inner = Sha256::new()
-        .chain_update(pad(0x36))
-        .chain_update(text)
-        .finalize();
-    Sha256::new()
-        .chain_update(pad(0x5c))
-        .chain_update(inner)
-        .finalize()
-        .into()
+    let mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.chain_update(text).finalize().into_bytes().into()
 }
 
 #[cfg(test)]

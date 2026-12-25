@@ -1,6 +1,7 @@
 use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop, test_application};
-use std::io::Write;
+use okp_remote_check::phone::{Answer, Failure, Phone};
+use serde_json::json;
 use std::net::TcpStream;
 
 struct Fixture {
@@ -54,58 +55,25 @@ impl Fixture {
         state.remote.running.as_ref().unwrap().server.port()
     }
 
-    /// Ask like a real phone, which signs once it has a token.
-    fn ask(&self, method: &str, path: &str, token: &str, body: &str) -> (u16, serde_json::Value) {
-        let auth = if token.is_empty() {
-            String::new()
-        } else {
-            let (_, info) = self.send("GET", "/v1/info", "", "");
-            let value = okp_core::remote::phone_authorization(
-                &info,
-                "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01",
-                token,
-                method,
-                path,
-                body.as_bytes(),
-            );
-            format!("Authorization: {value}\r\n")
-        };
-        self.send(method, path, &auth, body)
+    fn phone(&self) -> Phone {
+        Phone::new((Ipv4Addr::LOCALHOST, self.port()).into())
     }
 
-    /// From another thread while the main loop runs.
-    fn send(&self, method: &str, path: &str, auth: &str, body: &str) -> (u16, serde_json::Value) {
-        let port = self.port();
-        let kind = if method == "POST" {
-            "Content-Type: application/json\r\n"
-        } else {
-            ""
-        };
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}{kind}Content-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let phone = thread::spawn(move || {
-            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            stream.write_all(request.as_bytes()).unwrap();
-            let mut reply = String::new();
-            stream.read_to_string(&mut reply).unwrap();
-            reply
-        });
-        let end = Instant::now() + Duration::from_secs(15);
-        while !phone.is_finished() {
-            assert!(Instant::now() < end, "the player did not answer {path}");
-            settle_main_loop(1);
-        }
-        let reply = phone.join().unwrap();
-        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
-        (
-            head.split(' ').nth(1).unwrap().parse().unwrap(),
-            serde_json::from_str(body).unwrap(),
-        )
+    /// The phone acts on another thread while the main loop runs.
+    fn with<T: Send>(&self, phone: &mut Phone, act: impl FnOnce(&mut Phone) -> T + Send) -> T {
+        thread::scope(|scope| {
+            let phone = scope.spawn(|| act(phone));
+            let end = Instant::now() + Duration::from_secs(30);
+            while !phone.is_finished() {
+                assert!(Instant::now() < end, "the player did not answer");
+                settle_main_loop(1);
+            }
+            phone.join().unwrap()
+        })
+    }
+
+    fn get(&self, phone: &mut Phone, path: &str) -> Answer {
+        self.with(phone, |phone| phone.get(path).unwrap())
     }
 
     fn enable(&self) {
@@ -116,14 +84,20 @@ impl Fixture {
         self.wait("the server starts", |state| state.remote.running.is_some());
     }
 
-    fn pair(&self) -> String {
-        let (status, asked) = self.ask(
-            "POST",
-            "/v1/pair",
-            "",
-            r#"{"client_id":"6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01","client_name":"<b>Phone</b>"}"#,
-        );
-        assert_eq!(status, 202);
+    fn pair(&self) -> Phone {
+        let mut phone = self.phone();
+        self.with(&mut phone, |phone| phone.pair("<b>Phone</b>").unwrap());
+        let code = self.code();
+        self.with(&mut phone, |phone| {
+            phone.login(&code).unwrap();
+            phone.finish().unwrap();
+        });
+        self.wait("the code goes away", |state| state.remote.dialog.is_none());
+        phone
+    }
+
+    /// The six letters, as a person reads them from the window.
+    fn code(&self) -> String {
         self.wait("the code appears", |state| state.remote.dialog.is_some());
         let window = self
             .state
@@ -136,21 +110,11 @@ impl Fixture {
             .clone();
         let labels = labels(window.upcast_ref());
         assert!(labels.iter().any(|text| text.contains("“<b>Phone</b>”")));
-        let code = labels
+        labels
             .iter()
             .map(|text| text.replace(' ', ""))
-            .find(|text| text.len() == 6 && text.bytes().all(|b| b.is_ascii_digit()))
-            .unwrap();
-        let id = asked["pairing_id"].as_str().unwrap();
-        let (status, reply) = self.ask(
-            "POST",
-            "/v1/pair/confirm",
-            "",
-            &format!(r#"{{"pairing_id":"{id}","code":"{code}"}}"#),
-        );
-        assert_eq!(status, 200);
-        self.wait("the code goes away", |state| state.remote.dialog.is_none());
-        reply["token"].as_str().unwrap().to_owned()
+            .find(|text| text.len() == 6 && text.bytes().all(|b| b.is_ascii_uppercase()))
+            .unwrap()
     }
 }
 
@@ -184,22 +148,20 @@ fn a_phone_pairs_controls_the_player_and_loses_it_in_a_private_session() {
             "off by default"
         );
         player.enable();
-        let (_, info) = player.ask("GET", "/v1/info", "", "");
+        let info = player.get(&mut player.phone(), "/v1/info").json;
         assert_eq!(
             (&info["name"], &info["platform"]),
             (&"Desk".into(), &"linux".into())
         );
 
-        let token = player.pair();
-        let (status, state) = player.ask("GET", "/v1/state", &token, "");
-        assert_eq!((status, &state["status"]), (200, &"idle".into()));
-        let (_, state) = player.ask(
-            "POST",
-            "/v1/command",
-            &token,
-            r#"{"id":"a","action":"volume","value":35}"#,
-        );
-        assert_eq!(state["volume"], 35);
+        let mut phone = player.pair();
+        let state = player.get(&mut phone, "/v1/state");
+        assert_eq!((state.status, &state.json["status"]), (200, &"idle".into()));
+        let volume = json!({"id":"a","action":"volume","value":35});
+        let state = player.with(&mut phone, |phone| {
+            phone.post("/v1/command", &volume).unwrap()
+        });
+        assert_eq!(state.json["volume"], 35);
         assert_eq!(player.state.borrow().volume_state.level(), 35.0);
 
         // No library in this window: the phone hears it from the state.
@@ -224,7 +186,8 @@ fn a_phone_pairs_controls_the_player_and_loses_it_in_a_private_session() {
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
         set_private_session(&mut player.state.borrow_mut(), false);
         player.wait("the server returns", |state| state.remote.running.is_some());
-        assert_eq!(player.ask("GET", "/v1/state", &token, "").0, 200);
+        phone.move_to((Ipv4Addr::LOCALHOST, player.port()).into());
+        assert_eq!(player.get(&mut phone, "/v1/state").status, 200);
 
         player.state.borrow_mut().remote.shut_down();
         settle_main_loop(20);
@@ -239,9 +202,9 @@ fn cancel_on_the_player_ends_the_pairing() {
     on_gtk_thread(|| {
         let player = fixture();
         player.enable();
-        let ask = r#"{"client_id":"6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01","client_name":"Phone"}"#;
-        let (_, asked) = player.ask("POST", "/v1/pair", "", ask);
-        player.wait("the code appears", |state| state.remote.dialog.is_some());
+        let mut phone = player.phone();
+        player.with(&mut phone, |phone| phone.pair("<b>Phone</b>").unwrap());
+        let code = player.code();
         let window = player
             .state
             .borrow()
@@ -261,11 +224,8 @@ fn cancel_on_the_player_ends_the_pairing() {
         });
         cancel.unwrap().emit_clicked();
         player.wait("the code goes away", |state| state.remote.dialog.is_none());
-        let body = format!(
-            r#"{{"pairing_id":{},"code":"000000"}}"#,
-            asked["pairing_id"]
-        );
-        assert_eq!(player.ask("POST", "/v1/pair/confirm", "", &body).0, 410);
+        let refused = player.with(&mut phone, |phone| phone.login(&code));
+        assert!(matches!(refused, Err(Failure::Refused(answer)) if answer.status == 410));
         player.state.borrow_mut().remote.shut_down();
         player.window.destroy();
     });
@@ -332,7 +292,7 @@ fn settings_turn_it_on_and_take_a_phone_away() {
         toggle.emit_clicked();
         assert!(toggle.has_css_class("is-active"));
         player.wait("the server starts", |state| state.remote.running.is_some());
-        let token = player.pair();
+        let mut phone = player.pair();
 
         let phones = find("okp-remote-phones");
         let end = Instant::now() + Duration::from_secs(5);
@@ -349,7 +309,7 @@ fn settings_turn_it_on_and_take_a_phone_away() {
             }
         });
         remove.unwrap().emit_clicked();
-        assert_eq!(player.ask("GET", "/v1/state", &token, "").0, 401);
+        assert_eq!(player.get(&mut phone, "/v1/state").status, 401);
         toggle.emit_clicked();
         player.wait("the server stops", |state| state.remote.running.is_none());
         player.window.destroy();
@@ -389,8 +349,8 @@ fn what_was_opened_privately_stays_unnamed_after_the_session() {
         Some("Private film")
     );
     state.remote.private_source = PrivateSource {
-        before: None,
         opened: Some(4),
+        ..PrivateSource::default()
     };
     publish(&state, "Desk", &mpris);
     let shown = state.remote.host.state();
@@ -407,7 +367,7 @@ fn a_video_opened_in_a_private_session_stays_unnamed_for_the_phone_after_it() {
     on_gtk_thread(|| {
         let player = fixture();
         player.enable();
-        let token = player.pair();
+        let mut phone = player.pair();
         let open = |source: u64, title: &str| {
             let mut state = player.state.borrow_mut();
             state.current_url = Some(format!("https://example.com/{source}.mkv"));
@@ -436,13 +396,14 @@ fn a_video_opened_in_a_private_session_stays_unnamed_for_the_phone_after_it() {
         set_private_session(&mut player.state.borrow_mut(), false);
         player.wait("the server returns", |state| state.remote.running.is_some());
         settle();
-        let (_, state) = player.ask("GET", "/v1/state", &token, "");
+        phone.move_to((Ipv4Addr::LOCALHOST, player.port()).into());
+        let state = player.get(&mut phone, "/v1/state").json;
         assert_eq!(state["status"], "playing");
         assert!(!state.to_string().contains("Private film"), "{state}");
 
         open(42, "Film");
         settle();
-        let (_, state) = player.ask("GET", "/v1/state", &token, "");
+        let state = player.get(&mut phone, "/v1/state").json;
         assert!(state.to_string().contains("Film"), "{state}");
         player.state.borrow_mut().remote.shut_down();
         player.window.destroy();

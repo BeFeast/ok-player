@@ -53,12 +53,17 @@ struct YouTubeFeed: Decodable, Equatable {
     var prefs: YouTubePrefs
     var `private`, damaged, writable, canUndo, hasMore, loaded: Bool
     var subscriptionsFresh, channelsFresh, savedTopic: Bool
+    /// What the viewer should know about whose subscriptions these are.
+    var accountNote: String?
 }
 
 struct YouTubeReply: Decodable {
     var error, toast: String?
     var signed, signedOut, changed: Bool?
     var rotated: [WebCookie]?
+    /// Which channel of the account its lists are of, when the request did not
+    /// say it. Account data: it belongs to the cookies and into no log.
+    var channel: String?
 }
 
 /// The core's page. Replies come back on the main queue.
@@ -108,15 +113,19 @@ struct YouTubePageAccount {
     /// The cookies, empty without a connected account, and where rotated ones go.
     var cookies: (@escaping ([WebCookie], @escaping ([WebCookie]) -> Void) -> Void) -> Void
     var connect: (@escaping (Bool) -> Void) -> Void
+    /// The channel kept with them, and where the one YouTube names goes.
+    var channel: (@escaping (String?, @escaping (String) -> Void) -> Void) -> Void
 
     init(cookies: @escaping (@escaping ([WebCookie], @escaping ([WebCookie]) -> Void) -> Void) -> Void,
-         connect: @escaping (@escaping (Bool) -> Void) -> Void) {
+         connect: @escaping (@escaping (Bool) -> Void) -> Void,
+         channel: @escaping (@escaping (String?, @escaping (String) -> Void) -> Void) -> Void = { $0(nil) { _ in } }) {
         self.cookies = cookies
         self.connect = connect
+        self.channel = channel
     }
 
     init(_ access: YouTubeAccessController) {
-        self.init(cookies: access.browseCookies, connect: access.connectForBrowsing)
+        self.init(cookies: access.browseCookies, connect: access.connectForBrowsing, channel: access.browseChannel)
     }
 }
 
@@ -146,6 +155,7 @@ final class YouTubePageModel {
     /// Changes with the private session and the account. The core drops the rest.
     @ObservationIgnored private var session: UInt64 = 0
     @ObservationIgnored private var visible = false
+    @ObservationIgnored private var ownerChecked = false
     /// What played when the history was cleared: not written down until something else plays.
     @ObservationIgnored private var unwatched: String?
     @ObservationIgnored private var playing: String?
@@ -174,9 +184,30 @@ final class YouTubePageModel {
         identify()
     }
 
+    /// Before the first look at the saved lists the core hears which channel is
+    /// kept with the sign-in. Lists of another one go.
+    private func checkOwner(then: @escaping () -> Void) {
+        guard let account else { return then() }
+        let asked = session
+        account.channel { [weak self] channel, _ in
+            guard let self, asked == session else { return }
+            if !ownerChecked {
+                ownerChecked = true
+                var request: [String: Any] = ["op": "account", "session": asked]
+                if let channel { request["channel"] = channel }
+                service.send(request) { _ in }
+            }
+            then()
+        }
+    }
+
     func hidden() { visible = false }
 
     func refresh(then: ((YouTubeFeed) -> Void)? = nil) {
+        if account != nil, !isPrivate, !ownerChecked {
+            checkOwner { [weak self] in self?.refresh(then: then) }
+            return
+        }
         viewing &+= 1
         let (id, asked) = (viewing, session)
         let hour = Calendar.current.component(.hour, from: Date())
@@ -208,7 +239,11 @@ final class YouTubePageModel {
             let reply: YouTubeReply? = Self.decode(data)
             if let problem = reply?.error { self?.notify(problem) }
         }
-        refresh()
+        refresh { [weak self] page in
+            // What was read without the account went with its lists.
+            guard let self, !busy, !page.loaded, isSearch || feed.hasPrefix("channel:") else { return }
+            load(feed)
+        }
     }
 
     /// The watch history was cleared: forget how far each video got.
@@ -231,6 +266,7 @@ final class YouTubePageModel {
         loading &+= 1
         busy = false
         signedIn = false
+        ownerChecked = false
     }
 
     func open(_ feed: String) {
@@ -286,26 +322,44 @@ final class YouTubePageModel {
         loading &+= 1
         let (id, asked) = (loading, session)
         busy = true
-        let fetch = { [weak self] (cookies: [WebCookie], keep: @escaping ([WebCookie]) -> Void) in
+        let fetch = { [weak self] (cookies: [WebCookie], channel: String?, keep: @escaping ([WebCookie]) -> Void,
+                                   keepChannel: @escaping (String) -> Void) in
             guard let self, id == loading else { return }
-            service.send(["op": "fetch", "feed": feed, "more": more, "cookies": Self.json(cookies) ?? [], "session": asked]) { [weak self] data in
+            var request: [String: Any] = ["op": "fetch", "feed": feed, "more": more,
+                                          "cookies": Self.json(cookies) ?? [], "session": asked]
+            if let channel { request["channel"] = channel }
+            service.send(request) { [weak self] data in
                 guard let self, asked == session else { return }
                 let reply: YouTubeReply? = Self.decode(data)
                 if let rotated = reply?.rotated, !rotated.isEmpty { keep(rotated) }
+                if let found = reply?.channel { keepChannel(found) }
                 guard id == loading else { return }
                 busy = false
                 if reply?.signedOut == true { signedIn = false }
                 if let problem = reply == nil ? "Could not load YouTube" : reply?.error { notify(problem) }
                 let loaded = reply != nil && reply?.error == nil
                 refresh { [weak self] page in
-                    guard let self, loaded, !busy, feed == "subscriptions", !more, !page.channelsFresh else { return }
-                    load("channels")
+                    guard let self, loaded, !busy, !more else { return }
+                    if feed == "subscriptions", !page.channelsFresh { load("channels") }
+                    // They turned out to be of another channel, and the videos went.
+                    else if feed == "channels", !page.subscriptionsFresh { load("subscriptions") }
                 }
             }
         }
-        // YouTube can record a signed-in search in the account's history.
-        if feed.hasPrefix("search:") || isPrivate { fetch([]) { _ in } }
-        else { account.cookies(fetch) }
+        // Only the account's own lists are read as the account: YouTube can
+        // record the rest in its history.
+        guard ["subscriptions", "channels"].contains(Self.source(of: feed)), !isPrivate else {
+            fetch([], nil, { _ in }, { _ in })
+            return
+        }
+        account.cookies { cookies, keep in
+            account.channel { channel, keepChannel in fetch(cookies, channel, keep, keepChannel) }
+        }
+    }
+
+    /// The feeds that are drawn from the subscriptions are read as them.
+    private static func source(of feed: String) -> String {
+        feed == "for_me" || feed.hasPrefix("group:") ? "subscriptions" : feed
     }
 
     // MARK: Marks
@@ -342,10 +396,12 @@ final class YouTubePageModel {
 
     // MARK: Playback
 
-    /// What was watched, every five seconds of the video and at its end.
-    func observe(_ snapshot: SessionSnapshot) {
+    /// What was watched, every five seconds of the video and at its end. Nothing of a queue that a private session
+    /// left: its video still plays when the session ends, and the rows of a list can play on after it.
+    func observe(_ snapshot: SessionSnapshot, guestQueue: Bool) {
         playing = snapshot.source?.location
         if playing != unwatched { unwatched = nil }
+        if guestQueue { watched = nil; return }
         guard !isPrivate, let source = snapshot.source, source.kind == .url, unwatched == nil else { return }
         let same = watched?.url == source.location
         let duration = snapshot.duration ?? (same ? watched?.duration : nil) ?? 0

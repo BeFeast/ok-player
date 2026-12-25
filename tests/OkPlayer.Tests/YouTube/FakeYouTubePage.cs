@@ -14,6 +14,7 @@ internal sealed class FakeYouTubePage : IYouTubePage
     public readonly ConcurrentDictionary<string, YouTubeFeed> Feeds = new();
     public Func<string, bool, YouTubeReply> OnFetch = (_, _) => new YouTubeReply();
     public readonly ConcurrentQueue<(string Feed, IReadOnlyList<YouTubeCookie> Account)> Sent = new();
+    public readonly ConcurrentQueue<string?> Channels = new();
     public Func<YouTubeReply> OnChange = () => new YouTubeReply();
     public YouTubePrefs Saved = Prefs;
     public volatile bool Disposed;
@@ -35,8 +36,9 @@ internal sealed class FakeYouTubePage : IYouTubePage
         return page with { Items = [.. page.Items.Take(limit)], Prefs = Saved };
     }
 
-    public YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account)
+    public YouTubeReply Fetch(string feed, bool more, ulong session, IReadOnlyList<YouTubeCookie> account, string? channel = null)
     {
+        Channels.Enqueue(channel);
         Sent.Enqueue((feed, account));
         Asked.Enqueue($"fetch {feed}{(more ? " more" : "")} #{session}");
         return OnFetch(feed, more);

@@ -187,6 +187,74 @@ fn each_range_is_pinned_to_one_original_and_a_change_aborts_the_comparison() {
     assert_eq!(requests[4].range, "bytes=4194304-4194304");
 }
 
+/// The film plays from its verified copy, and the policy changes as the Mac app does it. `allowed`:
+/// the new one lists it. `cleared`: the viewer clears the history while the policy is on its way.
+fn copy_over_a_policy(allowed: bool, cleared: bool) -> (Value, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let films = tempfile::tempdir().unwrap();
+    let path = films.path().join("copy.mkv");
+    fs::write(&path, b"abcdef").unwrap();
+    let mut replies = initial();
+    let listed = replies[1].clone();
+    let info = replies[2].clone();
+    replies.extend([
+        (206, b"abcdef".to_vec(), RANGE),
+        info.clone(),
+        response(stamp()),
+        response(json!({"Items":[]})), // the libraries, for the policy
+    ]);
+    if !cleared {
+        replies.push(if allowed {
+            listed
+        } else {
+            response(json!({"Items":[]}))
+        });
+    }
+    if allowed && !cleared {
+        replies.extend([info, response(stamp()), (204, vec![], "")]);
+    }
+    replies.push((204, vec![], "")); // the sign-out
+    let folder = directory.path().to_owned();
+    let (url, calls) = serve_with_hook(replies, move |call| {
+        if cleared && call.line.contains("/UserViews") {
+            let event = json!({"event":"cleared","directory":folder,"streams":[],"signed_in":true});
+            assert!(film_event(event.to_string().as_bytes()));
+        }
+    });
+    let mut client = prepare(&url, &directory);
+    let reports = client.report_cancellation();
+    request(&mut client, json!({"action":"consent","enabled":true}));
+    let start = request(&mut client, verify(&path, true));
+    let compare = json!({"action":"compare","ticket":start["ticket"]});
+    let copy = request(&mut client, compare);
+    let sample = |position: f64, stopped: bool| {
+        json!({"action":"observe","stream":copy["stream"],"position":position,"duration":6000.0,
+            "playing":!stopped,"stopped":stopped,"finished":false})
+    };
+    assert_eq!(request(&mut client, sample(3333.0, false))["saved"], true);
+    reports.cancel();
+    let mut hidden = scope(&directory, false);
+    hidden["show_adult"] = false.into();
+    request(&mut client, hidden);
+    let stop = request(&mut client, sample(4000.0, true));
+    request(&mut client, json!({"action":"logout"}));
+    let log = calls.join().unwrap();
+    let posts = log.iter().filter(|r| r.line.contains("Playing/Stopped"));
+    (stop, posts.count())
+}
+
+#[test]
+fn a_verified_copy_goes_on_only_under_a_policy_that_allows_its_film() {
+    let (stop, posts) = copy_over_a_policy(true, false);
+    assert_eq!(stop, json!({"saved":true,"reported":true}));
+    assert_eq!(posts, 1);
+    for (allowed, cleared) in [(false, false), (true, true)] {
+        let (stop, posts) = copy_over_a_policy(allowed, cleared);
+        assert_eq!(stop["unknown"], true, "{stop}");
+        assert_eq!(posts, 0);
+    }
+}
+
 #[test]
 fn server_failure_falls_back_only_to_the_proven_file_and_its_own_mark() {
     let directory = tempfile::tempdir().unwrap();

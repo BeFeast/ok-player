@@ -22,6 +22,9 @@ public sealed class PrivateQueues
             _queues.AddOrUpdate(front, front);
     }
 
+    /// <summary>The viewer chose what is in this queue, and nothing else, once more after the session.</summary>
+    public void Release(Playlist queue) => _queues.Remove(queue);
+
     /// <summary>The file in front has got its queue.</summary>
     public void Listed(Playlist queue)
     {

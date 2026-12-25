@@ -5,16 +5,18 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BINARY="${1:-ok-player}"
 OUT_DIR="${2:-$ROOT/artifacts/manual-ui/linux-shift-resize-smoke}"
 
-for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo awk; do
+for tool in xvfb-run dbus-run-session xfwm4 xdotool xwininfo xprop awk; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 127; }
 done
 
+rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
+status=0
 env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run -a --server-args='-screen 0 1600x1000x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE'
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE' || status=$?
 set -euo pipefail
 
 BINARY="$1"
@@ -35,12 +37,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-OKP_SKIP_UPDATE_CHECK=1 OKP_SKIP_OPEN_INSTALLER=1 OKP_SKIP_DEB_SELF_INSTALL=1 \
-  OKP_DEBUG_WINDOW_RESIZE=1 timeout 30s "$BINARY" >"$OUT_DIR/app.log" 2>&1 &
+for _ in $(seq 1 600); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break
+  sleep 0.05
+done
+xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || {
+  echo "xfwm4 did not become ready" >&2
+  exit 75
+}
+
+OKP_WINDOW_SIZE=1120x680 OKP_SKIP_UPDATE_CHECK=1 OKP_SKIP_OPEN_INSTALLER=1 OKP_SKIP_DEB_SELF_INSTALL=1 \
+  OKP_DEBUG_WINDOW_RESIZE=1 timeout 90s "$BINARY" >"$OUT_DIR/app.log" 2>&1 &
 app_pid=$!
 
 window_id=""
-for _ in $(seq 1 100); do
+for _ in $(seq 1 300); do
   while IFS= read -r candidate; do
     [[ -n "$candidate" ]] || continue
     info="$(xwininfo -id "$candidate" 2>/dev/null || true)"
@@ -61,6 +72,18 @@ geometry() {
   xwininfo -id "$window_id" | awk '/Width:/ { w=$2 } /Height:/ { h=$2 } END { print w, h }'
 }
 
+# The size once it is another one than "$1 $2". A busy machine takes its time for the next
+# frame; a size that never changes is returned as it is.
+next_geometry() {
+  local size
+  for _ in $(seq 1 60); do
+    size="$(geometry)"
+    [[ "$size" == "$1 $2" ]] || break
+    sleep 0.05
+  done
+  echo "$size"
+}
+
 read -r start_w start_h < <(geometry)
 xdotool windowactivate --sync "$window_id"
 xdotool mousemove --sync --window "$window_id" "$((start_w - 3))" "$((start_h - 3))"
@@ -73,10 +96,10 @@ sleep 0.2
 previous_w=$start_w
 previous_h=$start_h
 : >"$OUT_DIR/locked-samples.txt"
+# Not along the diagonal of the window: there a resize without the lock keeps the shape too.
 for _ in 1 2 3 4; do
-  xdotool mousemove_relative --sync -- -40 -24
-  sleep 0.15
-  read -r width height < <(geometry)
+  xdotool mousemove_relative --sync -- -40 -8
+  read -r width height < <(next_geometry "$previous_w" "$previous_h")
   printf '%s %s\n' "$width" "$height" >>"$OUT_DIR/locked-samples.txt"
   (( width < previous_w && height < previous_h )) || {
     echo "Locked resize was not monotonic: ${previous_w}x${previous_h} -> ${width}x${height}" >&2
@@ -93,8 +116,7 @@ done
 
 xdotool keyup Shift_L
 xdotool mousemove_relative --sync -- 0 40
-sleep 0.2
-read -r released_w released_h < <(geometry)
+read -r released_w released_h < <(next_geometry "$previous_w" "$previous_h")
 xdotool mouseup 1
 printf 'start=%sx%s\nlocked=%sx%s\nreleased=%sx%s\n' \
   "$start_w" "$start_h" "$previous_w" "$previous_h" "$released_w" "$released_h" \
@@ -105,5 +127,10 @@ printf 'start=%sx%s\nlocked=%sx%s\nreleased=%sx%s\n' \
   exit 1
 }
 SMOKE
+
+if (( status != 0 )); then
+  cat "$OUT_DIR/session.log" "$OUT_DIR/app.log" >&2 2>/dev/null || true
+  exit "$status"
+fi
 
 echo "Shift-resize X11 smoke passed: $OUT_DIR"

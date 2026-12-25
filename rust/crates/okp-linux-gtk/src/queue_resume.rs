@@ -273,7 +273,7 @@ fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chose
 }
 
 /// The current row of the queue, when it is `source`.
-fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<PlaylistItem> {
+pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<PlaylistItem> {
     let row = state.playlist.list().current()?;
     same_row(row, source).then(|| row.clone())
 }
@@ -307,7 +307,15 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
     if copy {
         note_window_open(state);
     }
-    let loads = copy || load_playlist_item(state, row.clone(), chosen);
+    let private = {
+        let state = state.borrow();
+        // A public video that the viewer tries again is public, whatever follows it.
+        state.private_session
+            || state.opening_from_private
+            || state.remote.is_unnamed(state.source_generation)
+            || !chosen && names_nothing(&state)
+    };
+    let loads = copy || load_chosen_item(state, row.clone(), chosen, private);
     // It is saved while it plays, as any page the viewer opens.
     if loads
         && !copy
@@ -408,7 +416,8 @@ fn brings_put_away(
     let asked = {
         let state = state.borrow();
         let row = state.put_away.as_ref().and_then(PutAway::row).cloned();
-        !state.private_session && row.is_some_and(is_asked)
+        // A late request of the session opens it for itself, and leaves the viewer's queue alone.
+        !state.private_session && !state.opening_from_private && row.is_some_and(is_asked)
     };
     if !asked {
         return false;
@@ -511,6 +520,10 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
         state.lane_start = Some(position);
         state.lane_opening = true;
     }
+    let unnamed = {
+        let state = state.borrow();
+        state.remote.is_unnamed(state.source_generation)
+    };
     let loaded = load_playlist_item(state, current.clone(), false);
     let shared = state;
     let mut state = state.borrow_mut();
@@ -524,9 +537,15 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
     }
     // Also after a refusal: its place is not lost, and Retry opens it there.
     state.queue_resume.restoring(current.clone(), position);
+    // The player opens it again, and it is as private as it was.
+    let source = state.source_generation;
+    state.remote.same_media(unnamed, source);
     drop(state);
     if loaded && position <= 0.0 {
-        crate::playlist_ops::item_begins(shared); // nothing private or cleared is left in it
+        crate::playlist_ops::item_begins(shared); // nothing cleared is left in it
+        if unnamed {
+            keep_private_place(shared);
+        }
     }
     loaded
 }
@@ -591,7 +610,17 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
     if let Some(mpv) = state.borrow().mpv.as_ref() {
         let _ = mpv.stop();
     }
+    let unnamed = {
+        let state = state.borrow();
+        state.remote.is_unnamed(state.source_generation)
+    };
     crate::playlist_ops::retire_loaded_media(state);
+    {
+        // The phone hears of the card too, before anything loads.
+        let mut state = state.borrow_mut();
+        let source = state.source_generation;
+        state.remote.same_media(unnamed, source);
+    }
     wait_for_account(state, front, position);
 }
 
@@ -663,6 +692,16 @@ pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
     }
 }
 
+/// What was chosen in a private session opens only now, after it. What waits is put away for it,
+/// as the session itself does.
+pub(crate) fn opens_late_from_private(state: &mut PlayerState) {
+    let waits = title_waits(state);
+    private_session_switched(state, true);
+    if waits {
+        state.playlist.keep_private(); // it is no open of the viewer's when nothing opens
+    }
+}
+
 /// The queue that is put away comes back, once nothing of the private session is open or being
 /// read, or goes, once something else was opened after it. Returns whether another queue than
 /// before is shown.
@@ -686,6 +725,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         {
             state.queue_resume.give_back(row, away.position, true);
             state.lanes.park(away);
+            state.remote.parked_again(false);
             return true;
         }
         state.put_away = None;
@@ -698,7 +738,9 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     let front = title_waits(state);
     let now = waiting_lane(state);
     let looked_up = page_opening(state);
-    let same = now.as_ref().is_some_and(|now| is_as_it_was(now, before));
+    // Play of the session goes on, and is still private.
+    let played = looked_up && state.remote.is_unnamed(state.source_generation);
+    let same = !played && now.as_ref().is_some_and(|now| is_as_it_was(now, before));
     let under_a_song = !front
         && now.is_some_and(|now| match (now.queue.list().current(), before.row()) {
             (Some(now), Some(before)) => same_title(now, before),
@@ -719,10 +761,18 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     if same {
         // Nothing of it was played or changed. It may be on its way to the engine.
         let forgotten = before.queue.is_kept_from_next_start();
-        if let Some(queue) = waiting_playlist(state).filter(|_| !forgotten) {
+        if let Some(queue) = waiting_playlist(state) {
             // An open that was read in the session and came to nothing has left its mark.
             queue.take_open_across_private();
             queue.new_queue_opened(false);
+            if forgotten {
+                queue.keep_from_next_start();
+            }
+        }
+        if front {
+            state.remote.nothing_private_is_open(); // a Play in the session came to nothing
+        } else {
+            state.remote.parked_again(false); // and the song was played over it
         }
         // The row as it is on screen: a Jellyfin title has another address in the copy.
         let shown = waiting_playlist(state).and_then(|queue| queue.list().current().cloned());
@@ -734,6 +784,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     state.queue_resume.give_back(row, position, true);
     if let Some(parked) = state.lanes.parked_mut() {
         *parked = before;
+        state.remote.parked_again(false);
     }
     true
 }
@@ -748,6 +799,7 @@ fn show_in_front(state: &mut PlayerState, away: PutAway) -> bool {
     state.playlist.stop_reading();
     state.playlist = before.queue;
     state.lanes.started(before.lane, None);
+    state.remote.nothing_private_is_open();
     state.queue_resume.give_back(row.clone(), position, false);
     if is_video(&row) {
         show_waiting_page(state, row, position);
@@ -832,6 +884,9 @@ fn copy_of(
     }
     if queue.is_kept_from_next_start() {
         copy.keep_from_next_start();
+    }
+    if queue.is_private() {
+        copy.keep_private();
     }
     copy
 }
@@ -944,7 +999,8 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
     if is_video(&row) {
         let mut state = state.borrow_mut();
         let state = &mut *state;
-        if chosen && !state.private_session {
+        // One that a private session chose is not public for being tried again.
+        if chosen && !state.private_session && !state.opening_from_private {
             chosen_anew(state);
             if std::mem::take(&mut private) {
                 place = place_in_history(state, &row);
@@ -986,10 +1042,10 @@ fn history_source(row: &PlaylistItem) -> PlaylistItem {
     }
 }
 
-/// The video under a song, or the one that is about to come back from there, when History is not
-/// told of it. Its return is no new open of the viewer's.
-pub(crate) fn kept_out_video(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
-    let row = queue.list().current().filter(|row| is_video(row))?;
+/// What is under a song, or about to come back from there, when History is not told of it. Its
+/// return is no new open of the viewer's.
+pub(crate) fn kept_out_row(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
+    let row = queue.list().current()?;
     Some(history_source(row)).filter(|source| state.history.is_source_suppressed(source))
 }
 

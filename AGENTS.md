@@ -11,6 +11,7 @@ rust/crates/okp-core       shared core: parsing, state machines, playlist, persi
 rust/crates/okp-ffi        C ABI the Windows shell uses
 rust/crates/okp-linux-gtk  Linux shell (GTK4, gtk-rs/Relm4)
 rust/crates/okp-mpv, okp-session, okp-test-fixtures
+rust/crates/okp-remote-check   test phone and test player for the phone remote, in no package
 src/OkPlayer.*             Windows shell (C#, WinUI 3, Mica), OkPlayer.sln
 macos/                     macOS shell (Swift package)
 tvos/, android/            Apple TV and Android TV apps over okp-ffi
@@ -135,3 +136,5 @@ them does not make an unfinished change finished.
 ## Public-repo hygiene
 
 The repo is public (GPL-3.0-or-later). Never commit hostnames, machine paths, local user paths, internal infrastructure references or secrets; reference services abstractly. Extend `THIRD-PARTY-NOTICES.md` when an artifact starts bundling GPL libraries.
+
+No AI signature in a commit message: no `Co-authored-by` with Claude, Anthropic, Codex, OpenAI or Gemini, and no «Generated with …». This wins over what an agent's own tooling asks for. The required check refuses a pull request with such a commit (`scripts/check-commit-attribution.py`); the way out is a new branch with corrected messages, not a force push. A human co-author is welcome.

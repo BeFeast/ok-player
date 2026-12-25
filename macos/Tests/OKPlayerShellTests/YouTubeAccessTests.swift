@@ -15,6 +15,14 @@ private final class FakeWebAccess: YouTubeWebAccessing {
     private(set) var stored: [[WebCookie]] = []
     private(set) var signInShown = 0
     private(set) var signedOut = 0
+    var channel: String?
+
+    func accountChannel(completion: @escaping (String?) -> Void) { completion(channel) }
+
+    func store(accountChannel: String?, completion: @escaping () -> Void) {
+        channel = accountChannel
+        completion()
+    }
 
     func mintPoToken(videoId: String, completion: @escaping (MintedPoToken?) -> Void) {
         mintedFor.append(videoId)
@@ -40,6 +48,7 @@ private final class FakeWebAccess: YouTubeWebAccessing {
     func signOut(completion: @escaping () -> Void) {
         signedOut += 1
         storeCookies = []
+        channel = nil
         completion()
     }
 }
@@ -58,6 +67,45 @@ final class YouTubeAccessTests: XCTestCase {
     static func cookie(_ name: String, domain: String = ".youtube.com", httpOnly: Bool = true) -> WebCookie {
         WebCookie(name: name, value: "example-value", domain: domain, path: "/", secure: true,
                   httpOnly: httpOnly, expires: 1_900_000_000)
+    }
+
+    func testTheChannelOfTheAccountEndsWithItsSignIn() throws {
+        let web = FakeWebAccess()
+        web.storeCookies = [Self.cookie("SAPISID")]
+        web.playbackAuthorized = true
+        let controller = YouTubeAccessController(web: web)
+        var late: ((String) -> Void)?
+        controller.browseChannel { channel, keep in
+            XCTAssertNil(channel)
+            keep("first")
+            late = keep
+        }
+        XCTAssertEqual(web.channel, "first")
+        controller.isPrivate = { true }
+        controller.browseChannel { channel, _ in XCTAssertNil(channel) }
+        late?("second")
+        XCTAssertEqual(web.channel, "first", "a private session neither writes nor removes it")
+        controller.isPrivate = { false }
+
+        // The sign-in ran out and somebody else signs in.
+        web.storeCookies = []
+        var replaced = 0
+        controller.onAccountReplaced = { replaced += 1 }
+        web.beforeSignInReply = {
+            XCTAssertNil(web.channel, "gone before the new cookies are there")
+            XCTAssertEqual(replaced, 1)
+        }
+        controller.signIn { XCTAssertTrue($0) }
+        XCTAssertNil(web.channel)
+        XCTAssertEqual(replaced, 2)
+        late?("first")
+        XCTAssertNil(web.channel, "an answer about the account before is not kept")
+
+        // No request and no export carries it.
+        let kept = try XCTUnwrap(YouTubeCookies.channelCookie("1.0.100000000000000000001.lists"))
+        XCTAssertTrue(YouTubeCookies.isChannel(kept))
+        XCTAssertEqual(kept.value, "1.0.100000000000000000001.lists")
+        XCTAssertTrue(YouTubeCookies.export([kept]).isEmpty)
     }
 
     func testYouTubeAccessDocumentsRoundTrip() throws {

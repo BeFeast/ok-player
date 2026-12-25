@@ -38,7 +38,7 @@ final class RemoteSettingsPane: NSView, NSTextFieldDelegate {
         switch status {
         case .off:
             return "Browse and control this player from a paired phone on your network. "
-                + "Traffic is not encrypted, so turn it on only in a network you trust."
+                + "Turn it on only in a network you trust."
         case .privateSession:
             return "Off during a Private Session."
         case .problem(let problem):

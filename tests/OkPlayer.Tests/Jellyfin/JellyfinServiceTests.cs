@@ -374,6 +374,90 @@ public sealed class JellyfinServiceTests : IDisposable
         Assert.Equal(0, result.Playback.Start); // the position may belong to another edition
     }
 
+    /// <summary>A window thread whose work waits until the test lets it run.</summary>
+    private sealed class Held : SynchronizationContext
+    {
+        private readonly List<(SendOrPostCallback Work, object? State)> _posts = [];
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            lock (_posts)
+                _posts.Add((d, state));
+        }
+
+        /// <summary>Wait for the next piece of work, and take it.</summary>
+        public Action Take()
+        {
+            (SendOrPostCallback Work, object? State) post = default;
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                lock (_posts)
+                {
+                    if (_posts.Count == 0)
+                        return false;
+                    post = _posts[0];
+                    _posts.RemoveAt(0);
+                    return true;
+                }
+            }, TimeSpan.FromSeconds(10)));
+            return () => post.Work(post.State);
+        }
+    }
+
+    [Fact]
+    public async Task A_film_whose_answer_is_overtaken_by_another_policy_does_not_open()
+    {
+        await _app.SignInAsync();
+        var (before, window) = (SynchronizationContext.Current, new Held());
+        SynchronizationContext.SetSynchronizationContext(window);
+        Task<JellyfinPlayResult> play;
+        try
+        {
+            play = Service.PlayAsync(new JellyfinVideo("a1", "Half seen", "Movie"));
+            Action answer = window.Take();
+            for (Task policy = Service.RefreshAsync(); !policy.IsCompleted;)
+                window.Take()();
+            answer();
+            while (!play.IsCompleted)
+                window.Take()();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(before);
+        }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => play);
+        Assert.NotNull((await Service.PlayAsync(new JellyfinVideo("a1", "Half seen", "Movie"))).Playback);
+    }
+
+    /// <summary>Its location is dead by then, and opening it would end what plays or waits.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)] // the new policy is there before the player looks at the answer
+    public Task A_film_chosen_before_another_policy_does_not_open(bool goPrivate, bool applied) => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        using var arrived = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Core["play"] = _ =>
+        {
+            arrived.Set();
+            release.Wait(TimeSpan.FromSeconds(30));
+            return $$"""{"stream":"{{FakeJellyfin.Stream}}","canResume":true}""";
+        };
+        var video = new JellyfinVideo("a1", "Half seen", "Movie", Position: 600);
+        var play = Service.PlayAsync(video);
+        Assert.True(arrived.Wait(TimeSpan.FromSeconds(10)));
+        _app.Private = goPrivate;
+        var policy = goPrivate ? Service.PrivateChangedAsync() : Service.RefreshAsync();
+        release.Set();
+        if (applied)
+            await policy;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => play);
+        await policy;
+        Assert.NotNull((await Service.PlayAsync(video)).Playback); // chosen again, it opens
+    });
+
     [Theory]
     [InlineData("""{}""")]
     [InlineData("""{"stream":"https://media-SECRET-4.example.org/Videos/1?api_key=token-SECRET-2"}""")]

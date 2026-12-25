@@ -1,12 +1,21 @@
-# OK Player Remote protocol, version 1
+# OK Player Remote protocol, version 2
 
 A phone app lists the running OK Players, shows what one of them can play and
 starts the choice there. Every player embeds the same small server from
 `okp-core`. The phone never holds a Jellyfin or YouTube sign-in and never sends
 a path or a URL: it sends back ids the player gave it.
 
-Status: draft, implemented as a proof of concept. Fields may be added at any
-time, and a client ignores the ones it does not know.
+In version 2 everything after the first question goes through TLS. The phone
+learns the player's certificate while it pairs, and the six letters it pairs with
+prove both sides to each other. Version 1, which had neither, is at the end: a
+phone that paired by it goes on until it pairs again.
+
+This document is enough to write a phone. Fields may be added at any time, and a
+client ignores the ones it does not know.
+
+**Notation.** `b64` is base64url without `=`. `hex` is lowercase. `F` is the hex
+SHA-256 of the player's certificate in DER. Lines are joined with `\n`, with none
+at the end.
 
 ## Reach
 
@@ -33,51 +42,184 @@ time, and a client ignores the ones it does not know.
 
 DNS-SD service `_okplayer._tcp`, instance name = the player's display name, TXT
 records `v=1`, `id=<player id>` and `platform=linux|macos|windows|tvos|androidtv`.
-Each shell advertises through the system's own responder (Bonjour, Avahi).
+`v` stays 1 for phones that know nothing else. It does not say what the player
+can do. Each shell advertises through the system's own responder (Bonjour, Avahi).
 
 Multicast does not cross an overlay network such as Tailscale or Headscale, so
 the phone remembers every paired player: its id, name and the `addresses` from
 `GET /v1/info`. It tries the discovered endpoint and the remembered addresses
-together, takes the first that answers with the expected `id`, and lets the
-user type an address by hand.
+together, takes the first that answers as the expected player, and lets the
+user type an address by hand. What an advertisement says is not proven: anyone
+on the network can announce any `id` and name.
 
-## Transport
+## Two channels on one port
 
-HTTP/1.1 with JSON bodies in UTF-8, one request per connection. Every body has a
-`Content-Length`. Chunked bodies are refused, requests are at most 64 KiB.
+The first byte of a connection decides. `0x16` starts TLS, and version 2 applies.
+Anything else is plain HTTP, and version 1 applies.
 
-| Check | Failure |
+The TLS channel:
+
+- TLS 1.3 only. The phone sends the server name `okplayer.local` whatever address
+  it dialled.
+- The player's certificate signs itself (ECDSA P-256) and is made once per player
+  profile. **The phone compares `F` and nothing else.** Names, dates and the issuer
+  mean nothing, and the clock of either side may be wrong.
+- The player gives out no session tickets and takes no early data. The phone turns
+  resumption and tickets off, because a resumed session does not show the
+  certificate again. If the certificate check did not run on a connection, the
+  phone closes it and sends nothing.
+- A connection has 8 seconds for the handshake and the whole request together.
+- The phone turns Nagle's algorithm off (`TCP_NODELAY`). Otherwise its request waits
+  until the player has confirmed the end of the handshake: every time about 40 ms
+  with a player on Linux, a few on macOS.
+- A player with too many connections answers 503 `busy` in plain HTTP, also to a
+  phone that started TLS. To that phone the handshake just fails.
+
+Inside either channel: HTTP/1.1 with JSON bodies in UTF-8, one request per
+connection. Every body has a `Content-Length`. Chunked bodies are refused,
+requests are at most 64 KiB. Over TLS the player ends its reply with
+`close_notify`; a stream that ends without it, or before `Content-Length`, was cut.
+
+| Check, in this order | Failure |
 |---|---|
 | Any `Origin` header (a web page is calling) | 403 `origin` |
 | `Host` is not an IP address, `localhost` or a `.local` name (DNS rebinding) | 403 `host` |
 | A POST without `Content-Type: application/json` | 415 `content_type` |
-| No valid `Authorization`, except on `info` and `pair…` | 401 `unpaired` |
 | A valid signature for another session or time, or one used before | 401 `stale` |
+| No valid `Authorization`, except on `info` and on pairing | 401 `unpaired` |
 
 The phone sends `Host: okplayer.local` whatever address it dialled. There are no
 CORS headers and no GET changes anything.
 
-Traffic is not encrypted in version 1: a listener on the same network can read
-it, and a token if it records the pairing itself. An overlay network encrypts its own part of the way.
-`fingerprint` in `info` is reserved for the TLS key a later version pins during
-pairing.
+| | Over TLS | Plain |
+|---|---|---|
+| `GET /v1/info` | `protocol` 2 | `protocol` 1 and the hint `secure` |
+| `/v2/pair…` | pairing | 404 `not_found` |
+| `/v1/pair…` | 403 `update_needed` | 403 `update_needed` |
+| `/v1/state`, `command`, `browse`, `search`, `artwork`, `play`, `unpair` | phones of version 2 | phones of version 1 |
 
-The player does not prove to the phone that it is the real one either. A device
-on the same network that poses as the player can
+The routes after pairing keep `/v1/` in their names, because their contents did
+not change.
 
-- make the phone offer to pair again. If the person then types the code from the
-  real player, that device gets full access until the phone is removed in Settings;
-- give the phone a wrong time, for example an hour ahead. The one action the phone
-  signs for it can then be used once later, unless the server has restarted since.
+`"secure":[2]` in the plain `info` tells a phone that TLS works here. It is a hint
+nobody vouches for. Adding it only gets in the way of a connection. Taking it away
+keeps a phone that has only a version 1 token on version 1, so its absence does not
+prove an old player. The phone does not remember it.
 
-So turn Remote control on only in a network you trust, and do not type a code when
-the phone asks for one without a reason.
+## Errors
 
-### Signed requests
+`{"error":{"code":"unpaired","message":"Pair this phone with the player."}}`. The
+`message` is one plain sentence. The phone may show it as it is once the player has
+proved itself, and never before that. Extra fields such as `attempts_left` and
+`retry_after` sit inside `error`.
 
-A device can announce a player's `id`, so the phone never sends its token to
-whoever answers. It signs each request instead, which protects the token and
-limits what is signed to one use. The limits above remain:
+| Status and `code` | Meaning |
+|---|---|
+| 400 `bad_request` | Not understood: a broken head or body, a message of the wrong length |
+| 401 `unpaired` | No signature, an unknown phone, a wrong signature or one of the other version. The replies are the same to the byte, so they do not tell which phones are paired |
+| 401 `stale` | The signature is right, but not its time, session or nonce |
+| 403 `origin`, `host` | See the checks above |
+| 403 `wrong_code` | The last message of a pairing does not fit |
+| 403 `update_needed` | Pairing by version 1 |
+| 404 `not_found` | An unknown route, or an id the player does not know or no longer knows |
+| 405 `method`, 411 `length_required`, 413 `too_large`, 415 `content_type` | As they say |
+| 409 `pairing_busy` | Another phone is pairing |
+| 410 `pairing_expired` | The time or the attempts ran out, or no such pairing |
+| 429 `pairing_locked` | Too many pairings nobody finished; `retry_after` in seconds |
+| 503 `busy` | Too many connections at once |
+| 503 `unavailable` | A source or the player's disk; the sentence says what to do |
+
+## Pairing
+
+Over TLS only. The phone remembers the `F` of the first connection and requires it
+on every further one of this pairing. If it changes, the pairing is over.
+
+**1. Ask.** `POST /v2/pair`
+
+```json
+{"client_id":"<uuid in lowercase>","client_name":"Phone"}
+```
+
+→ 202
+
+```json
+{"pairing_id":"…","expires_in":60,"player":{"id":"<uuid>","name":"Desk"}}
+```
+
+The phone makes its `client_id` once and keeps it. The player shows six letters out
+of `BCDFGHJKLMNPQRSTVWXZ`. There are no digits on purpose: an app of version 1
+takes only digits, so nobody can type this code into it and have it sent in the
+clear. The phone keeps the exact bytes of both bodies.
+
+Until step 3 the phone shows nothing that came from the network, neither the name
+nor a `message`: whoever poses as the player could put a code of its own there. The
+text is fixed: “Enter the code from the player's own screen. If it shows no code,
+stop.” Errors get the phone's own words by `code`. A phone that already knows which
+player it wants stops when `player.id` is another one.
+
+**2. Log in.** The code is the password of an OPAQUE exchange (RFC 9807):
+
+| Parameter | Value |
+|---|---|
+| Suite | OPAQUE-3DH, ristretto255-SHA512, HKDF, HMAC and Hash with SHA-512, KSF = Identity |
+| Password | the 6 letters as ASCII, in upper case; the phone converts what is typed and drops other characters |
+| `client_identity` | `client_id` |
+| `server_identity` | `player.id` |
+| `credential_identifier` | `pairing_id` |
+| `context` | four lines: `okplayer-pair-2`, `F`, hex SHA-256 of the request body of step 1, hex SHA-256 of the reply body of step 1 |
+
+`F` is the one the phone saw. The player uses its own, so a device in between ends
+the pairing. Both sides have this in the crate `okp-pairing`, with a C interface.
+
+`POST /v2/pair/login` `{"pairing_id":"…","ke1":"<b64 of 96 bytes>"}`
+→ 200 `{"ke2":"<b64 of 320 bytes>","attempts_left":4}`
+
+KE2 already tells the phone whether the code was right, so the player takes an
+attempt away before it sends KE2, and there are five. A malformed KE1 costs one as
+well: 400 `bad_request` with `attempts_left`. After the fifth KE2 the player waits
+only for its KE3. A sixth login ends the pairing: 410 `pairing_expired`.
+
+**3. Finish.** The phone checks KE2.
+
+- It does not fit: a wrong code, or somebody else answers. The phone sends no KE3.
+  The next code starts step 2 again with a new KE1. From the second failure on the
+  phone adds “Another device may be answering for this player.” After five codes
+  it stops and cancels, whatever `attempts_left` says.
+- It fits: the player is the one that shows the code. The phone derives
+
+  ```
+  K = HKDF-SHA-256(ikm = session_key (64 bytes), salt = empty,
+                   info = "okplayer-2 signing key", L = 32)
+  ```
+
+  and **stores `{K, F, pending}` beside its older record before it sends KE3**. If
+  that fails it cancels instead. Then `POST /v2/pair/finish`
+  `{"pairing_id":"…","ke3":"<b64 of 64 bytes>"}` → 200 `{"player":{…info…}}`.
+
+KE3 answers the last KE2 and works once. A wrong one (403 `wrong_code`), a malformed
+one (400 `bad_request`) and a further login each spend that KE2, so the phone then
+logs in again if `attempts_left` in the error allows it. The player stores the phone only now, and
+the phone's earlier key or token stops working. The new record replaces the older
+one on the phone after this 200, or after a signed `info` with `"paired":true`. So
+a lost reply costs nothing: after a restart a phone with a pending record first
+asks a signed `info` over TLS with its `F`. When that says `"paired":false` 60
+seconds after KE3 was sent, the pending record goes and the older one stays.
+
+`K` never crosses the network.
+
+**Cancel.** `POST /v2/pair/cancel` `{"pairing_id":"…"}` → 200 `{}`, also when that
+pairing is already over; without a `pairing_id` or with a broken body 400 `bad_request`,
+as everywhere. The code leaves the player's screen and another phone can pair at once. A cancelled pairing
+counts as one that nobody finished.
+
+**Limits.** A code lives for 60 seconds. One phone pairs at a time. Three pairings
+in a row that nobody finished lock pairing for 60 seconds, and every further lock is
+twice as long, up to an hour, until a phone has paired.
+
+`POST /v1/unpair`, signed → 200 `{}` removes the calling phone. The user can also
+remove a phone in the player's Settings.
+
+## Signed requests
 
 `Authorization: OKPlayer <client_id>.<session>.<at>.<nonce>.<mac>`
 
@@ -86,61 +228,106 @@ limits what is signed to one use. The limits above remain:
   seconds either way.
 - `nonce` is new for every request, also for a repeated one: 16 to 64 characters
   of `A-Z a-z 0-9 - _`.
-- `mac` is base64url without padding of HMAC-SHA-256. The key is the 32 bytes of
-  SHA-256 of the token's text. The message is these lines joined with `\n`:
-  `okplayer-1`, the player's `id`, `session`, `at`, `nonce`, the method, the
-  target exactly as sent with its query, and the lowercase hex SHA-256 of the
-  body (of nothing for a GET).
+- `mac` is `b64(HMAC-SHA-256(K, text))`. `K` is used as it is. The text is nine lines:
 
-After 401 `stale` the phone asks `info` again and signs once more. The player
-accepts nothing but a signature: the token itself, sent as
-`Authorization: Bearer <token>`, gives 401 `unpaired`. A phone never falls back
-to it: a player without `session` in `info` needs an update.
+```
+okplayer-2
+<player id>
+<F>
+<session>
+<at>
+<nonce>
+<method>
+<target exactly as sent, with its query>
+<hex SHA-256 of the body, of nothing for a GET>
+```
 
-Errors: `{"error":{"code":"unpaired","message":"Pair this phone again."}}`. The
-message is one plain sentence that can be shown as it is. Extra fields such as
-`attempts_left` and `retry_after` sit inside `error`. An id the player does not
-know, or no longer knows, gives 404 `not_found`. A request that breaks the rules
-above gives 400 `bad_request`, 405 `method`, 411 `length_required` or 413
-`too_large`, and 503 `busy` means too many connections at once.
+**`F` here is the certificate of the connection that carries the request**, not the
+stored one, so the phone signs after the handshake. As long as the phone's check
+works the two are equal. If it ever fails, a device in between still cannot pass
+the request on.
 
-## Pairing
+After 401 `stale` the phone asks `info` again and signs once more.
 
-1. `POST /v1/pair` `{"client_id":"<uuid>","client_name":"Phone","method":"code"}`
-   → 202 `{"pairing_id":"…","expires_in":60}`. The player shows six digits.
-2. `POST /v1/pair/confirm` `{"pairing_id":"…","code":"123456"}`
-   → 200 `{"token":"…","player":{…info…}}`.
+## Which record a phone uses
 
-A wrong code gives 403 `wrong_code` with `attempts_left`. After five wrong codes
-or 60 seconds the pairing is gone: 410 `pairing_expired`. While another phone is
-pairing: 409 `pairing_busy`. Three pairings in a row that nobody confirmed lock
-pairing for 60 seconds: 429 `pairing_locked` with `retry_after` in seconds. Every
-further lock is twice as long, up to an hour, until a phone has paired.
+| It has | It sees | It does |
+|---|---|---|
+| A version 2 record | its `F` | works |
+| A version 2 record | another `F`, or no TLS | sends nothing signed to this address and tries the others |
+| Only a version 1 token | `secure` with 2 | works by version 1, always shows “Not protected”, and offers to pair once more |
+| Only a version 1 token | no `secure` | works by version 1 and always shows “Not protected”, with the advice to update OK Player |
+| Nothing | `secure` with 2 | pairs by version 2 |
+| Nothing | no `secure` | “Update OK Player”; it never pairs by version 1 |
 
-`POST /v1/pair/cancel` `{"pairing_id":"…"}` → 200 `{}`. The code leaves the
-player's screen and another phone can pair at once. A cancelled pairing still
-counts as one that nobody confirmed.
+**A phone with a version 2 record never sends a signed request or a command in the
+clear.** When no address shows its `F`, it may ask one address `GET /v1/info` in the
+clear, without `Authorization` and without its `client_id`, only to choose a sentence:
 
-The token is 256 random bits, one per phone. The player stores only its SHA-256
-with the phone's name, in `phones.json`, which only the user can read. That digest
-is the signing key: whoever reads the file can act as the phone. The user can
-remove a phone in Settings. `POST /v1/unpair`, signed → 200 `{}` removes the
-calling phone.
+| Answer | What it means to the user |
+|---|---|
+| Another `id` | Another player uses this address now |
+| The same `id` or none, and TLS showed another `F` | “Another device answers as Desk”, with “Pair again” |
+| The same `id`, no TLS, no `secure` | “Update OK Player on Desk” |
+| The same `id`, no TLS, `secure` with 2 | “Desk is busy”; it tries again |
+| None, and no TLS | The player is not reachable |
+
+A new `F` never replaces the stored one without a pairing. Before it pairs, a phone
+asks whether it is paired already only if it has a version 2 record and sees its `F`,
+or has only a token and the player sends no `secure`. Otherwise it goes straight to
+`POST /v2/pair`.
+
+## What the player keeps
+
+In the profile's `remote` directory, which only the user can read:
+
+- `phones.json`, version 1: the player's `id` and, for each phone, its name, dates and
+  `token_sha256`. For a phone of version 2 that field holds `okplayer-2:<hex K>`. A
+  player from before version 2 does not take this for a key and writes it back as it
+  is, so an older version and back costs no pairing. Without the prefix the phone is
+  one of version 1.
+- `identity.json`: `{"cert":"<b64 DER>","key":"<b64 PKCS#8>"}`, written once before the
+  port opens. If its contents cannot be used it becomes `identity.unreadable.json`, the
+  player makes a new certificate, and every phone of version 2 has to pair again. If the
+  file cannot be read at all, or not be written the first time, Remote control does not
+  start.
+
+An Apple TV may empty this directory while the app is closed, so the app keeps a copy in
+the Keychain. A version of the app from before `identity.json` keeps no copy of that
+file. If the directory is emptied while such a version is installed, the next newer one
+makes a new certificate, and every phone of version 2 has to pair once more.
+
+Whoever reads these files can act as the phones and as the player. To give a copy of
+a profile its own identity, delete its `remote` directory.
+
+## What remains open
+
+- Name, `id` and platform of a player are visible to the network, and so is the plain
+  `info`.
+- Anyone on the network can get in the way: false advertisements, an occupied pairing,
+  cut connections.
+- A recording of the traffic could be read once the elliptic curve key exchange of TLS
+  is broken, by a quantum computer for one.
+- A phone that still uses version 1 is as open as it was, see the end.
 
 ## `GET /v1/info`
 
 ```json
-{"protocol":1,"id":"<uuid>","name":"Desk","platform":"linux","version":"0.11.0",
- "auth":["code"],"fingerprint":null,"paired":true,
+{"protocol":2,"id":"<uuid>","name":"Desk","platform":"linux","version":"0.11.0",
+ "auth":["opaque"],"fingerprint":"<F>","paired":true,
  "session":{"id":"…","now":86},
  "capabilities":["browse","search","play","transport","volume","fullscreen"],
  "addresses":[{"host":"192.0.2.10","port":44650,"kind":"lan"},
               {"host":"100.64.0.10","port":44650,"kind":"overlay"}]}
 ```
 
-Without a signature, or with one of a phone the player does not know, the reply is
-still 200 with `"paired":false`. `addresses` is present only for a paired phone. `id` is random, made once per
-player profile.
+Without a signature, or with one the player does not accept, the reply is still 200
+with `"paired":false`; only 401 `stale` differs. `addresses` is present only for a
+paired phone. `id` is random, made once per player profile. The phone checks `id` and
+`fingerprint` against what it expects and saw.
+
+In the clear the reply has `"protocol":1`, `"auth":["code"]`, `"fingerprint":null` and
+`"secure":[2]`.
 
 `capabilities` lists what this player acts on. An Apple TV has neither `volume`,
 which `mute` belongs to, nor `fullscreen`, and no YouTube folder. A command the
@@ -221,3 +408,22 @@ folders to open, then come films and episodes.
 `start` is `resume` or `beginning`. The player opens the item the way a click in
 its own library would, with the same history, tracks and rules. Later problems
 appear in `state`.
+
+## Version 1
+
+Plain HTTP. A phone that paired by it before version 2 goes on as it was: the same
+routes, the same replies and its own signature. The key is the 32 bytes of SHA-256 of
+the text of its token, and the text has eight lines: `okplayer-1`, the player's `id`,
+`session`, `at`, `nonce`, the method, the target and the hex SHA-256 of the body. The
+player takes this signature only in the clear, and the one of version 2 only over TLS.
+
+It was paired with six digits and got a token of 256 random bits, of which the player
+keeps the SHA-256. New pairings by version 1 are refused: 403 `update_needed` with
+“Update OK Player Remote on this phone, then pair again.”
+
+Until such a phone pairs again, a listener on the same network can read its traffic.
+A device that poses as the player can
+
+- make the phone offer to pair again;
+- give the phone a wrong time, for example an hour ahead. The one action the phone signs
+  for it can then be used once later, unless the server has restarted since.

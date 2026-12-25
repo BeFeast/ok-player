@@ -17,6 +17,7 @@ public sealed partial class PlayerView
 
     private readonly HomeNavigation _navigation = new();
     private bool _keepPage; // the playlist, not the user, opens the next item
+    private bool _queueStep;    // OpenMedia opens an entry of the queue in front
     private bool _queueMovesOn; // an item has ended and the next one opens without anybody asking for it
 
     /// <summary>The card Home leads with; empty when there is no history. A list so that the template binds it.</summary>
@@ -111,13 +112,40 @@ public sealed partial class PlayerView
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
         {
             Choose(); // a playlist that is still being read does not replace it
-            _history.Opened(path, byViewer: true, again: true); // also when it was removed from History meanwhile
+            ChosenAgain(path);
             ReturnToVideo();
         }
         else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))
-            _ = ReturnToParkedAsync(); // with its queue
+            _ = ReturnToParkedAsync(chosen: true); // with its queue
         else
             OpenMedia(path, fromStart);
+    }
+
+    /// <summary>The viewer chose what is open, and it goes on where it is. That counts as opening it, also when it was removed
+    /// from History meanwhile, or is of a private session that is over.</summary>
+    /// <returns>Whether it was private and is not any more.</returns>
+    private bool ChosenAgain(string path)
+    {
+        bool wasPrivate = _history.IsPrivate(path);
+        _history.ChosenAgain(path);
+        ReleaseQueue();
+        MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // it may have a name again
+        return wasPrivate && !_history.IsPrivate(path);
+    }
+
+    /// <summary>The same for a title in front that waits.</summary>
+    private bool ChosenWaiting(string row)
+    {
+        bool wasPrivate = _history.IsPrivate(row);
+        _history.Chosen(row);
+        ReleaseQueue();
+        return wasPrivate && !_history.IsPrivate(row);
+    }
+
+    private void ReleaseQueue()
+    {
+        if (_queueReturn.ChosenAnew(_lanes.Active) && _playlist is { } queue)
+            _privateQueues.Release(queue);
     }
 
     /// <summary>Play an item of the playlist, also after a file that has played out and left the player paused.</summary>
@@ -130,18 +158,24 @@ public sealed partial class PlayerView
             return;
         }
         if (keepPage)
+        {
             OpenFromPlaylist(path);
+        }
         else
-            OpenMedia(path);
+        {
+            _queueStep = true;
+            try { OpenMedia(path); }
+            finally { _queueStep = false; }
+        }
         Vm.Play();
     }
 
     /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>
     private void OpenFromPlaylist(string path, double? startAt = null)
     {
-        _keepPage = true;
+        _keepPage = _queueStep = true;
         try { OpenMedia(path, startAt: startAt); }
-        finally { _keepPage = false; }
+        finally { _keepPage = _queueStep = false; }
     }
 
     private void OnHomeLeadClick(object sender, RoutedEventArgs e)

@@ -4,6 +4,8 @@ import Foundation
 // unknown words become a safe default, so a newer player keeps working.
 
 public let supportedProtocol = 1
+/// What a player says inside TLS.
+public let secureProtocol = 2
 
 public struct PlayerAddress: Codable, Hashable, Sendable {
     public static let defaultPort: UInt16 = 44650
@@ -71,15 +73,21 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
     public var addresses: [PlayerAddress]
     /// Missing in a player from before signed requests.
     public var session: Session?
+    /// Over plain HTTP: the pairing versions it offers besides. Only a hint: anyone can add or remove it.
+    public var secure: [Int]?
+    /// Inside TLS: the certificate the player says it has.
+    public var fingerprint: String?
+
+    var offersSecurePairing: Bool { secure?.contains(secureProtocol) == true }
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol"
-        case id, name, platform, version, paired, capabilities, addresses, session
+        case id, name, platform, version, paired, capabilities, addresses, session, secure, fingerprint
     }
 
     public init(id: String, name: String, platform: String = "", version: String = "", paired: Bool = false,
                 capabilities: Set<String>? = nil, addresses: [PlayerAddress] = [], session: Session? = nil,
-                protocolVersion: Int = supportedProtocol) {
+                secure: [Int]? = nil, fingerprint: String? = nil, protocolVersion: Int = supportedProtocol) {
         self.protocolVersion = protocolVersion
         self.id = id
         self.name = name
@@ -89,6 +97,8 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
         self.capabilities = capabilities
         self.addresses = addresses
         self.session = session
+        self.secure = secure
+        self.fingerprint = fingerprint
     }
 
     public init(from decoder: Decoder) throws {
@@ -102,6 +112,8 @@ public struct PlayerInfo: Decodable, Equatable, Sendable {
         capabilities = try box.decodeIfPresent([String].self, forKey: .capabilities).map(Set.init)
         addresses = try box.decodeIfPresent([PlayerAddress].self, forKey: .addresses) ?? []
         session = try box.decodeIfPresent(Session.self, forKey: .session)
+        secure = try? box.decodeIfPresent([Int].self, forKey: .secure)
+        fingerprint = try? box.decodeIfPresent(String.self, forKey: .fingerprint)
     }
 }
 
@@ -319,25 +331,15 @@ public struct PlayRequest: Encodable, Sendable {
     }
 }
 
-public struct PairingOffer: Decodable, Equatable, Sendable {
-    public var pairingID: String
-    public var expiresIn: Double
-
-    enum CodingKeys: String, CodingKey {
-        case pairingID = "pairing_id"
-        case expiresIn = "expires_in"
-    }
-
-    public init(pairingID: String, expiresIn: Double) {
-        self.pairingID = pairingID
-        self.expiresIn = expiresIn
-    }
+/// The reply to step 1 of a pairing. The phone shows none of it: nothing is proven yet.
+struct PairingOffer: Decodable, Equatable, Sendable {
+    struct Player: Decodable, Equatable, Sendable { var id: String }
+    var pairing_id: String
+    var player: Player
 }
 
-public struct PairingResult: Decodable, Equatable, Sendable {
-    public var token: String
-    public var player: PlayerInfo
-}
+struct LoginReply: Decodable, Sendable { var ke2: String }
+struct FinishReply: Decodable, Sendable { var player: PlayerInfo }
 
 /// An error reply. `message` is a plain sentence the player wrote for the user.
 public struct PlayerFault: Error, Equatable, Sendable {

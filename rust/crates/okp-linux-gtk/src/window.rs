@@ -689,7 +689,11 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
     let startup_request = match launch {
         CommandLineLaunch::Args(launch_args) => LaunchRequest::Args(launch_args),
         // The cold start presents the window itself; a later present needs no token.
-        CommandLineLaunch::Link(link) => LaunchRequest::Link(link.without_startup_id()),
+        CommandLineLaunch::Link(link) => {
+            let mut link = link.without_startup_id();
+            link.arrive(&state.borrow());
+            LaunchRequest::Link(link)
+        }
     };
     let launch_delivery: LaunchDeliveryGate = Rc::new(RefCell::new(
         launch_args::LaunchDelivery::with_startup(startup_request),
@@ -906,6 +910,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                     host: "welcome",
                     prefix: "idle-shelf",
                     css_class: "okp-continue-shelf",
+                },
+                // Continue, then Recently played: whether one covers the other.
+                NestedPlanes {
+                    host: "welcome",
+                    prefix: "home-section",
+                    css_class: "okp-home-section",
                 },
                 NestedPlanes {
                     host: "welcome",
@@ -1958,6 +1968,8 @@ pub(crate) fn deliver_launch_request(
 ) {
     if let LaunchRequest::Link(link) = &mut request {
         link.arrive(&state.borrow());
+    } else if state.borrow().private_session {
+        request = LaunchRequest::Private(Box::new(request));
     }
     // Another program asked for something, so a queue of the last start that is still being
     // read stays away even if this request opens nothing in the end. One that is on screen and
@@ -2018,6 +2030,17 @@ fn apply_launch_request(
             LaunchApply::Applied
         }
         LaunchRequest::Link(link) => start_link_request(delivery, state, ticket, link),
+        LaunchRequest::Private(request) => {
+            let released = launch_args::ReleasedLaunch {
+                ticket,
+                request: *request,
+            };
+            if state.borrow().private_session {
+                return apply_launch_request(delivery, state, released);
+            }
+            crate::queue_resume::opens_late_from_private(&mut state.borrow_mut());
+            open_from_private(state, || apply_launch_request(delivery, state, released))
+        }
     }
 }
 

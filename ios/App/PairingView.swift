@@ -14,7 +14,7 @@ struct PairingView: View {
             case .starting:
                 VStack(spacing: 16) {
                     ProgressView().controlSize(.large)
-                    Text("Connecting to \(pairing.name)…").foregroundStyle(Color(.textMuted))
+                    Text("Connecting…").foregroundStyle(Color(.textMuted))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .enterCode(let expires), .checking(let expires): entry(expires)
@@ -40,30 +40,35 @@ struct PairingView: View {
     }
 
     private func entry(_ expires: Date) -> some View {
-        VStack(spacing: 20) {
-            Text("Enter the code").font(.title2.bold()).foregroundStyle(Color(.text))
-            Text("\(pairing.name) shows six digits on its screen.").foregroundStyle(Color(.textMuted))
-            digits
-            if let hint = pairing.hint { Text(hint).foregroundStyle(Color(.danger)).accessibilityIdentifier("hint") }
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let left = max(0, Int(expires.timeIntervalSince(context.date).rounded(.up)))
-                Text("The code works for \(left) s").font(.footnote).monospacedDigit().foregroundStyle(Color(.textMuted))
-                    .onChange(of: left) { if left == 0 { pairing.expire() } }
+        // It scrolls: with large text the warning must not be cut off above the keyboard.
+        ScrollView {
+            VStack(spacing: 20) {
+                Text("Enter the code").font(.title2.bold()).foregroundStyle(Color(.text))
+                Text(Pairing.notice).foregroundStyle(Color(.textMuted))
+                letters
+                if let hint = pairing.hint { Text(hint).foregroundStyle(Color(.danger)).accessibilityIdentifier("hint") }
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let left = max(0, Int(expires.timeIntervalSince(context.date).rounded(.up)))
+                    Text("The code works for \(left) s").font(.footnote).monospacedDigit().foregroundStyle(Color(.textMuted))
+                        .onChange(of: left) { if left == 0 { pairing.expire() } }
+                }
             }
-            Spacer()
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 40)
+            .frame(maxWidth: .infinity)
         }
-        .multilineTextAlignment(.center)
-        .padding(.horizontal, 24)
-        .padding(.top, 40)
-        .frame(maxWidth: .infinity)
+        .onChange(of: pairing.hint) { _, hint in
+            if let hint { AccessibilityNotification.Announcement(hint).post() }
+        }
     }
 
-    private var digits: some View {
+    private var letters: some View {
         let shown = Array(text)
         return HStack(spacing: 8) {
-            ForEach(0..<Pairing.digits, id: \.self) { index in
+            ForEach(0..<PairingCode.length, id: \.self) { index in
                 Text(index < shown.count ? String(shown[index]) : " ")
-                    .font(.title.monospacedDigit().weight(.semibold))
+                    .font(.title.monospaced().weight(.semibold))
                     .foregroundStyle(Color(.text))
                     .frame(maxWidth: 48, minHeight: 58)
                     .background(Color(.surface), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -77,18 +82,22 @@ struct PairingView: View {
         // The real field lies over the boxes, invisible, so paste and VoiceOver work.
         .overlay {
             TextField("", text: $text)
-                .keyboardType(.numberPad)
-                .textContentType(.oneTimeCode)
+                .keyboardType(.asciiCapable)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                // Neither a password to save nor a code to fill in from a message.
+                .textContentType(nil)
                 .focused($focused)
                 .foregroundStyle(.clear)
                 .tint(.clear)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .accessibilityLabel("Six digits")
+                .accessibilityLabel("Six letters")
+                .accessibilityHint(Pairing.notice)
                 .accessibilityIdentifier("code")
         }
         .onChange(of: text) { _, typed in
-            let clean = String(typed.filter { $0.isASCII && $0.isNumber }.prefix(Pairing.digits))
+            let clean = PairingCode.normalize(typed)
             if clean != typed { text = clean; return }
             guard clean != pairing.code else { return }
             Task { await pairing.type(clean) }

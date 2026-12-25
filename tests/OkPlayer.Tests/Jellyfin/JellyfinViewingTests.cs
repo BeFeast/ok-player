@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using OkPlayer.App.Services;
+using OkPlayer.Core;
 using OkPlayer.Core.Jellyfin;
 
 namespace OkPlayer.Tests.Jellyfin;
@@ -181,7 +183,7 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     [Fact]
-    public async Task Home_offers_the_kept_place_and_follows_a_stopped_film()
+    public Task Home_offers_the_kept_place_and_follows_a_stopped_film() => Ui.RunAsync(async () =>
     {
         using var browser = new JellyfinBrowser(Service, () => true);
         double Place() => browser.Current.Sections.Single(s => s.Title == "Continue watching").Entries.Single().Video!.Position;
@@ -196,7 +198,7 @@ public sealed class JellyfinViewingTests : IDisposable
         await Until(() => Core.Requests("history").Count == 2);
         await browser.Background;
         Assert.Equal(1200, Place());
-    }
+    });
 
     [Fact]
     public async Task Every_frame_may_be_observed_but_the_core_is_not_asked_every_time()
@@ -338,6 +340,153 @@ public sealed class JellyfinViewingTests : IDisposable
             paused.GetProperty("position").GetDouble(), paused.GetProperty("playing").GetBoolean()));
     }
 
+    /// <summary>One that is only shown there and never plays keeps its place, so the core hears what happens.</summary>
+    [Fact]
+    public async Task In_the_session_itself_a_film_begins_and_the_core_hears_whether_it_plays()
+    {
+        _app.FromPrivate = _ => true; // as History says of everything then
+        await _app.SignInAsync();
+        _app.Private = true;
+        await Service.PrivateChangedAsync();
+        Core.FilmEvents.Clear();
+        Service.Watch(Film);
+        Service.Observe(77.5, Length, playing: false);
+        JsonElement[] told = [.. Core.FilmEvents.Select(text => JsonDocument.Parse(text).RootElement)];
+        Assert.Equal(["begins", "private"], told.Select(film => film.GetProperty("event").GetString()!));
+        Assert.Equal((77.5, false), (told[1].GetProperty("position").GetDouble(), told[1].GetProperty("playing").GetBoolean()));
+    }
+
+    /// <summary>The next title of a queue of a private session that is over, one chosen in its Up Next, Retry, and what comes
+    /// back from under a song.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_film_of_a_private_queue_leaves_no_place_after_the_session(bool begins, bool fromPlaylist)
+    {
+        var (history, resume) = (new HistoryService(null), new FakeQueueCore().Resume);
+        _app.FromPrivate = history.IsPrivate;
+        Core["activateplaylist"] = _ => "{}";
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        async Task Private(bool on)
+        {
+            history.Private = _app.Private = on;
+            resume.PrivateChanged(on);
+            await Service.PrivateChangedAsync();
+        }
+        await Private(true);
+        resume.QueueOpened(privateSession: true);
+        await Private(false);
+        Assert.True(Service.SyncEnabled);
+        Core.FilmEvents.Clear();
+
+        var film = new JellyfinPlayback("okpjellyfin://next/Jellyfin.mkv", "Next", 0) { FromPlaylist = fromPlaylist };
+        // The title before it in the queue, or the location it had itself in the session.
+        const string Before = "okpjellyfin://before/Jellyfin.mkv";
+        var queue = begins ? new Playlist([Before, film.Stream], Before, sort: false)
+            : new Playlist([film.Stream], film.Stream, sort: false);
+        if (!begins)
+        {
+            history.Opened(Before, byViewer: true, fromPrivate: true);
+            history.Renamed(Before, film.Stream);
+        }
+        history.Opened(film.Stream, byViewer: true, again: !begins,
+            fromPrivate: resume.OpensFromPrivate(
+                film.Stream, inQueue: begins, queue, Before, returning: !begins, history.IsFromPrivate(film.Stream)));
+        Service.Watch(film, begins);
+        Service.Observe(100, Length, playing: true);
+        await Service.ActivatePlaylistAsync(new JellyfinPlaylist(Guid.NewGuid(), [film.Stream]));
+        Service.Observe(200, Length, playing: true);
+        Service.SetPlaying(false);
+        await Service.RefreshAsync(); // another policy
+        Service.Observe(Length, Length, playing: true);
+        Service.ReachedEnd();
+        Service.StopWatching();
+        await _app.SettleAsync();
+        Assert.Empty(Observed);
+        var told = JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement;
+        Assert.Equal(("private", film.Stream, 0.0, true), (told.GetProperty("event").GetString(), told.GetProperty("stream").GetString(),
+            told.GetProperty("position").GetDouble(), told.GetProperty("playing").GetBoolean()));
+
+        // Chosen in the library, on Home or in a saved playlist, it has another location and another queue.
+        Core.FilmEvents.Clear();
+        var anew = film with { Stream = "okpjellyfin://anew/Jellyfin.mkv" };
+        history.Opened(anew.Stream, byViewer: true, fromPrivate: resume.OpensFromPrivate(
+            anew.Stream, inQueue: false, queue, film.Stream, returning: false, history.IsFromPrivate(anew.Stream)));
+        Service.Watch(anew);
+        Service.Observe(300, Length, playing: true);
+        await Until(() => Observed.Count == 1);
+        Assert.Equal(new Told(anew.Stream, 300, true, false, false), Observed[0]);
+        Assert.Equal("begins", JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement.GetProperty("event").GetString());
+    }
+
+    /// <summary>The core follows nothing of a session, so a film that was open in it needs another location first.</summary>
+    [Fact]
+    public async Task A_film_that_was_open_in_a_private_session_needs_a_new_location_to_be_followed()
+    {
+        await _app.SignInAsync();
+        Service.Watch(Film);
+        Assert.False(Service.NeedsNewLocation(Film.Stream));
+        foreach (bool isPrivate in new[] { true, false }) // in the session it is not followed anyhow
+        {
+            using var stuck = new Stuck(Core, "visibility", Policy());
+            _app.Private = isPrivate;
+            var policy = Service.PrivateChangedAsync();
+            await stuck.Arrived;
+            Assert.Equal(!isPrivate, Service.NeedsNewLocation(Film.Stream)); // also before the server has answered
+            stuck.Release();
+            await policy;
+            Assert.Equal(!isPrivate, Service.NeedsNewLocation(Film.Stream));
+        }
+        Assert.False(Service.NeedsNewLocation("okpjellyfin://another/Jellyfin.mkv"));
+
+        _app.FromPrivate = _ => true;
+        Service.Watch(Film); // the next one of the queue, after the session
+        Assert.False(Service.NeedsNewLocation(Film.Stream));
+        _app.FromPrivate = _ => false;
+        Service.Watch(Film); // chosen on Home since
+        Service.Observe(300, Length, playing: true);
+        await Until(() => Observed.Count == 1);
+    }
+
+    /// <summary>The viewer clicks its card. The first new location may not come, so the next click asks again, and under a
+    /// song the core knows already that the place is kept.</summary>
+    [Fact]
+    public async Task A_film_chosen_after_the_session_asks_until_it_has_a_new_location()
+    {
+        await _app.SignInAsync();
+        _app.Private = true;
+        await Service.PrivateChangedAsync();
+        Service.Watch(Film);
+        Core.FilmEvents.Clear();
+        Assert.False(Service.KeepFromNow(Film)); // not in the session
+        Assert.Empty(Core.FilmEvents);
+        _app.Private = false;
+        await Service.PrivateChangedAsync();
+        Core.FilmEvents.Clear();
+
+        Assert.True(Service.KeepFromNow(Film));
+        Assert.Contains("begins", Assert.Single(Core.FilmEvents));
+        Assert.True(Service.NeedsNewLocation(Film.Stream)); // nothing came
+        Service.Observe(200, Length, playing: true);
+        Assert.True(Service.KeepFromNow(Film));
+        await _app.SettleAsync();
+        Assert.Empty(Observed);
+
+        var again = Film with { Stream = "okpjellyfin://again/Jellyfin.mkv" };
+        Service.Watch(again, begins: false); // from under a song
+        Assert.False(Service.NeedsNewLocation(again.Stream));
+        Service.Observe(300, Length, playing: true);
+        await Until(() => Observed.Count == 1);
+        Service.StopWatching();
+        Service.Watch(again, begins: false);
+        Core.FilmEvents.Clear();
+        Assert.False(Service.KeepFromNow(again)); // it is followed at once
+        Assert.Contains("begins", Assert.Single(Core.FilmEvents));
+    }
+
     // ---- 2. telling the server ----
 
     [Fact]
@@ -380,6 +529,24 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.False(Service.SyncEnabled);
         Assert.False(Core.Requests("consent").Single().GetProperty("enabled").GetBoolean());
     }
+
+    /// <summary>It withdraws no location, unlike another policy.</summary>
+    [Fact]
+    public Task Switching_off_does_not_stop_a_film_that_was_chosen_before_it() => Ui.RunAsync(async () =>
+    {
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        using var stuck = new Stuck(Core, "play", $$"""{"stream":"{{FakeJellyfin.Stream}}"}""");
+        var play = Service.PlayAsync(new JellyfinVideo("a1", "Film", "Movie"));
+        await stuck.Arrived;
+
+        var off = Service.SetSyncAsync(false, Service.ConsentScope);
+        Assert.False(Service.SyncEnabled);
+        stuck.Release();
+
+        Assert.NotNull((await play.WaitAsync(Soon)).Playback);
+        await off.WaitAsync(Soon);
+    });
 
     [Theory]
     [InlineData(""","sync":false,"revokePending":true""")]

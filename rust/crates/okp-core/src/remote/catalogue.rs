@@ -8,9 +8,10 @@ use crate::youtube_access::WebCookie;
 use crate::youtube_browse::{
     BrowseError, BrowseIdentity, BrowsePage, FeedVideo, YoutubeBrowseClient, is_video_id,
 };
+use crate::youtube_channel::{AccountChannel, same_sign_in};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -92,6 +93,9 @@ struct KnownItems {
 struct YoutubeSession {
     supplied: Vec<WebCookie>,
     live: Vec<WebCookie>,
+    /// The channel of the account its lists are read as, once YouTube said it.
+    /// It lives here only, as long as the sign-in.
+    channel: Option<AccountChannel>,
     /// Pages this server offered. YouTube reads a cursor as a request of its
     /// own, and one a phone made up would run with the owner's account.
     offered: VecDeque<String>,
@@ -405,13 +409,23 @@ impl RemoteCatalogue {
         cursor: Option<&str>,
     ) -> Result<Value, ApiError> {
         let supplied = match host.youtube_account() {
-            YoutubeAccount::Private => return Err(youtube_error(BrowseError::PrivateSession)),
-            YoutubeAccount::SignedOut => return Err(youtube_error(BrowseError::SignInRequired)),
             YoutubeAccount::Cookies(cookies) => cookies,
+            none => {
+                *self.youtube_session() = YoutubeSession::default();
+                let private = matches!(none, YoutubeAccount::Private);
+                return Err(youtube_error(if private {
+                    BrowseError::PrivateSession
+                } else {
+                    BrowseError::SignInRequired
+                }));
+            }
         };
-        let live = {
+        let (mut live, mut channel) = {
             let mut session = self.youtube_session();
             if session.supplied != supplied {
+                if !same_sign_in(&session.supplied, &supplied) {
+                    session.channel = None;
+                }
                 session.live.clone_from(&supplied);
                 session.supplied.clone_from(&supplied);
                 session.offered.clear();
@@ -419,34 +433,69 @@ impl RemoteCatalogue {
             if cursor.is_some_and(|cursor| !session.offered.iter().any(|page| page == cursor)) {
                 return Err(stale());
             }
-            session.live.clone()
+            (session.live.clone(), session.channel.clone())
         };
-        let page = self
-            .youtube
-            .fetch_subscriptions(BrowseIdentity::Account(&live), cursor)
-            .map_err(youtube_error)?;
-        let mut session = self.youtube_session();
-        if session.supplied == supplied {
-            if let Some(next) = &page.continuation
-                && !session.offered.contains(next)
-            {
-                session.offered.push_back(next.clone());
-                if session.offered.len() > MAX_CURSORS {
-                    session.offered.pop_front();
-                }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let rotated = Arc::new(Mutex::new(Vec::new()));
+        let client = self.youtube.clone().collecting_rotated(rotated.clone());
+        let rotated =
+            || std::mem::take(&mut *rotated.lock().unwrap_or_else(PoisonError::into_inner));
+        // They count at once, whatever becomes of the list.
+        let renew = |renewed: &[WebCookie]| {
+            let mut session = self.youtube_session();
+            if session.supplied == supplied {
+                crate::youtube_signing::apply_cookie_updates(&mut session.live, renewed, now);
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            crate::youtube_signing::apply_cookie_updates(
-                &mut session.live,
-                &page.rotated_cookies,
-                now,
-            );
+        };
+        // A list begun without the channel goes on without it.
+        if channel.is_none() && cursor.is_none() {
+            let found = client.fetch_active_channel(BrowseIdentity::Account(&live));
+            let renewed = rotated();
+            renew(&renewed);
+            crate::youtube_signing::apply_cookie_updates(&mut live, &renewed, now);
+            let mut session = self.youtube_session();
+            if same_sign_in(&session.supplied, &supplied) {
+                if session.channel.is_none()
+                    && let Ok(found) = found
+                {
+                    session.channel = Some(found);
+                    session.offered.clear();
+                }
+                channel.clone_from(&session.channel);
+            }
+        }
+        // The session may have become private while YouTube was asked.
+        same_account(host, &supplied)?;
+        let page = client
+            .with_channel(channel.as_ref())
+            .fetch_subscriptions(BrowseIdentity::Account(&live), cursor);
+        renew(&rotated());
+        let page = page.map_err(youtube_error)?;
+        // Nor is a list shown that belongs to somebody else by now.
+        same_account(host, &supplied)?;
+        let mut session = self.youtube_session();
+        if same_sign_in(&session.supplied, &supplied) && session.channel != channel {
+            return Err(stale());
+        }
+        if session.supplied == supplied
+            && let Some(next) = &page.continuation
+            && !session.offered.contains(next)
+        {
+            session.offered.push_back(next.clone());
+            if session.offered.len() > MAX_CURSORS {
+                session.offered.pop_front();
+            }
         }
         drop(session);
-        Ok(self.youtube_page("Subscriptions", page))
+        let title = if channel.is_some() {
+            "Subscriptions"
+        } else {
+            "Subscriptions of your personal channel"
+        };
+        Ok(self.youtube_page(title, page))
     }
 
     fn youtube_session(&self) -> MutexGuard<'_, YoutubeSession> {
@@ -462,6 +511,16 @@ impl RemoteCatalogue {
             .map(youtube_video)
             .collect();
         self.page(title, "videos", items, page.continuation)
+    }
+}
+
+/// Refuses when the session is private or the sign-in is another one now.
+fn same_account(host: &dyn RemoteHost, supplied: &[WebCookie]) -> Result<(), ApiError> {
+    match host.youtube_account() {
+        YoutubeAccount::Private => Err(youtube_error(BrowseError::PrivateSession)),
+        YoutubeAccount::SignedOut => Err(youtube_error(BrowseError::SignInRequired)),
+        YoutubeAccount::Cookies(now) if same_sign_in(&now, supplied) => Ok(()),
+        YoutubeAccount::Cookies(_) => Err(stale()),
     }
 }
 

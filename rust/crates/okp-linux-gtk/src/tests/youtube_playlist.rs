@@ -321,3 +321,162 @@ fn up_next_edit_above_the_playing_track_keeps_the_mpris_position() {
     assert_eq!(mpris_track_transition_seek(&edited, &mut changed), Some(0));
     assert_eq!(changed.position_us, 0);
 }
+
+#[test]
+fn a_playlist_page_opened_in_a_private_session_names_no_video_that_starts_after_it() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    set_private_session(&mut state.borrow_mut(), true);
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    set_private_session(&mut state.borrow_mut(), false);
+    let is_private = |id: &str| {
+        let state = state.borrow();
+        let video = format!("https://www.youtube.com/watch?v={id}");
+        assert_eq!(state.current_url.as_deref(), Some(video.as_str()));
+        state
+            .history
+            .is_source_suppressed(&PlaylistItem::Url(video))
+            && state.remote.is_unnamed(state.source_generation)
+            && state.playlist.is_kept_from_next_start()
+    };
+    // Only this poll takes the answer, and the session is over.
+    settle(&state);
+    assert!(is_private("fixture0001"));
+    assert!(navigate_playlist(&state, 1));
+    settle(&state);
+    assert!(is_private("fixture0002"));
+
+    let video = "https://www.youtube.com/watch?v=fixture0001";
+    assert_eq!(route_open_url_text(&state, video.to_owned()), None);
+    settle(&state);
+    assert!(!is_private("fixture0001"));
+    assert!(!state.borrow().playlist.is_kept_from_next_start());
+}
+
+/// yt-dlp refuses every video to a guest, and writes down who asked for it.
+fn asks_for_a_sign_in(root: &Path, state: &Rc<RefCell<PlayerState>>) {
+    okp_test_fixtures::write_executable(
+        &root.join("yt-dlp"),
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+    *--flat-playlist*) cat flat.json; exit 0 ;;
+    *--cookies*) echo signed >> asked ;;
+    *) echo guest >> asked
+       echo 'ERROR: [youtube] fixture: Sign in to confirm your age.' >&2
+       exit 1 ;;
+esac
+echo '{"url":"http://127.0.0.1:9/stream.mp4"}'
+"#,
+    );
+    let firefox = okp_core::youtube_access::ExternalCookies::Browser("firefox".to_owned());
+    let mut state = state.borrow_mut();
+    state.url_resolver.set_external_cookies(Some(firefox));
+}
+
+#[test]
+fn the_videos_of_a_private_queue_are_looked_up_without_the_sign_in_after_the_session() {
+    let video = "https://www.youtube.com/watch?v=fixture0003";
+    for list in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        asks_for_a_sign_in(root.path(), &state);
+        let asked = || {
+            let path = root.path().join("asked");
+            let asked = fs::read_to_string(&path).unwrap_or_default();
+            let _ = fs::remove_file(path);
+            asked
+        };
+        set_private_session(&mut state.borrow_mut(), true);
+        if list {
+            // It is still being read when the session ends.
+            let file = root.path().join("list.m3u");
+            let next = "https://www.youtube.com/watch?v=fixture0004";
+            fs::write(&file, format!("{video}\n{next}\n")).unwrap();
+            assert!(open_selected_local_paths(&state, vec![file], ""));
+            assert!(state.borrow().playlist.is_opening());
+        } else {
+            assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+        }
+        set_private_session(&mut state.borrow_mut(), false);
+        // At once: the video that plays may have to be looked up again.
+        assert!(state.borrow().url_resolver.is_private());
+        settle_playlist(&state);
+        settle(&state);
+        // The session is off, so the card does not ask to turn it off, and a retry stays private.
+        let card = state.borrow().last_load_diagnostic.clone().unwrap().message;
+        assert!(card.contains("Open the video again to use it."), "{card}");
+        let first = asked();
+        assert!(
+            first.contains("guest") && !first.contains("signed"),
+            "{first}"
+        );
+        for _ in 0..2 {
+            assert!(navigate_playlist(&state, 1));
+            settle(&state);
+            let next = asked();
+            assert!(next.contains("guest") && !next.contains("signed"), "{next}");
+            sync_queue_prefetch(&state);
+        }
+
+        // Opened anew, it is looked up as usual, and so is what follows.
+        let rows = [video, "https://www.youtube.com/watch?v=fixture0005"];
+        let rows = rows.map(|url| PlaylistItem::Url(url.to_owned())).to_vec();
+        if list {
+            assert!(play_list(&state, rows));
+        } else {
+            assert_eq!(route_open_url_text(&state, video.to_owned()), None);
+        }
+        settle(&state);
+        assert!(asked().contains("signed"), "the first one too");
+        if list {
+            assert!(navigate_playlist(&state, 1));
+            settle(&state);
+            assert!(asked().contains("signed"));
+        }
+    }
+}
+
+#[test]
+fn a_public_queue_that_comes_back_after_a_private_session_is_looked_up_as_usual() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    set_private_session(&mut state.borrow_mut(), true);
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    set_private_session(&mut state.borrow_mut(), false);
+    sync_queue_prefetch(&state);
+    assert!(state.borrow().url_resolver.is_private());
+    // A file needs no lookup, and the queue around it is public.
+    let film = root.path().join("film.mkv");
+    fs::write(&film, []).unwrap();
+    load_media_path(&state, film);
+    sync_queue_prefetch(&state);
+    assert!(!state.borrow().url_resolver.is_private());
+}
+
+#[test]
+fn a_private_page_whose_copy_is_refused_after_the_session_is_looked_up_without_the_sign_in() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    asks_for_a_sign_in(root.path(), &state);
+    let page = "https://example.com/episode";
+    let copy = root.path().join("cached.mp4");
+    let item = PlaylistItem::Url(page.to_owned());
+    {
+        let mut state = state.borrow_mut();
+        state.current_url = Some(page.to_owned());
+        state.playlist = test_playlist(vec![item.clone()], Some(&item), false);
+        let explicit = okp_core::history::HistoryOpenIntent::Explicit;
+        state.history.dispatched(item.clone(), true, explicit);
+        state.replay_engine_path = Some(copy.clone());
+        state.replay_cache = crate::replay_cache::ReplayCacheRuntime::without_tool_for_tests(
+            root.path().join("cache"),
+        );
+        set_private_session(&mut state, true);
+        set_private_session(&mut state, false);
+    }
+    assert!(fallback_cached_replay_to_url(&state, copy.to_str()));
+    assert!(state.borrow().url_resolver.is_resolving());
+    assert!(state.borrow().url_resolver.is_private());
+}

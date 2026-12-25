@@ -133,6 +133,28 @@ final class JellyfinPhonePlayTests: XCTestCase {
 /// with a phone on loopback. No window, no sound, no network.
 @MainActor
 final class RemotePlayerEndToEndTests: XCTestCase {
+    /// An account that only counts how often its cookies are read.
+    private final class CountedAccount: YouTubeWebAccessing {
+        var playbackAuthorized = true
+        var exports = 0
+        func exportCookies(completion: @escaping ([WebCookie]) -> Void) { exports += 1; completion([]) }
+        func mintPoToken(videoId: String, completion: @escaping (MintedPoToken?) -> Void) { completion(nil) }
+        func store(cookies: [WebCookie], completion: @escaping () -> Void) { completion() }
+        func accountChannel(completion: @escaping (String?) -> Void) { completion(nil) }
+        func store(accountChannel: String?, completion: @escaping () -> Void) { completion() }
+        func presentSignIn(completion: @escaping (Bool) -> Void) { completion(false) }
+        func signOut(completion: @escaping () -> Void) { completion() }
+    }
+
+    /// The YouTube page's own list of what was watched.
+    private final class WatchedPage: YouTubePageServing {
+        var operations: [String] = []
+        func send(_ request: [String: Any], reply: @escaping (Data?) -> Void) {
+            operations.append(request["op"] as? String ?? "")
+            reply(nil)
+        }
+    }
+
     private var root: URL!
     private var client: SessionClient!
     private var app: PlayerApp!
@@ -186,16 +208,29 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         }
     }
 
+    func testThePhonesHearOfAReplacedAccountWithThePage() async throws {
+        let account = CountedAccount()
+        app.youTubeAccess = YouTubeAccessController(web: account)
+        app.connectYouTubePage(SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
+                                             dataDir: root.appendingPathComponent("data").path,
+                                             configDir: root.appendingPathComponent("config").path,
+                                             cacheDir: root.appendingPathComponent("cache").path, hwdec: "no",
+                                             mpvOptions: []))
+        XCTAssertNotNil(app.remote.port)
+        let before = account.exports
+        try XCTUnwrap(app.youTubeAccess.onAccountReplaced)()
+        XCTAssertEqual(account.exports, before + 1)
+    }
+
     private func pair() async throws -> LoopbackPhone {
-        let port = try XCTUnwrap(app.remote.port)
-        let asked = await LoopbackPhone(port: port).post("/v1/pair", ["client_id": LoopbackPhone.client, "client_name": "Phone"])
+        let phone = LoopbackPhone(port: try XCTUnwrap(app.remote.port))
+        _ = await phone.startPairing(name: "Phone")
         try await wait("the code shows") { app.remote.pairingPanel != nil }
         let panel = try XCTUnwrap(app.remote.pairingPanel as? RemotePairingPanel)
         XCTAssertFalse(panel.window.isVisible)
-        let code = panel.codeLabel.stringValue.filter(\.isNumber)
-        let reply = await LoopbackPhone(port: port).post("/v1/pair/confirm",
-                                                         ["pairing_id": asked?["pairing_id"] ?? "", "code": code])
-        return LoopbackPhone(port: port, token: try XCTUnwrap(reply?["token"]))
+        let reply = await phone.enter(panel.codeLabel.stringValue)
+        XCTAssertEqual(reply?.status, 200)
+        return phone
     }
 
     /// Silence of `seconds`, which every decoder reads.
@@ -293,6 +328,52 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         XCTAssertNil(silent)
         client.dispatch(.history(action: .setPrivate(enabled: false)))
         XCTAssertTrue(app.remote.running)
+    }
+
+    /// One pass of the player over the event, with whatever the store was given to play.
+    private func turnPrivateSession(_ enabled: Bool) {
+        let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: enabled))])
+        client.store.apply(batch)
+        app.sessionChanged(batch)
+    }
+
+    func testTheAlbumOfAPrivateSessionStopsBeforeThePhonesComeBack() throws {
+        turnPrivateSession(true)
+        XCTAssertFalse(app.remote.running)
+        let song = try JSONDecoder().decode(JellyfinNode.self, from: Data(
+            #"{"id":"song","title":"Private Song","kind":"Audio","folder":false}"#.utf8))
+        let music = app.jellyfinLibrary.musicSession
+        music.track = song
+        client.store.replace(with: SessionSnapshot(status: .paused, source: MediaSource(kind: .local, location: "/m/film.mkv")))
+        var reachable: Bool?
+        let presence = music.onPresenceChange
+        music.onPresenceChange = { [unowned self] playing in
+            if !playing { reachable = app.remote.running }
+            presence(playing)
+        }
+        turnPrivateSession(false)
+        XCTAssertNil(app.jellyfinLibrary.musicTrack)
+        XCTAssertEqual(reachable, false, "a phone could have read the song")
+        XCTAssertTrue(app.remote.running)
+    }
+
+    func testAVideoThatPlaysWhenItsPrivateSessionEndsIsNotNotedAsWatched() {
+        let page = WatchedPage()
+        app.browser.chrome.youTube = YouTubePageModel(service: page, account: nil, isPrivate: false)
+        turnPrivateSession(true)
+        let video = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy01")
+        let playing = SessionSnapshot(status: .playing, source: video, timePos: 50, duration: 100)
+        var queue = PlaylistState(guest: true, items: [PlaylistEntry(source: video, title: "Video")], currentIndex: 0)
+        client.store.replace(with: playing)
+        client.store.replace(playlist: queue)
+        turnPrivateSession(false)
+        XCTAssertFalse(page.operations.contains("progress"), "\(page.operations)")
+        // The same video, opened anew.
+        queue.guest = nil
+        client.store.replace(with: playing)
+        client.store.replace(playlist: queue)
+        app.sessionChanged(EventBatch(schemaVersion: 1, events: []))
+        XCTAssertEqual(page.operations.filter { $0 == "progress" }.count, 1)
     }
 
     func testAnAddressTheSessionRefusesIsAFailureForThePhone() {

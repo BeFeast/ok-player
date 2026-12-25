@@ -36,6 +36,7 @@ public sealed partial class PlayerView
             Shuffle = _shuffle,
             Title = ParkedLane.DisplayTitle(string.IsNullOrWhiteSpace(title) ? DisplayNameFor(path) : title),
             Withheld = _queueResume.Withheld,
+            Guest = _queueResume.Guest,
         };
     }
 
@@ -73,20 +74,22 @@ public sealed partial class PlayerView
 
     /// <summary>Bring back what is parked, where it was left. What plays now goes on until that can be opened, and when
     /// it cannot, everything stays as it is and the viewer is told why.</summary>
-    private async Task ReturnToParkedAsync()
+    /// <param name="chosen">The viewer chose the media itself, on Home, in History or in a list, which counts as opening it. The
+    /// way back does not.</param>
+    private async Task ReturnToParkedAsync(bool chosen = false)
     {
         if (_lanes.Parked is not { } parked)
             return;
         string source = parked.Source;
         if (_jellyfinQueue.Opening == source)
             return; // on its way
-        int chosen = Choose();
+        int choice = Choose(), switches = _queueResume.PrivateSwitches;
         if (_queueReturn.Waits(source) || _queueReturn.IsPage(source))
         {
-            BringBackWaiting(parked, source);
+            BringBackWaiting(parked, source, chosen);
             return;
         }
-        bool Superseded() => _viewUnloaded || chosen != _opens.Choice || _lanes.Parked != parked;
+        bool Superseded() => _viewUnloaded || choice != _opens.Choice || _lanes.Parked != parked;
 
         JellyfinPlayback? playback = null;
         if (JellyfinPlayback.IsStream(source))
@@ -116,11 +119,15 @@ public sealed partial class PlayerView
                 return;
             }
         }
-        BringBack(parked, source, playback);
+        BringBack(parked, source, playback, chosen, switches);
     }
 
-    private void BringBack(ParkedLane parked, string source, JellyfinPlayback? playback)
+    /// <param name="switches"><see cref="OkPlayer.Core.Ffi.QueueResume.PrivateSwitches"/> when it was chosen.</param>
+    private void BringBack(ParkedLane parked, string source, JellyfinPlayback? playback, bool chosen, int switches)
     {
+        bool across = switches != _queueResume.PrivateSwitches; // then it is of the session it was chosen in
+        if (across)
+            _queueReturn.OpensAcross(switches);
         bool paused = Vm.IsPaused;
         if (parked.Paused)
             Vm.Pause(); // the engine takes commands in order: before the file is there, so that it never starts
@@ -134,16 +141,19 @@ public sealed partial class PlayerView
             return;
         }
         _queueReturn.InFront(parked);
-        _queueResume.QueueReturned(parked.Withheld);
+        _queueResume.QueueReturned(parked.Withheld, parked.Guest);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
+        if (across)
+            OpenedSince(switches);
+        bool released = chosen && !across && ChosenAgain(source);
         double? place = _queueReturn.PlaceOf(parked) ?? playback?.Start;
         if (place > 0)
             _resume.Exact = place;
         if (playback is not null)
         {
             Vm.ApplyNfoTitle(playback.Title);
-            _jellyfin?.Watch(playback, begins: false);
+            _jellyfin?.Watch(playback, begins: released); // else the core knows whether its place is kept
         }
         if (parked.Paused)
             Vm.Pause();
@@ -180,7 +190,7 @@ public sealed partial class PlayerView
                 Vm.Play(); // it did not open; the next file must not wait
             return false;
         }
-        _queueResume.QueueReturned(closed.Withheld);
+        _queueResume.QueueReturned(closed.Withheld, closed.Guest);
         if (closed.Queue is null && closed.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
         if (closed.Position is > 0)

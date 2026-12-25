@@ -1934,7 +1934,7 @@ fn load_subtitle_search_index(
 }
 
 #[allow(deprecated)]
-fn show_subtitle_search_dialog(
+pub(crate) fn show_subtitle_search_dialog(
     parent: &gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,

@@ -578,6 +578,114 @@ release-signature verification. Sequoia PGP contributors distribute it under
 LGPL-2.0-or-later. The workspace lockfile identifies the exact version, and
 the distributions include the LGPLv3 text. <https://gitlab.com/sequoia-pgp/sequoia>
 
+## Pairing of a phone with a player
+
+The library `okp-pairing` pairs OK Player Remote with a player. An app that contains it also contains
+the Rust libraries below. OPAQUE, the protocol of the pairing, comes from
+[opaque-ke](https://github.com/facebook/opaque-ke).
+
+Under the MIT license, whose text is in [Libraries under the MIT license](#libraries-under-the-mit-license).
+Where a library offers a choice of licenses, OK Player uses it under the MIT license.
+
+- base16ct 0.2.0: Copyright (c) 2014 Steve "Sc00bz" Thomas; Copyright (c) 2022 The RustCrypto Project Developers
+- base64 0.22.1: Copyright (c) 2015 Alice Maz
+- block-buffer 0.10.4: Copyright (c) 2018-2019 The RustCrypto Project Developers
+- cfg-if 1.0.4: Copyright (c) 2014 Alex Crichton
+- const-oid 0.9.6: Copyright (c) 2020-2022 The RustCrypto Project Developers
+- cpufeatures 0.2.17: Copyright (c) 2020-2025 The RustCrypto Project Developers
+- crypto-bigint 0.5.5: Copyright (c) 2021 The RustCrypto Project Developers
+- crypto-common 0.1.7: Copyright (c) 2021 RustCrypto Developers
+- der 0.7.10: Copyright (c) 2020-2023 The RustCrypto Project Developers
+- digest 0.10.7: Copyright (c) 2017 Artyom Pavlov
+- elliptic-curve 0.13.8: Copyright (c) 2020-2022 RustCrypto Developers
+- ff 0.13.1: Copyright (c) 2017 Sean Bowe
+- generic-array 0.14.7: Copyright (c) 2015 Bartłomiej Kamiński
+- getrandom 0.2.17: Copyright (c) 2018-2024 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers
+- group 0.13.0: (no holder named; authors: Sean Bowe, Jack Grigg)
+- hkdf 0.12.4: Copyright (c) 2015-2018 Vlad Filippov; Copyright (c) 2018-2021 RustCrypto Developers
+- hmac 0.12.1: Copyright (c) 2017 Artyom Pavlov
+- libc 0.2.192: Copyright (c) The Rust Project Developers
+- opaque-ke 4.0.1: (no holder named; authors: Kevin Lewi, François Garillot; © Meta Platforms, Inc. and affiliates)
+- rand 0.8.8, rand_core 0.6.4: Copyright 2018 Developers of the Rand project; Copyright (c) 2014 The Rust Project Developers
+- sec1 0.7.3: Copyright (c) 2021-2022 The RustCrypto Project Developers
+- sha2 0.10.9: Copyright (c) 2006-2009 Graydon Hoare; Copyright (c) 2009-2013 Mozilla Foundation; Copyright (c) 2016 Artyom Pavlov
+- typenum 1.20.1: Copyright (c) 2014 Paho Lurie-Gregg
+- voprf 0.5.0: (no holder named; authors: Kevin Lewi; © Meta Platforms, Inc. and affiliates)
+- zeroize 1.9.0: Copyright (c) 2018-2026 The RustCrypto Project Developers
+
+Under the BSD 3-Clause license:
+
+- curve25519-dalek 4.1.3, with the notice below.
+- subtle 2.6.1: Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
+  Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved. Its conditions and disclaimer are
+  those of the first part of the notice below.
+
+> Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+> Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are
+> met:
+>
+> 1. Redistributions of source code must retain the above copyright
+> notice, this list of conditions and the following disclaimer.
+>
+> 2. Redistributions in binary form must reproduce the above copyright
+> notice, this list of conditions and the following disclaimer in the
+> documentation and/or other materials provided with the distribution.
+>
+> 3. Neither the name of the copyright holder nor the names of its
+> contributors may be used to endorse or promote products derived from
+> this software without specific prior written permission.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+> IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+> TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+> PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+> HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+> SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+> TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+> PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+> LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+> NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+> SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+>
+> ========================================================================
+>
+> Portions of curve25519-dalek were originally derived from Adam Langley's
+> Go ed25519 implementation, found at <https://github.com/agl/ed25519/>,
+> under the following licence:
+>
+> ========================================================================
+>
+> Copyright (c) 2012 The Go Authors. All rights reserved.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are
+> met:
+>
+>    * Redistributions of source code must retain the above copyright
+> notice, this list of conditions and the following disclaimer.
+>    * Redistributions in binary form must reproduce the above
+> copyright notice, this list of conditions and the following disclaimer
+> in the documentation and/or other materials provided with the
+> distribution.
+>    * Neither the name of Google Inc. nor the names of its
+> contributors may be used to endorse or promote products derived from
+> this software without specific prior written permission.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+> IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+> TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+> PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+> OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+> EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+> PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+> PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+> LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+> NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+> SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ## Obtaining the source
 
 OK Player's source is at <https://github.com/BeFeast/ok-player>. The corresponding source for the

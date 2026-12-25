@@ -17,6 +17,8 @@ final class YouTubeAccessController {
     var isPrivate: () -> Bool = { false }
     let web: YouTubeWebAccessing
     private var identity: UInt64 = 0
+    /// Changes with every sign-in made here.
+    private var signIns: UInt64 = 0
     private var signedOut = false
     private var lastExport: UInt64?
 
@@ -113,17 +115,35 @@ final class YouTubeAccessController {
                 completion(true)
                 return
             }
-            self.web.presentSignIn { [weak self] signedIn in
+            // An expired sign-in may have left its channel and its lists. They go
+            // before the window opens: the new cookies are in the store long before
+            // it closes, and the player may not live to see that.
+            self.forgetChannel { [weak self] in
                 guard let self, request == self.identity else { return completion(false) }
-                if signedIn {
-                    self.signedOut = false
-                    self.onAccountReplaced?()
-                    if forPlayback { self.connectForPlayback() }
+                self.onAccountReplaced?()
+                self.web.presentSignIn { [weak self] signedIn in
+                    guard let self, request == self.identity else { return completion(false) }
+                    guard signedIn else {
+                        self.onSignedInChanged?(false)
+                        return completion(false)
+                    }
+                    self.forgetChannel { [weak self] in
+                        guard let self, request == self.identity else { return completion(false) }
+                        self.signedOut = false
+                        self.onAccountReplaced?()
+                        if forPlayback { self.connectForPlayback() }
+                        self.onSignedInChanged?(true)
+                        completion(true)
+                    }
                 }
-                self.onSignedInChanged?(signedIn)
-                completion(signedIn)
             }
         }
+    }
+
+    /// What an earlier request still learns is not kept from here on.
+    private func forgetChannel(completion: @escaping () -> Void) {
+        signIns &+= 1
+        web.store(accountChannel: nil, completion: completion)
     }
 
     func signOut(completion: @escaping () -> Void) {
@@ -159,6 +179,24 @@ final class YouTubeAccessController {
             completion(cookies) { [weak self] rotated in
                 guard let self, request == self.identity, !self.signedOut, !self.isPrivate() else { return }
                 self.web.store(cookies: rotated) {}
+            }
+        }
+    }
+
+    /// The channel kept with that account, for the lists of the page. The second
+    /// value keeps the one YouTube named, unless the account was changed or
+    /// signed out meanwhile.
+    func browseChannel(_ completion: @escaping (String?, @escaping (String) -> Void) -> Void) {
+        guard web.playbackAuthorized, !signedOut, !isPrivate() else { return completion(nil) { _ in } }
+        let (request, signIn) = (identity, signIns)
+        web.accountChannel { [weak self] channel in
+            guard let self, request == self.identity, signIn == self.signIns, !self.isPrivate() else {
+                return completion(nil) { _ in }
+            }
+            completion(channel) { [weak self] found in
+                guard let self, request == self.identity, signIn == self.signIns,
+                      !self.signedOut, !self.isPrivate() else { return }
+                self.web.store(accountChannel: found) {}
             }
         }
     }

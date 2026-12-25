@@ -98,13 +98,15 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Shuffle = _shuffle,
         Title = WaitingName(waiting.Row),
         Withheld = _queueResume.Withheld,
+        Guest = _queueResume.Guest,
     };
 
     /// <summary>After a start only History knows what a YouTube video is called.</summary>
     private string WaitingName(string row) => TitleOf(row) ?? _history.VideoLabel(row) ?? DisplayNameFor(row);
 
     /// <summary>Bring back a parked queue whose title still waits for its account. The song in front is parked.</summary>
-    private void BringBackWaiting(ParkedLane parked, string row)
+    /// <param name="chosen">As for <see cref="ReturnToParkedAsync"/>.</param>
+    private void BringBackWaiting(ParkedLane parked, string row, bool chosen)
     {
         ParkedLane? front = FrontLane();
         Unload();
@@ -112,8 +114,11 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _playlist = parked.Queue;
         (_repeat, _shuffle) = (parked.Repeat, parked.Shuffle);
         _currentPath = row;
-        _queueResume.QueueReturned(parked.Withheld);
+        _queueResume.QueueReturned(parked.Withheld, parked.Guest);
+        bool released = chosen && ChosenWaiting(row);
         _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0);
+        if (released && _queueReturn.Waits(row))
+            _queueReturn.Open(row); // it begins anew, which what only comes back does not
         RebuildUpNext();
         ApplyMediaPresence();
         Focus(FocusState.Programmatic); // the button that was pressed is gone

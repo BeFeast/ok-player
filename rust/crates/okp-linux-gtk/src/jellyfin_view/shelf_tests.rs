@@ -9,12 +9,17 @@ use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const FILM: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
 const OTHER: &str = "51d0a6ed629f4ef78fbe19b4c451952c";
 const EPISODE: &str = "51d0a6ed629f4ef78fbe19b4c451952d";
+const MUSIC: &str = "00000000000000000000000000000902";
+const ALBUM: &str = "00000000000000000000000000000903";
+const SONG: &str = "00000000000000000000000000000904";
+/// An album that the server labels for adults.
+const HIDDEN: &str = "00000000000000000000000000000905";
 const LENGTH: f64 = 120.0;
 const TICKS: f64 = 10_000_000.0;
 const WAIT: Duration = Duration::from_secs(60);
@@ -66,6 +71,10 @@ struct Host {
     slow: AtomicBool,
     /// It has a library of films, which the viewer can open.
     library: AtomicBool,
+    /// So many more albums are in its library of music.
+    more_albums: AtomicUsize,
+    /// It has a library of music with one album and one song.
+    music: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -89,6 +98,8 @@ impl Server {
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             library: AtomicBool::new(false),
+            more_albums: AtomicUsize::new(0),
+            music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
         let served = Arc::clone(&host);
@@ -167,7 +178,7 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         (503, String::new(), Vec::new())
     } else if host.expired.load(Ordering::SeqCst) && !route.contains("/AuthenticateByName") {
         (401, String::new(), Vec::new())
-    } else if route.contains("/Videos/") {
+    } else if route.contains("/Videos/") || route.contains("/Audio/") {
         let (from, to): (usize, usize) = range.unwrap_or((0, host.media.len() - 1));
         let to = to.min(host.media.len() - 1);
         let headers = format!(
@@ -190,6 +201,12 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     stream.write_all(&body)
 }
 
+fn first_row(query: &str) -> usize {
+    let mut fields = query.split('&').filter_map(|field| field.split_once('='));
+    let start = fields.find(|(name, _)| *name == "startIndex");
+    start.map_or(0, |(_, value)| value.parse().unwrap())
+}
+
 fn reply(host: &Host, route: &str, query: &str) -> Value {
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
@@ -198,6 +215,27 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),
             "Name":"Viewer"},"ServerId":"00000000-0000-0000-0000-000000000801",
             "AccessToken":"private-token"});
+    } else if route.contains(SONG) {
+        return json!({"MediaSources":[{"Id":"song","Protocol":"File","SupportsDirectPlay":true,
+            "Container":"wav","MediaStreams":[{"Type":"Audio"}]}]});
+    } else if route.ends_with("/UserViews") && host.music.load(Ordering::SeqCst) {
+        vec![json!({"Id":MUSIC,"Name":"Music","Type":"CollectionFolder",
+            "CollectionType":"music","IsFolder":true})]
+    } else if query.contains(&format!("parentId={MUSIC}"))
+        && host.more_albums.load(Ordering::SeqCst) > 0
+    {
+        let (total, start) = (host.more_albums.load(Ordering::SeqCst), first_row(query));
+        let album = |n| json!({"Id":format!("000000000000000000000000000a{n:04}"),"Name":format!("Album {n:04}"),"Type":"MusicAlbum","IsFolder":true});
+        let rows: Vec<_> = (start..total.min(start + 36)).map(album).collect();
+        return json!({"TotalRecordCount":total,"StartIndex":start,"Items":rows});
+    } else if query.contains(&format!("parentId={MUSIC}")) {
+        vec![
+            json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true}),
+            json!({"Id":HIDDEN,"Name":"Another Album","Type":"MusicAlbum","IsFolder":true,
+                "Tags":["Adult"]}),
+        ]
+    } else if query.contains(&format!("parentId={ALBUM}")) {
+        vec![json!({"Id":SONG,"Name":"A Song","Type":"Audio","AlbumId":ALBUM})]
     } else if route.ends_with("/PlaybackInfo") {
         let item = items.iter().find(|item| route.contains(&id(item)));
         let editions = item

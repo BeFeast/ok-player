@@ -110,7 +110,8 @@ public sealed partial class PlayerView : UserControl
     /// <summary>Raised when async playlist construction or navigation changes next/previous availability.</summary>
     internal event EventHandler? MediaControlPlaylistChanged;
 
-    /// <summary>Raised when mpv tag metadata changes without necessarily changing the display title.</summary>
+    /// <summary>Raised when mpv tag metadata changes without necessarily changing the display title, and when what plays
+    /// becomes private or stops being so.</summary>
     internal event EventHandler? MediaControlMetadataChanged;
 
     /// <summary>x:Bind helper: bool -> Visibility (for icon state toggles in XAML).</summary>
@@ -147,7 +148,10 @@ public sealed partial class PlayerView : UserControl
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, UpNextTitle(path) ?? (IsYouTube(path) ? path : null)));
-        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
+        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice)
+        {
+            History = _history,
+        };
         _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
             () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, UpNextTitle,
@@ -1297,7 +1301,8 @@ public sealed partial class PlayerView : UserControl
     /// <summary>The viewer asked for a mark and History takes none now: say why, where there is a reason to give.</summary>
     private void SayNotAdded(string mark)
     {
-        if (_currentPath is { } path && HistoryFormat.NotAddedLabel(_history.Private, _history.IsRemoved(path), mark) is { } why)
+        if (_currentPath is { } path && HistoryFormat.NotAddedLabel(
+                _history.Private, _history.IsRemoved(path), _history.IsFromPrivate(path), mark) is { } why)
             ShowToast(why);
     }
 
@@ -1380,7 +1385,8 @@ public sealed partial class PlayerView : UserControl
             if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text))
             {
                 if (!_history.RenameUserChapter(path, c.Time, input.Text.Trim())
-                    && HistoryFormat.NotRenamedLabel(_history.Private, _history.IsRemoved(path), "chapter") is { } why)
+                    && HistoryFormat.NotRenamedLabel(
+                        _history.Private, _history.IsRemoved(path), _history.IsFromPrivate(path), "chapter") is { } why)
                     ShowToast(why);
                 LoadUserChapters();
             }
@@ -1703,12 +1709,13 @@ public sealed partial class PlayerView : UserControl
     private void OnPrivateModeClick(object sender, RoutedEventArgs e)
     {
         _history.Private = PrivateModeToggle.IsChecked;
+        MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // first: the lock screen names what plays
         _posters.PrivateChanged();
         _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
         if (_history.Private) // what only waited is put away as it was, and comes back so
-            _lanes.Withhold();
+            _lanes.Withhold(privateSession: true);
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
         if (_history.Private)
@@ -2705,7 +2712,7 @@ public sealed partial class PlayerView : UserControl
         }
         // From History, Home or Up Next: the video that waits comes with its queue, at its place.
         if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
-            && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart))
+            && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart, _queueStep))
             return;
         if (!_keepPage)
             Choose();
@@ -2745,9 +2752,12 @@ public sealed partial class PlayerView : UserControl
                 Vm.Play();         // the pause was for the entry that came back, not for this file
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
+            bool fromPrivate = _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, front: _currentPath,
+                returning: _returning is not null, _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;
             // After the outgoing file, maybe this very one, was saved.
-            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null);
+            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null,
+                fromPrivate: fromPrivate);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
@@ -2797,6 +2807,7 @@ public sealed partial class PlayerView : UserControl
         catch (Exception)
         {
             _loading = false;     // synchronous open failure — drop the spinner with the idle surface
+            _queueResume.DidNotOpen();
             _loadWatchdog.Stop();
             // An engine-init failure means the machine can't play anything (no OpenGL, #653) — name
             // that cause instead of blaming the file.
@@ -2853,7 +2864,11 @@ public sealed partial class PlayerView : UserControl
         // An entry we already have — a folder sibling, or a file/URL from a loaded .m3u — keeps the list and
         // just moves the cursor. Crucially this runs BEFORE the URL bail-out, so a URL entry of an .m3u
         // playlist doesn't wipe the playlist.
-        if (_playlist?.SetCurrent(key) == true)
+        // A queue of a private session that is over is not gone on with when the viewer opens something else than its next
+        // entry. A Jellyfin title that got a new location is still the entry it was.
+        bool anew = _returning is null && !OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(pathOrUrl)
+            && _queueResume.BeginsAnew(_queueStep);
+        if (!anew && _playlist?.SetCurrent(key) == true)
             return;
         _queueReturn.QueueOpened(_lanes.Active);
         _privateQueues.Opened();
@@ -3026,7 +3041,7 @@ public sealed partial class PlayerView : UserControl
         _loadWatchdog.Start();
         ApplyMediaPresence();
         int chosen = _opens.Choice; // OpenMedia has just counted this one; whatever is chosen meanwhile wins over it
-        int switches = _queueResume.PrivateSwitches;
+        int switches = _queueResume.ReadsList(_queueStep);
 
         System.Collections.Generic.List<string> valid;
         try
@@ -3491,6 +3506,7 @@ public sealed partial class PlayerView : UserControl
         // open request; OnRootKeyDown leaves editable/flyout/history focus alone before calling this helper.
         if (_historyOpen || _subtitleFlyoutOpen || IsEditableInputFocused())
             return;
+        int switches = _queueResume.PrivateSwitches;
         try
         {
             var data = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
@@ -3507,7 +3523,11 @@ public sealed partial class PlayerView : UserControl
                 }
                 if (text.Length > 0 && await System.Threading.Tasks.Task.Run(() => System.IO.File.Exists(text)))
                 {
+                    _queueReturn.OpensAcross(switches);
+                    int before = _openGeneration;
                     OpenMedia(text);
+                    if (_openGeneration != before) // else it is a playlist, which is read first, or did not open
+                        OpenedSince(switches);
                     return;
                 }
             }

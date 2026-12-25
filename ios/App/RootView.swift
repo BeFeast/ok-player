@@ -13,7 +13,7 @@ struct RootView: View {
                 switch sheet {
                 case .players: PlayersSheet()
                 case .addAddress: PlayersSheet(path: [.addAddress])
-                case .pairAgain: PlayersSheet(path: model.link.player.map { [.pair(id: $0.id, name: $0.name)] } ?? [])
+                case .pairAgain: PlayersSheet(path: model.link.player.map { [.pair(id: $0.id)] } ?? [])
                 case .nowPlaying: NowPlayingView()
                 }
             }

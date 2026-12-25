@@ -409,7 +409,7 @@ private fun remoteStatus(remote: PhoneRemote): String {
     return when {
         problem != null -> problem
         !remote.enabled -> "Choose films and episodes in OK Player Remote on your iPhone and play them here. " +
-            "Traffic is not encrypted, so turn it on only in a network you trust."
+            "Turn it on only in a network you trust."
         service == null -> "Starting…"
         else -> {
             val at = if (service.addresses.isEmpty()) "This TV has no address on a private network."

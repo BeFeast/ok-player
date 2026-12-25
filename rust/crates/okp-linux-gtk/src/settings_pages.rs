@@ -2187,7 +2187,9 @@ pub(crate) fn settings_jellyfin_section(
     let adult_toast = Rc::clone(&status_toast);
     adult_toggle.connect_clicked(move |button| {
         let requested = !button.has_css_class("is-active");
-        let applied = if let Some(library) = adult_state.borrow().library.upgrade() {
+        // On its own: the switch changes the player state, which must not be borrowed then.
+        let library = adult_state.borrow().library.upgrade();
+        let applied = if let Some(library) = library {
             library.set_show_adult(requested);
             library.show_adult()
         } else {
@@ -2358,6 +2360,13 @@ pub(crate) fn sync_youtube_access_settings(state: &mut PlayerState) {
     let cookies = state.settings.youtube_external_cookies();
     state.replay_cache.set_youtube_cookies(cookies.as_ref());
     state.url_resolver.set_external_cookies(cookies);
+    let youtube = state.youtube.clone();
+    // The page reads the player, which is being changed here.
+    glib::idle_add_local_once(move || {
+        if let Some(youtube) = youtube.upgrade() {
+            youtube.account_changed();
+        }
+    });
 }
 
 fn youtube_cookies_file_display(path: Option<&Path>) -> String {

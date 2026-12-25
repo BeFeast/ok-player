@@ -54,6 +54,27 @@ enum YouTubeCookies {
         return HTTPCookie(properties: properties)
     }
 
+    /// Which channel of the account its lists are of, in the words of the core, is
+    /// kept in the sign-in store too, and ends with it. It is filed under a host
+    /// that cannot exist, so no request and no export ever carries it.
+    static let channelHost = "channel.ok-player.invalid"
+    static let channelName = "active"
+
+    static func isChannel(_ cookie: HTTPCookie) -> Bool {
+        cookie.domain == channelHost && cookie.name == channelName
+    }
+
+    static func channelCookie(_ channel: String) -> HTTPCookie? {
+        HTTPCookie(properties: [
+            .name: channelName,
+            .value: channel,
+            .domain: channelHost,
+            .path: "/",
+            .secure: "TRUE",
+            .expires: Date(timeIntervalSinceNow: 365 * 24 * 60 * 60),
+        ])
+    }
+
     /// True when `cookies` carry a signed-in YouTube session.
     static func isSignedIn(_ cookies: [WebCookie]) -> Bool {
         let now = Int64(Date().timeIntervalSince1970)

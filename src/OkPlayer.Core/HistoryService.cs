@@ -86,6 +86,8 @@ public sealed class HistoryService
     private readonly HashSet<string> _kept = new(MediaPathComparer.Instance);
     // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
     private readonly HashSet<string> _removedWhilePlaying = new(MediaPathComparer.Instance);
+    // Opened in a private session, or open when one began: the same, also when the session is over.
+    private readonly HashSet<string> _openedInPrivate = new(MediaPathComparer.Instance);
     private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
     private bool _busyNotice, _damagedNotice; // the viewer has yet to be told
 
@@ -94,12 +96,22 @@ public sealed class HistoryService
     /// <see cref="SetPoster"/>, <see cref="AddBookmark"/> and the user-chapter writes all become no-ops,
     /// so watching leaves no trace (no resume position, no recents entry). Existing history stays
     /// readable (resume from before still works), and deletions (<see cref="Clear"/>, removes) still
-    /// apply. Session-scoped: defaults off every launch, opt-in per session.
+    /// apply. Session-scoped: defaults off every launch, opt-in per session. What was open in it stays out when it is
+    /// over, also what was open before it began, until the viewer opens it again (<see cref="IsFromPrivate"/>). The rule
+    /// is the shared session's (<c>okp_session::history</c>).
     /// </summary>
     public bool Private
     {
         get => _private;
-        set { lock (_lock) _private = value; } // after this, a picture under way does not come through
+        set
+        {
+            lock (_lock) // after this, a picture under way does not come through
+            {
+                if (value && !_private && _playing is not null)
+                    _openedInPrivate.Add(_playing);
+                _private = value;
+            }
+        }
     }
 
     private volatile bool _private;
@@ -266,7 +278,9 @@ public sealed class HistoryService
     /// <param name="byViewer">The viewer chose it, so that it may be written down again after it was removed. False
     /// when the queue moved on by itself.</param>
     /// <param name="again">It goes on where it is: it was open already, or waited while something else played.</param>
-    public void Opened(string path, bool byViewer, bool again = false)
+    /// <param name="fromPrivate">It was chosen in a private session, also when that is over by now: see
+    /// <see cref="OkPlayer.Core.Ffi.QueueResume.OpensFromPrivate"/>.</param>
+    public void Opened(string path, bool byViewer, bool again = false, bool fromPrivate = false)
     {
         lock (_lock)
         {
@@ -277,7 +291,53 @@ public sealed class HistoryService
             _playing = key;
             if (byViewer)
                 _removedWhilePlaying.Remove(_playing);
+            if (_private || fromPrivate)
+                _openedInPrivate.Add(_playing);
+            else if (byViewer && !again)
+                _openedInPrivate.Remove(_playing);
         }
+    }
+
+    /// <summary>The viewer chose what is open already, on Home or in History, and it goes on where it is. That counts as
+    /// opening it.</summary>
+    public void ChosenAgain(string path)
+    {
+        lock (_lock)
+        {
+            Opened(path, byViewer: true, again: true);
+            Chosen(path);
+        }
+    }
+
+    /// <summary>The viewer chose what waits to be opened, as a Jellyfin title does for its account: written down again from
+    /// then on.</summary>
+    public void Chosen(string path)
+    {
+        lock (_lock)
+        {
+            _removedWhilePlaying.Remove(Key(path));
+            if (!_private)
+                _openedInPrivate.Remove(Key(path));
+        }
+    }
+
+    /// <summary>An entry of a queue is another location now, and the same media: it is private if it was.</summary>
+    public void Renamed(string from, string to)
+    {
+        lock (_lock)
+        {
+            if (_openedInPrivate.Remove(Key(from)))
+                _openedInPrivate.Add(Key(to));
+            else
+                _openedInPrivate.Remove(Key(to));
+        }
+    }
+
+    /// <summary>It was closed when a private session began, and waits again as it did before it.</summary>
+    public void OnlyWaited(string path)
+    {
+        lock (_lock)
+            _openedInPrivate.Remove(Key(path));
     }
 
     /// <summary>Nothing is open in the player any more.</summary>
@@ -330,9 +390,21 @@ public sealed class HistoryService
             return _removedWhilePlaying.Contains(Key(path));
     }
 
+    /// <summary>It was open in a private session, and the viewer has not opened it since: nothing is written down for
+    /// it.</summary>
+    public bool IsFromPrivate(string path)
+    {
+        lock (_lock)
+            return _openedInPrivate.Contains(Key(path));
+    }
+
+    /// <summary>This is private now: everything during a private session, and what was open in one also after it. It is not
+    /// named outside the player, and YouTube is not asked for it with the viewer's sign-in.</summary>
+    public bool IsPrivate(string path) => Private || IsFromPrivate(path);
+
     /// <summary>Whether what is watched of this may be written down: here, and in the YouTube lists. Not in a private
-    /// session, and not after it was removed while it played.</summary>
-    public bool Records(string path) => !Private && IsTrackable(path) && !IsRemoved(path);
+    /// session, not for what was open in one, and not after it was removed while it played.</summary>
+    public bool Records(string path) => !IsPrivate(path) && IsTrackable(path) && !IsRemoved(path);
 
     public FileRecord? Get(string path)
     {
@@ -475,7 +547,7 @@ public sealed class HistoryService
 
     /// <summary>Add a bookmark; returns false (no toast) for untrackable paths such as URLs, or while
     /// a <see cref="Private"/> session is active (nothing is persisted in incognito), or after the file
-    /// was removed while it played (<see cref="IsRemoved"/>).</summary>
+    /// was removed while it played (<see cref="IsRemoved"/>) or was open in one (<see cref="IsFromPrivate"/>).</summary>
     public bool AddBookmark(string path, double time)
     {
         if (!Records(path))

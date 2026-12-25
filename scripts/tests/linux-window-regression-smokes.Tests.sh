@@ -29,8 +29,6 @@ drag_smoke_source="$ROOT/scripts/smoke-linux-window-drag.sh"
 assert_contains "$drag_smoke_source" 'begin_drag_sequence()'
 assert_contains "$drag_smoke_source" 'wait_for_drag_sequence_handoff()'
 assert_contains "$drag_smoke_source" '$0 == "interaction: player-window-move sequence=" expected'
-[[ "$(grep -Fc 'idle_sequence="$(begin_drag_sequence' "$drag_smoke_source")" -ge 2 ]] || \
-  fail 'idle retry does not start and bind a fresh GTK drag sequence'
 assert_not_contains "$drag_smoke_source" 'idle_previous_handoffs='
 assert_not_contains "$drag_smoke_source" 'idle_completions='
 
@@ -53,8 +51,8 @@ printf '%s\n' \
   'post_cancel_drag_handoff=observed' \
   'fresh_drag_begin_boundaries=observed' \
   'gtk_completion_edge=observed' \
-  'idle_canvas_handoff_survival=pass' \
-  'idle_canvas_drag_handoff=observed' \
+  'home_top_bar_drag_survival=pass' \
+  'home_top_bar_window_moved=observed' \
   'fatal_diagnostics=absent' >"$2/results.txt"
 printf '%s\n' \
   'xvfb_ready=true' \
@@ -212,8 +210,8 @@ printf '%s\n' \
   'post_cancel_drag_handoff=observed' \
   'fresh_drag_begin_boundaries=observed' \
   'gtk_completion_edge=observed' \
-  'idle_canvas_handoff_survival=pass' \
-  'idle_canvas_drag_handoff=observed' \
+  'home_top_bar_drag_survival=pass' \
+  'home_top_bar_window_moved=observed' \
   'fatal_diagnostics=absent' >"$2/results.txt"
 printf '%s\n' \
   'xvfb_ready=true' \
@@ -250,8 +248,8 @@ printf '%s\n' \
   'post_cancel_drag_handoff=observed' \
   'fresh_drag_begin_boundaries=observed' \
   'gtk_completion_edge=observed' \
-  'idle_canvas_handoff_survival=pass' \
-  'idle_canvas_drag_handoff=observed' \
+  'home_top_bar_drag_survival=pass' \
+  'home_top_bar_window_moved=observed' \
   'fatal_diagnostics=absent' >"$2/results.txt"
 printf '%s\n' \
   'xvfb_ready=true' \
