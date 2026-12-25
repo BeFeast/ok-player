@@ -114,8 +114,12 @@ public sealed partial class JellyfinService
         ? (await AskAsync(JellyfinRequests.History, JellyfinContract.Default.JellyfinHistoryReply)).Home
         : null;
 
-    /// <summary>The player opened this stream. Nothing is kept of it in a private session, nor of a title of a queue that
-    /// is only shown paused.</summary>
+    /// <summary>Whether this stream was opened from a queue of a private session that is over, as
+    /// <see cref="OkPlayer.App.Services.HistoryService.IsPrivate"/> says.</summary>
+    public Func<string, bool>? FromPrivate { get; init; }
+
+    /// <summary>The player opened this stream, and has told History so. Nothing is kept of it in a private session or when it
+    /// is <see cref="FromPrivate"/>, nor of a title of a queue that is only shown paused.</summary>
     /// <param name="begins">The viewer opened it, or its turn in the queue came. False when the player brings back what
     /// was there before: a place that the viewer cleared, or reached in a private session, stays out of the history then.
     /// The core knows which one that is.</param>
@@ -125,6 +129,12 @@ public sealed partial class JellyfinService
         if (playback.Audio)
             return;
         (_open, _openAt, _staysOut) = (playback.Stream, null, false);
+        if (!isPrivate() && FromPrivate?.Invoke(playback.Stream) == true)
+        {
+            // It neither begins nor is followed, and the core keeps its place out until the viewer opens it anew.
+            Tell(JellyfinRequests.FilmInPrivate(playback.Stream, 0, playing: true));
+            return;
+        }
         if (begins)
             Tell(JellyfinRequests.FilmBegins(playback.Stream));
         if (_viewing is { Writable: true } && !isPrivate())

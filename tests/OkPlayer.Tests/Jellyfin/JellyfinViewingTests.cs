@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using OkPlayer.App.Services;
+using OkPlayer.Core;
 using OkPlayer.Core.Jellyfin;
 
 namespace OkPlayer.Tests.Jellyfin;
@@ -336,6 +338,63 @@ public sealed class JellyfinViewingTests : IDisposable
         var paused = JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement;
         Assert.Equal(("private", 600.0, false), (paused.GetProperty("event").GetString(),
             paused.GetProperty("position").GetDouble(), paused.GetProperty("playing").GetBoolean()));
+    }
+
+    /// <summary>The next title of a queue of a private session that is over, one chosen in its Up Next, Retry, and what comes
+    /// back from under a song.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_film_of_a_private_queue_leaves_no_place_after_the_session(bool begins, bool fromPlaylist)
+    {
+        var (history, resume) = (new HistoryService(null), new FakeQueueCore().Resume);
+        _app.FromPrivate = history.IsPrivate;
+        Core["activateplaylist"] = _ => "{}";
+        Core["visibility"] = _ => Policy(sync: true);
+        await _app.SignInAsync();
+        async Task Private(bool on)
+        {
+            history.Private = _app.Private = on;
+            resume.PrivateChanged(on);
+            await Service.PrivateChangedAsync();
+        }
+        await Private(true);
+        resume.QueueOpened(privateSession: true);
+        await Private(false);
+        Assert.True(Service.SyncEnabled);
+        Core.FilmEvents.Clear();
+
+        var film = new JellyfinPlayback("okpjellyfin://next/Jellyfin.mkv", "Next", 0) { FromPlaylist = fromPlaylist };
+        var queue = new Playlist([film.Stream], film.Stream, sort: false);
+        var returning = begins ? null : new ParkedLane(MediaLane.Video, film.Stream, queue) { Guest = resume.Guest };
+        history.Opened(film.Stream, byViewer: true, again: !begins,
+            fromPrivate: resume.OpensFromPrivate(film.Stream, inQueue: begins, queue, returning));
+        Service.Watch(film, begins);
+        Service.Observe(100, Length, playing: true);
+        await Service.ActivatePlaylistAsync(new JellyfinPlaylist(Guid.NewGuid(), [film.Stream]));
+        Service.Observe(200, Length, playing: true);
+        Service.SetPlaying(false);
+        await Service.RefreshAsync(); // another policy
+        Service.Observe(Length, Length, playing: true);
+        Service.ReachedEnd();
+        Service.StopWatching();
+        await _app.SettleAsync();
+        Assert.Empty(Observed);
+        var told = JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement;
+        Assert.Equal(("private", film.Stream, 0.0, true), (told.GetProperty("event").GetString(), told.GetProperty("stream").GetString(),
+            told.GetProperty("position").GetDouble(), told.GetProperty("playing").GetBoolean()));
+
+        // Chosen in the library, on Home or in a saved playlist, it has another location and another queue.
+        Core.FilmEvents.Clear();
+        var anew = film with { Stream = "okpjellyfin://anew/Jellyfin.mkv" };
+        history.Opened(anew.Stream, byViewer: true, fromPrivate: resume.OpensFromPrivate(anew.Stream, inQueue: false, queue, returning: null));
+        Service.Watch(anew);
+        Service.Observe(300, Length, playing: true);
+        await Until(() => Observed.Count == 1);
+        Assert.Equal(new Told(anew.Stream, 300, true, false, false), Observed[0]);
+        Assert.Equal("begins", JsonDocument.Parse(Assert.Single(Core.FilmEvents)).RootElement.GetProperty("event").GetString());
     }
 
     // ---- 2. telling the server ----

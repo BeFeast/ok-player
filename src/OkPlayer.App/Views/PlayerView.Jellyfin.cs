@@ -52,6 +52,7 @@ public sealed partial class PlayerView
             AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
     {
         PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
+        FromPrivate = _history.IsPrivate,
     };
 
     private static JellyfinSessionFile NewJellyfinSessionFile() =>
