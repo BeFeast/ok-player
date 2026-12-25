@@ -429,16 +429,17 @@ public sealed class JellyfinViewingTests : IDisposable
         await _app.SignInAsync();
         Service.Watch(Film);
         Assert.False(Service.NeedsNewLocation(Film.Stream));
-        _app.Private = true;
-        var policy = Service.PrivateChangedAsync();
-        Assert.False(Service.NeedsNewLocation(Film.Stream)); // it is not followed there anyhow
-        await policy;
-        Assert.False(Service.NeedsNewLocation(Film.Stream));
-        _app.Private = false;
-        policy = Service.PrivateChangedAsync();
-        Assert.True(Service.NeedsNewLocation(Film.Stream)); // also before the server has answered
-        await policy;
-        Assert.True(Service.NeedsNewLocation(Film.Stream));
+        foreach (bool isPrivate in new[] { true, false }) // in the session it is not followed anyhow
+        {
+            using var stuck = new Stuck(Core, "visibility", Policy());
+            _app.Private = isPrivate;
+            var policy = Service.PrivateChangedAsync();
+            await stuck.Arrived;
+            Assert.Equal(!isPrivate, Service.NeedsNewLocation(Film.Stream)); // also before the server has answered
+            stuck.Release();
+            await policy;
+            Assert.Equal(!isPrivate, Service.NeedsNewLocation(Film.Stream));
+        }
         Assert.False(Service.NeedsNewLocation("okpjellyfin://another/Jellyfin.mkv"));
 
         _app.FromPrivate = _ => true;
