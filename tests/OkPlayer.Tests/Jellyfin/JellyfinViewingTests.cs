@@ -340,6 +340,22 @@ public sealed class JellyfinViewingTests : IDisposable
             paused.GetProperty("position").GetDouble(), paused.GetProperty("playing").GetBoolean()));
     }
 
+    /// <summary>One that is only shown there and never plays keeps its place, so the core hears what happens.</summary>
+    [Fact]
+    public async Task In_the_session_itself_a_film_begins_and_the_core_hears_whether_it_plays()
+    {
+        _app.FromPrivate = _ => true; // as History says of everything then
+        await _app.SignInAsync();
+        _app.Private = true;
+        await Service.PrivateChangedAsync();
+        Core.FilmEvents.Clear();
+        Service.Watch(Film);
+        Service.Observe(77.5, Length, playing: false);
+        JsonElement[] told = [.. Core.FilmEvents.Select(text => JsonDocument.Parse(text).RootElement)];
+        Assert.Equal(["begins", "private"], told.Select(film => film.GetProperty("event").GetString()!));
+        Assert.Equal((77.5, false), (told[1].GetProperty("position").GetDouble(), told[1].GetProperty("playing").GetBoolean()));
+    }
+
     /// <summary>The next title of a queue of a private session that is over, one chosen in its Up Next, Retry, and what comes
     /// back from under a song.</summary>
     [Theory]
