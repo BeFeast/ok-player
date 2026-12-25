@@ -229,12 +229,13 @@ mod tests {
         let child = std::thread::spawn(move || child.status().unwrap());
         here.read_exact(&mut [0]).unwrap(); // forked, and waits before its exec
         drop(listener);
-        assert!(TcpStream::connect(address).is_ok(), "the child has no copy");
+        let held = TcpStream::connect(address).is_ok();
 
         let wait = std::thread::spawn(move || assert_port_closes(address));
-        here.write_all(b"e").unwrap();
+        here.write_all(b"e").unwrap(); // before any assertion, or the child waits for ever
         assert!(child.join().unwrap().success());
         wait.join().unwrap();
+        assert!(held, "the child had no copy");
     }
 
     #[test]
