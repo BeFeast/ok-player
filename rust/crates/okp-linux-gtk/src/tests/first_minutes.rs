@@ -71,7 +71,7 @@ impl Stage {
         self.surface.set_has_media(true);
         let layers = current_canvas_layers(&self.state, &self.surface, false, true, Some(playback));
         self.lyrics.update(&self.state, layers.lyrics);
-        self.cues.update(layers, true, None, None, None);
+        self.cues.update(layers, true, None, None, None, false);
         settle_main_loop(25);
         layers
     }

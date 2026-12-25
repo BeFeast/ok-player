@@ -286,9 +286,14 @@ public sealed class QueueResumeTests : IDisposable
         player.Cancel();
         Assert.True(File.Exists(Waiting));
         player.Restoring(list.Current!, 77.5); // back again
-        player.PrivateChanged(true, list);
+        var waiting = new ParkedLane(MediaLane.Video, list.Current!, list) { Position = 77.5 };
+        player.PrivateChanged(true, waiting);
+        player.Cancel(); // a file opens in it, and is closed after it
+        player.PrivateChanged(false);
+        player.Cancel();
         Assert.True(File.Exists(Waiting));
-        player.PrivateChanged(false, list);
+        player.GiveBack(waiting, parked: false);
+        Assert.False(player.Withheld);
         Quit(player, new FrontQueue(list, null, null, AutoAdvance: true));
 
         player = Start();

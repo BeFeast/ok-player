@@ -127,7 +127,7 @@ extension PlayerApp {
 
     func queueNext(_ source: MediaSource) {
         guard let client, !source.isJellyfinStream else { return }
-        if client.store.snapshot.source == nil { play(source); return }
+        if PlayerApp.playNextStarts(client.store) { play(source); return }
         let result = client.dispatch(.playlist(action: .queue(sources: [source], mode: .playNext)))
         if case .rejected(_, let message) = result { statusLayer.show(toast: message) }
         else if case .failed(_, let message) = result { statusLayer.show(toast: message) }

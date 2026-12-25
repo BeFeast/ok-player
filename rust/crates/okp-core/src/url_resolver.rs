@@ -365,6 +365,8 @@ impl UrlResolveError {
 #[derive(Default)]
 pub struct ResolveControl {
     cancelled: AtomicBool,
+    /// A private session began during this lookup ([`Self::withdraw_viewer_cookies`]).
+    viewer_cookies_withdrawn: AtomicBool,
     #[cfg(unix)]
     process_group: Mutex<Option<libc::pid_t>>,
     /// The running `yt-dlp` with everything it started.
@@ -392,6 +394,26 @@ impl ResolveControl {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// From now on no `yt-dlp` of this lookup starts with the viewer's cookies, and one that
+    /// runs with them is stopped. The lookup goes on without them. There is no way back: the
+    /// cookies stay out of this lookup also when the private session ends before it does.
+    pub fn withdraw_viewer_cookies(&self) {
+        self.viewer_cookies_withdrawn.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn viewer_cookies_withdrawn(&self) -> bool {
+        self.viewer_cookies_withdrawn.load(Ordering::Acquire)
+    }
+
+    /// Whether a run with these arguments may not start, or go on.
+    fn refuses(&self, args: &[String]) -> bool {
+        self.viewer_cookies_withdrawn()
+            && args
+                .iter()
+                .any(|arg| arg == "--cookies" || arg == "--cookies-from-browser")
     }
 
     #[cfg(unix)]
@@ -865,6 +887,7 @@ impl StandbyYtDlp {
             .expect("stderr_reader present until resolve_url");
         let stdout = await_yt_dlp_child(
             &mut self.child,
+            &[],
             pid,
             stdout_reader,
             stderr_reader,
@@ -960,6 +983,9 @@ fn run_yt_dlp_with_env(
     if control.is_cancelled() {
         return Err(UrlResolveError::Cancelled);
     }
+    if control.refuses(args) {
+        return Err(cookies_withdrawn());
+    }
 
     let mut command = Command::new(executable);
     command
@@ -969,6 +995,22 @@ fn run_yt_dlp_with_env(
         .stderr(Stdio::piped());
     for (key, value) in extra_env {
         command.env(key, value);
+    }
+    // yt-dlp copies the whole cookie database of the browser into its temporary folder, and
+    // leaves the copy there when it is stopped. The folder goes when this function returns:
+    // whatever ran in it has ended by then.
+    let own_temp = args
+        .iter()
+        .any(|arg| arg == "--cookies-from-browser")
+        .then(|| tempfile::Builder::new().prefix("okp-yt-dlp-").tempdir())
+        .transpose()
+        .map_err(|error| UrlResolveError::Failed {
+            detail: format!("Could not make a temporary folder for yt-dlp: {error}"),
+        })?;
+    if let Some(own) = &own_temp {
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            command.env(key, own.path());
+        }
     }
 
     #[cfg(unix)]
@@ -1028,6 +1070,7 @@ fn run_yt_dlp_with_env(
     let stderr_reader = thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
     await_yt_dlp_child(
         &mut child,
+        args,
         pid,
         stdout_reader,
         stderr_reader,
@@ -1036,8 +1079,15 @@ fn run_yt_dlp_with_env(
     )
 }
 
+fn cookies_withdrawn() -> UrlResolveError {
+    UrlResolveError::Failed {
+        detail: "A private session does not use your YouTube cookies.".to_owned(),
+    }
+}
+
 fn await_yt_dlp_child(
     child: &mut Child,
+    args: &[String],
     pid: u32,
     stdout_reader: thread::JoinHandle<PipeResult>,
     stderr_reader: thread::JoinHandle<PipeResult>,
@@ -1049,6 +1099,10 @@ fn await_yt_dlp_child(
         if control.is_cancelled() {
             terminate_child(child, control);
             break Err(UrlResolveError::Cancelled);
+        }
+        if control.refuses(args) {
+            terminate_child(child, control);
+            break Err(cookies_withdrawn());
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -2678,6 +2732,83 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// As yt-dlp does it: a copy of the cookies in the temporary folder, for as long as it runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_reads_a_browser_leaves_no_copy_of_its_cookies() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            ByItself,
+            Cancelled,
+            Withdrawn,
+            TimedOut,
+        }
+        for end in [End::ByItself, End::Cancelled, End::Withdrawn, End::TimedOut] {
+            let folder = tempfile::tempdir().unwrap();
+            let tool = folder.path().join("yt-dlp");
+            let hold = if end == End::ByItself {
+                "exit 0"
+            } else {
+                "exec sleep 600"
+            };
+            okp_test_fixtures::write_executable(
+                &tool,
+                format!(
+                    r#"#!/bin/sh
+copy=$(mktemp -d "$TMPDIR/copy.XXXXXX") || exit 1
+echo secret > "$copy/temporary.sqlite"
+cd "$(dirname "$0")" || exit 1
+printf '%s' "$copy" > where.part
+mv where.part where
+{hold}
+"#
+                ),
+            );
+            let control = Arc::new(ResolveControl::new());
+            let (stop, begun) = (Arc::clone(&control), folder.path().join("where"));
+            let viewer = thread::spawn(move || {
+                let limit = Instant::now() + Duration::from_secs(20);
+                while !begun.exists() && Instant::now() < limit {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                match end {
+                    End::Cancelled => {
+                        stop.cancel();
+                    }
+                    End::Withdrawn => stop.withdraw_viewer_cookies(),
+                    End::ByItself | End::TimedOut => {}
+                }
+            });
+            let args = ["--cookies-from-browser", "firefox"].map(str::to_owned);
+            let timeout = Duration::from_secs(if end == End::TimedOut { 2 } else { 30 });
+            let result = run_yt_dlp(&tool, &args, timeout, &control, 1024);
+            viewer.join().unwrap();
+            assert_eq!(result.is_ok(), end == End::ByItself, "{end:?}: {result:?}");
+            let copy = PathBuf::from(fs::read_to_string(folder.path().join("where")).unwrap());
+            let left = copy.exists();
+            let _ = fs::remove_dir_all(&copy);
+            assert!(!left, "{end:?} left {copy:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_with_the_viewers_cookies_does_not_start_once_they_are_withdrawn() {
+        let missing = Path::new("/nonexistent/yt-dlp");
+        let run = |control: &ResolveControl, arg: &str| {
+            let args = [arg.to_owned(), "value".to_owned()];
+            run_yt_dlp(missing, &args, Duration::from_secs(5), control, 1024).unwrap_err()
+        };
+        let control = ResolveControl::new();
+        // A program that is not there says that a start was tried.
+        let started = run(&control, "--cookies");
+        assert_ne!(started, cookies_withdrawn());
+        control.withdraw_viewer_cookies();
+        for arg in ["--cookies", "--cookies-from-browser"] {
+            assert_eq!(run(&control, arg), cookies_withdrawn(), "{arg}");
+        }
+        assert_eq!(run(&control, "--format"), started);
+    }
 
     /// As the single-file `yt-dlp.exe`: a loader whose child does the work and holds the
     /// output. Nothing here ends by itself for a minute.

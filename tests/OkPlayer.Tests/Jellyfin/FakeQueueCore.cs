@@ -13,7 +13,7 @@ internal sealed class FakeQueueCore
     private List<string> _asked = [];
     private JsonNode? _saved;
     private double _savedAt;
-    private bool _private, _kept, _aside;
+    private bool _private, _kept, _aside, _held, _opening;
 
     /// <summary>The queue that waits is still on disk, as the last start left it.</summary>
     public bool OnDisk { get; private set; }
@@ -58,10 +58,21 @@ internal sealed class FakeQueueCore
         {
             case "take" when _saved is { } saved:
                 string current = saved["items"]![saved["index"]!.GetValue<int>()]!.GetValue<string>();
-                bool waits = _rows.ContainsKey(current);
+                bool page = current.StartsWith("https://www.youtube.com/", StringComparison.Ordinal);
+                bool waits = page || _rows.ContainsKey(current);
+                reply["waitsForPlay"] = page;
                 if (waits)
                     (_place, _kept, OnDisk) = ((current, _savedAt), true, true);
                 (reply["queue"], reply["position"], reply["waits"]) = (saved, _savedAt, waits);
+                _saved = null;
+                break;
+            case "pageOpens":
+                _opening = request.GetProperty("opens").GetBoolean();
+                break;
+            case "pagePlays":
+                DropKept();
+                break;
+            case "cancel" when _opening:
                 _saved = null;
                 break;
             case "cancel":
@@ -78,6 +89,19 @@ internal sealed class FakeQueueCore
             case "discardKept":
                 EndAside();
                 DropKept();
+                break;
+            case "hold":
+                (_held, _kept, _aside) = (_held || _kept || _aside, false, false);
+                break;
+            case "giveBack":
+                if (request.GetProperty("parked").GetBoolean())
+                    (_aside, _held) = (_aside || _held, false);
+                else
+                    (_kept, _held, _place) = (_kept || _held, false,
+                        (request.GetProperty("row").GetString()!, request.GetProperty("position").GetDouble()));
+                break;
+            case "letGo" or "discardHeld":
+                (OnDisk, _held) = (OnDisk && !_held, false);
                 break;
             case "setPrivate":
                 _private = request.GetProperty("private").GetBoolean();

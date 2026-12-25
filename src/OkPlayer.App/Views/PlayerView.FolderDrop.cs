@@ -50,6 +50,7 @@ public sealed partial class PlayerView
         // Files are opened by their real path now; what was saved for the path through a link still counts.
         _history.AlsoKnownAs(result.Media.Select(item => (item.Path, item.ShownPath)));
         // A song in front is parked with its queue, also when that one has this file. One file alone can be a step in it.
+        _queueReturn.OpensAcross(switches);
         OpenMedia(first.Path, lane: result.Media.Count > 1 ? MediaLane.Video : null); // handles a failed open via its own catch
         if (_currentPath != first.Path)
             return; // the file wouldn't open (OpenMedia toasted) — don't show a playlist rooted on it
@@ -60,7 +61,7 @@ public sealed partial class PlayerView
             _playlist = new Playlist(result.Media.Select(item => item.Path), first.Path, sort: false) { Repeat = _repeat };
             if (paths.Count == 1)
                 _playlist.Origin = QueueOrigin.Folder; // with the folders in it
-            _queueResume.QueueOpened(_history.Private);
+            _queueReturn.QueueOpened(_lanes.Active);
             RebuildUpNext();
         }
         OpenedSince(switches);

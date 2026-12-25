@@ -173,6 +173,9 @@ public sealed partial class PlayerView
     private string? TitleOf(string path) =>
         _jellyfinQueue.TitleOf(path) ?? _playlistTitles.GetValueOrDefault(path) ?? _youTubePlaylists.TitleOf(path);
 
+    /// <summary>The same for Up Next. After a start only History knows what a video is called.</summary>
+    private string? UpNextTitle(string path) => TitleOf(path) ?? _history.VideoTitle(path);
+
     /// <summary>Read a playlist and open it as the queue. Until then, and when it cannot be read, what plays goes
     /// on.</summary>
     /// <param name="startAt">The second a launch names, for the first video.</param>
@@ -197,13 +200,14 @@ public sealed partial class PlayerView
         if (answer?.Queue is not { Current: { } first } queue)
             return;
         // A song in front is parked with its queue.
+        _queueReturn.OpensAcross(switches);
         OpenMedia(first, lane: MediaLane.Video, startAt: startAt, tracks: tracks);
         if (_currentPath != first)
             return; // it did not open, and the viewer has been told
         _shuffle = false; // a playlist has an order
         _playlist = queue;
         _youTubePlaylists.Started(queue);
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
@@ -231,6 +235,7 @@ public sealed partial class PlayerView
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
         _navigation.Closed();
         _loading = false;
+        PageFailed(message);
         ApplyMediaPresence();
         await ShowProblemAsync(title, message);
     }

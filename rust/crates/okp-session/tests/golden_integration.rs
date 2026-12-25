@@ -26,6 +26,7 @@ const CHECKED: &[&str] = &[
     "command-restore-queue.json",
     "command-discard-queue-resume.json",
     "command-close-for-quit.json",
+    "command-close-for-quit-incomplete.json",
     "command-handle-link.json",
     "command-handle-launch-args.json",
     "command-set-uri-scheme-handling.json",
@@ -98,7 +99,18 @@ fn integration_commands_and_queries_match_their_fixtures() {
             "command-discard-queue-resume.json",
             Command::DiscardQueueResume {},
         ),
-        ("command-close-for-quit.json", Command::CloseForQuit {}),
+        (
+            "command-close-for-quit.json",
+            Command::CloseForQuit {
+                queue_incomplete: false,
+            },
+        ),
+        (
+            "command-close-for-quit-incomplete.json",
+            Command::CloseForQuit {
+                queue_incomplete: true,
+            },
+        ),
     ] {
         golden(
             name,

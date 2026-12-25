@@ -326,11 +326,10 @@ public sealed partial class PlaylistsWindow : Window
             return;
         Control? row = null;
         if (PlaylistList.SelectedItem is { } chosen)
-        {
             PlaylistList.ScrollIntoView(chosen);
-            PlaylistList.UpdateLayout(); // or a row far down has no container yet
-            row = PlaylistList.ContainerFromItem(chosen) as Control;
-        }
+        PlaylistList.UpdateLayout(); // or a row far down has no container yet, and a list without rows takes no focus
+        if (PlaylistList.SelectedItem is { } shown)
+            row = PlaylistList.ContainerFromItem(shown) as Control;
         (row ?? PlaylistList).Focus(FocusState.Programmatic);
     });
 

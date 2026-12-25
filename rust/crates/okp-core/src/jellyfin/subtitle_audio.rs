@@ -115,7 +115,7 @@ fn remux(ffmpeg: &Path, input: File, current: impl Fn() -> bool) -> Result<TempP
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
+    command
         .args([
             "-v",
             "error",
@@ -147,9 +147,8 @@ fn remux(ffmpeg: &Path, input: File, current: impl Fn() -> bool) -> Result<TempP
         .arg(&path)
         .stdin(input)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| CONVERSION)?;
+        .stderr(Stdio::null());
+    let mut child = crate::process_spawn::spawn(&mut command).map_err(|_| CONVERSION)?;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let active = current();

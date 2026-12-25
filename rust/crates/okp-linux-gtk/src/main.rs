@@ -403,8 +403,8 @@ struct PlayerState {
     playlist: SessionPlaylist,
     /// Hands Up Next over from one start to the next (#993).
     queue_resume: okp_session::queue_handoff::ShellQueueResume,
-    /// Up Next as it was when a private session began over a queue that waits for its account.
-    waiting_before_private: Option<queue_resume::Waiting>,
+    /// The queue that waited when a private session began, as it was.
+    put_away: Option<queue_resume::PutAway>,
     /// Page URLs an `ok-player:` link queued: each arms the replay cache when Up Next reaches
     /// it, as it would have had the link opened it. Direct media URLs never enter (#849).
     replay_on_reach: HashSet<String>,
@@ -1593,6 +1593,7 @@ struct MediaStateOverlay {
     loading_label: gtk::Label,
     retry_button: gtk::Button,
     youtube_settings_button: gtk::Button,
+    error_icon: gtk::Image,
     error_title: gtk::Label,
     error_body: gtk::Label,
     error_details: gtk::Label,
@@ -1803,6 +1804,7 @@ impl MediaStateOverlay {
             loading_label,
             retry_button,
             youtube_settings_button,
+            error_icon,
             error_title,
             error_body,
             error_details,
@@ -1822,6 +1824,7 @@ impl MediaStateOverlay {
         loading_text: Option<&str>,
         failure: Option<&okp_core::playback_failure::PlaybackFailureDiagnostic>,
         details: Option<&str>,
+        waits: bool,
     ) {
         let state = layers.cue.map(|cue| match cue {
             CanvasCue::Failed => "error",
@@ -1872,6 +1875,11 @@ impl MediaStateOverlay {
                 self.error_details.set_text(details);
             }
             self.retry_button.set_sensitive(can_retry);
+            // Nothing failed: the video of the last start waits for Play.
+            self.retry_button
+                .set_label(if waits { "Play" } else { "Retry" });
+            self.error_icon.set_visible(!waits);
+            self.details_expander.set_visible(!waits);
             self.youtube_settings_button
                 .set_visible(failure.is_some_and(|f| {
                     f.kind == okp_core::playback_failure::PlaybackFailureKind::SignInRequired

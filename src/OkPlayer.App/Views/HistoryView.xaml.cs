@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using OkPlayer.App.Controls;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
@@ -504,45 +505,35 @@ public sealed partial class HistoryView : UserControl
     /// History; rows that want a menu handle ContextRequested themselves (and mark it handled first).</summary>
     private void OnSurfaceContextRequested(UIElement sender, ContextRequestedEventArgs e) => e.Handled = true;
 
+    private readonly ReusedMenu _rowMenu = new(styled: true);
+
     private void ShowRowMenu(HistoryRow row, FrameworkElement target, Point? at)
     {
-        MenuFlyout menu = NewMenu();
+        var items = new List<MenuFlyoutItemBase>();
         if (row.IsMissing && row.AllowFind)
         {
-            menu.Items.Add(MenuItem("Find file…", (_, _) => _ = FindAsync(row)));
-            menu.Items.Add(new MenuFlyoutSeparator());
+            items.Add(MenuItem("Find file…", (_, _) => _ = FindAsync(row)));
+            items.Add(new MenuFlyoutSeparator());
         }
 
         // "Resume" only when there is somewhere to resume to (matches the design: not finished, started).
         bool resumable = row.StateKind != HistoryStateKind.Finished && row.Percent > 0;
         if (resumable)
-            menu.Items.Add(MenuItem("Resume", (_, _) => Open(row, fromStart: false), row.IsAvailable));
-        menu.Items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
-        menu.Items.Add(MenuItem("Play Next", (_, _) => PlayNextRequested?.Invoke(row), row.IsAvailable));
+            items.Add(MenuItem("Resume", (_, _) => Open(row, fromStart: false), row.IsAvailable));
+        items.Add(MenuItem("Play from start", (_, _) => Open(row, fromStart: true), row.IsAvailable));
+        items.Add(MenuItem("Play Next", (_, _) => PlayNextRequested?.Invoke(row), row.IsAvailable));
 
-        menu.Items.Add(new MenuFlyoutSeparator());
+        items.Add(new MenuFlyoutSeparator());
         if (row.IsOnline)
-            menu.Items.Add(MenuItem("Save Video…", (_, _) => SaveVideoRequested?.Invoke(row)));
+            items.Add(MenuItem("Save Video…", (_, _) => SaveVideoRequested?.Invoke(row)));
         else
-            menu.Items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
-        menu.Items.Add(MenuItem(row.IsOnline ? "Copy link" : "Copy path", (_, _) => CopyPath(row)));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(MenuItem("Remove from history", (_, _) => Remove(row)));
+            items.Add(MenuItem("Reveal in Explorer", (_, _) => Reveal(row), row.IsAvailable));
+        items.Add(MenuItem(row.IsOnline ? "Copy link" : "Copy path", (_, _) => CopyPath(row)));
+        items.Add(new MenuFlyoutSeparator());
+        items.Add(MenuItem("Remove from history", (_, _) => Remove(row)));
         if (!row.IsOnline)
-            menu.Items.Add(MenuItem("Move to Trash…", (_, _) => _ = MoveToTrashAsync(row), row.IsAvailable));
-
-        if (at is { } pt)
-            menu.ShowAt(target, new FlyoutShowOptions { Position = pt });
-        else
-            menu.ShowAt(target);
-    }
-
-    internal static MenuFlyout NewMenu()
-    {
-        var menu = new MenuFlyout();
-        if (Application.Current.Resources.TryGetValue("OkMenuFlyoutPresenterStyle", out var style) && style is Style s)
-            menu.MenuFlyoutPresenterStyle = s;
-        return menu;
+            items.Add(MenuItem("Move to Trash…", (_, _) => _ = MoveToTrashAsync(row), row.IsAvailable));
+        _rowMenu.Show(items, target, at);
     }
 
     internal static MenuFlyoutItem MenuItem(string text, RoutedEventHandler onClick, bool enabled = true)

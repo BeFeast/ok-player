@@ -33,7 +33,9 @@ pub(crate) fn with_mpv(
 }
 
 pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
-    with_mpv(state, |mpv| mpv.cycle_pause());
+    if !crate::queue_resume::play_page(state, None) {
+        with_mpv(state, |mpv| mpv.cycle_pause());
+    }
 }
 
 pub(crate) fn has_loaded_media(state: &Rc<RefCell<PlayerState>>) -> bool {
@@ -914,7 +916,9 @@ pub(crate) fn set_repeat_mode_from_ui(
     repeat_mode: RepeatMode,
 ) {
     let mut state = state.borrow_mut();
-    state.playlist.set_repeat(repeat_mode);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_repeat(repeat_mode);
+    });
     state.settings.set_repeat_mode(repeat_mode.settings_value());
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -930,7 +934,9 @@ pub(crate) fn set_shuffle_from_ui(
     enabled: bool,
 ) {
     let mut state = state.borrow_mut();
-    state.playlist.set_shuffle(enabled);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_shuffle(enabled);
+    });
     state.settings.set_shuffle_enabled(enabled);
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -989,7 +995,9 @@ pub(crate) fn set_playback_speed_from_ui(state: &Rc<RefCell<PlayerState>>, speed
 pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     let mut state = state.borrow_mut();
     let enabled = !state.playlist.list().auto_advance();
-    state.playlist.set_auto_advance(enabled);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_auto_advance(enabled);
+    });
     state.settings.set_auto_advance_enabled(enabled);
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -1017,10 +1025,10 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
     }
+    state.queue_resume.set_private(enabled);
     if !enabled {
         crate::queue_resume::private_session_switched(state, false);
     }
-    state.queue_resume.set_private(enabled);
     state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);
     if let Some(posters) = &state.url_posters {
@@ -1028,17 +1036,23 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
 }
 
-pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let enabled = {
-        let mut state = state.borrow_mut();
-        let enabled = !state.private_session;
-        set_private_session(&mut state, enabled);
-        if state.private_session {
+/// Switch the private session. Returns whether it is on now.
+pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let mut state = state.borrow_mut();
+    let enabled = !state.private_session;
+    set_private_session(&mut state, enabled);
+    if enabled {
+        // The place of a video that waited is not History's.
+        if !crate::queue_resume::page_opening(&state) {
             state.pending_resume = None;
-            state.pending_preferences = None;
         }
-        state.private_session
-    };
+        state.pending_preferences = None;
+    }
+    enabled
+}
+
+pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+    let enabled = switch_private_session(state);
 
     set_replay_cache_private_session(state, enabled);
     if !enabled {

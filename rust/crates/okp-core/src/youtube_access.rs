@@ -147,6 +147,8 @@ pub enum SignInOffer {
     ConfigureSettings,
     /// A private session never uses the sign-in.
     PrivateSession,
+    /// A private session was on during the lookup, which left the sign-in out. A retry uses it.
+    LeftOut,
     /// Not signed in yet: the card offers it.
     Offered,
     /// Playback was authorized but the app's store has no live session.
@@ -1841,7 +1843,8 @@ pub fn resolve_with_recovery(
     let mut rotated = Vec::new();
     let mut bot_wall: Option<String> = None;
     let mut last_error: Option<UrlResolveError> = None;
-    let mut jump_to_signed_in = false;
+    // The step whose refusal led straight to the signed-in one, and the place to go on from.
+    let mut jumped_from: Option<(usize, AccessStep)> = None;
     let has_signed_in_material = material.cookies.is_some() || material.external_cookies.is_some();
     let mut degraded_fallback: Option<ResolvedUrlStream> = None;
     // A resolved stream YouTube refuses to serve counts as the bot wall.
@@ -1983,8 +1986,11 @@ pub fn resolve_with_recovery(
         checked(plain_with_standby(&args, budget, allow_standby))
     };
     let run = |extra: &[String], budget: Duration| run_with_standby(extra, budget, false);
-    for step in AccessStep::ORDER.into_iter().filter(|step| *step >= start) {
-        if jump_to_signed_in && step != AccessStep::SignedIn {
+    let withdrawn = || material.external_cookies.is_some() && control.viewer_cookies_withdrawn();
+    let mut next = 0;
+    while let Some(step) = AccessStep::ORDER.get(next).copied() {
+        next += 1;
+        if step < start || (jumped_from.is_some() && step != AccessStep::SignedIn) {
             continue;
         }
         let begun = Instant::now();
@@ -2042,6 +2048,7 @@ pub fn resolve_with_recovery(
                     other => other,
                 }
             }
+            AccessStep::SignedIn if withdrawn() => Err(UrlResolveError::Cancelled),
             AccessStep::SignedIn => {
                 if let Some(cookies) = material.cookies.as_ref() {
                     started(step);
@@ -2129,6 +2136,18 @@ pub fn resolve_with_recovery(
                 }
             }
         };
+        if step == AccessStep::SignedIn && withdrawn() && !control.is_cancelled() {
+            // A private session began. What this step found is not used, and the steps that
+            // were passed over for it run after all, as they do without the cookies.
+            if let Some((index, refused)) = jumped_from.take()
+                && last_error
+                    .as_ref()
+                    .is_some_and(|error| continues_after(refused, error))
+            {
+                next = index;
+            }
+            continue;
+        }
         // `OKP_OPEN_TRACE` shows where an open's time goes (#1250).
         crate::open_trace::mark(&format!(
             "resolve step {step:?} ran {} ms: {}",
@@ -2187,9 +2206,9 @@ pub fn resolve_with_recovery(
                 };
             }
             Err(error @ UrlResolveError::SignInRequired { .. })
-                if step < AccessStep::SignedIn && has_signed_in_material =>
+                if step < AccessStep::SignedIn && has_signed_in_material && !withdrawn() =>
             {
-                jump_to_signed_in = true;
+                jumped_from = Some((next, step));
                 last_error = Some(error);
             }
             Err(error) if paired && step == AccessStep::Default && missing_formats(&error) => {
@@ -2268,6 +2287,12 @@ pub fn bot_wall_diagnostic(
             PlaybackFailureKind::Application,
             format!(
                 "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. A private session does not use your YouTube sign-in; turn Private session off and retry."
+            ),
+        ),
+        SignInOffer::LeftOut => (
+            PlaybackFailureKind::Application,
+            format!(
+                "YouTube asked OK Player to confirm it is not a bot. OK Player tried {list}. Your YouTube sign-in was not used because a private session was on. Retry to use it."
             ),
         ),
         SignInOffer::AccountUnavailable => (

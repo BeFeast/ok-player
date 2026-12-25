@@ -33,5 +33,6 @@ public sealed partial class PlayerView
             RebuildUpNext();
         if (_lanes.RemoveMedia(path))
             ApplyPage(); // the way back to it goes
+        _queueReturn.RemoveMedia(path);
     }
 }

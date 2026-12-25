@@ -202,6 +202,16 @@ struct GuestCandidate {
     stream: ResolvedUrlStream,
 }
 
+/// What an open may use of the viewer's sign-in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    Allowed,
+    /// The connected account had nothing to give.
+    NoAccount,
+    /// A private session was on during this open: no cookies at all, to its end.
+    Withheld,
+}
+
 struct CarriedRace {
     page_key: String,
     format: String,
@@ -364,6 +374,9 @@ pub struct SessionUrlResolver {
     /// Explicit opt-in external cookies (browser or Netscape file); never used
     /// in a private session.
     external_cookies: Option<ExternalCookies>,
+    /// A private session was on at some time during the current lookup, which goes on without
+    /// the viewer's cookies to its end.
+    cookies_withheld: bool,
     /// Streams resolved earlier in this run, so reopening a page skips
     /// `yt-dlp` while its addresses stay valid. Not used in a private session.
     streams: ResolvedStreamCache,
@@ -452,6 +465,7 @@ impl SessionUrlResolver {
             po_tokens: PoTokenCache::default(),
             session_po_token: None,
             external_cookies: None,
+            cookies_withheld: false,
             streams: ResolvedStreamCache::default(),
             served: None,
             check_inbox: Arc::new(Mutex::new(None)),
@@ -700,21 +714,86 @@ impl SessionUrlResolver {
 
     /// Follow the session's privacy: a private session never asks for or uses
     /// the YouTube sign-in.
+    ///
+    /// A lookup in progress goes on without the viewer's cookies: a run with them is stopped,
+    /// no other one starts, and they do not come back when the private session ends before
+    /// the lookup does.
     pub fn set_private(&mut self, private: bool) {
         self.private = private;
         if private {
             self.binary_warm_allowed.store(false, Ordering::Release);
-            self.cancel_account();
+            let signed_in = self.withdraw_account();
+            self.withhold_viewer_cookies();
             self.cancel_prefetch();
             self.cancel_queue_prefetch();
             self.clear_recovery_hint();
             self.clear_standby();
             self.clear_ejs_brokers();
             self.clear_account_ejs_disk_cache();
+            self.drop_signed_in_answers();
+            if let Some(job) = signed_in {
+                self.go_on_without_account(job);
+            }
         } else {
             self.binary_warm_allowed
                 .store(self.binary_prewarm_eligible(), Ordering::Release);
             self.maybe_replenish_standby();
+        }
+    }
+
+    /// The open that was using the viewer's sign-in, or waiting for it, opens as it does
+    /// without one.
+    fn go_on_without_account(&mut self, job: Job) {
+        if self.guest_started {
+            // The video plays already. Only its details were still being read.
+            self.account_job = None;
+            if let Some(active) = self.active.take() {
+                active.control.cancel();
+            }
+        } else if job.refusal_retry {
+            // A signed-in stream that was refused never opens under another identity.
+            self.end_cancelled(&job);
+        } else if job.tried.is_empty() {
+            self.start_without_cookies(job);
+        } else {
+            // The sign-in was the last resort: everything else has been tried.
+            self.cancel_active();
+            self.ready = self.advance(self.generation, job, false);
+            (self.notify)();
+        }
+    }
+
+    /// Look the video up anew, to the end without the viewer's cookies.
+    fn start_without_cookies(&mut self, job: Job) {
+        self.start_with_account(
+            job.executable,
+            job.original_url,
+            job.resume_from,
+            job.request_id,
+            SignIn::Withheld,
+        );
+    }
+
+    /// A stream found with the viewer's sign-in and not played yet. The one kept behind a
+    /// guest stream goes. The one that is to open now is looked up again without it.
+    fn drop_signed_in_answers(&mut self) {
+        let signed_in = |answer: &mut ResolveCompletion| answer.signed_in && answer.outcome.is_ok();
+        if self.guest_fallback.take_if(signed_in).is_some() {
+            self.guest_metadata = None;
+        }
+        if let Some(answer) = self.ready.take_if(signed_in) {
+            self.start_when_ready(answer.original_url, answer.resume_from, answer.request_id);
+        }
+    }
+
+    fn withhold_viewer_cookies(&mut self) {
+        self.cookies_withheld = true;
+        let carried = self
+            .carried_race
+            .as_ref()
+            .and_then(|race| race.active.as_ref());
+        for lookup in self.active.iter().chain(carried) {
+            lookup.control.withdraw_viewer_cookies();
         }
     }
 
@@ -772,6 +851,24 @@ impl SessionUrlResolver {
     }
 
     fn cancel_account(&mut self) {
+        if let Some(job) = self.withdraw_account() {
+            self.end_cancelled(&job);
+        }
+    }
+
+    fn end_cancelled(&mut self, job: &Job) {
+        self.cancel_active();
+        self.ready = Some(completion(
+            self.generation,
+            job,
+            Err(UrlResolveError::Cancelled),
+        ));
+        (self.notify)();
+    }
+
+    /// End every use of the connected account. The open that was using it, or waiting for it,
+    /// is the caller's to finish.
+    fn withdraw_account(&mut self) -> Option<Job> {
         self.account_epoch = self.account_epoch.wrapping_add(1);
         if let Some(pending) = self.take_pending(Awaiting::Cookies, None) {
             self.ready = self.advance(pending.generation, pending.job, false);
@@ -783,17 +880,9 @@ impl SessionUrlResolver {
                 .filter(|p| p.awaiting == Awaiting::Account)
                 .map(|p| p.job.clone())
         });
-        if let Some(job) = job {
-            self.cancel_active();
-            self.ready = Some(completion(
-                self.generation,
-                &job,
-                Err(UrlResolveError::Cancelled),
-            ));
-            (self.notify)();
-        }
         self.access_events
             .retain(|event| matches!(event, YoutubeAccessEvent::MintPoToken { .. }));
+        job
     }
 
     /// Advertise that this shell can recover from YouTube bot walls via
@@ -1692,7 +1781,13 @@ impl SessionUrlResolver {
         resume_from: Option<f64>,
         request_id: u64,
     ) {
-        self.start_with_account(executable, original_url, resume_from, request_id, true);
+        self.start_with_account(
+            executable,
+            original_url,
+            resume_from,
+            request_id,
+            SignIn::Allowed,
+        );
     }
 
     fn start_with_account(
@@ -1701,7 +1796,7 @@ impl SessionUrlResolver {
         original_url: String,
         resume_from: Option<f64>,
         request_id: u64,
-        allow_account: bool,
+        sign_in: SignIn,
     ) {
         // Both an immediately available extractor and a just-completed
         // managed install enter here. A watch URL with a list stays single.
@@ -1711,6 +1806,8 @@ impl SessionUrlResolver {
         }
         let saved_carried = self.carried_race.take();
         self.cancel_active();
+        self.cookies_withheld = self.private || sign_in == SignIn::Withheld;
+        let allow_account = sign_in == SignIn::Allowed;
         self.binary_warm_allowed.store(false, Ordering::Release);
         if self.warm_running.load(Ordering::Acquire) {
             self.standby_allowed.store(false, Ordering::Release);
@@ -1810,7 +1907,7 @@ impl SessionUrlResolver {
             return;
         }
         let adoptable = |prefetch: &Prefetch, max_age: Duration| {
-            !self.private
+            !self.cookies_withheld
                 && retry.is_none()
                 && kept.is_none()
                 && resolved_stream_cache::page_key(&prefetch.url) == page
@@ -1876,6 +1973,10 @@ impl SessionUrlResolver {
             let carried_gen = carried.generation;
             self.generation = carried_gen;
             self.active = carried.active.take();
+            self.cookies_withheld |= self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.control.viewer_cookies_withdrawn());
             self.inbox = Arc::clone(&carried.inbox);
             self.updates = Arc::clone(&carried.updates);
             self.carried_request = Some((carried_gen, request_id, resume_from));
@@ -2190,7 +2291,7 @@ impl SessionUrlResolver {
         let current_step = Arc::clone(&self.current_step);
         let notify = Arc::clone(&self.notify);
         let mut material = self.worker_material(&job.executable, material);
-        if suppress_external_cookies {
+        if suppress_external_cookies || self.cookies_withheld {
             material.external_cookies = None;
         }
         let worker_job = job.clone();
@@ -2548,6 +2649,18 @@ impl SessionUrlResolver {
             job.request_id = carried_req_id;
             job.resume_from = resume_from;
         }
+        if self.cookies_withheld
+            && !from_cache
+            && outcome.result.is_ok()
+            && outcome.tried.contains(&AccessStep::SignedIn)
+        {
+            // It was found with the viewer's cookies just before a private session began.
+            okp_core::open_trace::mark("signed-in result dropped: private session");
+            if !self.guest_started {
+                self.start_without_cookies(job);
+            }
+            return None;
+        }
         okp_core::open_trace::mark(&format!(
             "extractor finished ok={} cache={from_cache}",
             outcome.result.is_ok()
@@ -2736,6 +2849,14 @@ impl SessionUrlResolver {
             check
         });
         completion(self.generation, &candidate.job, Ok(candidate.stream))
+    }
+
+    /// The extractor behind the staged guest stream failed as well.
+    #[cfg(all(test, unix))]
+    pub(crate) fn fail_guest_fallback(&mut self) {
+        let detail = "The extractor failed too.".to_owned();
+        let fallback = self.guest_fallback.as_mut().unwrap();
+        fallback.outcome = Err(UrlResolveError::Failed { detail });
     }
 
     #[cfg(all(test, unix))]
@@ -3094,6 +3215,7 @@ impl SessionUrlResolver {
         } else if !job.asked_po_token && !job.tried.contains(&AccessStep::PoToken) {
             Some(Awaiting::PoToken)
         } else if !self.private
+            && !self.cookies_withheld
             && !job.asked_cookies
             && !job.tried.contains(&AccessStep::SignedIn)
             && youtube_access::is_account_video(&job.original_url)
@@ -3189,6 +3311,13 @@ impl SessionUrlResolver {
             });
     }
 
+    /// Whether the last lookup left out the cookies that the viewer has set up, because a
+    /// private session was on during it. A retry uses them.
+    #[must_use]
+    pub fn sign_in_left_out(&self) -> bool {
+        !self.private && self.cookies_withheld && self.external_cookies.is_some()
+    }
+
     fn sign_in_offer(&self, job: &Job) -> SignInOffer {
         if job.video_id.is_none() {
             return SignInOffer::Unavailable;
@@ -3198,6 +3327,11 @@ impl SessionUrlResolver {
                 SignInOffer::PrivateSession
             } else if job.tried.contains(&AccessStep::SignedIn) {
                 SignInOffer::AlreadySignedIn
+            } else if self.cookies_withheld
+                && self.account_open(&job.original_url)
+                && self.trusted_extractor(&job.executable)
+            {
+                SignInOffer::LeftOut
             } else if job.asked_cookies
                 && self.account_open(&job.original_url)
                 && self.trusted_extractor(&job.executable)
@@ -3216,6 +3350,8 @@ impl SessionUrlResolver {
                 SignInOffer::PrivateSession
             } else if job.tried.contains(&AccessStep::SignedIn) {
                 SignInOffer::AlreadySignedIn
+            } else if self.sign_in_left_out() {
+                SignInOffer::LeftOut
             } else {
                 SignInOffer::ConfigureSettings
             }
@@ -3300,7 +3436,7 @@ impl SessionUrlResolver {
                         job.original_url,
                         job.resume_from,
                         job.request_id,
-                        false,
+                        SignIn::NoAccount,
                     );
                     publish_update(
                         &self.updates,
@@ -3365,6 +3501,7 @@ impl SessionUrlResolver {
                     return Ok(());
                 };
                 if self.private
+                    || self.cookies_withheld
                     || self.account_connected
                     || !self.trusted_extractor(&pending.job.executable)
                     || !youtube_access::has_youtube_sign_in(cookies, unix_now())
@@ -3829,10 +3966,18 @@ printf '{"title":"Requested","duration":50,"url":"http://127.0.0.1:9/movie.mp4?e
         resolver.set_private(true);
         resolver.set_private(false);
         answer_account(&mut resolver, current);
-        assert!(matches!(
-            resolver.poll().unwrap().outcome,
-            Err(UrlResolveError::Cancelled)
-        ));
+        let done = wait_for(|| resolver.poll());
+        assert!(done.outcome.is_ok() && !done.signed_in);
+        assert_eq!((done.request_id, done.resume_from), (2, Some(31.0)));
+        // The reply with the sign-in is refused also after the open without it is over.
+        for reply in [stale, current] {
+            answer_account(&mut resolver, reply);
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert!(resolver.poll().is_none() && resolver.active.is_none());
+        let calls = fs::read_to_string(directory.path().join("calls")).unwrap();
+        assert_eq!(calls, "guest\n", "nothing ran with the sign-in");
+        fs::remove_file(directory.path().join("calls")).unwrap();
         let generation = ask_account(&mut resolver, &exe, 3);
         resolver
             .access_action(&YoutubeAccessAction::Account { connected: false })
@@ -3934,6 +4079,309 @@ esac
             fs::read_to_string(directory.path().join("calls")).unwrap(),
             "signed\nalt\n"
         );
+    }
+
+    /// `yt-dlp` that hangs with cookies and tells so, and whose public clients open the video.
+    fn hangs_with_cookies(directory: &Path, public: &str) -> PathBuf {
+        let exe = directory.join("yt-dlp");
+        okp_test_fixtures::write_executable(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *--cookies*) echo $$ > signed; echo signed >> calls; exec sleep 600 ;;
+esac
+echo public >> calls
+{public}
+"#
+            ),
+        );
+        exe
+    }
+
+    const OPENS: &str = r#"printf '{"title":"Public","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4102444800"}'"#;
+    const REFUSES: &str =
+        "echo 'ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot.' >&2; exit 1";
+
+    /// The run with cookies has begun. Its process number.
+    fn signed_run(directory: &Path) -> libc::pid_t {
+        wait_for(|| {
+            let pid = fs::read_to_string(directory.join("signed")).ok()?;
+            pid.trim().parse().ok()
+        })
+    }
+
+    fn wait_until_gone(pid: libc::pid_t) {
+        wait_for(|| (unsafe { libc::kill(pid, 0) } != 0).then_some(()));
+    }
+
+    #[test]
+    fn a_private_session_stops_a_run_with_the_cookies_file_and_the_video_opens_without_it() {
+        for ends_at_once in [false, true] {
+            let directory = okp_test_fixtures::unique_temp_dir("okp-private-cookie-file");
+            let exe = hangs_with_cookies(directory.path(), OPENS);
+            let cookie_file = directory.path().join("youtube-cookies.txt");
+            fs::write(
+                &cookie_file,
+                "# Netscape HTTP Cookie File\n\
+                 .youtube.com\tTRUE\t/\tTRUE\t4102444800\tSAPISID\tfixture\n",
+            )
+            .unwrap();
+            let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+            resolver.configure_access(false, false);
+            resolver.config.managed_executable = Some(exe.clone());
+            resolver.set_cookie_dir(directory.path().join("cookies"));
+            resolver.set_external_cookies(Some(ExternalCookies::File(cookie_file)));
+            resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+            resolver.resolve_guest_ephemeral = Some(Arc::new(|_, _, _| None));
+
+            resolver.start(exe, ACCOUNT_PAGE.to_owned(), Some(31.0), 7);
+            let pid = signed_run(directory.path());
+            resolver.set_private(true);
+            if ends_at_once {
+                resolver.set_private(false);
+            }
+            wait_until_gone(pid);
+            let done = wait_for(|| resolver.poll());
+            assert!(!done.signed_in);
+            assert_eq!((done.request_id, done.resume_from), (7, Some(31.0)));
+            assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Public"));
+            let calls = fs::read_to_string(directory.path().join("calls")).unwrap();
+            assert_eq!(calls, "signed\npublic\n");
+        }
+    }
+
+    #[test]
+    fn a_private_session_stops_the_connected_account_and_the_video_opens_without_it() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-account-run");
+        let mut resolver = connected_resolver(&directory.path().join("yt-dlp"));
+        let exe = hangs_with_cookies(directory.path(), OPENS);
+        resolver.resolve_guest_ephemeral = Some(Arc::new(|_, _, _| None));
+        let generation = ask_account(&mut resolver, &exe, 7);
+        answer_account(&mut resolver, generation);
+        let pid = signed_run(directory.path());
+        resolver.set_private(true);
+        wait_until_gone(pid);
+        let done = wait_for(|| resolver.poll());
+        assert!(!done.signed_in && done.outcome.is_ok());
+        assert_eq!((done.request_id, done.resume_from), (7, Some(31.0)));
+    }
+
+    #[test]
+    fn a_result_found_with_cookies_is_dropped_when_a_private_session_begins_before_it_is_used() {
+        for account in [false, true] {
+            for ends_at_once in [false, true] {
+                let directory = okp_test_fixtures::unique_temp_dir("okp-private-late-result");
+                let exe = directory.path().join("yt-dlp");
+                let mut resolver = connected_resolver(&exe);
+                resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+                resolver.resolve_guest_ephemeral = Some(Arc::new(|_, _, _| None));
+                // Only the first run without cookies is refused.
+                okp_test_fixtures::write_executable(
+                    &exe,
+                    r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *--cookies*) echo signed >> calls; title=Signed ;;
+  *)
+    echo public >> calls; title=Public
+    if [ -e refuse-once ]; then
+      rm refuse-once
+      echo 'ERROR: [youtube] fixture0001: Sign in to confirm your age.' >&2
+      exit 1
+    fi ;;
+esac
+printf '{"title":"%s","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4102444800"}' "$title"
+"#,
+                );
+                if account {
+                    let generation = ask_account(&mut resolver, &exe, 7);
+                    answer_account(&mut resolver, generation);
+                } else {
+                    fs::write(directory.path().join("refuse-once"), "").unwrap();
+                    resolver
+                        .access_action(&YoutubeAccessAction::Account { connected: false })
+                        .unwrap();
+                    let firefox = ExternalCookies::Browser("firefox".to_owned());
+                    resolver.set_external_cookies(Some(firefox));
+                    resolver.start(exe, ACCOUNT_PAGE.to_owned(), Some(31.0), 7);
+                }
+                wait_for(|| resolver.inbox.lock().unwrap().is_some().then_some(()));
+                resolver.set_private(true);
+                if ends_at_once {
+                    resolver.set_private(false);
+                }
+                let done = wait_for(|| resolver.poll());
+                assert!(!done.signed_in);
+                assert_eq!((done.request_id, done.resume_from), (7, Some(31.0)));
+                assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Public"));
+                let calls = fs::read_to_string(directory.path().join("calls")).unwrap();
+                assert_eq!(calls.matches("signed").count(), 1, "{calls}");
+                assert!(calls.ends_with("signed\npublic\n"), "{calls}");
+            }
+        }
+    }
+
+    /// A guest stream plays, and the extractor needed the viewer's cookies for its answer.
+    fn guest_before_a_signed_in_answer(directory: &Path) -> SessionUrlResolver {
+        let exe = directory.join("yt-dlp");
+        // Only the first run without cookies is refused.
+        okp_test_fixtures::write_executable(
+            &exe,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *--cookies*) echo signed >> calls; title=Signed ;;
+  *)
+    echo public >> calls; title=Public
+    if [ ! -e refused ]; then
+      : > refused
+      echo 'ERROR: [youtube] fixture0001: Sign in to confirm your age.' >&2
+      exit 1
+    fi ;;
+esac
+printf '{"title":"%s","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4102444800"}' "$title"
+"#,
+        );
+        let reply = r#"{"title":"Guest","duration":50,"url":"http://127.0.0.1:9/guest.mp4"}"#;
+        let guest = okp_core::url_resolver::parse_yt_dlp_json(reply, ACCOUNT_PAGE).unwrap();
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.configure_access(false, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.set_external_cookies(Some(ExternalCookies::Browser("firefox".to_owned())));
+        resolver.resolve_guest = Some(Arc::new(move |_, _, _| Some(guest.clone())));
+        resolver.resolve_guest_ephemeral = Some(Arc::new(|_, _, _| None));
+        resolver.start(exe, ACCOUNT_PAGE.to_owned(), Some(31.0), 7);
+        let first = wait_for(|| resolver.poll());
+        assert_eq!(first.outcome.unwrap().title.as_deref(), Some("Guest"));
+        wait_for(|| {
+            assert!(resolver.poll().is_none());
+            resolver.guest_fallback.is_some().then_some(())
+        });
+        assert!(resolver.guest_fallback.as_ref().unwrap().signed_in);
+        resolver
+    }
+
+    #[test]
+    fn a_signed_in_answer_behind_a_guest_stream_is_dropped_when_a_private_session_begins() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-fallback");
+        let mut resolver = guest_before_a_signed_in_answer(directory.path());
+        resolver.set_private(true);
+        resolver.set_private(false);
+        assert!(resolver.take_guest_metadata().is_none());
+        // The guest stream fails: the page is to be looked up again.
+        assert!(!resolver.fall_back_from_guest(ACCOUNT_PAGE));
+        assert!(resolver.poll().is_none());
+    }
+
+    #[test]
+    fn a_signed_in_answer_that_is_to_open_is_looked_up_again_in_a_private_session() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-ready");
+        let mut resolver = guest_before_a_signed_in_answer(directory.path());
+        assert!(resolver.fall_back_from_guest(ACCOUNT_PAGE));
+        resolver.set_private(true);
+        let done = wait_for(|| resolver.poll());
+        assert!(!done.signed_in);
+        assert_eq!((done.request_id, done.resume_from), (7, Some(31.0)));
+        assert_eq!(done.outcome.unwrap().title.as_deref(), Some("Public"));
+        let calls = fs::read_to_string(directory.path().join("calls")).unwrap();
+        assert_eq!(calls.matches("signed").count(), 1, "{calls}");
+        assert!(calls.ends_with("signed\npublic\n"), "{calls}");
+    }
+
+    #[test]
+    fn a_failure_after_a_short_private_session_says_that_the_sign_in_was_left_out() {
+        for account in [false, true] {
+            let directory = okp_test_fixtures::unique_temp_dir("okp-private-card");
+            let exe = directory.path().join("yt-dlp");
+            let mut resolver = connected_resolver(&exe);
+            hangs_with_cookies(directory.path(), REFUSES);
+            resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+            resolver.resolve_guest_ephemeral = Some(Arc::new(|_, _, _| None));
+            if account {
+                let generation = ask_account(&mut resolver, &exe, 7);
+                answer_account(&mut resolver, generation);
+            } else {
+                resolver.configure_access(false, false);
+                resolver.config.managed_executable = Some(exe.clone());
+                resolver.set_settings_recovery(true);
+                let firefox = ExternalCookies::Browser("firefox".to_owned());
+                resolver.set_external_cookies(Some(firefox));
+                resolver.start(exe, ACCOUNT_PAGE.to_owned(), Some(31.0), 7);
+            }
+            signed_run(directory.path());
+            resolver.set_private(true);
+            resolver.set_private(false);
+            let done = wait_for(|| resolver.poll());
+            let Err(UrlResolveError::BotWall { sign_in, .. }) = done.outcome else {
+                panic!("{:?}", done.outcome);
+            };
+            assert_eq!(sign_in, SignInOffer::LeftOut, "account: {account}");
+            assert_eq!(resolver.sign_in_left_out(), !account);
+        }
+    }
+
+    #[test]
+    fn a_web_view_sign_in_is_not_asked_for_after_a_private_session_during_the_lookup() {
+        let directory = okp_test_fixtures::unique_temp_dir("okp-private-web-view");
+        let exe = hangs_with_cookies(directory.path(), REFUSES);
+        let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+        resolver.configure_access(true, false);
+        resolver.config.managed_executable = Some(exe.clone());
+        resolver.set_cookie_dir(directory.path().join("cookies"));
+        resolver.resolve_guest = Some(Arc::new(|_, _, _| None));
+        resolver.start(exe, ACCOUNT_PAGE.to_owned(), None, 7);
+        resolver.set_private(true);
+        resolver.set_private(false);
+        let mut asked = Vec::new();
+        let done = wait_for(|| {
+            let done = resolver.poll();
+            for event in resolver.take_access_events() {
+                if let YoutubeAccessEvent::MintPoToken { video_id } = &event {
+                    let video_id = video_id.clone();
+                    let answer = YoutubeAccessAction::PoTokenUnavailable { video_id };
+                    resolver.access_action(&answer).unwrap();
+                }
+                asked.push(event);
+            }
+            done
+        });
+        assert!(matches!(done.outcome, Err(UrlResolveError::BotWall { .. })));
+        assert!(
+            !asked
+                .iter()
+                .any(|event| matches!(event, YoutubeAccessEvent::ExportCookies {})),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_private_session_stops_a_background_lookup_with_cookies() {
+        for queue in [false, true] {
+            let directory = okp_test_fixtures::unique_temp_dir("okp-private-prefetch");
+            let exe = hangs_with_cookies(directory.path(), REFUSES);
+            let mut resolver = SessionUrlResolver::new(Arc::new(|| {}), Vec::new());
+            resolver
+                .configure(
+                    UrlResolverMode::Executable,
+                    Some(exe.to_string_lossy().into_owned()),
+                    None,
+                )
+                .unwrap();
+            resolver.set_cookie_dir(directory.path().join("cookies"));
+            resolver.set_external_cookies(Some(ExternalCookies::Browser("firefox".to_owned())));
+            if queue {
+                resolver.prefetch_queue(Some(ACCOUNT_PAGE));
+            } else {
+                resolver.prefetch(Some(ACCOUNT_PAGE));
+            }
+            let pid = signed_run(directory.path());
+            resolver.set_private(true);
+            resolver.set_private(false);
+            wait_until_gone(pid);
+            assert!(resolver.prefetch.is_none() && resolver.queue_prefetch.is_none());
+        }
     }
 
     #[test]
@@ -6529,7 +6977,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             (1u64, "https://www.youtube.com/watch?v=aqz-KE-bpKQ"),
             (2u64, "https://www.youtube.com/watch?v=LXb3EKWsInQ"),
         ] {
-            resolver.start_with_account(exe.clone(), url.to_owned(), None, req_id, true);
+            resolver.start_with_account(exe.clone(), url.to_owned(), None, req_id, SignIn::Allowed);
             let evs = resolver.take_access_events();
             let gen_id = match evs.as_slice() {
                 [YoutubeAccessEvent::AccountCookies { generation }] => *generation,
@@ -6658,7 +7106,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             "https://www.youtube.com/watch?v=aqz-KE-bpKQ".to_owned(),
             None,
             10,
-            true,
+            SignIn::Allowed,
         );
         let evs = resolver.take_access_events();
         let [YoutubeAccessEvent::AccountCookies { generation }] = evs.as_slice() else {
@@ -6762,7 +7210,7 @@ printf '{{"fallback":true,"stdin_len":%s}}\n' "$IN_LEN""#,
             "https://www.youtube.com/watch?v=aqz-KE-bpKQ".to_owned(),
             None,
             11,
-            true,
+            SignIn::Allowed,
         );
         let evs = resolver.take_access_events();
         let [YoutubeAccessEvent::AccountCookies { generation }] = evs.as_slice() else {

@@ -65,6 +65,22 @@ public class UpNextRowsTests
     }
 
     [Fact]
+    public void An_entry_that_only_has_a_label_keeps_its_address_in_the_tooltip()
+    {
+        string? title = null;
+        var rows = new UpNextRows(_search, path => path == "https://v/1" ? title : null, _ => false,
+            path => path.StartsWith("https://") ? "A video" : null);
+        var list = List("https://v/1", "https://v/2", "/m/b.flac");
+        rows.Show(list);
+        Assert.Equal([("A video", "https://v/1"), ("A video", "https://v/2"), ("b", "/m/b.flac")], rows.Select(r => (r.Title, r.Hint)));
+        Assert.Equal("A video", rows.TitleOf("https://v/2"));
+
+        title = "Winter tide"; // it is known by now
+        rows.Show(list);
+        Assert.Equal(("Winter tide", "Winter tide"), (rows[0].Title, rows[0].Hint));
+    }
+
+    [Fact]
     public void An_entry_with_a_title_of_its_own_does_not_show_its_address()
     {
         _rows.Show(List("stream://1/file", "/m/b.flac"));

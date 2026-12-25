@@ -100,7 +100,7 @@ public sealed partial class PlayerView
         _playlist = play.ToPlaylist();
         _playlist.Repeat = _repeat;
         _playlist.Origin = QueueOrigin.Of(playlist.Label);
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         RebuildUpNext();
         Vm.Play();
         if (play.Notice is { } notice && windowClosed)
@@ -123,6 +123,7 @@ public sealed partial class PlayerView
     {
         _queueResume.OpenedSince(switches);
         _privateQueues.OpenedSince(switches, _queueResume.PrivateSwitches, _playlist);
+        _queueReturn.Settle(); // a song has parked the queue that waits, which stays as it was
     }
 
     private void ClosePlaylists()

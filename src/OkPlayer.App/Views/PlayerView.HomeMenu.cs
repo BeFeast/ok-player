@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -6,6 +7,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using OkPlayer.App.Controls;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
@@ -34,29 +36,27 @@ public sealed partial class PlayerView
             ShowHomeMenu(path, button, null);
     }
 
+    private readonly ReusedMenu _homeMenu = new(styled: true);
+
     private void ShowHomeMenu(string path, FrameworkElement target, Point? at)
     {
         if (Recents.FirstOrDefault(entry => entry.Path == path) is not { } card || _history.Get(path) is not { } record)
             return;
-        MenuFlyout menu = HistoryView.NewMenu();
+        var items = new List<MenuFlyoutItemBase>();
         HomeMenuAction? chosen = null;
         foreach (HomeMenuItem item in HomeMenu.For(path, record, App.Settings.Current.ResumePlayback,
                      MediaActive ? _currentPath : null, _lanes.Parked))
         {
             if (item.BeginsGroup)
-                menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(HistoryView.MenuItem(item.Text, (_, _) => chosen = item.Action));
+                items.Add(new MenuFlyoutSeparator());
+            items.Add(HistoryView.MenuItem(item.Text, (_, _) => chosen = item.Action));
         }
         // A menu that closes gives the focus back to the card. Only then may it move on, or it would be taken back.
-        menu.Closed += (_, _) =>
+        _homeMenu.Show(items, target, at, closed: () =>
         {
             if (chosen is { } action && !_viewUnloaded)
                 RunHomeMenu(action, card);
-        };
-        if (at is { } point)
-            menu.ShowAt(target, new FlyoutShowOptions { Position = point });
-        else
-            menu.ShowAt(target);
+        });
     }
 
     private void RunHomeMenu(HomeMenuAction action, RecentEntry card)

@@ -207,6 +207,7 @@ final class SessionProtocolTests: XCTestCase {
             "history/query-reply-welcome-shelf-karaoke.json",
             "history/query-reply-library-marks.json",
             "playlist-enums.json", "playlist-events.json", "playlist-query-reply.json", "playlist-query-reply-empty.json",
+            "playlist-query-reply-waiting.json",
         ]).union(TransportProtocolTests.covered.map { "transport/\($0)" })
             .union(StatusProtocolTests.covered.map { "status/\($0)" })
             .union(TrackProtocolTests.covered.map { "tracks/\($0)" })
@@ -394,6 +395,10 @@ final class SessionProtocolTests: XCTestCase {
                 ],
                 currentIndex: 1, repeat: .all, shuffle: true, scanning: false),
             "playlist-query-reply-empty.json": PlaylistState(),
+            "playlist-query-reply-waiting.json": PlaylistState(
+                items: [PlaylistEntry(source: MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=fixture0001"),
+                                      title: "Fixture YouTube")],
+                currentIndex: 0, waitingAt: 77),
         ]
         for (name, playlist) in replies {
             let reply = try GoldenFixtures.decode(QueryReply.self, name)

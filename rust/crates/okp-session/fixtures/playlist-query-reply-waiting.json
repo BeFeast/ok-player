@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "result": {
+    "playlist": {
+      "playlist": {
+        "items": [
+          {
+            "source": { "kind": "url", "location": "https://www.youtube.com/watch?v=fixture0001" },
+            "title": "Fixture YouTube"
+          }
+        ],
+        "current_index": 0,
+        "repeat": "off",
+        "shuffle": false,
+        "scanning": false,
+        "waiting_at": 77
+      }
+    }
+  }
+}

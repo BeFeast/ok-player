@@ -393,7 +393,9 @@ fn relaunch_captures_playing_time_without_leaking_pause_or_start_into_the_next_o
             snapshot.status == Status::Playing && snapshot.time_pos.is_some_and(|t| t > 77.1)
         }));
         let last = session.snapshot().time_pos.unwrap();
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         last
     };
     let session = Session::new(&config).unwrap();

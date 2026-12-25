@@ -146,12 +146,13 @@ public sealed partial class PlayerView : UserControl
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
-            (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
+            (text, path) => _folderDrop.Matches(text, path, UpNextTitle(path) ?? (IsYouTube(path) ? path : null)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
         _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
             () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
-        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
-            path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, UpNextTitle,
+            path => _history.Get(path) is { Finished: true } or { Position: > 60 }, // to the end, or a minute in
+            path => _history.VideoLabel(path));
         _posters = NewPosters();
         InitializeComponent();
         WirePosters();
@@ -435,6 +436,7 @@ public sealed partial class PlayerView : UserControl
         _navigation.Closed();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
+        PageFailed("The video could not be played. Retry goes on where you stopped.");
         ApplyMediaPresence();  // back to the idle welcome surface
     }
 
@@ -447,6 +449,7 @@ public sealed partial class PlayerView : UserControl
             return; // already resolved between the tick firing and now
         _navigation.Closed();
         _loading = false;
+        PageFailed("The video did not start in time. Retry goes on where you stopped.");
         ApplyMediaPresence();
         ShowToast("Couldn't play this file");
     }
@@ -1021,7 +1024,7 @@ public sealed partial class PlayerView : UserControl
     {
         switch (action)
         {
-            case ShortcutAction.PlayPause: Vm.TogglePlay(); break;
+            case ShortcutAction.PlayPause: PlayOrPause(); break;
             case ShortcutAction.SeekBack: Vm.SeekRelative(-App.Settings.Current.SkipStep); break;
             case ShortcutAction.SeekForward: Vm.SeekRelative(App.Settings.Current.SkipStep); break;
             case ShortcutAction.FrameForward: Vm.FrameStep(true); break;
@@ -1086,7 +1089,7 @@ public sealed partial class PlayerView : UserControl
 
     // ---- OSC clicks ----
 
-    private void OnPlayClick(object sender, RoutedEventArgs e) { Vm.TogglePlay(); RevealChrome(); }
+    private void OnPlayClick(object sender, RoutedEventArgs e) { PlayOrPause(); RevealChrome(); }
     private void OnCloseFileClick(object sender, RoutedEventArgs e) => CloseFile();
     private void OnPrevClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(-1); RevealChrome(); }
     private void OnNextClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(1); RevealChrome(); }
@@ -1404,17 +1407,20 @@ public sealed partial class PlayerView : UserControl
     /// media. Surfaced on the OSC overflow menu, the right-click menu, and the X key.</summary>
     private void CloseFile()
     {
-        bool waits = _queueReturn.Front is not null; // nothing is loaded, but its queue is there to be closed
+        // Nothing is loaded, but its queue is there to be closed. So is that of media that did not open or broke off.
+        bool waits = _queueReturn.Front is not null || (_currentPath is not null && !MediaActive);
         _queueReturn.Leave(parks: false);
         Choose(); // also when nothing is open yet: a playlist may still be on its way
         if (!Vm.HasMedia && !waits)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
+            _queueReturn.Settle();
             return;
         }
         Unload();
         if (waits)
             ApplyMediaPresence(); // nothing was loaded, so nothing else says that it is gone
+        _queueReturn.Settle();
     }
 
     /// <summary>The part of <see cref="CloseFile"/> after the viewer's choice. By itself it leaves a playlist that is
@@ -1451,6 +1457,7 @@ public sealed partial class PlayerView : UserControl
     {
         switch (command)
         {
+            case MediaControlCommand.Play when WaitsForPlay: RetryWaiting(); break;
             case MediaControlCommand.Play: Vm.Play(); break;
             case MediaControlCommand.Pause: Vm.Pause(); break;
             case MediaControlCommand.Stop: CloseFile(); break;
@@ -1665,6 +1672,8 @@ public sealed partial class PlayerView : UserControl
         ShowFileNotices(); // it may have been read only now, and be damaged
         ResumeFromLateHistory();
         LoadRecents();
+        if (_playlist is not null)
+            RebuildUpNext(); // it names videos by their title in History
         if (_currentPath is not null)
         {
             LoadBookmarks();
@@ -1687,7 +1696,7 @@ public sealed partial class PlayerView : UserControl
         _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
-        if (!_queueReturn.Unplayed(_lanes.Parked)) // nothing of that one was played
+        if (_history.Private) // what only waited is put away as it was, and comes back so
             _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
@@ -2683,6 +2692,10 @@ public sealed partial class PlayerView : UserControl
                 ShowToast("This YouTube link is not a video or a playlist");
             return;
         }
+        // From History, Home or Up Next: the video that waits comes with its queue, at its place.
+        if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
+            && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart))
+            return;
         if (!_keepPage)
             Choose();
         RememberYouTubeAddress(youTube, pathOrUrl);
@@ -2794,7 +2807,7 @@ public sealed partial class PlayerView : UserControl
     /// or just the file name for a local path.</summary>
     private string DisplayNameFor(string pathOrUrl)
     {
-        if (TitleOf(pathOrUrl) is { } title)
+        if ((TitleOf(pathOrUrl) ?? _history.VideoTitle(pathOrUrl)) is { } title)
             return title;
         if (pathOrUrl.Contains("://", StringComparison.Ordinal))
             return pathOrUrl;
@@ -2812,7 +2825,7 @@ public sealed partial class PlayerView : UserControl
 
     private void UpdatePlaylist(string pathOrUrl)
     {
-        if (_returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
+        if (!_openingPage && _returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
             SetPlaylistFor(pathOrUrl);
         RebuildUpNext();
     }
@@ -2831,7 +2844,7 @@ public sealed partial class PlayerView : UserControl
         // playlist doesn't wipe the playlist.
         if (_playlist?.SetCurrent(key) == true)
             return;
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         _privateQueues.Opened();
         if (isUrl)
         {
@@ -3037,12 +3050,13 @@ public sealed partial class PlayerView : UserControl
         }
 
         // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
+        _queueReturn.OpensAcross(switches);
         OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks);
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
         _playlist = new OkPlayer.Core.Playlist(valid, valid[0], sort: false) { Repeat = _repeat };
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
@@ -3052,6 +3066,7 @@ public sealed partial class PlayerView : UserControl
     private void FailPlaylistOpen(string message)
     {
         EndPlaylistFile();
+        _queueReturn.Settle();
         ShowToast(message);
     }
 

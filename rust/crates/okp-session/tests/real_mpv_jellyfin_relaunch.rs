@@ -167,7 +167,9 @@ fn a_jellyfin_row_resumes_paused_where_it_was_once_the_late_sign_in_arrives() {
             "{:?}",
             session.snapshot()
         );
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
     }
     drop(client);
 

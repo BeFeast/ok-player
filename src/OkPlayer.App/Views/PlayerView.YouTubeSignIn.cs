@@ -32,6 +32,7 @@ public sealed partial class PlayerView
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
         _navigation.Closed();
         _loading = false;
+        PageFailed(refusal.Message);
         ApplyMediaPresence();
         string refused = link.WatchUrl;
         // Open it again as it was given, so that the second in the link counts once more.

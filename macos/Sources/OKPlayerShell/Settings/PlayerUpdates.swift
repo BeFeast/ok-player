@@ -356,8 +356,8 @@ final class PlayerUpdates {
     private func run(_ action: String, extra: [String] = [],
                      finish: @escaping (Result<Data, Error>) -> Void) -> Result<Helper, Error> {
         let process = Process()
-        let output = Pipe()
-        let input = Pipe()
+        let output = Pipe.forProcess()
+        let input = Pipe.forProcess()
         process.executableURL = helper
         var args = [action, view.preferences.channel.rawValue, view.build, source, bundle.path]
         if let fixture {

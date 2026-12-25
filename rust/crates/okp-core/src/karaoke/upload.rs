@@ -94,7 +94,7 @@ fn encode(
     }
     // Use a local descriptor and a fixed demuxer. Keep the song tags used for
     // lyrics lookup, without artwork, chapters, comments or embedded lyrics.
-    let mut child = command
+    command
         .args([
             "-v",
             "error",
@@ -141,9 +141,8 @@ fn encode(
         .arg(&copy)
         .stdin(input)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| ENCODE_FAILED)?;
+        .stderr(Stdio::null());
+    let mut child = crate::process_spawn::spawn(&mut command).map_err(|_| ENCODE_FAILED)?;
     let started = Instant::now();
     loop {
         let error = match child.try_wait() {

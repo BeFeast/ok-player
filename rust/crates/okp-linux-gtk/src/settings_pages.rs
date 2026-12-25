@@ -545,7 +545,9 @@ pub(crate) fn settings_auto_advance_row(
         state,
         status_toast,
         |state, enabled| {
-            state.playlist.set_auto_advance(enabled);
+            crate::queue_resume::change_play_mode(state, |queue| {
+                queue.set_auto_advance(enabled);
+            });
             state.settings.set_auto_advance_enabled(enabled);
         },
         "Auto-advance",
@@ -564,7 +566,9 @@ pub(crate) fn settings_shuffle_row(
         state,
         status_toast,
         |state, enabled| {
-            state.playlist.set_shuffle(enabled);
+            crate::queue_resume::change_play_mode(state, |queue| {
+                queue.set_shuffle(enabled);
+            });
             state.settings.set_shuffle_enabled(enabled);
         },
         "Shuffle",
@@ -737,7 +741,9 @@ pub(crate) fn settings_repeat_row(
         let mode = {
             let mut state = repeat_state.borrow_mut();
             let mode = state.playlist.list().repeat().cycle();
-            state.playlist.set_repeat(mode);
+            crate::queue_resume::change_play_mode(&mut state, |queue| {
+                queue.set_repeat(mode);
+            });
             state.settings.set_repeat_mode(mode.settings_value());
             save_settings_or_toast(&mut state, &repeat_toast);
             mode

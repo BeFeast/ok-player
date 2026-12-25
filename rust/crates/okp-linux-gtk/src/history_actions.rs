@@ -265,11 +265,12 @@ pub(crate) fn moved_to_trash_notice(history_removed: bool) -> &'static str {
     }
 }
 
-fn reconcile_player_after_trash(
+pub(crate) fn reconcile_player_after_trash(
     state: &Rc<RefCell<PlayerState>>,
     source: &PlaylistItem,
     unload_current: bool,
 ) {
+    crate::queue_resume::drop_from_put_away(&mut state.borrow_mut(), source);
     if unload_current {
         let stop_result = {
             let state = state.borrow();

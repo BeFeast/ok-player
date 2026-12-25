@@ -97,6 +97,7 @@ public sealed partial class PlayerView
             return;
         _jellyfinQueue.Remember(music); // before the queue shows them
         string first = music.First.Stream;
+        _queueReturn.OpensAcross(_jellyfinSwitches);
         OpenMedia(first, lane: MediaLane.Music);
         if (_currentPath != first)
             return; // it did not open, and the viewer has been told
@@ -104,7 +105,7 @@ public sealed partial class PlayerView
         _shuffle = false; // an album has an order
         _playlist = music.ToPlaylist();
         _playlist.Repeat = _repeat;
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(_jellyfinSwitches);
         RebuildUpNext();
         Vm.Play();
@@ -177,6 +178,7 @@ public sealed partial class PlayerView
         _queueResume.HistoryCleared();
         _lanes.Withhold();
         string[] films = _queueReturn.HistoryCleared(_lanes.Parked);
+        ForgetPageStart();
         _ = Jellyfin.ClearViewingAsync(films).ContinueWith(
             task => Log.Warn($"jellyfin: the places were not deleted ({task.Exception!.InnerException!.GetType().Name})"),
             TaskContinuationOptions.OnlyOnFaulted);
