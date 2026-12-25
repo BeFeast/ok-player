@@ -134,7 +134,8 @@ pub(crate) fn start_lane(
         queue.new_queue_opened(state.private_session);
         std::mem::replace(&mut state.playlist, queue)
     };
-    let loaded = open_current(state, start);
+    let private = state.borrow().private_session;
+    let loaded = open_current(state, start, private);
     let mut state_mut = state.borrow_mut();
     if loaded {
         video_or_album_starts(&mut state_mut, lane, outgoing);
@@ -254,10 +255,11 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         return false;
     };
     let (lane, position, paused) = (incoming.lane, incoming.position, incoming.paused);
+    let (arrived, private) = (incoming.arrived, incoming.private);
     let title = incoming.title;
     let kept_out = crate::queue_resume::kept_out_video(&state.borrow(), &incoming.queue);
     state.borrow_mut().playlist = incoming.queue;
-    let opened = open_current(state, position);
+    let opened = open_current(state, position, private);
     if let Some(video) = kept_out {
         state.borrow_mut().history.suppress_source(&video);
     }
@@ -272,6 +274,8 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         lane,
         queue: std::mem::take(&mut state.playlist),
         position,
+        arrived,
+        private,
         paused,
         title,
     };
@@ -398,7 +402,8 @@ pub(crate) fn music_queue(state: &PlayerState) -> (Vec<PlaylistItem>, Option<usi
     (items, current)
 }
 
-fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
+/// Open the current row `start` seconds in. `private`: that place is from a private session.
+fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64, private: bool) -> bool {
     let current = state.borrow().playlist.list().current().cloned();
     if let Some(row) = current.filter(waits_for_account) {
         if let Some(mpv) = state.borrow().mpv.as_ref() {
@@ -414,7 +419,8 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
             let _ = mpv.stop();
         }
         crate::playlist_ops::retire_loaded_media(state);
-        crate::queue_resume::wait_for_play(state, row, start);
+        crate::queue_resume::wait_for_play(state, row.clone(), start);
+        state.borrow_mut().queue_resume.keep_mark(&row, private);
         return true;
     }
     let open = {
@@ -460,7 +466,8 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
     {
         state.queue_resume.restoring(row, start.max(0.0));
     } else if let Some(row) = video.filter(|_| loaded) {
-        state.queue_resume.opens(row, start.max(0.0));
+        state.queue_resume.opens(row.clone(), start.max(0.0));
+        state.queue_resume.keep_mark(&row, private);
     }
     loaded
 }
@@ -490,6 +497,8 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     .filter(|position| position.is_finite())
     .unwrap_or(0.0)
     .max(0.0);
+    let private =
+        current_history_source(state).is_some_and(|row| state.queue_resume.is_private_place(&row));
     if set_aside {
         state.queue_resume.set_aside();
     }
@@ -501,6 +510,8 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
         lane,
         queue,
         position,
+        arrived: !not_there,
+        private,
         paused,
         title,
     })
@@ -616,6 +627,8 @@ mod tests {
                 lane: MediaLane::Music,
                 queue: SessionPlaylist::from(Playlist::from_items(mixed, Some(&remote), false)),
                 position: 50.0,
+                arrived: true,
+                private: false,
                 paused: false,
                 title: "Remote".into(),
             }),
@@ -642,6 +655,8 @@ mod tests {
                 false,
             )),
             position: 0.0,
+            arrived: true,
+            private: false,
             paused: true,
             title: "Album".into(),
         };

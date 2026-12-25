@@ -44,6 +44,10 @@ pub struct ParkedLane<Q> {
     pub queue: Q,
     /// Seconds into the current item.
     pub position: f64,
+    /// It had loaded and come to `position`. Otherwise that is where it was to go.
+    pub arrived: bool,
+    /// `position` was set or reached in a private session: see [`crate::queue_handoff`].
+    pub private: bool,
     pub paused: bool,
     pub title: String,
 }
@@ -172,6 +176,8 @@ mod tests {
             lane,
             queue: queue.to_owned(),
             position,
+            arrived: true,
+            private: false,
             paused: false,
             title: queue.to_owned(),
         }
