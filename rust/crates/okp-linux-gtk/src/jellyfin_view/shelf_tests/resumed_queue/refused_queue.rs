@@ -358,7 +358,7 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
             };
             {
                 let mut state = state.borrow_mut();
-                let title = okp_core::history::HistoryTitleUpdate::Preserve;
+                let title = okp_core::nfo_metadata::HistoryTitleUpdate::Preserve;
                 match what {
                     "removed" => {
                         let history = &mut state.history;
