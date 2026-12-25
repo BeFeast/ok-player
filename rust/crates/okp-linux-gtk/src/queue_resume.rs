@@ -739,11 +739,10 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
 }
 
 /// The queue that was put away waits in front again, where nothing is open.
-fn show_in_front(state: &mut PlayerState, mut away: PutAway) -> bool {
+fn show_in_front(state: &mut PlayerState, away: PutAway) -> bool {
     let Some(row) = away.row().cloned() else {
         return false;
     };
-    away.takes_modes(state);
     let PutAway(before) = away;
     let position = before.position;
     state.playlist.stop_reading();
@@ -778,17 +777,6 @@ impl PutAway {
 
     fn begins_at_its_start(&mut self) {
         self.0.position = 0.0;
-    }
-
-    /// The play modes stay as the viewer has them now. A song has its own.
-    fn takes_modes(&mut self, state: &PlayerState) {
-        if state.lanes.active() != self.0.lane {
-            return;
-        }
-        let now = state.playlist.list();
-        self.0.queue.set_repeat(now.repeat());
-        self.0.queue.set_shuffle(now.shuffle());
-        self.0.queue.set_auto_advance(now.auto_advance());
     }
 }
 
@@ -1095,9 +1083,8 @@ pub(crate) fn save_queue_for_next_start(
     let state = &mut *state;
     follow_place(state);
     settle_put_away(state);
-    if let Some(mut away) = state.put_away.take() {
+    if let Some(away) = state.put_away.take() {
         // The private session is on, or something of it is still open. This queue is from before.
-        away.takes_modes(state);
         if let Some(row) = away.row() {
             state
                 .queue_resume
@@ -1179,6 +1166,18 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
         && away.row().is_some_and(|row| same_video(row, source))
     {
         away.begins_at_its_start();
+    }
+}
+
+/// The viewer chose a play mode, which counts for the queue that is put away too. A song has its
+/// own modes.
+pub(crate) fn change_play_mode(state: &mut PlayerState, change: impl Fn(&mut SessionPlaylist)) {
+    change(&mut state.playlist);
+    let active = state.lanes.active();
+    if let Some(PutAway(away)) = &mut state.put_away
+        && away.lane == active
+    {
+        change(&mut away.queue);
     }
 }
 

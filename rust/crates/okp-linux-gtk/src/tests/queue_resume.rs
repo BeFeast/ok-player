@@ -2019,34 +2019,64 @@ fn a_quit_in_a_private_session_keeps_what_was_queued_before_it() {
 }
 
 #[test]
-fn play_modes_chosen_in_a_private_session_stay() {
-    for closed in [true, false] {
+fn play_modes_chosen_in_a_private_session_stay_and_a_film_opened_in_it_changes_none() {
+    let modes = |run: &Run| {
+        let state = run.state.borrow();
+        let list = state.playlist.list();
+        (list.auto_advance(), list.repeat(), list.shuffle())
+    };
+    let choose = |run: &Run| {
+        let mut state = run.state.borrow_mut();
+        crate::queue_resume::change_play_mode(&mut state, |queue| {
+            queue.set_auto_advance(false);
+            queue.set_repeat(RepeatMode::All);
+            queue.set_shuffle(true);
+        });
+    };
+    let chosen = (false, RepeatMode::All, true);
+    for (before, then) in [
+        (false, "close"),
+        (false, "song"),
+        (false, "quit"),
+        (true, "close"),
+        (true, "quit"),
+    ] {
         let folder = Folder::new();
         let run = folder.waiting();
-        assert!(run.state.borrow().playlist.list().auto_advance());
+        assert_ne!(modes(&run), chosen);
+        if before {
+            choose(&run);
+        }
         run.private(true);
-        assert!(play_list(&run.state, vec![folder.item(4)]));
+        // As a film of the library opens: its queue is a new one with modes of its own.
+        let film = vec![folder.item(4)];
+        assert!(crate::music_lane::start_lane(
+            &run.state,
+            MediaLane::Video,
+            film,
+            0,
+            0.0
+        ));
         run.until_loaded();
-        {
-            let mut state = run.state.borrow_mut();
-            state.playlist.set_auto_advance(false);
-            state.playlist.set_repeat(RepeatMode::All);
+        if !before {
+            choose(&run);
         }
         run.private(false);
-        let modes = |run: &Run| {
-            let state = run.state.borrow();
-            let list = state.playlist.list();
-            (list.auto_advance(), list.repeat())
-        };
-        if closed {
+        if then == "song" {
+            run.play_a_song(&folder);
+            run.poll();
+            let _ = crate::music_lane::swap_lanes(&run.state);
+        } else if then == "close" {
             clear_loaded_media_state(&run.state);
+        }
+        if then != "quit" {
             run.until_the_video_waits();
-            assert_eq!(modes(&run), (false, RepeatMode::All));
+            assert_eq!(modes(&run), chosen, "{before} {then}");
         }
         run.stop();
         let run = folder.start();
         run.until_a_video_waits();
-        assert_eq!(modes(&run), (false, RepeatMode::All));
+        assert_eq!(modes(&run), chosen, "{before} {then}");
     }
 }
 
