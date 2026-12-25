@@ -5,9 +5,11 @@
 //! is in front when the window closes. Of the two lanes only the one in front is kept.
 //!
 //! A queue that stopped in a Jellyfin title is shown at once, with a card that says what it
-//! waits for. The library page asks the server when it is signed in (`resumed_queue`).
+//! waits for. The library page asks the server when it is signed in (`resumed_queue`). One that
+//! stopped in a YouTube video waits for Play (#1313): a start asks YouTube for nothing.
 
 use super::*;
+use okp_core::queue_handoff::same_row;
 use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
 
 /// The process started; `explicit` when its command line named anything at all.
@@ -64,21 +66,37 @@ pub(crate) struct Chosen {
 
 /// The restored item moves on, so Retry after a broken source does not go back to its start.
 fn follow_place(state: &mut PlayerState) {
-    if state.media_load_state != network_media::MediaLoadState::Playing {
+    // Until the seek to its place is asked for, the engine is at the start.
+    if state.media_load_state != network_media::MediaLoadState::Playing
+        || state.pending_resume.is_some()
+    {
         return;
     }
     let Some(row) = current_history_source(state) else {
         return;
     };
+    if plays_live_page(state) {
+        return; // its place means nothing later
+    }
     let time = |mpv: &Mpv| mpv.observed_playback_state().time_pos;
     let Some(position) = state.mpv.as_ref().and_then(time).filter(|at| *at > 0.0) else {
         return;
     };
     if state.queue_resume.place_of(&row).is_some() {
+        // Paused after a private session, it does not play on.
+        let paused = |mpv: &Mpv| mpv.observed_playback_state().paused;
+        if !state.private_session
+            && state.queue_resume.is_private_place(&row)
+            && state.mpv.as_ref().is_some_and(paused)
+        {
+            return;
+        }
         state.queue_resume.plays(&row, position);
     } else if has_opened(state) {
         // A later title of the queue.
         state.queue_resume.restoring(row, position);
+    } else if is_video(&row) {
+        state.queue_resume.opens(row, position);
     }
 }
 
@@ -86,6 +104,7 @@ fn follow_place(state: &mut PlayerState) {
 /// meanwhile. Returns whether its current item is loading.
 pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
     follow_place(&mut state.borrow_mut());
+    note_page_plays(&mut state.borrow_mut());
     let queue = {
         let mut state = state.borrow_mut();
         if state.mpv.is_none() {
@@ -111,6 +130,13 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
         }
         return false;
     }
+    if queue.current_is_youtube() {
+        if let Some(row) = show_queue(state, queue, jellyfin_rows) {
+            wait_for_play(state, row, position);
+        }
+        ask_library(state);
+        return false;
+    }
     let Some(current) = queue.current_source(&jellyfin_rows) else {
         return false;
     };
@@ -118,11 +144,279 @@ pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {
         return false;
     }
     show_queue(state, queue, jellyfin_rows);
+    ask_library(state);
+    true
+}
+
+/// Jellyfin titles further on in the queue may open by now.
+fn ask_library(state: &Rc<RefCell<PlayerState>>) {
     let library = state.borrow().library.upgrade();
     if let Some(library) = library {
         library.resume_queue(None);
     }
+}
+
+/// `row`, a YouTube page, is in front and opens when the viewer presses Play.
+pub(crate) fn wait_for_play(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, position: f64) {
+    show_waiting_page(&mut state.borrow_mut(), row, position);
+}
+
+fn show_waiting_page(state: &mut PlayerState, row: PlaylistItem, position: f64) {
+    let PlaylistItem::Url(url) = &row else {
+        return;
+    };
+    let view = state.playlist.queue_view(None);
+    let title = view
+        .current_index
+        .and_then(|index| view.rows.get(index))
+        .map(|row| row.title.clone());
+    let title = title.unwrap_or_else(|| "Your video".to_owned());
+    let message = if position >= 1.0 {
+        format!(
+            "{title}\nPlay goes on at {}.",
+            okp_core::time_code::format_clock(position)
+        )
+    } else {
+        title
+    };
+    state.current_file = None;
+    state.current_url = Some(url.clone());
+    state.media_load_state = network_media::MediaLoadState::Failed;
+    state.retry_load_source = Some(network_media::LoadFailureSource::url(url.clone()));
+    state.last_load_diagnostic = Some(okp_core::playback_failure::PlaybackFailureDiagnostic {
+        title: PAGE_WAITS.to_owned(),
+        message: message.clone(),
+        ..okp_core::playback_failure::PlaybackFailureDiagnostic::application(message)
+    });
+    state.queue_resume.wait(row, position);
+}
+
+const PAGE_WAITS: &str = "You stopped in a YouTube video";
+
+/// The page in front came back from the last start and has not played, also when it failed.
+pub(crate) fn page_in_front(state: &PlayerState) -> bool {
+    state.media_load_state == network_media::MediaLoadState::Failed
+        && current_history_source(state).is_some_and(|row| state.queue_resume.waits_for_play(&row))
+}
+
+/// It came back and has not played, whether it waits, opens or failed.
+fn page_pending(state: &PlayerState) -> bool {
+    state.media_load_state != network_media::MediaLoadState::Playing
+        && current_history_source(state).is_some_and(|row| state.queue_resume.waits_for_play(&row))
+}
+
+/// Play was pressed, and YouTube has not answered yet.
+pub(crate) fn page_opening(state: &PlayerState) -> bool {
+    state.media_load_state == network_media::MediaLoadState::Loading && page_pending(state)
+}
+
+/// It has not been tried yet: the card offers Play and tells of no failure.
+pub(crate) fn page_waits(state: &PlayerState) -> bool {
+    page_in_front(state)
+        && state
+            .last_load_diagnostic
+            .as_ref()
+            .is_some_and(|card| card.title == PAGE_WAITS)
+}
+
+/// Play, Retry or its row: open the page in front at its place, with its queue. Returns false
+/// when none waits there.
+pub(crate) fn play_page(state: &Rc<RefCell<PlayerState>>, from: Option<f64>) -> bool {
+    open_page_in_front(state, from, true)
+}
+
+fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chosen: bool) -> bool {
+    let (row, place) = {
+        let state = state.borrow();
+        let row = current_history_source(&state).filter(|_| page_in_front(&state));
+        let Some(row) = row.and_then(|row| current_row(&state, &row)) else {
+            return false;
+        };
+        let place = if chosen && !state.private_session && state.queue_resume.is_private_place(&row)
+        {
+            Some(place_in_history(&state, &row))
+        } else {
+            state.queue_resume.place_of(&row)
+        };
+        (row, from.or(place).unwrap_or(0.0))
+    };
+    open_page(state, row, place, chosen);
     true
+}
+
+/// The current row of the queue, when it is `source`.
+fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<PlaylistItem> {
+    let row = state.playlist.list().current()?;
+    same_row(row, source).then(|| row.clone())
+}
+
+/// Open the page `row`, the current one of the queue, and play it from `place`. `chosen`: the
+/// viewer asked for it. Otherwise its saved copy failed, and it goes on from the network.
+fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, chosen: bool) {
+    {
+        let mut state = state.borrow_mut();
+        state.next_launch_directives = Some(LaunchDirectives {
+            resume_seconds: Some(place),
+            ..LaunchDirectives::default()
+        });
+        state.lane_opening = true;
+        state.queue_resume.page_opens(true);
+        // Play of the one that waits. Any other opens as media does: see `play_chosen_media`.
+        let waits = state.queue_resume.waits_for_play(&row);
+        let mpv = state.mpv.as_ref().filter(|_| waits);
+        if let Some(Err(error)) = mpv.map(|mpv| mpv.set_paused(false)) {
+            eprintln!("Could not end the pause: {error}");
+        }
+    }
+    // As from Continue Watching: a saved copy plays without the network.
+    let copy = match &row {
+        PlaylistItem::Url(url) if chosen => {
+            let page = okp_core::url_start::split_start_time(url);
+            crate::playlist_ops::load_saved_copy(state, &page, true)
+        }
+        _ => false,
+    };
+    if copy {
+        note_window_open(state);
+    }
+    let loads = copy || load_playlist_item(state, row.clone(), chosen);
+    // It is saved while it plays, as any page the viewer opens.
+    if loads
+        && !copy
+        && let PlaylistItem::Url(url) = &row
+    {
+        arm_replay_cache_candidate(state, okp_core::url_start::url_identity(url));
+    }
+    let waited = state.borrow().queue_resume.waits_for_play(&row);
+    if loads && !waited {
+        play_chosen_media(state);
+    }
+    let mut state = state.borrow_mut();
+    state.next_launch_directives = None;
+    state.lane_opening = false;
+    state.queue_resume.page_opens(false);
+    // Also when it fails now or later: Retry opens it there.
+    state.queue_resume.restoring(row, place);
+    if place <= 0.0 {
+        state.pending_resume = None; // it begins there, and a live broadcast stays live
+    }
+    drop(state);
+    if !loads {
+        eprintln!("The video of the last start did not open");
+    }
+}
+
+/// The viewer opened `url` from History, Home or a link. When it is the page that waits, in
+/// front or under a song, its queue comes back with it.
+pub(crate) fn plays_waiting_page(
+    state: &Rc<RefCell<PlayerState>>,
+    url: &str,
+    from: Option<f64>,
+) -> bool {
+    let is_asked = |row: PlaylistItem| {
+        let alone = okp_core::playlist::Playlist::from_items(vec![row], None, false);
+        let asked = PlaylistItem::Url(url.to_owned());
+        okp_core::queue_resume::contains_source(&alone, &asked)
+    };
+    let (in_front, parked) = {
+        let state = state.borrow();
+        let front = current_history_source(&state).filter(|_| page_pending(&state));
+        let parked = state.lanes.parked();
+        let parked = parked.and_then(|parked| parked.queue.list().current().cloned());
+        let parked = parked.filter(|row| state.queue_resume.waits_for_play(row));
+        (front.is_some_and(is_asked), parked.is_some_and(is_asked))
+    };
+    if !in_front && !parked {
+        return false;
+    }
+    // The second a link names comes with the launch.
+    let named = {
+        let state = state.borrow();
+        let directives = state.next_launch_directives.as_ref();
+        directives.and_then(|directives| directives.resume_seconds)
+    };
+    let from = named.or(from);
+    if !in_front {
+        let returned = crate::music_lane::swap_lanes(state);
+        if !matches!(returned, crate::music_lane::LaneReturn::Swapped) {
+            return false;
+        }
+    }
+    if page_opening(&state.borrow()) {
+        if let Some(from) = from {
+            seek_current_media_to(state, from);
+        }
+        let mut player = state.borrow_mut();
+        if let Some(row) = current_history_source(&player)
+            && let Some(from) = from
+        {
+            player.queue_resume.opens(row, from);
+        }
+        // What the launch asked for is for this video, not for the next one.
+        let directives = player.next_launch_directives.take().unwrap_or_default();
+        if directives.has_tracks() {
+            player.pending_launch_tracks = Some(PendingLaunchTracks {
+                source_generation: player.source_generation,
+                subtitle: directives.subtitle,
+                audio: directives.audio,
+            });
+        }
+        drop(player);
+        play_chosen_media(state);
+    } else if !play_page(state, from) {
+        return false;
+    }
+    bring_player_forward_at_next_poll(state);
+    true
+}
+
+/// Once the page plays, its queue is one like any other.
+fn note_page_plays(state: &mut PlayerState) {
+    let plays = state.media_load_state == network_media::MediaLoadState::Playing
+        && current_history_source(state).is_some_and(|row| state.queue_resume.waits_for_play(&row));
+    if plays {
+        state.queue_resume.page_plays();
+    }
+}
+
+/// Whether the card in front tells that the video `row` did not open.
+pub(crate) fn video_failed(state: &PlayerState, row: &PlaylistItem) -> bool {
+    state.media_load_state == network_media::MediaLoadState::Failed
+        && is_video(row)
+        && current_history_source(state).is_some_and(|front| same_row(&front, row))
+}
+
+/// The video in front has not loaded, and its place left History: it starts at its beginning.
+fn forget_place_to_open_at(state: &mut PlayerState) {
+    if state.media_load_state == network_media::MediaLoadState::Playing {
+        return;
+    }
+    if let Some(row) = current_history_source(state).filter(is_video)
+        && !page_pending(state)
+    {
+        state.queue_resume.opens(row, 0.0);
+        state.pending_resume = None;
+    }
+}
+
+fn is_page(url: &str) -> bool {
+    okp_core::youtube_open::is_youtube_url(url)
+}
+
+/// One YouTube video. A page of a playlist gives way to the videos on it.
+pub(crate) fn is_video(row: &PlaylistItem) -> bool {
+    matches!(row, PlaylistItem::Url(url) if is_page(url) && okp_core::url_resolver::youtube_playlist::PlaylistPage::parse(url).is_none())
+}
+
+/// A live broadcast of YouTube plays: the engine knows no length.
+pub(crate) fn plays_live_page(state: &PlayerState) -> bool {
+    let length = |mpv: &Mpv| mpv.observed_playback_state().duration;
+    state.media_load_state == network_media::MediaLoadState::Playing
+        && state.current_url.as_deref().is_some_and(is_page)
+        && state
+            .mpv
+            .as_ref()
+            .is_some_and(|mpv| length(mpv).is_none_or(|length| length <= 0.0))
 }
 
 /// Fill Up Next. Returns the current row.
@@ -246,6 +540,9 @@ pub(crate) fn title_waits(state: &PlayerState) -> bool {
     let Some(url) = &state.current_url else {
         return false;
     };
+    if page_pending(state) {
+        return true;
+    }
     state.media_load_state == network_media::MediaLoadState::Failed
         && okp_core::jellyfin::is_direct_play(url)
         && state
@@ -374,19 +671,91 @@ pub(crate) fn opens_later(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
 /// Retry for a restored title that did not load. An ordinary open would replace the queue and
 /// start it from the beginning.
 pub(crate) fn retry(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
-    let row = PlaylistItem::Url(url.to_owned());
-    let place = {
+    open_again(state, url, true)
+}
+
+/// The saved copy of `url` failed. A restored video goes on from the network with its queue.
+/// The viewer chose nothing, so a video removed from History stays removed.
+pub(crate) fn goes_on_without_copy(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
+    open_again(state, url, false)
+}
+
+fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool {
+    if open_page_in_front(state, None, chosen) {
+        return true;
+    }
+    if okp_core::jellyfin::is_resume_placeholder(url) {
+        return false;
+    }
+    let found = {
         let state = state.borrow();
-        state
-            .queue_resume
-            .place_of(&row)
-            .filter(|_| state.playlist.list().current() == Some(&row))
+        let row = current_row(&state, &PlaylistItem::Url(url.to_owned()));
+        row.and_then(|row| state.queue_resume.place_of(&row).map(|place| (row, place)))
     };
-    let Some(place) = place.filter(|_| !okp_core::jellyfin::is_resume_placeholder(url)) else {
+    let Some((row, mut place)) = found else {
         return false;
     };
+    let mut private = state.borrow().queue_resume.is_private_place(&row);
+    if is_video(&row) {
+        let mut state = state.borrow_mut();
+        let state = &mut *state;
+        if chosen && !state.private_session {
+            // It is the viewer's own open now. A longer queue may hold more of the private
+            // session.
+            if state.playlist.list().len() == 1 {
+                state.playlist.new_queue_opened(false);
+            }
+            if std::mem::take(&mut private) {
+                place = place_in_history(state, &row);
+            }
+        }
+    }
+    // It has played and broke off. Its place reaches the engine only once the stream is found.
+    if is_page(url) {
+        open_page(state, row.clone(), place, chosen);
+        state.borrow_mut().queue_resume.keep_mark(&row, private);
+        return true;
+    }
     load_restored(state, &row, place);
     true
+}
+
+/// Where a public open of `row` starts: what History has, or the beginning.
+fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
+    let resumes = state.settings.resume_enabled();
+    let history = &state.history;
+    let place = history.restore_for_open(&history_source(row), false, resumes);
+    place.resume_from.unwrap_or(0.0)
+}
+
+/// The source History knows a row by.
+fn history_source(row: &PlaylistItem) -> PlaylistItem {
+    match row {
+        PlaylistItem::Url(url) => PlaylistItem::Url(okp_core::url_start::url_identity(url)),
+        PlaylistItem::Local(_) => row.clone(),
+    }
+}
+
+/// The video under a song, or the one that is about to come back from there, when History is not
+/// told of it. Its return is no new open of the viewer's.
+pub(crate) fn kept_out_video(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
+    let row = queue.list().current().filter(|row| is_video(row))?;
+    Some(history_source(row)).filter(|source| state.history.is_source_suppressed(source))
+}
+
+/// What was removed from History, or all of it, held the video under a song: it stays out until
+/// the viewer opens it anew, and starts at its beginning unless it had come to its place.
+fn forget_parked_video(state: &mut PlayerState) {
+    let Some(parked) = state.lanes.parked_mut() else {
+        return;
+    };
+    let Some(row) = parked.queue.list().current().filter(|row| is_video(row)) else {
+        return;
+    };
+    state.history.suppress_source(&history_source(row));
+    if !parked.arrived {
+        parked.position = 0.0;
+    }
 }
 
 /// The client gave `streams` for the rows it was `asked` for. The title that waited loads
@@ -462,6 +831,7 @@ pub(crate) fn save_queue_for_next_start(
 ) -> Option<std::thread::JoinHandle<()>> {
     let mut state = state.borrow_mut();
     let state = &mut *state;
+    follow_place(state);
     // A song may play over a film that could not open yet. The film is the one that has not
     // had its turn, so it comes back.
     let waits = parked_title_waits(state);
@@ -485,9 +855,19 @@ pub(crate) fn save_queue_for_next_start(
         .then(|| current_history_source(state))
         .flatten();
     // While a file loads, the engine can still show the time of the one before.
-    let position = loaded
-        .then(|| state.mpv.as_ref()?.observed_playback_state().time_pos)
-        .flatten();
+    let playback = state.mpv.as_ref().filter(|_| loaded);
+    let playback = playback.map(Mpv::observed_playback_state);
+    let position = playback.and_then(|playback| playback.time_pos);
+    let position = if source.as_ref().is_some_and(is_video) {
+        // Until the seek to its place is asked for, the engine is at the start.
+        match state.pending_resume {
+            _ if plays_live_page(state) => Some(0.0),
+            Some(pending) => Some(pending.target.seconds),
+            None => position,
+        }
+    } else {
+        position
+    };
     let front = FrontQueue {
         playlist: state.playlist.for_next_start(),
         lane: state.lanes.active(),
@@ -504,16 +884,47 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     forget_queues(state, |queue| {
         queue.is_reading() || okp_core::queue_resume::contains_source(queue.list(), source)
     });
+    if current_history_source(state).is_some_and(|front| same_video(&front, source)) {
+        forget_place_to_open_at(state);
+        forget_waiting_front(state);
+    }
+    let parked = state.lanes.parked();
+    let parked = parked.and_then(|parked| parked.queue.list().current());
+    if parked.is_some_and(|row| is_video(row) && same_video(row, source)) {
+        forget_parked_video(state);
+        forget_waiting_parked(state);
+    }
 }
 
 /// The history was cleared. A title that only waits starts at its beginning: its place was part
 /// of the history. One that is loaded stays where it is on screen.
 pub(crate) fn forget_places(state: &mut PlayerState) {
+    forget_place_to_open_at(state);
+    forget_waiting_front(state);
+    forget_parked_video(state);
+    forget_waiting_parked(state);
+}
+
+/// The same video, whichever address it was opened by.
+fn same_video(row: &PlaylistItem, source: &PlaylistItem) -> bool {
+    let alone = okp_core::playlist::Playlist::from_items(vec![row.clone()], None, false);
+    same_row(row, source) || okp_core::queue_resume::contains_source(&alone, source)
+}
+
+fn forget_waiting_front(state: &mut PlayerState) {
     if title_waits(state)
         && let Some(row) = current_history_source(state)
     {
-        state.queue_resume.restoring(row, 0.0);
+        if page_waits(state) {
+            show_waiting_page(state, row, 0.0); // the card names the place
+        } else {
+            state.queue_resume.restoring(row, 0.0);
+            state.pending_resume = None; // it may be on its way there already
+        }
     }
+}
+
+fn forget_waiting_parked(state: &mut PlayerState) {
     if parked_title_waits(state)
         && let Some(parked) = state.lanes.parked_mut()
     {

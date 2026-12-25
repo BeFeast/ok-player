@@ -1359,7 +1359,7 @@ impl Engine for MpvEngine {
             }
             Command::RestoreQueue {}
             | Command::DiscardQueueResume {}
-            | Command::CloseForQuit {}
+            | Command::CloseForQuit { .. }
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }

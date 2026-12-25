@@ -339,7 +339,9 @@ fn mixed_48_row_network_queue_restores_row_27_at_01_17_with_both_play_next_inser
     assert_eq!(playlist(&session).items.len(), 50);
 
     assert!(matches!(
-        session.dispatch(&Command::CloseForQuit {}),
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false
+        }),
         DispatchResult::Accepted { .. }
     ));
     drop(session);
@@ -474,7 +476,9 @@ fn profile_change_between_quit_and_relaunch_does_not_reuse_old_jellyfin_authoriz
     ));
     report_loaded(&session, &engine);
     assert!(matches!(
-        session.dispatch(&Command::CloseForQuit {}),
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false
+        }),
         DispatchResult::Accepted { .. }
     ));
     drop(session);
@@ -549,7 +553,9 @@ fn unavailable_jellyfin_current_row_never_starts_replacement_while_other_unavail
             DispatchResult::Accepted { .. }
         ));
         report_loaded(&session, &engine);
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         drop(session);
         drop(jf);
 
@@ -637,7 +643,9 @@ fn unavailable_jellyfin_current_row_never_starts_replacement_while_other_unavail
             DispatchResult::Accepted { .. }
         ));
         report_loaded(&session, &engine);
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         drop(session);
         drop(jf);
 
@@ -676,7 +684,9 @@ fn network_queue_honors_private_mode_disabled_resume_close_media_and_explicit_la
         let http = url_source("https://media.example.org/track.mp4");
         open_working_queue(&session, &engine, &[smb, http], 0);
         session.dispatch(&boundary);
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         assert!(!pending(root).exists(), "boundary={boundary:?}");
     }
 
@@ -686,7 +696,9 @@ fn network_queue_honors_private_mode_disabled_resume_close_media_and_explicit_la
     let (session, engine) = session_at(root);
     let smb = url_source("smb://nas.example/share/track.mkv");
     open_working_queue(&session, &engine, &[smb], 0);
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     drop(session);
     assert!(pending(root).exists());
 
@@ -723,7 +735,9 @@ fn quit_on(root: &Path, sources: Vec<MediaSource>, index: usize) {
     ));
     report_loaded(&session, &engine);
     assert!(matches!(
-        session.dispatch(&Command::CloseForQuit {}),
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false
+        }),
         DispatchResult::Accepted { .. }
     ));
     assert!(pending(root).exists());
@@ -780,7 +794,9 @@ fn a_shell_without_an_authorizer_restores_a_mixed_queue_and_saves_its_jellyfin_r
         );
         drop(state);
         assert!(matches!(
-            session.dispatch(&Command::CloseForQuit {}),
+            session.dispatch(&Command::CloseForQuit {
+                queue_incomplete: false
+            }),
             DispatchResult::Accepted { .. }
         ));
         assert!(pending(root).exists());
@@ -809,7 +825,9 @@ fn a_shell_without_an_authorizer_restores_a_mixed_queue_and_saves_its_jellyfin_r
 
     // The Jellyfin row survives the next quit as the same reference.
     assert!(matches!(
-        session.dispatch(&Command::CloseForQuit {}),
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false
+        }),
         DispatchResult::Accepted { .. }
     ));
     assert_eq!(saved_jellyfin_items(root), vec![ITEM_A.to_owned()]);
@@ -856,7 +874,9 @@ fn a_jellyfin_current_row_waits_for_a_late_authorizer_across_quits_and_then_resu
     }));
     assert!(no_open_forwarded(&engine));
     assert!(wait_for(|| pending(root).exists()));
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     drop(session);
     assert_eq!(saved_jellyfin_items(root), vec![ITEM_A.to_owned()]);
 
@@ -901,7 +921,9 @@ fn a_waiting_queue_starts_over_after_the_history_was_cleared_and_is_not_saved_ag
     session.dispatch(&clear);
     assert!(lock(&session.shared.state).relaunch.waits());
     assert!(!pending(saved.root()).exists());
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     drop(session);
     assert!(!pending(saved.root()).exists());
 
@@ -996,7 +1018,9 @@ fn after_a_profile_change_a_local_current_row_resumes_and_jellyfin_rows_stay_una
     ));
     assert!(!pending(root).exists());
     // Profile A's reference is kept for when A signs in again.
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     assert_eq!(saved_jellyfin_items(root), vec![ITEM_A.to_owned()]);
     drop(session);
     drop(jf_b);
@@ -1180,7 +1204,9 @@ fn every_way_to_open_something_else_drops_the_queue_that_waits_for_jellyfin() {
         assert!(!pending(saved.root()).exists(), "{open:?}");
         // Neither must a quit in private mode, which saves nothing itself.
         session.dispatch(&private(true));
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         drop(session);
         assert!(!pending(saved.root()).exists(), "{open:?}");
     }
@@ -1222,7 +1248,9 @@ fn a_refused_queue_offers_its_other_rows_and_resumes_on_a_launch_that_can_author
     // Quitting without playing anything keeps the queue, launch after launch.
     for _ in 0..2 {
         let (session, engine) = saved.refused();
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         assert!(no_open_forwarded(&engine));
         drop(session);
         assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
@@ -1262,7 +1290,9 @@ fn playing_another_row_of_a_refused_queue_takes_over_from_the_saved_one() {
         Some(MediaSource::local(&saved.local))
     );
     // The next quit saves the queue as it plays now, with both rows.
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     let doc: Value =
         serde_json::from_str(&fs::read_to_string(pending(saved.root())).unwrap()).unwrap();
     assert_eq!(doc["index"], 1);
@@ -1356,7 +1386,9 @@ fn a_late_authorizer_makes_restored_rows_playable_without_touching_what_plays() 
         Some(list.items[0].source.clone())
     );
     report_loaded(&session, &engine);
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     assert_eq!(
         saved_jellyfin_items(root),
         vec![ITEM_A.to_owned(), ITEM_B.to_owned()]
@@ -1373,7 +1405,9 @@ fn a_quit_saves_the_waiting_queue_even_if_its_document_never_got_back_on_disk() 
     let (session, _) = saved.waiting();
     // As after a failed write, or a quit before the worker wrote it.
     fs::remove_file(pending(saved.root())).unwrap();
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     drop(session);
     assert_eq!(saved_jellyfin_items(saved.root()), vec![ITEM_A.to_owned()]);
 }

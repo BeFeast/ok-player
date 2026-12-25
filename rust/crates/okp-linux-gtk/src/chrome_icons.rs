@@ -451,6 +451,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
             );
             // The spinner is revealed only after LOADING_REVEAL_DELAY, then needs frames.
             for _ in 0..40 {

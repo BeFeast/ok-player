@@ -134,7 +134,8 @@ internal sealed class SystemMediaControlsService : IDisposable
                 _player.Vm.Duration,
                 _player.Vm.Speed,
                 _player.CanPlayNext,
-                _player.CanPlayPrevious));
+                _player.CanPlayPrevious,
+                _player.WaitsForPlay));
 
             _controls.IsPlayEnabled = projected.CanPlay;
             _controls.IsPauseEnabled = projected.CanPause;
@@ -156,7 +157,7 @@ internal sealed class SystemMediaControlsService : IDisposable
                 MaxSeekTime = projected.Duration,
                 EndTime = projected.Duration,
             });
-            _controls.IsEnabled = _player.Vm.HasMedia;
+            _controls.IsEnabled = _player.Vm.HasMedia || _player.WaitsForPlay;
         }
         catch (Exception ex)
         {

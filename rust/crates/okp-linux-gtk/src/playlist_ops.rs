@@ -312,6 +312,10 @@ pub(crate) fn current_history_source(state: &PlayerState) -> Option<PlaylistItem
 }
 
 pub(crate) fn load_media_url(state: &Rc<RefCell<PlayerState>>, url: String) {
+    let from = split_start_time(&url).start;
+    if crate::queue_resume::plays_waiting_page(state, &url, from) {
+        return;
+    }
     if is_media_url(&url) {
         note_window_open(state);
     }
@@ -328,6 +332,9 @@ pub(crate) fn load_media_url(state: &Rc<RefCell<PlayerState>>, url: String) {
 /// at, and a background copy of it would only duplicate that. A page URL keeps the usual
 /// replay behaviour.
 pub(crate) fn load_link_url(state: &Rc<RefCell<PlayerState>>, url: String) {
+    if crate::queue_resume::plays_waiting_page(state, &url, split_start_time(&url).start) {
+        return;
+    }
     let arm_replay = !ok_player_uri::is_direct_media_url(&url);
     load_media_url_with_intent(
         state,
@@ -377,12 +384,33 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
     if !is_media_url(&url) {
         return false;
     }
-    note_window_open(state);
     let split = split_start_time(&url);
-    let url = &split.url;
+    if crate::queue_resume::plays_waiting_page(state, &split.url, split.start) {
+        return true;
+    }
+    note_window_open(state);
 
-    // The session's History reopen rule: only this open plays a saved copy, never in a
-    // private session or while caching is off.
+    if !load_saved_copy(state, &split, false) {
+        open_url_with_intent(
+            state,
+            split,
+            okp_core::history::HistoryOpenIntent::Explicit,
+            true,
+        );
+    }
+    true
+}
+
+/// Play the saved copy of a page, if there is a valid one. The page stays the source in
+/// every case. The session's History reopen rule: only that open and the video of the last
+/// start play a copy, never in a private session or while caching is off. With `keeps_queue`
+/// the page is the current row of Up Next, which stays.
+pub(crate) fn load_saved_copy(
+    state: &Rc<RefCell<PlayerState>>,
+    split: &UrlStart,
+    keeps_queue: bool,
+) -> bool {
+    let url = &split.url;
     let cached = {
         let mut state = state.borrow_mut();
         let selector = configured_url_load_options(&state.settings, url)
@@ -395,13 +423,7 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
             .history_replay(url, selector.as_deref(), enabled, private_session)
     };
     let Some(cached) = cached else {
-        open_url_with_intent(
-            state,
-            split,
-            okp_core::history::HistoryOpenIntent::Explicit,
-            true,
-        );
-        return true;
+        return false;
     };
 
     let source = PlaylistItem::Url(url.clone());
@@ -439,25 +461,18 @@ pub(crate) fn load_history_url(state: &Rc<RefCell<PlayerState>>, url: String) ->
         Some(Err(_)) => {
             drop(cached);
             state.borrow_mut().replay_cache.reject(url);
-            open_url_with_intent(
-                state,
-                split,
-                okp_core::history::HistoryOpenIntent::Explicit,
-                true,
-            );
-            return true;
+            return false;
         }
         Some(Ok(entry)) => entry,
         None => None,
     };
 
-    remember_opened_url(
-        state,
-        url.clone(),
-        start,
-        split.start,
-        okp_core::history::HistoryOpenIntent::Explicit,
-    );
+    let intent = okp_core::history::HistoryOpenIntent::Explicit;
+    if keeps_queue {
+        remember_opened_url_source(state, url.clone(), start, split.start, intent);
+    } else {
+        remember_opened_url(state, url.clone(), start, split.start, intent);
+    }
     {
         let mut state = state.borrow_mut();
         state.current_engine_entry = entry;
@@ -575,7 +590,7 @@ fn present_new_media(state: &Rc<RefCell<PlayerState>>) {
     play_chosen_media(state);
 }
 
-fn bring_player_forward_at_next_poll(state: &Rc<RefCell<PlayerState>>) {
+pub(crate) fn bring_player_forward_at_next_poll(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     state.player_open_serial = state.player_open_serial.wrapping_add(1);
 }
@@ -583,7 +598,7 @@ fn bring_player_forward_at_next_poll(state: &Rc<RefCell<PlayerState>>) {
 /// The engine keeps `pause` from one file to the next, so media picked while another was
 /// paused sat on its first frame. A step to the next or previous item does keep the pause,
 /// and `pause=yes` in the user's mpv.conf still opens everything paused.
-fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
+pub(crate) fn play_chosen_media(state: &Rc<RefCell<PlayerState>>) {
     let state = state.borrow();
     let opens_paused = configured_raw_mpv_options(&state.settings)
         .iter()
@@ -694,11 +709,14 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         let mut state = state.borrow_mut();
         let outcome = if loaded {
             OpenOutcome::Opened
+        } else if crate::queue_resume::video_failed(&state, open.item()) {
+            // Its card is in front, so it is the current row for Retry and the next start.
+            OpenOutcome::Failed
         } else {
             OpenOutcome::Refused
         };
         state.playlist.opened(open, outcome);
-        if new_media && loaded {
+        if new_media && outcome != OpenOutcome::Refused {
             let private = state.private_session || across_private;
             state.playlist.new_queue_opened(private);
         }
@@ -1411,6 +1429,13 @@ fn remember_url_source(
                 source_generation: state.source_generation,
                 target,
             });
+    // It is known from here on, also when the page never loads.
+    if let Some(row) = current_history_source(&state).filter(crate::queue_resume::is_video) {
+        let place = state
+            .pending_resume
+            .map_or(0.0, |resume| resume.target.seconds);
+        state.queue_resume.opens(row, place);
+    }
     state.pending_launch_tracks = directives.has_tracks().then_some(PendingLaunchTracks {
         source_generation: state.source_generation,
         subtitle: directives.subtitle,
@@ -1460,7 +1485,7 @@ fn forget_replay_on_reach_outside(marked: &mut HashSet<String>, playlist: &[Play
     }
 }
 
-fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
+pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: String) {
     let mut state = state.borrow_mut();
     let generation = state.source_generation;
     let enabled = state.settings.replay_cache_enabled();
@@ -1664,6 +1689,17 @@ pub(crate) fn navigate_playlist(state: &Rc<RefCell<PlayerState>>, direction: isi
 /// Play the Up Next item at `index`. The cursor is committed by index, so a repeated entry is
 /// reached where it was picked.
 pub(crate) fn jump_playlist_index(state: &Rc<RefCell<PlayerState>>, index: usize) -> bool {
+    let current = state.borrow().playlist.list().current_index();
+    if current == Some(index) {
+        // The second click of two finds the page opening already.
+        let opening = crate::queue_resume::page_opening(&state.borrow());
+        if opening {
+            play_chosen_media(state); // also when it was paused meanwhile
+        }
+        if opening || crate::queue_resume::play_page(state, None) {
+            return true;
+        }
+    }
     let open = state.borrow().playlist.jump(index);
     let played = open.is_some_and(|open| play_planned(state, open));
     if played {
@@ -2690,6 +2726,10 @@ pub(crate) fn fallback_cached_replay_to_url(
         // cached media titles must not replace the original page title in History.
         state.replay_cache_pin = None;
         state.replay_cache.reject(&url);
+    }
+    // A video of the last start keeps its queue and its place.
+    if crate::queue_resume::goes_on_without_copy(state, &url) {
+        return true;
     }
     load_media_url_with_intent(
         state,

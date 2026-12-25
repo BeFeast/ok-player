@@ -92,6 +92,10 @@ enum Request {
     OpenedFilm {
         stream: String,
     },
+    PageOpens {
+        opens: bool,
+    },
+    PagePlays,
     SetAside,
     DiscardKept,
     SetPrivate {
@@ -132,8 +136,11 @@ struct Reply {
     position: f64,
     /// A saved queue may still come back.
     reading: bool,
-    /// The current item of `queue` opens nothing until its account is there.
+    /// The current item of `queue` opens nothing yet.
     waits: bool,
+    /// It is a YouTube page and waits for Play, not for an account.
+    #[serde(rename = "waitsForPlay")]
+    waits_for_play: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     sources: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,7 +181,8 @@ impl State {
             Request::Ready => shell.player_ready(),
             Request::Take => {
                 if let Some(queue) = shell.take() {
-                    let (position, waits) = (queue.position, queue.current_is_jellyfin());
+                    let (position, waits) = (queue.position, queue.current_waits());
+                    let page = queue.current_is_youtube();
                     if let Some((queue, current)) = restored(queue) {
                         if waits {
                             shell.wait(current, position);
@@ -182,6 +190,7 @@ impl State {
                         reply.queue = Some(queue);
                         reply.position = position;
                         reply.waits = waits;
+                        reply.waits_for_play = page;
                     }
                 }
             }
@@ -189,6 +198,8 @@ impl State {
             Request::DiscardUnread => shell.discard_unread(),
             Request::LeaveUnread => shell.leave_unread(),
             Request::OpenedFilm { stream } => shell.opened_film(&stream),
+            Request::PageOpens { opens } => shell.page_opens(opens),
+            Request::PagePlays => shell.page_plays(),
             Request::SetAside => shell.set_aside(),
             Request::DiscardKept => shell.discard_kept(),
             Request::SetPrivate { private } => shell.set_private(private),
@@ -268,7 +279,7 @@ fn restored(queue: ResumeQueue) -> Option<(Queue, PlaylistItem)> {
     let lane = queue.lane();
     let rows = queue.unavailable_jellyfin_rows();
     let mut list = Playlist::default();
-    let filled = if queue.current_is_jellyfin() {
+    let filled = if queue.current_waits() {
         queue.restore_rows(&mut list, rows)
     } else {
         queue.restore_with_jellyfin(&mut list, rows)
@@ -295,7 +306,8 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 /// - `ready`: the player can take media.
 /// - `take`: the saved queue, once, when it was read and the player is ready. Load
 ///   its current item paused at `position`. With `waits` in the reply that item is
-///   a Jellyfin title: show the queue, load nothing, and ask its account.
+///   a Jellyfin title: show the queue, load nothing, and ask its account. With
+///   `waitsForPlay` it is a YouTube page: load it when the viewer presses Play.
 /// - `rows` (`queue`, `profile`): what to ask the Jellyfin client for, whose
 ///   `visibility` reply named `profile` as its `playlistProfile` (null without one).
 ///   The reply has the `sources` of a `prepareplaylist` request, empty when no row
@@ -315,6 +327,9 @@ pub extern "C" fn okp_queue_resume_new() -> *mut OkpQueueResume {
 ///   does not come back in this process; one that waits for its account stays on disk.
 /// - `openedFilm` (`stream`): this film was opened from the library. A quit can name it also
 ///   when a later request has withdrawn its address while it plays on.
+/// - `pageOpens` (`opens`): the shell opens the YouTube page that waits, from true until the
+///   engine has it. A `cancel` in between drops nothing: the page may fail.
+/// - `pagePlays`: the YouTube page that waited plays. What is on disk was for it.
 /// - `setAside`: the queue that waits is parked, and something plays over it. It stays
 ///   on disk until `restoring` shows it again.
 /// - `discardUnread`: History was cleared or something was removed from it.

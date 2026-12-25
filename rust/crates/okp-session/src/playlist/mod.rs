@@ -178,6 +178,10 @@ pub struct PlaylistState {
     /// A folder is being listed, or an open's folders and playlist files are
     /// being read; the items change when it finishes.
     pub scanning: bool,
+    /// The current item is the YouTube video of the last launch. It waits for Play, which
+    /// starts it at this second. The session fills it in: the playlist does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_at: Option<u64>,
 }
 
 /// One item of the playlist.
@@ -247,6 +251,12 @@ impl PlannedOpen {
     /// Whether this plays the current item again from the start (Repeat One).
     pub fn replays_current(&self) -> bool {
         self.automatic && self.resume_from == Some(0.0)
+    }
+
+    /// The same open, `seconds` in.
+    pub(crate) fn starting_at(mut self, seconds: f64) -> Self {
+        self.resume_from = Some(seconds);
+        self
     }
 
     /// Whether this replaces Up Next: the user opened something new instead of stepping
@@ -453,7 +463,49 @@ impl From<Playlist> for SessionPlaylist {
     }
 }
 
+/// Up Next as it was, to be put back ([`SessionPlaylist::put_back`]).
+#[derive(Clone, Debug)]
+pub(crate) struct KeptQueue {
+    list: Playlist,
+    original_url: Option<String>,
+    url_titles: scan::Titles,
+}
+
+impl KeptQueue {
+    pub(crate) fn list(&self) -> &Playlist {
+        &self.list
+    }
+}
+
 impl SessionPlaylist {
+    /// Up Next as it is now.
+    pub(crate) fn keep_queue(&self) -> KeptQueue {
+        KeptQueue {
+            list: self.list.clone(),
+            original_url: self.original_url.clone(),
+            url_titles: self.url_titles.clone(),
+        }
+    }
+
+    /// Show `queue` again. The play modes stay as the viewer has them now.
+    pub(crate) fn put_back(&mut self, queue: KeptQueue) {
+        self.stop_reading();
+        let modes = (
+            self.list.repeat(),
+            self.list.shuffle(),
+            self.list.auto_advance(),
+        );
+        self.list = queue.list;
+        self.original_url = queue.original_url;
+        self.url_titles = queue.url_titles;
+        self.list.set_repeat(modes.0);
+        if self.list.shuffle() != modes.1 {
+            self.list.set_shuffle(modes.1);
+        }
+        self.list.set_auto_advance(modes.2);
+        self.touch();
+    }
+
     /// An empty playlist whose jobs call `notify` when they finish.
     pub fn new(notify: Notify) -> Self {
         Self::with_reader(notify, Arc::new(HostFilesystem))
@@ -605,6 +657,7 @@ impl SessionPlaylist {
             repeat: self.list.repeat().into(),
             shuffle: self.list.shuffle(),
             scanning: self.active.is_some(),
+            waiting_at: None,
         }
     }
 

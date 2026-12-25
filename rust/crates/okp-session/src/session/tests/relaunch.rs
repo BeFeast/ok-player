@@ -121,7 +121,9 @@ fn relaunch_restores_runtime_modes_and_the_actual_shuffled_next_row() {
         .list()
         .peek_wrapping_index(1);
     assert!(matches!(
-        session.dispatch(&Command::CloseForQuit {}),
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false
+        }),
         DispatchResult::Accepted { .. }
     ));
     drop(session);
@@ -169,7 +171,9 @@ fn relaunch_private_never_consumes_or_overwrites_a_public_save() {
         },
     });
     report_loaded(&session, &engine);
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     drop(session);
     assert_eq!(queue_resume::take(dir.path()).unwrap(), Some(public));
     assert!(
@@ -209,7 +213,9 @@ fn relaunch_private_guard_outlives_next_and_releases_only_for_a_new_public_queue
             let projection = serde_json::to_value(playlist(&session)).unwrap();
             assert!(projection.get("guest").is_none());
         }
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         drop(session);
         let saved = queue_resume::take(dir.path()).unwrap();
         assert_eq!(
@@ -246,7 +252,9 @@ fn relaunch_keeps_a_playlist_file_that_leads_through_the_folder_above() {
     });
     assert!(wait_for(|| playlist(&session).items.len() == 2));
     report_loaded(&session, &engine);
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     let saved = queue_resume::take(dir.path()).unwrap();
     assert_eq!(saved.expect("the saved queue").entries, queue.entries[..2]);
 }
@@ -294,7 +302,9 @@ fn relaunch_a_late_guest_add_cannot_cross_into_a_public_queue() {
     let visible = playlist(&session);
     assert_eq!(visible.items.len(), 2);
     assert!(!visible.guest);
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     assert_eq!(
         queue_resume::take(dir.path()).unwrap().unwrap().entries,
         queue.entries[1..=2]
@@ -322,7 +332,9 @@ fn relaunch_forget_close_and_resume_off_cancel_both_pending_and_future_saves() {
         queue_resume::save(dir.path(), &queue).unwrap();
         session.dispatch(&command);
         assert_eq!(queue_resume::take(dir.path()).unwrap(), None, "{command:?}");
-        session.dispatch(&Command::CloseForQuit {});
+        session.dispatch(&Command::CloseForQuit {
+            queue_incomplete: false,
+        });
         drop(session);
         assert_eq!(queue_resume::take(dir.path()).unwrap(), None, "{command:?}");
     }
@@ -354,7 +366,9 @@ fn relaunch_unsupported_urls_prevent_a_partial_save() {
         }),
         DispatchResult::Applied {}
     );
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     assert_eq!(queue_resume::take(dir.path()).unwrap(), None);
 }
 
@@ -441,7 +455,7 @@ fn pending_replacement(root: &Path) -> (Session, ResumeQueue, Vec<u8>) {
 fn relaunch_failed_replacement_preserves_the_pending_document() {
     let dir = tempfile::tempdir().unwrap();
     let (session, previous, bytes) = pending_replacement(dir.path());
-    let result = session.close_preparing(|_, _| Err(std::io::Error::other("write failed")));
+    let result = session.close_preparing(false, |_, _| Err(std::io::Error::other("write failed")));
     assert_eq!(result, rejected(RejectReason::Unavailable));
     assert_eq!(session.snapshot().status, Status::Idle);
     drop(session);
@@ -465,7 +479,7 @@ fn relaunch_replacement_commits_only_if_still_current() {
         let expected =
             ResumeQueue::capture(lock(&session.shared.state).playlist.list(), 77.0).unwrap();
         let prepared = queue_resume::prepare(root, &expected).unwrap();
-        let result = session.close_preparing(move |profile, snapshot| {
+        let result = session.close_preparing(false, move |profile, snapshot| {
             assert_eq!(snapshot, &expected);
             assert_eq!(fs::read(profile.join("queue-resume.json"))?, bytes);
             if clear {
@@ -507,7 +521,7 @@ fn check_late_save(has_previous: bool) {
     let (release, wait) = std::sync::mpsc::channel();
     let (finished, done) = std::sync::mpsc::channel();
     let (reached, held_since) = std::sync::mpsc::channel();
-    let result = session.close_preparing(move |profile, snapshot| {
+    let result = session.close_preparing(false, move |profile, snapshot| {
         reached.send(Instant::now()).unwrap();
         // A simulated slow media volume, held until the test releases it after
         // the quit. Never leave a runaway test thread.
@@ -623,7 +637,9 @@ fn relaunch_passive_load_keeps_newer_youtube_first_and_queue_resumable() {
     let dir = tempfile::tempdir().unwrap();
     let (queue, file, local, recent) = paused_history_fixture(dir.path(), false);
     let (session, _engine) = restore_paused(dir.path());
-    session.dispatch(&Command::CloseForQuit {});
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
     drop(session);
     let saved = queue_resume::take(dir.path()).unwrap().unwrap();
     assert_eq!(saved.entries, queue.entries);

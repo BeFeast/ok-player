@@ -18,7 +18,7 @@ extension PlayerApp {
 
     private func queueYouTube(_ card: YouTubeCard) {
         guard let client else { return }
-        guard client.store.snapshot.source != nil else {
+        guard !PlayerApp.playNextStarts(client.store) else {
             statusLayer.show(toast: "Start playback to add to Up Next")
             return
         }

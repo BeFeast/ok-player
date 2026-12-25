@@ -173,7 +173,12 @@ pub enum Command {
     /// An explicit launch or incoming open supersedes even a slow resume.
     DiscardQueueResume {},
     /// Capture the working queue and close media as one normal-quit command.
-    CloseForQuit {},
+    CloseForQuit {
+        /// What plays is only a part of the viewer's queue: an album plays beside it, or a
+        /// server holds its next titles. It is not saved then, only what waits for Play.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue_incomplete: bool,
+    },
     /// Cancel this URL open if it is still the one in progress.
     CancelUrlOpen {
         request_id: u64,
@@ -1152,7 +1157,7 @@ impl Command {
             | Self::HandleLaunchArgs { .. }
             | Self::RestoreQueue {}
             | Self::DiscardQueueResume {}
-            | Self::CloseForQuit {} => return Route::Integration,
+            | Self::CloseForQuit { .. } => return Route::Integration,
             Self::ReplayCache { .. } => return Route::ReplayCache,
         })
     }

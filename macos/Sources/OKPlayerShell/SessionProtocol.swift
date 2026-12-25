@@ -83,7 +83,8 @@ enum Command: Codable, Equatable {
     case close
     case restoreQueue
     case discardQueueResume
-    case closeForQuit
+    /// `queueIncomplete`: an album plays beside what the session has open, or the server holds its next titles.
+    case closeForQuit(queueIncomplete: Bool? = nil)
     case cancelUrlOpen(requestId: UInt64)
     case setPaused(paused: Bool)
     case togglePause
@@ -882,4 +883,23 @@ struct PlaylistState: Codable, Equatable {
     var shuffle = false
     /// A folder or playlist file is being read.
     var scanning = false
+    /// The current entry is the YouTube video of the last launch. It waits for Play, which starts it at this second.
+    var waitingAt: Int?
+}
+
+/// The video that waits, as Home and Up Next show it.
+struct WaitingVideo: Equatable {
+    let title: String
+    let place: Int
+
+    var clock: String { LocalEditionText.clock(Double(place)) ?? "0:00" }
+}
+
+extension PlaylistState {
+    var waiting: WaitingVideo? {
+        guard let waitingAt, let currentIndex, items.indices.contains(currentIndex) else { return nil }
+        let entry = items[currentIndex]
+        let title = entry.source.playbackTitle(entry.title)
+        return WaitingVideo(title: title == "OK Player" ? "YouTube video" : title, place: waitingAt)
+    }
 }

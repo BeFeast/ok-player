@@ -2794,7 +2794,7 @@ fn update_media_state_surface(
     layers: CanvasLayers,
     overlay: &MediaStateOverlay,
 ) {
-    let (can_retry, loading_text, failure, details) = {
+    let (can_retry, loading_text, failure, details, waits) = {
         let state = state.borrow();
         let details = (state.media_load_state == network_media::MediaLoadState::Failed)
             .then(|| super::failure_details(&state));
@@ -2808,6 +2808,7 @@ fn update_media_state_surface(
             loading_text,
             state.last_load_diagnostic.clone(),
             details,
+            crate::queue_resume::page_waits(&state),
         )
     };
     overlay.update(
@@ -2816,6 +2817,7 @@ fn update_media_state_surface(
         loading_text.as_deref(),
         failure.as_ref(),
         details.as_deref(),
+        waits,
     );
 }
 

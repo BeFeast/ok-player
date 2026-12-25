@@ -8,8 +8,11 @@ namespace OkPlayer.Core.Ffi;
 /// <param name="AutoAdvance">Whether the next entry plays by itself.</param>
 /// <param name="Waits">Its current entry is a Jellyfin title that opens nothing until its account is there; see
 /// <see cref="Jellyfin.JellyfinQueueReturn"/>.</param>
+/// <param name="WaitsForPlay">With <paramref name="Waits"/>: it is a YouTube video instead, and opens when the viewer presses
+/// Play. A start asks YouTube for nothing.</param>
 public sealed record ResumedQueue(
-    Playlist Playlist, double Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video, bool Waits = false);
+    Playlist Playlist, double Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video, bool Waits = false,
+    bool WaitsForPlay = false);
 
 /// <summary>An entry of the queue has another location.</summary>
 public sealed record QueueRowChange(string Row, string Stream)
@@ -80,7 +83,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         _withheld = false;
         return new ResumedQueue(
             Playlist.Restore(queue.Items, queue.Index, queue.Order, queue.Repeat), reply.Position, queue.AutoAdvance,
-            queue.Lane, reply.Waits);
+            queue.Lane, reply.Waits, reply.WaitsForPlay);
     }
 
     /// <summary>Something else is opened or closed: the saved queue does not come back, and a title that waits does not
@@ -98,6 +101,13 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>The queue in front only waits for its Jellyfin account and is parked, before <see cref="Cancel"/>: it stays
     /// on disk until <see cref="Restoring"/> shows it again.</summary>
     public void SetAside() => Ask(new SetQueueAside());
+
+    /// <summary>The YouTube video that came back opens now, from true until the player has it. It may still fail, so
+    /// <see cref="Cancel"/> meanwhile drops neither the queue nor its place.</summary>
+    public void PageOpening(bool opens) => Ask(new PageOpens(opens));
+
+    /// <summary>It plays. What is on disk was for it.</summary>
+    public void PagePlaying() => Ask(new PagePlays());
 
     /// <summary>The queue that waits for its Jellyfin account must not come back.</summary>
     public void DiscardKept() => Ask(new DiscardKeptQueue());
@@ -297,6 +307,8 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
 [JsonDerivedType(typeof(SetQueueAside), "setAside")]
 [JsonDerivedType(typeof(SetQueuePrivate), "setPrivate")]
+[JsonDerivedType(typeof(PageOpens), "pageOpens")]
+[JsonDerivedType(typeof(PagePlays), "pagePlays")]
 [JsonDerivedType(typeof(RestoreQueueRow), "restoring")]
 [JsonDerivedType(typeof(AskQueueRows), "rows")]
 [JsonDerivedType(typeof(AnswerQueueRows), "answered")]
@@ -322,6 +334,10 @@ internal sealed record DiscardKeptQueue : QueueResumeRequest;
 
 internal sealed record SetQueueAside : QueueResumeRequest;
 
+internal sealed record PageOpens(bool Opens) : QueueResumeRequest;
+
+internal sealed record PagePlays : QueueResumeRequest;
+
 internal sealed record SetQueuePrivate(bool Private) : QueueResumeRequest;
 
 internal sealed record RestoreQueueRow(string Row, double Position) : QueueResumeRequest;
@@ -340,9 +356,11 @@ internal sealed record FinishQueueResume : QueueResumeRequest;
 /// <param name="Sources">What to ask the account for.</param>
 /// <param name="Rows">What its answer changes.</param>
 /// <param name="Start">Load the current entry at this second.</param>
+/// <param name="WaitsForPlay">It is a YouTube video and waits for Play, not for an account.</param>
 internal sealed record QueueResumeReply(
     QueueDocument? Queue, double Position, bool Reading, bool Waits = false,
-    IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null);
+    IReadOnlyList<PlaylistSource>? Sources = null, IReadOnlyList<QueueRowChange>? Rows = null, double? Start = null,
+    bool WaitsForPlay = false);
 
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

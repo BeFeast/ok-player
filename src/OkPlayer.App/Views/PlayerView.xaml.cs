@@ -435,6 +435,7 @@ public sealed partial class PlayerView : UserControl
         _navigation.Closed();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
+        PageFailed("The video could not be played. Retry goes on where you stopped.");
         ApplyMediaPresence();  // back to the idle welcome surface
     }
 
@@ -447,6 +448,7 @@ public sealed partial class PlayerView : UserControl
             return; // already resolved between the tick firing and now
         _navigation.Closed();
         _loading = false;
+        PageFailed("The video did not start in time. Retry goes on where you stopped.");
         ApplyMediaPresence();
         ShowToast("Couldn't play this file");
     }
@@ -1021,7 +1023,7 @@ public sealed partial class PlayerView : UserControl
     {
         switch (action)
         {
-            case ShortcutAction.PlayPause: Vm.TogglePlay(); break;
+            case ShortcutAction.PlayPause: PlayOrPause(); break;
             case ShortcutAction.SeekBack: Vm.SeekRelative(-App.Settings.Current.SkipStep); break;
             case ShortcutAction.SeekForward: Vm.SeekRelative(App.Settings.Current.SkipStep); break;
             case ShortcutAction.FrameForward: Vm.FrameStep(true); break;
@@ -1086,7 +1088,7 @@ public sealed partial class PlayerView : UserControl
 
     // ---- OSC clicks ----
 
-    private void OnPlayClick(object sender, RoutedEventArgs e) { Vm.TogglePlay(); RevealChrome(); }
+    private void OnPlayClick(object sender, RoutedEventArgs e) { PlayOrPause(); RevealChrome(); }
     private void OnCloseFileClick(object sender, RoutedEventArgs e) => CloseFile();
     private void OnPrevClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(-1); RevealChrome(); }
     private void OnNextClick(object sender, RoutedEventArgs e) { Vm.JumpChapter(1); RevealChrome(); }
@@ -1404,7 +1406,8 @@ public sealed partial class PlayerView : UserControl
     /// media. Surfaced on the OSC overflow menu, the right-click menu, and the X key.</summary>
     private void CloseFile()
     {
-        bool waits = _queueReturn.Front is not null; // nothing is loaded, but its queue is there to be closed
+        // Nothing is loaded, but its queue is there to be closed. So is that of media that did not open or broke off.
+        bool waits = _queueReturn.Front is not null || (_currentPath is not null && !MediaActive);
         _queueReturn.Leave(parks: false);
         Choose(); // also when nothing is open yet: a playlist may still be on its way
         if (!Vm.HasMedia && !waits)
@@ -1451,6 +1454,7 @@ public sealed partial class PlayerView : UserControl
     {
         switch (command)
         {
+            case MediaControlCommand.Play when WaitsForPlay: RetryWaiting(); break;
             case MediaControlCommand.Play: Vm.Play(); break;
             case MediaControlCommand.Pause: Vm.Pause(); break;
             case MediaControlCommand.Stop: CloseFile(); break;
@@ -2683,6 +2687,10 @@ public sealed partial class PlayerView : UserControl
                 ShowToast("This YouTube link is not a video or a playlist");
             return;
         }
+        // From History, Home or Up Next: the video that waits comes with its queue, at its place.
+        if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
+            && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart))
+            return;
         if (!_keepPage)
             Choose();
         RememberYouTubeAddress(youTube, pathOrUrl);
@@ -2812,7 +2820,7 @@ public sealed partial class PlayerView : UserControl
 
     private void UpdatePlaylist(string pathOrUrl)
     {
-        if (_returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
+        if (!_openingPage && _returning?.Queue is null) // else its queue is there, at the right entry even among duplicates
             SetPlaylistFor(pathOrUrl);
         RebuildUpNext();
     }

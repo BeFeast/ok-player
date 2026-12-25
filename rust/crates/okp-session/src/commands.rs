@@ -165,6 +165,8 @@ pub(crate) struct CommandContext {
     pub private_session: bool,
     pub ab_loop_active: bool,
     pub geometry: VideoGeometry,
+    /// Nothing is open, and Play starts the YouTube video the last launch was closed in.
+    pub page_waits: bool,
 }
 
 /// The keyboard actions no core registry command covers, with the group each
@@ -334,6 +336,7 @@ impl CommandRegistry {
         window: WindowState,
         context: CommandContext,
     ) -> Vec<RegistryCommand> {
+        let page_waits = context.page_waits;
         let context = player_context(snapshot, window, context);
         let player = resolve_player_commands(PlayerCommandSurface::More, context, |_| None)
             .into_iter()
@@ -350,7 +353,9 @@ impl CommandRegistry {
                     menu: menu_of(command.id),
                     label: command.label,
                     available,
-                    enabled: if self.platform == Platform::MacOs && available {
+                    enabled: if page_waits && command.id == PlayerCommandId::PlayPause {
+                        available
+                    } else if self.platform == Platform::MacOs && available {
                         match command.id {
                             PlayerCommandId::MiniPlayer => {
                                 window.mini_player
@@ -719,6 +724,7 @@ fn player_context(
         private_session,
         ab_loop_active,
         geometry,
+        page_waits: _,
     } = context;
     let source = snapshot.source.as_ref();
     PlayerCommandContext {

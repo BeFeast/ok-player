@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Decorative artwork must never take a Finder drag away from the player.
 private final class WelcomeArtwork: NSImageView {
@@ -14,6 +15,8 @@ final class WelcomeFirstRun: NSView {
     private let heading = NSTextField(labelWithString: "OK Player")
     private let hint = NSTextField(labelWithString: WelcomeOpenButton.dropHint)
     private let problem = NSTextField(wrappingLabelWithString: "")
+    /// Also without a history, the video of the last launch may wait for Play.
+    let waitingBar = FirstClickHostingView<WaitingBar?>(rootView: nil)
 
     init() {
         super.init(frame: .zero)
@@ -34,11 +37,16 @@ final class WelcomeFirstRun: NSView {
         actions.orientation = .horizontal
         actions.spacing = 12
         actions.distribution = .fillEqually
-        let stack = NSStackView(views: [mark, heading, actions, hint, problem])
+        let stack = NSStackView(views: [mark, heading, actions, hint, problem, waitingBar])
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 9
         stack.setCustomSpacing(20, after: heading)
+        stack.setCustomSpacing(20, after: hint)
+        waitingBar.isHidden = true
+        let barWidth = waitingBar.widthAnchor.constraint(equalToConstant: 640)
+        barWidth.priority = .windowSizeStayPut - 1 // the bar gets narrower, the window stays
+        waitingBar.sizingOptions = []
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -48,6 +56,9 @@ final class WelcomeFirstRun: NSView {
             mark.heightAnchor.constraint(equalTo: mark.widthAnchor),
             openButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 124),
             problem.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
+            barWidth,
+            waitingBar.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -48),
+            waitingBar.heightAnchor.constraint(equalToConstant: WaitingBar.height),
         ])
         openButton.onDragChange = { [weak self] in self?.needsDisplay = true }
     }
@@ -71,7 +82,7 @@ final class WelcomeFirstRun: NSView {
         // Carry the rising bars in the application mark out into the empty stage.
         let center = convert(mark.bounds, from: mark)
         let spacing = min(13, max(8, bounds.width / 62))
-        let count = max(0, Int((bounds.width * 0.45 - center.width / 2 - 14) / spacing))
+        let count = mark.isHidden ? 0 : max(0, Int((bounds.width * 0.45 - center.width / 2 - 14) / spacing))
         for index in 0..<count {
             let fraction = 1 - CGFloat(index) / CGFloat(count)
             let offset = center.width / 2 + 18 + CGFloat(index) * spacing
@@ -93,6 +104,23 @@ final class WelcomeFirstRun: NSView {
     func setPrivate(_ enabled: Bool) {
         heading.stringValue = enabled ? "Private Session" : "OK Player"
         hint.stringValue = enabled ? "History is hidden. Playback starts from the beginning." : WelcomeOpenButton.dropHint
+    }
+
+    func showWaiting(_ waiting: WaitingVideo?, play: @escaping () -> Void) {
+        waitingBar.rootView = waiting.map { WaitingBar(waiting: $0, play: play) }
+        waitingBar.isHidden = waiting == nil
+        makeRoom()
+    }
+
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        makeRoom()
+    }
+
+    /// The smallest window has no height for the bar and the mark.
+    private func makeRoom() {
+        mark.isHidden = !waitingBar.isHidden && bounds.height < 310
+        needsDisplay = true
     }
 
     func showProblem(_ message: String?) {
