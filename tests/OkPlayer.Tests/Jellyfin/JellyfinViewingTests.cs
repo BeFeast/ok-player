@@ -430,10 +430,12 @@ public sealed class JellyfinViewingTests : IDisposable
         Service.Watch(Film);
         Assert.False(Service.NeedsNewLocation(Film.Stream));
         _app.Private = true;
-        await Service.PrivateChangedAsync();
-        Assert.False(Service.NeedsNewLocation(Film.Stream)); // it is not followed there anyhow
-        _app.Private = false;
         var policy = Service.PrivateChangedAsync();
+        Assert.False(Service.NeedsNewLocation(Film.Stream)); // it is not followed there anyhow
+        await policy;
+        Assert.False(Service.NeedsNewLocation(Film.Stream));
+        _app.Private = false;
+        policy = Service.PrivateChangedAsync();
         Assert.True(Service.NeedsNewLocation(Film.Stream)); // also before the server has answered
         await policy;
         Assert.True(Service.NeedsNewLocation(Film.Stream));
