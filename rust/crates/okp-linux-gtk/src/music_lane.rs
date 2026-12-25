@@ -257,11 +257,14 @@ pub(crate) fn swap_lanes(state: &Rc<RefCell<PlayerState>>) -> LaneReturn {
         !okp_core::jellyfin::is_saved_playlist_stream(stream)
             && !okp_core::jellyfin::is_resume_placeholder(stream)
     };
-    if let (Some(stream), Some(library)) = (film.filter(asks), library) {
+    if let (Some(stream), Some(library)) = (film.filter(asks), &library) {
         library.return_film(&stream);
         return LaneReturn::Opening;
     }
     if swap_loaded(state) {
+        if let Some(library) = library {
+            library.went_back();
+        }
         LaneReturn::Swapped
     } else {
         LaneReturn::Nothing

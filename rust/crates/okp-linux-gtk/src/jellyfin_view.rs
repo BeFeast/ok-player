@@ -675,6 +675,9 @@ pub(crate) struct LibrarySurface {
     songs_hidden: Cell<bool>,
     /// Bumps with every film and album that is chosen here or from a phone: the last one opens.
     choice: Cell<u64>,
+    /// How often the viewer went back to what was parked. An album or a film that was asked for
+    /// before that, and is answered after it, does not open.
+    went_back: Cell<u64>,
     /// The photos that are open, each in a window of its own.
     photo_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// How many films and albums were asked for to play and not answered yet.
@@ -949,6 +952,7 @@ impl LibrarySurface {
             plain_roots: RefCell::default(),
             songs_hidden: Cell::new(false),
             choice: Cell::new(0),
+            went_back: Cell::new(0),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
             albums_opened: Cell::new(0),
@@ -3597,12 +3601,17 @@ impl LibrarySurface {
         self.open_chosen_video(id, version, start, phone, private, asked);
     }
 
-    /// Changes when the viewer asks for another film or for an album, or opens anything else. A
-    /// film that the server answers after that gives way.
-    fn film_asked(&self) -> (u64, u64) {
+    /// The viewer went back to what was parked, or asked for it: see `went_back`.
+    pub(crate) fn went_back(&self) {
+        self.went_back.set(self.went_back.get() + 1);
+    }
+
+    /// Changes when the viewer asks for another film or for an album, goes back to what is
+    /// parked, or opens anything else. A film that the server answers after that gives way.
+    fn film_asked(&self) -> (u64, u64, u64) {
         let opened = self.state.borrow().chosen_open_serial;
         let elsewhere = opened.wrapping_sub(self.albums_opened.get());
-        (self.choice.get(), elsewhere)
+        (self.choice.get(), self.went_back.get(), elsewhere)
     }
 
     /// `private`: it was chosen in a private session. That may be over when the server answers,
@@ -3614,7 +3623,7 @@ impl LibrarySurface {
         start: VideoStart,
         phone: Option<PhonePlay>,
         private: bool,
-        asked: (u64, u64),
+        asked: (u64, u64, u64),
     ) {
         // The later choice wins over a film that is still coming back.
         self.returning.take();
@@ -3742,6 +3751,7 @@ impl LibrarySurface {
             stream: film.stream.clone(),
             chosen: self.state.borrow().chosen_open_serial,
         });
+        self.went_back(); // an album that is still asked for was the earlier choice
         self.show_toast("Opening…");
         // Not when it would end the song that plays over a film of the private session. The place in
         // any other film is kept only when it opens under the public policy.
@@ -3966,11 +3976,15 @@ impl LibrarySurface {
             self.returning.take();
         }
         let (hidings, asked) = (self.hidings.get(), self.film_asked());
+        let went_back = self.went_back.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
                 me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
+                if !append && me.went_back.get() != went_back {
+                    return; // the later choice is what was parked
+                }
                 if me.hidings.get() != hidings {
                     if append || me.film_asked() == asked {
                         me.show_toast(CHOOSE_ALBUM_AGAIN);

@@ -2165,3 +2165,63 @@ fn a_film_that_the_server_answers_late_replaces_nothing_that_was_opened_since() 
         }
     });
 }
+
+/// #1641: the viewer goes back to what is parked before the server has answered what they asked
+/// for. The last choice wins.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_is_parked_comes_back_over_what_was_asked_for_before_it() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let ask_for_songs = || {
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            let ids = vec![SONG.to_owned()];
+            player.library.queue_songs(root, album, ids, 0, false);
+        };
+        let ask_for_a_film = || player.library.play_home_movie(OTHER.to_owned(), 0.0);
+        let under_an_album = (MediaLane::Video, Some(MediaLane::Music));
+
+        // A film of the library. It asks the server for a new address.
+        let asks: [&dyn Fn(); 2] = [&ask_for_songs, &ask_for_a_film];
+        for ask in asks {
+            let film = player.open(FILM);
+            player.is_on_screen(&film);
+            let song = player.play_album();
+            ask();
+            player.return_to_film();
+            assert_eq!(player.stream(), song, "it plays until the film is there");
+            player.settle();
+            let back = player.stream();
+            assert_eq!(player.library.playing_item(&back).as_deref(), Some(FILM));
+            assert_eq!(player.lanes(), under_an_album);
+        }
+
+        // A file comes back at once.
+        let file = player.open_local("film.mkv");
+        player.play_album();
+        ask_for_songs();
+        player.return_to_film();
+        assert!(player.plays(&file));
+        player.settle();
+        assert!(player.plays(&file), "the late album replaces nothing");
+        assert_eq!(player.lanes(), under_an_album);
+
+        // The album is the later choice.
+        player.play_album();
+        player.return_to_film();
+        assert!(player.plays(&file));
+        ask_for_songs();
+        player.settle();
+        assert!(player.stream().ends_with("/Music.audio"));
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.play_album();
+        player.return_to_film();
+        ask_for_songs();
+        player.settle();
+        assert!(player.stream().ends_with("/Music.audio"));
+    });
+}
