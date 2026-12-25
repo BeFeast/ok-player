@@ -18,6 +18,8 @@ param(
   # Only the scenarios with these names (wildcards allowed).
   [string[]]$Only = @('*'),
   [switch]$ThrowAwayProfile,
+  # Where Windows leaves a dump when the player crashes. scripts/windows-ui-check-crash.ps1 reads it.
+  [string]$Dumps = (Join-Path $env:TEMP 'ui-check-dumps'),
   # Also open the sign-in page of Google. Nothing is typed into it.
   [switch]$GoogleSignIn
 )
@@ -191,7 +193,7 @@ function Wait-For([string]$What, [scriptblock]$Look, [double]$Seconds = 10) {
     $found = $null
     try { $found = & $Look } catch [System.Windows.Automation.ElementNotAvailableException] { }
     if ($found) { return $found }
-    if ($Player -and $Player.HasExited) { throw "The player has ended by itself (0x$('{0:X8}' -f $Player.ExitCode)) while waiting for $What" }
+    if ($Player -and $Player.HasExited) { Save-Crash | Out-Null; throw "The player has ended by itself (0x$('{0:X8}' -f $Player.ExitCode)) while waiting for $What" }
     if ([DateTime]::UtcNow -gt $until) { throw "Not within $Seconds s: $What" }
     Start-Sleep -Milliseconds 150
   }
@@ -254,6 +256,40 @@ function Get-MainWindow {
   $script:MainWindow
 }
 
+$Told = 0 # the process whose end was seen to
+$DumpKey = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$(Split-Path $App -Leaf)"
+New-Item -ItemType Directory -Force $Dumps | Out-Null
+New-Item $DumpKey -Force | Out-Null
+Set-ItemProperty $DumpKey DumpFolder $Dumps -Type ExpandString
+Set-ItemProperty $DumpKey DumpType 2 -Type DWord
+
+# The player ended and nobody had asked it to, or it failed while it closed. True when that was a crash.
+function Save-Crash {
+  if (-not $Player -or -not $Player.HasExited -or $Told -eq $Player.Id) { return $false }
+  $script:Told = $Player.Id
+  if ($Player.ExitCode -eq 0) { return $false }
+  $dump = Join-Path $Dumps "$(Split-Path $App -Leaf).$($Player.Id).dmp"
+  $size = -1
+  foreach ($look in 1..25) { # it is large, and written after the end
+    $file = Get-Item $dump -ErrorAction Ignore
+    if ($file -and $file.Length -gt 0 -and $file.Length -eq $size) { break }
+    $size = $file ? $file.Length : -1
+    Start-Sleep -Seconds 1
+  }
+  Write-Line ('CRASH the player {0} ended with 0x{1:X8}; {2}' -f $Player.Id, $Player.ExitCode, ($file ? "a dump of $([int]($size / 1MB)) MB" : 'there is no dump'))
+  Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $Player.StartTime } -ErrorAction Ignore |
+    Where-Object { $_.Message -match [regex]::Escape((Split-Path $App -Leaf)) } |
+    ForEach-Object { "$($_.TimeCreated) $($_.ProviderName)`n$($_.Message)`n" } | Set-Content (Join-Path $Out "crash-$($Player.Id)-events.txt")
+  $true
+}
+
+# The logs of every player, also of those whose profile goes.
+function Save-Logs {
+  $log = Get-ChildItem (Join-Path $LocalData 'logs') -File -ErrorAction Ignore
+  if (-not $log -or -not $Scenario) { return }
+  $log | Move-Item -Destination (New-Item -ItemType Directory -Force (Join-Path $Out "logs/$Scenario")) -Force -ErrorAction Ignore
+}
+
 function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media) {
   $start = [Diagnostics.ProcessStartInfo]::new($App)
   foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
@@ -261,7 +297,7 @@ function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media) {
   $start.UseShellExecute = $false
   $script:Player = [Diagnostics.Process]::Start($start)
   $script:MainWindow = Wait-For 'the window of the player' {
-    if ($Player.HasExited) { throw "The player ended with code $($Player.ExitCode)." }
+    if ($Player.HasExited) { Save-Crash | Out-Null; throw "The player ended with code $($Player.ExitCode)." }
     Get-AppWindows | Select-Object -First 1
   } 60
   [Desk]::SetForegroundWindow($MainWindow) | Out-Null
@@ -269,10 +305,16 @@ function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media) {
 }
 
 function Stop-Player {
+  $crashed = Save-Crash
   if ($Player -and -not $Player.HasExited) {
     foreach ($window in Get-AppWindows) { [Desk]::PostMessage($window, 0x10, 0, 0) | Out-Null }
-    if (-not $Player.WaitForExit(8000)) { Write-Line 'NOTE the player did not end within 8 s of closing its windows' }
+    if ($Player.WaitForExit(8000)) { $crashed = Save-Crash } else { Write-Line 'NOTE the player did not end within 8 s of closing its windows' }
   }
+  if ($crashed) { # else a step that waited for something has said it
+    $Journal.Add([pscustomobject]@{ Scenario = $Scenario; Step = '(the player)'; Result = 'failed'; Why = 'It crashed.'; Picture = '' })
+    Write-Line "FAIL $Scenario | (the player): it crashed."
+  }
+  if ($Player) { $script:Told = $Player.Id }
   Get-Process OkPlayer -ErrorAction Ignore | Stop-Process -Force
   Start-Sleep -Milliseconds 500
 }
@@ -287,11 +329,7 @@ function Scenario([string]$Name, [scriptblock]$Do) {
     try { Save-Picture 'FAILED scenario' -Screen } catch { }
   } finally {
     Stop-Player
-    $log = Get-ChildItem (Join-Path $LocalData 'logs') -File -ErrorAction Ignore
-    if ($log) {
-      $kept = New-Item -ItemType Directory -Force (Join-Path $Out "logs/$Name")
-      $log | Move-Item -Destination $kept -Force -ErrorAction Ignore
-    }
+    Save-Logs
   }
 }
 
@@ -586,6 +624,7 @@ function Read-Playlists { @((Get-Content (Join-Path $Profiles 'playlists.json') 
 # The newest is the first film; then the online video; then the other films. Its last entry is a file that is gone.
 function New-Profile([string]$Theme = 'Light', [switch]$NoHistory, [string]$Keybindings = '', [switch]$Playlists, [hashtable]$Look = @{}, [string[]]$Folders = @()) {
   Stop-Player
+  Save-Logs
   foreach ($folder in $Profiles, $LocalData) { if (Test-Path $folder) { Remove-Item $folder -Recurse -Force } }
   $posters = New-Item -ItemType Directory -Force (Join-Path $Profiles 'posters')
   $settings = [ordered]@{ version = 2; appearance = @{ theme = $Theme }; updates = @{ auto_check = $false } }

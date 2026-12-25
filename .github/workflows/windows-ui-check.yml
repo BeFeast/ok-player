@@ -100,7 +100,7 @@ jobs:
     name: Walk (${{ matrix.part.name }})
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 22 # the walk ends within 12; a dump takes its time
     strategy:
       fail-fast: false
       matrix:
@@ -151,8 +151,24 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Walk the windows
+        timeout-minutes: 12
         shell: pwsh
-        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -Only ${{ matrix.part.scenarios }} -GoogleSignIn:$${{ inputs.google-sign-in == true }}
+        run: ./scripts/windows-ui-check.ps1 -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check -Only ${{ matrix.part.scenarios }} -GoogleSignIn:$${{ inputs.google-sign-in == true }} -Dumps "$env:RUNNER_TEMP/ui-check-dumps"
+
+      - name: Read the dump of a crash
+        if: always()
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./scripts/windows-ui-check-crash.ps1 -Dumps "$env:RUNNER_TEMP/ui-check-dumps" -App artifacts/ui-check-app/OkPlayer.exe -Out artifacts/ui-check
+
+      - name: Keep the dump itself
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ui-check-${{ matrix.part.name }}-dump
+          path: ${{ runner.temp }}/ui-check-dumps
+          if-no-files-found: ignore
+          retention-days: 5
 
       - name: Upload the pictures and the journal
         if: always()
