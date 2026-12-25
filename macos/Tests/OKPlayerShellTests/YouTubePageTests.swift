@@ -6,16 +6,19 @@ private final class FakePage: YouTubePageServing {
     var requests: [[String: Any]] = []
     var fetchReply = #"{"signed":true,"signed_out":false,"rotated":[],"error":null}"#
     var fresh = false
+    /// The channels turn out to be of another account channel: the videos go.
+    var channelsDropVideos = false
+    private var videosFresh: Bool?
     var held: [() -> Void] = []
     var holdsFetches = false
 
-    static func view(fresh: Bool) -> String {
+    static func view(fresh: Bool, videosFresh: Bool) -> String {
         """
         {"title":"For Me","items":[{"id":"vidLegacy01","url":"https://www.youtube.com/watch?v=vidLegacy01",
         "title":"Kernel scheduling","channel_id":"UC_x5XG1OV2P6uZZ5FSM9Ttw","channel":"Dev Channel","duration":3723,
         "live":false,"premiere":false,"short":false,"viewed":false,"later":false,"starred":false,"taste":0}],
         "live":[],"total":1,"navigation":[],"prefs":{},"private":false,"damaged":false,"writable":true,
-        "can_undo":false,"has_more":false,"loaded":true,"subscriptions_fresh":\(fresh),"channels_fresh":\(fresh),
+        "can_undo":false,"has_more":false,"loaded":true,"subscriptions_fresh":\(videosFresh),"channels_fresh":\(fresh),
         "saved_topic":false}
         """.replacingOccurrences(of: "\"prefs\":{}", with: """
         "prefs":{"view_mode":"list","rail_visible":true,"hide_shorts":true,"live_mode":"separate",
@@ -26,8 +29,9 @@ private final class FakePage: YouTubePageServing {
     func send(_ request: [String: Any], reply: @escaping (Data?) -> Void) {
         requests.append(request)
         switch request["op"] as? String {
-        case "view": reply(Data(Self.view(fresh: fresh).utf8))
+        case "view": reply(Data(Self.view(fresh: fresh, videosFresh: videosFresh ?? (channelsDropVideos || fresh)).utf8))
         case "fetch":
+            if channelsDropVideos { videosFresh = request["feed"] as? String != "channels" }
             let answer = { [self] in fresh = true; reply(Data(fetchReply.utf8)) }
             if holdsFetches { held.append(answer) } else { answer() }
         default: reply(Data(#"{"changed":true}"#.utf8))
@@ -80,6 +84,50 @@ final class YouTubePageTests: XCTestCase {
         model.open("search:jazz")
         XCTAssertEqual(asked, 0)
         XCTAssertEqual((page.fetches().first?["cookies"] as? [Any])?.count, 0)
+    }
+
+    func testTheChannelOfTheAccountGoesWithItsListsOnlyAndIsKept() {
+        let page = FakePage()
+        page.fetchReply = #"{"signed":true,"channel":"1.0.100000000000000000001.lists"}"#
+        var kept: String?
+        let model = YouTubePageModel(service: page, account: YouTubePageAccount(cookies: { [cookie] reply in
+            reply([cookie]) { _ in }
+        }, connect: { $0(true) }, channel: { reply in reply(kept) { kept = $0 } }), isPrivate: false)
+        model.shown()
+        XCTAssertNil(page.fetches().last?["channel"])
+        XCTAssertEqual(kept, "1.0.100000000000000000001.lists")
+        model.reload()
+        XCTAssertEqual(page.fetches().last?["feed"] as? String, "subscriptions")
+        XCTAssertEqual(page.fetches().last?["channel"] as? String, kept)
+        for feed in ["channel:UC_x5XG1OV2P6uZZ5FSM9Ttw", "search:jazz"] {
+            model.open(feed)
+            XCTAssertEqual(page.fetches().last?["feed"] as? String, feed)
+            XCTAssertNil(page.fetches().last?["channel"])
+            XCTAssertEqual((page.fetches().last?["cookies"] as? [Any])?.count, 0)
+        }
+    }
+
+    func testVideosOfAnotherChannelAreReadAgainAfterTheChannels() {
+        let page = FakePage()
+        page.channelsDropVideos = true
+        let model = model(page)
+        model.shown()
+        XCTAssertEqual(page.fetches().map { $0["feed"] as? String }, ["channels", "subscriptions"])
+    }
+
+    func testTheCoreHearsTheKeptChannelBeforeItsSavedListsAreDrawn() {
+        let page = FakePage()
+        let model = YouTubePageModel(service: page, account: YouTubePageAccount(cookies: { [cookie] reply in
+            reply([cookie]) { _ in }
+        }, connect: { $0(true) }, channel: { reply in reply("1.0..lists") { _ in } }), isPrivate: false)
+        model.shown()
+        XCTAssertEqual(page.requests.prefix(2).map { $0["op"] as? String }, ["account", "view"])
+        XCTAssertEqual(page.requests.first?["channel"] as? String, "1.0..lists")
+        model.shown()
+        XCTAssertEqual(page.requests.filter { $0["op"] as? String == "account" }.count, 1)
+        model.accountReplaced()
+        model.shown()
+        XCTAssertEqual(page.requests.filter { $0["op"] as? String == "account" }.count, 2)
     }
 
     func testAPrivateSessionNeverAsksForTheAccountAndDropsAnEarlierReply() {

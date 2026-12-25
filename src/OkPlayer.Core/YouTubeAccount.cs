@@ -84,14 +84,21 @@ public sealed class YouTubeSignInRun : IDisposable
     private readonly Func<bool> _allowed;
     private readonly Action<IReadOnlyList<YouTubeCookie>> _rotated;
     private readonly Action? _ended;
+    private readonly Action<string>? _learned;
     private int _disposed;
 
     public YouTubeSignInRun(
         IReadOnlyList<YouTubeCookie> cookies, CancellationToken stopped, Func<bool> allowed,
-        Action<IReadOnlyList<YouTubeCookie>> rotated, Action? ended = null)
-        => (Cookies, Stopped, _allowed, _rotated, _ended) = (cookies, stopped, allowed, rotated, ended);
+        Action<IReadOnlyList<YouTubeCookie>> rotated, Action? ended = null, string? channel = null,
+        Action<string>? learned = null)
+        => (Cookies, Stopped, _allowed, _rotated, _ended, Channel, _learned)
+            = (cookies, stopped, allowed, rotated, ended, channel, learned);
 
     public IReadOnlyList<YouTubeCookie> Cookies { get; }
+
+    /// <summary>Which channel of the account its lists are of, in the words of the core. Null until YouTube said it,
+    /// and for a yt-dlp run, which has no use for it.</summary>
+    public string? Channel { get; }
 
     /// <summary>Cancelled when the sign-in is withdrawn from this run.</summary>
     public CancellationToken Stopped { get; }
@@ -101,6 +108,10 @@ public sealed class YouTubeSignInRun : IDisposable
 
     /// <summary>YouTube rotated these cookies while yt-dlp used them. Kept only for the same version.</summary>
     public void Rotated(IReadOnlyList<YouTubeCookie> changed) => _rotated(changed);
+
+    /// <summary>YouTube said which channel it is. Kept with the cookies, as long as they are, and only for the same
+    /// version.</summary>
+    public void Learned(string channel) => _learned?.Invoke(channel);
 
     public void Dispose()
     {
@@ -199,6 +210,11 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
     /// without it was made for refused videos only and serves nothing else. A random name of the sign-in follows, new
     /// for every one, so that the lists it read can be told from those of another.</summary>
     internal const string ForFeeds = "# OK Player: subscriptions ";
+
+    /// <summary>A line of the saved sign-in: <see cref="YouTubeSignInRun.Channel"/>. Not there in one of an earlier
+    /// version, and until YouTube was asked.</summary>
+    internal const string OfChannel = "# OK Player: channel ";
+    private const int MaxChannel = 256;
 
     /// <summary>Holds the name of the sign-in that read the saved lists. It says nothing about the account.</summary>
     internal const string ListsName = "youtube-lists-owner";
@@ -481,7 +497,8 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
     {
         lock (_gate)
         {
-            if (!Owns() || _isPrivate() || Load(out string? feeds) is not { } cookies || (feed && feeds is null))
+            if (!Owns() || _isPrivate() || Load(out string? feeds, out string? channel) is not { } cookies
+                || (feed && feeds is null))
                 return null;
             long version = _version;
             var active = new ActiveRun(cookies);
@@ -499,17 +516,22 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
                     lock (_gate)
                         _runs.Remove(active);
                     active.Ended.TrySetResult();
-                });
+                },
+                channel: feed ? channel : null,
+                learned: feed ? found => Learned(active, version, found) : null);
         }
     }
 
     // Under the lock. A private session, and a sign-out that is under way, read nothing.
-    private IReadOnlyList<YouTubeCookie>? Load() => Load(out _);
+    private IReadOnlyList<YouTubeCookie>? Load() => Load(out _, out _);
+
+    private IReadOnlyList<YouTubeCookie>? Load(out string? feeds) => Load(out feeds, out _);
 
     /// <param name="feeds">The name of the sign-in, also of an expired one, when it may read the subscriptions.</param>
-    private IReadOnlyList<YouTubeCookie>? Load(out string? feeds)
+    /// <param name="channel">What <see cref="Learned"/> kept.</param>
+    private IReadOnlyList<YouTubeCookie>? Load(out string? feeds, out string? channel)
     {
-        feeds = null;
+        (feeds, channel) = (null, null);
         if (_hidden || _isPrivate())
             return null;
         byte[]? plain = null;
@@ -520,7 +542,10 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
                 return null;
             plain = _protector.Unprotect(ReadFile());
             string text = Encoding.UTF8.GetString(plain);
-            feeds = text.Split('\n').FirstOrDefault(line => line.StartsWith(ForFeeds, StringComparison.Ordinal))?[ForFeeds.Length..];
+            string[] lines = text.Split('\n');
+            string? Note(string name) =>
+                lines.FirstOrDefault(line => line.StartsWith(name, StringComparison.Ordinal))?[name.Length..];
+            (feeds, channel) = (Note(ForFeeds), Note(OfChannel));
             var cookies = YouTubeCookies.ParseNetscape(text).Where(YouTubeCookies.IsAccountCookie).ToList();
             return YouTubeCookies.HasSignIn(cookies, _now()) ? cookies : null;
         }
@@ -603,46 +628,72 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
     /// <summary>Keep the cookies of a sign-in just made, as an attempt of its own.</summary>
     public bool Save(IReadOnlyList<YouTubeCookie> cookies) => BeginSignIn()?.Save(cookies) ?? false;
 
-    private bool Store(IReadOnlyList<YouTubeCookie> cookies, string? feeds)
+    private bool Store(IReadOnlyList<YouTubeCookie> cookies, string? feeds, string? channel = null)
     {
         var account = cookies.Where(YouTubeCookies.IsAccountCookie).ToList();
         if (!YouTubeCookies.HasSignIn(account, _now()))
             return false;
         byte[]? plain = null;
         string staged = $"{FilePath}.{Guid.NewGuid():N}.tmp";
+        bool done = false;
         try
         {
-            plain = Encoding.UTF8.GetBytes(YouTubeCookies.NetscapeText(account) + (feeds is null ? "" : ForFeeds + feeds + "\n"));
+            plain = Encoding.UTF8.GetBytes(YouTubeCookies.NetscapeText(account)
+                + (feeds is null ? "" : ForFeeds + feeds + "\n") + (channel is null ? "" : OfChannel + channel + "\n"));
             Directory.CreateDirectory(_directory);
-            File.WriteAllBytes(staged, _protector.Protect(plain)); // never the clear text
-            Replace(staged);
-            return true;
+            byte[] kept = _protector.Protect(plain); // never the clear text
+            if (kept.Length > MaxBytes)
+                return false; // Load would refuse it, and the sign-in there is would be lost
+            if (_isPrivate())
+                return false; // the session became private meanwhile
+            File.WriteAllBytes(staged, kept);
+            return done = Replace(staged);
         }
         catch (Exception e) when (IsStorageFailure(e))
         {
-            Delete(staged);
             return false;
         }
         finally
         {
+            if (!done)
+                Discard(staged);
             if (plain is not null)
                 CryptographicOperations.ZeroMemory(plain);
         }
     }
 
+    /// <summary>A file was held when it was to be moved or removed. Waits before the next try.</summary>
+    internal Action Held { get; init; } = () => Thread.Sleep(30);
+
     // A virus scanner may hold the file that was written a moment ago.
-    private void Replace(string staged)
+    internal bool Discard(string staged)
     {
         for (int attempt = 0; ; attempt++)
         {
+            if (Delete(staged))
+                return true;
+            if (attempt >= ViewerFile.Retries)
+                return false; // the next start removes it
+            Held();
+        }
+    }
+
+    // The same, for the file that is replaced. The session may become private while this waits.
+    /// <returns>False in a private session, which leaves the file as it is.</returns>
+    private bool Replace(string staged)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            if (_isPrivate())
+                return false;
             try
             {
                 File.Move(staged, FilePath, overwrite: true);
-                return;
+                return true;
             }
             catch (Exception e) when (attempt < ViewerFile.Retries && (e is IOException or UnauthorizedAccessException))
             {
-                Thread.Sleep(30);
+                Held();
             }
         }
     }
@@ -657,8 +708,23 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             // private session. A run that a private session stopped stays stopped when that session ends.
             if (run.Withdrawn || version != _version || _isPrivate())
                 return;
-            if (Load(out string? feeds) is { } saved && Store(YouTubeCookies.Merge(saved, changed, run.Known), feeds))
+            if (Load(out string? feeds, out string? channel) is { } saved
+                && Store(YouTubeCookies.Merge(saved, changed, run.Known), feeds, channel))
                 run.Known = YouTubeCookies.Merge(run.Known, changed, run.Known);
+        }
+    }
+
+    // As for rotated cookies: only for the sign-in the run was handed.
+    private void Learned(ActiveRun run, long version, string channel)
+    {
+        if (channel.Length is 0 or > MaxChannel || channel.Any(char.IsControl))
+            return;
+        lock (_gate)
+        {
+            if (run.Withdrawn || version != _version || _isPrivate())
+                return;
+            if (Load(out string? feeds) is { } saved && feeds is not null)
+                Store(saved, feeds, channel);
         }
     }
 

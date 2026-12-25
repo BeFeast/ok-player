@@ -12,6 +12,7 @@
 //! - Account feeds need a live browse sign-in
 //!   ([`has_youtube_browse_sign_in`]: `LOGIN_INFO` plus an `*APISID` cookie).
 //! - Only `youtube.com` cookies are sent, and only to the youtube.com origin.
+//!   The channel ([`AccountChannel`]) goes with them.
 //!
 //! The reply parser walks the JSON tree under hard depth and node limits and
 //! understands both card families YouTube serves during its migration: the
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::youtube_access::{WebCookie, has_youtube_browse_sign_in};
+use crate::youtube_channel::AccountChannel;
 use crate::youtube_signing::{
     YOUTUBE_ORIGIN, YOUTUBE_WEB_HOST, build_sapisidhash, filter_youtube_cookies,
     format_cookie_header, parse_set_cookie_headers, read_bounded,
@@ -254,7 +256,7 @@ enum Signing {
 }
 
 /// Read-only Innertube client for the YouTube manager.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct YoutubeBrowseClient {
     origin: String,
     timeout: Duration,
@@ -262,6 +264,15 @@ pub struct YoutubeBrowseClient {
     page_id: Option<String>,
     fixed_now: Option<u64>,
     rotated: Option<Arc<Mutex<Vec<WebCookie>>>>,
+}
+
+impl std::fmt::Debug for YoutubeBrowseClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Neither the account's channel nor its cookies.
+        f.debug_struct("YoutubeBrowseClient")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for YoutubeBrowseClient {
@@ -300,6 +311,18 @@ impl YoutubeBrowseClient {
         self
     }
 
+    /// Read the account's lists as this channel, or without one as YouTube does
+    /// for a request that names none: the personal channel.
+    #[must_use]
+    pub fn with_channel(self, channel: Option<&AccountChannel>) -> Self {
+        match channel {
+            Some(channel) => {
+                self.with_account(channel.auth_user(), channel.page_id().map(str::to_owned))
+            }
+            None => self.with_account(0, None),
+        }
+    }
+
     /// Collect the cookies YouTube rotates in every signed reply, also in one
     /// that is an error ([`BrowsePage::rotated_cookies`] has those of a page).
     #[must_use]
@@ -315,6 +338,33 @@ impl YoutubeBrowseClient {
                 .unwrap_or_default()
                 .as_secs()
         })
+    }
+
+    /// Ask YouTube's own web page which channel of the account is active. Only
+    /// the cookies say who asks. Account only, one request, no redirects.
+    pub fn fetch_active_channel(
+        &self,
+        identity: BrowseIdentity<'_>,
+    ) -> Result<AccountChannel, BrowseError> {
+        let Signing::Signed { cookie, .. } = self.account_signing(identity)? else {
+            return Err(BrowseError::SignInRequired);
+        };
+        let response = self
+            .agent()
+            .get(format!("{}/", self.origin))
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Accept", "text/html")
+            .header("Cookie", cookie.as_str())
+            .call()
+            .map_err(|_| BrowseError::Network)?;
+        self.rotations(&response);
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(BrowseError::Http(status));
+        }
+        let page = read_bounded(response.into_body(), MAX_REPLY_BYTES)
+            .ok_or(BrowseError::ReplyTooLarge)?;
+        AccountChannel::from_page(&String::from_utf8_lossy(&page)).ok_or(BrowseError::InvalidReply)
     }
 
     /// The chronological subscriptions feed (`FEsubscriptions`). Account only.
@@ -436,17 +486,41 @@ impl YoutubeBrowseClient {
         })
     }
 
-    fn fetch(&self, path: &str, body: Value, signing: Signing) -> Result<BrowsePage, BrowseError> {
-        let now = self.now();
-        let agent = ureq::Agent::new_with_config(
+    fn agent(&self) -> ureq::Agent {
+        ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
                 .timeout_global(Some(self.timeout))
                 .timeout_connect(Some(self.timeout.min(Duration::from_secs(3))))
                 .max_redirects(0)
                 .http_status_as_error(false)
                 .build(),
+        )
+    }
+
+    /// The cookies a reply to a signed request replaces.
+    fn rotations(&self, response: &ureq::http::Response<ureq::Body>) -> Vec<WebCookie> {
+        let rotated = parse_set_cookie_headers(
+            response
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok()),
+            YOUTUBE_WEB_HOST,
+            self.now(),
         );
-        let mut request = agent
+        if let Some(collected) = &self.rotated {
+            collected
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(rotated.iter().cloned());
+        }
+        rotated
+    }
+
+    fn fetch(&self, path: &str, body: Value, signing: Signing) -> Result<BrowsePage, BrowseError> {
+        let now = self.now();
+        let mut request = self
+            .agent()
             .post(format!("{}{path}", self.origin))
             .header("User-Agent", WEB_USER_AGENT)
             .header("Content-Type", "application/json")
@@ -474,24 +548,10 @@ impl YoutubeBrowseClient {
             .map_err(|_| BrowseError::Network)?;
         let status = response.status().as_u16();
         let rotated_cookies = if signed {
-            parse_set_cookie_headers(
-                response
-                    .headers()
-                    .get_all("set-cookie")
-                    .iter()
-                    .filter_map(|value| value.to_str().ok()),
-                YOUTUBE_WEB_HOST,
-                now,
-            )
+            self.rotations(&response)
         } else {
             Vec::new()
         };
-        if let Some(collected) = &self.rotated {
-            collected
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(rotated_cookies.iter().cloned());
-        }
         if status == 429 {
             return Err(BrowseError::RateLimited);
         }
