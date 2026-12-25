@@ -343,7 +343,7 @@ fn virtual_ambiguous_cyclic_and_denied_ancestry_cannot_authorize_a_title() {
         ancestry(vec![virtual_view]),
         ancestry(vec![root(800), root(801)]),
         ancestry(vec![film(3), root(800)]),
-        (403, vec![]),
+        (404, vec![]),
         page(vec![film(5)]),
         (401, vec![]),
     ]);

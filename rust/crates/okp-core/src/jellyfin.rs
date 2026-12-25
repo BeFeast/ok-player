@@ -1092,7 +1092,7 @@ impl Jellyfin {
 
     fn activate(
         &mut self,
-        server: Server,
+        mut server: Server,
         login: &Value,
         credential: Option<credential::Credential>,
         scope: Scope,
@@ -1105,6 +1105,8 @@ impl Jellyfin {
             reply["hint"] = hint.into();
         }
         self.viewing.authenticate(server.origin(), login);
+        let user = login["User"]["Id"].as_str();
+        server.user = user.and_then(|id| Uuid::parse_str(id).ok());
         self.credential = credential;
         self.scope = scope;
         self.session = Session::Ready(Arc::new(server));
@@ -1170,7 +1172,7 @@ impl Jellyfin {
         }
         self.music.close(&self.libraries.gone(&closed));
         self.queue.revoke_folders(&closed, &titles, &self.catalogue);
-        self.remote.doubted.extend(titles);
+        self.remote.refused = true;
         closed
     }
 
@@ -1214,7 +1216,7 @@ fn fields(browse: bool) -> &'static str {
 fn later(error: &Failure) -> bool {
     matches!(
         error,
-        Failure::Unavailable | Failure::RateLimited | Failure::Redirect
+        Failure::Unavailable | Failure::RateLimited | Failure::Redirect | Failure::AccountClosed
     )
 }
 
@@ -1236,12 +1238,25 @@ fn title(
         ],
     )?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-    let row = rows.first().ok_or(Failure::NotListed)?;
-    let same = row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) == Some(item);
-    if !same || rows.len() > 1 {
+    match rows.as_slice() {
+        [] => Err(Failure::NotListed),
+        [row] => allowed(server, visibility, item, row),
+        _ => Err(Failure::InvalidReply),
+    }
+}
+
+/// `row`, which the server gave for `item`, as a shelf would list it, when the content policy allows
+/// it.
+fn allowed(
+    server: &Server,
+    visibility: &Visibility,
+    item: Uuid,
+    row: &Value,
+) -> Result<Value, Failure> {
+    if row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) != Some(item) {
         return Err(Failure::InvalidReply);
     }
-    visibility.prepare(server, rows)?;
+    visibility.prepare(server, std::slice::from_ref(row))?;
     let film = matches!(
         row["Type"].as_str(),
         Some("Movie" | "Episode" | "Video" | "MusicVideo")

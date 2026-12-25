@@ -553,6 +553,10 @@ fn library_answer(target: &str, refuses: bool) -> (u16, Value) {
             json!({"User":{"Name":"Viewer","Id":user},"ServerId":user,"AccessToken":"private-token"}),
         );
     }
+    if target.contains("/Users/Me") {
+        let user = "00000000-0000-0000-0000-000000000021";
+        return (200, json!({"Id":user,"Name":"Viewer"}));
+    }
     if target.contains("/UserViews") {
         let view = |id: &str, name: &str| json!({"Id":id,"Name":name,"Type":"CollectionFolder","CollectionType":"tvshows"});
         return page(vec![view(CLOSED, "Closed"), view(OPEN, "Open")]);
@@ -560,7 +564,9 @@ fn library_answer(target: &str, refuses: bool) -> (u16, Value) {
     for (library, name) in [(CLOSED, "Closed"), (OPEN, "Open")] {
         if target.contains(&format!("parentId={library}")) {
             if library == CLOSED && refuses {
-                return (403, json!({}));
+                // The text and the status of a real server.
+                let refusal = "Viewer is not permitted to access Library Closed.";
+                return (401, refusal.into());
             }
             return page(vec![json!({"Id":show(library),"ParentId":library,
                 "Name":format!("{name} show"),"Type":"Series"})]);

@@ -426,7 +426,7 @@ pub(super) fn prepare(
 ) -> Result<Value, Failure> {
     let title = super::field(row, "title")?;
     let item = Uuid::parse_str(id).map_err(|_| Failure::InvalidRequest)?;
-    let info = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let info = server.playback_info(item)?;
     let sources = info["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;
