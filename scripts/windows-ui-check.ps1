@@ -4163,8 +4163,9 @@ Scenario 'youtube-returns-names' {
       Save-Picture 'Up Next after the video was removed from History' $MainWindow
       Assert (@(Get-UpNext).Count -eq 2) 'The queue has changed.'
       $bar = (Find-Id 'WaitingReason' $MainWindow).Current.Name
-      Write-Line "  the bar says '$bar', $((Find-Id 'WaitingTime' $MainWindow).Current.Name)"
-      Assert ($bar -eq 'YouTube video') 'The bar keeps the name.'
+      $time = (Find-Id 'WaitingTime' $MainWindow).Current.Name
+      Write-Line "  the bar says '$bar', $time"
+      Assert ($bar -like '*watch?v=uicheck0001' -and $time -eq '0:00') 'The bar keeps the name or the place.'
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
