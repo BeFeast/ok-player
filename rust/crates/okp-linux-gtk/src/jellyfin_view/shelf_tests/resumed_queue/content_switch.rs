@@ -708,42 +708,6 @@ fn an_album_that_was_opened_during_an_outage_has_its_songs_later() {
     });
 }
 
-/// The client keeps one place in the list of albums. The Music page was still reading it as the
-/// viewer opened the same library, and must not move it again after that.
-#[test]
-#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn load_more_goes_on_after_the_music_page_was_reading_the_same_albums() {
-    on_gtk_thread(|| {
-        let server = two_films_and_an_album();
-        server.host.more_albums.store(100, Ordering::SeqCst);
-        let folder = tempfile::tempdir().unwrap();
-        let player = Player::plain_start(folder.path());
-        player.sign_in(&server);
-        let on_page = || player.library.model.borrow().music_albums.len();
-        assert_eq!(on_page(), 100);
-
-        player.library.model.borrow_mut().music_albums.clear();
-        player.library.fetch_music_albums_for_shell();
-        player.until("the page has read its first albums", || on_page() == 36);
-        player.library.open_root(MUSIC); // behind the second page, and ahead of the third
-        player.settle();
-        assert_eq!(on_page(), 72, "the client refused the third");
-        let later = Instant::now().checked_sub(Duration::from_secs(3600));
-        let failed = &player.library.albums_failed;
-        failed.set(failed.get().and(later));
-        player.poll();
-        player.settle();
-
-        for listed in [36, 72, 100] {
-            let text = player.library.status.text();
-            assert!(!player.library.status.is_visible(), "{listed}: {text}");
-            assert_eq!(player.library.model.borrow().path[0].entries.len(), listed);
-            player.library.load_more();
-            player.settle();
-        }
-    });
-}
-
 /// The switch was turned on during the sign-in, and off again with a hidden library open.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]

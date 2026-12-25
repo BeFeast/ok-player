@@ -1,7 +1,7 @@
 //! Session-local shelves. Only rows projected from a server response can
 //! authorize playback. Discovery never sends the filters to the server.
 
-use super::{Failure, item, viewing::Viewing};
+use super::{Failure, item, libraries::Reader, viewing::Viewing};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,13 +25,40 @@ pub(super) enum Shelf {
     Movies(u32),
     Children(uuid::Uuid, uuid::Uuid, u32),
     // Album covers and audio grants must never authorize video commands.
-    Music(uuid::Uuid, uuid::Uuid, u32),
+    // Each reader of a library has its albums; songs are always under `Reader::Viewer`.
+    Music(uuid::Uuid, uuid::Uuid, Reader, u32),
     // Songs listed by any other directory, such as a playlist. They keep the
     // server's order and, like Music, only authorize the audio handoff.
     Tracks(uuid::Uuid, uuid::Uuid, u32),
     /// Rows a paired phone was given or chose. Last, so that a row the window
     /// lists itself always wins.
     Offered,
+}
+
+/// The folders that listed a title, each under its library.
+pub(super) struct Source {
+    folder_only: bool,
+    folders: HashSet<(uuid::Uuid, uuid::Uuid)>,
+}
+
+impl Source {
+    /// These folders are closed. Whether the title `id` is still open to the account: through
+    /// another folder that listed it then, or through whatever lists it now.
+    pub(super) fn survives(
+        &mut self,
+        closed: &HashSet<(uuid::Uuid, uuid::Uuid)>,
+        catalogue: &Catalogue,
+        id: &str,
+    ) -> bool {
+        self.folders.retain(|folder| !closed.contains(folder));
+        if self.folder_only && self.folders.is_empty() {
+            if catalogue.row(id).is_err() {
+                return false;
+            }
+            *self = catalogue.source(id);
+        }
+        true
+    }
 }
 
 struct Page {
@@ -433,7 +460,7 @@ impl Catalogue {
                 && key != Shelf::Single
                 && key != shelf
                 && !matches!((shelf,key), (Shelf::Children(r,p,0),Shelf::Children(a,b,_)) if (r,p)==(a,b))
-                && !matches!((shelf,key), (Shelf::Music(r,p,0),Shelf::Music(a,b,_)) if (r,p)==(a,b))
+                && !matches!((shelf,key), (Shelf::Music(r,p,who,0),Shelf::Music(a,b,other,_)) if (r,p,who)==(a,b,other))
                 && !matches!((shelf,key), (Shelf::Tracks(r,p,0),Shelf::Tracks(a,b,_)) if (r,p)==(a,b))
                 && !(shelf == Shelf::Movies(0) && matches!(key, Shelf::Movies(_)))
         };
@@ -464,7 +491,7 @@ impl Catalogue {
         // track. Keep the completion marker for the preceding pages.
         if !rows.is_empty()
             || (complete
-                && (matches!(shelf, Shelf::Music(r,p,1..) if r != p)
+                && (matches!(shelf, Shelf::Music(r,p,_,1..) if r != p)
                     || matches!(shelf, Shelf::Tracks(_, _, 1..))))
         {
             self.generation += 1;
@@ -779,7 +806,7 @@ impl Catalogue {
         self.title(id).is_ok()
             || self.pages.iter().any(|(shelf, page)| {
                 (matches!(shelf, Shelf::Children(..) | Shelf::Offered)
-                    || matches!(shelf, Shelf::Music(r, p, _) if r == p))
+                    || matches!(shelf, Shelf::Music(r, p, ..) if r == p))
                     && page
                         .rows
                         .iter()
@@ -796,9 +823,10 @@ impl Catalogue {
         root: uuid::Uuid,
         album: uuid::Uuid,
     ) -> Result<Vec<&Value>, Failure> {
+        let first = Shelf::Music(root, album, Reader::Viewer, 0);
         let pages = self
             .pages
-            .range(Shelf::Music(root, album, 0)..=Shelf::Music(root, album, u32::MAX));
+            .range(first..=Shelf::Music(root, album, Reader::Viewer, u32::MAX));
         if pages.clone().next().is_none() {
             return self.directory_tracks(root, album);
         }
@@ -872,13 +900,38 @@ impl Catalogue {
         self.pages.remove(&Shelf::Following);
     }
 
-    pub(super) fn folder_only(&self, id: &str) -> bool {
+    /// Where the row `id` comes from, for a refusal that is answered later: its pages may have made
+    /// room for others by then.
+    pub(super) fn source(&self, id: &str) -> Source {
+        let folders = self.pages.iter().filter_map(|(shelf, page)| match *shelf {
+            Shelf::Children(root, parent, _) if page.rows.iter().any(|row| row["id"] == id) => {
+                Some((root, parent))
+            }
+            _ => None,
+        });
+        Source {
+            folder_only: self.folder_only(id),
+            folders: folders.collect(),
+        }
+    }
+
+    fn folder_only(&self, id: &str) -> bool {
         !self.pages.iter().any(|(shelf, page)| {
             !matches!(
                 shelf,
                 Shelf::Children(..) | Shelf::Music(..) | Shelf::Tracks(..) | Shelf::Offered
             ) && page.rows.iter().any(|row| row["id"] == id)
         })
+    }
+
+    /// The account may not open these folders, each under its library, any more.
+    pub(super) fn forget_folders(&mut self, closed: &HashSet<(uuid::Uuid, uuid::Uuid)>) {
+        self.pages.retain(|shelf, _| match *shelf {
+            Shelf::Children(root, parent, _)
+            | Shelf::Music(root, parent, _, _)
+            | Shelf::Tracks(root, parent, _) => !closed.contains(&(root, parent)),
+            _ => true,
+        });
     }
 
     pub(super) fn forget_children(&mut self) {

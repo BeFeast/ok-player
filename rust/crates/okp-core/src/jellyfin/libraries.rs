@@ -15,7 +15,22 @@ struct Folder {
     music: bool,
     /// Seasons, series, playlists and albums have an intrinsic item order.
     ordered: bool,
-    next: Option<(u32, bool, Option<Sort>)>,
+    /// Where each reader goes on.
+    next: [Option<Cursor>; 2],
+    /// How far the songs of an album were read without a gap. They are one list for both readers.
+    songs: u32,
+}
+
+type Cursor = (u32, bool, Option<Sort>);
+
+/// Who reads a folder. Each keeps a place of its own, so a page that lists all albums and a viewer
+/// who opens the same library do not stop each other.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Reader {
+    #[default]
+    Viewer,
+    Albums,
 }
 
 /// A library order is applied by the server before pagination, so every
@@ -60,6 +75,10 @@ impl Sort {
 #[derive(Default)]
 pub(super) struct Libraries {
     folders: HashMap<(Uuid, Uuid), Folder>,
+    /// The folders that were listed in a folder, all under the library that comes first.
+    inside: HashMap<(Uuid, Uuid), HashSet<Uuid>>,
+    /// What refusals have closed since [`Libraries::take_refused`].
+    refused: HashSet<(Uuid, Uuid)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -73,6 +92,9 @@ pub(super) struct Page {
     music: bool,
     #[serde(default)]
     sort: Option<Sort>,
+    /// `albums` only with `music`.
+    #[serde(default)]
+    reader: Reader,
 }
 
 /// The visible roots as entries, in server order.
@@ -215,6 +237,7 @@ fn entry(row: &Value, is_folder: bool) -> Option<Value> {
 impl Libraries {
     pub(super) fn load(&mut self, visibility: &Visibility) -> Value {
         self.folders.clear();
+        self.inside.clear();
         let mut roots = Vec::new();
         for row in visibility.roots() {
             let (Some(root), Some(node)) = (id(row), entry(row, true)) else {
@@ -232,7 +255,8 @@ impl Libraries {
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case("music")),
                     ordered: false,
-                    next: None,
+                    next: [None; 2],
+                    songs: 0,
                 },
             );
             roots.push(node);
@@ -244,6 +268,63 @@ impl Libraries {
         self.folders.is_empty()
     }
 
+    /// The server refuses this folder. It is closed in every library that lists it, and so is what
+    /// can be reached only through it. A library stays on the list: the content policy issued it,
+    /// and the server is asked again when it is opened. Returns what was closed.
+    fn refuse(&mut self, parent: Uuid) -> HashSet<(Uuid, Uuid)> {
+        let keys = self.folders.keys().filter(|(_, folder)| *folder == parent);
+        let roots: Vec<_> = keys.map(|(root, _)| *root).collect();
+        let closed = roots.into_iter().flat_map(|root| self.close(root, parent));
+        closed.collect()
+    }
+
+    fn close(&mut self, root: Uuid, parent: Uuid) -> HashSet<(Uuid, Uuid)> {
+        self.inside.remove(&(root, parent));
+        if root != parent {
+            // Listed again by one of them, it is open through that one only.
+            let folders = self.inside.iter_mut().filter(|(key, _)| key.0 == root);
+            folders.for_each(|(_, children)| {
+                children.remove(&parent);
+            });
+        }
+        let mut open = HashSet::from([root]);
+        let mut next = vec![root];
+        while let Some(folder) = next.pop() {
+            for &child in self.inside.get(&(root, folder)).into_iter().flatten() {
+                if open.insert(child) {
+                    next.push(child);
+                }
+            }
+        }
+        let mut closed = HashSet::from([(root, parent)]);
+        self.folders.retain(|&(library, folder), _| {
+            let stays = library != root || open.contains(&folder);
+            if !stays {
+                closed.insert((library, folder));
+            }
+            stays
+        });
+        self.inside.retain(|key, _| !closed.contains(key));
+        if let Some(library) = self.folders.get_mut(&(root, parent)) {
+            library.next = [None; 2];
+        }
+        closed
+    }
+
+    /// What a refusal has closed, each folder under its library.
+    pub(super) fn take_refused(&mut self) -> HashSet<(Uuid, Uuid)> {
+        std::mem::take(&mut self.refused)
+    }
+
+    /// The closed folders that no other library lists.
+    pub(super) fn gone(&self, closed: &HashSet<(Uuid, Uuid)>) -> HashSet<Uuid> {
+        let mut gone: HashSet<_> = closed.iter().map(|(_, folder)| *folder).collect();
+        for key in self.folders.keys().filter(|key| !closed.contains(*key)) {
+            gone.remove(&key.1);
+        }
+        gone
+    }
+
     /// A page request for a phone, which repeats a page after a lost reply and
     /// can share a folder with another phone. It always uses one order per
     /// folder, so any offset continues the same list. Only an issued folder
@@ -251,13 +332,14 @@ impl Libraries {
     pub(super) fn continue_at(&mut self, root: Uuid, parent: Uuid, offset: u32) -> Option<Page> {
         let folder = self.folders.get_mut(&(root, parent))?;
         let sort = (!folder.ordered).then_some(Sort::Title);
-        folder.next = Some((offset, false, sort));
+        folder.next[Reader::Viewer as usize] = Some((offset, false, sort));
         Some(Page {
             root,
             parent,
             offset,
             music: false,
             sort,
+            reader: Reader::Viewer,
         })
     }
 
@@ -311,8 +393,10 @@ impl Libraries {
                 virtual_parent: scope.virtual_parent || virtual_folder(row),
                 music: false,
                 ordered: true,
-                next: None,
+                next: [None; 2],
+                songs: 0,
             });
+            self.inside.entry((root, root)).or_default().insert(series);
             found.push(node);
         }
         Ok(found)
@@ -330,6 +414,7 @@ impl Libraries {
             offset,
             music,
             sort,
+            reader,
         }: Page,
     ) -> Result<Value, Failure> {
         let key = (root, parent);
@@ -350,8 +435,11 @@ impl Libraries {
         // A page continues only the cursor issued for the same order. A reply
         // for an order the shell has since replaced cannot extend its list.
         if !visibility.not_denied(parent)
-            || (offset != 0 && Some((offset, music, sort)) != scope.next)
+            || (offset != 0 && Some((offset, music, sort)) != scope.next[reader as usize])
             || (music && !scope.music)
+            || (reader == Reader::Albums && !music)
+            // The other reader has begun the list anew, and is not here yet.
+            || (songs && offset > scope.songs)
         {
             return Err(Failure::InvalidRequest);
         }
@@ -397,10 +485,11 @@ impl Libraries {
         let page = server.get("/Items", &query);
         let page = match page {
             Err(Failure::Denied) => {
-                // Retire the navigation grants even if a later request reaches
-                // the core before the shell has removed the now-inaccessible rows.
-                self.folders.clear();
-                catalogue.forget_children();
+                // Retire the grants even if a later request reaches the core before the shell has
+                // removed the now-inaccessible rows. The other folders were not refused.
+                let closed = self.refuse(parent);
+                catalogue.forget_folders(&closed);
+                self.refused.extend(closed);
                 return Ok(json!({"accessDenied":true,"error":Failure::Denied.message()}));
             }
             other => other?,
@@ -523,7 +612,8 @@ impl Libraries {
                         virtual_parent: scope.virtual_parent || virtual_folder(row),
                         music: albums,
                         ordered: scope.ordered || ordered_folder(row),
-                        next: None,
+                        next: [None; 2],
+                        songs: 0,
                     },
                 ));
             } else if !music && node["kind"] == "Photo" {
@@ -569,8 +659,10 @@ impl Libraries {
             entries.sort_by_key(track_order);
         }
         if music {
+            // The songs of an album are one list, whoever reads them.
+            let reader = if albums { reader } else { Reader::Viewer };
             catalogue.update(
-                Shelf::Music(root, parent, offset),
+                Shelf::Music(root, parent, reader, offset),
                 json!({"items":entries, "nextOffset":next}),
                 viewing,
             )?;
@@ -587,6 +679,10 @@ impl Libraries {
                 viewing,
             )?;
         }
+        if !grants.is_empty() {
+            let children = grants.iter().map(|((_, child), _)| *child);
+            self.inside.entry(key).or_default().extend(children);
+        }
         for (key, grant) in grants {
             self.folders
                 .entry(key)
@@ -597,10 +693,18 @@ impl Libraries {
                 })
                 .or_insert(grant);
         }
+        let mut places = scope.next;
+        places[reader as usize] = next.map(|n| (n, music, sort));
+        let read = if offset == 0 {
+            end
+        } else {
+            end.max(scope.songs)
+        };
         self.folders.insert(
             key,
             Folder {
-                next: next.map(|n| (n, music, sort)),
+                next: places,
+                songs: read,
                 ..scope
             },
         );
