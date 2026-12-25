@@ -3258,3 +3258,45 @@ fn pictures_stay_on_the_disk_only_for_a_file_that_history_may_name() {
     assert!(play_list(&run.state, vec![folder.item(1)]));
     assert!(!kept(), "it has closed");
 }
+
+/// #1641
+#[test]
+fn a_file_removed_from_history_under_a_song_stays_out_when_it_comes_back() {
+    type Forget = fn(&mut PlayerState, &PlaylistItem);
+    let ways: [Option<Forget>; 3] = [
+        Some(|state, film| {
+            assert!(state.history.remove_source_persisted(film, false).unwrap());
+            forget_source(state, film);
+        }),
+        Some(|state, _| {
+            clear_history_state(state).unwrap();
+        }),
+        None,
+    ];
+    for forget in ways {
+        let folder = Folder::new();
+        let run = folder.start();
+        let film = folder.item(0);
+        assert!(play_list(&run.state, vec![film.clone()]));
+        run.until_loaded();
+        seek_absolute(&run.state, 60.0);
+        run.until("it plays on", |run| run.position() > 60.0);
+        run.play_a_song(&folder);
+        assert!(run.lists(&run.state.borrow(), &film));
+        if let Some(forget) = forget {
+            forget(&mut run.state.borrow_mut(), &film);
+        }
+        assert_eq!(
+            crate::music_lane::swap_lanes(&run.state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        run.until_loaded();
+        run.until("it goes on where it was", |run| run.position() > 60.0);
+        save_current_progress(&run.state);
+        assert_eq!(run.lists(&run.state.borrow(), &film), forget.is_none());
+
+        assert!(play_list(&run.state, vec![film]));
+        run.until_loaded();
+        run.is_public();
+    }
+}

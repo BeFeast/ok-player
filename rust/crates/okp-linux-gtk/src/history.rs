@@ -92,6 +92,11 @@ impl HistoryStore {
         self.0.dispatched(source, loaded, intent);
     }
 
+    /// A parked page is back; see [`ShellHistory::returned_as`].
+    pub fn returned_as(&mut self, intent: HistoryOpenIntent) {
+        self.0.returned_as(intent);
+    }
+
     /// How the open media was opened; see [`ShellHistory::current_intent`].
     pub fn current_intent(&self) -> HistoryOpenIntent {
         self.0.current_intent()

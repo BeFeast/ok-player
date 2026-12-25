@@ -319,6 +319,17 @@ pub(crate) fn media_info_sheet(
     })
 }
 
+/// The name of a Media Information window about a title of the Jellyfin library.
+const LIBRARY_TITLE: &str = "okp-library-title";
+
+/// The library is hidden or left: nothing goes on naming a title of it.
+pub(crate) fn close_library_media_info(state: &Rc<RefCell<PlayerState>>) {
+    let window = existing_companion_window(state, CompanionWindowKind::MediaInfo);
+    if let Some(window) = window.filter(|window| window.widget_name() == LIBRARY_TITLE) {
+        window.close();
+    }
+}
+
 pub(crate) fn show_media_info_window(
     parent: &gtk::ApplicationWindow,
     state: &Rc<RefCell<PlayerState>>,
@@ -342,6 +353,10 @@ pub(crate) fn show_media_info_window(
         "Media Information",
     );
     window.add_css_class("okp-media-info-window");
+    let open = state.borrow().current_url.clone();
+    if open.is_some_and(|open| okp_core::jellyfin::is_direct_play(&open)) {
+        window.set_widget_name(LIBRARY_TITLE);
+    }
     apply_settings_window_theme(&window, &state.borrow().settings);
     watch_system_settings_theme(&window, Rc::clone(state));
 
