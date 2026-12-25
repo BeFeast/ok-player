@@ -749,6 +749,8 @@ public sealed class FakeServer : IDisposable
     public readonly ConcurrentQueue<string> Calls = new ConcurrentQueue<string>();
     /// <summary>Connections are taken, and nothing is ever said.</summary>
     public volatile bool Silent;
+    /// <summary>A request is read, and its answer waits until this is false.</summary>
+    public volatile bool Hold;
     public int Port { get { return ((IPEndPoint)_listener.LocalEndpoint).Port; } }
 
     public FakeServer()
@@ -793,7 +795,7 @@ public sealed class FakeServer : IDisposable
                 string asked = call + "|" + Regex.Match(head.ToString(), @"(?im)^authorization:\s*(.*?)\r").Groups[1].Value;
                 Rule rule;
                 lock (Rules) rule = Rules.Find(r => Regex.IsMatch(asked, r.Pattern) && (r.Inside == null || Regex.IsMatch(sent.ToString(), r.Inside))) ?? new Rule { Status = 404, Type = "application/json", Body = Encoding.UTF8.GetBytes("{\"detail\":\"Not Found\"}") };
-                while (Silent) Thread.Sleep(100);
+                while (Silent || Hold) Thread.Sleep(100);
                 var part = Regex.Match(head.ToString(), @"(?im)^range:\s*bytes=(\d+)-\s*\r"); // a player that seeks
                 int from = rule.Type.StartsWith("video/") && part.Success ? Math.Min(int.Parse(part.Groups[1].Value), rule.Body.Length) : 0;
                 string range = part.Success && rule.Type.StartsWith("video/") ? "Accept-Ranges: bytes\r\nContent-Range: bytes " + from + "-" + (rule.Body.Length - 1) + "/" + rule.Body.Length + "\r\n" : "";
@@ -805,7 +807,7 @@ public sealed class FakeServer : IDisposable
         catch (IOException) { } catch (SocketException) { }
     }
 
-    public void Dispose() { Silent = false; _listener.Stop(); }
+    public void Dispose() { Silent = Hold = false; _listener.Stop(); }
 }
 '@
 
@@ -4570,6 +4572,184 @@ Scenario 'lyrics' {
   }
 }
 
+# A chapter of the viewer in a private session: its name is new text, and stays as it was.
+Scenario 'chapter-rename' {
+  if (-not $StandIn) { Skip 'the name of a chapter in a private session' $NoStandIn; return }
+  New-Profile
+  $film = Get-FilmPath $Films[0]
+  $file = Join-Path $Profiles 'history.json'
+  $history = Read-History
+  $history[$film].UserChapters = @(@{ Time = 60; Title = 'The harbour wall' })
+  $history | ConvertTo-Json -Depth 5 | Set-Content $file
+  Start-Player @($film)
+  Set-Size $MainWindow 1280 800
+  Start-Sleep -Seconds 2
+  $rename = {
+    param([string]$To)
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    $frame = [Desk]::FrameOf($MainWindow)
+    [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int](($frame.Top + $frame.Bottom) / 2)); Start-Sleep -Milliseconds 300
+    if (-not (Test-Shown 'The harbour wall' 'Text' $MainWindow)) {
+      Press (Find-Id 'ChaptersButton' $MainWindow)
+      Start-Sleep -Milliseconds 700
+    }
+    $row = Find 'The harbour wall' 'Text' $MainWindow
+    $entry = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($row)
+    $buttons = @($entry.FindAll($Descendants, [System.Windows.Automation.PropertyCondition]::new($ByType, [System.Windows.Automation.ControlType]::Button)) |
+        Sort-Object { $_.Current.BoundingRectangle.X })
+    Assert ($buttons.Count -eq 2) "The row has $($buttons.Count) buttons." # Rename, Delete
+    Press $buttons[0]
+    Find 'Rename chapter' 'Text' $MainWindow | Out-Null
+    $field = Wait-For 'the field with the name' { Find-All '' 'Edit' $MainWindow | Where-Object {
+        $_.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value -eq 'The harbour wall' } | Select-Object -First 1 } 5
+    $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($To)
+    Press (Find 'Save' 'Button' $MainWindow)
+  }
+  Step 'a private session renames no chapter, and says so' {
+    Switch-Private -Playing
+    Find 'Private session on*' 'Text' $MainWindow -Seconds 2 | Out-Null
+    & $rename 'A secret name'
+    Find 'Private session — chapter not renamed' 'Text' $MainWindow -Seconds 3 | Out-Null
+    Save-Picture 'a chapter in a private session' $MainWindow
+    Find 'The harbour wall' 'Text' $MainWindow | Out-Null
+    Assert (-not (Test-Shown 'A secret name' 'Text' $MainWindow)) 'The new name is shown.'
+    Assert ((Get-Content $file -Raw) -notmatch 'A secret name') 'The new name was written down.'
+  }
+  Step 'after the private session the name is the old one, and can be changed' {
+    Press (Find-Id 'ChaptersButton' $MainWindow) # a click beside the open panel would only close it
+    Start-Sleep -Milliseconds 700
+    Switch-Private -Playing
+    Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
+    & $rename 'The old lighthouse'
+    Find 'The old lighthouse' 'Text' $MainWindow | Out-Null
+    Save-Picture 'a chapter after the private session' $MainWindow
+    Wait-For 'the name to be saved' { (Read-History)[$film].UserChapters[0].Title -eq 'The old lighthouse' } 5 | Out-Null
+    Assert ((Get-Content $file -Raw) -notmatch 'A secret name') 'The name of the private session was written down.'
+  }
+}
+
+# The film comes from a server on this computer that answers when it is told to, so it loads for as long as it takes to
+# clear History.
+Scenario 'clear-while-loading' {
+  if (-not $StandIn) { Skip 'History is cleared while a film loads' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+  $address = "http://127.0.0.1:$($server.Port)/film.mkv"
+  try {
+    foreach ($clear in $false, $true) {
+      Step ($clear ? 'History is cleared while a film loads: it plays from its beginning' : 'a film that loads slowly goes to its place in History') {
+        New-Profile
+        $history = Read-History
+        $history[$address] = @{ Position = 300; Duration = 600; Finished = $false; LastOpenedUtc = [DateTime]::UtcNow.ToString('o'); Title = 'Slow Ferry'; Bookmarks = @(); UserChapters = @() }
+        $history | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'history.json')
+        Start-Player
+        $settings = Open-YouTubeSettings
+        $button = Find 'Clear watch history…' 'Button' $settings
+        Show-Element $button
+        $server.Hold = $true
+        $asked = $server.Calls.Count
+        Press (Find 'Resume, Slow Ferry' 'Button' $MainWindow)
+        Wait-For 'the player to ask for the film' { $server.Calls.Count -gt $asked } 10 | Out-Null
+        if ($clear) {
+          [Desk]::SetForegroundWindow($settings) | Out-Null
+          Press $button
+          Press (Find 'Clear' 'Button' $settings)
+          Find 'Cleared * items' 'Text' $settings | Out-Null
+          Save-Picture 'History is cleared while the film loads' -Screen
+        }
+        $server.Hold = $false
+        Close-Window $settings
+        Start-Sleep -Seconds 5
+        $time = Get-PlayingTime
+        Write-Line "  it plays at $time s"
+        Save-Picture ($clear ? 'the film after History was cleared' : 'the film at its place') $MainWindow
+        if ($clear) { Assert ($time -gt 0 -and $time -lt 60) "It plays at $time s." }
+        else { Assert ($time -ge 300 -and $time -lt 360) "It plays at $time s." }
+      }
+      $server.Hold = $false
+      Stop-Player
+    }
+  } finally { $server.Dispose() }
+}
+
+# The player closed thirty times by its own X, as a viewer does. After each the exit code is 0, everything was saved
+# before the process ended, and nothing of the player runs on. With a film where the engine is there.
+function Test-Closings([string]$What, [scriptblock]$Before, [scriptblock]$After) {
+  New-Profile
+  $script:Closed = 0
+  $film = Get-FilmPath $Films[0]
+  foreach ($ten in 1..3) {
+    Step "$What, closings $($ten * 10 - 9) to $($ten * 10)" {
+      foreach ($turn in 1..10) {
+        $which = "Closing $($ten * 10 - 10 + $turn)"
+        if ($Player -and -not $Player.HasExited) { Stop-Player } # left by a step that failed
+        Save-Logs # so that the log is of this start alone
+        Start-Player @($film)
+        if ($ten -eq 1 -and $turn -eq 1) { Write-Line "  the engine: $(Get-Engine)" }
+        & $Before
+        if ($turn -eq 1) { Save-Picture "$What, before" -Screen }
+        $frame = [Desk]::FrameOf($MainWindow)
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        [Desk]::Move($frame.Right - 22, $frame.Top + 200); Start-Sleep -Milliseconds 80 # the X shows when the mouse moves
+        [Desk]::Move($frame.Right - 22, $frame.Top + 16); Start-Sleep -Milliseconds 80
+        [Desk]::Mouse(0x2); [Desk]::Mouse(0x4)
+        Assert $Player.WaitForExit(12000) "$which`: the player did not end within 12 s."
+        Save-Crash | Out-Null
+        Assert ($Player.ExitCode -eq 0) ('{0}: it ended with 0x{1:X8}.' -f $which, $Player.ExitCode)
+        $lines = @((Read-Logs) -split "`n" | Where-Object { $_ -match '\[(STEP|WARN|FATAL)' })
+        $saved = @($lines | Where-Object { $_ -match 'player shutdown: done' }).Count
+        Assert ($saved -eq 1) "$which`: the log says $saved times that the player has shut down."
+        Assert ($lines[-1] -match 'the last window has closed; this process exits') "$which`: the log ends with '$($lines[-1])'."
+        Assert (-not (Get-Process OkPlayer -ErrorAction Ignore)) "$which`: a process of the player runs on."
+        $script:Closed++
+        & $After
+      }
+    }
+  }
+  Write-Line "  good closings: $Closed of 30"
+}
+
+Scenario 'closing' { Test-Closings 'a plain close' { } { } }
+
+# The browser of the sign-in window holds its profile a moment longer than the window lives. The page of Google is not
+# opened: its address leads to this machine, where nothing answers.
+Scenario 'closing-sign-in' {
+  if ($env:CI -ne 'true') { Skip 'closing with the sign-in window open' 'It changes the hosts file, so it runs in CI only.'; return }
+  $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+  $was = [IO.File]::ReadAllText($hosts)
+  $script:Kept = 0
+  try {
+    [IO.File]::WriteAllText($hosts, "$was`r`n127.0.0.1 accounts.google.com`r`n127.0.0.1 www.youtube.com`r`n")
+    Test-Closings 'a close with the sign-in window open' {
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null # by the keys: over a film there is no button of Settings
+      [Desk]::Key(0x11, $false, $false); [Desk]::Key(0xBC, $false, $false); [Desk]::Key(0xBC, $true, $false); [Desk]::Key(0x11, $true, $false)
+      $settings = Wait-Window 'Settings*'
+      Select-Page 'Integration' $settings
+      $button = Find-Id 'YouTubeSignInButton' $settings
+      Show-Element $button
+      Press $button
+      $window = Wait-Window 'Sign in to YouTube'
+      Wait-For 'its browser' { -not (Test-Shown 'Opening the sign-in…' 'Text' $window) -and (Get-ProfileCount) -eq 1 } 30 | Out-Null
+      Assert (-not (Test-Shown 'The sign-in window could not open' 'Text' $window)) 'The sign-in window did not open.'
+      Start-Sleep -Milliseconds 800
+    } {
+      if (Get-ProfileCount) {
+        $script:Kept++
+        Start-Sleep -Seconds 2 # a start tries once, and the browser may still hold it
+        Start-Player
+        Wait-For 'the next start to remove the profile' { (Get-ProfileCount) -eq 0 } 10 | Out-Null
+        Stop-Player
+      }
+    }
+    # Without the wait at the exit it stayed every time; with it, 3 times of 45.
+    Step 'the profile is seldom left for the next start' {
+      Write-Line "  left after $Kept of $Closed closings"
+      Assert ($Closed -ge 10) 'Too few closings to say.'
+      Assert ($Kept * 3 -le $Closed) "It was left after $Kept of $Closed closings."
+    }
+  } finally { [IO.File]::WriteAllText($hosts, $was) }
+}
+
 $counts = $Journal | Group-Object Result -NoElement | ForEach-Object { "$($_.Count) $($_.Name)" }
 Write-Line "Steps: $($counts -join ', ')"
 ConvertTo-Json @($Journal) | Set-Content (Join-Path $Out 'journal.json')
@@ -4578,3 +4758,4 @@ if ($env:GITHUB_STEP_SUMMARY) {
   @('| Scenario | Step | Result | Why | Picture |', '|---|---|---|---|---|') + $rows | Add-Content $env:GITHUB_STEP_SUMMARY
 }
 if ($Journal | Where-Object Result -eq 'failed') { exit 1 }
+exit 0 # else the code of the last program, which is not ours

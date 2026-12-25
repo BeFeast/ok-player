@@ -128,7 +128,7 @@ jobs:
           - { name: newer-settings, scenarios: "'newer-settings'" }
           - { name: library-look, scenarios: "'library-look'" }
           - { name: youtube-signed-out, scenarios: "'youtube-signed-out'" }
-          - { name: youtube-stand-in, scenarios: "'youtube-subscriptions', 'youtube-up-next', 'youtube-returns', 'youtube-returns-names', 'youtube-returns-private', 'youtube-returns-later', 'youtube-returns-song', 'youtube-sign-in-text', 'save-video-chapters'" }
+          - { name: youtube-stand-in, scenarios: "'youtube-subscriptions', 'youtube-up-next', 'youtube-returns', 'youtube-returns-names', 'youtube-returns-private', 'youtube-returns-later', 'youtube-returns-song', 'youtube-sign-in-text', 'save-video-chapters', 'chapter-rename', 'clear-while-loading'" }
           - { name: youtube-sign-in, scenarios: "'youtube-sign-in', 'youtube-sign-in-look'" }
           - { name: questions, scenarios: "'questions'" }
           - { name: selected-text, scenarios: "'selected-text'" }
@@ -139,6 +139,8 @@ jobs:
           - { name: captions, scenarios: "'captions', 'jellyfin-form'" }
           - { name: contrast, scenarios: "'settings-contrast'" }
           - { name: high-contrast, scenarios: "'high-contrast'" }
+          - { name: closing, scenarios: "'closing'" }
+          - { name: closing-sign-in, scenarios: "'closing-sign-in'" }
           - { name: light, scenarios: "'windows-light'" }
           - { name: dark, scenarios: "'windows-dark', 'shortcuts'" }
     steps:
