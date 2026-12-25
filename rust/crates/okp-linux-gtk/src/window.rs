@@ -3934,6 +3934,7 @@ pub(crate) fn build_empty_surface(
         history_scrolled: Rc::new(Cell::new(false)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
+        known: Rc::default(),
         history_update: Rc::new(RefCell::new(None)),
         history_fill: Rc::new(RefCell::new(None)),
         preparing: Rc::new(Cell::new(false)),
@@ -4288,10 +4289,8 @@ pub(crate) fn build_empty_surface(
                     }
                 }
                 crate::top_bar::CommandAction::History(source) => {
-                    if load_history_source(&act_state, source) {
+                    if open_listed(&act_state, &act_toast, &source) {
                         act_surface.close_browse();
-                    } else {
-                        act_toast.show(MISSING_HISTORY_FILE_NOTICE);
                     }
                 }
                 crate::top_bar::CommandAction::Album(id) => {

@@ -356,6 +356,7 @@ fn a_finished_job_that_is_no_longer_in_flight_is_ignored() {
         kind: JobKind::Folder {
             file: PathBuf::from("/media/current.mkv"),
         },
+        gone: Vec::new(),
     });
     let folder = |file: &str, siblings: &[&str]| Outcome::Folder {
         file: PathBuf::from(file),

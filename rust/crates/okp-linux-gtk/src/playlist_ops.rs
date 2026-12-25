@@ -263,7 +263,7 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     state.lanes.set_loaded(false);
 }
 
-/// Retire the open source but keep Up Next as it is (the file went to Trash). No folder
+/// Retire the open source but keep Up Next as it is. No folder
 /// listing is wanted any more, nor a chooser or drop open still being read.
 pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().playlist.stop_reading();
@@ -293,7 +293,9 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     state.pending_subtitles.clear();
     state.pending_resume = None;
     state.pending_launch_tracks = None;
-    state.next_launch_directives = None;
+    if !state.playlist.is_opening() {
+        state.next_launch_directives = None;
+    }
     state.pending_preferences = None;
     state.pending_speed = None;
     state.video_transform.reset();

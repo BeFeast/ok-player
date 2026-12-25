@@ -1,10 +1,157 @@
 use super::*;
+use std::process::Output;
+use std::rc::Weak;
+
+const CHECKING: &str = "Checking…";
+const NO_ANSWER: &str = "No answer";
+/// Diagnostics that come later than this after the press are not put into the clipboard by
+/// themselves.
+const COPY_AT_ONCE: Duration = Duration::from_secs(1);
+const DIAGNOSTICS_ARE_READY: &str = "Diagnostics are ready. Press Copy Diagnostics again.";
+const XDG_MIME_IS_SILENT: &str =
+    "xdg-mime does not answer, so whether it names OK Player for them is not known.";
+/// How long one answer of a desktop tool is waited for, on a thread of its own. The tools are
+/// scripts that ask other programs: some seconds on a busy machine, or never.
+const TOOL_LIMIT: Duration = Duration::from_secs(15);
+
+thread_local! {
+    /// Make Default is at work. Its page may be closed and opened again meanwhile.
+    static MAKING_DEFAULT: Cell<bool> = const { Cell::new(false) };
+    /// Disconnected once Make Default has ended and its outcome is saved.
+    static MADE_DEFAULT: RefCell<Option<mpsc::Receiver<()>>> = const { RefCell::new(None) };
+    /// The page that was opened last. It may be another one than Make Default was chosen on.
+    static OPEN_PAGE: RefCell<Weak<IntegrationPage>> = const { RefCell::new(Weak::new()) };
+}
+
+/// What of Settings → Integration depends on the answers of the desktop's tools. They are asked
+/// on a thread; the page is there before they answer.
+struct IntegrationPage {
+    desktop: DesktopIntegrationRows,
+    scheme: UriSchemeRow,
+    tools: (gtk::Label, gtk::Label),
+    make_default: gtk::Button,
+    refresh: gtk::Button,
+    status: gtk::Label,
+    /// Counts the questions: only the answer to the last one is shown.
+    asked: Cell<u64>,
+    /// The diagnostics that came too late to be copied without a further press.
+    report: RefCell<Option<String>>,
+}
+
+impl IntegrationPage {
+    /// What was found out before is old now.
+    fn asks_anew(&self) -> u64 {
+        self.report.take();
+        let asked = self.asked.get() + 1;
+        self.asked.set(asked);
+        asked
+    }
+
+    fn copy(&self, status_toast: &StatusToast, report: &str) {
+        self.status.clipboard().set_text(report);
+        self.status.set_text("Integration diagnostics copied.");
+        status_toast.show("Diagnostics copied");
+    }
+
+    /// Read this user's desktop, show it, then call `then`.
+    fn read(self: &Rc<Self>, then: impl FnOnce(&Self, &LinuxIntegrationSnapshot) + 'static) {
+        let asked = self.asks_anew();
+        let page = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let answer = gtk::gio::spawn_blocking(LinuxIntegrationSnapshot::capture).await;
+            if page.asked.get() == asked
+                && let Ok(snapshot) = answer
+            {
+                page.show(&snapshot);
+                then(&page, &snapshot);
+            }
+        });
+    }
+
+    fn show(&self, snapshot: &LinuxIntegrationSnapshot) {
+        self.desktop.show(snapshot);
+        self.scheme.show(snapshot);
+        let (value, detail) = &self.tools;
+        let silent = snapshot.xdg_mime_is_silent();
+        let good = snapshot.xdg_mime_available && snapshot.update_desktop_database_available;
+        set_integration_state_pill(
+            value,
+            linux_integration_tools_value(snapshot),
+            if good && !silent {
+                IntegrationStatus::Good
+            } else {
+                IntegrationStatus::Warning
+            },
+        );
+        detail.set_text(linux_integration_tools_detail(snapshot));
+        if snapshot.default_key_mimes == Some(LINUX_KEY_MEDIA_MIME_TYPES.len()) {
+            self.make_default
+                .remove_css_class("okp-settings-primary-button");
+        } else {
+            self.make_default
+                .add_css_class("okp-settings-primary-button");
+        }
+        self.make_default.set_sensitive(snapshot.xdg_mime_available);
+        self.refresh
+            .set_sensitive(snapshot.update_desktop_database_available);
+    }
+
+    fn make_default(
+        self: &Rc<Self>,
+        state: &Rc<RefCell<PlayerState>>,
+        status_toast: &Rc<StatusToast>,
+    ) {
+        if MAKING_DEFAULT.replace(true) {
+            self.status.set_text(STILL_MAKING_DEFAULT);
+            return;
+        }
+        // An earlier question does not say how it ends.
+        self.asks_anew();
+        self.make_default.set_sensitive(false);
+        self.status.set_text("Setting the default apps…");
+        let (saved, made) = mpsc::channel::<()>();
+        MADE_DEFAULT.set(Some(made));
+        let (page, state, status_toast) = (Rc::clone(self), Rc::clone(state), status_toast.clone());
+        glib::spawn_future_local(async move {
+            let claim = gtk::gio::spawn_blocking(claim_defaults_for_user)
+                .await
+                .unwrap_or_else(|_| Err("the operation ended before its answer".to_owned()));
+            MAKING_DEFAULT.set(false);
+            let outcome = claim.map(|claim| keep_claim(&mut state.borrow_mut().settings, claim));
+            drop(saved);
+            let page = OPEN_PAGE.with_borrow(Weak::upgrade).unwrap_or(page);
+            match outcome {
+                Ok(outcome) => {
+                    page.status.set_text(&outcome.status());
+                    status_toast.show(if outcome.settings_saved {
+                        "Default media app updated"
+                    } else {
+                        "Could not save settings"
+                    });
+                }
+                Err(error) => {
+                    page.status
+                        .set_text(&format!("Could not update defaults: {error}"));
+                    status_toast.show("Could not update defaults");
+                }
+            }
+            page.read(|_, _| {});
+        });
+    }
+}
+
+/// On window close: what waits for Make Default. The caller waits for it only so long.
+pub(crate) fn finish_making_default() -> Option<thread::JoinHandle<()>> {
+    let made = MADE_DEFAULT.take();
+    crate::history_actions::when_answered("okp-default-shutdown", made.into_iter().collect())
+}
+
+const STILL_MAKING_DEFAULT: &str = "The default apps are still being set.";
 
 pub(crate) fn settings_integration_section(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> gtk::Box {
-    let snapshot = LinuxIntegrationSnapshot::capture();
     let section = settings_section("Integration");
 
     let status = gtk::Label::new(Some("Ready"));
@@ -14,73 +161,51 @@ pub(crate) fn settings_integration_section(
     status.set_max_width_chars(58);
     status.set_wrap(true);
 
-    let desktop_row = DesktopIntegrationRows::new(&section, &snapshot);
+    let make_default = gtk::Button::with_label("Make Default");
+    make_default.add_css_class("okp-settings-button");
+    make_default.set_sensitive(false);
+    make_default.set_tooltip_text(Some("Use Default Apps to choose another player later."));
+    let refresh = gtk::Button::with_label("Refresh Database");
+    refresh.add_css_class("okp-settings-button");
+    refresh.set_sensitive(false);
 
-    let scheme_row = UriSchemeRow::new(snapshot.uri_scheme);
-    section.append(&scheme_row.row);
+    let desktop = DesktopIntegrationRows::new(&section);
+    let scheme = UriSchemeRow::new();
+    section.append(&scheme.row);
+    let (tools_row, value, detail) =
+        integration_status_row_parts("System tools", CHECKING, "", IntegrationStatus::Neutral);
+    let page = Rc::new(IntegrationPage {
+        desktop,
+        scheme,
+        tools: (value, detail),
+        make_default: make_default.clone(),
+        refresh: refresh.clone(),
+        status: status.clone(),
+        asked: Cell::new(0),
+        report: RefCell::new(None),
+    });
     section.append(&uri_links_toggle_row(
-        snapshot.uri_scheme.handling,
+        mimeapps::user_config_home()
+            .as_deref()
+            .is_none_or(uri_scheme_handling_enabled),
         Rc::clone(&state),
         Rc::clone(&status_toast),
-        scheme_row.clone(),
-        status.clone(),
+        Rc::clone(&page),
     ));
-
-    section.append(&integration_status_row(
-        "System tools",
-        linux_integration_tools_value(&snapshot),
-        linux_integration_tools_detail(&snapshot),
-        if snapshot.xdg_mime_available && snapshot.update_desktop_database_available {
-            IntegrationStatus::Good
-        } else {
-            IntegrationStatus::Warning
-        },
-    ));
-
+    section.append(&tools_row);
     section.append(&status);
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.add_css_class("okp-settings-action-row");
     actions.set_halign(gtk::Align::End);
 
-    let all_default = snapshot.default_key_mimes == Some(LINUX_KEY_MEDIA_MIME_TYPES.len());
-    let make_default = gtk::Button::with_label("Make Default");
-    make_default.add_css_class("okp-settings-button");
-    if !all_default {
-        make_default.add_css_class("okp-settings-primary-button");
-    }
-    make_default.set_sensitive(snapshot.xdg_mime_available);
-    make_default.set_tooltip_text(Some("Use Default Apps to choose another player later."));
-    let make_default_status = status.clone();
+    // The page holds this button. The switch and Copy Diagnostics keep the page.
+    let make_default_page = Rc::downgrade(&page);
     let make_default_toast = Rc::clone(&status_toast);
-    let make_default_state = Rc::clone(&state);
-    let make_default_scheme_row = scheme_row.clone();
-    make_default.connect_clicked(move |button| {
-        button.set_sensitive(false);
-        let result = make_default_for_user(&mut make_default_state.borrow_mut().settings);
-        match result {
-            Ok(outcome) => {
-                make_default_status.set_text(&outcome.status());
-                make_default_toast.show(if outcome.settings_saved {
-                    "Default media app updated"
-                } else {
-                    "Could not save settings"
-                });
-            }
-            Err(error) => {
-                make_default_status.set_text(&format!("Could not update defaults: {error}"));
-                make_default_toast.show("Could not update defaults");
-            }
+    make_default.connect_clicked(move |_| {
+        if let Some(page) = make_default_page.upgrade() {
+            page.make_default(&state, &make_default_toast);
         }
-        let snapshot = LinuxIntegrationSnapshot::capture();
-        desktop_row.show(&snapshot);
-        make_default_scheme_row.show(snapshot.uri_scheme);
-        if snapshot.default_key_mimes == Some(LINUX_KEY_MEDIA_MIME_TYPES.len()) {
-            button.remove_css_class("okp-settings-primary-button");
-        } else {
-            button.add_css_class("okp-settings-primary-button");
-        }
-        button.set_sensitive(true);
     });
 
     let default_apps = gtk::Button::with_label("Default Apps");
@@ -98,35 +223,67 @@ pub(crate) fn settings_integration_section(
         }
     });
 
-    let refresh = gtk::Button::with_label("Refresh Database");
-    refresh.add_css_class("okp-settings-button");
-    refresh.set_sensitive(snapshot.update_desktop_database_available);
     let refresh_status = status.clone();
     let refresh_toast = Rc::clone(&status_toast);
-    refresh.connect_clicked(move |_| match refresh_linux_desktop_database() {
-        Ok(detail) => {
-            refresh_status.set_text(&detail);
-            refresh_toast.show("Desktop database refreshed");
-        }
-        Err(error) => {
-            refresh_status.set_text(&format!("Desktop database refresh failed: {error}"));
-            refresh_toast.show("Desktop database refresh failed");
-        }
+    refresh.connect_clicked(move |button| {
+        button.set_sensitive(false);
+        let (button, status, toast) = (
+            button.clone(),
+            refresh_status.clone(),
+            Rc::clone(&refresh_toast),
+        );
+        glib::spawn_future_local(async move {
+            let answer = gtk::gio::spawn_blocking(refresh_linux_desktop_database)
+                .await
+                .unwrap_or_else(|_| Err("the operation ended before its answer".to_owned()));
+            button.set_sensitive(true);
+            match answer {
+                Ok(detail) => {
+                    status.set_text(&detail);
+                    toast.show("Desktop database refreshed");
+                }
+                Err(error) => {
+                    status.set_text(&format!("Desktop database refresh failed: {error}"));
+                    toast.show("Desktop database refresh failed");
+                }
+            }
+        });
     });
 
     let copy = gtk::Button::with_label("Copy Diagnostics");
     copy.add_css_class("okp-settings-button");
-    let copy_status = status.clone();
-    let copy_toast = Rc::clone(&status_toast);
-    copy.connect_clicked(move |_| {
-        if let Some(display) = gdk::Display::default() {
-            let snapshot = LinuxIntegrationSnapshot::capture();
-            display
-                .clipboard()
-                .set_text(&linux_integration_diagnostics(&snapshot));
-            copy_status.set_text("Integration diagnostics copied.");
-            copy_toast.show("Diagnostics copied");
+    let copy_page = Rc::clone(&page);
+    copy.connect_clicked(move |button| {
+        if let Some(report) = copy_page.report.take() {
+            copy_page.copy(&status_toast, &report);
+            return;
         }
+        button.set_sensitive(false);
+        let (button, page, toast) = (
+            button.clone(),
+            Rc::clone(&copy_page),
+            Rc::clone(&status_toast),
+        );
+        let pressed = Instant::now();
+        glib::spawn_future_local(async move {
+            while MAKING_DEFAULT.get() {
+                page.status.set_text(STILL_MAKING_DEFAULT);
+                glib::timeout_future(Duration::from_millis(100)).await;
+            }
+            let snapshot = gtk::gio::spawn_blocking(LinuxIntegrationSnapshot::capture).await;
+            button.set_sensitive(true);
+            let Ok(snapshot) = snapshot else {
+                return;
+            };
+            let report = linux_integration_diagnostics(&snapshot);
+            if pressed.elapsed() < COPY_AT_ONCE {
+                page.copy(&toast, &report);
+            } else {
+                // The clipboard may be somebody else's by now.
+                page.report.replace(Some(report));
+                page.status.set_text(DIAGNOSTICS_ARE_READY);
+            }
+        });
     });
     actions.append(&copy);
     actions.append(&refresh);
@@ -134,6 +291,13 @@ pub(crate) fn settings_integration_section(
     actions.append(&make_default);
 
     section.append(&actions);
+    OPEN_PAGE.set(Rc::downgrade(&page));
+    if MAKING_DEFAULT.get() {
+        // Read when it ends: until then the answer is neither the old one nor the new one.
+        status.set_text(STILL_MAKING_DEFAULT);
+    } else {
+        page.read(|_, _| {});
+    }
     section
 }
 
@@ -144,20 +308,18 @@ struct DesktopIntegrationRows {
 }
 
 impl DesktopIntegrationRows {
-    fn new(section: &gtk::Box, snapshot: &LinuxIntegrationSnapshot) -> Self {
+    fn new(section: &gtk::Box) -> Self {
         let add_row = |label| {
             let (row, value, detail) =
-                integration_status_row_parts(label, "", "", IntegrationStatus::Warning);
+                integration_status_row_parts(label, CHECKING, "", IntegrationStatus::Neutral);
             section.append(&row);
             (value, detail)
         };
-        let rows = Self {
+        Self {
             desktop: add_row("Desktop entry"),
             media: add_row("Media types"),
             defaults: add_row("Default app"),
-        };
-        rows.show(snapshot);
-        rows
+        }
     }
 
     fn show(&self, snapshot: &LinuxIntegrationSnapshot) {
@@ -201,20 +363,14 @@ impl DesktopIntegrationRows {
                     total - count
                 ));
             }
+        } else if snapshot.xdg_mime_is_silent() {
+            set_integration_state_pill(defaults, NO_ANSWER, IntegrationStatus::Warning);
+            detail.set_text("xdg-mime does not answer, so default handlers cannot be checked.");
         } else {
             set_integration_state_pill(defaults, "Unavailable", IntegrationStatus::Warning);
             detail.set_text("xdg-mime is not available, so default handlers cannot be checked.");
         }
     }
-}
-
-pub(crate) fn integration_status_row(
-    label: &str,
-    value: &str,
-    detail: &str,
-    status: IntegrationStatus,
-) -> gtk::Box {
-    integration_status_row_parts(label, value, detail, status).0
 }
 
 /// A status row plus its value pill and detail label, for rows whose text changes in place.
@@ -269,6 +425,7 @@ pub(crate) fn linux_integration_tools_value(snapshot: &LinuxIntegrationSnapshot)
         snapshot.xdg_mime_available,
         snapshot.update_desktop_database_available,
     ) {
+        (true, _) if snapshot.xdg_mime_is_silent() => NO_ANSWER,
         (true, true) => "Available",
         (true, false) | (false, true) => "Partial",
         (false, false) => "Missing",
@@ -280,6 +437,7 @@ pub(crate) fn linux_integration_tools_detail(snapshot: &LinuxIntegrationSnapshot
         snapshot.xdg_mime_available,
         snapshot.update_desktop_database_available,
     ) {
+        (true, _) if snapshot.xdg_mime_is_silent() => "xdg-mime does not answer.",
         (true, true) => "xdg-mime and update-desktop-database are available.",
         (true, false) => "xdg-mime is available; update-desktop-database is missing.",
         (false, true) => "update-desktop-database is available; xdg-mime is missing.",
@@ -360,6 +518,11 @@ pub(crate) struct XdgMime {
     program: PathBuf,
     /// When set, the whole environment the tool sees; nothing is inherited.
     environment: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
+    /// How long one answer is waited for.
+    limit: Duration,
+    tools: &'static Tools,
+    /// It did not answer in time, and is not asked again.
+    silent: Cell<bool>,
 }
 
 impl XdgMime {
@@ -368,7 +531,22 @@ impl XdgMime {
         find_executable("xdg-mime").map(|program| Self {
             program,
             environment: None,
+            limit: TOOL_LIMIT,
+            tools: &TOOLS,
+            silent: Cell::new(false),
         })
+    }
+
+    /// `program`, run with the app's environment.
+    #[cfg(test)]
+    fn find_at(program: PathBuf) -> Self {
+        Self {
+            program,
+            environment: None,
+            limit: TOOL_LIMIT,
+            tools: &TOOLS,
+            silent: Cell::new(false),
+        }
     }
 
     /// `program` run with exactly `environment`.
@@ -380,27 +558,30 @@ impl XdgMime {
         Self {
             program,
             environment: Some(environment),
+            limit: TOOL_LIMIT,
+            tools: &TOOLS,
+            silent: Cell::new(false),
         }
     }
 
-    fn command(&self) -> Command {
-        let mut command = Command::new(&self.program);
-        if let Some(environment) = &self.environment {
-            command.env_clear().envs(environment.iter().cloned());
+    /// Run it with `arguments`, unless it has been silent before.
+    fn run(&self, arguments: &[&str]) -> std::io::Result<Output> {
+        if !self.silent.get() {
+            let mut command = Command::new(&self.program);
+            if let Some(environment) = &self.environment {
+                command.env_clear().envs(environment.iter().cloned());
+            }
+            if let Some(output) = output_within(self.tools, command.args(arguments), self.limit)? {
+                return Ok(output);
+            }
+            self.silent.set(true);
         }
-        command
+        Err(std::io::Error::other("xdg-mime does not answer"))
     }
 
     /// `xdg-mime query default <mime>`: the desktop ID it names, if any.
     pub(crate) fn query_default(&self, mime: &str) -> Option<String> {
-        let output = self
-            .command()
-            .arg("query")
-            .arg("default")
-            .arg(mime)
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        let output = self.run(&["query", "default", mime]).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -413,6 +594,11 @@ impl XdgMime {
         self.query_default(mime)
             .as_deref()
             .is_some_and(default_app_matches_ok_player)
+    }
+
+    /// `answer`, unless a question for it stayed without one.
+    pub(crate) fn unless_silent<T>(&self, answer: T) -> Option<T> {
+        (!self.silent.get()).then_some(answer)
     }
 
     pub(crate) fn claim_for_ok_player(&self, mime: &str) -> Result<(), String> {
@@ -428,17 +614,137 @@ impl XdgMime {
 
     /// `xdg-mime default <desktop_id> <mime>`.
     pub(crate) fn set_default(&self, desktop_id: &str, mime: &str) -> Result<(), String> {
-        match self
-            .command()
-            .arg("default")
-            .arg(desktop_id)
-            .arg(mime)
-            .status()
-        {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(format!("{mime} ({status})")),
+        match self.run(&["default", desktop_id, mime]) {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(format!("{mime} ({})", output.status)),
             Err(error) => Err(format!("{mime} ({error})")),
         }
+    }
+}
+
+/// The tools that run now, and whether the player lets them.
+#[derive(Debug, Default)]
+struct Tools(Mutex<ToolsState>);
+
+#[derive(Debug, Default)]
+struct ToolsState {
+    /// Their process groups.
+    running: Vec<libc::pid_t>,
+    /// The player ends: nobody would end a tool that is silent after it.
+    ended: bool,
+}
+
+static TOOLS: Tools = Tools(Mutex::new(ToolsState {
+    running: Vec::new(),
+    ended: false,
+}));
+
+impl Tools {
+    fn state(&self) -> std::sync::MutexGuard<'_, ToolsState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn end(&self) {
+        let mut state = self.state();
+        state.ended = true;
+        for group in state.running.drain(..) {
+            end_group(group);
+        }
+    }
+
+    /// Whether `group` may go on. One that comes too late is ended at once.
+    fn begins(&self, group: libc::pid_t) -> bool {
+        let mut state = self.state();
+        if state.ended {
+            end_group(group);
+        } else {
+            state.running.push(group);
+        }
+        !state.ended
+    }
+}
+
+fn end_group(group: libc::pid_t) {
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+}
+
+/// End the tools that run, and start no other.
+pub(crate) fn end_tools() {
+    TOOLS.end();
+}
+
+/// Run `command` and take what it prints, or end it with everything it started when it has not
+/// ended after `limit`. One that the end of the player has ended did not answer either.
+fn output_within(
+    tools: &Tools,
+    command: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<Output>> {
+    use std::os::unix::process::CommandExt;
+
+    if tools.state().ended {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + limit;
+    command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // The player may also end without a word. The kernel ends the tool with this thread, which
+    // waits for it here; what the tool has started is left to [`end_tools`].
+    let player = libc::pid_t::try_from(std::process::id()).map_err(std::io::Error::other)?;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != player {
+                libc::raise(libc::SIGKILL);
+            }
+            Ok(())
+        });
+    }
+    let mut child = okp_core::process_spawn::spawn(command)?;
+    let group = libc::pid_t::try_from(child.id()).map_err(std::io::Error::other)?;
+    let mut silent = !tools.begins(group);
+    let mut pipe = child.stdout.take().expect("the output is piped");
+    let (send, printed) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdout = Vec::new();
+        let _ = pipe.read_to_end(&mut stdout);
+        let _ = send.send(stdout);
+    });
+    // Its number belongs to the group until it is waited for: under the lock of the list, so
+    // that no other group is ended for it.
+    let mut ended = || -> std::io::Result<Option<ExitStatus>> {
+        let mut state = tools.state();
+        let status = child.try_wait()?;
+        if status.is_some() {
+            state.running.retain(|running| *running != group);
+        }
+        Ok(status)
+    };
+    let stdout = printed.recv_timeout(limit).unwrap_or_else(|_| {
+        silent = true;
+        Vec::new()
+    });
+    loop {
+        if silent || Instant::now() >= deadline {
+            silent = true;
+            end_group(group);
+        }
+        if let Some(status) = ended()? {
+            silent |= tools.state().ended;
+            return Ok((!silent).then_some(Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            }));
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -464,7 +770,7 @@ pub(crate) struct UriSchemeState {
     pub(crate) advertised: bool,
     /// The Settings switch: the user's `mimeapps.list` does not remove the association.
     pub(crate) handling: bool,
-    /// `xdg-mime query default` names OK Player; `None` when xdg-mime is unavailable. It does
+    /// `xdg-mime query default` names OK Player; `None` when xdg-mime cannot say. It does
     /// not read `[Removed Associations]`, so it can stay true with handling off.
     pub(crate) default: Option<bool>,
 }
@@ -480,19 +786,11 @@ impl UriSchemeState {
         Self {
             advertised: desktop_entry.is_some_and(desktop_registers_uri_scheme),
             handling: config_home.is_none_or(uri_scheme_handling_enabled),
-            default: xdg_mime.map(|xdg_mime| xdg_mime.names_ok_player(LINUX_URI_SCHEME_MIME)),
+            default: xdg_mime.and_then(|xdg_mime| {
+                let named = xdg_mime.names_ok_player(LINUX_URI_SCHEME_MIME);
+                xdg_mime.unless_silent(named)
+            }),
         }
-    }
-
-    /// A fresh reading of this user's desktop, for refreshing the Settings row after a change.
-    pub(crate) fn current() -> Self {
-        let desktop_entry =
-            linux_desktop_entry_path().and_then(|path| fs::read_to_string(path).ok());
-        Self::read(
-            desktop_entry.as_deref(),
-            mimeapps::user_config_home().as_deref(),
-            XdgMime::find().as_ref(),
-        )
     }
 
     /// Handling is off, yet `xdg-mime query default` still names OK Player, so `xdg-open` on a
@@ -583,15 +881,34 @@ pub(crate) struct UriSchemeRow {
 }
 
 impl UriSchemeRow {
-    fn new(state: UriSchemeState) -> Self {
-        let (value, detail, status) = state.row_content();
+    fn new() -> Self {
         let (row, value, detail) =
-            integration_status_row_parts("URI scheme", value, &detail, status);
+            integration_status_row_parts("URI scheme", CHECKING, "", IntegrationStatus::Neutral);
         Self { row, value, detail }
     }
 
-    fn show(&self, state: UriSchemeState) {
-        let (value, detail, status) = state.row_content();
+    fn show_checking(&self) {
+        set_integration_state_pill(&self.value, CHECKING, IntegrationStatus::Neutral);
+        self.detail.set_text("");
+    }
+
+    fn show(&self, snapshot: &LinuxIntegrationSnapshot) {
+        let state = snapshot.uri_scheme;
+        let (value, detail, status) =
+            if state.advertised && state.default.is_none() && snapshot.xdg_mime_is_silent() {
+                let links = if state.handling {
+                    "advertised"
+                } else {
+                    "off for GIO"
+                };
+                (
+                    NO_ANSWER,
+                    format!("{LINUX_RESERVED_URI_SCHEME} links are {links}. {XDG_MIME_IS_SILENT}"),
+                    IntegrationStatus::Warning,
+                )
+            } else {
+                state.row_content()
+            };
         set_integration_state_pill(&self.value, value, status);
         self.detail.set_text(&detail);
     }
@@ -606,8 +923,7 @@ fn uri_links_toggle_row(
     active: bool,
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
-    scheme_row: UriSchemeRow,
-    status: gtk::Label,
+    page: Rc<IntegrationPage>,
 ) -> gtk::Box {
     let flatpak = flatpak_install_detected(
         env::var_os("FLATPAK_ID").as_deref(),
@@ -642,6 +958,12 @@ fn uri_links_toggle_row(
     // reads, so the switch could not change anything.
     toggle.set_sensitive(!flatpak);
     toggle.connect_clicked(move |button| {
+        let status = &page.status;
+        // Both write the same file.
+        if MAKING_DEFAULT.get() {
+            status.set_text(STILL_MAKING_DEFAULT);
+            return;
+        }
         let enabled = !button.has_css_class("is-active");
         let Some(config_home) = mimeapps::user_config_home() else {
             status.set_text("Could not change links: no configuration directory (HOME is unset).");
@@ -652,8 +974,6 @@ fn uri_links_toggle_row(
         match result {
             Ok(outcome) => {
                 set_settings_switch_active(button, enabled);
-                let after = UriSchemeState::current();
-                status.set_text(&link_toggle_status(enabled, outcome.change, after));
                 if outcome.settings_saved {
                     status_toast.show(&format!(
                         "{LINUX_RESERVED_URI_SCHEME} links {}",
@@ -662,7 +982,12 @@ fn uri_links_toggle_row(
                 } else {
                     status_toast.show("Could not save settings");
                 }
-                scheme_row.show(after);
+                status.set_text(CHECKING);
+                page.scheme.show_checking();
+                page.read(move |page, snapshot| {
+                    page.status
+                        .set_text(&link_toggle_answer(enabled, outcome.change, snapshot));
+                });
             }
             Err(error) => {
                 eprintln!("ok-player:// handling: could not update mimeapps.list: {error}");
@@ -786,6 +1111,20 @@ pub(crate) fn apply_link_toggle(
     })
 }
 
+/// [`link_toggle_status`], or that the links are off as far as anybody can tell.
+fn link_toggle_answer(
+    enabled: bool,
+    change: UriSchemeHandlingChange,
+    snapshot: &LinuxIntegrationSnapshot,
+) -> String {
+    if !enabled && snapshot.uri_scheme.default.is_none() && snapshot.xdg_mime_is_silent() {
+        return format!(
+            "{LINUX_RESERVED_URI_SCHEME} links turned off for GIO. {XDG_MIME_IS_SILENT}"
+        );
+    }
+    link_toggle_status(enabled, change, snapshot.uri_scheme)
+}
+
 /// The status line after the link switch changed, from the change and a fresh reading.
 pub(crate) fn link_toggle_status(
     enabled: bool,
@@ -847,13 +1186,12 @@ impl MakeDefaultOutcome {
 
 /// Make Default: run `make_default` (an `xdg-mime default` call in the app) for the key media
 /// types and, while link handling is on in the `mimeapps.list` under `config_home`, for
-/// `x-scheme-handler/ok-player`. While links are off the scheme is left alone and the claim is
-/// kept in `settings`, which are saved, for the next time links are turned on.
-pub(crate) fn apply_make_default(
+/// `x-scheme-handler/ok-player`. While links are off the scheme is left alone. The programs may
+/// take long: never on the window's thread.
+fn claim_defaults(
     config_home: Option<&Path>,
-    settings: &mut settings::SettingsStore,
     mut make_default: impl FnMut(&str) -> Result<(), String>,
-) -> Result<MakeDefaultOutcome, String> {
+) -> Result<UriSchemeClaim, String> {
     let handling = config_home.is_none_or(uri_scheme_handling_enabled);
     let failures: Vec<String> = default_app_mime_types(handling)
         .into_iter()
@@ -862,17 +1200,37 @@ pub(crate) fn apply_make_default(
     if !failures.is_empty() {
         return Err(failures.join(", "));
     }
-    let uri_scheme = if handling {
+    Ok(if handling {
         UriSchemeClaim::Claimed
     } else {
-        settings.set_restore_uri_scheme_default(true);
         UriSchemeClaim::Deferred
-    };
-    Ok(MakeDefaultOutcome {
+    })
+}
+
+/// Make Default has run: a claim that waits is kept in `settings`, which are saved, for the next
+/// time links are turned on.
+fn keep_claim(
+    settings: &mut settings::SettingsStore,
+    uri_scheme: UriSchemeClaim,
+) -> MakeDefaultOutcome {
+    if uri_scheme == UriSchemeClaim::Deferred {
+        settings.set_restore_uri_scheme_default(true);
+    }
+    MakeDefaultOutcome {
         key_media_types: LINUX_KEY_MEDIA_MIME_TYPES.len(),
         uri_scheme,
         settings_saved: save_integration_settings(settings),
-    })
+    }
+}
+
+/// [`claim_defaults`] and [`keep_claim`] at once.
+#[cfg(test)]
+pub(crate) fn apply_make_default(
+    config_home: Option<&Path>,
+    settings: &mut settings::SettingsStore,
+    make_default: impl FnMut(&str) -> Result<(), String>,
+) -> Result<MakeDefaultOutcome, String> {
+    claim_defaults(config_home, make_default).map(|claim| keep_claim(settings, claim))
 }
 
 const PACKAGED_DESKTOP_ENTRY: &str =
@@ -1012,10 +1370,8 @@ fn desktop_exec_argument(path: &Path) -> Result<String, String> {
     Ok(argument)
 }
 
-/// Make Default as the Settings button runs it.
-fn make_default_for_user(
-    settings: &mut settings::SettingsStore,
-) -> Result<MakeDefaultOutcome, String> {
+/// Make Default as the Settings button runs it, on a thread.
+fn claim_defaults_for_user() -> Result<UriSchemeClaim, String> {
     let xdg_mime = XdgMime::find().ok_or_else(|| "xdg-mime is not installed".to_owned())?;
     let data_home = user_data_home();
     let installed_entry = linux_desktop_entry_path();
@@ -1041,8 +1397,14 @@ fn make_default_for_user(
         eprintln!("Could not refresh the desktop database: {error}");
     }
 
-    apply_make_default(mimeapps::user_config_home().as_deref(), settings, |mime| {
+    claim_defaults(mimeapps::user_config_home().as_deref(), |mime| {
         xdg_mime.claim_for_ok_player(mime)
+    })
+    // One sentence and not one for every type.
+    .map_err(|error| {
+        xdg_mime
+            .unless_silent(error)
+            .unwrap_or_else(|| "xdg-mime does not answer".to_owned())
     })
 }
 
@@ -1089,14 +1451,16 @@ pub(crate) fn refresh_linux_desktop_database() -> Result<String, String> {
         .filter(|dir| user_data_home().is_some_and(|home| dir == &home.join("applications")))
     {
         attempted.push(dir.clone());
-        match Command::new(&updater).arg(&dir).status() {
-            Ok(status) if status.success() => {
+        match output_within(&TOOLS, Command::new(&updater).arg(&dir), TOOL_LIMIT) {
+            Ok(Some(output)) if output.status.success() => {
                 return Ok(format!("Refreshed {}.", dir.to_string_lossy()));
             }
-            Ok(status) => eprintln!(
-                "update-desktop-database failed for {}: {status}",
-                dir.display()
+            Ok(Some(output)) => eprintln!(
+                "update-desktop-database failed for {}: {}",
+                dir.display(),
+                output.status
             ),
+            Ok(None) => return Err("update-desktop-database does not answer".to_owned()),
             Err(error) => eprintln!(
                 "update-desktop-database failed for {}: {error}",
                 dir.display()
@@ -1156,13 +1520,25 @@ pub(crate) fn linux_integration_diagnostics(snapshot: &LinuxIntegrationSnapshot)
     let defaults = snapshot
         .default_key_mimes
         .map(|count| format!("{count}/{}", LINUX_KEY_MEDIA_MIME_TYPES.len()))
-        .unwrap_or_else(|| "unavailable".to_owned());
-    let uri_scheme = snapshot.uri_scheme.diagnostics();
+        .unwrap_or_else(|| {
+            let silent = snapshot.xdg_mime_is_silent();
+            if silent { "no answer" } else { "unavailable" }.to_owned()
+        });
+    let mut uri_scheme = snapshot.uri_scheme.diagnostics();
+    if snapshot.uri_scheme.advertised
+        && snapshot.uri_scheme.default.is_none()
+        && snapshot.xdg_mime_is_silent()
+        && let Some((handling, _)) = uri_scheme.split_once("; ")
+    {
+        uri_scheme = format!("{handling}; no answer");
+    }
     format!(
         "OK Player Linux Integration\nVersion: {APP_BUILD_VERSION}\nBuild: {APP_BUILD_SHA}\nDesktop ID: {LINUX_DESKTOP_ID}\nDesktop entry: {desktop_entry}\nRegistered key MIME types: {}/{}\nDefault key MIME types: {defaults}\nURI scheme ({LINUX_RESERVED_URI_SCHEME}): {uri_scheme}\nxdg-mime: {}\nupdate-desktop-database: {}\n",
         snapshot.registered_key_mimes,
         LINUX_KEY_MEDIA_MIME_TYPES.len(),
-        if snapshot.xdg_mime_available {
+        if snapshot.xdg_mime_is_silent() {
+            "no answer"
+        } else if snapshot.xdg_mime_available {
             "available"
         } else {
             "missing"
@@ -1173,4 +1549,314 @@ pub(crate) fn linux_integration_diagnostics(snapshot: &LinuxIntegrationSnapshot)
             "missing"
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{descendants_with_class, on_gtk_thread, settle_main_loop};
+
+    /// The test's directory, for the process that a test starts itself in.
+    const TOOLS_DIR: &str = "OKP_TEST_TOOLS_DIR";
+
+    /// An `xdg-mime` in `dir` that names OK Player, once the file `go` is there.
+    fn waiting_xdg_mime(dir: &Path) -> PathBuf {
+        let program = dir.join("xdg-mime");
+        okp_test_fixtures::write_executable(
+            &program,
+            format!(
+                "#!/bin/sh\ncd '{}'\necho $$ \"$@\" >>asked\nn=0\nwhile [ ! -e go ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n[ -e go ] || echo >>gave-up\n[ \"$1\" = query ] && echo {LINUX_DESKTOP_ID}\nexit 0\n",
+                dir.display()
+            ),
+        );
+        program
+    }
+
+    fn asked(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("asked"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn an_xdg_mime_that_never_answers_is_ended_and_not_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut xdg_mime = XdgMime::find_at(waiting_xdg_mime(dir.path()));
+        // Long enough for it to start on a busy machine.
+        xdg_mime.limit = Duration::from_secs(3);
+        let count = count_default_key_media_mimes(&xdg_mime);
+        assert_eq!(xdg_mime.unless_silent(count), None);
+        let state = UriSchemeState::read(None, None, Some(&xdg_mime));
+        assert_eq!(state.default, None);
+        let error = xdg_mime.claim_for_ok_player("video/mp4").unwrap_err();
+        assert!(error.contains("does not answer"), "{error}");
+
+        let asked = asked(dir.path());
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(!dir.path().join("gave-up").exists(), "it ended by itself");
+        let group: libc::pid_t = asked[0].split(' ').next().unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while unsafe { libc::kill(-group, 0) } == 0 {
+            assert!(Instant::now() < deadline, "a program was left behind");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What the page and Copy Diagnostics say without an answer claims nothing.
+    #[test]
+    fn a_silent_xdg_mime_is_nowhere_taken_for_an_answer() {
+        let snapshot = |handling, advertised| LinuxIntegrationSnapshot {
+            desktop_entry_path: None,
+            registered_key_mimes: 0,
+            default_key_mimes: None,
+            uri_scheme: UriSchemeState {
+                advertised,
+                handling,
+                default: None,
+            },
+            xdg_mime_available: true,
+            update_desktop_database_available: true,
+        };
+        for handling in [true, false] {
+            // No entry names the scheme: that is known without the tool.
+            let missing = linux_integration_diagnostics(&snapshot(handling, false));
+            assert!(missing.contains("; missing"), "{missing}");
+            let snapshot = snapshot(handling, true);
+            assert_eq!(linux_integration_tools_value(&snapshot), NO_ANSWER);
+            let report = linux_integration_diagnostics(&snapshot);
+            assert_eq!(report.matches("no answer").count(), 3, "{report}");
+            for claim in ["unavailable", "missing", "unknown"] {
+                let lines = report
+                    .lines()
+                    .filter(|line| !line.starts_with("Desktop entry"));
+                assert!(
+                    !lines.into_iter().any(|line| line.contains(claim)),
+                    "{report}"
+                );
+            }
+        }
+        let change = UriSchemeHandlingChange {
+            restore_default_on_enable: false,
+            restored_default: false,
+        };
+        let said = link_toggle_answer(false, change, &snapshot(false, true));
+        assert!(
+            said.contains("does not answer") && !said.contains("removed"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_tool_that_is_silent_ends_with_the_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools: &'static Tools = Box::leak(Box::default());
+        let mut xdg_mime = XdgMime::find_at(waiting_xdg_mime(dir.path()));
+        xdg_mime.limit = Duration::from_secs(120); // nothing else ends it here
+        xdg_mime.tools = tools;
+        // All the types, one after another: the end of one starts no other.
+        let asks = thread::spawn(move || {
+            let count = count_default_key_media_mimes(&xdg_mime);
+            xdg_mime.unless_silent(count)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ours = || {
+            let asked = asked(dir.path());
+            let first = asked.first()?.split(' ').next()?.parse().ok()?;
+            tools.state().running.contains(&first).then_some(first)
+        };
+        let group: libc::pid_t = loop {
+            if let Some(group) = ours() {
+                break group;
+            }
+            assert!(Instant::now() < deadline, "it never started");
+            thread::sleep(Duration::from_millis(5));
+        };
+        tools.end();
+        assert_eq!(asks.join().unwrap(), None);
+        assert_eq!(asked(dir.path()).len(), 1, "another one was started");
+        while unsafe { libc::kill(-group, 0) } == 0 {
+            assert!(Instant::now() < deadline, "a program was left behind");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!dir.path().join("gave-up").exists(), "it ended by itself");
+    }
+
+    #[test]
+    fn an_xdg_mime_that_answers_is_asked_for_every_type() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("go"), "").unwrap();
+        let xdg_mime = XdgMime::find_at(waiting_xdg_mime(dir.path()));
+        let count = count_default_key_media_mimes(&xdg_mime);
+        assert_eq!(
+            xdg_mime.unless_silent(count),
+            Some(LINUX_KEY_MEDIA_MIME_TYPES.len())
+        );
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            settle_main_loop(1);
+        }
+    }
+
+    /// In a process of its own, whose `PATH` and home are the test's.
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn the_integration_page_is_there_before_xdg_mime_answers() {
+        let Some(dir) = env::var_os(TOOLS_DIR).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            waiting_xdg_mime(dir.path());
+            let mut path = vec![dir.path().to_owned()];
+            path.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture"])
+                .arg("integration::tests::the_integration_page_is_there_before_xdg_mime_answers")
+                .env(TOOLS_DIR, dir.path())
+                .env("PATH", env::join_paths(path).unwrap())
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                .env("XDG_DATA_HOME", dir.path().join("data"))
+                .env("XDG_DATA_DIRS", dir.path().join("system"))
+                .output()
+                .unwrap();
+            fs::write(dir.path().join("go"), "").unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{said}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        on_gtk_thread(move || {
+            let (go, held) = (dir.join("go"), dir.join("held"));
+            let state = Rc::new(RefCell::new(PlayerState {
+                settings: settings::SettingsStore::open_at(dir.join("settings.json")),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let open = || {
+                let section = settings_integration_section(Rc::clone(&state), Rc::clone(&toast));
+                let window = gtk::Window::new();
+                window.set_child(Some(&section));
+                window.present();
+                (window, section)
+            };
+            let texts = |section: &gtk::Box, class: &str| -> Vec<String> {
+                descendants_with_class(section.upcast_ref(), class)
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+                    .map(|label| label.text().to_string())
+                    .collect()
+            };
+            let pills = |section: &gtk::Box| texts(section, "okp-integration-state-pill");
+            let says = |section: &gtk::Box, what: &str| {
+                texts(section, "okp-update-status")
+                    .iter()
+                    .any(|text| text.contains(what))
+            };
+
+            // Closed before the answer.
+            let (closed, _) = open();
+            until("xdg-mime is asked", || !asked(&dir).is_empty());
+            closed.destroy();
+
+            let (window, section) = open();
+            until("the second page asks", || asked(&dir).len() == 2);
+            settle_main_loop(20);
+            let waiting = pills(&section);
+            assert_eq!(waiting, vec![CHECKING; waiting.len()]);
+            assert!(!waiting.is_empty());
+
+            fs::write(&go, "").unwrap();
+            let total = LINUX_KEY_MEDIA_MIME_TYPES.len();
+            let all = format!("{total}/{total} key types");
+            until("the answers are shown", || pills(&section).contains(&all));
+            assert!(!pills(&section).contains(&CHECKING.to_owned()));
+            until("the closed page has its answers", || {
+                asked(&dir).len() == 2 * (total + 1)
+            });
+
+            // Make Default: the same program, and the window does not wait for it either.
+            fs::rename(&go, &held).unwrap();
+            let buttons = descendants_with_class(section.upcast_ref(), "okp-settings-button");
+            let make_default = buttons
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .find(|button| button.label().as_deref() == Some("Make Default"))
+                .unwrap();
+            assert!(make_default.is_sensitive());
+            make_default.emit_clicked();
+            until("the first type is claimed", || {
+                let claim = format!(" default {LINUX_DESKTOP_ID} ");
+                asked(&dir).iter().any(|line| line.contains(&claim))
+            });
+            assert!(says(&section, "Setting the default apps"));
+            let ended = finish_making_default().expect("Make Default is at work");
+
+            // The switch writes the same file, and waits its turn.
+            let switch = descendants_with_class(section.upcast_ref(), "okp-settings-switch")
+                .into_iter()
+                .find_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .unwrap();
+            let was = switch.has_css_class("is-active");
+            switch.emit_clicked();
+            assert_eq!(switch.has_css_class("is-active"), was);
+            assert!(says(&section, STILL_MAKING_DEFAULT));
+
+            // Another page, opened meanwhile, shows how it ended.
+            window.destroy();
+            let (window, section) = open();
+            assert!(says(&section, STILL_MAKING_DEFAULT));
+            assert!(!ended.is_finished());
+
+            // Copy Diagnostics waits for it too, and leaves alone what is copied meanwhile.
+            let copy = |section: &gtk::Box| {
+                descendants_with_class(section.upcast_ref(), "okp-settings-button")
+                    .into_iter()
+                    .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                    .find(|button| button.label().as_deref() == Some("Copy Diagnostics"))
+                    .unwrap()
+            };
+            copy(&section).emit_clicked();
+            section.clipboard().set_text("of the viewer");
+            // Longer than a press is followed by its copy.
+            thread::sleep(COPY_AT_ONCE);
+            settle_main_loop(20);
+            assert!(!copy(&section).is_sensitive());
+            fs::rename(&held, &go).unwrap();
+            until("the outcome is shown", || {
+                says(&section, "OK Player set as default")
+            });
+            ended.join().unwrap();
+            until("the new page has its answers", || {
+                pills(&section).contains(&all)
+            });
+            until("the copy has ended", || copy(&section).is_sensitive());
+            let copied = || {
+                let text = Rc::new(RefCell::new(None));
+                let read = Rc::clone(&text);
+                section
+                    .clipboard()
+                    .read_text_async(gtk::gio::Cancellable::NONE, move |answer| {
+                        *read.borrow_mut() = answer.ok().flatten();
+                    });
+                until("the clipboard is read", || text.borrow().is_some());
+                text.take().unwrap().to_string()
+            };
+            assert_eq!(copied(), "of the viewer");
+            assert!(says(&section, DIAGNOSTICS_ARE_READY));
+            // The second press copies what is there and asks nobody.
+            let asked_before = asked(&dir).len();
+            copy(&section).emit_clicked();
+            assert!(copy(&section).is_sensitive());
+            assert_eq!(asked(&dir).len(), asked_before);
+            assert!(copied().starts_with("OK Player Linux Integration"));
+            window.destroy();
+        });
+    }
 }
