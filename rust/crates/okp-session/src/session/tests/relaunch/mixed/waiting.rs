@@ -628,6 +628,47 @@ fn a_removed_row_costs_the_queue_only_when_it_is_in_it() {
     assert_eq!(after_quit(session, root), None);
 }
 
+/// #1652: nobody knows yet that the file is in the queue.
+#[test]
+fn a_file_in_the_trash_leaves_a_queue_that_is_still_being_read() {
+    let dir = closed_in_a_video();
+    let root = dir.path();
+    let (session, _) = session_at(root);
+    let read = lock(&session.shared.state).relaunch.start_reading_page();
+    trash(&session, file(root, "current.wav"));
+    let slot = okp_core::queue_resume::Slot::YouTube;
+    let stored = okp_core::queue_resume::waiting(root, slot).unwrap();
+    let queue = stored.unwrap().read().unwrap().unwrap();
+    assert!(read.send(Read::Queue(queue)).is_ok());
+    session.shared.signal.notify();
+    assert!(wait_for(|| !playlist(&session).items.is_empty()));
+    assert_waits(&session);
+    assert_eq!(after_quit(session, root), Some((3, 40.0)));
+}
+
+/// #1652: the queue is put away for a private session, and one of its files goes to the Trash.
+#[test]
+fn a_file_in_the_trash_leaves_the_queue_that_is_put_away_and_the_video_waits_on() {
+    let dir = closed_in_a_video();
+    let root = dir.path();
+    for put_away in [true, false] {
+        let (session, _) = with_the_video(root);
+        if put_away {
+            begin_private(&session);
+            open_file(&session, file(root, "private.wav"));
+            trash(&session, file(root, "last.wav"));
+            end_private(&session);
+        } else {
+            trash(&session, file(root, "current.wav"));
+        }
+        assert_waits(&session);
+        // Four rows without the last one, then two without the one that is in it twice.
+        let left = if put_away { 4 } else { 2 };
+        assert_eq!(playlist(&session).items.len(), left);
+        assert_eq!(after_quit(session, root), Some((left, 40.0)));
+    }
+}
+
 #[test]
 fn a_history_cleared_in_a_private_session_takes_the_saved_queue_with_it() {
     let dir = closed_in_a_video();

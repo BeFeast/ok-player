@@ -1502,6 +1502,12 @@ impl EmptySurface {
         self.has_active_media.get() && self.browsing_overlay.get()
     }
 
+    /// The viewer left Home or is typing in the search: a film that nobody asked for just now does
+    /// not cover that.
+    fn is_in_use(&self) -> bool {
+        self.page.get() != IdlePage::Welcome || self.top_bar.command.is_active()
+    }
+
     /// Which surface owns the window, for the layers drawn over the canvas. An album's own
     /// pages show its state; every other browse page belongs to nothing that is playing.
     fn canvas_owner(&self, compact: bool) -> CanvasOwner {

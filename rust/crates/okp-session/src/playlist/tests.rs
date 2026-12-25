@@ -345,6 +345,37 @@ fn an_end_without_an_auto_advance_target_plays_nothing() {
     assert!(playlist.poll(Some(&current)).is_empty());
 }
 
+/// #1652: the viewer went on to a file from elsewhere, and the first one went to the Trash.
+#[test]
+fn the_file_whose_folder_is_read_does_not_come_back_after_it_has_left() {
+    let gone = local("/media/current.mkv");
+    let (mut playlist, _) = playing_local(vec![gone.clone(), local("/other/next.mkv")]);
+    playlist.next_job = 4;
+    playlist.active = Some(ActiveJob {
+        subtitles: Vec::new(),
+        id: 4,
+        cancel: Arc::new(AtomicBool::new(false)),
+        kind: JobKind::Folder {
+            file: PathBuf::from("/media/current.mkv"),
+        },
+        gone: Vec::new(),
+    });
+    playlist.list.set_current_index(1);
+    assert!(playlist.file_left(&gone));
+    let siblings = ["/media/a.mkv", "/media/current.mkv"];
+    playlist.inbox.lock().unwrap().push(Finished {
+        job: 4,
+        outcome: Outcome::Folder {
+            file: PathBuf::from("/media/current.mkv"),
+            siblings: Some(siblings.iter().map(PathBuf::from).collect()),
+        },
+    });
+    assert!(playlist.poll(None).is_empty());
+    let left = [local("/media/a.mkv"), local("/other/next.mkv")];
+    assert_eq!(playlist.list.items(), left);
+    assert_eq!(playlist.list.current(), Some(&left[1]));
+}
+
 #[test]
 fn a_finished_job_that_is_no_longer_in_flight_is_ignored() {
     let (mut playlist, _) = playing_local(vec![local("/media/current.mkv")]);
@@ -408,6 +439,7 @@ fn a_folder_merge_keeps_what_was_queued_while_it_was_listed() {
             PathBuf::from("/media/current.mkv"),
             PathBuf::from("/media/z.mkv"),
         ],
+        &[],
     );
     assert_eq!(
         playlist.list.items(),

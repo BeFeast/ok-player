@@ -4351,7 +4351,7 @@ impl State {
         let result = self
             .history
             .commit_trashed(&item, unload_current, &mut self.queue);
-        if self.playlist.remove_unavailable_source(&item)
+        if self.playlist.file_left(&item)
             && let Some(playlist) = self.changed_playlist()
         {
             self.queue.set_playlist(playlist);

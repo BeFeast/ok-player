@@ -3,7 +3,7 @@
 
 A test that never ended once filled the disk of such a Mac with its memory. macOS only.
 
-    scripts/guarded-test.py [--seconds 300] [--memory-mb 6144] [--start-free 20] [--stop-free 12] [--log FILE] -- COMMAND...
+    scripts/guarded-test.py [--seconds 300] [--memory-mb 2048] [--start-free 20] [--stop-free 12] [--log FILE] -- COMMAND...
 
 The command gets a session of its own. All of it is ended when it takes too long, when it uses more
 memory than allowed, all its programs but the compilers together, with what macOS has compressed
@@ -146,7 +146,7 @@ def watch(options, mark, tell):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--seconds', type=int, default=300)
-    parser.add_argument('--memory-mb', type=int, default=6144)
+    parser.add_argument('--memory-mb', type=int, default=2048)
     parser.add_argument('--start-free', type=float, default=20)
     parser.add_argument('--stop-free', type=float, default=12)
     parser.add_argument('--log')

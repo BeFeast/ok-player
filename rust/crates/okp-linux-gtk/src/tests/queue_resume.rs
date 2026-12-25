@@ -3551,3 +3551,46 @@ fn a_file_removed_from_history_under_a_song_stays_out_when_it_comes_back() {
         run.is_public();
     }
 }
+
+/// #1650: the disk of the last film took its time, and the viewer has not waited.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_queue_that_comes_late_leaves_the_viewer_on_the_page_they_went_to() {
+    on_gtk_thread(|| {
+        type Goes = fn(&EmptySurface, &gtk::ApplicationWindow, &Run, &Rc<StatusToast>);
+        let ways: [(Goes, bool); 3] = [
+            (|_, _, _, _| {}, false),
+            (
+                |surface, window, run, toast| {
+                    surface.show_history(window, Rc::clone(&run.state), Rc::clone(toast));
+                },
+                true,
+            ),
+            (|surface, _, _, _| surface.top_bar.command.focus(), true),
+        ];
+        for (goes, stays) in ways {
+            let folder = Folder::new();
+            folder.playing().stop();
+            let run = folder.start();
+            let toast = Rc::new(StatusToast::new());
+            let window = gtk::ApplicationWindow::builder().build();
+            let surface = build_empty_surface(&window, Rc::clone(&run.state), Rc::clone(&toast));
+            window.set_child(Some(surface.widget()));
+            window.present();
+            settle_main_loop(20);
+            goes(&surface, &window, &run, &toast);
+            settle_main_loop(5);
+            let deadline = Instant::now() + LIMIT;
+            while !has_loaded_media(&run.state) {
+                assert!(Instant::now() < deadline, "the queue never came");
+                crate::queue_resume::poll_queue_resume_beside(&run.state, &surface);
+                thread::sleep(Duration::from_millis(5));
+            }
+            surface.set_has_media(true);
+            assert_eq!(surface.is_browsing_overlay(), stays);
+            assert_eq!(surface.widget().reveals_child(), stays);
+            window.destroy();
+            run.stop();
+        }
+    });
+}
