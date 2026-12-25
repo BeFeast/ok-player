@@ -22,6 +22,16 @@ public sealed class PrivateQueuesTests
         Assert.False(_private.Holds(Queue()));
     }
 
+    [Fact]
+    public void A_queue_whose_only_entry_was_chosen_since_can_be_saved_and_another_cannot()
+    {
+        var (front, parked) = (Queue(), Queue());
+        _private.PrivateChanged(isPrivate: false, front, parked);
+        _private.Release(front);
+        Assert.False(_private.Holds(front));
+        Assert.True(_private.Holds(parked));
+    }
+
     [Theory]
     [InlineData(1, 2, true)]  // chosen in the private session, read after it
     [InlineData(1, 3, true)]

@@ -74,20 +74,22 @@ public sealed partial class PlayerView
 
     /// <summary>Bring back what is parked, where it was left. What plays now goes on until that can be opened, and when
     /// it cannot, everything stays as it is and the viewer is told why.</summary>
-    private async Task ReturnToParkedAsync()
+    /// <param name="chosen">The viewer chose the media itself, on Home, in History or in a list, which counts as opening it. The
+    /// way back does not.</param>
+    private async Task ReturnToParkedAsync(bool chosen = false)
     {
         if (_lanes.Parked is not { } parked)
             return;
         string source = parked.Source;
         if (_jellyfinQueue.Opening == source)
             return; // on its way
-        int chosen = Choose();
+        int choice = Choose();
         if (_queueReturn.Waits(source) || _queueReturn.IsPage(source))
         {
-            BringBackWaiting(parked, source);
+            BringBackWaiting(parked, source, chosen);
             return;
         }
-        bool Superseded() => _viewUnloaded || chosen != _opens.Choice || _lanes.Parked != parked;
+        bool Superseded() => _viewUnloaded || choice != _opens.Choice || _lanes.Parked != parked;
 
         JellyfinPlayback? playback = null;
         if (JellyfinPlayback.IsStream(source))
@@ -117,10 +119,10 @@ public sealed partial class PlayerView
                 return;
             }
         }
-        BringBack(parked, source, playback);
+        BringBack(parked, source, playback, chosen);
     }
 
-    private void BringBack(ParkedLane parked, string source, JellyfinPlayback? playback)
+    private void BringBack(ParkedLane parked, string source, JellyfinPlayback? playback, bool chosen)
     {
         bool paused = Vm.IsPaused;
         if (parked.Paused)
@@ -138,13 +140,14 @@ public sealed partial class PlayerView
         _queueResume.QueueReturned(parked.Withheld, parked.Guest);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
+        bool released = chosen && ChosenAgain(source);
         double? place = _queueReturn.PlaceOf(parked) ?? playback?.Start;
         if (place > 0)
             _resume.Exact = place;
         if (playback is not null)
         {
             Vm.ApplyNfoTitle(playback.Title);
-            _jellyfin?.Watch(playback, begins: false);
+            _jellyfin?.Watch(playback, begins: released); // else the core knows whether its place is kept
         }
         if (parked.Paused)
             Vm.Pause();

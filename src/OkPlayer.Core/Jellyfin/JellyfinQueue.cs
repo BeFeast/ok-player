@@ -1,3 +1,4 @@
+using OkPlayer.App.Services;
 using OkPlayer.Core.InFocus;
 using OkPlayer.Core.Playlists;
 
@@ -23,6 +24,9 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
 
     /// <summary>The title that waits for the server, or null.</summary>
     public string? Opening { get; private set; }
+
+    /// <summary>Told when a title gets another location.</summary>
+    public HistoryService? History { get; init; }
 
     /// <summary>The player opened this title, so its location may be in the queue.</summary>
     public void Remember(JellyfinPlayback playback) => _titles[playback.Stream] = playback;
@@ -84,11 +88,13 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
     /// <summary>Ask the core for a new location of a title in the queue, which starts at its kept place. The entry
     /// keeps its position. When this fails, the queue stays as it is.</summary>
     /// <param name="queue">The queue as it is when the answer comes. The title may be gone from it by then.</param>
-    public async Task<JellyfinReopened> ReopenAsync(string location, Func<Playlist?> queue)
+    /// <param name="film">What it is, when the viewer chose it in a list of the account. Else only what opened from such a list
+    /// can be asked for.</param>
+    public async Task<JellyfinReopened> ReopenAsync(string location, Func<Playlist?> queue, JellyfinVideo? film = null)
     {
         if (Opening == location)
             return new JellyfinReopened(null, null); // the first request will do
-        if (_titles.TryGetValue(location, out var saved) && saved.OpensAgain)
+        if (film is null && _titles.TryGetValue(location, out var saved) && saved.OpensAgain)
         {
             // Nothing is asked, so what waits for the server, such as the parked film, goes on waiting.
             return service()?.OpensAgain(location) == true
@@ -98,7 +104,7 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
         }
         int request = ++_request;
         Opening = location;
-        if (!_titles.TryGetValue(location, out var before) || before.Video is not { } video)
+        if (!_titles.TryGetValue(location, out var before) || (before.Video ?? film) is not { } video)
         {
             Opening = null;
             return new JellyfinReopened(null, "Choose it in the Jellyfin window again.");
@@ -112,6 +118,7 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
                 return new JellyfinReopened(null, "It has several editions now. Choose one in the Jellyfin window.");
             if (queue()?.Rename(location, playback.Stream) != true)
                 return new JellyfinReopened(null, null); // removed meanwhile
+            History?.Renamed(location, playback.Stream);
             _titles.Remove(location);
             Remember(playback);
             return new JellyfinReopened(playback, null);

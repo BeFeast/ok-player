@@ -189,12 +189,16 @@ internal sealed class JellyfinFixture : IDisposable
         {
             lock (Log)
                 Log.Add(line);
-        }, history, Core.FilmEvent);
+        }, history, Core.FilmEvent)
+    {
+        FromPrivate = stream => FromPrivate(stream),
+    };
 
     public FakeJellyfin Core { get; } = new();
     public MemoryStore Store { get; } = new();
     public List<string> Log { get; } = [];
     public bool Private { get; set; }
+    public Func<string, bool> FromPrivate { get; set; } = _ => false;
     public JellyfinService Service { get; }
 
     public Task SignInAsync(bool remember = true) =>

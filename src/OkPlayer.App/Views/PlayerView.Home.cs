@@ -112,14 +112,40 @@ public sealed partial class PlayerView
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
         {
             Choose(); // a playlist that is still being read does not replace it
-            _history.ChosenAgain(path); // also when it was removed from History meanwhile
-            MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // it may have a name again
+            ChosenAgain(path);
             ReturnToVideo();
         }
         else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))
-            _ = ReturnToParkedAsync(); // with its queue
+            _ = ReturnToParkedAsync(chosen: true); // with its queue
         else
             OpenMedia(path, fromStart);
+    }
+
+    /// <summary>The viewer chose what is open, and it goes on where it is. That counts as opening it, also when it was removed
+    /// from History meanwhile, or is of a private session that is over.</summary>
+    /// <returns>Whether it was private and is not any more.</returns>
+    private bool ChosenAgain(string path)
+    {
+        bool wasPrivate = _history.IsPrivate(path);
+        _history.ChosenAgain(path);
+        ReleaseQueue();
+        MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // it may have a name again
+        return wasPrivate && !_history.IsPrivate(path);
+    }
+
+    /// <summary>The same for a title in front that waits.</summary>
+    private bool ChosenWaiting(string row)
+    {
+        bool wasPrivate = _history.IsPrivate(row);
+        _history.Chosen(row);
+        ReleaseQueue();
+        return wasPrivate && !_history.IsPrivate(row);
+    }
+
+    private void ReleaseQueue()
+    {
+        if (_queueReturn.ChosenAnew(_lanes.Active) && _playlist is { } queue)
+            _privateQueues.Release(queue);
     }
 
     /// <summary>Play an item of the playlist, also after a file that has played out and left the player paused.</summary>
