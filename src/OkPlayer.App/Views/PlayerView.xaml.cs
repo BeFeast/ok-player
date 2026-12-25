@@ -2802,7 +2802,7 @@ public sealed partial class PlayerView : UserControl
     /// or just the file name for a local path.</summary>
     private string DisplayNameFor(string pathOrUrl)
     {
-        if (TitleOf(pathOrUrl) is { } title)
+        if ((TitleOf(pathOrUrl) ?? _history.VideoTitle(pathOrUrl)) is { } title)
             return title;
         if (pathOrUrl.Contains("://", StringComparison.Ordinal))
             return pathOrUrl;
