@@ -119,8 +119,13 @@ impl Viewing {
         if private {
             self.active.clear();
         }
+        // The app stops every report with the old policy, and a film that is still followed may
+        // report again under the new one. Only here, before the server is asked: what the viewer
+        // cancels while the policy is on its way stays cancelled.
+        let reports = self.reports.generation();
         self.active.retain_mut(|open| {
             open.unproven = true;
+            open.report_generation = reports;
             !open.saved_row
         });
         self.private = private;
@@ -171,8 +176,8 @@ impl Viewing {
             account.map(|(server, user)| digest(&format!("{origin}\0{server}\0{user}")));
     }
 
+    /// The new policy is here. [`Self::hold`] ran before the server was asked for it.
     pub(super) fn configure(&mut self, config: Option<Config>, private: bool) -> Value {
-        self.hold(private);
         if !private && let (Some(identity), Some(config)) = (&self.identity, config) {
             let mut profile =
                 store::Profile::load(identity, config.directory, config.retention_days);

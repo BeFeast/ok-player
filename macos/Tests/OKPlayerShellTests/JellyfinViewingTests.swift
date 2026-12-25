@@ -647,6 +647,183 @@ extension JellyfinViewingTests {
         XCTAssertFalse(library.canChangeSync)
     }
 
+    /// A library whose requests are written down. `policy` holds back the answer to a change of the
+    /// setting, and `answer` is that of the core to a sample.
+    private final class Followed {
+        var library: JellyfinLibrary!
+        var actions: [String] = []
+        var samples: [(stream: String, position: Double, stopped: Bool)] = []
+        var answer = JellyfinReply(saved: true)
+        var holdsPolicy = false
+        var policy: (() -> Void)?
+        var holdsStop = false
+        var stop: (() -> Void)?
+        var compared: ((JellyfinReply) -> Void)?
+        let stream = MediaSource(kind: .url, location: "okpjellyfin://film/Jellyfin.mkv")
+
+        func show(_ status: Status, _ source: MediaSource?, _ time: Double, isPrivate: Bool = false) {
+            library.observePlayback(SessionSnapshot(status: status, source: source, timePos: time, duration: 7200,
+                                                    endReason: status == .ended ? .eof : nil), privateSession: isPrivate)
+        }
+    }
+
+    private func followed() -> Followed {
+        let it = Followed()
+        let title = movie()
+        it.library = JellyfinLibrary { [unowned it] request, reply in
+            let action = request["action"] as? String ?? ""
+            it.actions.append(action)
+            switch action {
+            case "login": reply(JellyfinReply(user: "Viewer"))
+            case "visibility":
+                let isPrivate = request["private_session"] as? Bool == true
+                let settled = { reply(isPrivate ? JellyfinReply() : JellyfinReply(viewing: true, writable: true, sync: false)) }
+                if it.holdsPolicy { it.policy = settled } else { settled() }
+            case "history", "clearviewing": reply(JellyfinReply(items: [title]))
+            case "resume", "recent": reply(JellyfinReply(items: []))
+            case "details":
+                let page = MovieDetails(key: "id", director: nil, certificate: nil, community: nil, critic: nil,
+                                        links: [], cast: [], crew: [], chapters: [])
+                reply(JellyfinReply(details: page, multiple: false,
+                                    versions: [JellyfinVersion(id: "cut", label: "MKV", revision: "edition")]))
+            case "verify": reply(JellyfinReply(ticket: "ticket", checked: 0, total: 4))
+            case "compare": it.compared = reply
+            case "observe":
+                let stopped = request["stopped"] as? Bool == true
+                it.samples.append((request["stream"] as? String ?? "", request["position"] as? Double ?? -1, stopped))
+                if stopped, it.holdsStop { it.stop = { reply(it.answer) } } else { reply(it.answer) }
+            default: break
+            }
+        }
+        it.library.configureHistory(directory: profile)
+        it.library.connect(password: "fixture")
+        return it
+    }
+
+    /// The film plays from a local copy that was just verified, up to 3130.
+    private func followedCopy() throws -> (Followed, MediaSource) {
+        let it = followed()
+        let title = movie()
+        it.library.selectViewing(title)
+        it.library.loadDetails(title)
+        var opened: MediaSource?
+        it.library.verifyLocal(profile.appendingPathComponent("copy.mkv"), for: title, report: true) { source, _ in
+            opened = source
+        }
+        try XCTUnwrap(it.compared)(JellyfinReply(stream: "okpverified://proof", resumeAt: 3120, identical: true))
+        let file = try XCTUnwrap(opened)
+        it.show(.playing, file, 3130)
+        XCTAssertEqual(it.samples.map(\.position), [3130])
+        return (it, file)
+    }
+
+    func testAVerifiedCopyIsFollowedToItsEndOverChangesOfTheAdultSetting() throws {
+        let (it, file) = try followedCopy()
+        it.library.setShowAdult(true)
+        it.show(.playing, file, 4000)
+        it.library.setShowAdult(false)
+        it.show(.playing, file, 4500)
+        it.show(.ended, file, 4600)
+        XCTAssertEqual(it.samples.map(\.position), [3130, 4000, 4500, 4600])
+        XCTAssertEqual(it.samples.map(\.stopped), [false, false, false, true])
+        XCTAssertEqual(Set(it.samples.map(\.stream)), ["okpverified://proof"])
+        XCTAssertNil(it.library.viewingProblem)
+    }
+
+    func testACopyThatTheNewPolicyHidesIsAskedAboutOnce() throws {
+        let (it, file) = try followedCopy()
+        it.library.setShowAdult(true)
+        it.answer = JellyfinReply(error: "Your place in this film is not kept from here on.")
+        for time in [4000.0, 4001, 4002] { it.show(.playing, file, time) }
+        XCTAssertEqual(it.samples.map(\.position), [3130, 4000])
+        XCTAssertNotNil(it.library.viewingProblem)
+    }
+
+    func testACopyIsNotFollowedInAPrivateSessionNorAfterIt() throws {
+        let (it, file) = try followedCopy()
+        it.show(.playing, file, 4000, isPrivate: true)
+        it.show(.playing, file, 4500)
+        it.show(.ended, file, 4600)
+        XCTAssertEqual(it.samples.map(\.position), [3130])
+    }
+
+    func testACopyClearedWhileThePolicyIsOnItsWayIsNotFollowedAgain() throws {
+        let (it, file) = try followedCopy()
+        it.holdsPolicy = true
+        it.library.setShowAdult(true)
+        it.library.clearViewingHistory()
+        try XCTUnwrap(it.policy)()
+        it.show(.playing, file, 4000)
+        it.show(.ended, file, 4600)
+        XCTAssertEqual(it.samples.map(\.position), [3130])
+    }
+
+    func testTheFilmThatAChangeOfThePolicyClosesKeepsItsLastPlace() {
+        for byRefresh in [false, true] {
+            let it = followed()
+            if !byRefresh { it.library.setShowAdult(true) }
+            it.show(.playing, it.stream, 500)
+            it.show(.playing, it.stream, 512) // too soon after the one before to be sent
+            it.actions = []
+            if byRefresh {
+                it.library.privateLibraries = { ["newly hidden"] }
+                it.library.refresh()
+            } else {
+                it.library.setShowAdult(false)
+            }
+            XCTAssertEqual(it.actions.prefix(2), ["observe", "visibility"], "by refresh: \(byRefresh)")
+            XCTAssertEqual(it.samples.map(\.position), [500, 512])
+            XCTAssertEqual(it.samples.last?.stopped, true)
+            it.show(.idle, nil, 0)
+            XCTAssertEqual(it.samples.count, 2)
+        }
+        // It plays on when the setting is switched on: nothing is stopped.
+        let it = followed()
+        it.show(.playing, it.stream, 500)
+        it.library.setShowAdult(true)
+        XCTAssertEqual(it.samples.map(\.stopped), [false])
+    }
+
+    func testASignOutDuringAFilmKeepsItsLastPlaceAndAQuitWaitsForIt() throws {
+        let it = followed()
+        it.show(.playing, it.stream, 500)
+        it.show(.playing, it.stream, 512)
+        it.actions = []
+        it.holdsStop = true
+        it.library.signOut()
+        XCTAssertEqual(it.actions, ["observe", "logout"])
+        XCTAssertEqual(it.samples.last?.position, 512)
+        XCTAssertEqual(it.samples.last?.stopped, true)
+        let done = expectation(description: "The place is written")
+        XCTAssertTrue(it.library.flushViewingBeforeQuit { done.fulfill() })
+        // The login is over: its late answer changes nothing here.
+        it.answer = JellyfinReply(error: "Sign in again.", expired: true)
+        try XCTUnwrap(it.stop)()
+        wait(for: [done], timeout: 2)
+        XCTAssertNil(it.library.problem)
+        XCTAssertNil(it.library.viewingProblem)
+        XCTAssertEqual(it.actions, ["observe", "logout"])
+    }
+
+    func testNothingClearedOrPrivateIsSentWhenThePolicyClosesTheFilm() {
+        let cleared = followed()
+        cleared.library.setShowAdult(true)
+        cleared.show(.playing, cleared.stream, 500)
+        cleared.library.clearViewingHistory()
+        cleared.show(.playing, cleared.stream, 512)
+        cleared.library.setShowAdult(false)
+        cleared.library.signOut()
+        XCTAssertEqual(cleared.samples.map(\.position), [500])
+
+        let guest = followed()
+        guest.library.setShowAdult(true)
+        guest.show(.playing, guest.stream, 500)
+        guest.show(.playing, guest.stream, 512, isPrivate: true) // it switches the setting off, too
+        guest.show(.playing, guest.stream, 520, isPrivate: true)
+        guest.library.signOut()
+        XCTAssertEqual(guest.samples.map(\.position), [500])
+    }
+
     func testNextEpisodeDoesNotAutoplayAndAnUnrelatedOpenCancelsIt() {
         let episode = { (n: Int) in
             JellyfinTitle(id: String(n), title: "Episode \(n)", kind: "Episode", series: "Train",

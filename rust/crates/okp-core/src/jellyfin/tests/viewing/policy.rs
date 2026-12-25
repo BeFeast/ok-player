@@ -86,6 +86,89 @@ fn a_film_the_new_policy_allows_keeps_its_place_to_the_end() {
     assert!(calls.iter().all(|call| !call.line.contains("/Sessions/")));
 }
 
+/// The film plays with progress sharing on, the policy changes as the Mac app does it, and the
+/// film is closed at 4800. `during` runs while the server is asked for the new policy.
+fn shared_over_a_policy(
+    before: impl FnOnce(&mut Jellyfin),
+    during: impl Fn(&crate::jellyfin::ReportCancellation) + Send + 'static,
+    reports_it: bool,
+) -> (Value, Vec<Request>) {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = || (200, serde_json::to_vec(&progress(3120)).unwrap(), "");
+    let edit = || (200, original(&["edit"]), "");
+    let mut answers = vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        edit(),
+        (206, vec![0], PROBE),
+        stamp(),
+        rows(&json!([])), // the libraries, for the policy
+        rows(&json!([movie()])),
+    ];
+    if reports_it {
+        answers.extend([edit(), stamp(), (204, vec![], "")]);
+    }
+    // A real sign-out takes the next place, so that no report goes unnoticed.
+    answers.push((204, vec![], ""));
+    let mut client = Jellyfin::default();
+    let reports = client.report_cancellation();
+    let hook = client.report_cancellation();
+    let (url, calls) = serve_with_hook(answers, move |call| {
+        if call.line.contains("/UserViews") {
+            during(&hook);
+        }
+    });
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    request(&mut client, json!({"action":"history"}));
+    request(&mut client, json!({"action":"consent","enabled":true}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    request(&mut client, observe(&play["stream"], 3190.0, false));
+    before(&mut client);
+    reports.cancel();
+    request(&mut client, policy(dir.path(), false, false));
+    let stop = request(&mut client, observe(&play["stream"], 4800.0, true));
+    assert_eq!(
+        kept(dir.path()),
+        [4800.0],
+        "the Mac has its place in any case"
+    );
+    request(&mut client, json!({"action":"logout"}));
+    (stop, calls.join().unwrap())
+}
+
+fn posts(calls: &[Request]) -> usize {
+    let posts = |call: &&Request| call.line.contains("/Sessions/Playing");
+    calls.iter().filter(posts).count()
+}
+
+#[test]
+fn a_film_that_goes_on_under_the_new_policy_is_reported_when_it_ends() {
+    let (stop, calls) = shared_over_a_policy(|_| {}, |_| {}, true);
+    assert_eq!(stop, json!({"saved":true,"reported":true}));
+    assert_eq!(posts(&calls), 1);
+    let sent = &calls[calls.len() - 2];
+    assert!(sent.line.contains("/Sessions/Playing/Stopped"));
+    assert_eq!(sent.body["PositionTicks"], 48_000_000_000_u64);
+}
+
+#[test]
+fn a_report_cancelled_while_the_policy_is_on_its_way_stays_cancelled() {
+    let (stop, calls) = shared_over_a_policy(|_| {}, |reports| reports.cancel(), false);
+    assert_eq!(stop, json!({"saved":true}));
+    assert_eq!(posts(&calls), 0);
+}
+
+#[test]
+fn a_new_policy_does_not_turn_sharing_on_again() {
+    let off = |client: &mut Jellyfin| {
+        request(client, json!({"action":"consent","enabled":false}));
+    };
+    let (stop, calls) = shared_over_a_policy(off, |_| {}, false);
+    assert_eq!(stop, json!({"saved":true}));
+    assert_eq!(posts(&calls), 0);
+}
+
 #[test]
 fn a_film_the_new_policy_hides_is_not_followed_and_that_is_said_without_its_name() {
     for answer in [json!([for_adults()]), json!([])] {
