@@ -1584,7 +1584,9 @@ mod tests {
     fn a_tool_that_is_silent_ends_with_the_player() {
         let dir = tempfile::tempdir().unwrap();
         let program = waiting_xdg_mime(dir.path());
-        let asks = thread::spawn(move || XdgMime::find_at(program).query_default("video/mp4"));
+        let mut xdg_mime = XdgMime::find_at(program);
+        xdg_mime.limit = Duration::from_secs(120); // nothing else ends it here
+        let asks = thread::spawn(move || xdg_mime.query_default("video/mp4"));
         let deadline = Instant::now() + Duration::from_secs(20);
         let ours = || {
             let asked = asked(dir.path());

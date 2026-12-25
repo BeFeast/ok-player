@@ -1134,13 +1134,7 @@ mod tests {
                     test_playlist(vec![front.clone(), film.clone()], Some(&front), false);
                 state.current_file = Some(plays);
                 state.media_load_state = network_media::MediaLoadState::Playing;
-                state.pending_resume = Some(PendingResume {
-                    source_generation: 0,
-                    target: launch_args::ResumeTarget {
-                        seconds: 30.0,
-                        origin: launch_args::ResumeOrigin::Remembered,
-                    },
-                });
+                state.queue_resume.restoring(front, 30.0);
             }
             let context = glib::MainContext::new();
             let (trash, answer, asked) = slow_trash();
