@@ -435,6 +435,8 @@ struct PlayerState {
     /// Set while something is loaded that a private session chose before it ended: see
     /// `open_from_private`.
     opening_from_private: bool,
+    /// How the page of a playlist was opened that is parked and was not read yet.
+    parked_page_intent: Option<okp_core::history::HistoryOpenIntent>,
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,
