@@ -18,7 +18,6 @@ public sealed partial class PlayerView
     private readonly HomeNavigation _navigation = new();
     private bool _keepPage; // the playlist, not the user, opens the next item
     private bool _queueStep;    // OpenMedia opens an entry of the queue in front
-    private bool _queueMovesOn; // an item has ended and the next one opens without anybody asking for it
 
     /// <summary>The card Home leads with; empty when there is no history. A list so that the template binds it.</summary>
     public ObservableCollection<HomeLeadEntry> HomeLeads { get; } = new();

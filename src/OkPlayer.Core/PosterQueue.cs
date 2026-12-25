@@ -130,10 +130,10 @@ public sealed class PosterQueue : IDisposable
     }
 
     /// <summary>The place in the online video that plays and shows its own picture. When YouTube has no picture of it that
-    /// will do, a few frames of this playback are looked at.</summary>
+    /// will do, a few frames of this playback are looked at, but not of one that is private, also when the session is over.</summary>
     public void Observe(string path, double position, double duration)
     {
-        if (!IsOnline(path) || _history.Private || _history.Get(path) is null)
+        if (!IsOnline(path) || _history.IsPrivate(path) || _history.Get(path) is null)
             return; // a picture belongs to an entry
         lock (_gate)
         {
@@ -385,7 +385,7 @@ public sealed class PosterQueue : IDisposable
                 lock (_gate)
                     if (watch.Done || !sampler.IsBetter(luma))
                         return;
-                if (!Keep(watch.Path, made, PictureOf(watch.Path, ".jpg")))
+                if (!Keep(watch.Path, made, PictureOf(watch.Path, ".jpg"), watched: true))
                     return;
                 lock (_gate)
                     if (!watch.Done)
@@ -465,9 +465,9 @@ public sealed class PosterQueue : IDisposable
         return Keep(job.Path, made, file);
     }
 
-    private bool Keep(string path, string made, string file)
+    private bool Keep(string path, string made, string file, bool watched = false)
     {
-        if (!_history.AddPoster(path, made, file))
+        if (!_history.AddPoster(path, made, file, watched))
             return false;
         Checked(path);
         Changed?.Invoke(path, file);

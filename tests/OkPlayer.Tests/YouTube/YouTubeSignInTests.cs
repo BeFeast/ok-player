@@ -1266,14 +1266,29 @@ public class YouTubeSignInResolveTests
     public async Task What_was_chosen_in_a_private_session_does_not_get_the_sign_in_after_it(bool fromPrivate)
     {
         var history = new HistoryService(null);
-        history.Opened(Link().WatchUrl, byViewer: true, fromPrivate: fromPrivate);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        void Switch(bool on)
+        {
+            history.Private = on;
+            queue.PrivateChanged(on);
+        }
+        if (fromPrivate)
+        {
+            Switch(true); // the queue is chosen in it, and goes on to the video after it
+            queue.QueueOpened(privateSession: true);
+            Switch(false);
+        }
+        history.Opened(Link().WatchUrl, byViewer: true, fromPrivate: queue.OpensFromPrivate(inQueue: true));
         if (!fromPrivate)
-            (history.Private, history.Private) = (true, false);
+        {
+            Switch(true);
+            Switch(false);
+        }
         var signIn = new FakeSignIn(SignInSamples.SignedIn());
         YouTubeResolver resolver = Resolver(
             (_, arguments, _, _) => CookiesPath(arguments) is null ? Refuse(AgeGate) : Play(), signIn);
 
-        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link(), history));
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link(), queue.PrivateLookup(history, Link().WatchUrl)));
 
         Assert.Equal(YouTubeSignInOffer.PrivateSession, error.Offer); // the window offers no sign-in then
         Assert.Equal(0, signIn.Asked);
@@ -1281,8 +1296,71 @@ public class YouTubeSignInResolveTests
         Assert.Equal(error.Message, YouTubeErrors.Message(error, privateSession: true));
 
         history.Opened(Link().WatchUrl, byViewer: true); // chosen anew
-        Assert.Equal("T", (await resolver.ResolveAsync(Link(), history)).Title);
+        Assert.Equal("T", (await resolver.ResolveAsync(Link(), queue.PrivateLookup(history, Link().WatchUrl))).Title);
         Assert.Equal(1, signIn.Asked);
+    }
+
+    /// <summary>It was tried in a private session, and an ordinary queue comes to it later by itself.</summary>
+    [Fact]
+    public async Task A_video_of_an_ordinary_queue_gets_the_sign_in_also_when_it_was_open_in_a_private_session()
+    {
+        var history = new HistoryService(null);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        string page = Link().WatchUrl;
+        history.Private = true;
+        queue.PrivateChanged(true);
+        queue.QueueOpened(privateSession: true);
+        history.Opened(page, byViewer: true);
+        history.Private = false;
+        queue.PrivateChanged(false);
+
+        queue.QueueOpened(privateSession: false);
+        history.Opened("/films/a.mkv", byViewer: true);
+        history.Opened(page, byViewer: false, fromPrivate: queue.OpensFromPrivate(inQueue: true));
+        Assert.True(history.IsPrivate(page)); // History counts it as reached only when it has loaded
+        var signIn = new FakeSignIn(SignInSamples.SignedIn());
+        YouTubeResolver resolver = Resolver(
+            (_, arguments, _, _) => CookiesPath(arguments) is null ? Refuse(AgeGate) : Play(), signIn);
+        Func<bool> isPrivate = queue.PrivateLookup(history, page);
+        Assert.Equal("T", (await resolver.ResolveAsync(Link(), isPrivate)).Title);
+        Assert.Equal(1, signIn.Asked);
+
+        history.Private = true; // a session that comes and goes during the lookup counts
+        queue.PrivateChanged(true);
+        Assert.True(isPrivate());
+        history.Private = false;
+        queue.PrivateChanged(false);
+        Assert.True(isPrivate());
+    }
+
+    /// <summary>It comes back from under a song, whose queue is still in front when the lookup begins.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_parked_video_is_looked_up_as_its_own_queue_says(bool guest)
+    {
+        var history = new HistoryService(null);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        string page = Link().WatchUrl;
+        history.Opened(page, byViewer: true, fromPrivate: true);
+        queue.QueueReturned(withheld: false, guest: !guest);
+        Assert.Equal(guest, queue.PrivateLookup(history, page, new ParkedLane(MediaLane.Video, page, null) { Guest = guest })());
+    }
+
+    /// <summary>A list that was chosen in the session and read after it: its first video opens before the queue is there.</summary>
+    [Fact]
+    public void The_first_video_of_a_list_from_a_private_session_is_looked_up_without_the_sign_in()
+    {
+        var history = new HistoryService(null);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        string page = Link().WatchUrl;
+        queue.PrivateChanged(true);
+        int switches = queue.ReadsList(inQueue: false);
+        queue.PrivateChanged(false);
+        queue.QueueReturned(withheld: false); // an ordinary queue is in front meanwhile
+        queue.OpensAcross(switches);
+        history.Opened(page, byViewer: true, fromPrivate: queue.OpensFromPrivate(inQueue: false));
+        Assert.True(queue.PrivateLookup(history, page)());
     }
 
     [Theory]
