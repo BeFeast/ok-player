@@ -320,13 +320,13 @@ public sealed partial class PlayerView : UserControl
     {
         if (_viewUnloaded)
             return;
-        Log.Step("restart for an update: saving progress");
-        try { SaveProgress(); }
-        catch (Exception ex) { Log.Exception("restart for an update: save progress", ex); }
-        _youTubeWatch.Finish(YouTubeWatchLimit);
-        SaveQueueForNextStart();
-        _jellyfin?.StopWatching();
-        SaveWithoutTheEngine();
+        Log.Step("restart for an update: saving");
+        Action saves = SaveProgress;
+        saves += () => _youTubeWatch.Finish(YouTubeWatchLimit);
+        saves += SaveQueueForNextStart; // before Jellyfin: its rows are named by the account
+        saves += () => _jellyfin?.StopWatching();
+        saves += SaveWithoutTheEngine;
+        OkPlayer.Core.Handlers.CallEach(saves, ex => Log.Exception("restart for an update: save", ex));
     }
 
     /// <summary>How long the video engine may take to end. It needs a fraction of a second. When it is stuck it waits up to

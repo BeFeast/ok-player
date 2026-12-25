@@ -226,8 +226,8 @@ public sealed class UpdateService
             Transition(life => life.ApplyFailed(ex.Message));
             return;
         }
-        try { Restarting?.Invoke(); }
-        catch (Exception ex) { Log.Warn("UpdateService.Restarting: " + ex.Message); } // no reason to stay
+        // Each on its own: a karaoke that cannot be stopped is no reason to lose Up Next.
+        OkPlayer.Core.Handlers.CallEach(Restarting, ex => Log.Exception("restart for an update", ex));
         Environment.Exit(0);
     }
 
