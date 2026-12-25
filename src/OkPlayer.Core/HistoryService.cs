@@ -421,7 +421,7 @@ public sealed class HistoryService
     }
 
     /// <summary>This is private now: everything during a private session, and what was open in one also after it. It is not
-    /// named outside the player, and YouTube is not asked for it with the viewer's sign-in.</summary>
+    /// named outside the player. For the YouTube sign-in see <see cref="OkPlayer.Core.Ffi.QueueResume.PrivateLookup"/>.</summary>
     public bool IsPrivate(string path) => Private || IsFromPrivate(path);
 
     /// <summary>Whether what is watched of this may be written down: here, and in the YouTube lists. Not in a private
@@ -614,12 +614,13 @@ public sealed class HistoryService
     /// <summary>Put a picture that was just made in its place and name it, in one step: an entry that was removed
     /// meanwhile gets none, and nor does any during a private session.</summary>
     /// <param name="made">The new picture, on the same drive as <paramref name="poster"/>.</param>
+    /// <param name="watched">It is a frame of what the viewer sees: none is kept of what <see cref="IsPrivate"/>.</param>
     /// <returns>False when nothing was put there; <paramref name="made"/> is left as it is then.</returns>
-    public bool AddPoster(string path, string made, string poster)
+    public bool AddPoster(string path, string made, string poster, bool watched = false)
     {
         lock (_lock)
         {
-            if (Private || Find(path) is null)
+            if ((watched ? IsPrivate(path) : Private) || Find(path) is null)
                 return false;
             try { File.Move(made, poster, overwrite: true); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }

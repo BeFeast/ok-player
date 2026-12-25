@@ -79,6 +79,32 @@ public class OpenTrackerTests
         Assert.NotEqual(film, _opens.Generation);
     }
 
+    /// <summary>A queue comes to an .m3u, whose entries are there only when it has been read.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the viewer opens it
+    public void The_first_file_of_a_nested_list_opens_as_the_list_did(bool movesOn)
+    {
+        const string film = "/films/removed.mkv";
+        var history = new OkPlayer.App.Services.HistoryService(null);
+        history.Opened(film, byViewer: true);
+        history.Record(film, 100, 6000);
+        history.Remove(film);
+        void OpenFile() => history.Opened(film, byViewer: !_opens.MovesOn);
+
+        bool list = false;
+        _opens.Open(movesOn, () => list = _opens.BeginList(loading: false));
+        Assert.False(_opens.MovesOn); // whatever the viewer opens while it is read is their own choice
+
+        _opens.Open(list, OpenFile);
+        history.Record(film, 100, 6000);
+        Assert.Equal(movesOn, history.Get(film) is null); // it stays removed, or is back
+
+        OpenFile();
+        history.Record(film, 100, 6000);
+        Assert.NotNull(history.Get(film));
+    }
+
     [Fact]
     public void A_playlist_file_gives_back_only_the_spinner_it_has()
     {

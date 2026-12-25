@@ -2779,7 +2779,7 @@ public sealed partial class PlayerView : UserControl
                 returning: _returning is not null, _returning?.Private ?? _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;
             // After the outgoing file, maybe this very one, was saved.
-            _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null,
+            _history.Opened(pathOrUrl, byViewer: !_opens.MovesOn, again: _returning is not null,
                 fromPrivate: fromPrivate);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
@@ -3057,7 +3057,7 @@ public sealed partial class PlayerView : UserControl
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
-        _opens.BeginList(_loading);
+        bool movesOn = _opens.BeginList(_loading);
         _loading = true;
         LoadingName.Text = DisplayNameFor(m3uPath);
         _loadWatchdog.Stop();
@@ -3100,7 +3100,7 @@ public sealed partial class PlayerView : UserControl
 
         // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
         _queueReturn.OpensAcross(switches);
-        OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks);
+        _opens.Open(movesOn, () => OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks));
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
@@ -3391,9 +3391,7 @@ public sealed partial class PlayerView : UserControl
             else
             {
                 ShowToast("Up next… " + UpNext.TitleOf(next));
-                _queueMovesOn = true;
-                try { PlayFromPlaylist(next, keepPage: true); }
-                finally { _queueMovesOn = false; }
+                _opens.Open(movesOn: true, () => PlayFromPlaylist(next, keepPage: true));
             }
         }
     }

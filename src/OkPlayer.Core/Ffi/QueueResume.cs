@@ -91,6 +91,19 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         return _across || (entry && (same ? wasPrivate : _guest));
     }
 
+    /// <summary>Whether YouTube must not be asked with the viewer's sign-in for the video that opens now: during a private
+    /// session, and after it for what is of its queue. A video that was open in one is ordinary in another queue, also while
+    /// it is looked up, when History does not count it as reached yet.</summary>
+    /// <param name="history">Has been told of this open.</param>
+    /// <param name="returning">What was parked and is brought back, or null. Its queue is not in front yet.</param>
+    /// <returns>To be asked at every step of the lookup, on any thread.</returns>
+    public Func<bool> PrivateLookup(OkPlayer.App.Services.HistoryService history, string path, ParkedLane? returning = null)
+    {
+        bool ofPrivate = _across || (returning?.Guest ?? _guest);
+        int switches = PrivateSwitches;
+        return () => history.Private || ((ofPrivate || switches != PrivateSwitches) && history.IsFromPrivate(path));
+    }
+
     /// <summary>The viewer opens something that the queue in front may hold too. That queue is of a private session which is
     /// over, so what they open begins one of its own, and its next entries are kept in History.</summary>
     /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>
