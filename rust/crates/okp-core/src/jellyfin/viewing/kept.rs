@@ -11,7 +11,7 @@ use crate::watch_activity::PreviewGuard;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -69,9 +69,13 @@ impl Places {
         let (action, _) = Action::read(request).ok()?;
         match action {
             Action::Observe(sample) => Some(self.with(|kept| kept.arrives(&sample, &self.reports))),
+            Action::Consent { enabled } => Some(self.with(|kept| kept.decides(enabled))),
             action if action.changes_what_is_kept() => Some(self.with(|kept| {
                 let number = kept.next();
                 kept.change = number;
+                if action.changes_the_account() {
+                    kept.account = number;
+                }
                 json!({"ask": number})
             })),
             _ => None,
@@ -195,12 +199,20 @@ pub(super) struct Kept {
     /// watched, so a pause or the stop is worth another question.
     pub(super) unseen: HashMap<String, Instant>,
     pub(super) copies: HashMap<Uuid, CopyProof>,
+    /// The document the films in `active` have their places in, while a new policy is on its way.
+    pub(super) held_for: Option<PathBuf>,
+    /// Documents in which the consent was taken back and may still stand. It is not used again.
+    pub(super) revocations: HashSet<PathBuf>,
     /// The last number given to a sample or a request.
     numbers: u64,
     /// The last request that changes what is kept, and the last number that is over. While the
     /// first is the greater one, no place is written ahead of the queue.
     change: u64,
     settled: u64,
+    /// The last of these that leads to another account, or to none.
+    account: u64,
+    /// The last time the viewer took the consent back. An earlier yes does not undo that.
+    refused: u64,
     waiting: Vec<Waiting>,
     /// Films whose last place is on disk, and whose server is to hear of it in the queue.
     owed: Vec<(u64, Playback)>,
@@ -220,8 +232,85 @@ impl Kept {
             numbers: self.numbers,
             change: self.change,
             settled: self.settled,
+            account: self.account,
+            refused: self.refused,
+            revocations: std::mem::take(&mut self.revocations),
             ..Self::default()
         };
+    }
+
+    /// The viewer decides whether the server may be told. A no needs no server and does not wait
+    /// for one: it is on disk now, whatever becomes of the session. A yes takes its turn.
+    fn decides(&mut self, enabled: bool) -> Value {
+        let number = self.next();
+        if enabled || self.account > self.settled {
+            return json!({"ask": number});
+        }
+        if self.profile.is_some() {
+            return self
+                .consent(false, number)
+                .unwrap_or_else(|error| refusal(&error));
+        }
+        let Some(file) = &self.held_for else {
+            return json!({"ask": number});
+        };
+        // The document may be read for the new policy at this moment, so that one is told too.
+        self.refused = number;
+        self.revocations.insert(file.clone());
+        for playback in &mut self.active {
+            playback.sync = false;
+        }
+        match store::withdraw_consent(file) {
+            Ok(()) => json!({"sync": false}),
+            Err(error) => json!({"error": error.message(), "expired": false, "sync": false,
+                "revokePending": true}),
+        }
+    }
+
+    /// `ask`: the number the decision was given, if it was.
+    pub(super) fn configure_sync(
+        &mut self,
+        enabled: bool,
+        ask: Option<u64>,
+    ) -> Result<Value, Failure> {
+        let number = ask.unwrap_or_else(|| self.next());
+        self.consent(enabled, number)
+    }
+
+    fn consent(&mut self, enabled: bool, number: u64) -> Result<Value, Failure> {
+        let profile = self.profile.as_mut().ok_or(Failure::InvalidRequest)?;
+        let file = profile.document_path().to_owned();
+        if enabled && number < self.refused {
+            let mut reply = json!({"sync": false});
+            if self.revocations.contains(&file) {
+                reply["revokePending"] = true.into();
+            }
+            return Ok(reply);
+        }
+        let result = if enabled && self.revocations.contains(&file) {
+            Err(Failure::HistoryStore)
+        } else {
+            profile.consent(enabled)
+        };
+        if !enabled {
+            // Consent is prospective. Revoking it also disarms all live reports.
+            self.refused = self.refused.max(number);
+            for playback in &mut self.active {
+                playback.sync = false;
+            }
+            self.stop_sharing_owed();
+        }
+        if let Err(error) = result {
+            if !enabled {
+                self.revocations.insert(file.clone());
+            }
+            return Ok(json!({
+                "error":error.message(), "expired":false, "sync":false,
+                "revokePending":self.revocations.contains(&file)
+            }));
+        }
+        self.revocations.remove(&file);
+        Ok(json!({"sync":enabled}))
     }
 
     /// The viewer cleared the places on disk since they were read here.
