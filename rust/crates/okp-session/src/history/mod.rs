@@ -36,7 +36,7 @@ mod writer;
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
 pub use shell::{ShellHistory, apply_mpv_file_choices};
-pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore};
+pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore, media_is_there};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
     HistoryQueryResult, HistoryRetentionOption, HistorySection, HistoryState,

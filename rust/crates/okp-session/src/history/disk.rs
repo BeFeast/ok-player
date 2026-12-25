@@ -224,7 +224,27 @@ impl<Q: Send + 'static, T: Send + 'static> Shared<Q, T> {
 
 /// The places where volumes are mounted.
 #[derive(Clone, Debug, Default)]
-struct Volumes(Vec<PathBuf>);
+struct Volumes(Vec<Place>);
+
+#[derive(Clone, Debug)]
+struct Place {
+    path: PathBuf,
+    /// How many names below it make a share of its own. The desktop and the automounter have the
+    /// shares of different servers at one place.
+    names: usize,
+}
+
+impl Place {
+    fn new(path: PathBuf, file_system: &[u8]) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let names = if name.starts_with("kio-fuse-") {
+            2 // the protocol and the server
+        } else {
+            usize::from(name == "gvfs" || file_system == b"autofs")
+        };
+        Self { path, names }
+    }
+}
 
 impl Volumes {
     /// Read from the kernel: no disk is asked.
@@ -238,7 +258,8 @@ impl Volumes {
         Self::default()
     }
 
-    /// The fifth field of a line is the place, with blanks and backslashes as octal numbers.
+    /// The fifth field of a line is the place, with blanks and backslashes as octal numbers. The
+    /// kind of file system follows a dash.
     #[cfg(target_os = "linux")]
     fn parse(mountinfo: &[u8]) -> Self {
         use std::os::unix::ffi::OsStringExt;
@@ -257,23 +278,25 @@ impl Volumes {
             }
             PathBuf::from(OsString::from_vec(bytes))
         };
-        let lines = mountinfo.split(|byte| *byte == b'\n');
-        let places = lines.filter_map(|line| line.split(|byte| *byte == b' ').nth(4));
-        Self(places.map(plain).collect())
+        let places = mountinfo.split(|byte| *byte == b'\n').filter_map(|line| {
+            let mut fields = line.split(|byte| *byte == b' ');
+            let path = plain(fields.nth(4)?);
+            let file_system = fields.skip_while(|field| *field != b"-").nth(1);
+            Some(Place::new(path, file_system.unwrap_or_default()))
+        });
+        Self(places.collect())
     }
 
     /// The volume of `path`, by its names alone.
     fn of(&self, path: &Path) -> PathBuf {
-        let mounted = self.0.iter().filter(|place| path.starts_with(place));
-        if let Some(deepest) = mounted.max_by_key(|place| place.components().count()) {
-            // The desktop mounts all its shares at one place, each in a folder of its own.
-            let share = path
-                .strip_prefix(deepest)
-                .ok()
-                .filter(|_| deepest.ends_with("gvfs"));
-            return match share.and_then(|share| share.components().next()) {
-                Some(share) => deepest.join(share),
-                None => deepest.clone(),
+        let mounted = self.0.iter().filter(|place| path.starts_with(&place.path));
+        if let Some(place) = mounted.max_by_key(|place| place.path.components().count()) {
+            let below = path.strip_prefix(&place.path).unwrap_or(Path::new(""));
+            let share: PathBuf = below.components().take(place.names).collect();
+            return if place.names == 0 {
+                place.path.clone()
+            } else {
+                place.path.join(share)
             };
         }
         // Without a table: a drive or a share on Windows, and what macOS mounts.
@@ -362,7 +385,8 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(20);
 
     fn volumes(places: &[&str]) -> Volumes {
-        Volumes(places.iter().map(PathBuf::from).collect())
+        let place = |path: &&str| Place::new(PathBuf::from(path), b"");
+        Volumes(places.iter().map(place).collect())
     }
 
     /// `/nas/…` answers when the test says so, everything else at once. The answer is how often
@@ -494,6 +518,10 @@ mod tests {
             table.as_bytes(),
             b"\n50 22 0:50 / /mnt/\xff rw - nfs4 server:/odd rw",
             b"\n51 22 0:51 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
+            b"\n52 22 0:52 / /run/user/1000/kio-fuse-ab rw shared:9 - fuse.kio-fuse kio-fuse rw",
+            b"\n53 22 0:53 / /net rw shared:10 master:1 - autofs auto.net rw",
+            b"\n54 22 0:54 / /mnt/home-nas rw - autofs systemd-1 rw",
+            b"\n55 54 0:55 / /mnt/home-nas rw - nfs4 server:/ rw",
         ]
         .concat();
         let volumes = Volumes::parse(&table);
@@ -507,6 +535,16 @@ mod tests {
             gvfs.join("smb-share:a")
         );
         assert_eq!(of("/run/user/1000/gvfs"), gvfs);
+        // The shares of two servers, also where the names do not say it.
+        let kio = Path::new("/run/user/1000/kio-fuse-ab");
+        for share in ["smb/nas", "sftp/nas", "sftp/other"] {
+            assert_eq!(volumes.of(&kio.join(share).join("b.mkv")), kio.join(share));
+        }
+        assert_eq!(of("/run/user/1000/kio-fuse-ab/smb"), kio.join("smb"));
+        assert_eq!(of("/net/nas/films/a.mkv"), Path::new("/net/nas"));
+        assert_eq!(of("/net/other/a.mkv"), Path::new("/net/other"));
+        // It is mounted, so all of it is one share.
+        assert_eq!(of("/mnt/home-nas/films/a.mkv"), Path::new("/mnt/home-nas"));
     }
 
     #[test]
@@ -557,14 +595,15 @@ mod tests {
         std::os::unix::fs::symlink(&nas, home.join("Videos")).unwrap();
         let (release, held) = mpsc::channel::<()>();
         let held = Mutex::new(held);
-        let places = vec![PathBuf::from("/"), home.clone(), nas];
+        let places = [PathBuf::from("/"), home.clone(), nas];
+        let places = places.map(|path| Place::new(path, b""));
         let questions = DiskQuestions::with_volumes(
             move |silent: &bool| {
                 if *silent {
                     let _ = lock(&held).recv_timeout(PATIENCE);
                 }
             },
-            move || Volumes(places.clone()),
+            move || Volumes(places.to_vec()),
         );
         let (wake, woken) = mpsc::channel();
         questions.set_waker(Arc::new(move || {

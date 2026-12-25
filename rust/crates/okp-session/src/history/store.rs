@@ -1112,17 +1112,36 @@ fn write_atomically(
 }
 
 pub(super) fn is_history_path_listable(path: &str) -> bool {
-    if let PlaylistItem::Local(local) = PlaylistItem::from_history_key(path)
+    media_is_there(path) == Some(true)
+}
+
+/// Whether the media of a history key can be opened: a URL, a network location, or a local file
+/// that is there. `None` when the disk cannot say: it answered with an error, as a share does whose
+/// server is gone, and that is no word about the file. Looks for the file, which can take long.
+#[must_use]
+pub fn media_is_there(path: &str) -> Option<bool> {
+    let local = PlaylistItem::from_history_key(path);
+    let is_there = |file: &Path| match fs::metadata(file) {
+        Ok(metadata) => Some(metadata.is_file()),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Some(false),
+            _ => None,
+        },
+    };
+    if let PlaylistItem::Local(local) = local
         && local.as_os_str().to_str().is_none()
     {
         // A path that is not UTF-8, keyed exactly (#1056). A network share is listed
         // without probing it, as for any other path.
-        return okp_core::network_path::is_network(&local.to_string_lossy(), |_| None)
-            || local.is_file();
+        if okp_core::network_path::is_network(&local.to_string_lossy(), |_| None) {
+            return Some(true);
+        }
+        return is_there(&local);
     }
-    path.contains("://")
-        || okp_core::network_path::is_network(path, |_| None)
-        || Path::new(path).is_file()
+    if path.contains("://") || okp_core::network_path::is_network(path, |_| None) {
+        return Some(true);
+    }
+    is_there(Path::new(path))
 }
 
 fn unix_now() -> i64 {
@@ -1841,6 +1860,15 @@ mod tests {
         let existing = std::env::current_exe().expect("test executable path");
 
         assert!(is_history_path_listable(&existing.to_string_lossy()));
+        // An error is no word about the file.
+        #[cfg(unix)]
+        {
+            let broken = existing.with_file_name("okp-history-loop.mkv");
+            std::os::unix::fs::symlink(&broken, &broken).expect("a link to itself");
+            assert_eq!(media_is_there(&broken.to_string_lossy()), None);
+            assert!(!is_history_path_listable(&broken.to_string_lossy()));
+            fs::remove_file(&broken).unwrap();
+        }
         assert!(!is_history_path_listable(
             "/definitely/missing/ok-player-history-test.mkv"
         ));

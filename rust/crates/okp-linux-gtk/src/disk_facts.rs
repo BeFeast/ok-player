@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime};
 use gtk::glib;
 use okp_core::playlist::PlaylistItem;
 use okp_core::recents_shelf::HistoryItem;
-use okp_session::history::HistoryPageRow;
 use okp_session::history::disk::DiskQuestions;
+use okp_session::history::media_is_there;
 
 use crate::thumbnails::PosterPermit;
 
@@ -49,20 +49,22 @@ impl Fact {
 
 pub(crate) type Question = (HistoryItem, PosterPermit);
 
-/// Asks the disk for one item, on a thread.
-fn look_at_disk((item, permit): &Question) -> Fact {
-    if !HistoryPageRow::check(item.clone()).available {
-        return Fact {
-            available: false,
+/// Asks the disk for one item, on a thread. `None` when the disk has no answer but an error: what
+/// was known stays.
+fn look_at_disk((item, permit): &Question) -> Option<Fact> {
+    let available = media_is_there(&item.path)?;
+    if !available {
+        return Some(Fact {
+            available,
             poster: None,
             title: None,
-        };
+        });
     }
-    Fact {
-        available: true,
+    Some(Fact {
+        available,
         poster: crate::thumbnails::find_poster(item, *permit),
         title: crate::thumbnails::tag_title(item).map(|title| (item.title.clone(), title)),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -84,10 +86,10 @@ pub(crate) fn with_look<T>(
     built
 }
 
-fn questions() -> DiskQuestions<Question, Fact> {
+fn questions() -> DiskQuestions<Question, Option<Fact>> {
     #[cfg(test)]
     if let Some(look) = TEST_LOOK.with_borrow(Clone::clone) {
-        return DiskQuestions::new(move |question| look(question));
+        return DiskQuestions::new(move |question| Some(look(question)));
     }
     DiskQuestions::new(look_at_disk)
 }
@@ -95,7 +97,7 @@ fn questions() -> DiskQuestions<Question, Fact> {
 type WhenTold = (Vec<String>, Box<dyn FnOnce()>);
 
 pub(crate) struct DiskFacts {
-    questions: DiskQuestions<Question, Fact>,
+    questions: DiskQuestions<Question, Option<Fact>>,
     told: RefCell<HashMap<String, Fact>>,
     /// Something was told that no list has shown yet.
     fresh: Cell<bool>,
@@ -198,7 +200,10 @@ impl DiskFacts {
     /// Take in the answers that are there. A list that is about to be shown has them at once.
     pub(crate) fn take_in(&self) {
         let mut told = self.told.borrow_mut();
-        for (key, mut fact) in self.questions.take() {
+        for (key, answer) in self.questions.take() {
+            let Some(mut fact) = answer else {
+                continue;
+            };
             // A file that is on its way to the Trash may be gone before its row is.
             if let Some(known) = told.get(&key).filter(|_| !fact.available) {
                 fact.poster.clone_from(&known.poster);
@@ -397,6 +402,8 @@ mod tests {
             let missing = || !descendants_with_class(results, "is-missing").is_empty();
             assert!(!missing());
             field.move_selection(1);
+            let buttons = || descendants_with_class(results, "okp-cmdk-row");
+            let pressed = buttons();
 
             // Removed before the disk has said anything about it.
             let gone = {
@@ -427,6 +434,7 @@ mod tests {
             assert_eq!(heights(), before[..2], "a row changed its size");
             assert!(missing(), "the open results show the answer");
             assert_eq!(found(), ["Two", "Open file…"]);
+            assert_eq!(buttons(), pressed, "a click on one of them is lost");
             let selected = descendants_with_class(results, "is-selected");
             assert_eq!(
                 texts(&selected[0], "okp-cmdk-row-title"),
@@ -455,6 +463,36 @@ mod tests {
             let asked = player.asked.lock().unwrap().clone();
             assert!(asked.iter().all(|(_, permit)| !permit.holds()));
             player.window.destroy();
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn an_error_of_the_disk_is_no_word_about_the_file() {
+        on_gtk_thread(|| {
+            let root = tempfile::tempdir().unwrap();
+            let state = PlayerState {
+                history: history_of(root.path(), "a", &[("One", 900.0, 1)]),
+                ..PlayerState::default()
+            };
+            let item = state.history.search_including_missing("").remove(0);
+            let film = std::path::PathBuf::from(&item.path);
+            let facts = DiskFacts::new();
+            let available = || {
+                facts.ask([(item.clone(), PosterPermit::Never)]);
+                until("the disk is asked", || !facts.questions.awaits(&item.path));
+                facts.take_in();
+                facts.apply(&mut item.clone())
+            };
+            assert!(available());
+            // Not "no such file", but an error, as from a share whose server is gone.
+            std::fs::remove_file(&film).unwrap();
+            std::os::unix::fs::symlink(&film, &film).unwrap();
+            assert!(available());
+            std::fs::remove_file(&film).unwrap();
+            assert!(!available());
+            std::os::unix::fs::symlink(&film, &film).unwrap();
+            assert!(!available(), "what was known stays");
         });
     }
 
