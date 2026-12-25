@@ -198,6 +198,8 @@ struct YouTubePageView: View {
                    : "Connect YouTube to see your subscriptions. Search works without it.") {
                 Button("Connect YouTube…", action: model.connect)
             }
+        } else if let note = model.page?.accountNote {
+            banner(note)
         }
         if model.isSearch {
             banner("YouTube results for “\(model.searchQuery)”") {

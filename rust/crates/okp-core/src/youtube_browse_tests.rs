@@ -990,3 +990,56 @@ fn long_channel_continuation_tokens_are_parsed_and_sent() {
     let reply = json!({"contents": [continuation_item(&absurd)]});
     assert_eq!(parse_browse_reply(&reply, NOW).continuation, None);
 }
+
+#[test]
+fn the_active_channel_is_asked_of_youtube_only_and_with_its_own_cookies() {
+    let settings = json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": "100000000000000000001"});
+    let web_page = crate::youtube_channel::tests::web_page(&settings);
+    let elsewhere = Server::start(vec![http(200, &[], &web_page)]);
+    let moved = format!("Location: {}/", elsewhere.origin);
+    let server = Server::start(vec![
+        http(
+            200,
+            &["Set-Cookie: SIDCC=rotated; Domain=.youtube.com; Path=/; Secure"],
+            &web_page,
+        ),
+        http(302, &[&moved], ""),
+        http(200, &[], "<html>Sign in</html>"),
+    ]);
+    let rotated = Arc::new(Mutex::new(Vec::new()));
+    let client = YoutubeBrowseClient::for_loopback_test(server.origin.clone(), NOW)
+        .collecting_rotated(rotated.clone());
+    let jar = signed_jar();
+    let account = BrowseIdentity::Account(&jar);
+    let as_channel = client.clone().with_account(1, Some("1000001".into()));
+    assert!(!format!("{as_channel:?}").contains("1000001"));
+    let channel = client.fetch_active_channel(account).unwrap();
+    assert_eq!(channel.page_id(), Some("100000000000000000001"));
+    assert_eq!(rotated.lock().unwrap()[0].name, "SIDCC");
+    assert_eq!(
+        client.fetch_active_channel(account),
+        Err(BrowseError::Http(302))
+    );
+    assert_eq!(
+        client.fetch_active_channel(account),
+        Err(BrowseError::InvalidReply)
+    );
+    // Neither of these makes a request.
+    assert_eq!(
+        client.fetch_active_channel(BrowseIdentity::PrivateSession),
+        Err(BrowseError::PrivateSession)
+    );
+    assert_eq!(
+        client.fetch_active_channel(BrowseIdentity::Account(&jar[3..])),
+        Err(BrowseError::SignInRequired)
+    );
+    let requests = server.finish();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].target, "/");
+    assert!(
+        requests[0]
+            .headers
+            .contains("cookie: login_info=login; sapisid=sapisid; __secure-3papisid=p3\r\n")
+    );
+    assert!(elsewhere.finish().is_empty());
+}

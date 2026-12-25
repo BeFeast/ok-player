@@ -14,7 +14,13 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
     private sealed class Protector : IDataProtector
     {
         public int Read;
-        public byte[] Protect(byte[] data) => [.. data.Select(b => (byte)~b)];
+        public Action? Protecting;
+        public byte[] Protect(byte[] data)
+        {
+            Protecting?.Invoke();
+            return [.. data.Select(b => (byte)~b)];
+        }
+
         public byte[] Unprotect(byte[] data)
         {
             Interlocked.Increment(ref Read);
@@ -437,14 +443,206 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
     }
 
     [Fact]
-    public async Task Empty_subscriptions_name_the_limit_of_a_brand_account()
+    public async Task The_viewer_is_told_whose_subscriptions_these_are()
     {
         var browser = Window(SignedIn());
         Answer();
         await browser.OpenAsync(YouTubeBrowser.Subscriptions);
-        Assert.Contains("Brand Account", browser.Placeholder?.Hint);
+        Assert.Contains("channel that was active", browser.Placeholder?.Hint);
+        Assert.Null(browser.Banner);
         await browser.OpenChannelAsync("UC1");
-        Assert.DoesNotContain("Brand Account", browser.Placeholder?.Hint);
+        Assert.DoesNotContain("channel that was active", browser.Placeholder?.Hint);
+
+        // The core could not find out: the page says what it has instead, and claims nothing else.
+        _core.OnFetch = (feed, _) =>
+        {
+            _core.Feeds[feed] = Of() with { Loaded = true, AccountNote = "of the personal channel" };
+            return new YouTubeReply();
+        };
+        await browser.OpenAsync(YouTubeBrowser.Subscriptions);
+        Assert.Equal("of the personal channel", browser.Banner);
+        Assert.DoesNotContain("channel that was active", browser.Placeholder?.Hint);
+    }
+
+    private const string Brand = "1.0.100000000000000000001.lists";
+
+    [Fact]
+    public async Task The_channel_is_kept_with_the_cookies_and_sent_with_the_lists_of_the_account_only()
+    {
+        var account = SignedIn();
+        var browser = Window(account);
+        _core.OnFetch = (feed, _) =>
+        {
+            _core.Feeds[feed] = Of("new") with { Loaded = true };
+            return feed == YouTubeBrowser.Subscriptions
+                ? new YouTubeReply(AccountChannel: Brand, Rotated: [SignInSamples.Cookie("SIDCC", "new")]) : new YouTubeReply();
+        };
+        await browser.OpenAsync(YouTubeBrowser.Subscriptions);
+        await browser.OpenChannelAsync("UC1");
+        await browser.FilterAsync("jazz");
+        await browser.SearchAsync();
+        Assert.Equal(["subscriptions", "channels", "channel:UC1", "search:jazz"], _core.Sent.Select(sent => sent.Feed));
+        Assert.Equal([null, Brand, null, null], _core.Channels);
+
+        // Cookies that are replaced later do not take it away, and a yt-dlp run does not get it.
+        using (var lookup = account.Begin()!)
+        {
+            Assert.Null(lookup.Channel);
+            lookup.Learned("1.0..other");
+            lookup.Rotated([SignInSamples.Cookie("SIDCC", "newer")]);
+        }
+        account.Dispose();
+        var again = Account(); // the player starts again
+        using (var run = again.BeginFeed()!)
+            Assert.Equal((Brand, "newer"), (run.Channel, run.Cookies.Single(cookie => cookie.Name == "SIDCC").Value));
+        foreach (string file in Directory.GetFiles(_folder).Where(file => !file.EndsWith(".lock")))
+            Assert.DoesNotContain("100000000000000000001", Encoding.Latin1.GetString(File.ReadAllBytes(file)));
+
+        // It ends with its sign-in.
+        Assert.True(again.Save(SignInSamples.SignedIn()));
+        using (var run = again.BeginFeed()!)
+            Assert.Null(run.Channel);
+    }
+
+    [Theory]
+    [InlineData("signed out")]
+    [InlineData("signed in as somebody else")]
+    [InlineData("private")]
+    public async Task A_channel_that_YouTube_names_too_late_is_not_kept(string meanwhile)
+    {
+        var account = SignedIn();
+        var browser = Window(account);
+        var (started, go) = Hold(new YouTubeReply(AccountChannel: Brand));
+        var opening = browser.OpenAsync(YouTubeBrowser.Subscriptions);
+        await started;
+        if (meanwhile == "private")
+        {
+            _private = true;
+            account.PrivateBegan();
+        }
+        else if (meanwhile == "signed out")
+        {
+            account.SignOut();
+        }
+        else
+        {
+            account.Save([SignInSamples.Cookie("SAPISID", "other"), SignInSamples.Cookie("LOGIN_INFO", "other")]);
+        }
+        go.Set();
+        await opening.WaitAsync(Limit);
+        await _replaced.WaitAsync(Limit);
+        _private = false;
+        if (meanwhile == "signed out")
+            Assert.True(account.Save(SignInSamples.SignedIn()));
+        using var run = account.BeginFeed()!;
+        Assert.Null(run.Channel);
+    }
+
+    [Fact]
+    public void A_private_session_that_begins_during_a_save_leaves_the_file_as_it_was()
+    {
+        bool written = false; // a new file next to it, seen at any look at the session
+        bool IsPrivate()
+        {
+            written |= _private && Directory.GetFiles(_folder, "*.tmp").Length > 0;
+            return _private;
+        }
+        var account = new YouTubeAccount(_folder, _protector, () => _now, IsPrivate);
+        _open.Add(account);
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        string file = Path.Combine(_folder, YouTubeAccount.FileName);
+        byte[] before = File.ReadAllBytes(file);
+        _protector.Protecting = () => _private = true;
+        using (var run = account.BeginFeed()!)
+            run.Learned(Brand);
+        Assert.True(_private);
+        Assert.False(written);
+        Assert.Equal(before, File.ReadAllBytes(file));
+        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
+    }
+
+    /// <summary>An account whose file is held at the first try and free at the next one. A folder in the place of the
+    /// file stands for the hold.</summary>
+    private YouTubeAccount Holding(string held, Action meanwhile)
+    {
+        Directory.CreateDirectory(Path.Combine(held, "held"));
+        var account = new YouTubeAccount(_folder, _protector, () => _now, () => _private)
+        {
+            Held = () =>
+            {
+                meanwhile();
+                Directory.Delete(held, recursive: true);
+            },
+        };
+        _open.Add(account);
+        return account;
+    }
+
+    [Fact]
+    public void A_private_session_that_begins_while_the_file_is_held_ends_the_save()
+    {
+        string file = Path.Combine(_folder, YouTubeAccount.FileName);
+        int tries = 0;
+        var account = Holding(file, () => (_private, tries) = (true, tries + 1));
+        Assert.False(account.Save(SignInSamples.SignedIn()));
+        Assert.Equal(1, tries);
+        Assert.False(Path.Exists(file));
+        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
+
+        _private = false;
+        account.Dispose();
+        var next = Holding(file, () => { });
+        Assert.True(next.Save(SignInSamples.SignedIn())); // and otherwise the next try saves it
+    }
+
+    [Fact]
+    public void What_a_save_left_is_removed_also_when_it_is_held_for_a_moment()
+    {
+        string staged = Path.Combine(_folder, "left.tmp");
+        int tries = 0;
+        var account = Holding(staged, () => tries++);
+        Assert.True(account.Discard(staged));
+        Assert.Equal(1, tries);
+        Assert.False(Path.Exists(staged));
+    }
+
+    [Fact]
+    public void A_sign_in_too_large_to_be_read_again_does_not_replace_the_one_there_is()
+    {
+        var account = SignedIn();
+        using (var run = account.Begin()!)
+            run.Rotated([SignInSamples.Cookie("SIDCC", new string('x', 1024 * 1024))]);
+        Assert.Equal(YouTubeFeedAccess.Ready, account.FeedAccess());
+        Assert.Equal(["SAPISID", "LOGIN_INFO", "SID"], Saved(account).Select(cookie => cookie.Name));
+        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("1.0..a\nSAPISID")]
+    public void What_cannot_be_a_channel_is_not_written_next_to_the_cookies(string channel)
+    {
+        var account = SignedIn();
+        using (var run = account.BeginFeed()!)
+            run.Learned(channel);
+        using var next = account.BeginFeed()!;
+        Assert.Null(next.Channel);
+        Assert.Equal(["SAPISID", "LOGIN_INFO", "SID"], next.Cookies.Select(cookie => cookie.Name));
+    }
+
+    [Fact]
+    public async Task A_sign_in_saved_before_there_were_channels_still_reads_the_subscriptions()
+    {
+        string text = YouTubeCookies.NetscapeText(SignInSamples.SignedIn()) + YouTubeAccount.ForFeeds + "0123abcd\n";
+        File.WriteAllBytes(Path.Combine(_folder, YouTubeAccount.FileName), _protector.Protect(Encoding.UTF8.GetBytes(text)));
+        File.WriteAllText(Path.Combine(_folder, YouTubeAccount.ListsName), "0123abcd");
+        var account = Account();
+        var browser = Window(account);
+        Answer("mine");
+        await browser.OpenAsync(YouTubeBrowser.Subscriptions);
+        Assert.Equal(["mine"], Shown(browser));
+        Assert.Null(_core.Channels.First());
+        Assert.Empty(Forgotten);
     }
 
     [Fact]
@@ -605,6 +803,14 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
         Assert.True(reply.SignedOut);
         Assert.Equal(SignInSamples.Cookie("SIDCC"), Assert.Single(reply.Rotated!));
         Assert.DoesNotContain("secret", $"{reply} {request}");
+
+        // The channel of the account goes the same way.
+        request = request with { AccountChannel = Brand };
+        sent = Encoding.UTF8.GetString(CoreJson.Encode<YouTubeRequest>(request, YouTubeJson.Default.YouTubeRequest, "feed"));
+        Assert.Contains($"\"channel\":\"{Brand}\"", sent);
+        reply = CoreJson.Decode($$"""{"channel":"{{Brand}}"}""", YouTubeJson.Default.YouTubeReply);
+        Assert.Equal(Brand, reply.AccountChannel);
+        Assert.DoesNotContain("10000000", $"{reply} {request}");
 
         var broken = Assert.Throws<ArgumentException>(() => CoreJson.Encode<YouTubeRequest>(
             request with { Cookies = [cookie with { Value = "secret\ud800" }] }, YouTubeJson.Default.YouTubeRequest, "feed"));

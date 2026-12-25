@@ -231,6 +231,17 @@ impl YoutubeView {
                 box_.append(&b);
             }
             self.banner.append(&box_);
+        } else if matches!(
+            m.feed,
+            FeedKind::ForMe | FeedKind::AllSubscriptions | FeedKind::Group(_)
+        ) && let Some(note) = m.cache.account_note()
+        {
+            let bar = row(6);
+            bar.add_css_class("yt-banner");
+            let l = label(note, "yt-note");
+            l.set_wrap(true);
+            bar.append(&l);
+            self.banner.append(&bar);
         }
         if let FeedKind::Search(q) = &m.feed {
             let bar = row(6);
