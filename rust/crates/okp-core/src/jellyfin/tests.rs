@@ -998,6 +998,22 @@ fn ffmpeg_container_aliases_play_only_finite_supported_originals() {
     );
 }
 
+/// Without a folder in the question, 403 is about the account and not about a title.
+#[test]
+fn a_list_of_titles_outside_the_hours_of_the_account_closes_nothing() {
+    let (address, calls) = serve_with_headers(vec![
+        (200, LOGIN.as_bytes().to_vec(), ""),
+        (200, item_page(), ""),
+        (403, vec![], ""),
+    ]);
+    let mut client = signed_in(&address);
+    let reply = request(&mut client, json!({"action":"movies","browse":true}));
+    assert_eq!(reply["error"], Failure::AccountClosed.message(), "{reply}");
+    assert!(reply["accessDenied"].is_null() && reply["expired"] == false);
+    assert!(client.catalogue.title(ID).is_ok());
+    assert_eq!(calls.join().unwrap().len(), 3, "and nothing else is asked");
+}
+
 /// A real server gives the bytes of a film to anybody who knows its id, also when the library is
 /// closed to the account. What it says of its files comes first, whatever is to be opened.
 #[test]
@@ -1011,6 +1027,7 @@ fn no_stream_is_asked_for_before_the_server_says_that_the_title_is_there() {
     ] {
         for (status, message) in [
             (404, Failure::NotListed.message()),
+            (403, Failure::AccountClosed.message()),
             (500, Failure::Unavailable.message()),
         ] {
             let (address, calls) = serve_with_headers(vec![
