@@ -124,7 +124,7 @@ public sealed class JellyfinShelf : IDisposable
 
     private async Task LoadAsync(int turn)
     {
-        if (_films.Count == 0)
+        if (_films.Count == 0 && Films.Count == 0) // cards that are shown stay, also when every film of them has ended
             Empty(Asking);
         try
         {
