@@ -1080,7 +1080,7 @@ mod tests {
     #[test]
     fn a_private_session_puts_a_waiting_page_away_and_nothing_of_it_costs_the_document() {
         let saved = |dir: &tempfile::TempDir| queue_resume::latest(dir.path());
-        for parked in [false, true] {
+        for (parked, quits) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = closed_in_a_page();
             let (mut side, shown) = start(dir.path());
             let (list, _) = shown.unwrap();
@@ -1096,15 +1096,17 @@ mod tests {
             side.cancel(); // it is closed only now
             assert!(side.is_holding());
             assert_eq!(saved(&dir), Some(Slot::YouTube));
-            // A quit while something of the session is still open.
-            quit(
-                &mut side,
-                &FrontQueue {
+            if quits {
+                // While something of the session is still open.
+                let front = FrontQueue {
                     playlist: None,
                     ..front(&list, None)
-                },
-            );
-            assert_eq!(saved(&dir), Some(Slot::YouTube));
+                };
+                quit(&mut side, &front);
+                side.discard_held(); // something of it leaves History as the player closes
+                assert_eq!(saved(&dir), Some(Slot::YouTube));
+                continue;
+            }
 
             side.give_back(url(PAGE), 77.5, parked);
             assert!(!side.is_holding() && side.waits_for_play(&url(PAGE)));

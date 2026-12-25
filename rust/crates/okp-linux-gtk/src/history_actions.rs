@@ -1189,13 +1189,36 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let song = PlaylistItem::Local(root.path().join("song.flac"));
         let page = PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".to_owned());
+        let list = okp_core::playlist::Playlist::from_items(vec![page.clone()], Some(&page), false);
+        let start = |side: &mut okp_core::queue_handoff::ShellQueueResume| {
+            side.launch(Some(root.path()), false, false, true);
+            side.player_ready();
+        };
+        // The last start was closed in the page.
+        let mut last = okp_core::queue_handoff::ShellQueueResume::default();
+        start(&mut last);
+        last.wait(page.clone(), 30.0);
+        let front = okp_core::queue_handoff::FrontQueue {
+            playlist: Some(&list),
+            lane: MediaLane::Video,
+            source: None,
+            position: None,
+            private_session: false,
+            resume_enabled: true,
+        };
+        let writer = last.quit(&front, Duration::from_secs(20));
+        writer.expect("the page is saved").join().unwrap();
+
         let state = player_with(root.path(), &song);
         {
             let mut state = state.borrow_mut();
             let side = &mut state.queue_resume;
-            side.launch(Some(root.path()), false, false, true);
-            side.player_ready();
-            // The page of the last start waited for Play, and the song was played over it.
+            start(side);
+            while side.take().is_none() {
+                assert!(side.is_reading(), "the page did not come back");
+                thread::sleep(Duration::from_millis(2));
+            }
+            // It waits for Play, and the song was played over it.
             side.wait(page.clone(), 30.0);
             side.set_aside();
             state.lanes.started(

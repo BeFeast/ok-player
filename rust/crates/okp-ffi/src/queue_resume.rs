@@ -790,21 +790,25 @@ mod tests {
 
     #[test]
     fn a_film_a_song_parked_stays_on_disk_until_it_is_shown_again() {
-        let profile = tempfile::tempdir().unwrap();
-        let document = waiting_document(profile.path());
-        let (shell, queue) = waiting(profile.path());
-        shell.ask(json!({"op": "setAside"}));
-        shell.ask(json!({"op": "cancel"}));
-        assert!(document.exists());
-        shell.ask(json!({"op": "setPrivate", "private": true}));
-        shell.quit(&Value::Null, json!({"playing": false, "private": true}));
-        assert!(document.exists());
+        for quits in [true, false] {
+            let profile = tempfile::tempdir().unwrap();
+            let document = waiting_document(profile.path());
+            let (shell, queue) = waiting(profile.path());
+            shell.ask(json!({"op": "setAside"}));
+            shell.ask(json!({"op": "cancel"}));
+            assert!(document.exists());
+            shell.ask(json!({"op": "setPrivate", "private": true}));
+            if quits {
+                shell.quit(&Value::Null, json!({"playing": false, "private": true}));
+                assert!(document.exists());
+            }
 
-        // It is back in front, and something replaces it.
-        shell.ask(json!({"op": "setPrivate", "private": false}));
-        shell.ask(json!({"op": "restoring", "row": queue["items"][2], "position": 77.5}));
-        shell.ask(json!({"op": "cancel"}));
-        assert!(!document.exists());
+            // It is back in front, and something replaces it. After the quit that changes nothing.
+            shell.ask(json!({"op": "setPrivate", "private": false}));
+            shell.ask(json!({"op": "restoring", "row": queue["items"][2], "position": 77.5}));
+            shell.ask(json!({"op": "cancel"}));
+            assert_eq!(document.exists(), quits);
+        }
     }
 
     #[test]
