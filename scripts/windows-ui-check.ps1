@@ -6367,6 +6367,54 @@ Scenario 'saved-queue' {
     Start-Player
     & $assertBack 'the start after the session'
   }
+  # The film is on a computer that does not answer: Windows asks for it for some twenty seconds.
+  $silence = {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    [IO.File]::Exists('\\10.255.255.2\films\film.mkv') | Out-Null
+    Write-Line "  a silent computer says no after $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
+    if ($watch.Elapsed.TotalSeconds -lt 18) { return $false }
+    & $leave
+    $file = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
+    $script:Kept = Get-Content $file -Raw
+    $document = $Kept | ConvertFrom-Json -AsHashtable
+    $document.paths[$document.index] = '\\10.255.255.1\films\film.mkv'
+    $document | ConvertTo-Json -Depth 8 -Compress | Set-Content $file -NoNewline
+    $script:Document = $file
+    Start-Player
+    $script:Asked = [Diagnostics.Stopwatch]::StartNew()
+    $true
+  }
+  $notYet = { Write-Line "  $([Math]::Round($Asked.Elapsed.TotalSeconds, 1)) s after the start"; Assert ($Asked.Elapsed.TotalSeconds -lt 18) 'The computer has answered by now.' }
+  Step 'a queue whose disk is silent is there again once the disk answers' {
+    if (-not (& $silence)) { Write-Line '  not checked: this machine is told at once'; return }
+    Stop-Player
+    & $notYet
+    Write-Line "  on disk: '$(& $documents)'"
+    Assert (Test-Path $Document) 'The document is gone.'
+    $Kept | Set-Content $Document -NoNewline # the disk is back
+    Start-Player
+    & $assertBack 'the start with the disk'
+  }
+  Step 'while the disk is silent, a private session is switched on and off and History is cleared: no queue comes back' {
+    if (-not (& $silence)) { Write-Line '  not checked: this machine is told at once'; return }
+    $settings = Open-YouTubeSettings
+    $button = Find 'Clear watch history…' 'Button' $settings
+    Show-Element $button
+    foreach ($turn in 1..2) { Switch-Private }
+    [Desk]::SetForegroundWindow($settings) | Out-Null
+    Press $button
+    Press (Find 'Clear' 'Button' $settings)
+    Find 'Cleared * items' 'Text' $settings | Out-Null
+    & $notYet
+    Close-Window $settings
+    Stop-Player
+    $left = & $documents
+    Write-Line "  on disk: '$left'"
+    if ($left) { $Kept | Set-Content $Document -NoNewline } # as it would come with the disk back
+    Start-Player
+    & $assertNothing 'the start after Clear'
+    Assert (-not $left) 'The document outlived Clear.'
+  }
   # What a virus scanner or a backup may do. This says what happens, and only an end of the player counts as a failure.
   Step 'a document that another program holds does not hold up the start' {
     foreach ($seconds in 0.1, 60) {
