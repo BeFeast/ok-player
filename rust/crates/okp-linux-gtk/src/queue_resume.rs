@@ -663,6 +663,16 @@ pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
     }
 }
 
+/// What was chosen in a private session opens only now, after it. What waits is put away for it,
+/// as the session itself does.
+pub(crate) fn opens_late_from_private(state: &mut PlayerState) {
+    let waits = title_waits(state);
+    private_session_switched(state, true);
+    if waits {
+        state.playlist.keep_private(); // it is no open of the viewer's when nothing opens
+    }
+}
+
 /// The queue that is put away comes back, once nothing of the private session is open or being
 /// read, or goes, once something else was opened after it. Returns whether another queue than
 /// before is shown.
@@ -686,6 +696,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
         {
             state.queue_resume.give_back(row, away.position, true);
             state.lanes.park(away);
+            state.remote.parked_again(false);
             return true;
         }
         state.put_away = None;
@@ -719,10 +730,13 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     if same {
         // Nothing of it was played or changed. It may be on its way to the engine.
         let forgotten = before.queue.is_kept_from_next_start();
-        if let Some(queue) = waiting_playlist(state).filter(|_| !forgotten) {
+        if let Some(queue) = waiting_playlist(state) {
             // An open that was read in the session and came to nothing has left its mark.
             queue.take_open_across_private();
             queue.new_queue_opened(false);
+            if forgotten {
+                queue.keep_from_next_start();
+            }
         }
         // The row as it is on screen: a Jellyfin title has another address in the copy.
         let shown = waiting_playlist(state).and_then(|queue| queue.list().current().cloned());
@@ -734,6 +748,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     state.queue_resume.give_back(row, position, true);
     if let Some(parked) = state.lanes.parked_mut() {
         *parked = before;
+        state.remote.parked_again(false);
     }
     true
 }
@@ -748,6 +763,7 @@ fn show_in_front(state: &mut PlayerState, away: PutAway) -> bool {
     state.playlist.stop_reading();
     state.playlist = before.queue;
     state.lanes.started(before.lane, None);
+    state.remote.nothing_private_is_open();
     state.queue_resume.give_back(row.clone(), position, false);
     if is_video(&row) {
         show_waiting_page(state, row, position);
@@ -832,6 +848,9 @@ fn copy_of(
     }
     if queue.is_kept_from_next_start() {
         copy.keep_from_next_start();
+    }
+    if queue.is_private() {
+        copy.keep_private();
     }
     copy
 }
@@ -986,10 +1005,10 @@ fn history_source(row: &PlaylistItem) -> PlaylistItem {
     }
 }
 
-/// The video under a song, or the one that is about to come back from there, when History is not
-/// told of it. Its return is no new open of the viewer's.
-pub(crate) fn kept_out_video(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
-    let row = queue.list().current().filter(|row| is_video(row))?;
+/// What is under a song, or about to come back from there, when History is not told of it. Its
+/// return is no new open of the viewer's.
+pub(crate) fn kept_out_row(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
+    let row = queue.list().current()?;
     Some(history_source(row)).filter(|source| state.history.is_source_suppressed(source))
 }
 

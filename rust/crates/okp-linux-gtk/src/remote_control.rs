@@ -152,6 +152,8 @@ struct PrivateSource {
     /// The source the session began with, which was open before.
     before: Option<u64>,
     opened: Option<u64>,
+    /// The lane that is set aside held such a source.
+    parked: bool,
 }
 
 impl PrivateSource {
@@ -228,6 +230,39 @@ impl RemoteControl {
     /// Refuses requests from this moment. The next tick stops the server.
     pub(crate) fn set_private(&self, private: bool) {
         self.host.private.store(private, Ordering::Release);
+    }
+
+    /// The private session is switched while `source` is open. The next tick may see another one.
+    pub(crate) fn private_switched(&mut self, source: u64) {
+        self.private_source.follow(true, source);
+    }
+
+    /// `source` is one of a private session that is over.
+    pub(crate) fn keep_unnamed(&mut self, source: u64) {
+        self.private_source.opened = Some(source);
+    }
+
+    /// What waited before the session is in front again.
+    pub(crate) fn nothing_private_is_open(&mut self) {
+        self.private_source.opened = None;
+    }
+
+    pub(crate) fn is_unnamed(&self, source: u64) -> bool {
+        self.private_source.is(source)
+    }
+
+    /// `source` is set aside for the other lane.
+    pub(crate) fn source_parked(&mut self, source: u64) {
+        self.private_source.parked = self.private_source.is(source);
+    }
+
+    pub(crate) fn parks_unnamed(&self) -> bool {
+        self.private_source.parked
+    }
+
+    /// Another source is parked than [`Self::source_parked`] saw.
+    pub(crate) fn parked_again(&mut self, unnamed: bool) {
+        self.private_source.parked = unnamed;
     }
 
     /// The window is closing. Nothing starts the server again.
@@ -485,7 +520,7 @@ fn publish(state: &PlayerState, name: &str, mpris: &Mutex<MprisSnapshot>) {
         let library = state.library.upgrade()?;
         library.playing_item(stream)
     });
-    if state.remote.private_source.is(playing.source) {
+    if state.remote.is_unnamed(playing.source) {
         playing.title = None;
         playing.media = None;
         playing.item = None;

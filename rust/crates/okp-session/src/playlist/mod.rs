@@ -415,6 +415,8 @@ pub struct SessionPlaylist {
     url_titles: HashMap<String, String>,
     original_url: Option<String>,
     guest: bool,
+    /// It was played in a private session. A queue that lost a row of the history is only `guest`.
+    private: bool,
     /// The private session was switched while an open was being read.
     guest_open: bool,
     /// The opening request and how many more candidates it can try if the
@@ -542,6 +544,7 @@ impl SessionPlaylist {
             url_titles: HashMap::new(),
             original_url: None,
             guest: false,
+            private: false,
             guest_open: false,
             initial_candidates: None,
             active: None,
@@ -610,6 +613,19 @@ impl SessionPlaylist {
         self.set_guest(true);
     }
 
+    /// This queue was played in a private session. It stays private after it, until something
+    /// new is opened. For a shell that opens the media itself.
+    pub fn keep_private(&mut self) {
+        self.private = true;
+        self.set_guest(true);
+    }
+
+    /// Whether what follows in this queue stays private too, as in the shared session.
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
     /// Whether the next start may bring this queue back.
     #[must_use]
     pub fn is_kept_from_next_start(&self) -> bool {
@@ -628,7 +644,7 @@ impl SessionPlaylist {
     /// is queued by then stays private, and so does an open still being read.
     pub fn private_session_changed(&mut self, private: bool) {
         if private {
-            self.set_guest(true);
+            self.keep_private();
         }
         self.guest_open |= self.is_opening();
     }
@@ -636,14 +652,18 @@ impl SessionPlaylist {
     /// Whether the private session was switched while the open that is about to
     /// load was being read. The shell asks before it loads: the load can park
     /// this playlist, and the new queue then starts in another one.
+    ///
+    /// A read that lands is over by then. While one is still running the mark is its own, not
+    /// that of a list opened over it.
     pub fn take_open_across_private(&mut self) -> bool {
-        std::mem::take(&mut self.guest_open)
+        !self.is_opening() && std::mem::take(&mut self.guest_open)
     }
 
     /// A shell that opens the media itself replaced the queue with a new one.
     pub fn new_queue_opened(&mut self, private: bool) {
         let across = self.take_open_across_private();
-        self.set_guest(private || across);
+        self.private = private || across;
+        self.set_guest(self.private);
     }
 
     /// A public retry can reuse a guest's folder read, but cannot inherit
@@ -1117,7 +1137,8 @@ impl SessionPlaylist {
                 if let Some(ActiveJob {
                     kind:
                         JobKind::Resolve {
-                            sources: reading, ..
+                            sources: reading,
+                            queued,
                         },
                     subtitles: pending,
                     ..
@@ -1125,6 +1146,11 @@ impl SessionPlaylist {
                     && reading.as_slice() == sources
                 {
                     *pending = subtitles;
+                    // It is the viewer's new choice, without what a private session queued behind
+                    // the one before.
+                    if std::mem::take(&mut self.guest_open) {
+                        queued.clear();
+                    }
                     return Opening::Reading;
                 }
                 self.supersede();
@@ -1325,6 +1351,7 @@ impl SessionPlaylist {
     /// The media was closed: the playlist empties and any read stops.
     pub fn closed(&mut self) {
         self.guest = false;
+        self.private = false;
         self.guest_open = false;
         self.stop_reading();
         self.list.clear();
@@ -1499,7 +1526,11 @@ impl SessionPlaylist {
                         JobKind::Resolve { queued, .. } => queued,
                         JobKind::Folder { .. } => Vec::new(),
                     };
-                    steps.push(self.resolved(resolution, &queued, active.subtitles));
+                    let step = self.resolved(resolution, &queued, active.subtitles);
+                    if matches!(step, Background::NothingPlayable { .. }) {
+                        self.guest_open = false; // it was about this read
+                    }
+                    steps.push(step);
                 }
             }
         }
@@ -1750,6 +1781,7 @@ impl SessionPlaylist {
 
     /// Stop the job in flight; whatever it reports is ignored.
     fn supersede(&mut self) {
+        self.guest_open = false;
         if let Some(active) = self.active.take() {
             active.cancel.store(true, Ordering::Release);
         }

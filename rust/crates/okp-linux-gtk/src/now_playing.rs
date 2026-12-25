@@ -35,7 +35,7 @@ pub(crate) fn refresh(
         state.now_playing.source_generation = generation;
         state.now_playing.link_poster = None;
     }
-    if !has_media || state.private_session {
+    if !has_media || names_nothing(&state) {
         state.now_playing.details = Details::default();
         return;
     }

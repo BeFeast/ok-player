@@ -454,6 +454,15 @@ fn execute_link(
     window_opens_seen: u64,
     validated: &Validated,
 ) {
+    if window_opens_seen < state.borrow().links_void_before {
+        log_link(
+            origin,
+            Some(validated.action()),
+            "dropped: the private session was switched after it arrived",
+            validated.ignored_keys(),
+        );
+        return;
+    }
     let playback = link_playback_summary(&state.borrow());
     let opened_since = state.borrow().window_open_serial != window_opens_seen;
     let Some(plan) = plan_link(validated, &playback, opened_since) else {
@@ -1338,6 +1347,37 @@ mod tests {
         settle(&context, &player.delivery);
         assert_eq!(player.current_file(), Some(film));
         assert_eq!(player.state.borrow().pending_resume, None, "no seek stored");
+    }
+
+    #[test]
+    fn a_link_from_a_private_session_does_nothing_once_the_session_is_over() {
+        main_context!(context);
+        for action in ["open", "add", "next"] {
+            for plays in [true, false] {
+                let probe = GatedProbe::new(false);
+                let player = Player::running(probe);
+                let film = player.clip("films", "film.mkv");
+                let target = player.clip("private", "target.mkv");
+                if plays {
+                    load_media_path(&player.state, film);
+                }
+                let (open, queue) = (current_item(&player), player.playlist());
+                let private = |on| set_private_session(&mut player.state.borrow_mut(), on);
+
+                private(true);
+                player.forward_link(&path_link(action, &target, ""));
+                private(false);
+                probe.open();
+                settle(&context, &player.delivery);
+                assert_eq!(current_item(&player), open, "{action}");
+                assert_eq!(player.playlist(), queue, "{action}");
+
+                // Followed again without the session, it works.
+                player.forward_link(&path_link(action, &target, ""));
+                settle(&context, &player.delivery);
+                assert!(player.playlist().contains(&local(&target)), "{action}");
+            }
+        }
     }
 
     #[test]
