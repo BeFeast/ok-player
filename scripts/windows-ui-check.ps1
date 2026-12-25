@@ -5806,14 +5806,30 @@ Scenario 'jellyfin-refused-playlist' {
       & $play
       $script:Chosen = $true
     }
+    # The window says what plays. The panel of Windows is told by the player, and is asked by a program that may lose it.
+    $next = {
+      Skip-Song
+      Wait-For 'Song 2 in the window' { (Find-Id 'TitleText' $MainWindow).Current.Name -eq 'Song 2' } 15 | Out-Null
+      try { Assert-Named 'Song 2' 'the next one' }
+      catch {
+        $old = Get-PanelText (Read-Panel); $Panel.Kill(); Start-PanelReader
+        Write-Line "  the window says 'Song 2'; the reader of the panel says $old; a new reader says $(Get-PanelText (Read-Panel))"
+        throw
+      }
+    }
+    Step 'the next song comes some seconds after Play' {
+      Assert $Chosen 'The step before has not come so far.'
+      Start-Sleep -Seconds 2
+      & $next
+      & $play
+    }
     Step 'the next song comes after the refusal of a library' {
       Assert $Chosen 'The step before has not come so far.'
       Open-Refused $JellyfinBrowser
       $read = Read-Panel
       Write-Line "  the panel: $(Get-PanelText $read)"
       Assert ($read.Title -like 'Song 1*' -and $read.Status -eq 'Playing') 'The song does not play.'
-      Skip-Song
-      try { Assert-Named 'Song 2' 'the next one' } finally { Save-Picture 'the saved playlist after the refusal' $MainWindow }
+      try { & $next } finally { Save-Picture 'the saved playlist after the refusal' $MainWindow }
     }
     Write-Calls $server
   } finally { $server.Dispose(); if (-not $Panel.HasExited) { $Panel.Kill() } }
