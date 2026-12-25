@@ -97,15 +97,23 @@ $One = Get-FilmPath $Films[0]
 $Two = Get-FilmPath $Films[1]
 $State = @{}
 
-function Adopt-Player([string]$What, [double]$Seconds = 60, [int]$Not = 0) { # one that was not started here
+# One that was not started here. The update starts the player without a window first, for its own ends.
+function Adopt-Player([string]$What, [double]$Seconds = 60, [int]$Not = 0) {
   $script:Player = $null
-  $found = Wait-For $What { Get-Process OkPlayer -ErrorAction Ignore | Where-Object { $_.Path -eq $Installed -and $_.Id -ne $Not } | Select-Object -First 1 } $Seconds
+  $found = Wait-For $What {
+    Get-Process OkPlayer -ErrorAction Ignore | Where-Object {
+      $_.Path -eq $Installed -and $_.Id -ne $Not -and ([Desk]::WindowsOf($_.Id) | Where-Object { [Desk]::ClassOf($_) -eq 'WinUIDesktopWin32WindowClass' })
+    } | Select-Object -First 1
+  } $Seconds
   $found.Handle | Out-Null # so that its exit code can be read later
   $script:Player = $found
-  $script:MainWindow = Wait-For 'its window' { Get-AppWindows | Select-Object -First 1 } 60
+  $script:MainWindow = Get-AppWindows | Select-Object -First 1
   [Desk]::SetForegroundWindow($MainWindow) | Out-Null
   Start-Sleep -Seconds 2
 }
+
+# A start of its own: nothing runs any more, and the log is only of this one.
+function Start-Fresh([string[]]$Arguments = @()) { Stop-Player; Save-Logs; Start-Player $Arguments }
 
 # So that the installed player can play here: see the workflow.
 function Set-SilentVideo([string]$Version) { Copy-Item (Join-Path $SilentVideo "silent-video-$Version\OkPlayer.Render.dll") (Split-Path $Installed) -Force }
@@ -168,7 +176,7 @@ function Get-Places { $history = Read-History; "$([Math]::Round($history[$One].P
 
 # A film, up to a place a viewer would want back. Returns the place it began at.
 function Watch([string]$Film, [int]$Forward) {
-  Start-Player @($Film)
+  Start-Fresh @($Film)
   $engine = Get-Engine
   Assert ($engine -eq 'ready') "It cannot play: $engine"
   Start-Sleep -Seconds 2
@@ -205,7 +213,7 @@ function Assert-Installed([string]$Version, [string]$Unpacked) {
   # Every file as it is in the package, and nothing left of the other version.
   $source = Join-Path $Work "$Unpacked\lib\app"
   $there = @{}; Get-ChildItem (Split-Path $Installed) -Recurse -File | ForEach-Object { $there[[IO.Path]::GetRelativePath((Split-Path $Installed), $_.FullName)] = $_ }
-  $bad = @(foreach ($file in Get-ChildItem $source -Recurse -File) {
+  $bad = @(foreach ($file in Get-ChildItem $source -Recurse -File | Where-Object Name -NotIn 'OkPlayer_ExecutionStub.exe', 'Squirrel.exe') { # the update's own
       $name = [IO.Path]::GetRelativePath($source, $file.FullName)
       if (-not $there[$name]) { "$name is missing" } elseif ($there[$name].Length -ne $file.Length -or (Get-FileHash $there[$name]).Hash -ne (Get-FileHash $file).Hash) { "$name differs" }
       $there.Remove($name)
@@ -219,7 +227,7 @@ function Assert-OpensFile([string]$File) {
   $command = (Get-ItemProperty 'HKCU:\Software\Classes\OkPlayer.MediaFile\shell\open\command').'(default)'
   Write-Line "  the file type opens with $command"
   Assert ($command -eq "`"$Installed`" `"%1`"") "The file type opens with $command."
-  Stop-Player
+  Stop-Player; Save-Logs
   Start-Process $File
   Adopt-Player 'the player, started by a file' 25
   Wait-For 'the file in the log' { (Read-Logs) -match 'launch target: file=True' } 15 | Out-Null
@@ -228,7 +236,7 @@ function Assert-OpensFile([string]$File) {
 
 function Update-ByBanner([string]$Unpacked) {
   Set-Feed -WithNew
-  Start-Player
+  Start-Fresh
   $was = $Player.Id
   $button = Find 'Restart now' 'Button' $MainWindow -Seconds 240
   Write-Line "  the bar says: $((Find-All 'Update ready*' 'Text' $MainWindow | ForEach-Object { $_.Current.Name }) -join ', ')"
@@ -246,7 +254,7 @@ Scenario '1-old-version' {
     Assert ($setup.ExitCode -eq 0) "Setup ended with $($setup.ExitCode)."
     Assert-Installed $OldVersion 'old'
   }
-  Step 'it opens' { Start-Player; Write-Line "  the engine: $(Get-Engine)"; Save-Picture 'first start'; Stop-Player; Save-Logs }
+  Step 'it opens' { Start-Fresh; Write-Line "  the engine: $(Get-Engine)"; Save-Picture 'first start'; Stop-Player; Save-Logs }
   Set-SilentVideo 'old'
   Step 'two films are watched to a place' {
     Watch $One 5 | Out-Null
@@ -256,7 +264,7 @@ Scenario '1-old-version' {
     Assert ($history[$One].Position -gt 20 -and $history[$Two].Position -gt 15) 'The places are too near the start.'
   }
   Step 'a bookmark in the first film' {
-    Start-Player @($One); Start-Sleep -Seconds 3
+    Start-Fresh @($One); Start-Sleep -Seconds 3
     $frame = [Desk]::FrameOf($MainWindow)
     [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int](($frame.Top + $frame.Bottom) / 2)); [Desk]::Mouse(0x8); [Desk]::Mouse(0x10)
     Press (Find 'Add bookmark here' 'MenuItem' -Seconds 5)
@@ -264,7 +272,7 @@ Scenario '1-old-version' {
     Stop-Player
     Assert ((Read-History)[$One].Bookmarks.Count -eq 1) 'There is no bookmark.'
   }
-  Start-Player
+  Start-Fresh
   Step 'three settings' {
     $window = Open-Settings 'Playback'
     Press (Find-Id 'Skip10' $window)
@@ -299,7 +307,7 @@ Scenario '1-old-version' {
   Step 'a file opens the player, as from Explorer' { Assert-OpensFile $One }
   Stop-Player
   Step 'History shows both films' {
-    Start-Player
+    Start-Fresh
     Save-Picture 'Home before'
     foreach ($name in $Films[0], $Films[1]) { Find $name 'Text' $MainWindow | Out-Null }
   }
@@ -323,7 +331,7 @@ Scenario '2-update' {
 
 Scenario '3-new-version' {
   Step 'it starts again, is up to date and leaves no process' {
-    Start-Player
+    Start-Fresh
     $window = Open-Settings 'About'
     Start-Sleep -Seconds 5
     Save-Picture 'About' $window
@@ -343,7 +351,7 @@ Scenario '3-new-version' {
   }
   Step 'a file opens it, as from Explorer' { Assert-OpensFile $One }
   Stop-Player
-  Start-Player
+  Start-Fresh
   Step 'Settings shows what the viewer chose' {
     $window = Open-Settings 'Shortcuts'
     Set-Field 'ShortcutSearch' 'mute' $window
@@ -372,7 +380,7 @@ Scenario '3-new-version' {
       Assert ($began -ge $place - 3 -and $began -le $place + 15) "It began at $began and not at $place."
     }
   }
-  Start-Player
+  Start-Fresh
   Step 'things only the new version has: another palette, a saved playlist' {
     $window = Open-Settings 'Appearance'
     Press (Find-Id 'PaletteRivieraBtn' $window)
@@ -395,7 +403,7 @@ Scenario '4-back-to-the-old' {
   }
   Set-SilentVideo 'old'
   Step 'it opens on the files of the new version' {
-    Start-Player
+    Start-Fresh
     foreach ($name in $Films[0], $Films[1]) { Find $name 'Text' $MainWindow | Out-Null }
     Start-Sleep -Seconds 5
     Save-Picture 'Home'
@@ -405,7 +413,7 @@ Scenario '4-back-to-the-old' {
   Save-Data '4-opened'
   Step 'opening it lost nothing' { Compare-Data '3-new' '4-opened' }
   Step 'a changed setting and a film watched in the old version lose nothing else' {
-    Start-Player
+    Start-Fresh
     $window = Open-Settings 'Audio'
     Press (Find-Id 'Vol50' $window)
     Start-Sleep -Seconds 1
