@@ -741,6 +741,12 @@ impl SessionUrlResolver {
         }
     }
 
+    /// Whether lookups leave the viewer's sign-in out; see [`Self::set_private`].
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
     /// The open that was using the viewer's sign-in, or waiting for it, opens as it does
     /// without one.
     fn go_on_without_account(&mut self, job: Job) {
