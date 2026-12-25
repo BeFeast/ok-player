@@ -6806,6 +6806,64 @@ Scenario 'waiting-queue-kept' {
       Assert ((Get-Difference $on $now) -eq 0 -and (Get-Difference $off $now) -gt 0) 'Repeat has changed.'
     }
     }
+    # Of what is changed in and after the session, the second stays with the queue that comes back (#1654).
+    foreach ($way in 'the video is closed', 'a song is opened', 'the player quits') {
+      Step "what was added after a private session, and Repeat, stay when $way, and what was added in it goes" {
+        Start-InWaitingVideo $server
+        Switch-PrivateTo $true
+        Start-Waiting
+        $add = { param([string]$Name)
+          [Desk]::SetForegroundWindow($MainWindow) | Out-Null; Get-PlayingTime | Out-Null
+          Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+          (Find "$Name*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+          Press (Find 'Play Next' 'MenuItem')
+          Find "$([char]0x201C)$Name$([char]0x201D) plays next*" 'Text' $MainWindow | Out-Null
+          Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
+        }
+        & $add $Films[2]
+        Switch-PrivateTo $false -Playing
+        & $add $Films[1]
+        Assert (Open-UpNext) 'Up Next has not opened.'
+        $off = Get-Mark 'RepeatButton'
+        Press (Find-Id 'RepeatButton' $MainWindow); Start-Sleep -Milliseconds 700
+        [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+        $on = Get-Mark 'RepeatButton'
+        Write-Line "  before: $((Get-UpNext) -join ' / ')"
+        Assert ((Get-Difference $off $on) -gt 0) 'Repeat is not on.'
+        Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 700
+        if ($way -like '*closed') {
+          Close-Media
+        } elseif ($way -like '*song*') {
+          Press (Find 'Home' 'Button' $MainWindow)
+          $music = Open-Other 'Music'
+          Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+          (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+          Press (Find 'Play First Light' 'Button' $music)
+          Start-Sleep -Seconds 3
+          Close-Window $music
+          [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+          if (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ParkedButton' })) {
+            [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300
+            Press (Find 'Home' 'Button' $MainWindow)
+          }
+          Press (Find-Id 'ParkedButton' $MainWindow)
+        }
+        foreach ($start in ($way -like '*quits' ? @('the next start') : @('now', 'the next start'))) {
+          if ($start -ne 'now') { Stop-Player; Start-Player; Set-Size $MainWindow 1280 800 }
+          Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+          Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 700
+          [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
+          $rows = (Get-UpNext) -join ' / '; $mark = Get-Mark 'RepeatButton'
+          Save-Picture "$way, $start" $MainWindow
+          Write-Line "  ${start}: $rows; its button differs from on by $(Get-Difference $on $mark)"
+          Assert ($rows -match [regex]::Escape($Films[1])) 'What was added after the session is gone.'
+          Assert ($rows -notmatch [regex]::Escape($Films[2])) 'What was added in the session is there.'
+          Assert ($rows -match 'YouTube video') 'The entry from before the session is gone.'
+          Assert ((Get-Difference $on $mark) -eq 0) 'Repeat is off.'
+          Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 500
+        }
+      }
+    }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
 
