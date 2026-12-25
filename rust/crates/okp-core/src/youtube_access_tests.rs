@@ -515,6 +515,7 @@ fn the_bot_wall_card_says_what_was_tried_and_offers_sign_in_only_when_it_can() {
     for offer in [
         SignInOffer::Unavailable,
         SignInOffer::PrivateSession,
+        SignInOffer::LeftOut,
         SignInOffer::AlreadySignedIn,
     ] {
         let diagnostic = bot_wall_diagnostic(&tried, offer);
@@ -1516,6 +1517,65 @@ exit 1
             [AccessStep::Default, AccessStep::SignedIn],
             "SignInRequired jumps straight to SignedIn without wasting anonymous steps"
         );
+    }
+
+    #[test]
+    fn cookies_withdrawn_while_they_are_used_leave_the_steps_that_were_passed_over() {
+        let fake = Fake::new();
+        // The runtime step asks for a sign-in, which leads past the other clients.
+        fake.write_script(
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/calls.log"
+case "$*" in
+  *--cookies-from-browser*) : > "$dir/signed"; exec sleep 600 ;;
+  *player_client=*) printf '{"title":"Other clients","duration":5,"url":"http://127.0.0.1:9/a.mp4"}'; exit 0 ;;
+  *--js-runtimes*) echo "ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm your age." >&2; exit 1 ;;
+esac
+echo "ERROR: [youtube] yAOEZbQL2H0: Sign in to confirm you're not a bot." >&2
+exit 1
+"#,
+        );
+        let control = Arc::new(ResolveControl::new());
+        let (withdraw, signed) = (Arc::clone(&control), fake.root.path().join("signed"));
+        let viewer = std::thread::spawn(move || {
+            let limit = Instant::now() + HUNG_RUN_LIMIT;
+            while !signed.exists() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            withdraw.withdraw_viewer_cookies();
+        });
+        let resolve = |control: &Arc<ResolveControl>| {
+            resolve_with_recovery(
+                &fake.executable,
+                URL,
+                "best",
+                HUNG_RUN_LIMIT,
+                control,
+                AccessStep::Default,
+                &AccessMaterial {
+                    external_cookies: Some(ExternalCookies::Browser("firefox".to_owned())),
+                    js_runtime: js_runtime_args(Path::new("/opt/okp/deno")),
+                    cookie_dir: fake.cookie_dir(),
+                    ..AccessMaterial::default()
+                },
+                |_| {},
+            )
+        };
+        let outcome = resolve(&control);
+        viewer.join().unwrap();
+        let title = outcome.result.expect("the other clients open it").title;
+        assert_eq!(title.as_deref(), Some("Other clients"));
+        assert!(!outcome.tried.contains(&AccessStep::SignedIn));
+        let signed_runs =
+            |calls: &[String]| calls.iter().filter(|c| c.contains("--cookies")).count();
+        assert_eq!(signed_runs(&fake.calls()), 1);
+
+        // Withdrawn before: nothing starts with them at all.
+        let control = Arc::new(ResolveControl::new());
+        control.withdraw_viewer_cookies();
+        assert!(resolve(&control).result.is_ok());
+        assert_eq!(signed_runs(&fake.calls()), 1);
     }
 
     #[test]

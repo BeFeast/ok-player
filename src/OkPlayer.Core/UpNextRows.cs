@@ -56,7 +56,10 @@ public sealed class UpNextRow : INotifyPropertyChanged
 /// <summary>The rows of Up Next: the entries of the playlist the search shows, in order. Used from one thread.</summary>
 /// <param name="titleOf">The title of an entry whose address does not name it, or null.</param>
 /// <param name="isWatched">Whether an entry was seen before.</param>
-public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf, Func<string, bool> isWatched)
+/// <param name="labelOf">Words for the row of an entry without a title, in place of a piece of its address. The tooltip
+/// still has the address: many rows may have the same words.</param>
+public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf, Func<string, bool> isWatched,
+    Func<string, string?>? labelOf = null)
     : ObservableCollection<UpNextRow>
 {
     /// <summary>From this many new or surplus rows on, the view hears of one change instead of each.</summary>
@@ -70,7 +73,9 @@ public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf
     public bool SearchCleared { get; private set; }
 
     /// <summary>What an entry is called.</summary>
-    public string TitleOf(string path) => titleOf(path) ?? Path.GetFileNameWithoutExtension(path);
+    public string TitleOf(string path) => titleOf(path) ?? NameOf(path);
+
+    private string NameOf(string path) => labelOf?.Invoke(path) ?? Path.GetFileNameWithoutExtension(path);
 
     /// <summary>Show the list as it is now. Call it after every change of the list, its cursor or the search.</summary>
     /// <returns>True when the rows are of another list or another search, which is read from the top.</returns>
@@ -111,7 +116,7 @@ public sealed class UpNextRows(QueueSearch search, Func<string, string?> titleOf
             string path = list!.Items[index];
             string? title = titleOf(path);
             return new UpNextEntry(
-                index, title ?? Path.GetFileNameWithoutExtension(path), title ?? path,
+                index, title ?? NameOf(path), title ?? path,
                 IsCurrent: index == current,
                 IsNext: HomeLead.IsSameMedia(path, next),
                 IsWatched: isWatched(path),

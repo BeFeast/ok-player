@@ -28,7 +28,7 @@ public sealed partial class PlayerView
         string? title = Vm.HasMedia ? Vm.MediaTitle : null;
         return new ParkedLane(_lanes.Active, path, _playlist)
         {
-            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration),
+            Position = _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration, _youTubeVideo),
             Paused = Vm.IsPaused,
             AwaitingPlay = _awaitingPlay,
             Ended = ended,
@@ -81,7 +81,7 @@ public sealed partial class PlayerView
         if (_jellyfinQueue.Opening == source)
             return; // on its way
         int chosen = Choose();
-        if (_queueReturn.Waits(source))
+        if (_queueReturn.Waits(source) || _queueReturn.IsPage(source))
         {
             BringBackWaiting(parked, source);
             return;
@@ -137,13 +137,13 @@ public sealed partial class PlayerView
         _queueResume.QueueReturned(parked.Withheld);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
-        double? place = parked.Position ?? playback?.Start;
+        double? place = _queueReturn.PlaceOf(parked) ?? playback?.Start;
         if (place > 0)
             _resume.Exact = place;
         if (playback is not null)
         {
             Vm.ApplyNfoTitle(playback.Title);
-            _jellyfin?.Watch(playback);
+            _jellyfin?.Watch(playback, begins: false);
         }
         if (parked.Paused)
             Vm.Pause();
@@ -202,7 +202,7 @@ public sealed partial class PlayerView
         string label = MediaLanes.ReturnLabel(parked.Lane);
         ReturnMenuItem.Text = ReturnMoreItem.Text = ParkedButtonText.Text = label;
         ParkedTitle.Text = parked.Title;
-        ParkedTime.Text = parked.Position is { } position ? FormatPreviewTime(position) : string.Empty;
+        ParkedTime.Text = _queueReturn.PlaceOf(parked) is { } position ? FormatPreviewTime(position) : string.Empty;
         ParkedIcon.Glyph = parked.Lane == MediaLane.Music ? "\uE8D6" : "\uE714";
         Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(ParkedButton, MediaLanes.ReturnHint(parked.Lane));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ParkedButton, $"{label}: {parked.Title}");

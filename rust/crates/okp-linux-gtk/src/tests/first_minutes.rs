@@ -71,7 +71,7 @@ impl Stage {
         self.surface.set_has_media(true);
         let layers = current_canvas_layers(&self.state, &self.surface, false, true, Some(playback));
         self.lyrics.update(&self.state, layers.lyrics);
-        self.cues.update(layers, true, None, None, None);
+        self.cues.update(layers, true, None, None, None, false);
         settle_main_loop(25);
         layers
     }
@@ -364,6 +364,45 @@ fn the_transport_steps_through_a_season_that_has_no_chapters() {
 }
 
 #[test]
+fn steps_of_a_slider_are_written_once_it_rests() {
+    use okp_core::settings_store::PictureAdjustment;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.json");
+    let state = player(root.path());
+    for volume in [60.0, 65.0, 70.0] {
+        set_volume_from_ui(&state, volume);
+    }
+    let brightness = PictureAdjustment::Brightness;
+    let mut state = state.borrow_mut();
+    assert_eq!(
+        set_picture_adjustment(&mut state, brightness, 10.0),
+        Ok(10.0)
+    );
+    assert!(save_due_settings(&mut state, Instant::now()));
+    assert!(!path.exists(), "every step waited for the disk");
+
+    let rested = Instant::now() + Duration::from_secs(1);
+    assert!(save_due_settings(&mut state, rested));
+    let saved = settings::SettingsStore::open_at(path.clone());
+    assert_eq!((saved.volume(), saved.brightness()), (70.0, 10.0));
+
+    // A failure is told for the picture, and only logged for the volume.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    set_picture_adjustment(&mut state, brightness, 20.0).unwrap();
+    save_settings_soon(&mut state, false); // a step of the volume right after it
+    assert!(!save_due_settings(
+        &mut state,
+        rested + Duration::from_secs(1)
+    ));
+    save_settings_soon(&mut state, false);
+    assert!(save_due_settings(
+        &mut state,
+        rested + Duration::from_secs(1)
+    ));
+}
+
+#[test]
 fn a_mute_does_not_replace_the_saved_volume() {
     let root = tempfile::tempdir().unwrap();
     let state = player(root.path());
@@ -373,7 +412,10 @@ fn a_mute_does_not_replace_the_saved_volume() {
     toggle_volume_mute(&state);
 
     assert!(state.borrow().volume_state.is_muted());
-    let next_launch = || settings::SettingsStore::open_at(root.path().join("settings.json"));
+    let next_launch = || {
+        assert!(save_settings_now(&mut state.borrow_mut()));
+        settings::SettingsStore::open_at(root.path().join("settings.json"))
+    };
     assert_eq!(
         next_launch().volume(),
         70.0,

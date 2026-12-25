@@ -15,6 +15,7 @@
 #
 # Needs OKP_MPV_PREFIX and CARGO_TARGET_DIR for the Rust stages, and OKP_MACOS_WORK, a folder
 # without spaces in its path, for the Swift ones: Frameworks/ in it holds the dylibs they load.
+# The session tests make small videos with ffmpeg: OKP_VERIFY_FFMPEG, or else the one in PATH.
 set -Eeuo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 package="$root/macos"
@@ -28,6 +29,16 @@ cargo_test() {
 
 with_engine() {
   DYLD_LIBRARY_PATH="${OKP_MPV_PREFIX:?Set the extracted runtime prefix}/lib" cargo_test "$@"
+}
+
+# The pinned ffmpeg has another file name, and the tests and their scripts look for `ffmpeg`.
+# Only this command gets it: the app must not find an ffmpeg that the viewer's Mac may not have.
+with_ffmpeg() {
+  test -n "${OKP_VERIFY_FFMPEG:-}" || { "$@"; return; }
+  local tools="${CARGO_TARGET_DIR:?Set the target folder}/okp-test-tools"
+  mkdir -p "$tools"
+  ln -sf "$OKP_VERIFY_FFMPEG" "$tools/ffmpeg"
+  PATH="$tools:$PATH" "$@"
 }
 
 swift_package() {
@@ -60,7 +71,7 @@ for stage in "$@"; do
   case "$stage" in
     ffi) with_engine --lib -p okp-ffi --features live-mpv ;;
     session-build) with_engine -p okp-session --no-run ;;
-    session) with_engine -p okp-session ;;
+    session) with_ffmpeg with_engine -p okp-session ;;
     core) cargo_test --features signed-updates --lib -p okp-core ;;
     swift-inputs) swift_inputs ;;
     swift-build) swift_package build --build-tests ;;

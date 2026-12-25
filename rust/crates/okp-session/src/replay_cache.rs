@@ -3393,6 +3393,19 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         cache.begin_test_download(url, selector, Some(20.0))
     }
 
+    /// The running download makes way for playback.
+    fn set_aside(cache: &mut SessionReplayCache) {
+        let active = cache.active.take().expect("active download");
+        cache.resumable = Some(ResumableReplayDownload {
+            url: active.url,
+            source_key: active.source_key,
+            source_generation: active.source_generation,
+            format_selector: active.format_selector,
+            staging: active.staging,
+            cached_probe: Some(CachedReplayProbe::of_duration(Some(20.0))),
+        });
+    }
+
     fn unix_rules() -> PartialCopyRules {
         PartialCopyRules {
             reader_blocks_rename: false,
@@ -3465,16 +3478,17 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             PartialReplayStep::Reopen { at: 7.5 }
         );
 
+        // Every fragment is on disk but the downloader has not finished the file. The
+        // page said twenty seconds, so this is the whole video, and it still has an end.
+        std::fs::write(&growing, &video).unwrap();
+        let unfinished = cache
+            .open_partial_replay_with(reopened, selector, 15.0, &unix_rules())
+            .expect("the page's duration vouches for the index");
+        assert_eq!(unfinished.boundary.engine_end(), Some(20.0));
+        std::fs::write(&growing, &video[..first_fragment + 2500]).unwrap();
+
         // Set aside for playback, the same files are still the copy.
-        let active = cache.active.take().expect("active download");
-        cache.resumable = Some(ResumableReplayDownload {
-            url: active.url,
-            source_key: active.source_key,
-            source_generation: active.source_generation,
-            format_selector: active.format_selector,
-            staging: active.staging,
-            cached_probe: Some(CachedReplayProbe::of_duration(Some(20.0))),
-        });
+        set_aside(&mut cache);
         assert_eq!(
             cache.open_partial_replay_with(reopened, selector, 0.0, &unix_rules()),
             Some(replay.clone())
@@ -3490,8 +3504,7 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         // The copy handed out before keeps the boundary it was opened with.
         assert_eq!(replay.boundary.engine_end(), Some(10.0));
 
-        // Every fragment is on disk but the downloader has not finished the file. The
-        // page said twenty seconds, so this is the whole video, and it still has an end.
+        // The duration of the page is known for a download set aside too.
         std::fs::write(&growing, &video).unwrap();
         let unfinished = cache
             .open_partial_replay_with(reopened, selector, 15.0, &unix_rules())
@@ -3520,6 +3533,21 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
             std::fs::read(directory.join("media.f401.mp4")).unwrap(),
             video
         );
+    }
+
+    #[test]
+    fn a_copy_that_lacks_less_than_a_second_ends_as_the_video() {
+        let ended_at = |covered_seconds| {
+            let boundary = PartialReplayBoundary {
+                covered_seconds,
+                duration_seconds: 20.0,
+                complete: false,
+            };
+            boundary.ended(Some(covered_seconds))
+        };
+        // Another open for half a second would only be a reload before the end.
+        assert_eq!(ended_at(19.5), PartialReplayStep::Finished);
+        assert_eq!(ended_at(18.5), PartialReplayStep::Reopen { at: 18.5 });
     }
 
     #[test]
@@ -3612,11 +3640,19 @@ printf 'OKP-META\tdQw4w9WgXcQ\t1.0\tNA\tnone\tpcm_s16le\tNA\tpublic\tfalse\tnot_
         cache.offer_continued_stream(url.to_owned(), 7, selector);
         assert_eq!(cache.armed_url(), Some(url));
 
+        // A download set aside for playback can be cancelled too.
+        downloading(&mut cache, other, None);
+        set_aside(&mut cache);
+        cache.cancel_by_viewer();
+        cache.offer_continued_stream(other.to_owned(), 8, None);
+        assert_eq!(cache.armed_url(), None);
+        cache.offer_stream(other.to_owned(), 9, None);
+
         // A download the player stopped by itself is no cancel of the viewer's.
         downloading(&mut cache, other, None);
         cache.cancel_active();
         cache.finish_test_cancel();
-        cache.offer_continued_stream(other.to_owned(), 8, None);
+        cache.offer_continued_stream(other.to_owned(), 10, None);
         assert_eq!(cache.armed_url(), Some(other));
     }
 }

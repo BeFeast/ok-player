@@ -142,6 +142,24 @@ final class YouTubePageTests: XCTestCase {
         XCTAssertEqual(progress.last?["finished"] as? Bool, true)
     }
 
+    func testClearingTheHistoryAlsoForgetsWhatWasWatchedHere() {
+        let page = FakePage()
+        let model = model(page)
+        var snapshot = SessionSnapshot()
+        snapshot.source = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy01")
+        snapshot.duration = 100
+        snapshot.timePos = 10
+        model.observe(snapshot)
+        model.historyCleared()
+        model.historyCleared()
+        snapshot.timePos = 50
+        model.observe(snapshot) // it plays on and stays out
+        snapshot.source = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy02")
+        model.observe(snapshot)
+        XCTAssertEqual(page.requests.map { $0["op"] as? String },
+                       ["progress", "clear_watched", "clear_watched", "progress"])
+    }
+
     /// The real core page: every field this shell reads is in its reply.
     func testTheCorePageAnswersAndKeepsAChoice() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

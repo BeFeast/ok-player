@@ -66,7 +66,7 @@ This table describes the builds you can download today, as of December 2026.
 | YouTube links | ✅ | ✅ | 🚧 |
 | Save an online video to a file | ✅ | ✅ | 🚧 |
 | YouTube page: search, channels, Watch Later | ✅ | 🚧 | 🚧 |
-| YouTube subscriptions with a sign-in | ✅ | 🚧 | – |
+| YouTube subscriptions with a sign-in | ✅ | 🚧 | 🚧 |
 | [Jellyfin](https://jellyfin.org) library: films, series, music | ✅ | 🚧 | 🚧 |
 | Updates inside the app | ✅ | ✅ | ✅ |
 

@@ -209,6 +209,35 @@ fn merge_takes_newer_records_and_honours_tombstones() {
 }
 
 #[test]
+fn a_backup_neither_clears_what_was_watched_nor_loses_it_to_a_clearing() {
+    let watched = |id: &str, marked: &str| {
+        let mut manager = YoutubeManager::new(YoutubeUserState::default(), false);
+        assert!(manager.record_playback(id, Some(CH_A), 300.0, 600.0, false, NOW));
+        let viewed = TriageAction::MarkViewed {
+            video_id: marked.to_owned(),
+            state: ViewedOverride::Viewed,
+        };
+        assert_eq!(manager.apply(viewed, NOW), Ok(true));
+        manager.state().clone()
+    };
+    let records = |state: &YoutubeUserState| (state.watch_metrics.len(), state.manual_viewed.len());
+    let here = watched("vidLocal001", "vidLocal002");
+    assert_eq!(records(&here), (1, 1));
+    let mut cleared = watched("vidOther001", "vidOther002");
+    assert!(cleared.clear_watched(NOW + 60));
+
+    // From another computer, where the history was cleared later.
+    let mut state = here.clone();
+    let backup = export_state_json(&cleared);
+    import_state_json(&mut state, &backup, ImportMode::Merge).unwrap();
+    assert_eq!(records(&state), records(&here));
+
+    // The viewer's own, from before the history was cleared here.
+    import_state_json(&mut cleared, &export_state_json(&here), ImportMode::Merge).unwrap();
+    assert_eq!(records(&cleared), records(&here));
+}
+
+#[test]
 fn import_rejects_other_versions_and_drops_invalid_records() {
     let mut state = YoutubeUserState::default();
     assert_eq!(
@@ -823,4 +852,51 @@ fn stopping_past_the_completion_mark_leaves_the_unwatched_list() {
     assert!(manager.record_playback(&item.video_id, Some(CH_A), 560.0, 600.0, false, NOW + 30));
     assert!(manager.state().is_completed(&item.video_id));
     assert_eq!(watch_status(&item, manager.state()), WatchStatus::Viewed);
+}
+
+#[test]
+fn a_marked_video_does_not_keep_the_accounts_progress() {
+    let mut manager = YoutubeManager::new(YoutubeUserState::default(), false);
+    let video = FeedVideo {
+        video_id: "vidLegacy01".into(),
+        yt_watched_percent: Some(40),
+        ..FeedVideo::default()
+    };
+    let later = TriageAction::WatchLater {
+        video: video.clone(),
+        present: true,
+        index: None,
+    };
+    let star = TriageAction::Favorite {
+        video,
+        starred: true,
+    };
+    assert_eq!(manager.apply(later, NOW), Ok(true));
+    assert_eq!(manager.apply(star, NOW), Ok(true));
+    assert!(!export_state_json(manager.state()).contains("yt_watched_percent"));
+}
+
+#[test]
+fn a_page_of_channels_changes_the_list_only_with_the_last_one() {
+    let page = |id: &str, next: Option<&str>| BrowsePage {
+        channels: vec![FeedChannel {
+            channel_id: id.into(),
+            ..FeedChannel::default()
+        }],
+        continuation: next.map(str::to_owned),
+        ..BrowsePage::default()
+    };
+    let mut cache = FeedCache::default();
+    cache.store_channels(&page("a", None), true, NOW);
+    cache.store_channels(&page("b", Some("next")), true, NOW + 10);
+    assert_eq!(cache.channels[0].channel_id, "a");
+    assert_eq!(cache.channels_fetched_at_unix, Some(NOW));
+    cache.store_channels(&page("c", None), false, NOW + 20);
+    let ids: Vec<&str> = cache
+        .channels
+        .iter()
+        .map(|c| c.channel_id.as_str())
+        .collect();
+    assert_eq!(ids, ["b", "c"]);
+    assert_eq!(cache.channels_fetched_at_unix, Some(NOW + 20));
 }

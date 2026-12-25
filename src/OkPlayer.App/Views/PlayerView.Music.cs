@@ -79,6 +79,7 @@ public sealed partial class PlayerView
             _musicWindow?.Notify("This song cannot be opened. Its folder may be away, or the file was moved.");
             return;
         }
+        _queueReturn.OpensAcross(switches);
         OpenMedia(queue.First, fromStart: queue.FromStart, MediaLane.Music); // a film waits with its queue
         if (_currentPath != queue.First)
         {
@@ -89,7 +90,7 @@ public sealed partial class PlayerView
         _shuffle = false;
         _playlist = queue.ToPlaylist();
         _playlist.Repeat = _repeat;
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();

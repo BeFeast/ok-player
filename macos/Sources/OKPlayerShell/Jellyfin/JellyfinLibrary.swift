@@ -603,6 +603,17 @@ final class JellyfinLibrary {
     /// What was open when the viewer cleared the places or switched the private session, or what the
     /// core refused: it is not followed again until it is opened anew.
     @ObservationIgnored private var clearedStream: String?
+    /// Tells the core what happens to a film whose place may have to stay out of the history. Not a request
+    /// of the client: it waits for no server.
+    @ObservationIgnored var filmEvent: ([String: Any]) -> Bool = { event in
+        guard let bytes = try? JSONSerialization.data(withJSONObject: event) else { return false }
+        return String(decoding: bytes, as: UTF8.self).withCString { okp_jellyfin_film_event($0) }
+    }
+    /// How often the viewer cleared the places.
+    @ObservationIgnored private var clearings = 0
+    /// The film the player has open, also when nothing is kept of it.
+    @ObservationIgnored private var openFilm: String?
+    @ObservationIgnored private var openFilmSettles = false
     @ObservationIgnored private var lastSample: ViewingSample?
     @ObservationIgnored private var lastSent: TimeInterval = 0
     @ObservationIgnored private var checkpoints = 0
@@ -1318,6 +1329,7 @@ final class JellyfinLibrary {
         }
         if chapter != nil && (multipleSources || picked?.revision == nil) { return }
         failedPlay = nil
+        let asked = clearings
         start(request, failed: phone?.failed) { library, reply in
             guard library.selection == item else { phone?.failed(PhoneChoice.replaced); return }
             if let versions = reply.versions, let first = versions.first {
@@ -1334,7 +1346,8 @@ final class JellyfinLibrary {
             }
             if !library.privateSession, let path = reply.verifiedPath, path == item.verifiedPath,
                library.approvedPaths.contains(path) {
-                ready(MediaSource(kind: .local, location: path), library.startPosition(reply, item: item, fromStart: fromStart, preview: preview))
+                ready(MediaSource(kind: .local, location: path), library.startPosition(reply, item: item, asked: asked, fromStart: fromStart,
+                                                                                       preview: preview))
                 return
             }
             let source = MediaSource(kind: .url, location: reply.stream ?? "")
@@ -1343,7 +1356,8 @@ final class JellyfinLibrary {
                 phone?.failed("Could not open the original file from Jellyfin.")
                 return
             }
-            let start = library.startPosition(reply, item: item, fromStart: fromStart, preview: preview, explicitVersion: version != nil)
+            let start = library.startPosition(reply, item: item, asked: asked, fromStart: fromStart, preview: preview,
+                                              explicitVersion: version != nil)
             library.arm(source, item: item, version: picked?.id ?? reply.version)
             ready(source, chapter ?? start)
         }
@@ -2105,9 +2119,10 @@ extension JellyfinLibrary {
         play(item, fromStart: fromStart, preview: preview, ready: ready)
     }
 
-    private func startPosition(_ reply: JellyfinReply, item: JellyfinTitle, fromStart: Bool = false,
+    /// `asked` is `clearings` when the request went out: a place that was cleared since then is gone.
+    private func startPosition(_ reply: JellyfinReply, item: JellyfinTitle, asked: Int, fromStart: Bool = false,
                                preview: Bool = false, explicitVersion: Bool = false) -> Double {
-        guard !privateSession, !fromStart else { return 0 }
+        guard !privateSession, !fromStart, asked == clearings else { return 0 }
         // The core revalidated the exact edition before returning either local point.
         if preview { return reply.previewFrom ?? 0 }
         if let validated = reply.resumeAt { return validated }
@@ -2129,6 +2144,18 @@ extension JellyfinLibrary {
     func clearViewingHistory() {
         musicSession.clearRecentAlbums()
         seenPhotos = []
+        // The places of every account go at once, before anything a server is still asked for. What is open
+        // goes on where it is, and is not kept until it is opened anew.
+        cancelPendingObservations()
+        clearings += 1
+        openFilmSettles = false
+        let places: Any = viewingDirectory.map { $0.path as Any } ?? NSNull()
+        // A saved sign-in is only detached in a private session, or not back yet.
+        let signedIn = user != nil || restoring || canRetryRestore || (privateSession && sessionStore != nil)
+        if !filmEvent(["event": "cleared", "directory": places, "streams": openFilm.map { [$0] } ?? [String](),
+                       "signed_in": signedIn]) {
+            problem = "Not every place in a film could be removed."
+        }
         guard !privateSession, viewingAvailable else { return }
         continueRemoval = nil
         homeEdit += 1
@@ -2185,6 +2212,7 @@ extension JellyfinLibrary {
     // The session owns the playback clock. Project only an actual Direct Play
     // reader from this login, never the selected card or an arbitrary URL.
     func observePlayback(_ snapshot: SessionSnapshot, privateSession guest: Bool, batch: EventBatch? = nil) {
+        noteOpenFilm(snapshot, privateSession: guest)
         // Closed, or opened anew: what was refused of it is over. Also while nothing is followed.
         if clearedStream != snapshot.source?.location || snapshot.status == .opening { clearedStream = nil }
         if guest != privateSession {
@@ -2266,6 +2294,27 @@ extension JellyfinLibrary {
         if needsUpdate {
             lastSent = now
             sendSample(sample, stopped: ended, finished: ended && finished)
+        }
+    }
+
+    /// A new source was opened by the viewer or came up in the queue, also when the player stays paused over it.
+    /// The session brings a film back only after a launch, when nothing is kept out yet. A Retry keeps the source.
+    private func noteOpenFilm(_ snapshot: SessionSnapshot, privateSession guest: Bool) {
+        let open = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+        if open != openFilm {
+            openFilm = open
+            openFilmSettles = open != nil
+        }
+        guard let open else { return }
+        if openFilmSettles, snapshot.status == .playing || snapshot.status == .paused {
+            openFilmSettles = false
+            _ = filmEvent(["event": "begins", "stream": open])
+        }
+        if guest, let position = snapshot.timePos, position.isFinite, position >= 0 {
+            _ = filmEvent(["event": "private", "stream": open, "position": position,
+                           "playing": snapshot.status == .playing])
+        } else if !guest, privateSession {
+            _ = filmEvent(["event": "public", "stream": open])
         }
     }
 
@@ -2419,7 +2468,7 @@ extension JellyfinLibrary {
         guard let first = queued.first, !applyingVisibility else { return false }
         if playingQueued { return true }
         playingQueued = true
-        send(["action": "playqueued", "id": first.id]) { [weak self, epoch = account] reply in
+        send(["action": "playqueued", "id": first.id]) { [weak self, epoch = account, asked = clearings] reply in
             guard let self, epoch == account else { return }
             playingQueued = false
             if reply.expired == true { expireSignIn(); problem = reply.error; unavailable(); return }
@@ -2431,7 +2480,7 @@ extension JellyfinLibrary {
                 return
             }
             arm(source, item: first)
-            ready(source, startPosition(reply, item: first))
+            ready(source, startPosition(reply, item: first, asked: asked))
         }
         return true
     }
@@ -2482,6 +2531,7 @@ extension JellyfinLibrary {
             verifiedFile = (url.path, token)
             approvedPaths.insert(url.path)
             armed = token
+            _ = filmEvent(["event": "begins", "stream": token]) // the player opens it as a local file
             ready(MediaSource(kind: .local, location: url.path), reply.resumeAt ?? 0)
         }
     }

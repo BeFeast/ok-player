@@ -808,7 +808,7 @@
                 </Button>
             </Grid>
         </Border>
-        <!-- the Jellyfin title the last start was closed in, until it opens -->
+        <!-- the Jellyfin title or the YouTube video the last start was closed in, until it opens -->
         <Border x:Name="WaitingBar" Visibility="Collapsed" HorizontalAlignment="Center"
                 MaxWidth="640" Padding="6" CornerRadius="12" Background="{ThemeResource OkSurfaceCardBrush}"
                 BorderThickness="1" BorderBrush="{ThemeResource OkStrokeBrush}">
@@ -816,7 +816,7 @@
                 <FontIcon Grid.Column="0" Glyph="&#xE714;" FontSize="15" Margin="9,0" VerticalAlignment="Center"
                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock Text="You stopped in a Jellyfin title" FontSize="13" FontWeight="Medium" TextWrapping="Wrap"
+                    <TextBlock x:Name="WaitingHeading" Text="You stopped in a Jellyfin title" FontSize="13" FontWeight="Medium" TextWrapping="Wrap"
                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                     <TextBlock x:Name="WaitingReason" FontSize="12" TextWrapping="Wrap"
                                AutomationProperties.LiveSetting="Polite"
@@ -828,7 +828,7 @@
                     <TextBlock Text="Up Next" FontSize="12.5" FontWeight="SemiBold" />
                 </Button>
                 <Button Grid.Column="4" Click="OnWaitingRetryClick" CornerRadius="7" Padding="14,7">
-                    <TextBlock Text="Retry" FontSize="12.5" FontWeight="SemiBold" />
+                    <TextBlock x:Name="WaitingButtonText" Text="Retry" FontSize="12.5" FontWeight="SemiBold" />
                 </Button>
             </Grid>
         </Border>
@@ -1420,9 +1420,10 @@
             </StackPanel>
         </Grid>
 
-        <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. -->
+        <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. Of one width, or it would
+             follow every percent. -->
         <views:SaveVideoCard x:Name="SaveVideoHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top"
-                             MaxWidth="340" Margin="14,56,14,0" />
+                             Width="340" Margin="14,56,14,0" />
 
         <!-- A YouTube playlist is being read, below the toast. What plays goes on. -->
         <Border x:Name="PlaylistBar" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Top"

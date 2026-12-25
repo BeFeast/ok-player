@@ -146,6 +146,7 @@ final class BrowserChrome {
     var library: JellyfinLibrary?
     @ObservationIgnored var removeQueued: (Int, PlaylistEntry) -> Void = { _, _ in }
     @ObservationIgnored var playQueued: () -> Void = {}
+    @ObservationIgnored var playWaiting: () -> Void = {}
     @ObservationIgnored var fullQueue: () -> Void = {}
     func dismissSearch() {
         searchReturn = nil
@@ -547,6 +548,11 @@ extension PlayerApp {
                   client.store.playlist.items[index] == entry, client.store.playlist.currentIndex != index else { return }
             _ = client.dispatch(.playlist(action: .remove(index: index)))
         }
+        browser.chrome.playWaiting = { [weak self] in
+            self?.browser.chrome.queueShown = false
+            self?.playWaiting()
+        }
+        history.welcome.onPlayWaiting = { [weak self] in self?.playWaiting() }
         browser.chrome.playQueued = { [weak self] in
             guard let self, let client, client.store.snapshot.source == nil else { return }
             let generation = navigation.openCount

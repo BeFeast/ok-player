@@ -1,3 +1,5 @@
+using System;
+
 namespace OkPlayer.Core;
 
 /// <summary>What fills the player window.</summary>
@@ -8,12 +10,20 @@ public enum PlayerPage { Home, History, Loading, Video }
 /// seek or close anything.</summary>
 public sealed class HomeNavigation
 {
+    private const double ControlBarInset = 80;
+    private const double BarsBottom = 50; // from the edge of the window up to the bars, as in the view
+    private const double PanelGap = 8;
     private const double BarsGap = 14; // from the footer to the bars, and a little air above them
 
     /// <summary>What the page leaves free at its end for the bars that lead back to media.</summary>
     /// <param name="barsHeight">Of all that are shown, with the room between them. Large text and a narrow window make
     /// them higher.</param>
     public static double InsetFor(double barsHeight) => barsHeight > 0 ? barsHeight + BarsGap : 0;
+
+    /// <summary>What the panel with Up Next leaves free below itself: the control bar of the video, or on Home and in
+    /// History the bars that lead back, whose buttons it would cover in a narrow window.</summary>
+    public static double PanelInsetFor(double barsHeight) =>
+        barsHeight > 0 ? Math.Max(ControlBarInset, BarsBottom + barsHeight + PanelGap) : ControlBarInset;
 
     /// <summary>History, rather than Home, is the page beside the video.</summary>
     public bool HistoryOpen { get; private set; }

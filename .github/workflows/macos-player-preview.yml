@@ -75,6 +75,8 @@ on:
       - 'scripts/mac-ci-bridge.py'
       - 'scripts/verify'
       - 'scripts/verify-macos*'
+      - 'scripts/verify-jellyfin-*.py'
+      - 'scripts/tests/serve-fake-jellyfin.py'
       - '.github/actions/verify-macos-part/**'
       - '.github/actions/claim-macos-part/**'
       - '.github/actions/store-macos-evidence/**'
@@ -86,6 +88,9 @@ on:
       - 'rust/crates/okp-mpv/**'
       - 'rust/crates/okp-core/**'
       - 'rust/crates/okp-pairing/**'
+      - 'rust/crates/okp-test-fixtures/**'
+      - 'rust/packaging/linux/ok-player-archive-keyring.asc'
+      - 'tests/OkPlayer.IntegrationTests/fixtures/subtest.srt'
       - '.github/workflows/macos-player-preview.yml'
       - '.forgejo/workflows/macos-pr-check.yml'
 

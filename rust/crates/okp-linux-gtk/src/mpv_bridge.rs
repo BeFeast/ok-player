@@ -1337,6 +1337,7 @@ fn connect_gtk_mpv(
         let shutdown_paint = Rc::clone(&after_paint);
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
+            save_settings_now(&mut shutdown_state.borrow_mut());
             shutdown_state.borrow_mut().resolved_playback.clear();
             shutdown_state.borrow_mut().url_resolver.cancel();
             // The history writer thread has written everything before the process ends.
@@ -2052,6 +2053,9 @@ pub(crate) fn connect_state_poll(
             status_toast.show(&message);
         }
         poll_replay_cache(&state, &status_toast);
+        if !save_due_settings(&mut state.borrow_mut(), Instant::now()) {
+            status_toast.show("Could not save settings");
+        }
         if let Some(message) = take_startup_notice(&state) {
             status_toast.show(&message);
         }
@@ -2790,7 +2794,7 @@ fn update_media_state_surface(
     layers: CanvasLayers,
     overlay: &MediaStateOverlay,
 ) {
-    let (can_retry, loading_text, failure, details) = {
+    let (can_retry, loading_text, failure, details, waits) = {
         let state = state.borrow();
         let details = (state.media_load_state == network_media::MediaLoadState::Failed)
             .then(|| super::failure_details(&state));
@@ -2804,6 +2808,7 @@ fn update_media_state_surface(
             loading_text,
             state.last_load_diagnostic.clone(),
             details,
+            crate::queue_resume::page_waits(&state),
         )
     };
     overlay.update(
@@ -2812,6 +2817,7 @@ fn update_media_state_surface(
         loading_text.as_deref(),
         failure.as_ref(),
         details.as_deref(),
+        waits,
     );
 }
 

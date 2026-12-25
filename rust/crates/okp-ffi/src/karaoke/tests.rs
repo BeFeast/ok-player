@@ -320,6 +320,24 @@ fn the_second_time_a_song_comes_from_the_cache_even_in_a_private_session() {
 }
 
 #[test]
+fn a_song_that_opens_in_a_private_session_is_not_sent() {
+    let service = Service::start(Job::Finishes);
+    let player = Player::with(&service, TOKEN);
+    player.ask(json!({"op": "private", "private": true}));
+
+    player.ask(json!({"op": "leave"}));
+    let opened = player.ask(
+        json!({"op": "observe", "path": player.path("other.mp3"), "title": "Song",
+        "private": true}),
+    );
+    assert_eq!(opened["view"]["private_session"], true);
+
+    player.ask(json!({"op": "start"}));
+    player.wait_for("failed");
+    assert!(!service.saw("POST /jobs/upload"), "{:?}", service.calls());
+}
+
+#[test]
 fn a_damaged_settings_file_is_copied_before_the_service_is_saved() {
     let mut player = Player::new();
     let file = player.dir.path().join(SETTINGS);

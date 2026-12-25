@@ -158,6 +158,14 @@ struct Current {
     asked_place: Option<(f64, f64)>,
 }
 
+impl Current {
+    /// Nothing the history knew about it is applied or announced once it has loaded.
+    fn forget_remembered(&mut self) {
+        self.resumed_at = None;
+        self.file_choices = None;
+    }
+}
+
 /// The title a progress write carries for the engine's `title`: the engine's
 /// title for a URL; a local file keeps whatever the history already holds.
 fn engine_title_update(source: &PlaylistItem, title: &str) -> HistoryTitleUpdate {
@@ -225,6 +233,11 @@ impl SessionHistory {
 
     pub(crate) fn can_resume(&self) -> bool {
         self.resume_enabled && !self.private_session
+    }
+
+    /// Whether what was open before a private session may come back.
+    pub(crate) fn resumes_public_media(&self) -> bool {
+        self.resume_enabled
     }
 
     pub(crate) fn defer_restored_open(&mut self) {
@@ -452,7 +465,6 @@ impl SessionHistory {
     }
 
     /// The position History keeps for `source`.
-    #[cfg(test)]
     pub(crate) fn saved_position(&self, source: &PlaylistItem) -> Option<f64> {
         self.store.resume_position_for_source(source)
     }
@@ -579,7 +591,7 @@ impl SessionHistory {
             | Command::CancelUrlOpen { .. }
             | Command::RestoreQueue {}
             | Command::DiscardQueueResume {}
-            | Command::CloseForQuit {}
+            | Command::CloseForQuit { .. }
             | Command::HandleLink { .. }
             | Command::HandleLaunchArgs { .. }
             | Command::SetUriSchemeHandling { .. }
@@ -1163,8 +1175,7 @@ impl SessionHistory {
                     // Only a later explicit open can release the write guard.
                     self.store.suppress_source(&current.source);
                     // Nothing remembered is applied to media opened just before.
-                    current.file_choices = None;
-                    current.resumed_at = None;
+                    current.forget_remembered();
                 }
                 queue.push(Event::History {
                     event: HistoryEvent::PrivateSession { enabled: *enabled },
@@ -1238,8 +1249,7 @@ impl SessionHistory {
                 match removed {
                     Ok(true) => {
                         if active && let Some(current) = self.current.as_mut() {
-                            current.resumed_at = None;
-                            current.file_choices = None;
+                            current.forget_remembered();
                         }
                         self.save_failing = false;
                         self.unsaved_since = None;
@@ -1415,8 +1425,7 @@ impl SessionHistory {
         }) {
             Ok(true) => {
                 if let Some(current) = self.current.as_mut() {
-                    current.resumed_at = None;
-                    current.file_choices = None;
+                    current.forget_remembered();
                 }
                 self.save_failing = false;
                 self.unsaved_since = None;

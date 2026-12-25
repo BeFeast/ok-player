@@ -517,27 +517,35 @@ mod tests {
 
     #[test]
     fn private_history_open_does_not_acquire_or_start_persistent_cache() {
+        // A copy saved before the private session is not played in it.
+        let saved = tempfile::tempdir().unwrap();
+        let url = "https://example.com/private-session";
+        complete(&saved.path().join("replay-cache"), url, None);
         let root = tempfile::tempdir().unwrap();
-        let state = Rc::new(RefCell::new(PlayerState {
-            private_session: true,
-            history: HistoryStore::open_test(root.path().join("history.json")),
-            replay_cache: ReplayCacheRuntime::with_tool_for_tests(root.path().to_path_buf()),
-            ..PlayerState::default()
-        }));
-        assert!(load_history_url(
-            &state,
-            "https://example.com/private-session".into()
-        ));
+        let open = |cache: &tempfile::TempDir, private_session| {
+            let mut settings = settings::SettingsStore::default();
+            settings.set_replay_cache_enabled(true);
+            let state = Rc::new(RefCell::new(PlayerState {
+                private_session,
+                settings,
+                history: HistoryStore::open_test(root.path().join("history.json")),
+                replay_cache: ReplayCacheRuntime::with_tool_for_tests(cache.path().to_path_buf()),
+                ..PlayerState::default()
+            }));
+            assert!(load_history_url(&state, url.into()));
+            state
+        };
+        assert!(open(&saved, false).borrow().replay_engine_path.is_some());
+        assert!(open(&saved, true).borrow().replay_engine_path.is_none());
+
+        // Nothing is saved, and the open that offered the stream is the one that is polled.
+        let state = open(&root, true);
         let mut state = state.borrow_mut();
         assert!(state.replay_engine_path.is_none());
-        state.replay_cache.poll(
-            1,
-            Some("https://example.com/private-session"),
-            Some(30.0),
-            true,
-            true,
-            true,
-        );
+        let generation = state.source_generation;
+        state
+            .replay_cache
+            .poll(generation, Some(url), Some(30.0), true, true, true);
         assert!(!state.replay_cache.is_downloading());
         assert!(!root.path().join("replay-cache").exists());
     }

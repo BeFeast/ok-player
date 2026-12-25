@@ -603,6 +603,7 @@ pub(crate) fn connect_progress_persistence(
         close_state.borrow_mut().remote.shut_down();
         close_companion_windows(&close_state);
         save_current_progress(&close_state);
+        save_settings_now(&mut close_state.borrow_mut());
         let queue_worker = crate::queue_resume::save_queue_for_next_start(
             &close_state,
             crate::save_video::SHUTDOWN_GRACE,
@@ -824,12 +825,15 @@ mod tests {
 
             // The end of the session does not wait for an answer.
             let player = connected();
+            save_volume_setting(&player.state, 33.0); // and the volume has not rested yet
             TERMINATION_SIGNAL.store(libc::SIGTERM, std::sync::atomic::Ordering::SeqCst);
             player.window.close();
             TERMINATION_SIGNAL.store(0, std::sync::atomic::Ordering::SeqCst);
             assert!(!player.window.is_visible());
             assert!(open_question(QUESTION).is_none());
             assert_eq!(player.on_disk(), SAVED);
+            let path = player.state.borrow().settings.path().to_owned();
+            assert_eq!(settings::SettingsStore::open_at(path).volume(), 33.0);
             crate::tests::settle_main_loop(20);
         });
     }

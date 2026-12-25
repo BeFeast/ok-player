@@ -93,14 +93,7 @@ fn stamp(server: &Server, item: Uuid) -> Result<Value, Failure> {
 impl Viewing {
     /// Whether places are kept and nobody follows the stream of this sample yet.
     pub(in crate::jellyfin) fn may_follow(&self, sample: &Sample) -> bool {
-        self.writable()
-            && !self.cleared.contains(&sample.stream)
-            && self.active.iter().all(|open| open.stream != sample.stream)
-    }
-
-    /// The viewer cleared the places while `stream` was open.
-    pub(in crate::jellyfin) fn was_cleared(&self, stream: &str) -> bool {
-        self.writable() && self.cleared.contains(stream)
+        self.writable() && self.active.iter().all(|open| open.stream != sample.stream)
     }
 
     /// `stream` plays, but the server could not say anything about it.
@@ -135,6 +128,10 @@ impl Viewing {
         original: Original<'_>,
         reply: &mut Value,
     ) -> Result<(), Failure> {
+        // Also in a private session: what is reached in it is not kept after it.
+        if let (Some(account), Some(stream)) = (&self.identity, reply["stream"].as_str()) {
+            crate::jellyfin::films::given_out(stream, account, original.item);
+        }
         if self.private {
             reply["canResume"] = false.into();
             return Ok(());
@@ -331,6 +328,10 @@ impl Viewing {
                 finished: sample.finished,
                 preview: protected.then_some(sample.position),
             };
+            if profile.cleared_since(self.sampled) {
+                // The viewer cleared the history while the server was being asked.
+                return Ok(json!({}));
+            }
             if let Err(error) = profile.record(mark) {
                 return self.missed(playback, &sample, error);
             }
@@ -369,8 +370,19 @@ impl Viewing {
 }
 
 impl Playback {
-    pub(super) fn into_stream(self) -> String {
-        self.stream
+    pub(super) fn stream(&self) -> &str {
+        &self.stream
+    }
+
+    pub(super) fn was_watched(&self) -> bool {
+        self.observed_playing
+    }
+
+    /// The places were cleared. Returns whether this film goes on being followed.
+    pub(super) fn starts_over(&mut self) -> bool {
+        self.main = 0.0;
+        self.guard = PreviewGuard::new(None);
+        !self.observed_playing
     }
 
     fn report(

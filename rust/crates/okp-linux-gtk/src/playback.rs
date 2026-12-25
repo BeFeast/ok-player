@@ -33,7 +33,9 @@ pub(crate) fn with_mpv(
 }
 
 pub(crate) fn toggle_play_pause(state: &Rc<RefCell<PlayerState>>) {
-    with_mpv(state, |mpv| mpv.cycle_pause());
+    if !crate::queue_resume::play_page(state, None) {
+        with_mpv(state, |mpv| mpv.cycle_pause());
+    }
 }
 
 pub(crate) fn has_loaded_media(state: &Rc<RefCell<PlayerState>>) -> bool {
@@ -133,9 +135,34 @@ pub(crate) fn toggle_volume_mute(state: &Rc<RefCell<PlayerState>>) {
 pub(crate) fn save_volume_setting(state: &Rc<RefCell<PlayerState>>, volume: f64) {
     let mut state = state.borrow_mut();
     state.settings.set_volume(volume);
-    if let Err(error) = state.settings.save() {
-        eprintln!("Failed to save settings: {error}");
+    save_settings_soon(&mut state, false);
+}
+
+/// Write the settings once no more steps of a slider or the wheel come: every write waits for
+/// the disk, and this is the thread of the window.
+pub(crate) fn save_settings_soon(state: &mut PlayerState, tell: bool) {
+    let due = Instant::now() + Duration::from_millis(400);
+    let tell = tell || state.settings_due.is_some_and(|(_, tell)| tell);
+    state.settings_due = Some((due, tell));
+}
+
+/// Write what [`save_settings_soon`] left, when it is due at `now`. False when the viewer has
+/// to be told that it failed.
+pub(crate) fn save_due_settings(state: &mut PlayerState, now: Instant) -> bool {
+    match state.settings_due {
+        Some((due, tell)) if due <= now => save_settings_now(state) || !tell,
+        _ => true,
     }
+}
+
+/// Write the settings before the player closes. Returns whether they are saved.
+pub(crate) fn save_settings_now(state: &mut PlayerState) -> bool {
+    state.settings_due = None;
+    state
+        .settings
+        .save()
+        .inspect_err(|error| eprintln!("Failed to save settings: {error}"))
+        .is_ok()
 }
 
 pub(crate) fn adjust_subtitle_delay(state: &Rc<RefCell<PlayerState>>, delta_seconds: f64) {
@@ -889,7 +916,9 @@ pub(crate) fn set_repeat_mode_from_ui(
     repeat_mode: RepeatMode,
 ) {
     let mut state = state.borrow_mut();
-    state.playlist.set_repeat(repeat_mode);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_repeat(repeat_mode);
+    });
     state.settings.set_repeat_mode(repeat_mode.settings_value());
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -905,7 +934,9 @@ pub(crate) fn set_shuffle_from_ui(
     enabled: bool,
 ) {
     let mut state = state.borrow_mut();
-    state.playlist.set_shuffle(enabled);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_shuffle(enabled);
+    });
     state.settings.set_shuffle_enabled(enabled);
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -964,7 +995,9 @@ pub(crate) fn set_playback_speed_from_ui(state: &Rc<RefCell<PlayerState>>, speed
 pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
     let mut state = state.borrow_mut();
     let enabled = !state.playlist.list().auto_advance();
-    state.playlist.set_auto_advance(enabled);
+    crate::queue_resume::change_play_mode(&mut state, |queue| {
+        queue.set_auto_advance(enabled);
+    });
     state.settings.set_auto_advance_enabled(enabled);
     save_settings_or_toast(&mut state, status_toast);
 }
@@ -989,13 +1022,13 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         crate::queue_resume::private_session_switched(state, true);
     }
     state.playlist.private_session_changed(enabled);
-    if !enabled {
-        crate::queue_resume::private_session_switched(state, false);
-    }
     if let Some(parked) = state.lanes.parked_mut() {
         parked.queue.private_session_changed(enabled);
     }
     state.queue_resume.set_private(enabled);
+    if !enabled {
+        crate::queue_resume::private_session_switched(state, false);
+    }
     state.karaoke.set_private(enabled);
     state.url_resolver.set_private(enabled);
     if let Some(posters) = &state.url_posters {
@@ -1003,17 +1036,23 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
 }
 
-pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    let enabled = {
-        let mut state = state.borrow_mut();
-        let enabled = !state.private_session;
-        set_private_session(&mut state, enabled);
-        if state.private_session {
+/// Switch the private session. Returns whether it is on now.
+pub(crate) fn switch_private_session(state: &Rc<RefCell<PlayerState>>) -> bool {
+    let mut state = state.borrow_mut();
+    let enabled = !state.private_session;
+    set_private_session(&mut state, enabled);
+    if enabled {
+        // The place of a video that waited is not History's.
+        if !crate::queue_resume::page_opening(&state) {
             state.pending_resume = None;
-            state.pending_preferences = None;
         }
-        state.private_session
-    };
+        state.pending_preferences = None;
+    }
+    enabled
+}
+
+pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
+    let enabled = switch_private_session(state);
 
     set_replay_cache_private_session(state, enabled);
     if !enabled {
@@ -1031,7 +1070,14 @@ pub(crate) fn toggle_private_session(state: &Rc<RefCell<PlayerState>>, status_to
 }
 
 pub(crate) fn clear_history(state: &Rc<RefCell<PlayerState>>, status_toast: &StatusToast) {
-    match clear_history_state(&mut state.borrow_mut()) {
+    let result = clear_history_state(&mut state.borrow_mut());
+    // What was watched on the YouTube page is part of the history too.
+    let youtube = state.borrow().youtube.upgrade();
+    let youtube_cleared = result.is_err() || youtube.is_none_or(|view| view.clear_watched());
+    match result {
+        Ok(_) if !youtube_cleared => {
+            status_toast.show("History cleared, but not what you watched on YouTube");
+        }
         Ok(removed) => {
             status_toast.show(if removed == 0 {
                 "History was already empty"
@@ -1058,15 +1104,19 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
         thumbnails::clear_local_posters(cache_dir);
     }
     crate::queue_resume::forget_queues(state, |_| true);
+    crate::queue_resume::forget_places(state);
     // The places in Jellyfin films are part of the history (#1584).
-    if let Some(library) = state.library.upgrade() {
-        library.clear_viewing();
-    }
+    let films = crate::queue_resume::open_films(state);
+    let library = state.library.upgrade();
+    let films_cleared = library.is_none_or(|library| library.clear_viewing(&films));
     // The side panel and History/Continue Watching surfaces read directly from
     // this store on their next UI poll. Clearing the pending restore state keeps
     // the currently open file from re-applying data that no longer exists.
     state.pending_resume = None;
     state.pending_preferences = None;
+    if !films_cleared {
+        return Err(std::io::Error::other("a place in a Jellyfin film stays"));
+    }
     Ok(removed)
 }
 

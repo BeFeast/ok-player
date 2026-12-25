@@ -77,6 +77,9 @@ final class ContinueWatchingModel {
 
     private(set) var entries: [HistoryEntry] = []
     private(set) var privateSession = false
+    /// The YouTube video of the last launch, while it waits for Play.
+    var waiting: WaitingVideo?
+    @ObservationIgnored var onPlayWaiting: () -> Void = {}
     /// Why the shelf could not be read; the first-run card shows meanwhile.
     private(set) var problem: String?
     var dragActive = false

@@ -253,9 +253,83 @@ public class SettingsServiceTests : IDisposable
         Assert.Equal((7, 7), (service.SavedRetentionDays, New().SavedRetentionDays));
     }
 
+    [Fact]
+    public void AFileOfANewerPlayer_StaysAsItIs()
+    {
+        const string newer = """{ "version": 99, "appearance": { "theme": "Dark" }, "privacy": { "history_retention_days": 7 } }""";
+        File.WriteAllText(_path, newer);
+        var service = New();
+        Assert.Contains("newer", service.TakeNotice());
+        Assert.Null(service.TakeNotice());
+        service.Current.DefaultVolume = 42;
+        Assert.False(service.Save());
+        Assert.Equal(ShortcutSave.Unread, service.SaveKeybindings("", "fullscreen=G"));
+        Assert.Equal((42, 0), (service.Current.DefaultVolume, service.SavedRetentionDays));
+        Assert.Equal(newer, File.ReadAllText(_path));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(_path)!, Path.GetFileName(_path) + ".unreadable-*"));
+
+        // A file this player knows takes its place: what was changed meanwhile joins it.
+        File.WriteAllText(_path, """{ "version": 2, "appearance": { "theme": "Light" } }""");
+        Assert.True(service.Save());
+        Assert.Equal(("Light", 42), (New().Current.Theme, New().Current.DefaultVolume));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AFileOfANewerPlayer_GivesThatReasonAndOffersNoOtherLook(bool shortcuts)
+    {
+        File.WriteAllText(_path, """{ "version": 99 }""");
+        var service = New();
+        service.TakeNotice(); // said once in the main window, and still true in Settings
+
+        SettingsNotice notice = Assert.IsType<SettingsNotice>(service.UnreadNotice(shortcuts));
+        Assert.Contains("from a newer OK Player", notice.Text);
+        Assert.DoesNotContain("in use", notice.Text);
+        Assert.Equal((false, shortcuts, !shortcuts),
+            (notice.CanTryAgain, notice.Text.Contains("your shortcuts can't be shown"), notice.Text.Contains("are not saved")));
+
+        Assert.False(service.Save()); // a change does not hide it
+        Assert.Equal(notice, service.UnreadNotice(shortcuts));
+
+        File.WriteAllText(_path, """{ "version": 2 }""");
+        Assert.True(service.TryRead());
+        Assert.Null(service.UnreadNotice(shortcuts));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AFileInUse_OffersAnotherLookUntilItIsRead(bool shortcuts)
+    {
+        Assert.True(New().Save());
+        SettingsService service;
+        using (new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            service = New();
+            SettingsNotice notice = Assert.IsType<SettingsNotice>(service.UnreadNotice(shortcuts));
+            Assert.DoesNotContain("newer", notice.Text);
+            Assert.Equal((true, shortcuts), (notice.CanTryAgain, notice.Text.Contains("your shortcuts can't be shown")));
+        }
+        bool? told = null;
+        service.Changed += () => told = service.UnreadNotice(shortcuts) is not null; // the window looks when it is told
+        Assert.True(service.TryRead());
+        Assert.False(told);
+        Assert.Null(service.UnreadNotice(shortcuts));
+    }
+
+    [Fact]
+    public void AFileThatIsReadOrDamagedOrMissing_NeedsNoNoticeInSettings()
+    {
+        Assert.Null(New().UnreadNotice(false));
+        File.WriteAllText(_path, "{ this is not valid json ");
+        Assert.Null(New().UnreadNotice(false)); // it is copied and replaced, so changes are saved
+        Assert.Null(new SettingsService(null).UnreadNotice(false));
+    }
+
     [Theory]
     [InlineData("{ this is not valid json ")]
-    [InlineData("""{ "version": 99, "appearance": { "theme": "Dark" } }""")] // a later version of the player
+    [InlineData("""{ "version": 0, "appearance": { "theme": "Dark" } }""")]
     public void ADamagedFile_IsCopiedBeforeItIsReplaced(string damaged)
     {
         File.WriteAllText(_path, damaged);

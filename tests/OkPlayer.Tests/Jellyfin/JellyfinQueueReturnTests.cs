@@ -35,7 +35,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _player = new Player();
         _titles = new JellyfinQueue(() => _app.Service, () => _canPlay);
         _return = new JellyfinQueueReturn(() => _app.Service, Resume, _titles, () => _canPlay, () => _app.Private, _player);
-        _player.Return = _return;
+        (_player.Return, _player.Resume) = (_return, Resume);
         (_film, _later) = (_core.Row(Mine, 1), _core.Row(Mine, 2));
         Server["visibility"] = request => request.GetProperty("private_session").GetBoolean()
             ? """{"libraries":[]}"""
@@ -86,9 +86,10 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal((Left, true), (_player.Loads.Single().Start, _player.Loads.Single().Paused));
     }
 
-    private (string[] Items, string Current, double Position)? Quit(ParkedLane? parked = null, bool isPrivate = false)
+    private (string[] Items, string Current, double Position)? Quit(
+        ParkedLane? parked = null, bool isPrivate = false, double? startsAt = null, double? keptPlace = null)
     {
-        var front = _return.Close(parked, MediaLane.Video, autoAdvance: true)
+        var front = _return.Close(parked, MediaLane.Video, autoAdvance: true, startsAt: startsAt, kept: keptPlace)
             ?? new FrontQueue(_player.Queue, _player.Active ? _player.Shown : null, _player.Place, AutoAdvance: true);
         Resume.Quit(front, isPrivate, resume: true, TimeSpan.FromSeconds(1));
         return _core.Kept;
@@ -600,7 +601,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
-    public Task A_film_that_only_waited_in_a_private_session_is_kept_unless_the_viewer_touched_its_queue(
+    public Task A_film_that_only_waited_in_a_private_session_is_kept_without_what_was_added_in_it(
         bool changed, bool cleared) => Ui.RunAsync(async () =>
     {
         Start();
@@ -611,7 +612,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         if (cleared)
             Resume.HistoryCleared();
         _return.PrivateChanged(false);
-        Assert.Equal(changed || cleared, Quit() is null);
+        Assert.Equal([File, _film, _later], _player.Queue!.Items);
+        Assert.Equal(cleared, Quit() is null);
     });
 
     [Fact]
@@ -654,6 +656,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         _app.Private = true;
         _return.PrivateChanged(true);
+        Assert.False(_player.Active); // whatever the server is doing
+        _player.Place = 900;
         await _app.Service.PrivateChangedAsync();
         await SettledAsync();
         Assert.Equal((_film, 500.0, JellyfinQueueReturn.PrivateSession),
@@ -668,7 +672,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         var load = _player.Loads[^1];
         Assert.NotEqual(before, load.Stream);
         Assert.Equal((500.0, true), (load.Start, load.Paused));
-        Assert.True(Resume.Withheld); // this one was seen in the private session
+        Assert.False(Resume.Withheld); // nothing of it was seen in the private session
     });
 
     [Fact]
@@ -730,6 +734,93 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _return.Plays(7199.5, 7200); // to its end
         _player.Active = false;
         Assert.Null(_return.Front);
+    });
+
+    // ---- History is cleared ----
+
+    [Fact]
+    public Task Up_Next_forgets_the_places_and_what_is_loaded_stays_where_it_is() => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string film = _player.Shown!, next = _player.Queue!.Items[2];
+        _return.Plays(500, 7200);
+        _player.Choice++;
+        _return.Open(next);
+        _return.Plays(300, 7200);
+        Assert.Equal([next], _return.HistoryCleared(null));
+
+        _player.Active = false; // it breaks off
+        Assert.Equal(300, _return.Front!.Position);
+        _player.Choice++;
+        _return.Open(film);
+        Assert.Equal((film, 0.0), (_player.Loads[^1].Stream, _player.Loads[^1].Start));
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // it was under a song when the history was cleared
+    public Task A_film_that_was_loaded_at_the_clearing_starts_over_from_Up_Next(bool parks) => Ui.RunAsync(async () =>
+    {
+        await StartedAsync();
+        string film = _player.Shown!, next = _player.Queue!.Items[2];
+        _return.Plays(500, 7200);
+        if (parks)
+        {
+            var parked = new ParkedLane(MediaLane.Video, film, _player.Queue) { Position = 500 };
+            _player.ParkedQueue = _player.Queue;
+            _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+            Assert.Equal([film], _return.HistoryCleared(parked));
+            _player.Opens(film, parked.Queue!); // the way back
+            _player.ParkedQueue = null;
+            _return.InFront(parked);
+        }
+        else
+        {
+            Assert.Equal([film], _return.HistoryCleared(null));
+        }
+        _return.Plays(510, 7200);
+        _player.Active = false; // it breaks off, and Retry goes on
+        _player.Choice++;
+        _return.Open(film);
+        Assert.Equal((film, 510.0, true), _player.Loads[^1]);
+
+        _player.Choice++;
+        _return.Open(next);
+        _player.Choice++;
+        _return.Open(film);
+        Assert.Equal((film, 0.0, false), _player.Loads[^1]);
+        _return.Plays(40, 7200); // from here on it is a film like any other
+        _return.Open(next);
+        _return.Open(film);
+        Assert.Equal(40, _player.Loads[^1].Start);
+    });
+
+    [Fact]
+    public Task A_title_that_waits_starts_over_after_the_history_was_cleared() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        Resume.HistoryCleared();
+        Assert.Empty(_return.HistoryCleared(null)); // nothing of it was seen
+        Assert.Equal((_film, 0.0), (_return.Front!.Row, _return.Front.Position));
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.Equal((0.0, true), (_player.Loads.Single().Start, _player.Loads.Single().Paused));
+    });
+
+    [Fact]
+    public Task A_parked_title_starts_over_only_when_it_waited() => Ui.RunAsync(async () =>
+    {
+        Start();
+        await SettledAsync();
+        var parked = Park();
+        Assert.Empty(_return.HistoryCleared(parked));
+        Assert.Equal(0, _return.PlaceOf(parked));
+
+        const string film = "okpjellyfin://seen/Jellyfin.mkv";
+        var seen = new ParkedLane(MediaLane.Video, film, null) { Position = 500 };
+        Assert.Equal([film], _return.HistoryCleared(seen));
+        Assert.Equal(500, _return.PlaceOf(seen));
     });
 
     // ---- its card in "Continue on Jellyfin" ----
@@ -876,6 +967,31 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Empty(_player.Loads);
         Assert.Equal(chosen ? [] : new[] { last }, _player.WentOn); // the viewer is told instead
         Assert.Equal(last, _player.Queue.AutoAdvanceOver(_return.CannotOpen));
+    });
+
+    [Fact]
+    public Task A_server_that_was_away_at_the_start_is_asked_again_when_the_file_ends() => Ui.RunAsync(async () =>
+    {
+        const string last = "/films/last.mkv";
+        SaveSignIn();
+        Server["restore"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        var queue = _core.Take([File, _film, _later, last], 0, 0);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, File, true);
+        _return.CameBack(queue);
+        await SettledAsync();
+        Assert.Equal(_film, _player.Queue!.AutoAdvanceOver(_return.CannotOpen));
+
+        _player.Choice++;
+        _return.Open(_film, keepPage: true, automatic: true); // it is still away
+        await SettledAsync();
+        Assert.Equal([last], _player.WentOn);
+
+        Server["restore"] = _ => """{"user":"Ada"}""";
+        Assert.Equal(_film, _player.Queue.AutoAdvanceOver(_return.CannotOpen));
+        _player.Choice++;
+        _return.Open(_film, keepPage: true, automatic: true);
+        await SettledAsync();
+        Assert.Single(_player.Loads);
     });
 
     [Fact]
@@ -1084,11 +1200,498 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         await _app.Service.RefreshAsync();
     });
 
+    // ---- a YouTube video in front (#1313) ----
+
+    private const string Page = "https://www.youtube.com/watch?v=SameVideo01";
+
+    /// <summary>The next start after the player was closed in a video, with a file after it.</summary>
+    private void StartInAVideo()
+    {
+        var queue = _core.Take([Page, File], 0, Left);
+        Assert.True(queue is { Waits: true, WaitsForPlay: true });
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, Page, false);
+        _return.CameBack(queue);
+    }
+
+    [Fact]
+    public Task A_video_waits_for_Play_and_a_failure_keeps_its_queue_and_place() => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        StartInAVideo();
+        await SettledAsync();
+        Assert.Empty(_player.Loads);
+        Assert.Empty(Server.Actions); // no account is needed for it
+        Assert.Equal(new WaitingTitle(Page, Left, "", IsPage: true), _return.Front);
+
+        _player.Choice++;
+        _return.Open(Page); // Play
+        Assert.Equal((Page, Left, false), _player.Loads.Single());
+        Assert.True(_core.OnDisk); // it may still fail
+        _player.Active = false;
+        _return.PageFailed(Page, "This video is private.");
+        Assert.Equal(new WaitingTitle(Page, Left, "This video is private.", IsPage: true), _return.Front);
+        Assert.Equal((Page, Left), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+
+        Assert.True(_return.PlaysPage(Page)); // its card on Home
+        Assert.False(_return.PlaysPage("https://www.youtube.com/watch?v=OtherVid_-2"));
+        _return.Plays(Left, 600);
+        Assert.False(_return.IsPage(Page));
+        Assert.False(_core.OnDisk);
+        Assert.Equal([Page, File], _player.Queue!.Items);
+    });
+
+    [Theory]
+    [InlineData(240, true, 240)]
+    [InlineData(600, true, 0)]     // at its end
+    [InlineData(240, false, Left)] // another video played in its place
+    public void A_video_that_played_on_and_broke_off_returns_where_it_was(double last, bool keepsPlace, double kept)
+    {
+        StartInAVideo();
+        _player.Choice++;
+        _return.Open(Page);
+        _return.Plays(Left, 600, keepsPlace);
+        _return.Plays(last, 600, keepsPlace);
+        _player.Active = false; // the engine gave up
+        Assert.Null(_return.Front); // it does not wait for Jellyfin
+        Assert.Equal((Page, kept), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+    }
+
+    /// <summary>The viewer opens a video, which did not come back from the last start.</summary>
+    private void OpenAVideo(params string[] queue) => _player.Opens(Page, new Playlist(queue, Page, sort: false));
+
+    [Theory]
+    [InlineData(90.0, 90)]
+    [InlineData(null, 0)] // it has no place anywhere
+    public void A_later_video_that_does_not_open_keeps_its_queue_and_place(double? startsAt, double kept)
+    {
+        OpenAVideo(File, Page, Song);
+        _player.Active = false; // YouTube refused it
+        var left = Quit(startsAt: startsAt)!.Value;
+        Assert.Equal([File, Page, Song], left.Items);
+        Assert.Equal((Page, kept), (left.Current, left.Position));
+
+        OpenAVideo(Page); // alone
+        _player.Active = false;
+        Assert.Equal((Page, kept), (Quit(startsAt: startsAt)!.Value.Current, _core.Kept!.Value.Position));
+    }
+
+    [Fact]
+    public void A_later_video_that_breaks_off_returns_where_it_was()
+    {
+        OpenAVideo(File, Page);
+        _return.Plays(240, 600);
+        _player.Active = false;
+        Assert.Equal((Page, 240.0), (Quit(startsAt: 0)!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal(300, Quit(startsAt: 300, keptPlace: 300)!.Value.Position); // History holds on to a further one
+
+        OpenAVideo(File, Page); // from its beginning, and it does not open
+        _player.Active = false;
+        Assert.Equal(0, Quit(startsAt: 0)!.Value.Position);
+    }
+
+    [Fact]
+    public void A_file_that_fails_and_a_video_nobody_may_know_of_do_not_come_back()
+    {
+        _player.Opens(File, new Playlist([File, Page], File, sort: false));
+        _player.Active = false;
+        Assert.Null(Quit(startsAt: 90));
+
+        OpenAVideo(File, Page);
+        _player.Active = false;
+        Assert.Null(Quit(isPrivate: true, startsAt: 90));
+        _return.HistoryRemoved([Page], null);
+        Assert.Null(Quit(startsAt: 90));
+        Resume.QueueOpened(privateSession: false); // another queue, and History is cleared
+        Assert.NotNull(Quit(startsAt: 90));
+        Resume.HistoryCleared();
+        _return.HistoryCleared(null);
+        Assert.Null(Quit(startsAt: 90));
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 600)]
+    public void A_video_that_ended_under_an_album_of_the_server_returns_at_its_beginning(bool ended, double kept)
+    {
+        var parked = new ParkedLane(MediaLane.Video, Page, new Playlist([Page, File], Page, sort: false)) { Position = 600, Ended = ended };
+        const string album = "okpjellyfin://song/Music.audio";
+        _player.Opens(album, new Playlist([album], album, sort: false), parks: true);
+        Assert.Equal((Page, kept), (Quit(parked)!.Value.Current, _core.Kept!.Value.Position));
+    }
+
+    [Fact]
+    public void A_video_that_waits_goes_when_something_else_opens()
+    {
+        StartInAVideo();
+        _player.Opens(File, _player.Queue!);
+        Assert.False(_core.OnDisk);
+        Assert.False(_return.IsPage(Page));
+
+        // Opened again like any other video, and it fails.
+        (_player.Shown, _player.Active) = (Page, false);
+        Assert.Null(_return.Front);
+    }
+
+    [Fact]
+    public Task A_video_under_a_song_and_after_a_cleared_history_does_what_a_film_does() => Ui.RunAsync(async () =>
+    {
+        StartInAVideo();
+        var parked = new ParkedLane(MediaLane.Video, Page, _player.Queue) { Position = Left, NotOpened = true };
+        _player.ParkedQueue = _player.Queue;
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        _player.Opens("/music/next.flac", new Playlist(["/music/next.flac"], "/music/next.flac", sort: false)); // the album goes on
+        Assert.True(_core.OnDisk);
+        Assert.True(_return.IsPage(parked.Source));
+        Assert.Equal((Page, Left), (Quit(parked)!.Value.Current, _core.Kept!.Value.Position));
+
+        (_player.Queue, _player.ParkedQueue, _player.Shown, _player.Active) = (parked.Queue, null, Page, false);
+        _return.Returned(Page, Left);
+        await SettledAsync();
+        Assert.Equal(Left, _return.Front!.Position);
+        Resume.HistoryCleared();
+        Assert.Empty(_return.HistoryCleared(null));
+        Assert.Equal(0, _return.Front.Position);
+        Assert.False(_core.OnDisk);
+    });
+
+    /// <summary>A song plays over the video that waits.</summary>
+    private void PlayASong()
+    {
+        var parked = _player.Waiting(_return.Front!);
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        (_player.Parked, _player.ParkedQueue) = (parked, parked.Queue);
+    }
+
+    private void Private(bool on)
+    {
+        _app.Private = on;
+        _return.PrivateChanged(on);
+    }
+
+    private void OpenInPrivate()
+    {
+        _player.Opens("/films/private.mkv", new Playlist(["/films/private.mkv"], "/films/private.mkv", sort: false));
+        Resume.QueueOpened(privateSession: true);
+        _return.Plays(5, 600);
+    }
+
+    private void AssertTheVideoWaits(double position = Left)
+    {
+        Assert.Equal(new WaitingTitle(Page, position, "", IsPage: true), _return.Front);
+        Assert.Equal([Page, File], _player.Queue!.Items);
+        Assert.Equal((Page, position), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void What_a_private_session_adds_to_the_waiting_queue_goes_and_the_queue_stays(bool underASong)
+    {
+        StartInAVideo();
+        if (underASong)
+            PlayASong();
+        Private(true);
+        var queue = underASong ? _player.Parked!.Queue! : _player.Queue!;
+        queue.QueueInsert(Page, ["/films/private.mkv"], QueueInsertMode.PlayNext);
+        Private(false);
+        if (underASong)
+        {
+            Assert.Equal([Page, File], _player.Parked!.Queue!.Items);
+            Assert.Equal((Page, Left), (Quit(_player.Parked)!.Value.Current, _core.Kept!.Value.Position));
+            Assert.Equal([Page, File], _core.Kept!.Value.Items);
+            return;
+        }
+        AssertTheVideoWaits();
+
+        _return.Open(Page); // Play, and it plays
+        _return.Plays(Left, 600);
+        Assert.False(_core.OnDisk);
+        _player.Place = 90;
+        Assert.Equal((Page, 90.0), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // still open when the player closes
+    public void What_a_private_session_opened_costs_no_queue_when_it_is_closed_after_it(bool closed)
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        Assert.Equal("/films/private.mkv", _player.Shown); // it plays on
+        if (closed)
+        {
+            _player.Closes();
+            Assert.True(_core.OnDisk);
+            AssertTheVideoWaits();
+            return;
+        }
+        Assert.Equal((Page, Left), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    [Fact]
+    public void The_video_that_played_in_a_private_session_waits_again_where_it_was()
+    {
+        StartInAVideo();
+        Private(true);
+        _return.Open(Page);
+        _return.Plays(Left, 600);
+        _return.Plays(300, 600);
+        Private(false);
+        _player.Closes();
+        AssertTheVideoWaits();
+    }
+
+    [Fact]
+    public void A_place_chosen_in_a_private_session_goes_with_it()
+    {
+        StartInAVideo();
+        Private(true);
+        Assert.True(_return.PlaysPage(Page, fromStart: true));
+        _player.Active = false;
+        _return.PageFailed(Page, "This video is private.");
+        Assert.Equal(0, _return.Front!.Position);
+        Private(false);
+        AssertTheVideoWaits();
+
+        // Looked up over a private session, it goes on, and its queue is one like any other.
+        _return.Open(Page);
+        Private(true);
+        Private(false);
+        Assert.True(_player.Active);
+        Assert.False(Resume.Withheld);
+        _return.Plays(Left, 600);
+        Assert.False(_core.OnDisk);
+    }
+
+    [Fact]
+    public void Something_opened_after_the_private_session_replaces_what_was_put_away()
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        _player.Opens(File, new Playlist([File], File, sort: false));
+        Assert.True(_core.OnDisk);
+        _return.QueueOpened(MediaLane.Video);
+        Assert.False(_core.OnDisk);
+        _player.Closes();
+        Assert.Null(_return.Front);
+    }
+
+    [Fact]
+    public void What_was_chosen_in_a_private_session_and_opens_after_it_costs_no_queue()
+    {
+        StartInAVideo();
+        Private(true);
+        int switches = Resume.PrivateSwitches; // a folder, which has to be read first
+        Private(false);
+        _return.OpensAcross(switches);
+        _player.Opens("/films/private.mkv", new Playlist(["/films/private.mkv"], "/films/private.mkv", sort: false));
+        Resume.QueueOpened(privateSession: false);
+        Resume.OpenedSince(switches);
+        Assert.True(_core.OnDisk);
+        Assert.True(Resume.Withheld);
+        _player.Closes();
+        AssertTheVideoWaits();
+    }
+
+    [Fact]
+    public void A_song_chosen_in_a_private_session_that_opens_after_it_leaves_no_old_copy_of_the_queue()
+    {
+        StartInAVideo();
+        Private(true);
+        int switches = Resume.PrivateSwitches;
+        Private(false);
+        _return.OpensAcross(switches);
+        PlayASong();
+        Resume.QueueOpened(privateSession: false);
+        Resume.OpenedSince(switches);
+        _return.Settle();
+        Assert.True(Resume.Withheld); // the song
+        Assert.Null(Resume.PutAway);
+        Assert.True(_core.OnDisk);
+
+        // Back to the video, which plays now.
+        var parked = _player.Parked!;
+        (_player.Queue, _player.Shown, _player.Active) = (parked.Queue, Page, false);
+        (_player.Parked, _player.ParkedQueue) = (null, null);
+        Resume.QueueReturned(parked.Withheld);
+        _return.Returned(Page, Left);
+        _return.Open(Page);
+        _return.Plays(Left, 600);
+        Assert.False(_core.OnDisk);
+        _player.Place = 300;
+        Assert.Equal(300, Quit()!.Value.Position);
+    }
+
+    [Theory]
+    [InlineData(420, true, 420)]
+    [InlineData(420, false, 420)]
+    [InlineData(599.5, true, 0)] // to its end
+    [InlineData(599.5, false, 0)]
+    public void A_video_started_in_a_private_session_and_watched_on_after_it_waits_where_it_was_left(
+        double left, bool closed, double kept)
+    {
+        StartInAVideo();
+        Private(true);
+        _return.Open(Page);
+        _return.Plays(Left, 600);
+        _return.Plays(300, 600);
+        Private(false);
+        _return.Plays(301, 600);
+        _return.Plays(left, 600);
+        if (closed)
+        {
+            _player.Closes();
+            AssertTheVideoWaits(kept);
+            return;
+        }
+        Assert.Equal((Page, kept), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    [Theory]
+    [InlineData(false, Left)]
+    [InlineData(true, 0)]
+    public void The_card_of_the_video_brings_its_queue_while_something_private_is_still_open(bool fromStart, double place)
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Assert.False(_return.PlaysPage(Page)); // in the session it is a video like any other
+        Private(false);
+        Assert.False(_return.PlaysPage("https://www.youtube.com/watch?v=OtherVid_-2"));
+        Assert.Empty(_player.Loads);
+
+        Assert.True(_return.PlaysPage(Page, fromStart));
+        Assert.Equal((Page, place, false), _player.Loads.Single());
+        Assert.Equal([Page, File], _player.Queue!.Items);
+        Assert.True(_core.OnDisk); // it may still fail
+        Assert.False(Resume.Withheld);
+        _return.Plays(Left, 600);
+        Assert.False(_core.OnDisk);
+        _player.Place = 90;
+        Assert.Equal((Page, 90.0), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    [Fact]
+    public void A_quit_in_a_private_session_keeps_what_was_queued_before_it()
+    {
+        StartInAVideo();
+        _player.Queue!.QueueInsert(Page, ["/films/public.mkv"], QueueInsertMode.Append);
+        Private(true);
+        OpenInPrivate();
+        Assert.Equal((Page, Left), (Quit(isPrivate: true)!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File, "/films/public.mkv"], _core.Kept!.Value.Items);
+    }
+
+    [Fact]
+    public void A_song_after_a_private_session_plays_over_the_queue_that_was_put_away()
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+        _return.QueueOpened(MediaLane.Music);
+        Assert.True(_core.OnDisk);
+        Assert.False(Resume.Withheld); // the song
+        Assert.Equal([Page, File], _player.Parked!.Queue!.Items);
+        Assert.True(_return.IsPage(_player.Parked.Source));
+        Assert.Equal((Page, Left), (Quit(_player.Parked)!.Value.Current, _core.Kept!.Value.Position));
+    }
+
+    [Fact]
+    public void A_refusal_of_the_private_session_is_not_told_after_it()
+    {
+        StartInAVideo();
+        Private(true);
+        _return.Open(Page);
+        _player.Active = false;
+        _return.PageFailed(Page, "Turn Private session off and try again.");
+        Private(false);
+        AssertTheVideoWaits();
+    }
+
+    [Fact]
+    public void A_file_that_is_gone_does_not_come_back_with_the_queue()
+    {
+        StartInAVideo();
+        Private(true);
+        _player.Queue!.RemoveMedia(File);
+        _return.RemoveMedia(File);
+        Private(false);
+        Assert.Equal([Page], _player.Queue!.Items);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void What_left_History_while_it_was_put_away_waits_at_its_beginning_and_is_not_kept(bool cleared)
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        _return.HistoryRemoved(["/films/other.mkv"], null);
+        Assert.True(_core.OnDisk);
+        if (cleared)
+        {
+            Resume.HistoryCleared();
+            _return.HistoryCleared(null);
+        }
+        else
+        {
+            _return.HistoryRemoved([Page], null);
+        }
+        Assert.False(_core.OnDisk);
+        _player.Closes();
+        Assert.Equal((Page, 0.0), (_return.Front!.Row, _return.Front.Position));
+        Assert.Null(Quit());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_waiting_video_that_leaves_History_starts_at_its_beginning(bool cleared)
+    {
+        void Forget(ParkedLane? parked)
+        {
+            if (cleared)
+                _return.HistoryCleared(parked);
+            else
+                _return.HistoryRemoved([Page], parked);
+        }
+        StartInAVideo();
+        Forget(null);
+        Assert.Equal(0, _return.Front!.Position);
+
+        StartInAVideo();
+        PlayASong();
+        Forget(_player.Parked);
+        Assert.Equal(0, _return.PlaceOf(_player.Parked!));
+
+        StartInAVideo();
+        (_player.Parked, _player.ParkedQueue) = (null, null);
+        _return.Open(Page); // it is looked up
+        Forget(null);
+        _player.Active = false;
+        _return.PageFailed(Page, "No network.");
+        Assert.Equal(0, _return.Front!.Position);
+    }
+
     /// <summary>The player as its view tells and serves it.</summary>
     private sealed class Player : IQueueReturnPlayer
     {
         public Playlist? Queue { get; set; }
         public Playlist? ParkedQueue { get; set; }
+        public ParkedLane? Parked { get; set; }
         public string? Shown { get; set; }
         public bool Active { get; set; }
         public double? Place { get; set; }
@@ -1097,6 +1700,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         public List<string> Said { get; } = [];
         public bool KeptPage { get; private set; } // of the last load
         public JellyfinQueueReturn? Return { get; set; }
+        public QueueResume? Resume { get; set; }
 
         /// <summary>The viewer opens something.</summary>
         /// <param name="parks">It is a song, and the film is parked.</param>
@@ -1116,6 +1720,35 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             (Place, KeptPage) = (playback.Start, keepPage);
             Loads.Add((playback.Stream, playback.Start, paused));
             return true;
+        }
+
+        public void PlayPage(string page, double position)
+        {
+            Opens(page, Queue!);
+            Place = null; // it is looked up first
+            Loads.Add((page, position, false));
+        }
+
+        public ParkedLane Waiting(WaitingTitle title) => new(MediaLane.Video, title.Row, Queue)
+        {
+            Position = title.Position, NotOpened = true, Withheld = Resume!.Withheld,
+        };
+
+        public void PutBack(ParkedLane queue, bool parked)
+        {
+            if (parked)
+                (Parked, ParkedQueue) = (queue, queue.Queue);
+            else
+                (Queue, Shown, Active, Place) = (queue.Queue, queue.Source, false, null);
+        }
+
+        /// <summary>The viewer closes what is open.</summary>
+        public void Closes()
+        {
+            Return!.Leave(parks: false);
+            Choice++;
+            (Queue, Shown, Active, Place) = (null, null, false, null);
+            Return.Settle();
         }
 
         public void ShowWaiting(string row) => (Shown, Active, Place) = (row, false, null);

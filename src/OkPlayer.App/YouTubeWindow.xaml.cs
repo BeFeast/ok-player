@@ -12,6 +12,8 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
+using OkPlayer.App.Controls;
+using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core;
 using OkPlayer.Core.Ffi;
@@ -22,7 +24,7 @@ using Windows.System;
 namespace OkPlayer.App;
 
 /// <summary>Search YouTube, look through channels and the viewer's own lists, and pick something to play. It shows
-/// what <see cref="YouTubeBrowser"/> says and needs no account.</summary>
+/// what <see cref="YouTubeBrowser"/> says. Only the subscriptions need an account.</summary>
 public sealed partial class YouTubeWindow : Window
 {
     private static readonly (YouTubeStatusFilter Value, string Label)[] Statuses =
@@ -60,6 +62,9 @@ public sealed partial class YouTubeWindow : Window
     /// <summary>The viewer picked a video.</summary>
     public event Action<YouTubeCard>? PlayRequested;
 
+    /// <summary>The viewer wants a video at the end of Up Next. <see cref="Notify"/> tells what came of it.</summary>
+    public event Action<YouTubeCard>? QueueRequested;
+
     /// <summary>The viewer entered the address of a playlist. It opens in the player.</summary>
     public event Action<string>? PlaylistRequested;
 
@@ -69,7 +74,8 @@ public sealed partial class YouTubeWindow : Window
     /// <param name="directory">Where the viewer's lists are kept.</param>
     public YouTubeWindow(string directory, bool isPrivate)
     {
-        _browser = new YouTubeBrowser(privateSession => new YouTubePage(directory, privateSession), isPrivate);
+        _browser = new YouTubeBrowser(privateSession => new YouTubePage(directory, privateSession), isPrivate,
+            account: YouTubeSignIn.Account);
         InitializeComponent();
         Title = "YouTube";
         ExtendsContentIntoTitleBar = true;
@@ -85,6 +91,7 @@ public sealed partial class YouTubeWindow : Window
         _showingFilters = false;
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;
+        YouTubeSignIn.Account.Replaced += OnAccountReplaced;
         _browser.Changed += Sync;
         _browser.Notified += ShowToast;
         _pictures.Loaded += OnPictureLoaded;
@@ -95,6 +102,7 @@ public sealed partial class YouTubeWindow : Window
         {
             _closed = true;
             App.Settings.Changed -= ApplyTheme;
+            YouTubeSignIn.Account.Replaced -= OnAccountReplaced;
             _toastTimer.Stop();
             _browser.Dispose();
             _pictures.Dispose();
@@ -109,6 +117,18 @@ public sealed partial class YouTubeWindow : Window
         _pictures.Clear();
         _ = _browser.SetPrivateAsync(isPrivate);
     }
+
+    // Raised on the thread that signed in or out.
+    private void OnAccountReplaced() => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (_closed)
+            return;
+        _pictures.Clear();
+        _ = _browser.AccountReplacedAsync();
+    });
+
+    /// <summary>What came of something the viewer asked for here.</summary>
+    public void Notify(string message) => ShowToast(message);
 
     private static string[] Labels<T>((T Value, string Label)[] choices) => [.. choices.Select(choice => choice.Label)];
 
@@ -152,18 +172,33 @@ public sealed partial class YouTubeWindow : Window
         PlaceholderHint.Text = placeholder?.Hint ?? "";
         PlaceholderHint.Visibility = Show(PlaceholderHint.Text.Length > 0);
         // The filters can hide a whole page of a list that goes on.
-        PlaceholderButton.Content = _browser.Error is not null ? "Try again" : "Load More";
-        PlaceholderButton.Visibility = Show(placeholder is not null && !waiting && (_browser.Error is not null || _browser.CanLoadMore));
+        string? connect = _browser.ConnectLabel;
+        PlaceholderButton.Content = connect ?? (_browser.Error is not null ? "Try again" : "Load More");
+        PlaceholderButton.Visibility = Show(placeholder is not null && !waiting
+            && (connect is not null || _browser.Error is not null || _browser.CanLoadMore));
         BusyRing.IsActive = _browser.Busy && placeholder is null;
 
         // With videos on screen the reason goes above them.
         string? notice = _browser.CoreProblem ?? (placeholder is null ? _browser.Error : null);
         Notice.Message = notice ?? "";
         Notice.IsOpen = notice is not null;
+        NoticeRetryButton.Content = connect ?? "Try again";
         NoticeRetryButton.Visibility = Show(_browser.CoreProblem is null);
         MoreButton.Content = _browser.CanShowMore ? "Show More" : "Load More";
         MoreButton.IsEnabled = _browser.CanShowMore || !_browser.Busy;
         MoreButton.Visibility = Show(placeholder is null && (_browser.CanShowMore || _browser.CanLoadMore));
+    }
+
+    private readonly Windows.UI.ViewManagement.UISettings _ui = new();
+
+    private void OnHeaderSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        bool own = YouTubeText.TitleNeedsARow(Header.ActualWidth, HeaderControls.ActualWidth, _ui.TextScaleFactor);
+        Grid.SetRow(HeaderControls, own ? 1 : 0);
+        Grid.SetColumn(HeaderControls, own ? 0 : 1);
+        Grid.SetColumnSpan(HeaderControls, own ? 2 : 1);
+        Grid.SetColumnSpan(PageTitle, own ? 2 : 1);
+        Header.RowSpacing = own ? 8 : 0;
     }
 
     private void SyncFilters()
@@ -215,8 +250,8 @@ public sealed partial class YouTubeWindow : Window
 
     private void SyncVideos(bool moved)
     {
-        if (moved)
-            _videos.Clear(); // another list starts from its top
+        if (moved || _browser.Page is null)
+            _videos.Clear(); // another list starts from its top, and one of a former account goes at once
         if (_browser.Page is not { } page)
             return;
         bool writable = page.Writable;
@@ -333,12 +368,27 @@ public sealed partial class YouTubeWindow : Window
 
     private async void OnRefresh(object sender, RoutedEventArgs e) => await _browser.ReloadAsync();
 
-    private async void OnRetry(object sender, RoutedEventArgs e) => await _browser.RetryAsync();
+    private async void OnRetry(object sender, RoutedEventArgs e)
+    {
+        if (!Connect())
+            await _browser.RetryAsync();
+    }
+
+    /// <summary>Open the sign-in window when that is what the button offers. The account says when it is done.</summary>
+    private bool Connect()
+    {
+        if (_browser.ConnectLabel is null)
+            return false;
+        YouTubeSignIn.Show();
+        return true;
+    }
 
     private async void OnMore(object sender, RoutedEventArgs e) => await _browser.ShowMoreAsync();
 
     private async void OnPlaceholderClick(object sender, RoutedEventArgs e)
     {
+        if (Connect())
+            return;
         if (_browser.Error is not null)
             await _browser.RetryAsync();
         else
@@ -421,7 +471,7 @@ public sealed partial class YouTubeWindow : Window
     private void OnVideoMenuClick(object sender, RoutedEventArgs e)
     {
         if (CardOf(sender) is { } card)
-            VideoMenu(card).ShowAt((FrameworkElement)sender);
+            ShowVideoMenu(card, (FrameworkElement)sender, null);
     }
 
     /// <summary>A right click, or the menu key on a row: everything the buttons of the row do is here too.</summary>
@@ -430,43 +480,44 @@ public sealed partial class YouTubeWindow : Window
         if (e.OriginalSource is not FrameworkElement target || CardOf(target) is not { } card)
             return;
         e.Handled = true;
-        var menu = VideoMenu(card);
-        if (e.TryGetPosition(target, out var point))
-            menu.ShowAt(target, point);
-        else
-            menu.ShowAt(target);
+        ShowVideoMenu(card, target, e.TryGetPosition(target, out var point) ? point : null);
     }
 
-    private MenuFlyout VideoMenu(YouTubeCard card)
+    private readonly ReusedMenu _videoMenu = new();
+    private readonly MenuFlyoutSubItem _groups = new() { Text = "Channel Groups" }; // it opens a menu too, so it stays as well
+
+    private void ShowVideoMenu(YouTubeCard card, FrameworkElement target, Windows.Foundation.Point? at)
     {
         bool writable = _browser.Writable;
-        var menu = new MenuFlyout();
-        menu.Items.Add(Item("Play", () => PlayRequested?.Invoke(card)));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(Toggle("Watch Later", card.Later, () => _browser.MarkAsync(card, YouTubeMark.Later)));
-        menu.Items.Add(Toggle("Viewed", card.Viewed, () => _browser.MarkAsync(card, YouTubeMark.Viewed)));
-        menu.Items.Add(Toggle("Favorite", card.Starred, () => _browser.MarkAsync(card, YouTubeMark.Star)));
-        menu.Items.Add(Toggle("More Like This", card.Taste > 0, () => _browser.MarkAsync(card, YouTubeMark.More)));
-        menu.Items.Add(Toggle("Less Like This", card.Taste < 0, () => _browser.MarkAsync(card, YouTubeMark.Less)));
-        menu.Items.Add(new MenuFlyoutSeparator());
+        var items = new List<MenuFlyoutItemBase>();
+        items.Add(Item("Play", () => PlayRequested?.Invoke(card)));
+        items.Add(Item("Add to Up Next", () => QueueRequested?.Invoke(card)));
+        items.Add(new MenuFlyoutSeparator());
+        items.Add(Toggle("Watch Later", card.Later, () => _browser.MarkAsync(card, YouTubeMark.Later)));
+        items.Add(Toggle("Viewed", card.Viewed, () => _browser.MarkAsync(card, YouTubeMark.Viewed)));
+        items.Add(Toggle("Favorite", card.Starred, () => _browser.MarkAsync(card, YouTubeMark.Star)));
+        items.Add(Toggle("More Like This", card.Taste > 0, () => _browser.MarkAsync(card, YouTubeMark.More)));
+        items.Add(Toggle("Less Like This", card.Taste < 0, () => _browser.MarkAsync(card, YouTubeMark.Less)));
+        items.Add(new MenuFlyoutSeparator());
         if (card.ChannelId is { } channel)
         {
-            menu.Items.Add(Item("Open Channel Videos", () => _ = _browser.OpenChannelAsync(channel)));
-            menu.Items.Add(Item(card.Pinned ? "Unpin Channel" : "Pin Channel",
+            items.Add(Item("Open Channel Videos", () => _ = _browser.OpenChannelAsync(channel)));
+            items.Add(Item(card.Pinned ? "Unpin Channel" : "Pin Channel",
                 () => _ = _browser.ChannelAsync(channel, YouTubeChannelAction.Pin), writable));
-            menu.Items.Add(Item(card.Muted ? "Show Channel" : "Hide Channel",
+            items.Add(Item(card.Muted ? "Show Channel" : "Hide Channel",
                 () => _ = _browser.ChannelAsync(channel, YouTubeChannelAction.Mute), writable));
-            var groups = new MenuFlyoutSubItem { Text = "Channel Groups", IsEnabled = writable };
+            _groups.IsEnabled = writable;
+            _groups.Items.Clear();
             foreach (var group in _browser.Links.Where(link => link.Section == "groups"))
-                groups.Items.Add(Toggle(group.Title, YouTubeBrowser.InGroup(card, group),
+                _groups.Items.Add(Toggle(group.Title, YouTubeBrowser.InGroup(card, group),
                     () => _browser.ToggleGroupAsync(channel, group)));
-            if (groups.Items.Count > 0)
-                menu.Items.Add(groups);
-            menu.Items.Add(new MenuFlyoutSeparator());
+            if (_groups.Items.Count > 0)
+                items.Add(_groups);
+            items.Add(new MenuFlyoutSeparator());
         }
-        menu.Items.Add(Item("Hide Video", () => _ = _browser.MarkAsync(card, YouTubeMark.Hide), writable));
-        menu.Items.Add(Item("Copy Link", () => CopyLink(card)));
-        return menu;
+        items.Add(Item("Hide Video", () => _ = _browser.MarkAsync(card, YouTubeMark.Hide), writable));
+        items.Add(Item("Copy Link", () => CopyLink(card)));
+        _videoMenu.Show(items, target, at);
 
         static MenuFlyoutItem Item(string text, Action run, bool enabled = true)
         {

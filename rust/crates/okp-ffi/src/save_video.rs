@@ -3,6 +3,7 @@
 //! downloads next to it and publishes the finished file. The shell asks where to save, names
 //! the tools and shows the progress. It needs no libmpv.
 
+use okp_core::page_facts::{self, PageFacts};
 use okp_core::save_export::address_has_credentials;
 use okp_core::url_resolver;
 use okp_core::youtube_access;
@@ -192,6 +193,37 @@ pub unsafe extern "C" fn okp_save_video_request(
         .map_or(ptr::null_mut(), CString::into_raw)
 }
 
+/// Tell the core what the shell has read about the page of a video, so that a save writes its
+/// chapters without asking the site again. `page` is a JSON object with `url` and what is known
+/// of `title`, `channel`, `published` (`YYYY-MM-DD`), `description`, `thumbnail_url`, `chapters`
+/// (a list of `start` in seconds and `title`) and `chapters_known`, which makes an empty list
+/// mean that the video has none. Kept in memory only. False for a page that is not valid. Waits
+/// for nothing.
+///
+/// # Safety
+/// `page` must be null or a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_save_video_page(page: *const c_char) -> bool {
+    #[derive(Deserialize)]
+    struct Page {
+        url: String,
+        #[serde(flatten)]
+        facts: PageFacts,
+    }
+
+    if page.is_null() {
+        return false;
+    }
+    let page = unsafe { CStr::from_ptr(page) }.to_bytes();
+    match serde_json::from_slice::<Page>(page) {
+        Ok(Page { url, facts }) if !address_has_credentials(&url) => {
+            page_facts::remember(&url, facts);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Release the coordinator. Stops a save that still runs. A null pointer is ignored.
 ///
 /// # Safety
@@ -317,6 +349,32 @@ while [ $# -gt 0 ]; do [ "$1" = --paths ] && stage="$2"; shift; done"#;
     }
 
     #[test]
+    fn a_save_started_in_a_private_session_leaves_only_the_file() {
+        for private in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let videos = tempfile::tempdir().unwrap();
+            let tool = tool(
+                root.path(),
+                &format!(
+                    "{PROBE}\nprintf film > \"$stage/media.mkv\"\nprintf 'OKP-OUTPUT\\t\"%s\"\\n' \"$stage/media.mkv\""
+                ),
+            );
+            let save = Save::open(root.path());
+            let request = json!({"op": "prepare", "url": URL, "title": "Film",
+                "live": false, "private": private, "yt_dlp": true});
+            save.ask(request);
+            let target = videos.path().join("film.mkv");
+            save.confirm(&target, &tool);
+
+            // The session is public again when the video arrives.
+            assert_eq!(save.wait("saved")["recorded_mapping"], !private);
+
+            assert_eq!(fs::read(&target).unwrap(), b"film");
+            assert_eq!(root.path().join("saved-videos.json").exists(), !private);
+        }
+    }
+
+    #[test]
     fn a_canceled_or_closed_save_leaves_nothing() {
         for end in ["cancel", "close"] {
             let root = tempfile::tempdir().unwrap();
@@ -378,6 +436,35 @@ while [ $# -gt 0 ]; do [ "$1" = --paths ] && stage="$2"; shift; done"#;
 
         assert_eq!(result["choose_again"]["required_extension"], "mkv");
         assert_eq!(fs::read(&target).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn a_page_the_shell_has_read_is_known_to_the_core() {
+        let page = json!({"url": "https://www.youtube.com/watch?v=ffiPage0001&t=5s",
+            "title": "A film", "channel": "A channel", "published": "2024-03-02",
+            "description": null, "chapters_known": true,
+            "chapters": [{"start": 0.0, "title": "One"}, {"start": 1.5, "title": null}]});
+        let page = CString::new(page.to_string()).unwrap();
+
+        assert!(unsafe { okp_save_video_page(page.as_ptr()) });
+
+        let facts = page_facts::recall("https://youtu.be/ffiPage0001").unwrap();
+        assert_eq!(facts.title.as_deref(), Some("A film"));
+        assert_eq!(facts.channel.as_deref(), Some("A channel"));
+        assert_eq!(facts.published.as_deref(), Some("2024-03-02"));
+        assert_eq!(facts.description, None);
+        let starts: Vec<f64> = facts.chapters.iter().map(|chapter| chapter.start).collect();
+        assert_eq!(starts, [0.0, 1.5]);
+
+        let secret = c"{\"url\":\"https://example.test/film?access_token=x\",\"title\":\"A\"}";
+        for refused in [c"", c"{}", secret] {
+            assert!(!unsafe { okp_save_video_page(refused.as_ptr()) });
+        }
+        assert!(!unsafe { okp_save_video_page(ptr::null()) });
+        assert_eq!(
+            page_facts::recall("https://example.test/film?access_token=x"),
+            None
+        );
     }
 
     #[test]

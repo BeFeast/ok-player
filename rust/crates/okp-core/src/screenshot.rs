@@ -973,27 +973,40 @@ mod tests {
 
     #[test]
     fn encode_bgr0_frame_produces_valid_png_jpeg_and_webp_with_padded_stride() {
-        let width = 8u32;
-        let height = 4u32;
-        let stride = (width as usize) * 4 + 8;
-        let mut bgr0 = vec![0u8; stride * (height as usize)];
-        for y in 0..(height as usize) {
-            for x in 0..(width as usize) {
-                let offset = y * stride + x * 4;
-                bgr0[offset] = 0x20; // B
-                bgr0[offset + 1] = 0x80; // G
-                bgr0[offset + 2] = 0xe0; // R
-                bgr0[offset + 3] = 0xff;
+        // Orange over blue, and white padding that must not get into the picture.
+        const ORANGE: [u8; 3] = [0xe0, 0x80, 0x20];
+        const BLUE: [u8; 3] = [0x20, 0x40, 0xe0];
+        let (width, height) = (48u32, 32u32);
+        let mut bgr0 = Vec::new();
+        for y in 0..height {
+            let [r, g, b] = if y < height / 2 { ORANGE } else { BLUE };
+            bgr0.extend([b, g, r, 0].repeat(width as usize));
+            bgr0.extend([0xff; 8]);
+        }
+        let stride = bgr0.len() / height as usize;
+
+        for (format, encoding, tolerance) in [
+            (ScreenshotFormat::Png, image::ImageFormat::Png, 0),
+            (ScreenshotFormat::Jpeg, image::ImageFormat::Jpeg, 8),
+            (ScreenshotFormat::Webp, image::ImageFormat::WebP, 0),
+        ] {
+            let bytes = encode_bgr0_frame(width, height, stride, &bgr0, format).unwrap();
+            let picture = image::load_from_memory_with_format(&bytes, encoding)
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(picture.dimensions(), (width, height), "{format:?}");
+            for (y, expected) in [(0, ORANGE), (height - 1, BLUE)] {
+                for x in 0..width {
+                    let pixel = picture.get_pixel(x, y).0;
+                    assert!(
+                        pixel
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(b) <= tolerance),
+                        "{format:?} at {x}, {y}: {pixel:?}"
+                    );
+                }
             }
         }
-
-        let png = encode_bgr0_frame(width, height, stride, &bgr0, ScreenshotFormat::Png).unwrap();
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-
-        let jpg = encode_bgr0_frame(width, height, stride, &bgr0, ScreenshotFormat::Jpeg).unwrap();
-        assert!(jpg.starts_with(&[0xFF, 0xD8]));
-
-        let webp = encode_bgr0_frame(width, height, stride, &bgr0, ScreenshotFormat::Webp).unwrap();
-        assert!(webp.len() > 12 && &webp[0..4] == b"RIFF" && &webp[8..12] == b"WEBP");
     }
 }

@@ -31,7 +31,8 @@ public sealed partial class PlayerView
     {
         if (_currentPath is not { } url || !CanSaveVideo(Vm.HasMedia))
             return;
-        SaveVideo(new VideoToSave(url, _youTubeVideo?.Title ?? Vm.MediaTitle, _youTubeVideo?.IsLive == true));
+        YouTubeVideo? page = _youTubeVideo?.WatchUrl == url ? _youTubeVideo : null;
+        SaveVideo(new VideoToSave(url, _youTubeVideo?.Title ?? Vm.MediaTitle, _youTubeVideo?.IsLive == true, page));
     }
 
     private void SaveVideoFromHistory(HistoryRow row) => SaveVideo(new VideoToSave(row.Path, row.Title, Live: false));

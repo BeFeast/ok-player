@@ -152,8 +152,26 @@ final class SystemIntegrationTests: XCTestCase {
         XCTAssertEqual(DockMenuModel.entries(Snapshots.media(.paused), canNext: false, canPrevious: false).first,
                        DockMenuEntry(title: "Play", action: .togglePause, enabled: true))
         XCTAssertEqual(DockMenuModel.entries(Snapshots.idle, canNext: false, canPrevious: false).first?.enabled, false)
+        // The YouTube video of the last launch waits for Play.
+        XCTAssertEqual(DockMenuModel.entries(Snapshots.idle, canNext: true, canPrevious: true, waits: true).first,
+                       DockMenuEntry(title: "Play", action: .togglePause, enabled: true))
+        // It could not be opened, and Play tries again.
+        XCTAssertEqual(DockMenuModel.entries(Snapshots.media(.ended), canNext: true, canPrevious: true, waits: true).first?.enabled, true)
         XCTAssertEqual(DockMenuModel.entries(Snapshots.media(.opening), canNext: false, canPrevious: false).first?.enabled, false,
                        "the session refuses a pause toggle while a file opens")
+    }
+
+    func testTheDockPlaysARowOfUpNextOnlyWhileItsVideoWaits() {
+        let rig = Rig()
+        let playlist = SessionPlaylist { rig.session.dispatch($0) }
+        rig.system.playlist = playlist
+        rig.system.update(Snapshots.idle)
+        let page = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=fixture0001")
+        // A refused Jellyfin film is a current row as well, and Play does nothing for it.
+        playlist.state = PlaylistState(items: [PlaylistEntry(source: page, title: "Video")], currentIndex: 0)
+        XCTAssertEqual(rig.system.makeDockMenu().items.first?.isEnabled, false)
+        playlist.state.waitingAt = 77
+        XCTAssertEqual(rig.system.makeDockMenu().items.first?.isEnabled, true)
     }
 
     // MARK: Together

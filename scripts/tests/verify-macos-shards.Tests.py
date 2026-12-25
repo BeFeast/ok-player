@@ -1528,7 +1528,7 @@ exit $code
     def finish_units(self):
         """The unit tests passed already, as in every test that is about the scenarios."""
         for part in UNIT_STAGES:
-            prefix = shards_mod.evidence_prefix(part, "passed", shards_mod.unit_id(SHA), 1, 1, units=True)
+            prefix = shards_mod.evidence_prefix(part, "passed", shards_mod.unit_id(SHA, part, self.archive), 1, 1, units=True)
             self.hosted.upload(f"{prefix}-{SHA}-7", make_unit_evidence(self.root / f"unit-evidence-{part}", part))
 
     def evidence(self):
@@ -1673,18 +1673,31 @@ exit $code
         self.assertEqual(self.wait([], attempt=2), (0, 0))
         self.assertEqual(self.aggregate()[0], 0)
 
-    def test_a_rebuilt_app_needs_all_its_evidence_again(self):
-        HostedMac(self, 0).work()
+    def test_a_rebuilt_app_needs_all_its_evidence_and_the_swift_tests_again(self):
+        self.forget_units()
+        first = HostedMac(self, 0)
+        self.assertEqual([first.take_units(part) for part in (3, 1, 2)], ["3", "1", "2"])
+        first.work()
+        self.assertEqual(self.aggregate()[0], 0)
         rebuilt = self.root / "rebuilt"
         shutil.copytree(self.build_dir, rebuilt)
         archive = b"another build of the same commit"
+        digest = hashlib.sha256(archive).hexdigest()
         (rebuilt / "ok-player-macos-arm64.zip").write_bytes(archive)
-        (rebuilt / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(archive).hexdigest()}  ok-player-macos-arm64.zip\n")
+        (rebuilt / "SHA256SUMS.txt").write_text(f"{digest}  ok-player-macos-arm64.zip\n")
         code, summary = self.aggregate(rebuilt)
         self.assertEqual(code, 1)
         self.assertIn("Missing shard manifest(s): 1, 2, 3", summary)
-        self.build_dir = rebuilt
-        self.assertEqual(HostedMac(self, 0, attempt=2).work(), ["1", "2", "3"])
+        self.assertIn("Unit tests 'Swift' have no result", summary)
+        self.assertNotIn("Unit tests 'Rust", summary)
+        self.build_dir, self.archive = rebuilt, digest[:12]
+        again = HostedMac(self, 0, attempt=2)
+        self.assertEqual(again.work(), ["1", "2", "3"])
+        self.assertEqual(self.aggregate()[0], 1, "the scenarios do not stand in for the Swift tests")
+        self.assertEqual(self.open_parts_at_the_end(attempt=2), 1)
+        self.assertEqual([again.take_units(part) for part in (3, 1, 2)], ["3", None, None])
+        self.assertEqual(self.open_parts_at_the_end(attempt=2), 0)
+        self.assertEqual(self.wait([], attempt=2), (0, 0))
         self.assertEqual(self.aggregate()[0], 0)
 
     def test_a_part_with_two_results_is_not_decided_by_choosing_one(self):
@@ -1769,9 +1782,9 @@ exit $code
         self.assertEqual(sorted(HostedMac(self, 0).work(3)), ["1", "2", "3"])
         self.assertEqual(self.aggregate()[0], 0)
 
-    def open_parts_at_the_end(self):
+    def open_parts_at_the_end(self, attempt=1):
         with redirect_stdout(io.StringIO()):
-            return shards_mod.main(["open-parts", "--fail", "--repo", "o/r", "--run-id", "7", "--attempt", "1",
+            return shards_mod.main(["open-parts", "--fail", "--repo", "o/r", "--run-id", "7", "--attempt", str(attempt),
                                     "--api", self.hosted.url, "--total", "3", "--source-sha", SHA,
                                     "--zip", str(self.build_dir / "ok-player-macos-arm64.zip")])
 
@@ -1974,7 +1987,7 @@ exit $code
     def test_a_mac_lost_in_the_unit_tests_fails_the_run_and_a_second_attempt_repeats_only_them(self):
         self.forget_units()
         HostedMac(self, 1).take_units(2)
-        self.hosted.names.append(shards_mod.claim_name(1, shards_mod.unit_id(SHA), 1, 1, f"{SHA}-7", units=True))
+        self.hosted.names.append(shards_mod.claim_name(1, shards_mod.unit_id(SHA, 1, self.archive), 1, 1, f"{SHA}-7", units=True))
         builder = HostedMac(self, 0)
         self.assertEqual([builder.take_units(part) for part in (3, 1)], ["3", None])
         builder.work()
@@ -2142,6 +2155,22 @@ esac
             swift = next(step for step in steps if step.get("run", "").split("--source-sha")[0].strip().endswith("--stage swift"))
             self.assertEqual(swift["env"]["OKP_MACOS_OUTPUT"], "${{ runner.temp }}/units/3/unit-tests")
             self.assertIn('--output "$RUNNER_TEMP/units/3"', swift["run"])
+
+    def test_the_session_tests_find_the_pinned_ffmpeg_under_its_usual_name(self):
+        # A hosted Mac has no ffmpeg of its own, and the pinned one is called ffmpeg-macos-….
+        pinned = self.root / "ffmpeg-macos-aarch64"
+        pinned.write_text('#!/bin/sh\necho "cargo used the pinned one" >> "$CALLS"\n')
+        pinned.chmod(0o755)
+        (self.bin / "ffmpeg").write_text('#!/bin/sh\necho "cargo used the one in PATH" >> "$CALLS"\n')
+        (self.bin / "ffmpeg").chmod(0o755)
+        (self.bin / "cargo").write_text(self.TOOL + "\nffmpeg\n")
+        for stage, environment, used in (("session", {"OKP_VERIFY_FFMPEG": str(pinned)}, "the pinned one"),
+                                         ("session", {}, "the one in PATH"),
+                                         ("core", {"OKP_VERIFY_FFMPEG": str(pinned)}, "the one in PATH")):
+            with self.subTest(stage=stage, **environment):
+                result, calls = self.calls("macos-unit-tests.sh", stage, **environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls[1:], [f"cargo used {used}"])
 
     def test_the_app_alone_runs_no_test_and_builds_the_same(self):
         _, whole = self.calls("build-macos-preview.sh")

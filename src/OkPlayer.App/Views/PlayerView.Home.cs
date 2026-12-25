@@ -40,6 +40,7 @@ public sealed partial class PlayerView
         HistorySurface.Visibility = VisIf(page == PlayerPage.History);
         VideoBackdrop.Visibility = VisIf(page == PlayerPage.Video);
         LoadingOverlay.Visibility = VisIf(page == PlayerPage.Loading);
+        Microsoft.UI.Xaml.Controls.Canvas.SetZIndex(TitleChrome, page == PlayerPage.Loading ? 1 : 0); // or the overlay dims its buttons and takes their clicks
 
         BottomChrome.Visibility = VisIf(page == PlayerPage.Video); // unseen elsewhere, but Tab would still go through it
         if (page != PlayerPage.Home)
@@ -65,6 +66,8 @@ public sealed partial class PlayerView
         double inset = HomeNavigation.InsetFor(e.NewSize.Height);
         VariationAScroll.Margin = WelcomeFirstRun.Margin = new Thickness(0, 0, 0, inset);
         HistorySurface.BottomInset = inset;
+        Thickness panel = ChaptersPanel.Margin;
+        ChaptersPanel.Margin = new Thickness(panel.Left, panel.Top, panel.Right, HomeNavigation.PanelInsetFor(e.NewSize.Height));
     }
 
     private void OnHomeClick(object sender, RoutedEventArgs e)

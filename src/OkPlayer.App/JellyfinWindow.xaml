@@ -42,14 +42,14 @@
         </StackPanel>
 
         <Grid x:Name="BrowsePanel" Grid.Row="2" RowDefinitions="Auto,Auto,Auto,*" Visibility="Collapsed">
-            <Grid Margin="24,0,24,10" ColumnDefinitions="Auto,*,240,Auto" ColumnSpacing="10">
+            <Grid Margin="24,0,24,10" ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
                 <Button x:Name="BackButton" Click="OnBack" Width="32" Height="32" Padding="0" CornerRadius="8"
                         ToolTipService.ToolTip="Back" AutomationProperties.Name="Back">
                     <FontIcon Glyph="&#xE76B;" FontSize="14" />
                 </Button>
                 <TextBlock x:Name="PageTitle" Grid.Column="1" Style="{StaticResource OkSettingsTitleTextStyle}" VerticalAlignment="Center"
                            TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                <AutoSuggestBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search all libraries" QueryIcon="Find"
+                <AutoSuggestBox x:Name="SearchBox" Grid.Column="2" Width="240" PlaceholderText="Search all libraries" QueryIcon="Find"
                                 VerticalAlignment="Center" QuerySubmitted="OnSearch" TextChanged="OnSearchTextChanged" />
                 <Button Grid.Column="3" Height="32" Padding="10,0" CornerRadius="8" AutomationProperties.Name="Account"
                         ToolTipService.ToolTip="Account">
@@ -109,7 +109,7 @@
                     </DataTemplate>
                 </ListView.ItemTemplate>
                 <ListView.Footer>
-                    <StackPanel Spacing="10" Padding="0,14" HorizontalAlignment="Center">
+                    <StackPanel x:Name="PageState" Spacing="10" Padding="0,14" HorizontalAlignment="Center">
                         <ProgressRing x:Name="PageBusy" Width="24" Height="24" HorizontalAlignment="Center" IsActive="False" />
                         <TextBlock x:Name="PageMessage" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="420"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Visibility="Collapsed" />
@@ -117,6 +117,15 @@
                     </StackPanel>
                 </ListView.Footer>
             </ListView>
+            <!-- in place of the footer while there are no rows: the list would put that at the edge of the window. Not the
+                 same elements moved here: a screen reader does not find them after that -->
+            <StackPanel x:Name="EmptyPage" Grid.Row="3" Spacing="10" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        Margin="24,0,24,48" Visibility="Collapsed">
+                <ProgressRing x:Name="EmptyBusy" Width="24" Height="24" HorizontalAlignment="Center" IsActive="False" />
+                <TextBlock x:Name="EmptyMessage" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="420"
+                           Foreground="{ThemeResource OkTextSecondaryBrush}" Visibility="Collapsed" />
+                <Button x:Name="EmptyMoreButton" Click="OnMore" HorizontalAlignment="Center" CornerRadius="7" Visibility="Collapsed" />
+            </StackPanel>
         </Grid>
     </Grid>
 </Window>

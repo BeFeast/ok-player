@@ -146,6 +146,9 @@ final class YouTubePageModel {
     /// Changes with the private session and the account. The core drops the rest.
     @ObservationIgnored private var session: UInt64 = 0
     @ObservationIgnored private var visible = false
+    /// What played when the history was cleared: not written down until something else plays.
+    @ObservationIgnored private var unwatched: String?
+    @ObservationIgnored private var playing: String?
     @ObservationIgnored private var watched: (url: String, position: Double, duration: Double, finished: Bool)?
 
     init(service: YouTubePageServing, account: YouTubePageAccount?, isPrivate: Bool) {
@@ -206,6 +209,20 @@ final class YouTubePageModel {
             if let problem = reply?.error { self?.notify(problem) }
         }
         refresh()
+    }
+
+    /// The watch history was cleared: forget how far each video got.
+    func historyCleared() {
+        unwatched = playing
+        watched = nil
+        service.send(["op": "clear_watched"]) { [weak self] data in
+            guard let self else { return }
+            let reply: YouTubeReply? = Self.decode(data)
+            if reply == nil || reply?.error != nil {
+                notify(reply?.error ?? "Could not clear what was watched on YouTube")
+            }
+            if visible { refresh() }
+        }
     }
 
     private func endSession() {
@@ -327,7 +344,9 @@ final class YouTubePageModel {
 
     /// What was watched, every five seconds of the video and at its end.
     func observe(_ snapshot: SessionSnapshot) {
-        guard !isPrivate, let source = snapshot.source, source.kind == .url else { return }
+        playing = snapshot.source?.location
+        if playing != unwatched { unwatched = nil }
+        guard !isPrivate, let source = snapshot.source, source.kind == .url, unwatched == nil else { return }
         let same = watched?.url == source.location
         let duration = snapshot.duration ?? (same ? watched?.duration : nil) ?? 0
         guard duration.isFinite, duration > 0 else { return }

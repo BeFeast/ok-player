@@ -31,9 +31,7 @@ artifact, the bridge names why a run failed (see `diagnose`): GitHub gave a job 
 hosted runner, the bridge deadline passed, a job that ran failed a build, test or
 verification step, or only an artifact upload failed. When the only cause is that GitHub
 had no runner, the bridge first has GitHub run the failed jobs again, which keeps the
-jobs that passed. A missing token is a failure too, unless `--without-token skip` is
-given: then nothing is built, the log carries a warning and the exit code is 0, so a
-repository that has not configured the token yet gets no failing check from it.
+jobs that passed. A missing token is a failure too: nothing was built.
 """
 import argparse
 import hashlib
@@ -69,6 +67,8 @@ MACOS_PATHS = (
     "scripts/mac-ci-bridge.py",
     "scripts/verify",
     "scripts/verify-macos*",
+    "scripts/verify-jellyfin-*.py",
+    "scripts/tests/serve-fake-jellyfin.py",
     ".github/actions/verify-macos-part/**",
     ".github/actions/claim-macos-part/**",
     ".github/actions/store-macos-evidence/**",
@@ -80,9 +80,14 @@ MACOS_PATHS = (
     "rust/crates/okp-mpv/**",
     "rust/crates/okp-core/**",
     "rust/crates/okp-pairing/**",
+    "rust/crates/okp-test-fixtures/**",
+    "rust/packaging/linux/ok-player-archive-keyring.asc",
+    "tests/OkPlayer.IntegrationTests/fixtures/subtest.srt",
     ".github/workflows/macos-player-preview.yml",
     ".forgejo/workflows/macos-pr-check.yml",
 )
+# Branches that verify one scenario (scripts/verify-macos).
+SINGLE_REF_PREFIX = "mac-ci/verify/"
 WORKFLOW_PATH = ".github/workflows/macos-player-preview.yml"
 APP_ARCHIVE = "ok-player-macos-arm64.zip"
 CHECKSUMS = "SHA256SUMS.txt"
@@ -301,12 +306,15 @@ def macos_relevant(paths):
 
 
 def changed_paths(repo, base, head):
-    """Paths changed between the merge base of `base` and `head`, or None when unknown."""
-    result = subprocess.run(["git", "-C", repo, "diff", "--name-only", f"{base}...{head}"],
-                            capture_output=True, text=True)
+    """Paths changed between the merge base of `base` and `head`, or None when unknown.
+
+    A renamed file counts under both names, and -z keeps git from quoting a name.
+    """
+    result = subprocess.run(["git", "-C", repo, "diff", "--name-only", "--no-renames", "-z", f"{base}...{head}"],
+                            capture_output=True, text=True, errors="replace")
     if result.returncode != 0:
         return None
-    return [line for line in result.stdout.splitlines() if line]
+    return [path for path in result.stdout.split("\0") if path]
 
 
 def last_built(github, repo, ref, head):
@@ -718,7 +726,8 @@ class Bridge:
                 finished = True
             if diagnosis and deadline_reason is None:
                 self._print_failure(jobs, diagnosis.quiet_jobs)
-            app_ok, lines = self._collect(run, download_dir, diagnosis, expected_sha=sha, passed=passed)
+            app_ok, lines = self._collect(run, download_dir, diagnosis, expected_sha=sha,
+                                          build_only=passed and not ref.startswith(SINGLE_REF_PREFIX))
             report += lines
             if passed and not app_ok:
                 report.append("The run passed but its artifact has no verified app archive.")
@@ -929,7 +938,7 @@ class Bridge:
         except BridgeError as error:
             self.out(f"warning: could not read the failed job log: {error}")
 
-    def _collect(self, run, download_dir, diagnosis=None, expected_sha=None, passed=False):
+    def _collect(self, run, download_dir, diagnosis=None, expected_sha=None, build_only=False):
         """Download the run's artifact; return (app archive verified, report lines)."""
         lines, verified = [], False
         available = sorted((a for a in self.github.artifacts(run["id"]) if not a.get("expired")),
@@ -938,7 +947,8 @@ class Bridge:
         # it for minutes. A run that passed has judged it, so the build is enough: the app
         # every shard verified, its checksum and the window snapshots. It may be older than
         # the last attempt, which keeps a build that passed; the newest one is what ran.
-        build = [a for a in available if a.get("name", "").startswith(BUILD_PREFIX)][-1:] if passed else []
+        # Who asked for a single scenario wants its verdict, which is in the evidence.
+        build = [a for a in available if a.get("name", "").startswith(BUILD_PREFIX)][-1:] if build_only else []
         # A rerun of failed jobs leaves the earlier attempt's artifact under the same name.
         # Only the time tells them apart: artifact ids do not grow with it. In GitHub run
         # 51423648583 the second attempt's artifact has the lower id.
@@ -1026,11 +1036,10 @@ def run(args):
     if not token:
         # No status is posted: a missing credential says nothing about the commit.
         message = ("MAC_CI_GITHUB_TOKEN is not set, so this macOS-relevant change was not built. "
+                   "A pull request from a fork gets no secrets: after a review, a maintainer pushes "
+                   "its commits to a branch of this repository. "
                    "See 'Forgejo pull request check' in macos/README.md for the one-time setup.")
         write_summary(args.summary, [f"### macOS build of {args.sha}", message])
-        if args.without_token == "skip":
-            print(f"::warning::{message}")
-            return 0
         print(f"error: {message}", file=sys.stderr)
         return 1
     try:
@@ -1104,9 +1113,6 @@ def main(argv):
                             help=f"post the result as the '{STATUS_CONTEXT}' commit status")
     run_parser.add_argument("--forgejo-api", help="Forgejo API base URL, ending in /api/v1")
     run_parser.add_argument("--forgejo-repo", default="BeFeast/ok-player")
-    run_parser.add_argument("--without-token", choices=("fail", "skip"), default="fail",
-                            help="without MAC_CI_GITHUB_TOKEN: fail (default), or build nothing "
-                                 "and exit 0 with a warning")
     release_parser = commands.add_parser("release", help="started by run: cancel its GitHub run if it is killed")
     release_parser.add_argument("--sha", required=True)
     for command in (scope_parser, run_parser, release_parser):

@@ -145,7 +145,7 @@ impl Model {
         let loaded = store.load_user_state();
         let damaged = loaded.is_err();
         let state = loaded.unwrap_or_default();
-        Self {
+        let mut model = Self {
             prefs: state.view_prefs.clone(),
             manager: YoutubeManager::new(state, private || damaged),
             cache: if private {
@@ -158,7 +158,14 @@ impl Model {
             damaged,
             signed: false,
             store,
+        };
+        if model.writable()
+            && model.store.holds_account_progress()
+            && model.manager.edit(|_| {}).is_ok()
+        {
+            model.save();
         }
+        model
     }
     pub fn change_session(&mut self, private: bool) {
         *self = Self::open(self.store.clone(), private);
@@ -179,6 +186,12 @@ impl Model {
         }
         self.manager.mark_saved();
         true
+    }
+    /// The watch history was cleared. `false` when the files could not be changed.
+    pub fn clear_watched(&mut self) -> bool {
+        self.manager.clear_watched(now());
+        self.cache.forget_progress();
+        self.store.clear_watched(now()).is_ok()
     }
     pub fn page(&mut self, key: Option<&FeedKey>, page: &BrowsePage, first: bool) -> bool {
         if self.private && (page.signed || matches!(key, None | Some(FeedKey::Subscriptions))) {
@@ -403,6 +416,20 @@ mod tests {
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         m.change_session(false);
         assert!(m.cache.feeds.is_empty());
+    }
+    #[test]
+    fn clearing_the_history_forgets_what_was_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = YoutubeManagerStore::new(dir.path());
+        let mut m = Model::open(store.clone(), false);
+        assert!(
+            m.manager
+                .record_playback(&video().video_id, None, 20., 30., true, now())
+        );
+        assert!(m.save());
+        assert!(m.clear_watched());
+        assert!(m.manager.state().watch_metrics.is_empty());
+        assert!(store.load_user_state().unwrap().watch_metrics.is_empty());
     }
     #[test]
     fn keyboard_triage_hides_exact_video_and_undo_recovers_it() {

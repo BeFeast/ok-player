@@ -15,9 +15,10 @@ namespace OkPlayer.Core.Jellyfin;
 /// the core asks the server for no viewing data.</param>
 /// <param name="log">Takes one line about what happened, without addresses, names or titles.</param>
 /// <param name="history">Where to keep what was watched, or null to keep nothing.</param>
+/// <param name="filmEvent">Tells the core what happens to a film, for tests.</param>
 public sealed partial class JellyfinService(
     Func<IJellyfinTransport> connect, IJellyfinSessionStore store, Func<bool> isPrivate, Action<string> log,
-    JellyfinHistoryPlace? history = null) : IDisposable
+    JellyfinHistoryPlace? history = null, Func<string, bool>? filmEvent = null) : IDisposable
 {
     internal const string SignInFirst = "Sign in to Jellyfin first.";
     internal const string StillSaved = " Your sign-in is still saved.";
@@ -145,8 +146,17 @@ public sealed partial class JellyfinService(
     /// <summary>The private session was switched on or off.</summary>
     public async Task PrivateChangedAsync()
     {
+        _staysOut = false;
         if (isPrivate())
+        {
             ForgetViewing(); // at once, whatever the server is doing
+            if (_open is { } film && _openAt is { } at) // while it is paused, a seek is the next thing that says where it is
+                Tell(JellyfinRequests.FilmInPrivate(film, at, playing: false));
+        }
+        else if (_open is { } open)
+        {
+            Tell(JellyfinRequests.FilmInPublic(open));
+        }
         ViewingChanged?.Invoke();
         if (_ready && _session is { } session && session.Private != isPrivate())
             await ApplyPolicyAsync(session);
@@ -197,6 +207,7 @@ public sealed partial class JellyfinService(
     {
         JellyfinPlayReply reply;
         string? edition = video.Edition;
+        int clearings = _clearings;
         try
         {
             reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
@@ -214,9 +225,11 @@ public sealed partial class JellyfinService(
         if (!JellyfinPlayback.IsStream(reply.Stream))
             throw Unreadable();
         Current().Streams.Add(reply.Stream!);
-        // The position of the title fits only a title with a single edition. The core knows the file itself.
+        // The position of the title fits only a title with a single edition. The core knows the file itself. A place that
+        // the viewer cleared while the server answered is gone.
+        double start = clearings != _clearings ? 0 : reply.ResumeAt ?? (reply.CanResume ? video.Position : 0);
         return new JellyfinPlayResult(
-            new JellyfinPlayback(reply.Stream!, video.Title, reply.ResumeAt ?? (reply.CanResume ? video.Position : 0))
+            new JellyfinPlayback(reply.Stream!, video.Title, start)
             {
                 Video = video, Version = version ?? reply.Version,
             }, []);
@@ -265,7 +278,7 @@ public sealed partial class JellyfinService(
 
     private async Task ApplyPolicyAsync(Session session)
     {
-        StopWatching(); // the core starts over
+        EndWatching(finished: false); // the core starts over
         (_viewing, _policyDue) = (null, false);
         try
         {
@@ -430,7 +443,7 @@ public sealed partial class JellyfinService(
     {
         if (_session is not { } session)
             return;
-        StopWatching(); // goes out before the logout
+        EndWatching(finished: false); // goes out before the logout
         bool listed = _ready;
         (_session, _ready, Libraries, _viewing) = (null, false, [], null);
         Retiring = InTurn(session, () =>

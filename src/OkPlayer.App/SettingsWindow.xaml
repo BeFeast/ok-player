@@ -194,8 +194,16 @@
                 </Grid>
             </Border>
 
-            <ScrollViewer Grid.Column="1" Padding="24,70,44,28" VerticalScrollBarVisibility="Auto">
-                <Grid>
+            <ScrollViewer x:Name="Pages" Grid.Column="1" Padding="24,70,44,28" VerticalScrollBarVisibility="Auto">
+                <Grid RowDefinitions="Auto,*">
+                <!-- Above every page for as long as the settings file is not read. -->
+                <InfoBar x:Name="UnreadNotice" IsOpen="False" Visibility="Collapsed" IsClosable="False"
+                         Severity="Informational" Margin="0,0,0,20" MaxWidth="560" HorizontalAlignment="Left">
+                    <InfoBar.ActionButton>
+                        <Button x:Name="ReadSettingsAgain" Content="Try again" Click="OnReadSettingsAgain" />
+                    </InfoBar.ActionButton>
+                </InfoBar>
+                <Grid Grid.Row="1">
                     <!-- Appearance (real) -->
                     <StackPanel x:Name="AppearancePanel">
                         <TextBlock Text="Appearance" Style="{StaticResource OkSettingsTitleTextStyle}" />
@@ -472,13 +480,6 @@
                     <!-- Shortcuts — interactive editor over the shared shortcut model/schema. -->
                     <StackPanel x:Name="ShortcutsPanel" Visibility="Collapsed">
                         <TextBlock Text="Shortcuts" Style="{StaticResource OkSettingsTitleTextStyle}" />
-                        <InfoBar x:Name="ShortcutsUnreadNotice" IsOpen="False" IsClosable="False" Severity="Warning"
-                                 Margin="0,16,0,0" MaxWidth="560" HorizontalAlignment="Left"
-                                 Message="Your settings file is in use, so your shortcuts can't be shown or changed right now. They are kept.">
-                            <InfoBar.ActionButton>
-                                <Button Content="Try again" Click="OnReadShortcutsAgain" />
-                            </InfoBar.ActionButton>
-                        </InfoBar>
                         <Border Margin="0,16,0,0" MaxWidth="560" HorizontalAlignment="Left"
                                 Background="{ThemeResource OkSurfaceCardBrush}" BorderBrush="{ThemeResource OkCardStrokeBrush}"
                                 BorderThickness="1" CornerRadius="8" Padding="16,14">
@@ -940,7 +941,7 @@
                                    Foreground="{ThemeResource OkTextSecondaryBrush}" Margin="0,30,0,10" />
                         <TextBlock TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" FontSize="12.5"
                                    Foreground="{ThemeResource OkTextSecondaryBrush}"
-                                   Text="YouTube plays some videos only for a signed-in account, or after it asks to confirm that you are not a bot. Sign in once in OK Player's own window; your browsers are not read. OK Player keeps the YouTube and Google cookies of the sign-in, encrypted for your Windows account, and uses them only when YouTube refuses a video without a sign-in. Private sessions stay signed out. YouTube may restrict accounts used with third-party tools." />
+                                   Text="YouTube shows your subscriptions only to a signed-in account, and so it is with some videos, or after it asks to confirm that you are not a bot. Sign in once in OK Player's own window; your browsers are not read. OK Player keeps the YouTube and Google cookies of the sign-in, encrypted for your Windows account, and uses them only to read your subscriptions when you open Subscriptions in the YouTube window, and when YouTube refuses a video without a sign-in. Signing out also removes the saved list of your subscriptions. Private sessions stay signed out. YouTube may restrict accounts used with third-party tools." />
                         <TextBlock x:Name="YouTubeAccountStatus" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left"
                                    FontSize="12.5" FontWeight="SemiBold" Margin="0,12,0,0" />
                         <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,12,0,0" VerticalAlignment="Center">
@@ -979,6 +980,7 @@
                         </StackPanel>
                     </StackPanel>
 
+                </Grid>
                 </Grid>
             </ScrollViewer>
         </Grid>

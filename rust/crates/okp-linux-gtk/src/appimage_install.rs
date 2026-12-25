@@ -1116,7 +1116,11 @@ mod tests {
         let image = root.path().join(MANAGED_IMAGE);
         okp_test_fixtures::write_executable(
             &image,
-            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$OKP_MANAGED_APPIMAGE\" \"$OKP_SKIP_UPDATE_CHECK\" \"$*\"\n",
+            // An install takes the lock exclusively, which must fail while the player runs.
+            r#"#!/bin/sh
+printf '%s|%s|%s\n' "$OKP_MANAGED_APPIMAGE" "$OKP_SKIP_UPDATE_CHECK" "$*"
+flock --nonblock "${0%/*}/.appimage.lock" true || echo locked
+"#,
         );
         let output = Command::new(&launcher)
             .args(["/media/a b.mkv", "--x"])
@@ -1126,7 +1130,7 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "1|1|/media/a b.mkv --x\n"
+            "1|1|/media/a b.mkv --x\nlocked\n"
         );
     }
 }

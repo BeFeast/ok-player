@@ -308,6 +308,52 @@ exit 0
     assert_eq!(fs::read(&source).unwrap(), b"original-source-bytes");
     assert_eq!(partials_in(root.path()), vec![unrelated_partial.clone()]);
 
+    // A file that appears at the destination while the clip is made is not replaced.
+    let taken = root.path().join("taken.mp4");
+    let slow_ffmpeg = write_executable_script(
+        root.path(),
+        "fake-ffmpeg-slow",
+        &format!(
+            "#!/bin/sh\n[ \"$7\" = -f ] && [ \"$8\" = null ] || printf mine > '{}'\nexec '{}' \"$@\"\n",
+            taken.display(),
+            good_ffmpeg.display()
+        ),
+    );
+    dispatch_clip_export(
+        &session,
+        ClipExportAction::Configure {
+            mode: ClipExporterMode::Executable,
+            executable: Some(slow_ffmpeg.to_string_lossy().into_owned()),
+        },
+    );
+    let export_there = || {
+        dispatch_clip_export(
+            &session,
+            ClipExportAction::Start {
+                start_seconds: 2.0,
+                end_seconds: 5.0,
+                format: ClipExportFormat::VideoClip,
+                destination: taken.to_string_lossy().into_owned(),
+            },
+        )
+    };
+    let started = export_there();
+    assert!(
+        matches!(started, ClipExportActionResult::Started { .. }),
+        "{started:?}"
+    );
+    let refused = wait_for_export(&session, |v| v.job.state == ClipExportJobState::Failed);
+    let reason = refused.job.detail_message.unwrap();
+    assert!(reason.contains("already exists"), "{reason}");
+    // Asked for by name, it is refused at once.
+    let refused = export_there();
+    assert!(
+        matches!(refused, ClipExportActionResult::Rejected { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&taken).unwrap(), b"mine");
+    assert_eq!(partials_in(root.path()), vec![unrelated_partial.clone()]);
+
     // Now test duration mismatch: fake ffmpeg reports 9.50s for a 3.0s request.
     let mismatch_ffmpeg = write_executable_script(
         root.path(),

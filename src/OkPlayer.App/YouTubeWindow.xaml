@@ -43,7 +43,7 @@
                 <AutoSuggestBox x:Name="SearchBox" Grid.Column="1" PlaceholderText="Filter this list, Enter searches YouTube"
                                 VerticalAlignment="Center" AutomationProperties.Name="Filter this list, Enter searches YouTube"
                                 QuerySubmitted="OnSearch" TextChanged="OnSearchTextChanged" />
-                <Button x:Name="SearchButton" Grid.Column="2" Content="Search YouTube" Click="OnSearchClick" Height="32"
+                <Button x:Name="SearchButton" Grid.Column="2" Content="Search YouTube" Click="OnSearchClick" MinHeight="32"
                         CornerRadius="8" IsEnabled="False" />
                 <Button x:Name="RefreshButton" Grid.Column="3" Click="OnRefresh" Width="32" Height="32" Padding="0" CornerRadius="8"
                         ToolTipService.ToolTip="Refresh (F5)" AutomationProperties.Name="Refresh">
@@ -61,12 +61,16 @@
                 </Button>
             </Grid>
 
-            <Grid Grid.Row="1" Margin="0,0,24,10" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+            <!-- the title has a row of its own when the rest leaves it too little -->
+            <Grid x:Name="Header" Grid.Row="1" Margin="0,0,24,10" ColumnDefinitions="*,Auto" ColumnSpacing="8"
+                  RowDefinitions="Auto,Auto" SizeChanged="OnHeaderSizeChanged">
                 <TextBlock x:Name="PageTitle" Style="{StaticResource OkSettingsTitleTextStyle}" VerticalAlignment="Center"
                            TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" AutomationProperties.HeadingLevel="Level1" />
-                <ComboBox x:Name="StatusBox" Grid.Column="1" MinWidth="124" SelectionChanged="OnFilterChanged"
+                <StackPanel x:Name="HeaderControls" Grid.Column="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left"
+                            SizeChanged="OnHeaderSizeChanged">
+                <ComboBox x:Name="StatusBox" MinWidth="124" SelectionChanged="OnFilterChanged"
                           AutomationProperties.Name="Watch status" />
-                <Button x:Name="FiltersButton" Grid.Column="2" Content="Filters" Height="32">
+                <Button x:Name="FiltersButton" Content="Filters" MinHeight="32">
                     <Button.Flyout>
                         <Flyout Placement="BottomEdgeAlignedRight">
                             <StackPanel Spacing="12" Width="220">
@@ -79,8 +83,9 @@
                         </Flyout>
                     </Button.Flyout>
                 </Button>
-                <ComboBox x:Name="SortBox" Grid.Column="3" MinWidth="112" SelectionChanged="OnFilterChanged"
+                <ComboBox x:Name="SortBox" MinWidth="112" SelectionChanged="OnFilterChanged"
                           AutomationProperties.Name="Sort by" />
+                </StackPanel>
             </Grid>
 
             <TextBlock x:Name="Banner" Grid.Row="2" Margin="0,0,24,10" TextWrapping="Wrap" FontSize="12.5" Visibility="Collapsed"
@@ -131,8 +136,11 @@
                                 <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
                                     <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="14" FontWeight="SemiBold" MaxLines="2"
                                                TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
-                                    <HyperlinkButton Content="{x:Bind Channel, Mode=OneWay}" Click="OnChannelClick" Padding="0" FontSize="12.5"
-                                                     Visibility="{x:Bind ChannelVisibility, Mode=OneWay}" />
+                                    <HyperlinkButton Click="OnChannelClick" Padding="0" FontSize="12.5"
+                                                     AutomationProperties.Name="{x:Bind Channel, Mode=OneWay}"
+                                                     Visibility="{x:Bind ChannelVisibility, Mode=OneWay}">
+                                        <TextBlock Text="{x:Bind Channel, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
+                                    </HyperlinkButton>
                                     <TextBlock Text="{x:Bind Detail, Mode=OneWay}" FontSize="12.5" TextTrimming="CharacterEllipsis"
                                                Foreground="{ThemeResource OkTextSecondaryBrush}" />
                                     <TextBlock Text="{x:Bind Reason, Mode=OneWay}" Visibility="{x:Bind ReasonVisibility, Mode=OneWay}"

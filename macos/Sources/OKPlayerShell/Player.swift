@@ -751,6 +751,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if case .rejected = result { return }
         showOpening(OpenNotice.displayName(for: source))
     }
+    /// Start the YouTube video of the last launch where it was left, with its queue.
+    func playWaiting() {
+        guard let client, let waiting = client.store.playlist.waiting else { return }
+        let result = client.dispatch(.setPaused(paused: false))
+        statusLayer.opened(result)
+        if case .rejected = result { return }
+        showOpening(waiting.title)
+    }
     /// History's Open in Karaoke: the session opens `source` and starts karaoke for it once
     /// it has loaded, from the cache when the file's result is there.
     func playInKaraoke(_ source: MediaSource, resumeFrom: Double? = nil) {
@@ -914,7 +922,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             startPhoneChoice()
             remote.sessionChanged(batch)
         }
-        if client.store.snapshot.source != nil || client.store.privateSession { queueRestorePending = false }
+        // The queue is back also when its YouTube video waits for Play. The session drops it when something else
+        // opens, and keeps it when the viewer opens that very video.
+        if client.store.snapshot.source != nil || client.store.privateSession || client.store.playlist.currentIndex != nil {
+            queueRestorePending = false
+        }
         jellyfinLibrary.musicSession.primaryChanged(client.store.snapshot)
         if jellyfinLibrary.musicTrack != nil, client.store.snapshot.status == .playing,
            batch.events.contains(where: { event in
@@ -1006,6 +1018,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if settings.window?.isVisible == true { settings.refreshVideoSettings() }
         }
         playlist.state = client.store.playlist
+        history.showWaiting(client.store.privateSession ? nil : client.store.playlist.waiting)
         if browser.chrome.queueShown { browser.chrome.playlist = client.store.playlist }
         system.privateSession = client.store.privateSession
         if shouldRunSystemIntegration {
@@ -1109,6 +1122,14 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let verification { verification.finish(status: "blocked_environment", error: message) }
         if smoke { shutdown(); exit(1) }
     }
+    /// The session keeps a video that waits for Play whatever an album or the server's queue does.
+    static func quitCommand(queueComplete: Bool) -> Command {
+        .closeForQuit(queueIncomplete: queueComplete ? nil : true)
+    }
+    /// Play Next starts at once only when it has nothing to follow, not even a video that waits.
+    static func playNextStarts(_ store: SessionStore) -> Bool {
+        store.snapshot.source == nil && store.playlist.waitingAt == nil
+    }
     /// Close, then destroy the render context, then free the session.
     func shutdown() {
         guard !shuttingDown else { return }; shuttingDown = true
@@ -1118,8 +1139,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowBehaviour?.saveIdleWindowFrame(privateSession: client?.store.privateSession ?? true)
         // The primary session owns this handoff. Never substitute a parked
         // movie for the active, independently decoded Music queue.
-        let resumePrimary = usesQueueResume && jellyfinLibrary.primaryQueueIsComplete
-        if resumePrimary { client?.dispatch(.closeForQuit) }
+        if usesQueueResume { client?.dispatch(Self.quitCommand(queueComplete: jellyfinLibrary.primaryQueueIsComplete)) }
         jellyfinLibrary.musicSession.stop()
         saveVideo.shutdown()
         MainActor.assumeIsolated {
@@ -1133,7 +1153,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         smokeRun?.cancel()
         if shouldRunSystemIntegration { system.shutdown() }
         if let client {
-            if !resumePrimary { client.dispatch(.close) }
+            if !usesQueueResume { client.dispatch(.close) }
             video?.shutdown()
             client.close()
         }

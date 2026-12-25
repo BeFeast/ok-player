@@ -32,6 +32,7 @@ public sealed partial class PlayerView
             var window = new YouTubeWindow(AppFolder(Environment.SpecialFolder.ApplicationData), _history.Private);
             window.PlayRequested += PlayFromYouTubeWindow;
             window.PlaylistRequested += page => OpenMedia(page);
+            window.QueueRequested += card => window.Notify(AddToQueue(card.Url, card.Title, QueueInsertMode.Append));
             window.Closed += (_, _) => _youTubeWindow = null;
             _youTubeWindow = window;
         }
@@ -40,6 +41,8 @@ public sealed partial class PlayerView
 
     private void PlayFromYouTubeWindow(YouTubeCard card)
     {
+        if (card.Title.Length > 0)
+            _playlistTitles[card.Url] = card.Title; // while it loads, nothing else has a name for it
         OpenFromHome(card.Url); // the video that is on already goes on where it is
         if (HomeLead.IsSameMedia(card.Url, _currentPath))
             Vm.Play(); // a pause carries over from what played before
@@ -72,6 +75,13 @@ public sealed partial class PlayerView
         if (_history.Records(path))
             _youTubeWatch.Report(_youTubeWindow?.Browser, path, _reachedEnd ? Vm.Duration : Vm.Position, Vm.Duration, _reachedEnd);
         return true;
+    }
+
+    /// <summary>The history was cleared, and what was watched on YouTube is part of it.</summary>
+    private async void ClearYouTubeWatched()
+    {
+        if (!await _youTubeWatch.ClearedAsync(_youTubeWindow?.Browser) && !_viewUnloaded)
+            ShowToast("What you watched on YouTube could not be cleared. Try again.");
     }
 
     /// <summary>The second a link asks to start at. Without the shared core the video opens as if there were none.</summary>
@@ -124,6 +134,11 @@ public sealed partial class PlayerView
             _youTubePlaylists.Found();
             engine.CommandAsync(YouTubeLoad.Command(video));
             _youTubeVideo = video;
+            if (_playlist?.Contains(video.WatchUrl) == true && TitleOf(video.WatchUrl) is null)
+            {
+                NameInQueue(video.WatchUrl); // others were put after it before its name was known
+                RebuildUpNext();
+            }
             if (!video.CanResume)
                 _resume.Clear(); // the place belongs to another video, or to none
             _loadWatchdog.Start();
@@ -158,6 +173,9 @@ public sealed partial class PlayerView
     private string? TitleOf(string path) =>
         _jellyfinQueue.TitleOf(path) ?? _playlistTitles.GetValueOrDefault(path) ?? _youTubePlaylists.TitleOf(path);
 
+    /// <summary>The same for Up Next. After a start only History knows what a video is called.</summary>
+    private string? UpNextTitle(string path) => TitleOf(path) ?? _history.VideoTitle(path);
+
     /// <summary>Read a playlist and open it as the queue. Until then, and when it cannot be read, what plays goes
     /// on.</summary>
     /// <param name="startAt">The second a launch names, for the first video.</param>
@@ -182,13 +200,14 @@ public sealed partial class PlayerView
         if (answer?.Queue is not { Current: { } first } queue)
             return;
         // A song in front is parked with its queue.
+        _queueReturn.OpensAcross(switches);
         OpenMedia(first, lane: MediaLane.Video, startAt: startAt, tracks: tracks);
         if (_currentPath != first)
             return; // it did not open, and the viewer has been told
         _shuffle = false; // a playlist has an order
         _playlist = queue;
         _youTubePlaylists.Started(queue);
-        _queueResume.QueueOpened(_history.Private);
+        _queueReturn.QueueOpened(_lanes.Active);
         OpenedSince(switches);
         RebuildUpNext();
         Vm.Play();
@@ -216,6 +235,7 @@ public sealed partial class PlayerView
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so
         _navigation.Closed();
         _loading = false;
+        PageFailed(message);
         ApplyMediaPresence();
         await ShowProblemAsync(title, message);
     }

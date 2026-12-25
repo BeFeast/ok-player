@@ -545,7 +545,9 @@ pub(crate) fn settings_auto_advance_row(
         state,
         status_toast,
         |state, enabled| {
-            state.playlist.set_auto_advance(enabled);
+            crate::queue_resume::change_play_mode(state, |queue| {
+                queue.set_auto_advance(enabled);
+            });
             state.settings.set_auto_advance_enabled(enabled);
         },
         "Auto-advance",
@@ -564,7 +566,9 @@ pub(crate) fn settings_shuffle_row(
         state,
         status_toast,
         |state, enabled| {
-            state.playlist.set_shuffle(enabled);
+            crate::queue_resume::change_play_mode(state, |queue| {
+                queue.set_shuffle(enabled);
+            });
             state.settings.set_shuffle_enabled(enabled);
         },
         "Shuffle",
@@ -737,7 +741,9 @@ pub(crate) fn settings_repeat_row(
         let mode = {
             let mut state = repeat_state.borrow_mut();
             let mode = state.playlist.list().repeat().cycle();
-            state.playlist.set_repeat(mode);
+            crate::queue_resume::change_play_mode(&mut state, |queue| {
+                queue.set_repeat(mode);
+            });
             state.settings.set_repeat_mode(mode.settings_value());
             save_settings_or_toast(&mut state, &repeat_toast);
             mode
@@ -1435,14 +1441,30 @@ fn set_video_adjustment_from_ui(
     value: f64,
     status_toast: &StatusToast,
 ) -> Option<f64> {
-    let mut state = state.borrow_mut();
-    let edit = VideoSettingsEdit::SetPictureAdjustment { adjustment, value };
-    if let Err(message) = apply_video_settings_edit(&mut state, edit) {
-        eprintln!("Failed to update video adjustment: {message}");
-        status_toast.show("Could not update video adjustment");
-        return None;
+    match set_picture_adjustment(&mut state.borrow_mut(), adjustment, value) {
+        Ok(value) => Some(value),
+        Err(message) => {
+            eprintln!("Failed to update video adjustment: {message}");
+            status_toast.show("Could not update video adjustment");
+            None
+        }
     }
-    Some(adjustment.value(state.settings.video_adjustments()))
+}
+
+/// One step of a picture slider: seen at once, and saved when the slider rests.
+pub(crate) fn set_picture_adjustment(
+    state: &mut PlayerState,
+    adjustment: PictureAdjustment,
+    value: f64,
+) -> Result<f64, String> {
+    let value = adjustment.normalize(value).ok_or("not a number")?;
+    if let Some(mpv) = &state.mpv {
+        mpv.set_picture_adjustment(adjustment, value)
+            .map_err(|error| error.to_string())?;
+    }
+    state.settings.set_picture_adjustment(adjustment, value);
+    save_settings_soon(state, true);
+    Ok(adjustment.value(state.settings.video_adjustments()))
 }
 
 pub(crate) fn format_video_adjustment(value: f64) -> String {
@@ -2745,19 +2767,14 @@ pub(crate) fn settings_youtube_access_section(
         button.connect_clicked(move |_| {
             {
                 let mut state = button_state.borrow_mut();
-                state.settings.set_youtube_cookies_source(source);
-                if source == YoutubeCookiesSource::Browser
-                    && state.settings.youtube_cookies_browser().is_none()
-                    && let Some((browser_id, _)) = SUPPORTED_COOKIE_BROWSERS
-                        .get(browser_dropdown.selected() as usize)
-                        .copied()
-                {
-                    state
-                        .settings
-                        .set_youtube_cookies_browser(Some(browser_id.to_owned()));
+                let preselected = SUPPORTED_COOKIE_BROWSERS
+                    .get(browser_dropdown.selected() as usize)
+                    .map(|(id, _)| *id);
+                if let Err(error) = state.settings.choose_youtube_cookies(source, preselected) {
+                    eprintln!("Failed to save settings: {error}");
+                    button_toast.show("Could not save settings");
                 }
                 sync_youtube_access_settings(&mut state);
-                save_settings_or_toast(&mut state, &button_toast);
             }
             mark_settings_track_selected(&buttons, &selected);
             browser_row.set_visible(source == YoutubeCookiesSource::Browser);

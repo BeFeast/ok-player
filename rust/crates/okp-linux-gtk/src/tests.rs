@@ -1803,7 +1803,13 @@ fn mpris_metadata_contains_core_track_fields() {
 
     assert_eq!(snapshot.playback_status(), "Playing");
     assert!(metadata.contains_key("mpris:trackid"));
-    assert!(metadata.contains_key("mpris:length"));
+    assert_eq!(
+        metadata
+            .get("mpris:length")
+            .and_then(|length| i64::try_from(length.clone()).ok()),
+        Some(30_000_000),
+        "microseconds"
+    );
     assert!(metadata.contains_key("xesam:title"));
     assert!(metadata.contains_key("xesam:url"));
     assert!(metadata.contains_key("mpris:artUrl"));
@@ -1933,6 +1939,15 @@ fn mpris_embedded_art_is_audio_only() {
     fs::write(&media, b"not a real video").expect("test media should be written");
 
     assert_eq!(mpris_embedded_art_url(&media), None);
+    // A song has no answer at first either: its picture is still being read. A video never is.
+    let key = mpris_embedded_art_cache_key(&media).expect("media key should be available");
+    let cache = MPRIS_EMBEDDED_ART_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    assert!(
+        !cache
+            .lock()
+            .expect("embedded art cache should lock")
+            .contains_key(&key)
+    );
 
     root.close().expect("test folder should be removed");
 }
@@ -4615,6 +4630,28 @@ fn new_source_load_resets_global_subtitle_scale_before_dispatch() {
     .expect("source load should dispatch after the reset");
 
     assert!(dispatched);
+
+    // The way every open takes: the size of the last file does not stay for the next one.
+    mpv.set_subtitle_scale(1.4)
+        .expect("per-file subtitle size should apply");
+    let state = Rc::new(RefCell::new(PlayerState {
+        mpv: Some(mpv),
+        ..PlayerState::default()
+    }));
+    let becomes = |scale: f64| {
+        let observed = || {
+            let state = state.borrow();
+            state.mpv.as_ref().unwrap().observed_subtitle_scale()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (observed() - scale).abs() >= 0.005 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!((observed() - scale).abs() < 0.005, "{}", observed());
+    };
+    becomes(1.4);
+    load_media_path(&state, PathBuf::from("/media/next.mkv"));
+    becomes(1.0);
 }
 
 #[test]
@@ -7216,6 +7253,8 @@ fn candidate_appimage_source_uses_the_manifest_bound_full_package() {
     assert_eq!(asset.Type, "Full");
     assert_eq!(asset.FileName, package.name);
     assert_eq!(asset.SHA256, package.sha256);
+    assert_eq!(asset.SHA1, package.sha1);
+    assert_eq!(asset.Size, package.size);
 
     let builder = include_str!("../../../../scripts/build-linux-candidate.sh");
     assert!(builder.contains("OKP_LINUX_CHANNEL=linux-candidate"));

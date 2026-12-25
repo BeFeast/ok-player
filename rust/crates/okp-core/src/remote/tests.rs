@@ -185,8 +185,8 @@ impl Player {
         if token.is_empty() {
             return String::new();
         }
-        let info = b"GET /v1/info HTTP/1.1\r\nHost: okplayer.local\r\n\r\n";
-        let info = exchange(self.server.port(), info).unwrap().json();
+        let info = "GET /v1/info HTTP/1.1\r\nHost: okplayer.local\r\n\r\n";
+        let info = self.send(info).json();
         let phones = self.phones.lock().unwrap();
         let phone = phones.iter().find(|(known, _)| known == token);
         let phone = phone.map_or(CLIENT, |(_, phone)| phone);
@@ -194,10 +194,25 @@ impl Player {
         format!("Authorization: {value}\r\n")
     }
 
+    /// An address that never signed has four places, and the server takes one back only
+    /// after its answer was read. The next request can come first, so it waits here like
+    /// a person would. A busy server reads nothing, so nothing is done twice.
+    fn send(&self, request: &str) -> Answer {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match exchange(self.server.port(), request.as_bytes()) {
+                Some(answer) if answer.status != 503 || answer.code() != "busy" => return answer,
+                _ => assert!(Instant::now() < end, "no place for {request}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn get(&self, target: &str, token: &str) -> Answer {
         let auth = self.authorization(token, "GET", target, "");
-        let request = format!("GET {target} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}\r\n");
-        exchange(self.server.port(), request.as_bytes()).unwrap()
+        self.send(&format!(
+            "GET {target} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}\r\n"
+        ))
     }
 
     fn post(&self, target: &str, token: &str, body: &Value) -> Answer {
@@ -207,7 +222,7 @@ impl Player {
             "POST {target} HTTP/1.1\r\nHost: okplayer.local\r\n{auth}Content-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        exchange(self.server.port(), request.as_bytes()).unwrap()
+        self.send(&request)
     }
 
     pub(super) fn prompt(&self) -> PairingPrompt {
@@ -550,12 +565,13 @@ fn silent_connections_cannot_take_unlimited_places() {
         })
         .collect();
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(player.get("/v1/info", "").code(), "busy");
+    let info = b"GET /v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert_eq!(exchange(port, info).unwrap().code(), "busy");
     for stream in held {
         let _ = stream.shutdown(Shutdown::Both);
     }
     let end = Instant::now() + Duration::from_secs(10);
-    while player.get("/v1/info", "").status != 200 {
+    while exchange(port, info).is_none_or(|answer| answer.status != 200) {
         assert!(Instant::now() < end, "places were not given back");
         std::thread::sleep(Duration::from_millis(20));
     }

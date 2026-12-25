@@ -33,6 +33,34 @@ public sealed class YouTubeWatch(Func<IYouTubePage> open)
         Then(() => (_page ??= open()).Progress(url, position, duration, finished));
     }
 
+    /// <summary>The watch history was cleared, also in a private session: forget how far each video got.</summary>
+    /// <param name="window">As for <see cref="Report"/>.</param>
+    /// <returns>False when what was watched may still be saved.</returns>
+    public async Task<bool> ClearedAsync(YouTubeBrowser? window)
+    {
+        _last = null;
+        Release(); // and with it what an open page remembers
+        var cleared = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Then(() =>
+        {
+            bool done = false;
+            try
+            {
+                if (window is null)
+                    done = YouTubePage.ClearWatched(_page ??= open()).Error is null;
+            }
+            finally
+            {
+                cleared.SetResult(done);
+            }
+        });
+        bool gone = await cleared.Task; // a report that was still on its way to the disk is written before
+        return window is null ? gone : await window.ClearWatchedAsync();
+    }
+
+    /// <summary>The account was signed out or replaced: let go of its lists, which the page read when it opened.</summary>
+    public void AccountReplaced() => Release();
+
     /// <summary>The player closes: wait for what is still being written, but not for long.</summary>
     public void Finish(TimeSpan limit)
     {

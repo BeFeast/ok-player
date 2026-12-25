@@ -44,6 +44,10 @@ pub struct ParkedLane<Q> {
     pub queue: Q,
     /// Seconds into the current item.
     pub position: f64,
+    /// It had loaded and come to `position`. Otherwise that is where it was to go.
+    pub arrived: bool,
+    /// `position` was set or reached in a private session: see [`crate::queue_handoff`].
+    pub private: bool,
     pub paused: bool,
     pub title: String,
 }
@@ -157,6 +161,12 @@ impl<Q> MediaLanes<Q> {
         }
     }
 
+    /// `parked` waits from now on, under the lane in front and in place of what waited.
+    pub fn park(&mut self, parked: ParkedLane<Q>) {
+        debug_assert_ne!(parked.lane, self.active);
+        self.parked = Some(parked);
+    }
+
     /// Forget a parked lane (its media was closed for good).
     pub fn drop_parked(&mut self) -> Option<ParkedLane<Q>> {
         self.parked.take()
@@ -172,6 +182,8 @@ mod tests {
             lane,
             queue: queue.to_owned(),
             position,
+            arrived: true,
+            private: false,
             paused: false,
             title: queue.to_owned(),
         }
