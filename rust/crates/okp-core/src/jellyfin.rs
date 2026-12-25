@@ -43,6 +43,7 @@ mod visibility;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
@@ -575,6 +576,14 @@ impl Jellyfin {
                         return Ok(reply);
                     }
                     Action::Children(page) => {
+                        let folder = page.key();
+                        // A phone met the refusal, and the window still shows what it closed.
+                        let closed = !self.libraries.is_open(&folder);
+                        if closed && self.remote.untold.contains(&folder) {
+                            let mut reply = libraries::refusal();
+                            self.tell_refused(&mut reply);
+                            return Ok(reply);
+                        }
                         let mut reply = self.libraries.children(
                             server,
                             visibility,
@@ -583,21 +592,9 @@ impl Jellyfin {
                             page,
                         )?;
                         if reply["accessDenied"] == true {
-                            // Saved rows were proven one by one, not through a folder.
-                            let closed = self.libraries.take_refused();
-                            let folders = closed.iter().map(|(root, folder)| {
-                                json!({"root":root.simple().to_string(),
-                                    "id":folder.simple().to_string()})
-                            });
-                            reply["closed"] = folders.collect();
-                            if let Some(stream) = &mut self.tv_stream {
-                                let TvStream { id, source, .. } = stream;
-                                if !source.survives(&closed, &self.catalogue, id) {
-                                    self.tv_stream = None;
-                                }
-                            }
-                            self.music.close(&self.libraries.gone(&closed));
-                            reply["queued"] = self.queue.revoke_folders(&closed, &self.catalogue);
+                            self.tell_refused(&mut reply);
+                        } else {
+                            self.opens_again(folder);
                         }
                         return Ok(reply);
                     }
@@ -1133,6 +1130,54 @@ impl Jellyfin {
 impl Drop for Jellyfin {
     fn drop(&mut self) {
         self.clear_playback();
+    }
+}
+
+impl Jellyfin {
+    /// The server refused a folder. What that closed is closed for the window and for phones alike,
+    /// whoever has asked. Saved rows were proven one by one, not through a folder.
+    fn close_refused(&mut self) -> HashSet<(Uuid, Uuid)> {
+        let closed = self.libraries.take_refused();
+        if closed.is_empty() {
+            return closed;
+        }
+        let mut titles = self.catalogue.titles_in(&closed);
+        titles.extend(self.remote.catalogue.titles_in(&closed));
+        titles.extend(self.queue.titles_in(&closed));
+        let stream = self.tv_stream.as_ref();
+        let stream = stream.filter(|stream| stream.source.touches(&closed));
+        titles.extend(stream.map(|stream| stream.id.clone()));
+        self.catalogue.forget_folders(&closed, &titles);
+        self.remote.catalogue.forget_folders(&closed, &titles);
+        if let Some(stream) = &mut self.tv_stream {
+            let TvStream { id, source, .. } = stream;
+            if !source.survives(&closed, &self.catalogue, id) {
+                self.tv_stream = None;
+            }
+        }
+        self.music.close(&self.libraries.gone(&closed));
+        self.queue.revoke_folders(&closed, &self.catalogue);
+        closed
+    }
+
+    /// Say in the window's reply what is closed, also by the refusals that phones have met.
+    fn tell_refused(&mut self, reply: &mut Value) {
+        let mut closed = self.close_refused();
+        closed.extend(self.remote.untold.drain());
+        let folders = closed.iter().map(|(root, folder)| {
+            json!({"root":root.simple().to_string(), "id":folder.simple().to_string()})
+        });
+        reply["closed"] = folders.collect();
+        reply["queued"] = self.queue.rows();
+    }
+
+    /// `folder` was read, so nothing of an earlier refusal is left to tell about it, nor about what
+    /// it lists.
+    fn opens_again(&mut self, folder: (Uuid, Uuid)) {
+        let open = |key: &(Uuid, Uuid)| key.0 != key.1 && self.libraries.is_open(key);
+        self.remote
+            .untold
+            .retain(|key| *key != folder && !open(key));
     }
 }
 
