@@ -268,6 +268,7 @@ final class JellyfinLibrary {
             // A context menu can outlive the shelf that presented it.
             if let newValue, !containsResult(newValue) && !viewingHistory.contains(newValue)
                 && !containsLookup(newValue) && !offered.contains(newValue) && !containsVideo(newValue) && nextEpisode != newValue { return }
+            if newValue != nil { clearRefusal() }
             selectedTitle = newValue
         }
     }
@@ -1155,6 +1156,7 @@ final class JellyfinLibrary {
         guard user != nil, !applyingVisibility, selection == nil, directory === page,
               let root = folders.first, musicGrid == nil,
               song?.playableTrack ?? page.entries.contains(where: \.playableTrack) else { return }
+        clearRefusal()
         trackLists[ObjectIdentifier(page.node)] = folders
         musicSession.start(page, from: song, in: root, library: self)
     }
@@ -1172,6 +1174,7 @@ final class JellyfinLibrary {
     private func restoreList(_ path: [JellyfinDirectory]) {
         guard user != nil, !applyingVisibility, let root = path.first,
               libraries.contains(where: { $0 === root.node }) else { return }
+        clearRefusal()
         selection = nil
         if shelf != .home || !searchTerm.isEmpty { show(.home) } else { query = "" }
         if let current = folders.first, current !== root { savePath() }
@@ -1320,13 +1323,25 @@ final class JellyfinLibrary {
             for node in path[depth...].flatMap(\.held) { albumPages[ObjectIdentifier(node)] = nil }
             return (Array(path[..<depth]), Array(path[depth...]))
         }
-        let ended = musicSession.withdraw(closed)
-        trackLists = trackLists.filter { split($0.value).left.isEmpty }
+        let message = reply.error ?? "Jellyfin does not allow access to this folder."
+        let shown = [directory, musicGrid], rows = shown.map { $0?.entries.count }
+        let ended = musicSession.withdraw(closed, message: message)
+        for (list, path) in trackLists {
+            // The same list can be open through another folder. Only the way to it is shorter then.
+            guard let root = path.first?.node, let last = path.last, !closed(root, last.node) else {
+                trackLists[list] = nil
+                continue
+            }
+            trackLists[list] = split(path.filter { !closed(root, $0.node) }).open
+        }
         for (root, path) in savedPaths {
             let open = split(path).open
             savedPaths[root] = open.isEmpty ? nil : open
         }
         let (open, left) = split(folders)
+        // The viewer looks at a page that has lost a row.
+        let missed = left.isEmpty && selection == nil && directory?.photo == nil
+            && shown.map { $0?.entries.count } != rows
         if !left.isEmpty {
             // Films that were opened from this one go with it.
             if let film = trail.first ?? selection, left.contains(where: { page in
@@ -1339,12 +1354,13 @@ final class JellyfinLibrary {
             viewingChanged?()
         }
         // Whoever has gone elsewhere is told when they open it again.
-        guard ended || !left.isEmpty else { return }
-        problem = reply.error ?? "Jellyfin does not allow access to this folder."
-        refusal = problem
+        guard ended || missed || !left.isEmpty else { return }
+        problem = message
+        refusal = message
     }
 
-    private func clearRefusal() {
+    /// The viewer has gone on to something that was not refused.
+    func clearRefusal() {
         if refusal != nil, problem == refusal { problem = nil }
         refusal = nil
     }

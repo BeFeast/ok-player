@@ -269,6 +269,187 @@ final class JellyfinRefusedFolderTests: XCTestCase {
         XCTAssertEqual(library.playbackTitle(for: source)?.id, "film")
     }
 
+    func testTheMessageLeavesWithTheNextFilmThatIsChosen() throws {
+        let shows = try node("shows"), series = try node("series"), film = try node("film", "Movie")
+        connect(shows)
+        library.openLibrary(shows)
+        try list(series, film)
+        library.openFolder(series)
+        try refuse("shows", "series")
+        XCTAssertEqual(library.problem, denied)
+        library.selectVideo(film)
+        XCTAssertEqual(library.selection?.id, "film")
+        XCTAssertNil(library.problem)
+    }
+
+    func testTheMessageLeavesWithTheNextAlbumThatIsPlayed() throws {
+        let studio = try node("studio", music: true)
+        let album = try node("album", "MusicAlbum"), other = try node("other", "MusicAlbum")
+        connect(studio)
+        library.openLibrary(studio)
+        try list(album, other)
+        library.openAlbum(album)
+        try refuse("studio", "album")
+        XCTAssertEqual(library.problem, denied)
+        library.playMusic(other, from: nil)
+        XCTAssertNil(library.problem)
+    }
+
+    func testTheMessageLeavesWithTheListThatPlays() throws {
+        let mixed = try node("mixed"), one = try node("one"), two = try node("two"), song = try node("song", "Audio")
+        connect(mixed)
+        library.openLibrary(mixed)
+        let page = try XCTUnwrap(library.directory)
+        try list(song, one, two)
+        library.openFolder(one)
+        try refuse("mixed", "one")
+        XCTAssertEqual(library.problem, denied)
+        library.playTracks(in: page, from: song)
+        XCTAssertNil(library.problem)
+        try XCTUnwrap(grants.last)(JellyfinReply(stream: "okpjellyfin://song"))
+        library.openFolder(two)
+        try refuse("mixed", "two")
+        XCTAssertEqual(library.problem, denied)
+        library.openAlbum(mixed) // Show Album
+        XCTAssertTrue(library.directory === page)
+        XCTAssertNil(library.problem)
+    }
+
+    /// `old` plays, its library is refused, and `new` of another one is about to play.
+    private func startNewWhileOldIsClosed() throws {
+        let studio = try node("studio", music: true), live = try node("live", music: true)
+        let old = try node("old", "MusicAlbum"), new = try node("new", "MusicAlbum")
+        connect(studio, live)
+        library.openLibrary(studio)
+        try list(old, next: 36)
+        try play(old, song: "song")
+        library.loadMore(try XCTUnwrap(library.musicGrid))
+        let refusal = pending.removeFirst()
+        library.openLibrary(live)
+        try list(new)
+        library.playMusic(new, from: nil)
+        refusal(JellyfinReply(error: denied, accessDenied: true, closed: [
+            JellyfinClosedFolder(root: "studio", id: "studio"), JellyfinClosedFolder(root: "studio", id: "old"),
+        ]))
+        XCTAssertEqual(library.musicTrack?.id, "song")
+    }
+
+    func testAClosedAlbumEndsWhenTheSongsOfTheNextOneDoNotCome() throws {
+        try startNewWhileOldIsClosed()
+        try answer(JellyfinReply(error: "Offline"))
+        XCTAssertNil(library.musicTrack)
+        XCTAssertEqual(decoder.stops, 1)
+        XCTAssertEqual(library.musicError, "Offline")
+    }
+
+    func testAClosedAlbumEndsWhenTheNextSongDoesNotOpen() throws {
+        try startNewWhileOldIsClosed()
+        try list(node("fresh", "Audio"))
+        XCTAssertEqual(library.musicTrack?.id, "song")
+        try XCTUnwrap(grants.last)(JellyfinReply(error: "No such song"))
+        XCTAssertNil(library.musicTrack)
+        XCTAssertEqual(library.musicError, "No such song")
+    }
+
+    func testAClosedAlbumEndsWhenTheNextStartIsCancelledOrRefused() throws {
+        try startNewWhileOldIsClosed()
+        library.dismiss()
+        XCTAssertNil(library.musicTrack)
+        XCTAssertEqual(library.musicError, denied)
+        let live = try XCTUnwrap(library.libraries.last), new = try XCTUnwrap(library.musicGrid?.entries.first)
+        try answer(JellyfinReply(error: "Offline")) // of the start that was cancelled
+        try play(new, song: "fresh")
+        XCTAssertTrue(library.musicSession.root?.node === live)
+        library.dismiss()
+        XCTAssertEqual(library.musicTrack?.id, "fresh", "nothing of it is closed")
+    }
+
+    func testAClosedAlbumEndsWithARefusalOfTheNextOne() throws {
+        try startNewWhileOldIsClosed()
+        try refuse("live", "new")
+        XCTAssertNil(library.musicTrack)
+        XCTAssertFalse(library.musicLoading)
+        XCTAssertEqual(library.problem, denied)
+    }
+
+    func testARowThatLeavesThePageOnScreenIsNotSilent() throws {
+        let shows = try node("shows"), series = try node("series"), other = try node("other")
+        connect(shows)
+        library.openLibrary(shows)
+        try list(series, other)
+        library.openFolder(series)
+        library.backToParent()
+        try refuse("shows", "series")
+        XCTAssertEqual(library.directory?.entries.map(\.id), ["other"])
+        XCTAssertEqual(library.problem, denied)
+    }
+
+    func testARowThatLeavesThePageOfAPlayingListIsNotSilent() throws {
+        let mixed = try node("mixed"), one = try node("one")
+        connect(mixed)
+        library.openLibrary(mixed)
+        let page = try XCTUnwrap(library.directory)
+        try list(node("song", "Audio"), one)
+        library.playTracks(in: page, from: nil)
+        try XCTUnwrap(grants.last)(JellyfinReply(stream: "okpjellyfin://song"))
+        library.openFolder(one)
+        library.backToParent()
+        try refuse("mixed", "one")
+        XCTAssertEqual(page.entries.map(\.id), ["song"])
+        XCTAssertEqual(library.problem, denied)
+        XCTAssertEqual(library.musicTrack?.id, "song")
+    }
+
+    func testAListKeepsItsPlaceWhenItsFirstVisibleRowIsRefused() throws {
+        let shows = try node("shows")
+        connect(shows)
+        library.openLibrary(shows)
+        let page = try XCTUnwrap(library.directory)
+        let rows = try ["x1", "y1", "x2", "y2", "y3"].map { try node($0) }
+        try answer(JellyfinReply(entries: rows))
+        func refuseRow(_ index: Int) throws {
+            library.openFolder(rows[index])
+            try refuse("shows", rows[index].id)
+        }
+        page.filter = "x"
+        page.anchor = "x1"
+        page.filteredAnchor = "x1"
+        try refuseRow(0)
+        XCTAssertEqual(page.anchor, "y1")
+        XCTAssertEqual(page.filteredAnchor, "x2", "the row beside it that the filter shows")
+        page.anchor = "y3"
+        try refuseRow(4)
+        XCTAssertEqual(page.anchor, "y2", "there is none after it")
+        try refuseRow(1)
+        XCTAssertEqual(page.anchor, "y2")
+        XCTAssertEqual(page.filteredAnchor, "x2")
+    }
+
+    func testAPlayingListStaysWhenOnlyOneOfItsFoldersIsRefused() throws {
+        let shows = try node("shows"), folder = try node("folder"), songs = try node("songs", "Playlist")
+        connect(shows)
+        library.openLibrary(shows)
+        try list(folder)
+        library.openFolder(folder)
+        let above = try XCTUnwrap(library.directory)
+        try list(songs, next: 36)
+        library.openFolder(songs)
+        let page = try XCTUnwrap(library.directory)
+        try list(node("song", "Audio"))
+        library.playTracks(in: page, from: nil)
+        try XCTUnwrap(grants.last)(JellyfinReply(stream: "okpjellyfin://song"))
+        library.backToParent()
+        library.loadMore(above)
+        // Another folder lists it as well, so the core has not closed it.
+        try refuse("shows", "folder")
+        XCTAssertEqual(library.musicTrack?.id, "song")
+        library.openAlbum(songs)
+        XCTAssertTrue(library.directory === page)
+        XCTAssertEqual(library.folders.map(\.node.id), ["shows", "songs"])
+        library.playMusic(songs, from: nil)
+        XCTAssertEqual(grants.count, 2, "its songs are still granted")
+    }
+
     func testOnlyWhatTheCoreTakesOutLeavesTheQueue() throws {
         let films = try node("films"), shows = try node("shows")
         let kept = try node("kept", "Movie"), gone = try node("gone", "Movie")

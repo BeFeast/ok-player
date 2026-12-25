@@ -71,12 +71,26 @@ final class JellyfinDirectory {
     func withdraw(_ closed: (JellyfinNode) -> Bool) -> [JellyfinNode] {
         let gone = (entries + retained.values).filter { $0.folder && closed($0) }
         guard !gone.isEmpty else { return [] }
+        // The list stays where it is when its first visible row goes. Each saved row is one of those
+        // that its filter shows.
+        let term = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        anchor = neighbour(of: anchor, in: entries.filter { $0.kind != "MusicAlbum" || $0.matchesMusicSearch(term) },
+                           without: closed)
+        filteredAnchor = neighbour(of: filteredAnchor,
+                                   in: entries.filter { term.isEmpty || DirectoryCaption($0).matches(term) }, without: closed)
         entries.removeAll { $0.folder && closed($0) }
         for node in gone {
             retained[node.id] = nil
             seen.remove(node.id)
         }
         return gone
+    }
+
+    private func neighbour(of id: String?, in rows: [JellyfinNode],
+                           without closed: (JellyfinNode) -> Bool) -> String? {
+        func stays(_ node: JellyfinNode) -> Bool { !node.folder || !closed(node) }
+        guard let id, let place = rows.firstIndex(where: { $0.id == id }), !stays(rows[place]) else { return id }
+        return (rows[place...].first(where: stays) ?? rows[..<place].last(where: stays))?.id
     }
 
     /// Every row of this list, including those of the previous order.

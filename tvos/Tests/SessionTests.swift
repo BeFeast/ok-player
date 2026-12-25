@@ -222,6 +222,102 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(slow.error, "Access denied")
     }
 
+    /// Answers of the server that come when the test says so.
+    @MainActor private final class Held {
+        var asked = [String]()
+        private var waiting = [String: CheckedContinuation<TVReply, Never>]()
+        func wait(_ page: String) async -> TVReply { await withCheckedContinuation { waiting[page] = $0 } }
+        func answer(_ page: String, _ reply: TVReply) async {
+            await until(page) { self.waiting[page] != nil }
+            waiting.removeValue(forKey: page)?.resume(returning: reply)
+        }
+        func isAsked(_ page: String) async { await until(page) { self.asked.last == page } }
+        /// Never for ever: a session that goes wrong must fail the test, not hang it.
+        private func until(_ page: String, _ ready: () -> Bool) async {
+            for _ in 0..<100_000 where !ready() { await Task.yield() }
+            if !ready() { XCTFail("nobody asks for \(page), but for \(asked)") }
+        }
+    }
+
+    /// The second page of `album` and the library `films` are answered by hand.
+    @MainActor private func heldLibraries(_ held: Held, rootFails: @escaping () -> Bool = { false }) async throws -> TVSession {
+        let films = TVItem(id: "films", title: "Films", kind: "CollectionFolder", folder: true, collection: "movies")
+        let session = TVSession(store: MemoryStore(try TVGrant.enroll(fields))) { [self] request in
+            switch request["action"] as? String {
+            case "restore": return TVReply(user: "Ada")
+            case "visibility": return TVReply(libraries: [root, films])
+            case "children":
+                let page = "\(request["parent"] as? String ?? "") \(request["offset"] as? Int ?? 0)"
+                held.asked.append(page)
+                switch page {
+                case "root 0": return rootFails() ? TVReply(error: "Offline") : TVReply(entries: [album])
+                case "album 0": return TVReply(entries: [], nextOffset: 36)
+                default: return await held.wait(page)
+                }
+            default: return TVReply()
+            }
+        }
+        await session.start()
+        await session.open([root, album])
+        return session
+    }
+
+    private let refusal = TVReply(error: "Access denied", accessDenied: true)
+
+    @MainActor func testARefusalThatCameTooLateIsNotForgotten() async throws {
+        let held = Held(), session = try await heldLibraries(held)
+        let late = Task { await session.open([root, album], offset: 36) }
+        await held.isAsked("album 36")
+        let films = Task { await session.open([session.libraries[1]]) }
+        await held.isAsked("films 0")
+        await held.answer("album 36", refusal)
+        await late.value
+        XCTAssertNil(session.error, "the viewer waits for something else")
+        await held.answer("films 0", refusal)
+        await films.value
+        XCTAssertEqual(held.asked.last, "root 0", "the album is closed")
+        XCTAssertEqual(session.path, [root])
+        XCTAssertEqual(session.error, "Access denied")
+    }
+
+    @MainActor func testARefusalFromBeforeARefreshSaysNothingAboutTheNewList() async throws {
+        let held = Held(), session = try await heldLibraries(held)
+        let late = Task { await session.open([root, album], offset: 36) }
+        await held.isAsked("album 36")
+        await session.refresh()
+        XCTAssertEqual(session.entries, [album])
+        await held.answer("album 36", refusal)
+        await late.value
+        let films = Task { await session.open([session.libraries[1]]) }
+        await held.answer("films 0", refusal)
+        await films.value
+        XCTAssertEqual(session.path, [root])
+        XCTAssertEqual(session.entries, [album])
+    }
+
+    @MainActor func testAFolderThatIsListedAgainIsNotClosedAnyMore() async throws {
+        let held = Held(), session = try await heldLibraries(held)
+        let more = Task { await session.open([root, album], offset: 36) }
+        await held.answer("album 36", refusal)
+        await more.value
+        XCTAssertEqual(session.entries, [album], "the library has listed it again")
+        let films = Task { await session.open([session.libraries[1]]) }
+        await held.answer("films 0", refusal)
+        await films.value
+        XCTAssertEqual(session.entries, [album])
+    }
+
+    @MainActor func testAnErrorOfTheFolderAboveIsNotHiddenByTheRefusal() async throws {
+        var fails = false
+        let held = Held(), session = try await heldLibraries(held, rootFails: { fails })
+        fails = true
+        let more = Task { await session.open([root, album], offset: 36) }
+        await held.answer("album 36", refusal)
+        await more.value
+        XCTAssertEqual(session.path, [root])
+        XCTAssertEqual(session.error, "Offline")
+    }
+
     @MainActor func testAnOrdinaryErrorClosesNothing() async throws {
         let session = try await twoLibraries { _ in TVReply(error: "This account is closed now.") }
         let films = session.libraries[1]
