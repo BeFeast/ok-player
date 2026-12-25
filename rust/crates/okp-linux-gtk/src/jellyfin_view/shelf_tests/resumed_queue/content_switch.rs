@@ -144,7 +144,8 @@ fn the_music_page_lists_and_plays_what_the_content_policy_allows() {
         assert_eq!(found(&music), ["An Album"]);
         assert!(music.shows_jellyfin());
 
-        // The policy gets through, and the albums after it do not.
+        // The policy gets through, and the albums after it do not: the second failure in a row.
+        let longer_ago = Instant::now().checked_sub(Duration::from_secs(61));
         player.library.model.borrow_mut().music_albums.clear();
         player.library.notify_music_albums();
         server.host.away.store(true, Ordering::SeqCst);
@@ -155,7 +156,7 @@ fn the_music_page_lists_and_plays_what_the_content_policy_allows() {
         player
             .library
             .albums_failed
-            .set(player.library.albums_failed.get().and(long_ago()));
+            .set(player.library.albums_failed.get().and(longer_ago));
         player.poll();
         assert_eq!(found(&music), ["An Album"]);
         // The viewer goes to Local while they are gone, and stays there.
