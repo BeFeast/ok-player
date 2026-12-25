@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
 use okp_core::hand_picked_tracks::{HandPickedTracks, Opens, PickedTracks, TrackSlot};
-use okp_core::history::{HistoryOpenIntent, Preferences, trash_unloads_current_source};
+use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
 use okp_core::integration::evaluate_integration_status;
 use okp_core::launch_args::{self, TrackSelection};
 use okp_core::ok_player_uri::{
@@ -23,7 +23,7 @@ use okp_core::osc_overflow;
 use okp_core::player::{
     ChapterInfo, CommandOutcome, CommandReply, CommandResult, EndReason as CoreEndReason,
     PlaybackStatus, PlayerCommand, PlayerError, PlayerErrorKind, PlayerEvent, PropertyChange,
-    TrackInfo, TrackKind as CoreTrackKind,
+    TrackKind as CoreTrackKind,
 };
 use okp_core::playlist::{PlaylistItem, RepeatMode as CoreRepeatMode};
 use okp_core::raw_mpv_config::startup_options;
@@ -65,9 +65,7 @@ use crate::clip_stream::ClipStream;
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation, StagedSelectionPoll};
-use crate::history::{
-    FileChoices, HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory,
-};
+use crate::history::{HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
 use crate::karaoke::{EngineStep, SessionKaraoke};
 use crate::local_handoff::{
@@ -9271,23 +9269,8 @@ impl State {
             }
             picks
         };
-        let known = self.history.own_choices().map(|own| {
-            let own = FileChoices::for_loaded_file(&own, |kind, id| {
-                tracks
-                    .iter()
-                    .any(|track| track.kind == kind && track.id == id)
-            });
-            without_named(PickedTracks {
-                audio: own.audio,
-                subtitle: own.subtitle,
-                secondary_subtitle: own.secondary_subtitle,
-            })
-        });
-        let picked = without_named(self.hand_picked.loaded(tracks, known));
-        let first = picked.subtitle.unwrap_or_else(|| {
-            let mut subtitles = tracks.iter().filter(|t| t.kind == CoreTrackKind::Subtitle);
-            subtitles.find(|track| track.selected).map(|track| track.id)
-        });
+        let known = self.history.own_tracks(tracks).map(without_named);
+        let picked = without_named(self.hand_picked.loaded(tracks, known)).fitting(tracks);
         let mut failed = None;
         for (kind, pick) in [
             (TrackKind::Audio, picked.audio),
@@ -9298,27 +9281,17 @@ impl State {
                 failed = Some(message);
                 continue;
             }
-            let choice = match kind {
+            let slot = match kind {
                 TrackKind::Audio => {
                     self.explicit_audio_off = id.is_none();
-                    Preferences {
-                        audio_enabled: Some(id.is_some()),
-                        audio_track_id: id,
-                        ..Preferences::default()
-                    }
+                    TrackSlot::Audio
                 }
-                TrackKind::Subtitle => Preferences {
-                    subtitle_enabled: Some(id.is_some()),
-                    subtitle_track_id: id,
-                    ..Preferences::default()
-                },
+                TrackKind::Subtitle => TrackSlot::Subtitle,
             };
+            let choice = PickedTracks::only(slot, id).into();
             self.history.record_choice(choice, now);
         }
-        // One track is not both: the first subtitles of this file may be its own choice.
-        if let Some(id) = picked.secondary_subtitle
-            && (id.is_none() || id != first)
-        {
+        if let Some(id) = picked.secondary_subtitle {
             match engine.select_secondary_subtitle(id) {
                 Ok(()) => {
                     self.tracks.set_asked_secondary(id);
@@ -10185,7 +10158,7 @@ impl State {
                 observation.subtitle_delay,
             )));
         self.machine.apply_event(PlayerEvent::Tracks(
-            observation.tracks.iter().map(core_track).collect(),
+            observation.tracks.iter().map(tracks::core_track).collect(),
         ));
         // The engine has no chapters of a partial copy until the session hands them over,
         // and drops them before it reports the end of a file.
@@ -10303,21 +10276,6 @@ fn is_loaded(status: PlaybackStatus) -> bool {
 /// describe no file and must not overwrite what the session preserves.
 fn engine_media_unloading(observation: &Observation) -> bool {
     observation.playback.time_pos.is_none() && observation.playback.duration.is_none()
-}
-
-fn core_track(track: &okp_mpv::Track) -> TrackInfo {
-    TrackInfo {
-        id: track.id,
-        kind: match track.kind {
-            okp_mpv::TrackKind::Audio => CoreTrackKind::Audio,
-            okp_mpv::TrackKind::Subtitle => CoreTrackKind::Subtitle,
-        },
-        selected: track.selected,
-        external: track.external,
-        default: track.default,
-        title: track.title.clone(),
-        lang: track.lang.clone(),
-    }
 }
 
 /// A title for media the engine has not named yet: the file name, or the URL.

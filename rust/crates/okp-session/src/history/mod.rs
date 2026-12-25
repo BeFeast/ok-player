@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use okp_core::hand_picked_tracks::PickedTracks;
 use okp_core::history::{HistoryMarks, HistoryOpenIntent, Preferences};
 use okp_core::history_format::{self, LocalDateTime};
 use okp_core::nfo_metadata::HistoryTitleUpdate;
@@ -558,12 +559,21 @@ impl SessionHistory {
         }
     }
 
-    /// The choices of the open media, when History had an entry for it before it opened. They can
-    /// be none.
-    pub(crate) fn own_choices(&self) -> Option<Preferences> {
+    /// The tracks that History has for the open media, which has loaded with `tracks`, when it had
+    /// an entry for it before that opened. They can be none.
+    pub(crate) fn own_tracks(&self, tracks: &[TrackInfo]) -> Option<PickedTracks> {
         let current = self.current.as_ref().filter(|current| current.known)?;
         let choices = self.store.playback_preferences_for_source(&current.source);
-        Some(choices.unwrap_or_default())
+        let own = FileChoices::for_loaded_file(&choices.unwrap_or_default(), |kind, id| {
+            tracks
+                .iter()
+                .any(|track| track.kind == kind && track.id == id)
+        });
+        Some(PickedTracks {
+            audio: own.audio,
+            subtitle: own.subtitle,
+            secondary_subtitle: own.secondary_subtitle,
+        })
     }
 
     /// How the media the history follows was opened. The first video of a playlist page opens

@@ -1166,7 +1166,7 @@ fn engine_options(config: &SessionConfig) -> Vec<(String, String)> {
         // would carry into the next file (which may then have nothing to play).
         (
             "reset-on-next-file".to_owned(),
-            "aid,sid,secondary-sid,sub-delay,audio-delay,ab-loop-a,ab-loop-b".to_owned(),
+            okp_core::hand_picked_tracks::PER_FILE_OPTIONS.to_owned(),
         ),
         // The pinned macOS runtime has no Lua, so it exposes no osc option.
         #[cfg(not(target_os = "macos"))]

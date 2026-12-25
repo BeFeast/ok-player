@@ -146,6 +146,14 @@ impl HistoryStore {
         self.0.refresh(report)
     }
 
+    /// The tracks History has for the open media; see [`ShellHistory::own_tracks`].
+    pub fn own_tracks(
+        &self,
+        tracks: &[okp_core::player::TrackInfo],
+    ) -> Option<okp_core::hand_picked_tracks::PickedTracks> {
+        self.0.own_tracks(tracks)
+    }
+
     /// Record a choice the user made; see [`ShellHistory::choose`].
     pub fn choose(&mut self, choice: PlaybackPreferences) {
         self.0.choose(choice);

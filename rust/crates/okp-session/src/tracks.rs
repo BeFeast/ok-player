@@ -23,6 +23,23 @@ use serde::{Deserialize, Serialize};
 use crate::engine::Observation;
 use crate::protocol::{Command, SessionSnapshot, Status, Track, TrackKind};
 
+/// A track of the engine as the core knows it.
+#[must_use]
+pub fn core_track(track: &okp_mpv::Track) -> okp_core::player::TrackInfo {
+    okp_core::player::TrackInfo {
+        id: track.id,
+        kind: match track.kind {
+            okp_mpv::TrackKind::Audio => okp_core::player::TrackKind::Audio,
+            okp_mpv::TrackKind::Subtitle => okp_core::player::TrackKind::Subtitle,
+        },
+        selected: track.selected,
+        external: track.external,
+        default: track.default,
+        title: track.title.clone(),
+        lang: track.lang.clone(),
+    }
+}
+
 /// How far the subtitle size keys move the size, as on Linux.
 pub const SUBTITLE_SCALE_STEP: f64 = 0.1;
 

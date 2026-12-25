@@ -316,7 +316,10 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
             || state.remote.is_unnamed(state.source_generation)
             || !chosen && names_nothing(&state)
     };
-    let loads = copy || load_chosen_item(state, row.clone(), open_intent(chosen), private);
+    let loads = copy
+        || crate::playlist_ops::in_queue(state, || {
+            load_chosen_item(state, row.clone(), open_intent(chosen), private)
+        });
     // It is saved while it plays, as any page the viewer opens.
     if loads
         && !copy
@@ -525,7 +528,8 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    let loaded = load_playlist_item(state, current.clone(), false);
+    let loaded =
+        crate::playlist_ops::in_queue(state, || load_playlist_item(state, current.clone(), false));
     let shared = state;
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
@@ -731,6 +735,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
             state.lanes.park(away);
             state.parked_opened_as = None; // it was that of what is replaced
             state.parked_row_is_new = false;
+            state.parked_choices = Default::default();
             state.remote.parked_again(unnamed);
             return true;
         }
@@ -945,7 +950,7 @@ fn is_as_it_was(now: &PutAway, before: &PutAway) -> bool {
 }
 
 /// One row, also when it is a Jellyfin title that got another address in between.
-fn same_title(one: &PlaylistItem, other: &PlaylistItem) -> bool {
+pub(crate) fn same_title(one: &PlaylistItem, other: &PlaylistItem) -> bool {
     let title = |row: &PlaylistItem| match row {
         PlaylistItem::Url(url) => okp_core::jellyfin::resume_pin(url),
         PlaylistItem::Local(_) => None,
