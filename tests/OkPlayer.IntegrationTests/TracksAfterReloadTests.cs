@@ -48,7 +48,7 @@ public sealed class TracksAfterReloadTests : IDisposable
                 _answers.Add(ok);
         };
         _mpv.Initialize();
-        _mpv.KeepTracksToTheirFile();
+        _mpv.KeepChoicesToTheirFile();
     }
 
     public void Dispose()
@@ -177,6 +177,53 @@ public sealed class TracksAfterReloadTests : IDisposable
         wave.Write("data"u8); wave.Write(Bytes); wave.Write(new byte[Bytes]);
     }
 
+    /// <summary>The delays and the A-B loop, but not the speed and the volume: the player sets the first for every file, and the
+    /// second is the viewer's for all of them.</summary>
+    [Fact]
+    public void What_was_set_for_one_film_goes_with_it_and_comes_back_with_it()
+    {
+        (string, string)[] set = [("sub-delay", "-0.25"), ("audio-delay", "0.1"), ("ab-loop-a", "1.5"), ("ab-loop-b", "3"), ("speed", "1.5"), ("volume", "60")];
+        string?[] Now() => [.. set.Select(property => _mpv.GetPropertyString(property.Item1))];
+        Load(_two);
+        string?[] fresh = Now();
+        foreach (var (name, value) in set)
+            _mpv.Command("set", name, value);
+        string?[] chosen = Now();
+        Assert.All(chosen.Zip(fresh), pair => Assert.NotEqual(pair.Second, pair.First));
+
+        LoadAgain(_two);
+        Assert.Equal([chosen[0], fresh[1], .. chosen[2..]], Now()); // the viewer cannot change the delay of the sound here
+        Load(_other);
+        Assert.Equal([.. fresh[..4], .. chosen[4..]], Now());
+        Load(_two);
+        Assert.Equal([.. fresh[..4], .. chosen[4..]], Now());
+    }
+
+    /// <summary>Both at once: the delays and the loop end with the episode, and the tracks chosen by hand go on.</summary>
+    [Fact]
+    public void The_next_episode_has_the_tracks_of_the_viewer_and_none_of_the_delays()
+    {
+        string[] names = ["sub-delay", "audio-delay", "ab-loop-a", "ab-loop-b"];
+        string?[] Now() => [.. names.Select(_mpv.GetPropertyString)];
+        Load(_two);
+        string?[] fresh = Now();
+        Choose(1, 1, 2);
+        foreach (var (name, value) in names.Zip(["-0.25", "0.1", "1.5", "3"]))
+            _mpv.Command("set", name, value);
+        string?[] chosen = Now();
+        Assert.All(chosen.Zip(fresh), pair => Assert.NotEqual(pair.Second, pair.First));
+
+        LoadAgain(_two); // as after a song
+        Assert.Equal([chosen[0], fresh[1], .. chosen[2..]], Now());
+        Assert.Equal(("1", "1", "2"), Chosen());
+        Load(_other, inQueue: true);
+        Assert.Equal(fresh, Now());
+        Assert.Equal(("1", "1", "2"), Chosen());
+        Load(_two);
+        Assert.Equal(fresh, Now());
+        Assert.Equal(("2", "2", "no"), Chosen());
+    }
+
     /// <summary>It has one subtitle and no sound, and still plays when the next one is asked for.</summary>
     [Theory]
     [InlineData(false)]
@@ -227,6 +274,8 @@ public sealed class TracksAfterReloadTests : IDisposable
         _player.Opens(open);
         Assert.True(_loaded.TryTake(out _, Soon), "The film did not load.");
         Set(_player.Loaded(Listed("audio"), Listed("sub")));
+        foreach (var (name, value) in look?.OnceLoaded ?? [])
+            _mpv.Command("set", name, value);
         while (_player.NextAgain() is { } file)
             Add(file, again: true);
         Set(_player.Returned([.. Entries("sub").Select(track => (track.Number, track.File))]));
@@ -235,6 +284,7 @@ public sealed class TracksAfterReloadTests : IDisposable
     private void LoadAgain(string film)
     {
         var chosen = Chosen();
+        double? Number(string name) => _mpv.GetPropertyDouble(name);
         static int Of(string? number) => number is null or "no" ? -1 : int.Parse(number);
         string? FileOf(string? number) => Entries("sub").FirstOrDefault(track => track.Number == Of(number)).File is { } file
             && _player.Files.Contains(file) ? file : null;
@@ -243,6 +293,7 @@ public sealed class TracksAfterReloadTests : IDisposable
             Audio = Of(chosen.Audio), Subtitle = Of(chosen.Subtitle), SecondSubtitle = Of(chosen.Second),
             SubtitleFile = FileOf(chosen.Subtitle), SecondSubtitleFile = FileOf(chosen.Second),
             SubtitleFiles = [.. _player.Files],
+            SubtitleDelay = Number("sub-delay") ?? 0, LoopFrom = Number("ab-loop-a"), LoopTo = Number("ab-loop-b"),
         });
     }
 

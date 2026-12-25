@@ -167,12 +167,13 @@ public sealed class MpvContext : IDisposable
             CommandAsync("loadfile", pathOrUrl, "replace", "-1", options);
     }
 
-    /// <summary>The tracks that were chosen belong to one file, and the next one begins with the defaults, or with those of the
-    /// viewer's mpv.conf. Without this a number stays for every file after it. The list may hold options of theirs, which stay.
+    /// <summary>The tracks that were chosen, the delays and the A-B loop belong to one file, and the next one begins with the
+    /// defaults, or with those of the viewer's mpv.conf. Without this they stay for every file after it. The same list as in
+    /// <c>okp_session::engine</c>. The list may hold options of theirs, which stay.
     /// Call it once, after <see cref="Initialize"/>.</summary>
-    public void KeepTracksToTheirFile()
+    public void KeepChoicesToTheirFile()
     {
-        foreach (string option in new[] { "aid", "sid", "secondary-sid" })
+        foreach (string option in new[] { "aid", "sid", "secondary-sid", "sub-delay", "audio-delay", "ab-loop-a", "ab-loop-b" })
             CommandAsync("change-list", "reset-on-next-file", "append", option);
     }
 
