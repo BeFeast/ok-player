@@ -1606,6 +1606,22 @@ impl Folder {
         run
     }
 
+    /// The same without the file.
+    fn waiting_alone(&self) -> Run {
+        let video = PlaylistItem::Url(PAGE.to_owned());
+        let list =
+            okp_core::playlist::Playlist::from_items(vec![video.clone()], Some(&video), false);
+        let queue = okp_core::queue_resume::ResumeQueue::capture(&list, 77.0).unwrap();
+        okp_core::queue_resume::prepare_in(&self.root.path().join("config"), queue.slot(), &queue)
+            .unwrap()
+            .commit()
+            .unwrap();
+        let run = self.start();
+        run.until_a_video_waits();
+        assert_eq!((run.items(), run.place()), (vec![video], Some(77.0)));
+        run
+    }
+
     /// The next start has the queue as [`Self::closed_in_a_video`] left it.
     fn comes_back(&self, public: &[PlaylistItem]) {
         let run = self.start();
@@ -1891,8 +1907,17 @@ fn a_folder_chosen_in_a_private_session_stays_private_also_when_play_is_pressed_
     fs::create_dir(&empty).unwrap();
     fs::create_dir(&films).unwrap();
     tone(&films.join("private.wav"), 120);
-    for (chosen, opens) in [(&films, true), (&empty, false)] {
-        let run = folder.waiting();
+    // Play of a video that is alone in its queue makes that queue a public one.
+    for (chosen, opens, alone) in [
+        (&films, true, false),
+        (&films, true, true),
+        (&empty, false, false),
+    ] {
+        let run = if alone {
+            folder.waiting_alone()
+        } else {
+            folder.waiting()
+        };
         let public = run.items();
         run.answer_with(&folder, NEVER);
         run.private(true);
