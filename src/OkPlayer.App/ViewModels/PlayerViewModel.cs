@@ -387,6 +387,7 @@ public partial class PlayerViewModel : ObservableObject
             bool external = e.GetPropertyBool($"track-list/{i}/external") ?? false;
             string? title = e.GetPropertyString($"track-list/{i}/title");
             string? lang = e.GetPropertyString($"track-list/{i}/lang");
+            bool byDefault = e.GetPropertyBool($"track-list/{i}/default") ?? false;
             string baseName = !string.IsNullOrEmpty(title) ? title! : !string.IsNullOrEmpty(lang) ? lang! : $"Track {id}";
 
             if (type == "sub")
@@ -396,8 +397,8 @@ public partial class PlayerViewModel : ObservableObject
                 if (isPrimary) anyPrimary = true;
                 string? file = external ? e.GetPropertyString($"track-list/{i}/external-filename") : null;
                 string ext = external ? $"   {Glyph(0x00B7)} EXT" : string.Empty;
-                subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, File = file, Label = Check(isPrimary) + baseName + ext });
-                secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, File = file, Label = Check(isSecondary) + baseName + ext });
+                subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isPrimary) + baseName + ext });
+                secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isSecondary) + baseName + ext });
             }
             else if (type == "audio" && KaraokeSession.IsStem(external, title))
             {
@@ -410,7 +411,7 @@ public partial class PlayerViewModel : ObservableObject
                 string? codec = e.GetPropertyString($"track-list/{i}/codec");
                 if (!string.IsNullOrEmpty(channels)) parts.Add(channels!);
                 if (!string.IsNullOrEmpty(codec)) parts.Add(codec!.ToUpperInvariant());
-                auds.Add(new TrackInfo { Id = id, Selected = selected, External = external, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
+                auds.Add(new TrackInfo { Id = id, Selected = selected, External = external, Language = lang, Default = byDefault, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
             }
         }
         return (!anyPrimary, secondarySid == "no", stemPlays);

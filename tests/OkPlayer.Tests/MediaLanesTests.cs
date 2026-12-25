@@ -113,6 +113,41 @@ public sealed class MediaLanesTests
         Assert.Equal(MediaLane.Music, lanes.Active);
     }
 
+    /// <summary>The server refuses the album that waits under a film.</summary>
+    [Theory]
+    [InlineData(true)] // the queue is of a private session
+    [InlineData(false)]
+    public void What_waits_loses_only_what_is_refused_and_waits_at_the_next_entry(bool guest)
+    {
+        const string Other = "/music/own.flac", Last = "/music/last.flac";
+        var queue = new Playlist(["a", Song, "b", Other, Last], Song, sort: false);
+        var lanes = new MediaLanes();
+        lanes.Open(MediaLane.Music, inQueue: false, front: null);
+        lanes.Open(null, inQueue: false, new ParkedLane(MediaLane.Music, Song, queue)
+        {
+            Position = 40, Paused = true, Repeat = RepeatMode.All, Shuffle = true, Title = "Song", Withheld = true, Guest = guest,
+        });
+        ParkedLane before = lanes.Parked!;
+        Assert.False(lanes.Withdraw(new HashSet<string> { "a" }, path => path, _ => false));
+        Assert.Same(before, lanes.Parked);
+        Assert.Equal([Song, "b", Other, Last], queue.Items);
+
+        Assert.True(lanes.Withdraw(new HashSet<string> { Song, "b" }, path => "of " + path, path => path == Last));
+        ParkedLane waits = lanes.Parked!;
+        Assert.Equal((Other, MediaLane.Music, "of own"), (waits.Source, waits.Lane, waits.Title));
+        Assert.Same(queue, waits.Queue);
+        Assert.Equal([Other, Last], queue.Items);
+        Assert.Null(waits.Position); // that was of the song
+        Assert.Equal((true, RepeatMode.All, true, true, guest, guest),
+            (waits.Paused, waits.Repeat, waits.Shuffle, waits.Withheld, waits.Guest, waits.Private));
+
+        Assert.True(lanes.Withdraw(new HashSet<string> { Other }, path => path, path => path == Last));
+        Assert.Equal((Last, true), (lanes.Parked!.Source, lanes.Parked.Private));
+        Assert.True(lanes.Withdraw(new HashSet<string> { Last }, path => path, _ => false));
+        Assert.Null(lanes.Parked);
+        Assert.False(lanes.Withdraw(new HashSet<string> { Last }, path => path, _ => false));
+    }
+
     [Fact]
     public void An_album_that_has_played_to_its_end_is_not_parked()
     {

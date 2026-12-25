@@ -2032,7 +2032,7 @@ public sealed partial class PlayerView : UserControl
         RevealChrome();
     }
 
-    private void OnSubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ViewerChose(); Vm.SetSubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
+    private void OnSubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts); Vm.SetSubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
 
     /// <summary>Raised when the user asks to load an external subtitle file; the owning window shows the
     /// picker (it holds the HWND) and calls <see cref="AddSubtitle"/> back.</summary>
@@ -2055,6 +2055,8 @@ public sealed partial class PlayerView : UserControl
     }
 
     private readonly OkPlayer.Core.FilmTracks _filmTracks = new();
+    private IEnumerable<OkPlayer.Core.MediaTrack> Sounds => Vm.AudioTracks.Select(track => track.Track);
+    private IEnumerable<OkPlayer.Core.MediaTrack> Texts => Vm.SubtitleTracks.Select(track => track.Track);
     private OkPlayer.Core.FilmLook? _lookAgain; // while the same film is opened once more
 
     /// <summary>Load an external subtitle file into the running engine and select it. mpv's sub-add with
@@ -2065,7 +2067,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (string.IsNullOrEmpty(path))
             return;
-        _filmTracks.ViewerChose();
+        _filmTracks.AddsSubtitle();
         if (Video.AddSubtitle(path))
             _filmTracks.Asked(path);
         else
@@ -2073,11 +2075,11 @@ public sealed partial class PlayerView : UserControl
         RevealChrome();
     }
 
-    /// <summary>A file has loaded: play the tracks it had, or a launch named. The same film once more gets the subtitle files of
-    /// the viewer back too.</summary>
+    /// <summary>A file has loaded: play the tracks it had, a launch named, or the viewer chose in the entry before. The same
+    /// film once more gets the subtitle files of the viewer back too.</summary>
     private void OnFileLoaded()
     {
-        Vm.SetTracks(_filmTracks.Choice);
+        Vm.SetTracks(_filmTracks.Loaded(Sounds, Texts));
         if (_filmTracks.Returns)
             AddSubtitlesAgain();
     }
@@ -2113,20 +2115,20 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: TrackInfo track })
         {
-            _filmTracks.ViewerChose();
+            _filmTracks.ChoseSubtitle(track.Id, Texts);
             Vm.SelectSubtitle(track);
         }
         SubtitleFlyout.Hide();   // picking a track dismisses the switcher (the Delay/Size steppers don't)
         RevealChrome();
     }
 
-    private void OnSecondarySubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ViewerChose(); Vm.SetSecondarySubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
+    private void OnSecondarySubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts, second: true); Vm.SetSecondarySubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
 
     private void OnSecondarySubtitleTrackClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: TrackInfo track })
         {
-            _filmTracks.ViewerChose();
+            _filmTracks.ChoseSubtitle(track.Id, Texts, second: true);
             Vm.SelectSecondarySubtitle(track);
         }
         SubtitleFlyout.Hide();
@@ -2152,7 +2154,7 @@ public sealed partial class PlayerView : UserControl
     {
         if (sender is FrameworkElement { DataContext: TrackInfo track })
         {
-            _filmTracks.ViewerChose();
+            _filmTracks.ChoseAudio(track.Id, Sounds);
             if (!LeavesTrackToKaraoke())
                 Vm.SelectAudio(track);
         }
@@ -2760,22 +2762,25 @@ public sealed partial class PlayerView : UserControl
         try
         {
             SaveProgress();        // persist the outgoing file's position before we replace it
-            // The tracks a launch names, then those of the previous viewing. Nothing recorded: the engine chooses.
-            OkPlayer.Core.FilmLook? look = _lookAgain;
+            // The tracks a launch names, then those of the previous viewing. Nothing recorded: what the viewer has chosen by
+            // hand in the queue so far. Else the engine chooses.
             var before = _history.Get(pathOrUrl);
-            OkPlayer.Core.TrackChoice choice = look?.OfFilm
-                ?? new OkPlayer.Core.TrackChoice(tracks.Audio, tracks.Subtitle).Or(new(before?.AudioId, before?.SubtitleId));
+            bool inQueue = _queueStep
+                || (OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(pathOrUrl) && _playlist?.Contains(pathOrUrl) == true);
+            OkPlayer.Core.FilmOpen film = _filmTracks.Next(
+                new OkPlayer.Core.TrackChoice(tracks.Audio, tracks.Subtitle).Or(new(before?.AudioId, before?.SubtitleId)),
+                recorded: before is { AudioId: not null } or { SubtitleId: not null }, inQueue, _lookAgain, _returning);
             App.Karaoke.Leave();   // before the engine is told
             _opens.Begin();        // from here on, events of the outgoing file that still wait are stale
             if (youTube is null)
-                Video.Open(pathOrUrl, choice.LoadOptions); // may throw on engine-init failure — do this before mutating UI state
+                Video.Open(pathOrUrl, film.First.LoadOptions); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
             _queueReturn.Leave(parks: _returning is not null || (lane is { } chosen && chosen != _lanes.Active));
             EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
-            _filmTracks.Opened(choice, look);
+            _filmTracks.Opens(film);
             _opens.Accept(engineIsWaiting: youTube is not null);
             if (_opens.KeepsPage)
                 _jellyfinQueue.MovesOn(_lanes.Parked?.Source);

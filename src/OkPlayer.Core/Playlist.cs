@@ -313,6 +313,31 @@ public sealed class Playlist
         return null;
     }
 
+    /// <summary>Take these out, also the current one: then the next entry that is left is current, or the last one before it when
+    /// none follows. The others keep their places in the play order, so what has played does not come again.</summary>
+    /// <returns>Whether the queue can go on with the entry that is current now, which had not had its turn.</returns>
+    public bool Withdraw(IReadOnlySet<string> gone)
+    {
+        int now = _order.IndexOf(CurrentIndex), current = CurrentIndex;
+        bool follows = false;
+        if (now >= 0 && gone.Contains(_items[current]))
+        {
+            List<int> before = _order[..now].FindAll(Stays), after = _order[(now + 1)..].FindAll(Stays);
+            follows = after.Count > 0 || (before.Count > 0 && Repeat == RepeatMode.All);
+            current = after.Count > 0 ? after[0] : before.Count == 0 ? -1 : follows ? before[0] : before[^1];
+        }
+        var places = new int[_items.Count]; // where each entry goes
+        for (int i = 0, place = 0; i < places.Length; i++)
+            places[i] = Stays(i) ? place++ : -1;
+        _order = _order.FindAll(Stays).ConvertAll(i => places[i]);
+        _items.RemoveAll(gone.Contains);
+        CurrentIndex = current < 0 ? -1 : places[current];
+        _steppedTo = -1;
+        return follows;
+
+        bool Stays(int index) => !gone.Contains(_items[index]);
+    }
+
     /// <summary>The player has made it of the folder of the file that was opened, and nothing was put into it since. Opening
     /// one of its files would make the same again.</summary>
     public bool OfFolder { get; set; }

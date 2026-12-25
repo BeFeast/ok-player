@@ -1499,17 +1499,15 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     [InlineData("added to")]
     [InlineData("in another order")]
     [InlineData("a playlist")]
-    [InlineData("alone")]
     public void Another_queue_with_the_waiting_video_stays_as_it_is_and_private(string queue)
     {
         var waiting = _core.Take([Page, File, "/films/last.mkv"], 0, Left);
         (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
         _return.CameBack(waiting);
         SetPrivate(true);
-        if (queue is "a playlist" or "alone")
+        if (queue == "a playlist")
         {
-            string[] items = queue == "alone" ? [Page] : [Page, "/films/private.mkv"];
-            _player.Opens(Page, new Playlist(items, Page, sort: false));
+            _player.Opens(Page, new Playlist([Page, "/films/private.mkv"], Page, sort: false));
             Resume.QueueOpened(privateSession: true);
         }
         else
@@ -1533,6 +1531,44 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.NotNull(Resume.PutAway);
         _player.Closes();
         Assert.Equal([Page, File, "/films/last.mkv"], _player.Queue!.Items); // the one that waited
+    }
+
+    /// <summary>The viewer has cleared Up Next around it, or opened it alone in the session.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)] // the queue was of an earlier session
+    [InlineData(false, false)]
+    public void A_waiting_video_that_is_alone_in_the_queue_is_like_any_other_once_it_is_chosen(bool cleared, bool guest)
+    {
+        StartInAVideo();
+        if (guest)
+            Resume.QueueReturned(withheld: true, guest: true);
+        SetPrivate(true);
+        if (cleared)
+        {
+            _return.Open(Page);
+        }
+        else
+        {
+            _player.Opens(Page, new Playlist([Page], Page, sort: false));
+            Resume.QueueOpened(privateSession: true);
+        }
+        _return.Plays(300, 600);
+        SetPrivate(false);
+        if (cleared)
+            Assert.True(_player.Queue!.ClearQueue());
+        Assert.NotNull(Resume.PutAway);
+
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+        Assert.Equal((false, false), (Resume.Withheld, Resume.Guest));
+        _player.Queue!.QueueInsert(Page, ["/films/added.mkv"], QueueInsertMode.Append);
+        Assert.False(Resume.OpensFromPrivate(inQueue: true)); // it is written to History
+        Assert.Equal(cleared, Resume.PutAway is null);
+        if (cleared)
+            Assert.Equal([Page, "/films/added.mkv"], Quit()!.Value.Items);
+        _player.Closes();
+        string[]? left = cleared ? null : [Page, File]; // the viewer did not touch the other one
+        Assert.Equal(left, _player.Queue?.Items);
     }
 
     /// <summary>The viewer has opened it after the session, and so it has a location in the queue in front. The copy that was put

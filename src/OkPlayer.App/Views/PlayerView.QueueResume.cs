@@ -129,7 +129,16 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private bool ShowWaitingBar(bool onPage)
     {
         WaitingTitle? waiting = onPage ? _queueReturn.Front : null;
-        WaitingBar.Visibility = VisIf(waiting is not null);
+        bool stopped = waiting is null && onPage && QueueWaits;
+        WaitingBar.Visibility = VisIf(waiting is not null || stopped);
+        if (stopped)
+        {
+            WaitingHeading.Text = "The queue has stopped";
+            (WaitingReason.Text, WaitingButtonText.Text) = (WaitingName(_currentPath!), "Play");
+            WaitingTime.Text = string.Empty;
+            WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
+            return true;
+        }
         if (waiting is null)
             return false;
         bool untried = waiting is { IsPage: true, Reason: "" }; // nothing went wrong: it waits for Play
@@ -146,13 +155,31 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private void RetryWaiting()
     {
         if (_queueReturn.Front is not { } waiting)
+        {
+            if (QueueWaits)
+                PlayFromPlaylist(_currentPath!, keepPage: false);
             return;
+        }
         Choose();
         _queueReturn.Open(waiting.Row);
     }
 
-    /// <summary>The YouTube video of the last start is in front and waits for Play.</summary>
-    internal bool WaitsForPlay => _queueReturn.Front is { IsPage: true };
+    /// <summary>The YouTube video of the last start is in front and waits for Play, or a queue that has stopped.</summary>
+    internal bool WaitsForPlay => _queueReturn.Front is { } front ? front.IsPage : QueueWaits;
+
+    private string? _stoppedAt;
+
+    /// <summary>The queue in front lost what was open in it, and stands at an entry that opens when the viewer presses
+    /// Play.</summary>
+    private bool QueueWaits => _stoppedAt is { } row && row == _currentPath && !MediaActive;
+
+    /// <summary>Close what is loaded. The queue stays, at this entry.</summary>
+    private void ShowQueueWaiting(string row)
+    {
+        _stoppedAt = row;
+        ((IQueueReturnPlayer)this).ShowWaiting(row);
+        MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty); // the Play key of the system works too
+    }
 
     /// <summary>The play button, its key and the like: with nothing loaded they start the video that waits.</summary>
     private void PlayOrPause()
@@ -307,11 +334,13 @@ public sealed partial class PlayerView : IQueueReturnPlayer
                 position = _resume.Exact;
             else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
+            else if (QueueWaits)
+                position = _history.Get(_currentPath!)?.Position;
             FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance,
                 _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null,
                 startsAt: position, kept: _history.KeptPlace);
             _queueResume.Quit(
-                waiting ?? new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active),
+                waiting ?? new FrontQueue(_playlist, MediaActive || QueueWaits ? _currentPath : null, position, _autoAdvance, _lanes.Active),
                 _history.Private, App.Settings.Current.ResumePlayback, QueueSaveLimit);
         }
         catch (Exception ex) { Log.Exception("player shutdown: save the queue", ex); }

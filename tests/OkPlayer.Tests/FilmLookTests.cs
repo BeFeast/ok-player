@@ -37,7 +37,8 @@ public sealed class FilmLookTests
         _tracks.Opened(new(Audio: 2));
         _tracks.Remembered(new(1, 5));
         Assert.Equal(new TrackChoice(2, 5), _tracks.Choice);
-        _tracks.ViewerChose();
+        _tracks.ChoseAudio(2, Sounds);
+        _tracks.ChoseSubtitle(1, Texts);
         _tracks.Remembered(new(1, 5));
         Assert.Equal(new TrackChoice(), _tracks.Choice);
         _tracks.Opened();
@@ -98,11 +99,166 @@ public sealed class FilmLookTests
         FilmLook look = Look("/a.srt", "/b.srt");
         _tracks.Opened(look.OfFilm, look);
         _tracks.Asked(_tracks.NextAgain()!, again: true);
-        _tracks.ViewerChose();
+        _tracks.ChoseSubtitle(1, Texts);
         Assert.Equal(("/a.srt", true), _tracks.Answered(true));
         Assert.Null(_tracks.NextAgain());
         Assert.False(_tracks.Returns);
-        Assert.Equal((new TrackChoice(), new TrackChoice()), (_tracks.Choice, _tracks.Returned([(3, "/a.srt"), (4, "/b.srt")])));
+        Assert.Equal((new TrackChoice(Audio: 2), new TrackChoice()), (_tracks.Choice, _tracks.Returned([(3, "/a.srt"), (4, "/b.srt")])));
+    }
+
+    /// <summary>They are chosen apart from each other.</summary>
+    [Fact]
+    public void Choosing_a_sound_does_not_cost_the_subtitle_files_that_come_back()
+    {
+        FilmLook look = Look("/a.srt", "/b.srt");
+        _tracks.Opened(look.OfFilm, look);
+        _tracks.ChoseAudio(1, Sounds);
+        Assert.Equal(new TrackChoice(null, null, 1), _tracks.Choice); // the subtitle that was above stays
+        foreach (string file in look.SubtitleFiles)
+        {
+            Assert.Equal(file, _tracks.NextAgain());
+            _tracks.Asked(file, again: true);
+            _tracks.Answered(true);
+        }
+        Assert.Equal(new TrackChoice(null, 4, 1), _tracks.Returned([(1, null), (2, null), (3, "/a.srt"), (4, "/b.srt")]));
+
+        _tracks.Opened();
+        _tracks.ChoseAudio(1, Sounds);
+        _tracks.Remembered(new(2, 5)); // History was read late
+        Assert.Equal(new TrackChoice(null, 5), _tracks.Choice);
+        _tracks.Opened();
+        _tracks.AddsSubtitle();
+        _tracks.Remembered(new(2, 5));
+        Assert.Equal(new TrackChoice(2), _tracks.Choice);
+    }
+
+    private static readonly MediaTrack[] Sounds = [new(1, "jpn"), new(2, "eng", Default: true)];
+    private static readonly MediaTrack[] Texts = [new(1, "jpn"), new(2, "eng", Default: true)];
+
+    private FilmOpen Next(TrackChoice? own = null, bool recorded = false, bool inQueue = true, FilmLook? look = null, ParkedLane? back = null)
+    {
+        FilmOpen film = _tracks.Next(own ?? new(), recorded, inQueue, look, back);
+        _tracks.Opens(film);
+        return film;
+    }
+
+    private void Choose()
+    {
+        _tracks.Opened();
+        _tracks.Loaded(Sounds, Texts);
+        _tracks.ChoseAudio(1, Sounds);
+        _tracks.ChoseSubtitle(1, Texts);
+        _tracks.ChoseSubtitle(2, Texts, second: true);
+    }
+
+    [Fact]
+    public void What_the_viewer_chose_by_hand_plays_in_the_next_episodes()
+    {
+        Choose();
+        for (int episode = 2; episode < 4; episode++)
+        {
+            Assert.Equal(new TrackChoice(1, 1, 2), Next().First); // from its first moment on
+            Assert.Equal(new TrackChoice(1, 1, 2), _tracks.Loaded(Sounds, Texts));
+        }
+
+        // Chosen on Home, in History or from a file: it begins with its own, and so does what follows it.
+        Assert.Equal(new TrackChoice(), Next(inQueue: false).First);
+        Assert.Equal(new TrackChoice(), _tracks.Loaded(Sounds, Texts));
+        Assert.Equal(new TrackChoice(), Next().First);
+        Assert.Equal(new TrackChoice(), _tracks.Loaded(Sounds, Texts));
+    }
+
+    [Fact]
+    public void An_episode_that_was_watched_before_has_its_own_tracks_and_the_one_after_it_those_of_the_viewer()
+    {
+        Choose();
+        Assert.Equal(new TrackChoice(2, -1), Next(new(2, -1), recorded: true).First);
+        Assert.Equal(new TrackChoice(2, -1), _tracks.Loaded(Sounds, Texts));
+        Assert.Equal(new TrackChoice(1, 1, 2), Next().First);
+        Assert.Equal(new TrackChoice(1, 1, 2), _tracks.Loaded(Sounds, Texts));
+
+        Next();
+        _tracks.Remembered(new(2, -1)); // History was read only now
+        Assert.Equal(new TrackChoice(2, -1), _tracks.Loaded(Sounds, Texts));
+        Next();
+        _tracks.Remembered(new()); // and knows nothing of it
+        Assert.Equal(new TrackChoice(1, 1, 2), _tracks.Loaded(Sounds, Texts));
+        Assert.Equal(new TrackChoice(2, 1, 2), Next(new(2)).First); // a launch names one
+    }
+
+    [Theory]
+    [InlineData("another language")]
+    [InlineData("another default")]
+    [InlineData("one more")]
+    [InlineData("a file beside it")]
+    public void A_number_is_of_no_use_among_other_tracks(string difference)
+    {
+        MediaTrack[] others = difference switch
+        {
+            "another language" => [new(1, "fra"), new(2, "eng", Default: true)],
+            "another default" => [new(1, "jpn", Default: true), new(2, "eng")],
+            "one more" => [.. Texts, new(3, "eng")],
+            _ => [Texts[0], Texts[1] with { External = true, File = "/films/2.srt" }],
+        };
+        Choose();
+        Next();
+        Assert.Equal(new TrackChoice(Audio: 1), _tracks.Loaded(Sounds, others));
+        Assert.Equal(new TrackChoice(Audio: 1), Next().First); // perhaps that one is like this
+        Assert.Equal(new TrackChoice(1, 1, 2), _tracks.Loaded(Sounds, Texts));
+        Next();
+        Assert.Equal(new TrackChoice(null, 1, 2), _tracks.Loaded(others, Texts));
+    }
+
+    [Fact]
+    public void Subtitles_that_are_off_stay_off_in_the_queue()
+    {
+        Choose();
+        _tracks.ChoseSubtitle(-1, Texts);
+        _tracks.ChoseSubtitle(-1, Texts, second: true);
+        Assert.Equal(new TrackChoice(1, -1, -1), Next().First);
+        Assert.Equal(new TrackChoice(null, -1, -1), _tracks.Loaded([], [new(1)]));
+    }
+
+    [Fact]
+    public void A_subtitle_file_of_the_viewer_belongs_to_one_episode()
+    {
+        MediaTrack[] all = [.. Texts, new(3, External: true, File: "/a.srt")];
+        Choose();
+        _tracks.AddsSubtitle();
+        Add("/a.srt");
+        Assert.Equal(new TrackChoice(1, null, 2), Next().First);
+        _tracks.Loaded(Sounds, Texts);
+        _tracks.AddsSubtitle();
+        Add("/a.srt");
+        _tracks.ChoseSubtitle(3, all, second: true);
+        Assert.Equal(new TrackChoice(Audio: 1), Next().First);
+
+        _tracks.Loaded(Sounds, Texts);
+        _tracks.AddsSubtitle();
+        Add("/a.srt");
+        _tracks.ChoseSubtitle(1, all); // one that the next episode has too
+        Assert.Equal(new TrackChoice(1, 1), Next().First);
+        Assert.Equal(new TrackChoice(1, 1), _tracks.Loaded(Sounds, Texts));
+    }
+
+    /// <summary>The episodes after it go on with what the viewer chose, also after a song.</summary>
+    [Fact]
+    public void An_episode_that_is_loaded_once_more_has_what_it_had()
+    {
+        Choose();
+        FilmLook look = new() { Audio = 2, Subtitle = -1 };
+        Assert.Equal(new TrackChoice(2, -1), Next(look: look).First);
+        Assert.Equal(new TrackChoice(2, -1), _tracks.Loaded(Sounds, Texts));
+        Assert.Equal(new TrackChoice(1, 1, 2), Next().First);
+
+        var parked = new ParkedLane(MediaLane.Video, "/films/1.mkv", null) { ByHand = _tracks.ByHand }.Copy(position: 5);
+        Next(inQueue: false); // the song
+        _tracks.Loaded([new(1)], []);
+        Assert.Equal(new TrackChoice(2), Next(new(2), recorded: true, inQueue: false, back: parked).First);
+        Assert.Equal(new TrackChoice(2), _tracks.Loaded(Sounds, Texts));
+        Assert.Equal(new TrackChoice(1, 1, 2), Next().First);
+        Next(inQueue: false, back: new ParkedLane(MediaLane.Video, "/films/1.mkv", null));
+        Assert.Equal(new TrackChoice(), Next().First);
     }
 
     [Fact]
