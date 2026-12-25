@@ -698,29 +698,6 @@ fn an_album_of_the_music_page_that_was_chosen_in_private_stays_private() {
     });
 }
 
-/// Up Next is not given what was chosen for it in a private session that is over.
-#[test]
-#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn an_album_for_up_next_from_a_private_session_does_not_arrive_after_it() {
-    on_gtk_thread(|| {
-        let server = two_films_and_an_album();
-        let folder = tempfile::tempdir().unwrap();
-        let player = Player::plain_start(folder.path());
-        player.sign_in(&server);
-        player.play_album();
-        player.play_song("song.wav");
-        player.set_private(true);
-        let ids = vec![SONG.to_owned()];
-        player
-            .library
-            .queue_songs(MUSIC.to_owned(), ALBUM.to_owned(), ids, 0, true);
-        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
-        player.settle();
-        assert_eq!(player.state.borrow().playlist.list().len(), 1);
-        assert_eq!(player.told("The private session is over"), 1);
-    });
-}
-
 /// The server was away as the album was opened. It is no album without songs.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]

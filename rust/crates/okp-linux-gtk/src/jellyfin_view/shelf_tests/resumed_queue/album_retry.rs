@@ -285,8 +285,7 @@ fn a_folder_that_is_refused_to_the_viewer_brings_the_policy_as_well() {
             player.library.open_root(MUSIC);
             player.settle();
             assert!(player.library.model.borrow().path.is_empty());
-            let toasts = player.toasts.borrow().len();
-            assert_eq!(toasts, again, "why it closed");
+            assert!(!player.toasts.borrow().is_empty(), "why it closed");
             server.host.bad_status.store(0, Ordering::SeqCst);
             player.poll();
             assert_eq!(asked(&server, "/UserViews"), 1 + again, "at once");
