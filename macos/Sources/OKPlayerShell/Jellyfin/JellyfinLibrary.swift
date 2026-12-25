@@ -895,7 +895,15 @@ final class JellyfinLibrary {
             problem = "Library refresh is available after playback and queued actions finish."
             return
         }
+        // An existing stream might belong to a newly hidden folder.
+        let hides = refreshing && !enabled && !roots.isSubset(of: appliedPrivateLibraries)
+        // A film that plays from its verified copy goes on. The core asks the new policy about it.
+        let copy = privateSession ? nil : verifiedFile
+        let closed = stop || hides ? lastPlace(besides: copy?.token) : nil
         clearCatalogue()
+        verifiedFile = copy
+        // Ahead of the policy, so the one the film was watched under still keeps its place.
+        if let closed { sendSample(closed, stopped: true, finished: false) }
         applyingVisibility = true
         busy = true
         viewingChanged?()
@@ -904,10 +912,7 @@ final class JellyfinLibrary {
             stopDirectPlay()
         }
         visibilityChanged?()
-        if refreshing && !enabled && !roots.isSubset(of: appliedPrivateLibraries) {
-            // An existing stream might belong to a newly hidden folder.
-            stopDirectPlay()
-        }
+        if hides { stopDirectPlay() }
         let guest = privateSession
         var request: [String: Any] = ["action": "visibility", "show_adult": enabled, "private_libraries": libraries, "libraries": true]
         if guest {
@@ -1895,7 +1900,10 @@ final class JellyfinLibrary {
         needsFreshLogin = false
         sessionNotice = nil
         let stop = user != nil
+        let closed = lastPlace()
         clearCatalogue()
+        // Still ahead of the end of the login, so its place is kept.
+        if let closed { sendSample(closed, stopped: true, finished: false) }
         user = nil
         verifiedLAN = false
         appliedPrivateLibraries.removeAll()
@@ -2156,12 +2164,13 @@ extension JellyfinLibrary {
                        "signed_in": signedIn]) {
             problem = "Not every place in a film could be removed."
         }
+        // Also while a new content policy is on its way: the copy does not go on after it.
+        verifiedFile = nil
         guard !privateSession, viewingAvailable else { return }
         continueRemoval = nil
         homeEdit += 1
         cancelPendingObservations()
         cancelComparison()
-        verifiedFile = nil
         approvedPaths = []
         episodeSource = nil
         skipNextEpisode()
@@ -2261,8 +2270,9 @@ extension JellyfinLibrary {
         }
         // A film of a saved playlist or of the last launch's queue has no library play to arm it. The core
         // follows it from its first sample, also when Retry opened it. Songs are called "Music" there.
+        // A verified copy is followed again after a new content policy.
         if armed == nil, snapshot.status == .playing, let stream, stream != clearedStream,
-           stream.hasPrefix("okpjellyfin://"), !stream.contains("/Music.") {
+           stream == verifiedFile?.token || (stream.hasPrefix("okpjellyfin://") && !stream.contains("/Music.")) {
             armed = stream
         }
         guard let stream, armed == stream || lastSample?.stream == stream else { return }
@@ -2323,7 +2333,9 @@ extension JellyfinLibrary {
     /// or sign-out. The same application-level timeout bounds both writes.
     func flushViewingBeforeQuit(_ completion: @escaping () -> Void) -> Bool {
         let tracking = !privateSession && viewingWritable && user != nil && !applyingVisibility
-        guard pendingSignInWrites > 0 || (tracking && (lastSample != nil || pendingStops > 0)) else { return false }
+        // A change of the content policy or a sign-out may have closed the film a moment ago.
+        guard pendingSignInWrites > 0 || (!privateSession && pendingStops > 0) || (tracking && lastSample != nil)
+        else { return false }
         quitCallbacks.append(completion)
         if tracking, let sample = lastSample {
             lastSample = nil
@@ -2332,6 +2344,12 @@ extension JellyfinLibrary {
             sendSample(sample, stopped: true, finished: false)
         }
         return true
+    }
+
+    /// Where the film that is about to be closed was last seen. A private session has none.
+    private func lastPlace(besides copy: String? = nil) -> ViewingSample? {
+        guard !privateSession, let lastSample, lastSample.stream != copy else { return nil }
+        return lastSample
     }
 
     private func stopCompleted() {
@@ -2358,12 +2376,13 @@ extension JellyfinLibrary {
             guard let self else { return }
             checking.remove(checkpoint)
             defer { if stopped { self.stopCompleted() } }
-            guard epoch == account, !privateSession else { return }
+            guard epoch == account, !privateSession, user != nil else { return }
             if reply.expired == true { expireSignIn(); problem = reply.error; return }
             if let error = reply.error, reply.unknown != true { viewingProblem = error }
             if reply.error != nil, reply.watching != true, !stopped {
                 // The core does not follow this one. Asking again would only fail again.
                 clearedStream = sample.stream
+                if verifiedFile?.token == sample.stream { verifiedFile = nil }
                 if armed == sample.stream { armed = nil }
                 if lastSample?.stream == sample.stream { lastSample = nil }
             }
