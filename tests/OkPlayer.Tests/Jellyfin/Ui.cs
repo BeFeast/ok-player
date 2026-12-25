@@ -32,6 +32,8 @@ internal sealed class Ui : SynchronizationContext
                 callback(state);
             if (task.IsFaulted)
                 done.SetException(task.Exception!.InnerExceptions);
+            else if (task.IsCanceled)
+                done.SetCanceled(); // the test did not reach its end
             else
                 done.SetResult();
         }) { IsBackground = true };
