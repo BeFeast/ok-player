@@ -362,6 +362,11 @@ impl HistoryStore {
         self.data.resume_position(&source.history_key())
     }
 
+    /// Whether History has an entry for `source`, whatever is in it.
+    pub(crate) fn knows(&self, source: &PlaylistItem) -> bool {
+        self.data.files.contains_key(&source.history_key())
+    }
+
     /// Where an open of `source` starts and which remembered choices it gets,
     /// by the rules both shells follow: a private session restores nothing, and
     /// resuming also needs the resume setting on. The position follows the core

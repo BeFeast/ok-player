@@ -12,7 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use okp_core::ab_loop::{self, AbLoopPoints};
-use okp_core::history::{HistoryOpenIntent, trash_unloads_current_source};
+use okp_core::hand_picked_tracks::{HandPickedTracks, PickedTracks, TrackSlot};
+use okp_core::history::{HistoryOpenIntent, Preferences, trash_unloads_current_source};
 use okp_core::integration::evaluate_integration_status;
 use okp_core::launch_args::{self, TrackSelection};
 use okp_core::ok_player_uri::{
@@ -64,7 +65,9 @@ use crate::clip_stream::ClipStream;
 use crate::coalesce::Coalescer;
 use crate::commands::{CommandContext, CommandMenu, CommandRegistry, Invocation, WindowState};
 use crate::engine::{Engine, MpvEngine, Observation, StagedSelectionPoll};
-use crate::history::{HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory};
+use crate::history::{
+    FileChoices, HistoryAction, HistoryActionResult, KaraokeBadges, Report, SessionHistory,
+};
 use crate::integration::{self, LinkOrigin, SessionLinkDispatcher};
 use crate::karaoke::{EngineStep, SessionKaraoke};
 use crate::local_handoff::{
@@ -187,6 +190,8 @@ struct State {
     /// The track details the menus' labels need, and the subtitle delay and
     /// size asked for.
     tracks: TrackState,
+    /// What the viewer picked by hand goes on along the queue.
+    hand_picked: HandPickedTracks,
     /// Selected external track, latest search hits and one-step sync undo.
     cue_sync: Option<subtitles::CueSync>,
     dialogue: dialogue::Dialogue,
@@ -938,6 +943,7 @@ impl Session {
                 pending_speed: None,
                 status: StatusState::default(),
                 tracks: initial_tracks,
+                hand_picked: HandPickedTracks::default(),
                 cue_sync: None,
                 dialogue: dialogue::Dialogue::default(),
                 lyrics: SessionLyrics::new(
@@ -2585,6 +2591,10 @@ impl Session {
                 }
                 state.interrupt_dialogue(engine);
                 state.tracks.set_asked_secondary(*id);
+                let private = state.history.is_private() || state.playlist.is_guest();
+                state
+                    .hand_picked
+                    .picked(TrackSlot::SecondarySubtitle, *id, private);
                 state.history.record_secondary_subtitle(*id, Instant::now());
                 if let Some(cached) = &mut state.cached_playback_state {
                     let sub_track = (*id).and_then(|sec_id| {
@@ -3385,6 +3395,7 @@ impl State {
             now,
         );
         if loaded {
+            self.give_hand_picked_tracks(engine, now);
             self.select_pending_tracks(engine);
             self.add_pending_subtitles(engine);
         }
@@ -8139,6 +8150,7 @@ impl State {
         let is_private = self.history.is_private()
             || (self.playlist.is_guest()
                 && (intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some()));
+        let in_private = self.history.is_private() || self.playlist.is_guest();
         let policy_isolated_base = self.is_open_policy_isolated(is_private, None);
         let prior_status = self.machine.machine().status();
         let current_secondary_id = self
@@ -8517,6 +8529,7 @@ impl State {
                         kind: TrackKind::Audio,
                         id,
                     } => {
+                        self.hand_picked.picked(TrackSlot::Audio, *id, in_private);
                         self.explicit_audio_off = id.is_none();
                         if let Some(cached) = &mut self.cached_playback_state
                             && id.is_none()
@@ -8527,9 +8540,13 @@ impl State {
                     // Invalidate immediately, even before the engine reports the switch.
                     Command::SelectTrack {
                         kind: TrackKind::Subtitle,
-                        ..
+                        id,
+                    } => {
+                        self.hand_picked
+                            .picked(TrackSlot::Subtitle, *id, in_private);
+                        self.cue_sync = None;
                     }
-                    | Command::AddSubtitle { .. } => self.cue_sync = None,
+                    Command::AddSubtitle { .. } => self.cue_sync = None,
                     Command::SetSubtitleDelay { .. } => {
                         if let Some(sync) = &mut self.cue_sync {
                             sync.undo = None;
@@ -8575,6 +8592,21 @@ impl State {
             engine.abort_staged_handoff();
             engine.abandon_retiring_handoff();
             self.source_generation = self.source_generation.wrapping_add(1);
+            if matches!(*command, Command::Close {}) {
+                self.hand_picked.closed();
+            } else {
+                // Everything but a new choice of the viewer's belongs to the queue in front:
+                // the first video of a page, another try and a copy that takes over.
+                let same_queue = match planned {
+                    Some(open) => !open.opens_new_queue(),
+                    None => {
+                        intent != HistoryOpenIntent::Explicit
+                            || playlist_request_id.is_some()
+                            || load_options.same_page
+                    }
+                };
+                self.hand_picked.opening(same_queue, is_private);
+            }
             self.video_click.cancel();
             self.click_undo = None;
             self.cue_sync = None;
@@ -9207,6 +9239,85 @@ impl State {
                 .map(|_| ()),
         };
         if let Err(message) = result {
+            self.queue.push(Event::Error {
+                kind: ErrorKind::CommandFailed,
+                message,
+                request_id: None,
+            });
+        }
+    }
+
+    /// The next entry of the queue has loaded: it gets the tracks the viewer picked by hand in an
+    /// earlier one, see `okp_core::hand_picked_tracks`. They are its own choices from then on.
+    /// What its own open named still wins.
+    fn give_hand_picked_tracks(&mut self, engine: &dyn Engine, now: Instant) {
+        let tracks = &self.machine.machine().snapshot().tracks;
+        let without_named = |mut picks: PickedTracks| {
+            for (kind, _) in &self.pending_tracks {
+                match kind {
+                    TrackKind::Audio => picks.audio = None,
+                    TrackKind::Subtitle => picks.subtitle = None,
+                }
+            }
+            picks
+        };
+        let known = self.history.own_choices().map(|own| {
+            let own = FileChoices::for_loaded_file(&own, |kind, id| {
+                tracks
+                    .iter()
+                    .any(|track| track.kind == kind && track.id == id)
+            });
+            without_named(PickedTracks {
+                audio: own.audio,
+                subtitle: own.subtitle,
+                secondary_subtitle: own.secondary_subtitle,
+            })
+        });
+        let picked = without_named(self.hand_picked.loaded(tracks, known));
+        let first = picked.subtitle.unwrap_or_else(|| {
+            let mut subtitles = tracks.iter().filter(|t| t.kind == CoreTrackKind::Subtitle);
+            subtitles.find(|track| track.selected).map(|track| track.id)
+        });
+        let mut failed = None;
+        for (kind, pick) in [
+            (TrackKind::Audio, picked.audio),
+            (TrackKind::Subtitle, picked.subtitle),
+        ] {
+            let Some(id) = pick else { continue };
+            if let Err(message) = engine.forward(&Command::SelectTrack { kind, id }, 0) {
+                failed = Some(message);
+                continue;
+            }
+            let choice = match kind {
+                TrackKind::Audio => {
+                    self.explicit_audio_off = id.is_none();
+                    Preferences {
+                        audio_enabled: Some(id.is_some()),
+                        audio_track_id: id,
+                        ..Preferences::default()
+                    }
+                }
+                TrackKind::Subtitle => Preferences {
+                    subtitle_enabled: Some(id.is_some()),
+                    subtitle_track_id: id,
+                    ..Preferences::default()
+                },
+            };
+            self.history.record_choice(choice, now);
+        }
+        // One track is not both: the first subtitles of this file may be its own choice.
+        if let Some(id) = picked.secondary_subtitle
+            && (id.is_none() || id != first)
+        {
+            match engine.select_secondary_subtitle(id) {
+                Ok(()) => {
+                    self.tracks.set_asked_secondary(id);
+                    self.history.record_secondary_subtitle(id, now);
+                }
+                Err(message) => failed = Some(message),
+            }
+        }
+        if let Some(message) = failed {
             self.queue.push(Event::Error {
                 kind: ErrorKind::CommandFailed,
                 message,

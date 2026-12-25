@@ -111,7 +111,13 @@ file-local options (`force-media-title`, `audio-file`, `user-agent`, `referrer`,
 only if it has a track of that kind and id; otherwise libmpv's own choice
 stands. Track choices and the subtitle delay belong to one file: the next open
 starts from libmpv's defaults again, whatever was selected or set while the
-previous file played.
+previous file played. One thing goes on: what `select_track` and
+`select_secondary` chose, `null` included, is given to the later entries of the
+same queue that have the same tracks and no History entry, and is theirs from
+then on. Subtitles that were turned off stay off with other tracks too. A queue
+that begins with a file History knows goes on with the choices of its entry.
+Tracks are the same when number, language, title and origin agree. The choices
+of a private session stay in its queue.
 
 A position before the start of the media (a negative `resume_from` or absolute
 `seek`) means the start.

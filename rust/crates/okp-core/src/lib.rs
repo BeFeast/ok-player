@@ -24,6 +24,7 @@ pub mod feedback;
 pub mod focus_trace;
 pub mod fullscreen_toggle;
 pub mod gapless;
+pub mod hand_picked_tracks;
 pub mod hdr;
 pub mod history;
 pub mod history_format;

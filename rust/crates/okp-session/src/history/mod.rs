@@ -163,6 +163,8 @@ struct Current {
     reached: bool,
     /// How it was opened.
     intent: HistoryOpenIntent,
+    /// History had an entry for it then. A private session does not look.
+    known: bool,
 }
 
 /// How a source came to be open, for a shell that sets it aside before it has come to anything
@@ -512,6 +514,7 @@ impl SessionHistory {
             .store
             .restore_for_open(&source, self.private_session, self.resume_enabled)
             .choices;
+        let known = !self.private_session && self.store.knows(&source);
         self.current = Some(Current {
             preview: PreviewGuard::new(if self.private_session {
                 None
@@ -531,6 +534,7 @@ impl SessionHistory {
             asked_place: None,
             reached,
             intent,
+            known,
         });
         remembered
     }
@@ -552,6 +556,14 @@ impl SessionHistory {
             current.intent = opened.intent;
             current.reached = opened.reached && !self.private_session;
         }
+    }
+
+    /// The choices of the open media, when History had an entry for it before it opened. They can
+    /// be none.
+    pub(crate) fn own_choices(&self) -> Option<Preferences> {
+        let current = self.current.as_ref().filter(|current| current.known)?;
+        let choices = self.store.playback_preferences_for_source(&current.source);
+        Some(choices.unwrap_or_default())
     }
 
     /// How the media the history follows was opened. The first video of a playlist page opens
