@@ -663,6 +663,16 @@ pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
     }
 }
 
+/// What was chosen in a private session opens only now, after it. What waits is put away for it,
+/// as the session itself does.
+pub(crate) fn opens_late_from_private(state: &mut PlayerState) {
+    let waits = title_waits(state);
+    private_session_switched(state, true);
+    if waits {
+        state.playlist.keep_private(); // it is no open of the viewer's when nothing opens
+    }
+}
+
 /// The queue that is put away comes back, once nothing of the private session is open or being
 /// read, or goes, once something else was opened after it. Returns whether another queue than
 /// before is shown.

@@ -3139,6 +3139,20 @@ impl LibrarySurface {
         start: VideoStart,
         phone: Option<PhonePlay>,
     ) {
+        let private = self.state.borrow().private_session;
+        self.open_chosen_video(id, version, start, phone, private);
+    }
+
+    /// `private`: it was chosen in a private session. That may be over when the server answers,
+    /// and the film is one of that session all the same.
+    fn open_chosen_video(
+        &self,
+        id: String,
+        version: Option<String>,
+        start: VideoStart,
+        phone: Option<PhonePlay>,
+        private: bool,
+    ) {
         // The later choice wins over a film that is still coming back.
         self.returning.take();
         self.send_due_policy();
@@ -3147,9 +3161,7 @@ impl LibrarySurface {
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
         // Started over here, a film stays in the edition its place was kept in.
-        } else if (phone.is_none() || matches!(start, VideoStart::Resume(_)))
-            && !self.state.borrow().private_session
-        {
+        } else if (phone.is_none() || matches!(start, VideoStart::Resume(_))) && !private {
             if let Some(edition) = self.model.borrow().shelves.edition(&id) {
                 request["edition"] = edition.into();
             } // or the core knows it
@@ -3179,10 +3191,11 @@ impl LibrarySurface {
             if version.is_none()
                 && let Some(first) = reply["versions"][0]["id"].as_str()
             {
-                me.open_video(id.clone(), Some(first.to_owned()), start, phone);
+                me.open_chosen_video(id.clone(), Some(first.to_owned()), start, phone, private);
                 return;
             }
-            let private = me.state.borrow().private_session;
+            let late = private && !me.state.borrow().private_session;
+            let private = private || me.state.borrow().private_session;
             // A place that was cleared while the server answered is gone.
             let start = match start {
                 VideoStart::Resume(_) if me.viewing.clearings() != clearings => {
@@ -3193,11 +3206,18 @@ impl LibrarySurface {
             let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
             match reply["stream"].as_str() {
                 Some(stream) => {
+                    if late {
+                        crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
+                    }
                     if !me.start_at(MediaLane::Video, stream, pos) {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
                     okp_core::jellyfin::film_begins(stream);
+                    if late {
+                        okp_core::jellyfin::film_in_private(stream, pos, true);
+                        crate::playlist_ops::chosen_in_private(&mut me.state.borrow_mut());
+                    }
                     me.viewing
                         .watch(me.client(), stream, private, me.viewing_writable.get());
                     me.note_playing(stream, &id, version.clone());
@@ -3446,6 +3466,7 @@ impl LibrarySurface {
         if !append {
             self.returning.take();
         }
+        let private = self.state.borrow().private_session;
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
@@ -3482,6 +3503,9 @@ impl LibrarySurface {
                     return;
                 }
                 let mut state = me.state.borrow_mut();
+                if private {
+                    crate::playlist_ops::chosen_in_private(&mut state);
+                }
                 for url in urls {
                     if let Some(title) = okp_core::jellyfin::direct_play_title(url) {
                         state.playlist.set_url_title(url.to_owned(), title);

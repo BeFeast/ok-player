@@ -1484,13 +1484,14 @@ fn a_policy_waits_for_a_film_that_is_on_its_way_to_the_screen() {
         let other = player.stream();
         assert_ne!(other, first);
         player.is_on_screen(&other);
-        // Now it goes. The core does not know the film from before it, and the viewer hears that.
+        // Now it goes.
         player.poll_at(5.0);
         assert!(!player.library.private_policy.get());
         player.poll_at(6.0);
         player.poll_at(7.0);
         assert_eq!(player.stream(), other);
-        assert_eq!(player.told("Your place in this film"), 1);
+        // It was chosen in the private session, so there is no place to speak of (#1610).
+        assert_eq!(player.told("Your place in this film"), 0);
     });
 }
 
@@ -1636,11 +1637,11 @@ fn a_public_film_keeps_its_place_when_it_returns_from_under_a_private_album() {
     });
 }
 
-/// #1618: the policy waits for an album, and the film over it is a public one by now. The core has
-/// no place for it, and the viewer hears that at once and not when the album goes.
+/// #1618: the policy waits for an album, and the film over it opens after the private session. It
+/// is a private one all the same (#1610), and the viewer hears nothing of its place.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn a_film_that_opens_over_a_private_album_as_the_session_ends_says_that_it_has_no_place() {
+fn a_film_that_opens_over_a_private_album_as_the_session_ends_is_still_a_private_one() {
     on_gtk_thread(|| {
         let server = two_films_and_an_album();
         let folder = tempfile::tempdir().unwrap();
@@ -1657,7 +1658,7 @@ fn a_film_that_opens_over_a_private_album_as_the_session_ends_says_that_it_has_n
         for at in [5.0, 6.0, 7.0] {
             player.poll_at(at);
         }
-        assert_eq!(player.told("Your place in this film"), 1);
+        assert_eq!(player.told("Your place in this film"), 0);
         assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
     });
 }
@@ -1728,5 +1729,155 @@ fn a_policy_does_not_take_back_an_address_the_engine_has_not_opened() {
         player.poll();
         assert!(player.library.private_policy.get());
         assert!(okp_core::jellyfin::awaits_opening(&film));
+    });
+}
+
+/// The YouTube video that the last start was closed in, 77 seconds in, with a file after it.
+fn a_video_waits_in(folder: &Path) -> Vec<PlaylistItem> {
+    let next = folder.join("next.wav");
+    fs::write(&next, wav(5)).unwrap();
+    let rows = vec![
+        PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".to_owned()),
+        PlaylistItem::Local(next),
+    ];
+    let list = okp_core::playlist::Playlist::from_items(rows.clone(), Some(&rows[0]), false);
+    let queue = okp_core::queue_resume::ResumeQueue::capture(&list, 77.0).unwrap();
+    okp_core::queue_resume::prepare_in(folder, queue.slot(), &queue)
+        .unwrap()
+        .commit()
+        .unwrap();
+    rows
+}
+
+impl Player {
+    fn the_video_waits(&self, rows: &[PlaylistItem]) {
+        self.until("the video waits", || {
+            poll_queue_resume(&self.state);
+            crate::queue_resume::page_waits(&self.state.borrow())
+        });
+        let state = self.state.borrow();
+        assert_eq!(state.playlist.list().items(), rows);
+        assert_eq!(state.queue_resume.place_of(&rows[0]), Some(77.0));
+    }
+
+    fn is_unnamed(&self) -> bool {
+        let state = self.state.borrow();
+        state.remote.is_unnamed(state.source_generation)
+    }
+}
+
+/// #1610: the private session is over before the server answers the click on a film.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_chosen_in_a_private_session_stays_private_when_it_opens_after_it() {
+    on_gtk_thread(|| {
+        for editions in [1, 2] {
+            for signed_in_private in [false, true] {
+                let mut item = film(FILM, "A Night at Sea");
+                item["MediaSourceCount"] = editions.into();
+                let server = Server::start(vec![item]);
+                let folder = tempfile::tempdir().unwrap();
+                Player::start(&server, folder.path()).leave_at(FILM, 50.0);
+                let rows = a_video_waits_in(folder.path());
+                let player = Player::plain_start(folder.path());
+                player.the_video_waits(&rows);
+                if !signed_in_private {
+                    player.sign_in(&server);
+                }
+                player.set_private(true);
+                if signed_in_private {
+                    player.sign_in(&server);
+                }
+
+                server.host.slow.store(true, Ordering::SeqCst);
+                player.library.play_home_movie(FILM.to_owned(), 50.0);
+                // The answer is taken by the main loop, which has not run since.
+                crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+                player.library.resume_queue(None);
+                server.host.slow.store(false, Ordering::SeqCst);
+                player.settle();
+                let opened = player.stream();
+                player.is_on_screen(&opened);
+                assert!(player.playback().time_pos.unwrap() < 40.0, "a public place");
+                poll_queue_resume(&player.state);
+                for at in [20.0, 80.0, 90.0] {
+                    player.poll_at(at);
+                }
+                assert_eq!(player.stream(), opened);
+                assert_eq!(player.library.viewing.followed(), None);
+                assert_eq!(player.told("Your place in this film"), 0);
+                assert!(player.is_unnamed());
+                server.never_heard_of_playback();
+
+                // Closed, it leaves the video waiting as it was, now and at the next start.
+                player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+                crate::playback::clear_loaded_media_state(&player.state);
+                player.the_video_waits(&rows);
+                player.close();
+                let player = Player::plain_start(folder.path());
+                player.the_video_waits(&rows);
+                player.sign_in(&server);
+                player.continues(&[(FILM, 50)]);
+
+                // Chosen again without the session, it is a film like any other.
+                let film = player.open(FILM);
+                player.is_on_screen(&film);
+                player.poll_at(70.0);
+                player.poll_at(80.0);
+                assert!(!player.is_unnamed());
+                player.open_local("other.mkv");
+                player.poll();
+                player.continues(&[(FILM, 80)]);
+            }
+        }
+    });
+}
+
+/// #1610: the window closes while the late film plays.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_late_private_film_is_not_what_the_next_start_brings_back() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let rows = a_video_waits_in(folder.path());
+        let player = Player::plain_start(folder.path());
+        player.the_video_waits(&rows);
+        player.sign_in(&server);
+        player.set_private(true);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        player.set_private(false);
+        let film = player.stream();
+        player.is_on_screen(&film);
+        player.poll_at(30.0);
+        player.close();
+        assert!(!folder.path().join(DOCUMENT).exists());
+        Player::plain_start(folder.path()).the_video_waits(&rows);
+    });
+}
+
+/// #1621: the first song of an album that was chosen in a private session.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_chosen_in_a_private_session_is_not_named_to_the_phone_after_it() {
+    on_gtk_thread(|| {
+        for private in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album();
+            player.open_local("other.mkv");
+            player.poll();
+            player.set_private(private);
+            let ids = vec![SONG.to_owned()];
+            player
+                .library
+                .queue_songs(MUSIC.to_owned(), ALBUM.to_owned(), ids, 0, false);
+            crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+            player.settle();
+            assert!(player.stream().ends_with("/Music.audio"));
+            assert_eq!(player.is_unnamed(), private);
+        }
     });
 }
