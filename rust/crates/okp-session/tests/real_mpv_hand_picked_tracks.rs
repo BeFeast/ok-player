@@ -70,6 +70,13 @@ impl Season {
         self.is_open(episodes[0]);
     }
 
+    fn jump(&self, index: usize, episode: &Path) {
+        self.dispatch(Command::Playlist {
+            action: PlaylistAction::Jump { index },
+        });
+        self.is_open(episode);
+    }
+
     fn next(&self, episode: &Path) {
         self.dispatch(Command::Playlist {
             action: PlaylistAction::Next {},
@@ -312,4 +319,51 @@ fn what_a_private_session_picked_does_not_come_to_an_ordinary_queue() {
     assert_eq!(season.selected(), own, "History knows nothing of it");
     season.next(&three);
     assert_eq!(season.selected(), own);
+}
+
+/// Subtitles were off until the viewer added a file of them, which only this episode has.
+#[test]
+fn an_added_file_of_subtitles_ends_the_wish_for_none() {
+    let _engine = engine_lock();
+    let season = Season::new();
+    let own = season.own();
+    let [one, two] = ["one", "two"].map(|name| season.episode(name));
+    season.queue(&[&one, &two]);
+    season.pick(TrackKind::Subtitle, None);
+    season.has((own.0, None, None), "no subtitles");
+    let added = season.root.path().join("added.srt");
+    fs::write(&added, CUE).unwrap();
+    season.dispatch(Command::AddSubtitle {
+        path: added.to_string_lossy().into_owned(),
+    });
+    season.has((own.0, Some(3), None), "the added ones");
+    season.next(&two);
+    assert_eq!(season.selected(), own, "episode 2 has subtitles of its own");
+}
+
+/// The episode that plays goes to the Trash. Up Next stays, and so does what was picked in it.
+#[test]
+fn an_episode_that_goes_to_the_trash_leaves_the_picks_to_its_queue() {
+    let _engine = engine_lock();
+    let season = Season::new();
+    let own = season.own();
+    let [one, known, three] = ["one", "known", "three"].map(|name| season.episode(name));
+    season.queue(&[&known]);
+    season.pick(TrackKind::Audio, Some(1));
+    season.pick(TrackKind::Subtitle, None);
+    season.has((Some(1), None, None), "it is left like that");
+    season.queue(&[&one, &known, &three]);
+    season.pick(TrackKind::Audio, Some(2));
+    season.has((Some(2), own.1, None), "episode 1");
+    fs::remove_file(&one).unwrap();
+    season.dispatch(Command::History {
+        action: HistoryAction::CommitTrashed {
+            source: source(&one),
+        },
+    });
+    assert!(wait_for(|| season.session.snapshot().source.is_none()));
+    season.jump(0, &known);
+    season.has((Some(1), None, None), "it has its own");
+    season.jump(1, &three);
+    season.has((Some(2), own.1, None), "what was picked in episode 1");
 }
