@@ -328,6 +328,12 @@ impl Viewing {
         }
     }
 
+    /// The core cannot keep the place in the open film `stream`. Said once.
+    pub(crate) fn is_not_kept(&self, stream: &str) {
+        *self.refused.borrow_mut() = Some(stream.to_owned());
+        self.say(okp_core::jellyfin::NOT_KEPT);
+    }
+
     /// One engine poll: the media open now, where its playhead is, and whether the session
     /// is private. Cheap when nothing changed.
     pub(crate) fn follow(&self, open: Option<&str>, playhead: Option<Playhead>, private: bool) {

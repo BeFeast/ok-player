@@ -224,6 +224,12 @@ impl LibrarySurface {
             && okp_core::jellyfin::keeps_place(stream)
         {
             let writable = self.viewing_writable.get();
+            if self.private_policy.get() {
+                // The policy waits, maybe for as long as an album is set aside. The core knows
+                // nothing of this film under the private one.
+                self.viewing.is_not_kept(stream);
+                return;
+            }
             if okp_core::jellyfin::is_saved_playlist_stream(stream) {
                 self.viewing.watch(self.client(), stream, false, writable);
             } else {
@@ -245,6 +251,7 @@ impl LibrarySurface {
     pub(super) fn renew_client(&self) {
         if self.unusable_client.take() {
             self.client.take();
+            self.plays_asked.set(0); // nobody hears the answers
         }
     }
 
