@@ -159,6 +159,7 @@ fn a_server_that_is_away_for_a_moment_costs_no_place() {
         (503, vec![], ""), // the policy does not get through
         rows(&json!([])),
         (503, vec![], ""), // nor the question about the film
+        rows(&json!([])),  // the policy once more
         rows(&json!([movie()])),
     ]);
     let (url, _) = serve_with_headers(answers);
