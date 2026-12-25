@@ -130,6 +130,7 @@ jobs:
           - { name: youtube-signed-out, scenarios: "'youtube-signed-out'" }
           - { name: youtube-stand-in, scenarios: "'youtube-subscriptions', 'youtube-up-next', 'youtube-returns', 'youtube-returns-names', 'youtube-returns-private', 'youtube-returns-later', 'youtube-returns-song', 'youtube-sign-in-text', 'save-video-chapters', 'chapter-rename', 'clear-while-loading'" }
           - { name: media-panel, scenarios: "'media-panel', 'media-panel-youtube', 'media-panel-parked'" }
+          - { name: playing-state, scenarios: "'playing-state'" }
           - { name: private-opens, scenarios: "'private-opens', 'private-opens-youtube'" }
           - { name: youtube-sign-in, scenarios: "'youtube-sign-in', 'youtube-sign-in-look'" }
           - { name: questions, scenarios: "'questions'" }

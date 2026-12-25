@@ -5201,6 +5201,74 @@ Scenario 'media-panel-parked' {
   } finally { if (-not $Panel.HasExited) { $Panel.Kill() } }
 }
 
+# mpv tells the player its values once, at the start. Lost, the button and the panel of Windows say that a film which plays
+# is paused, or that the sound is on when the viewer's mpv.conf has it off.
+function Test-PlayButton { # whether it shows the two bars: the triangle leaves its upper right corner empty
+  $box = (Find-Id 'PlayButton' $MainWindow).Current.BoundingRectangle
+  $x = $box.X + $box.Width / 2; $y = $box.Y + $box.Height / 2
+  (Get-Look ([System.Windows.Rect]::new($x + 2, $y - 8, 6, 3))).Contrast -gt 60
+}
+function Get-Mark([string]$Id) { # what is painted on a button, as light and dark
+  $box = (Find-Id $Id $MainWindow).Current.BoundingRectangle
+  $image = [System.Drawing.Bitmap]::new([int]$box.Width - 8, [int]$box.Height - 12)
+  $graphics = [System.Drawing.Graphics]::FromImage($image)
+  try {
+    $graphics.CopyFromScreen([int]$box.X + 4, [int]$box.Y + 4, 0, 0, $image.Size)
+    -join $(for ($y = 0; $y -lt $image.Height; $y++) { for ($x = 0; $x -lt $image.Width; $x++) { $image.GetPixel($x, $y).G -gt 110 ? '1' : '0' } })
+  } finally { $graphics.Dispose(); $image.Dispose() }
+}
+function Get-Difference([string]$One, [string]$Other) { $n = 0; for ($i = 0; $i -lt $One.Length; $i++) { if ($One[$i] -ne $Other[$i]) { $n++ } }; $n }
+
+Scenario 'playing-state' {
+  if (-not $StandIn) { Skip 'whether a film that plays is said to play' $NoStandIn; return }
+  Start-PanelReader
+  $film = Get-FilmPath 'Blue Hour'
+  try {
+    Step 'after each of twenty starts with a film the button and the panel say that it plays' {
+      New-Profile
+      $panels = 0; $buttons = 0
+      foreach ($turn in 1..20) {
+        Start-Player @($film)
+        $from = Get-PlayingTime
+        Start-Sleep -Milliseconds 1500
+        $said = (Read-Panel).Status
+        $to = Get-PlayingTime
+        $bars = Test-PlayButton
+        Assert ($to -gt $from) "Start ${turn}: the film does not play."
+        if ($said -ne 'Playing') { $panels++ }
+        if (-not $bars) { $buttons++ }
+        if ($turn -eq 1 -or ($panels + $buttons -gt 0 -and $panels + $buttons -le 2)) { Save-Picture "start $turn, the panel says $said" $MainWindow }
+        Write-Line "  start ${turn}: from $from s to $to s, the panel says $said, the button that it $($bars ? 'plays' : 'is paused')"
+        Stop-Player
+      }
+      Assert ($panels + $buttons -eq 0) "Of 20 films that played the panel called $panels paused, and the button $buttons."
+    }
+    Step 'after each of ten starts the button shows that mpv.conf has the sound off' {
+      Start-Player @($film)
+      Get-PlayingTime | Out-Null
+      $on = Get-Mark 'SpeakerBtn'
+      Send-Key 'M'; Start-Sleep -Seconds 1; Get-PlayingTime | Out-Null
+      $off = Get-Mark 'SpeakerBtn'
+      Save-Picture 'the sound is off' $MainWindow
+      Stop-Player
+      Write-Line "  on and off differ in $(Get-Difference $on $off) points"
+      Assert ((Get-Difference $on $off) -gt 10) 'The button is the same with the sound on and off.'
+      'mute=yes' | Set-Content (Join-Path $Profiles 'mpv.conf')
+      $wrong = 0
+      foreach ($turn in 1..10) {
+        Start-Player @($film)
+        Get-PlayingTime | Out-Null
+        $mark = Get-Mark 'SpeakerBtn'
+        $shown = (Get-Difference $mark $off) -lt (Get-Difference $mark $on) ? 'off' : 'on'
+        if ($shown -ne 'off') { $wrong++; if ($wrong -eq 1) { Save-Picture 'the sound is off and shown as on' $MainWindow } }
+        Write-Line "  start ${turn}: the sound is shown as $shown"
+        Stop-Player
+      }
+      Assert ($wrong -eq 0) "At $wrong of 10 starts the sound was shown as on."
+    }
+  } finally { Remove-Item (Join-Path $Profiles 'mpv.conf') -ErrorAction Ignore; if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
 Scenario 'media-panel-youtube' {
   if (-not $StandIn) { Skip 'the media panel of Windows and YouTube' $NoStandIn; return }
   Start-PanelReader
