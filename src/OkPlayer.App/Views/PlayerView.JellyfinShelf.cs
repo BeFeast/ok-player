@@ -101,7 +101,7 @@ public sealed partial class PlayerView
                 RetryWaiting();
                 break;
             case JellyfinCardClick.BringBack:
-                _ = ReturnToParkedAsync(chosen: true);
+                _ = ReturnToParkedAsync(chosen: true, card.Film);
                 break;
             default:
                 _ = OpenJellyfinFilmAsync(card.Film);
@@ -129,9 +129,16 @@ public sealed partial class PlayerView
         }
         bool paused = Vm.IsPaused;
         double? place = ((IQueueReturnPlayer)this).Place;
-        PlayJellyfin(playback);
+        FilmLook? look = Vm.HasMedia ? Vm.Look(_addedSubtitles.Files) : null;
+        _opens.OpenAgain(() => PlayJellyfin(playback));
         if (_currentPath != playback.Stream)
             return; // it did not open, and the viewer has been told
+        if (look is not null)
+        {
+            Vm.Restore(look);
+            _addedSubtitles.Again(look.SubtitleFiles);
+            _lookAgain = look;
+        }
         if (place is > 0)
             _resume.Exact = place;
         if (paused)

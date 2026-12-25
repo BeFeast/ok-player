@@ -10,23 +10,46 @@ public sealed class PrivateQueuesTests
 
     private static Playlist Queue() => new(["/a.mkv", "/b.mkv"], "/a.mkv", sort: false);
 
+    private static ParkedLane Parked(Playlist queue, bool guest = true) => new(MediaLane.Video, "/a.mkv", queue) { Guest = guest };
+
     [Fact]
     public void What_was_in_front_and_parked_when_it_ended_stays_private_and_a_new_queue_is_not()
     {
         var (front, parked) = (Queue(), Queue());
-        _private.PrivateChanged(isPrivate: true, front, parked);
+        _private.PrivateChanged(isPrivate: true, front, frontIsPrivate: true, Parked(parked));
         Assert.False(_private.Holds(front));
-        _private.PrivateChanged(isPrivate: false, front, parked);
+        _private.PrivateChanged(isPrivate: false, front, frontIsPrivate: true, Parked(parked));
         Assert.True(_private.Holds(front));
         Assert.True(_private.Holds(parked));
         Assert.False(_private.Holds(Queue()));
+    }
+
+    /// <summary>It was put away for the session, and is back as it was.</summary>
+    [Fact]
+    public void A_queue_that_only_waited_during_the_session_can_be_saved()
+    {
+        var (front, parked) = (Queue(), Queue());
+        _private.PrivateChanged(isPrivate: false, front, frontIsPrivate: false, Parked(parked, guest: false));
+        Assert.False(_private.Holds(front));
+        Assert.False(_private.Holds(parked));
+    }
+
+    [Fact]
+    public void A_file_that_is_chosen_again_while_its_folder_is_listed_has_a_queue_that_can_be_saved()
+    {
+        _private.PrivateChanged(isPrivate: false, front: null, frontIsPrivate: true, parked: null);
+        Assert.True(_private.Holds(null));
+        _private.Release(null);
+        var folder = Queue();
+        _private.Listed(folder);
+        Assert.False(_private.Holds(folder));
     }
 
     [Fact]
     public void A_queue_whose_only_entry_was_chosen_since_can_be_saved_and_another_cannot()
     {
         var (front, parked) = (Queue(), Queue());
-        _private.PrivateChanged(isPrivate: false, front, parked);
+        _private.PrivateChanged(isPrivate: false, front, frontIsPrivate: true, Parked(parked));
         _private.Release(front);
         Assert.False(_private.Holds(front));
         Assert.True(_private.Holds(parked));
@@ -38,7 +61,7 @@ public sealed class PrivateQueuesTests
     [InlineData(2, 2, false)] // chosen after it
     public void A_playlist_that_was_read_across_the_switch_stays_private(int then, int now, bool held)
     {
-        _private.PrivateChanged(isPrivate: false, front: null, parked: null);
+        _private.PrivateChanged(isPrivate: false, front: null, frontIsPrivate: true, parked: null);
         _private.Opened(); // its first entry
         var queue = Queue();
         _private.OpenedSince(then, now, queue);

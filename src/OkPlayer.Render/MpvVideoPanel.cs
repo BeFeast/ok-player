@@ -386,13 +386,14 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     /// <summary>Load an external subtitle file and select it. Returns true if the command was submitted;
     /// <see cref="SubtitleAdded"/> then fires with whether mpv actually loaded it (a corrupt/unsupported
     /// file fails), so the caller can report success vs failure accurately rather than assuming success.</summary>
-    public bool AddSubtitle(string path)
+    /// <param name="select">Show it too.</param>
+    public bool AddSubtitle(string path, bool select = true)
     {
         if (_mpv is not { } mpv)
             return false;
         try
         {
-            mpv.CommandAsync(SubtitleAddReply, "sub-add", path, "select");
+            mpv.CommandAsync(SubtitleAddReply, "sub-add", path, select ? "select" : "auto");
             return true;
         }
         catch (MpvException)

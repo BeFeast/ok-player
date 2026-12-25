@@ -664,6 +664,32 @@ public partial class PlayerViewModel : ObservableObject
         return _fillScreen;
     }
 
+    /// <summary>What the viewer has changed for this film.</summary>
+    /// <param name="subtitleFiles">Those they have added.</param>
+    public FilmLook Look(IReadOnlyList<string> subtitleFiles) => new()
+    {
+        Speed = Speed, SubtitleScale = SubScale,
+        Rotation = _videoRotate, Aspect = _aspectOverride, Fill = _fillScreen,
+        Audio = CurrentAudioId, Subtitle = CurrentSubtitleId,
+        SecondSubtitle = (int?)SecondarySubtitleTracks.FirstOrDefault(track => track.Selected)?.Id ?? -1,
+        SubtitleFiles = [.. subtitleFiles],
+    };
+
+    /// <summary>The same film is loaded once more. Call it when the defaults are set.</summary>
+    public void Restore(FilmLook look)
+    {
+        (_videoRotate, _aspectOverride, _fillScreen) = (look.Rotation, look.Aspect, look.Fill);
+        foreach (var (name, value) in look.Properties)
+            Set(name, value);
+    }
+
+    /// <summary>And its subtitle files are there again.</summary>
+    public void RestoreSubtitles(FilmLook look)
+    {
+        foreach (var (name, value) in look.SubtitleTracks)
+            Set(name, value);
+    }
+
     /// <summary>Undo every video-plane adjustment (rotation, aspect override, fill).</summary>
     public void ResetVideoAdjustments() => ResetVideoAdjustments(force: true);
 

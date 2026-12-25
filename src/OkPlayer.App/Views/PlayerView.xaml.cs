@@ -362,6 +362,7 @@ public sealed partial class PlayerView : UserControl
         if (has)
         {
             _loading = false;       // the file is ready — drop the loading spinner
+            _opens.LoadEnded();
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
         if (has)
@@ -464,7 +465,8 @@ public sealed partial class PlayerView : UserControl
     private void OnLoadFailed()
     {
         _jellyfin?.StopWatching(); // a film that breaks is not a film watched to the end
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
+        _opens.LoadEnded();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
         PageFailed("The video could not be played. Retry goes on where you stopped.");
@@ -478,7 +480,8 @@ public sealed partial class PlayerView : UserControl
         sender.Stop();
         if (!_loading || Vm.HasMedia)
             return; // already resolved between the tick firing and now
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
+        _opens.LoadEnded();
         _loading = false;
         PageFailed("The video did not start in time. Retry goes on where you stopped.");
         ApplyMediaPresence();
@@ -670,6 +673,8 @@ public sealed partial class PlayerView : UserControl
         {
             if (!Vm.HasMedia)
                 CloseMediaInfo(); // the file closed — its media info is now stale
+            else
+                AddSubtitlesAgain();
             NoticePlay();
             ApplyMediaPresence();
             TryResume(); // the duration may have come first
@@ -1478,10 +1483,11 @@ public sealed partial class PlayerView : UserControl
         _thumbReady = _thumbs.CloseAsync(); // the previews hold the file too: one in the Recycle Bin could not be freed
         CloseLyrics();
         ForgetLyrics();
+        _opens.LoadEnded();
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
         TellPosters();
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
         _playlist = null;        // drop the folder-as-playlist…
         UpNext.Show(null);       // …and its projected rows
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
@@ -2048,7 +2054,8 @@ public sealed partial class PlayerView : UserControl
         AddSubtitleRequested?.Invoke(this, EventArgs.Empty);
     }
 
-    private readonly Queue<string> _subtitlePending = new(); // submitted sub-add filenames, in reply order
+    private readonly OkPlayer.Core.AddedSubtitles _addedSubtitles = new();
+    private OkPlayer.Core.FilmLook? _lookAgain; // of the same film, which is loaded once more
 
     /// <summary>Load an external subtitle file into the running engine and select it. mpv's sub-add with
     /// "select" flips <c>sid</c>, which re-reads the track list, so the new track appears in the switcher.
@@ -2059,17 +2066,40 @@ public sealed partial class PlayerView : UserControl
         if (string.IsNullOrEmpty(path))
             return;
         if (Video.AddSubtitle(path))
-            _subtitlePending.Enqueue(System.IO.Path.GetFileName(path));
+            _addedSubtitles.Asked(path);
         else
             ShowToast("Couldn't add subtitles");
         RevealChrome();
+    }
+
+    /// <summary>The same film has loaded once more: give it back the subtitle files of the viewer, one after another, and then
+    /// the tracks that were chosen.</summary>
+    private void AddSubtitlesAgain()
+    {
+        if (_lookAgain is not { } look)
+            return;
+        while (_addedSubtitles.NextAgain() is { } path)
+            if (Video.AddSubtitle(path, select: false))
+            {
+                _addedSubtitles.Asked(path, again: true);
+                return;
+            }
+        _lookAgain = null;
+        if (look.SubtitleFiles.Count > 0 && _addedSubtitles.AllAgain)
+            Vm.RestoreSubtitles(look);
     }
 
     /// <summary>mpv finished a sub-add: <paramref name="ok"/> is whether it loaded. Dequeue regardless so the
     /// one-submit-one-reply pairing stays in sync; toast the real outcome.</summary>
     private void OnSubtitleAdded(bool ok)
     {
-        string name = _subtitlePending.Count > 0 ? _subtitlePending.Dequeue() : "subtitles";
+        var file = _addedSubtitles.Answered(ok);
+        if (file?.Again == true)
+        {
+            AddSubtitlesAgain(); // the next one
+            return;
+        }
+        string name = file is { } added ? System.IO.Path.GetFileName(added.Path) : "subtitles";
         ShowToast(ok ? $"Subtitles added: {name}" : "Couldn't add subtitles");
     }
 
@@ -2737,7 +2767,7 @@ public sealed partial class PlayerView : UserControl
         if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
             && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart, _queueStep))
             return;
-        if (!_keepPage)
+        if (!_opens.KeepsPage)
             Choose();
         RememberYouTubeAddress(youTube, pathOrUrl);
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
@@ -2764,8 +2794,10 @@ public sealed partial class PlayerView : UserControl
             EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
+            _addedSubtitles.Opened();
+            _lookAgain = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
-            if (_keepPage)
+            if (_opens.KeepsPage)
                 _jellyfinQueue.MovesOn(_lanes.Parked?.Source);
             else
                 _jellyfinQueue.Cancel();
@@ -2785,7 +2817,7 @@ public sealed partial class PlayerView : UserControl
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
             _loading = true;
-            _navigation.Opening(_keepPage);
+            _navigation.Opening(_opens.KeepsPage);
             LoadingName.Text = DisplayNameFor(pathOrUrl);
             _loadWatchdog.Stop();
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
@@ -2934,7 +2966,7 @@ public sealed partial class PlayerView : UserControl
         });
         if (gen != _openGeneration || siblings is null || _playlist is not null)
             return; // superseded by a newer open, unreadable, or another path already set the playlist
-        _playlist = new OkPlayer.Core.Playlist(siblings, key) { Repeat = _repeat, Shuffle = _shuffle };
+        _playlist = new OkPlayer.Core.Playlist(siblings, key) { Repeat = _repeat, Shuffle = _shuffle, OfFolder = true };
         _privateQueues.Listed(_playlist);
         RebuildUpNext();
     }
@@ -3057,13 +3089,13 @@ public sealed partial class PlayerView : UserControl
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
-        bool movesOn = _opens.BeginList(_loading);
+        // OpenMedia has just counted the choice; whatever is chosen meanwhile wins over it.
+        OkPlayer.Core.ListOpen list = _opens.BeginList(_loading);
         _loading = true;
         LoadingName.Text = DisplayNameFor(m3uPath);
         _loadWatchdog.Stop();
         _loadWatchdog.Start();
         ApplyMediaPresence();
-        int chosen = _opens.Choice; // OpenMedia has just counted this one; whatever is chosen meanwhile wins over it
         int switches = _queueResume.ReadsList(_queueStep);
 
         System.Collections.Generic.List<string> valid;
@@ -3085,22 +3117,22 @@ public sealed partial class PlayerView : UserControl
         }
         catch
         {
-            if (!_viewUnloaded && chosen == _opens.Choice) FailPlaylistOpen("Couldn't open this playlist");
+            if (!_viewUnloaded && _opens.IsWanted(list)) FailPlaylistOpen(list, "Couldn't open this playlist");
             return;
         }
 
-        if (_viewUnloaded || chosen != _opens.Choice)
-            return; // something else was chosen while we were validating, and Choose has given the spinner back
+        if (_viewUnloaded || !_opens.IsWanted(list))
+            return; // something else was chosen or opened while we were validating, and the spinner is not ours any more
 
         if (valid.Count == 0)
         {
-            FailPlaylistOpen("Empty playlist");
+            FailPlaylistOpen(list, "Empty playlist");
             return;
         }
 
         // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
         _queueReturn.OpensAcross(switches);
-        _opens.Open(movesOn, () => OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks));
+        _opens.OpenFrom(list, () => OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks));
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
@@ -3112,18 +3144,21 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>Tear down the loading spinner and surface a toast when a playlist open can't proceed.</summary>
-    private void FailPlaylistOpen(string message)
+    private void FailPlaylistOpen(OkPlayer.Core.ListOpen list, string message)
     {
-        EndPlaylistFile();
+        EndPlaylistFile(list);
+        if (!MediaActive)
+            _navigation.Closed(); // what was open went while it was read, and nothing comes after it
         _queueReturn.Settle();
         ShowToast(message);
     }
 
     /// <summary>The .m3u that is being read gives the loading spinner back, unless something was opened since. A file that
     /// was loading before it goes on, and so does its spinner.</summary>
-    private void EndPlaylistFile()
+    /// <param name="list">Null for every one that is being read.</param>
+    private void EndPlaylistFile(OkPlayer.Core.ListOpen? list = null)
     {
-        if (_opens.EndList() is not { } fileLoads)
+        if (_opens.EndList(list) is not { } fileLoads)
             return;
         if (fileLoads && _currentPath is { } path)
         {
