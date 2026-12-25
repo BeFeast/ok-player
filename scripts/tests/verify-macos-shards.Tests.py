@@ -2155,6 +2155,22 @@ esac
             self.assertEqual(swift["env"]["OKP_MACOS_OUTPUT"], "${{ runner.temp }}/units/3/unit-tests")
             self.assertIn('--output "$RUNNER_TEMP/units/3"', swift["run"])
 
+    def test_the_session_tests_find_the_pinned_ffmpeg_under_its_usual_name(self):
+        # A hosted Mac has no ffmpeg of its own, and the pinned one is called ffmpeg-macos-….
+        pinned = self.root / "ffmpeg-macos-aarch64"
+        pinned.write_text('#!/bin/sh\necho "cargo used the pinned one" >> "$CALLS"\n')
+        pinned.chmod(0o755)
+        (self.bin / "ffmpeg").write_text('#!/bin/sh\necho "cargo used the one in PATH" >> "$CALLS"\n')
+        (self.bin / "ffmpeg").chmod(0o755)
+        (self.bin / "cargo").write_text(self.TOOL + "\nffmpeg\n")
+        for stage, environment, used in (("session", {"OKP_VERIFY_FFMPEG": str(pinned)}, "the pinned one"),
+                                         ("session", {}, "the one in PATH"),
+                                         ("core", {"OKP_VERIFY_FFMPEG": str(pinned)}, "the one in PATH")):
+            with self.subTest(stage=stage, **environment):
+                result, calls = self.calls("macos-unit-tests.sh", stage, **environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls[1:], [f"cargo used {used}"])
+
     def test_the_app_alone_runs_no_test_and_builds_the_same(self):
         _, whole = self.calls("build-macos-preview.sh")
         _, app = self.calls("build-macos-preview.sh", "app")
