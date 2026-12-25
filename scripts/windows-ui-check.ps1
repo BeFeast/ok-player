@@ -6532,7 +6532,7 @@ Scenario 'waiting-bar-button' {
       Press (Find 'Remove from queue' 'MenuItem'); Start-Sleep -Seconds 1
       Save-Picture 'after the row was removed' $MainWindow
       Assert (-not (& $has)) 'It stays when the row is removed.'
-      (Find 'Slow Water*' 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+      Press (Find 'More actions, Slow Water' 'Button' $MainWindow)
       Press (Find 'Play Next' 'MenuItem')
       $said = Find "$([char]0x201C)Slow Water$([char]0x201D)*" 'Text' $MainWindow
       Write-Line "  '$($said.Current.Name)'"
