@@ -608,12 +608,10 @@ impl State {
         {
             return;
         }
-        let kept_out = self.history.store().is_source_suppressed(&row);
+        let marks = self.history.store().marks(&row);
         self.play_page(engine, place);
-        if kept_out {
-            // The viewer did not choose the video again.
-            self.history.suppress_guest_item(&row);
-        }
+        // The viewer did not choose the video again.
+        self.history.restore_marks(&row, marks);
     }
 
     /// The queue of a page that did not play in this run, for the next one.

@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use okp_core::history::{HistoryOpenIntent, Preferences};
+use okp_core::history::{HistoryMarks, HistoryOpenIntent, Preferences};
 use okp_core::history_format::{self, LocalDateTime};
 use okp_core::nfo_metadata::HistoryTitleUpdate;
 use okp_core::player::{
@@ -156,6 +156,10 @@ struct Current {
     /// The place and duration that open was asked to start at, when a seek asked
     /// for it. It is the viewer's place even if the page never loads.
     asked_place: Option<(f64, f64)>,
+    /// An ordinary queue moved on to it: what a private session left on it goes once it loads.
+    reached: bool,
+    /// How it was opened.
+    intent: HistoryOpenIntent,
 }
 
 impl Current {
@@ -228,7 +232,17 @@ impl SessionHistory {
 
     /// Navigation within a guest queue can outlive the private-mode toggle.
     pub(crate) fn suppress_guest_item(&mut self, source: &PlaylistItem) {
-        self.store.suppress_source(source);
+        self.store.suppress_private(source);
+        if let Some(current) = self.current.as_mut()
+            && current.source == *source
+        {
+            current.reached = false;
+        }
+    }
+
+    /// An open that is none of the viewer's leaves `source` as it was before.
+    pub(crate) fn restore_marks(&mut self, source: &PlaylistItem, marks: HistoryMarks) {
+        self.store.restore_marks(source, marks);
     }
 
     pub(crate) fn can_resume(&self) -> bool {
@@ -421,14 +435,22 @@ impl SessionHistory {
     ) -> Option<Preferences> {
         let resumed_at = self.prepared_resume.take();
         // `prepare_open` saved the progress of the media this replaces.
-        self.current = None;
+        let replaced = self.current.take();
         if !accepted {
             return None;
         }
-        self.store.begin_source_open(&source, intent);
         if self.private_session {
-            self.store.suppress_source(&source);
+            // It says nothing about what the viewer removed: that stays out after the session.
+            self.store.suppress_private(&source);
+        } else {
+            self.store.begin_source_open(&source, intent);
         }
+        let reached = !self.private_session
+            && match replaced.filter(|replaced| replaced.source == source) {
+                // Not another entry: only one that is still on its way goes on being reached.
+                Some(replaced) => replaced.reached && intent != HistoryOpenIntent::Explicit,
+                None => intent == HistoryOpenIntent::QueueAdvance,
+            };
         let remembered = self
             .store
             .restore_for_open(&source, self.private_session, self.resume_enabled)
@@ -450,8 +472,18 @@ impl SessionHistory {
             ended: false,
             continues_page: false,
             asked_place: None,
+            reached,
+            intent,
         });
         remembered
+    }
+
+    /// How the media the history follows was opened. The first video of a playlist page opens
+    /// in the place of the page, and in the same way.
+    pub(crate) fn current_intent(&self) -> HistoryOpenIntent {
+        self.current
+            .as_ref()
+            .map_or(HistoryOpenIntent::Explicit, |current| current.intent)
     }
 
     /// The open just dispatched continues the page that was playing, as a copy that
@@ -738,6 +770,9 @@ impl SessionHistory {
             }
             // From here the reported positions are the viewer's place.
             current.asked_place = None;
+            if std::mem::take(&mut current.reached) {
+                self.store.queue_reached(&current.source);
+            }
             if !current.continues_page {
                 self.store.confirmed_open(&current.source, private_session);
             }
@@ -1173,7 +1208,8 @@ impl SessionHistory {
                 if *enabled && let Some(current) = self.current.as_mut() {
                     // Saving a guest sample after switching back would reveal it.
                     // Only a later explicit open can release the write guard.
-                    self.store.suppress_source(&current.source);
+                    self.store.suppress_private(&current.source);
+                    current.reached = false;
                     // Nothing remembered is applied to media opened just before.
                     current.forget_remembered();
                 }

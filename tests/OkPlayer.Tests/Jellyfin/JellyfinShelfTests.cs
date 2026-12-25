@@ -68,6 +68,28 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.All(_drawn, drawn => Assert.True(drawn.Shown));
     });
 
+    /// <summary>As when the server is so quick that the account is there before the first wait: its films are what the
+    /// tests here wait for, and not the load that only restored it.</summary>
+    [Fact]
+    public Task A_load_that_begins_inside_another_is_the_one_to_wait_for() => Ui.RunAsync(async () =>
+    {
+        Task? inner = null;
+        _shelf.Changed += () =>
+        {
+            if (inner is not null)
+                return;
+            inner = Task.CompletedTask; // once
+            _shelf.Open([Local]);
+            inner = _shelf.Background;
+        };
+        _shelf.Open([]);
+        Assert.NotNull(inner);
+        Assert.NotSame(Task.CompletedTask, inner);
+        Assert.Same(inner, _shelf.Background);
+        await SettleAsync();
+        Assert.Equal(["a", "b"], Ids);
+    });
+
     [Fact]
     public Task Without_a_sign_in_there_is_no_row_and_no_request() => Ui.RunAsync(async () =>
     {
@@ -249,8 +271,16 @@ public sealed class JellyfinShelfTests : IDisposable
     [Fact]
     public Task Home_and_the_jellyfin_window_restore_the_sign_in_once() => Ui.RunAsync(async () =>
     {
+        using var release = new ManualResetEventSlim(); // the window opens while Home still restores
+        Core["restore"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return """{"user":"Ada","hint":"aGludA=="}""";
+        };
         _shelf.Open([]);
-        Assert.True(await _app.Service.RestoreAsync());
+        Task<bool> window = _app.Service.RestoreAsync();
+        release.Set();
+        Assert.True(await window);
         await SettleAsync();
         Assert.Single(Core.Requests("restore"));
         Assert.Equal(["a", "b"], Ids);

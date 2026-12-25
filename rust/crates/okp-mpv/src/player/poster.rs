@@ -7,7 +7,7 @@ use okp_core::local_artwork::LocalPoster;
 pub use okp_core::local_artwork::{POSTER_HEIGHT, POSTER_WIDTH};
 use okp_core::poster_frame::{PosterFrameScorer, PosterVerdict, poster_sample_offsets};
 
-use super::{Mpv, ffi};
+use super::{Mpv, ffi, upright::source_rotation};
 
 pub const MARKER_THUMB_WIDTH: usize = 160;
 pub const MARKER_THUMB_HEIGHT: usize = 90;
@@ -166,16 +166,19 @@ const MAX_RENDER_SIDE: usize = 4096;
 /// native-order RGBx, the way a pan-and-scan fill would show it.
 ///
 /// The decoder runs with `video-rotate=no`, so libmpv draws the frame as stored. The
-/// display rotation comes from `video-dec-params`, which ignores that override, and the
-/// display size from `video-params`. The frame is rendered at the size that covers the
-/// target once turned upright, then rotated and cropped here.
+/// display rotation is the decoded frame's own, from `video-dec-params`, which ignores that
+/// override. FFmpeg 6, which the macOS player ships, leaves it out of the frame, so then the
+/// container's counts, in mpv's own order. The display size comes from `video-params`. The
+/// frame is rendered at the size that covers the target once turned upright, then rotated
+/// and cropped here.
 fn render_upright(decoder: &mut Mpv, width: usize, height: usize) -> Option<Vec<u8>> {
     let rotate = decoder
         .reader()
         .get_i64("video-dec-params/rotate")
         .ok()
         .flatten()
-        .unwrap_or(0);
+        .filter(|degrees| *degrees != 0)
+        .unwrap_or_else(|| source_rotation(&decoder.reader()));
     let display = |name: &str| {
         decoder
             .reader()
@@ -359,12 +362,10 @@ mod tests {
     }
 
     /// A phone video stored landscape and flagged for a 90° turn, like an iPhone portrait
-    /// clip: before the fix the software renderer aborted the process in `mp_image_crop`.
-    #[test]
-    fn history_poster_turns_a_rotated_video_upright_instead_of_aborting() {
-        let root = unique_temp_dir("okp-rotated-poster");
-        let plain = root.path().join("plain.mp4");
-        let rotated = root.path().join("rotated.mp4");
+    /// clip. Upright, its top is white and its bottom black.
+    fn rotated_clip(root: &std::path::Path) -> String {
+        let plain = root.join("plain.mp4");
+        let rotated = root.join("rotated.mp4");
         // Stored 64×36: left half white, right half black.
         let encode = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -383,26 +384,40 @@ mod tests {
             .status()
             .expect("ffmpeg is required for this test");
         assert!(flagged.success());
+        rotated.to_str().unwrap().to_owned()
+    }
 
-        let rotated = rotated.to_str().unwrap();
-        let poster = decode_history_poster(rotated, 8.0)
-            .expect("a rotated video should still give a poster");
-        assert_eq!(poster.len(), POSTER_WIDTH * POSTER_HEIGHT * 4);
-        // Upright, the stored left (white) half is on top and the right (black) half below.
+    fn assert_upright(image: &[u8], width: usize, height: usize) {
+        assert_eq!(image.len(), width * height * 4);
         let band = |rows: std::ops::Range<usize>| {
-            let start = rows.start * POSTER_WIDTH * 4;
-            let end = rows.end * POSTER_WIDTH * 4;
-            mean_bgra(&poster[start..end], DEFAULT_STRIDE)
+            mean_bgra(
+                &image[rows.start * width * 4..rows.end * width * 4],
+                DEFAULT_STRIDE,
+            )
         };
-        let top = band(0..POSTER_HEIGHT / 4);
-        let bottom = band(POSTER_HEIGHT * 3 / 4..POSTER_HEIGHT);
+        let top = band(0..height / 4);
+        let bottom = band(height - height / 4..height);
         assert!(
             top > 200.0 && bottom < 60.0,
-            "upright poster: top {top}, bottom {bottom}"
+            "upright picture: top {top}, bottom {bottom}"
         );
+    }
 
-        let marker = decode_frame_at(rotated, 2.0).expect("a rotated marker thumbnail");
-        assert_eq!(marker.len(), MARKER_THUMB_WIDTH * MARKER_THUMB_HEIGHT * 4);
+    /// Before #995 the software renderer aborted the process in `mp_image_crop`.
+    #[test]
+    fn history_poster_turns_a_rotated_video_upright_instead_of_aborting() {
+        let root = unique_temp_dir("okp-rotated-poster");
+        let poster = decode_history_poster(&rotated_clip(root.path()), 8.0)
+            .expect("a rotated video should still give a poster");
+        assert_upright(&poster, POSTER_WIDTH, POSTER_HEIGHT);
+    }
+
+    #[test]
+    fn marker_thumbnail_of_a_rotated_video_is_upright() {
+        let root = unique_temp_dir("okp-rotated-marker");
+        let marker =
+            decode_frame_at(&rotated_clip(root.path()), 2.0).expect("a rotated marker thumbnail");
+        assert_upright(&marker, MARKER_THUMB_WIDTH, MARKER_THUMB_HEIGHT);
     }
 
     #[test]

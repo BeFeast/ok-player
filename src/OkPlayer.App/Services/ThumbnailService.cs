@@ -31,9 +31,13 @@ public sealed class ThumbnailService : IDisposable
     private SortedSet<long> _cachedBuckets = new();        // seconds with a cached frame for the current file
                                                            // (in-memory index for instant nearest-frame lookup)
 
-    public ThumbnailService()
+    private readonly Func<string, Task<string>> _computeFileKey;
+
+    /// <summary>The parameters are for tests: another folder for the pictures, and another way to tell files apart.</summary>
+    public ThumbnailService(string? folder = null, Func<string, Task<string>>? computeFileKey = null)
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), "OkPlayer", "thumbs");
+        _tempDir = folder ?? Path.Combine(Path.GetTempPath(), "OkPlayer", "thumbs");
+        _computeFileKey = computeFileKey ?? (path => Task.Run(() => ComputeFileKey(path)));
         Directory.CreateDirectory(_tempDir);
     }
 
@@ -45,7 +49,9 @@ public sealed class ThumbnailService : IDisposable
     {
         if (_disposed)
             return false;
-        try { await _gate.WaitAsync(_shutdown.Token).ConfigureAwait(false); }
+        // The caller is the UI thread, and a free gate would let it go on into the engine, which it must never wait for.
+        // From here on this runs on the thread pool, whether the gate was free or not.
+        try { await _gate.WaitAsync(_shutdown.Token).ConfigureAwait(ConfigureAwaitOptions.ForceYielding); }
         catch (OperationCanceledException) { return false; }
         catch (ObjectDisposedException) { return false; }
         try
@@ -55,12 +61,10 @@ public sealed class ThumbnailService : IDisposable
             // Publish the new file key BEFORE bumping the generation: a concurrent GetThumbnailAsync validates
             // its cache hit against the generation, so if it saw the bumped generation while the key were still
             // the previous file's, it could return the old media's frame. Key-first closes that window.
-            // ComputeFileKey stats the media file (new FileInfo); on a slow/dead network mount (NFS/SMB) that
-            // blocks. The gate above may have been free, so the await completed synchronously and we could still
-            // be on the caller's UI thread — hop to the thread pool for the stat so an open never freezes the UI.
-            // A dead network share may stall the stat. It owns no engine state, so let shutdown
-            // release the gate without waiting for the filesystem or opening another decoder.
-            _fileKey = await Task.Run(() => ComputeFileKey(path)).WaitAsync(_shutdown.Token).ConfigureAwait(false);
+            // ComputeFileKey stats the media file (new FileInfo), and a dead network share may stall that. It is a
+            // task of its own that owns no engine state, so that shutdown can release the gate without waiting for
+            // the filesystem or opening another decoder.
+            _fileKey = await _computeFileKey(path).WaitAsync(_shutdown.Token).ConfigureAwait(false);
             if (_disposed) return false;
             int gen = ++_generation;
             SeedBucketIndex(_fileKey); // rebuild the in-memory cached-second index from disk for this file
@@ -129,7 +133,8 @@ public sealed class ThumbnailService : IDisposable
     }
 
     /// <summary>Produce (or reuse) a thumbnail near <paramref name="timeSeconds"/>; returns a PNG path or null.
-    /// <paramref name="isStale"/>, if it returns true once the gate is held, skips the (expensive) seek.</summary>
+    /// <paramref name="isStale"/>, if it returns true once the gate is held, skips the (expensive) seek. It is asked on
+    /// the thread pool.</summary>
     public Task<string?> GetThumbnailAsync(double timeSeconds) => GetThumbnailAsync(timeSeconds, null);
 
     public async Task<string?> GetThumbnailAsync(double timeSeconds, Func<bool>? isStale)
@@ -148,7 +153,8 @@ public sealed class ThumbnailService : IDisposable
         if (!_fileReady || gen != _generation)
             return null; // miss and the engine isn't loaded yet (or the file switched) — nothing to generate
 
-        try { await _gate.WaitAsync().ConfigureAwait(false); }
+        // Off the UI thread before the engine is asked for anything, even when the gate is free: see OpenAsync.
+        try { await _gate.WaitAsync().ConfigureAwait(ConfigureAwaitOptions.ForceYielding); }
         catch (ObjectDisposedException) { return null; } // disposed while queued
         try
         {

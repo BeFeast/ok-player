@@ -5238,13 +5238,14 @@ impl State {
         };
         let subtitles = self.pending_subtitles.take();
         let tracks = std::mem::take(&mut self.pending_tracks);
+        let intent = if self.playlist.is_guest() {
+            self.history.suppress_guest_item(&first);
+            HistoryOpenIntent::Automatic
+        } else {
+            self.history.current_intent()
+        };
         if matches!(
-            self.forward_with_intent(
-                engine,
-                &command,
-                HistoryOpenIntent::Explicit,
-                Some(request_id)
-            ),
+            self.forward_with_intent(engine, &command, intent, Some(request_id)),
             DispatchResult::Accepted { .. }
         ) {
             self.pending_subtitles = subtitles;
@@ -8137,7 +8138,7 @@ impl State {
         // Navigation, retries and playlist expansion still belong to that queue.
         let is_private = self.history.is_private()
             || (self.playlist.is_guest()
-                && (intent == HistoryOpenIntent::Automatic || playlist_request_id.is_some()));
+                && (intent != HistoryOpenIntent::Explicit || playlist_request_id.is_some()));
         let policy_isolated_base = self.is_open_policy_isolated(is_private, None);
         let prior_status = self.machine.machine().status();
         let current_secondary_id = self
@@ -9035,9 +9036,16 @@ impl State {
     ) -> DispatchResult {
         let guest = !new_queue && self.playlist.is_guest();
         if guest {
-            self.history.suppress_guest_item(open.item());
+            // As it is loaded: a row can name a start time, which History does not know it by.
+            let command = open.command();
+            let loads = split_url_start(&command).unwrap_or(command);
+            if let Command::Open { source, .. } = loads {
+                self.history.suppress_guest_item(&source.to_item());
+            }
         }
-        let intent = if open.is_automatic() || guest {
+        let intent = if open.is_automatic() && !guest && !open.opens_new_queue() {
+            HistoryOpenIntent::QueueAdvance
+        } else if open.is_automatic() || guest {
             HistoryOpenIntent::Automatic
         } else {
             HistoryOpenIntent::Explicit
