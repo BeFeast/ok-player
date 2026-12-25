@@ -353,6 +353,35 @@ fn a_playlist_page_opened_in_a_private_session_names_no_video_that_starts_after_
     assert!(!state.borrow().playlist.is_kept_from_next_start());
 }
 
+#[test]
+fn a_removed_video_stays_out_when_a_queue_comes_to_the_page_that_begins_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    let video = PlaylistItem::Url("https://www.youtube.com/watch?v=fixture0001".to_owned());
+    let film = root.path().join("film.mkv");
+    fs::write(&film, []).unwrap();
+    {
+        let mut state = state.borrow_mut();
+        state.history.suppress_source(&video);
+        state.history.suppress_private(&video);
+    }
+    let rows = vec![
+        PlaylistItem::Local(film),
+        PlaylistItem::Url(PAGE.to_owned()),
+    ];
+    assert!(play_list(&state, rows));
+    assert!(advance_playlist_on_eof(&state));
+    settle(&state);
+    assert_eq!(current_history_source(&state.borrow()), Some(video.clone()));
+    let marks = state.borrow().history.marks(&video);
+    assert!(marks.removed && marks.private, "it has not loaded");
+
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    settle(&state);
+    assert_eq!(current_history_source(&state.borrow()), Some(video.clone()));
+    assert!(!state.borrow().history.is_source_suppressed(&video));
+}
+
 /// yt-dlp refuses every video to a guest, and writes down who asked for it.
 fn asks_for_a_sign_in(root: &Path, state: &Rc<RefCell<PlayerState>>) {
     okp_test_fixtures::write_executable(

@@ -491,7 +491,7 @@ pub(crate) fn load_saved_copy(
 
     let intent = okp_core::history::HistoryOpenIntent::Explicit;
     if keeps_queue {
-        remember_opened_url_source(state, url.clone(), start, split.start, intent);
+        remember_opened_url_source(state, url.clone(), start, split.start, intent, false);
     } else {
         remember_opened_url(state, url.clone(), start, split.start, intent);
     }
@@ -534,6 +534,7 @@ pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
                 path.clone(),
                 start,
                 okp_core::history::HistoryOpenIntent::Explicit,
+                false,
             );
             state.borrow_mut().current_engine_entry = entry;
             // Listing the file's folder can stall on a sleeping network mount or a folder of
@@ -549,6 +550,7 @@ pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
                 path.clone(),
                 start,
                 okp_core::history::HistoryOpenIntent::Explicit,
+                false,
             );
             follow_open(state, PlaylistItem::Local(path));
         }
@@ -739,7 +741,16 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
                 queue_is_private(&state)
             }
         };
-        load_chosen_item(state, open.item().clone(), !open.is_automatic(), private)
+        // It ends what a private session left on the file, unless it is a queue of one, or a lane
+        // that comes back.
+        let intent = if !open.is_automatic() {
+            okp_core::history::HistoryOpenIntent::Explicit
+        } else if private || new_media || state.borrow().lane_opening {
+            okp_core::history::HistoryOpenIntent::Automatic
+        } else {
+            okp_core::history::HistoryOpenIntent::QueueAdvance
+        };
+        load_chosen_item(state, open.item().clone(), intent, private)
     };
     let subtitles = open.subtitles().to_vec();
     {
@@ -796,7 +807,7 @@ pub(crate) fn chosen_in_private(state: &mut PlayerState) {
     state.playlist.keep_private();
     // As it was loaded: a row can name a start time, which its key in History does not have.
     if let Some(source) = current_history_source(state) {
-        state.history.suppress_source(&source);
+        state.history.suppress_private(&source);
     }
     state.remote.keep_unnamed(state.source_generation);
 }
@@ -822,7 +833,7 @@ pub(crate) fn open_from_private<T>(
             chosen_in_private(&mut state);
         } else {
             // It was refused, and the queue is still the one before.
-            state.history.suppress_source(&source);
+            state.history.suppress_private(&source);
             let source = state.source_generation;
             state.remote.keep_unnamed(source);
         }
@@ -893,7 +904,8 @@ pub(crate) fn item_begins(state: &Rc<RefCell<PlayerState>>) {
 fn load_media_path_source(
     state: &Rc<RefCell<PlayerState>>,
     path: PathBuf,
-    save_previous: bool,
+    intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
 ) -> bool {
     if !is_media_path(&path) {
         return false;
@@ -920,12 +932,12 @@ fn load_media_path_source(
             false
         }
         Some(Ok(entry)) => {
-            remember_opened_media_source(state, path, start, open_intent(save_previous));
+            remember_opened_media_source(state, path, start, intent, private);
             state.borrow_mut().current_engine_entry = entry;
             true
         }
         None => {
-            remember_opened_media_source(state, path, start, open_intent(save_previous));
+            remember_opened_media_source(state, path, start, intent, private);
             true
         }
     }
@@ -938,8 +950,22 @@ fn count_chosen_open(state: &mut PlayerState, intent: okp_core::history::History
     }
 }
 
+/// What History is told of an open. Something of a private session releases nothing there: what
+/// the viewer removed stays removed after the session.
+fn history_intent(
+    state: &PlayerState,
+    intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
+) -> okp_core::history::HistoryOpenIntent {
+    if private || state.opening_from_private {
+        okp_core::history::HistoryOpenIntent::Automatic
+    } else {
+        intent
+    }
+}
+
 /// A user's choice reopens a source History hid; an automatic advance does not.
-fn open_intent(chosen: bool) -> okp_core::history::HistoryOpenIntent {
+pub(crate) fn open_intent(chosen: bool) -> okp_core::history::HistoryOpenIntent {
     if chosen {
         okp_core::history::HistoryOpenIntent::Explicit
     } else {
@@ -958,6 +984,7 @@ pub(crate) fn remember_loaded_media_source(state: &Rc<RefCell<PlayerState>>, pat
         path,
         start,
         okp_core::history::HistoryOpenIntent::Explicit,
+        false,
     );
 }
 
@@ -969,15 +996,17 @@ fn remember_opened_media_source(
     path: PathBuf,
     remembered_resume: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
 ) {
     let retry_source = network_media::LoadFailureSource::local(path.clone());
     let nfo_path = path.clone();
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state, None);
     count_chosen_open(&mut state, intent);
+    let told = history_intent(&state, intent, private);
     state
         .history
-        .dispatched(PlaylistItem::Local(path.clone()), true, intent);
+        .dispatched(PlaylistItem::Local(path.clone()), true, told);
     let directives = state.next_launch_directives.take().unwrap_or_default();
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
@@ -1029,7 +1058,14 @@ fn remember_opened_url(
     url_start: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
 ) {
-    remember_opened_url_source(state, url.clone(), remembered_resume, url_start, intent);
+    remember_opened_url_source(
+        state,
+        url.clone(),
+        remembered_resume,
+        url_start,
+        intent,
+        false,
+    );
     follow_open(state, PlaylistItem::Url(url));
 }
 
@@ -1071,7 +1107,7 @@ fn load_media_url_source(
     };
 
     if resolves {
-        remember_resolving_url_source(state, url.clone(), start, split.start, intent);
+        remember_resolving_url_source(state, url.clone(), start, split.start, intent, private);
         let mut state = state.borrow_mut();
         if playlist_request_id.is_none()
             && let Some(mpv) = &state.mpv
@@ -1089,7 +1125,7 @@ fn load_media_url_source(
     }
 
     if has_engine && url_resolver::requires_yt_dlp(url) {
-        remember_opened_url_source(state, url.clone(), start, split.start, intent);
+        remember_opened_url_source(state, url.clone(), start, split.start, intent, private);
         if let Some(mpv) = state.borrow().mpv.as_ref() {
             let _ = mpv.stop_sync();
         }
@@ -1121,7 +1157,7 @@ fn load_media_url_source(
         Some(Ok(entry)) => entry,
         None => None,
     };
-    remember_opened_url_source(state, url.clone(), start, split.start, intent);
+    remember_opened_url_source(state, url.clone(), start, split.start, intent, private);
     state.borrow_mut().current_engine_entry = entry;
     true
 }
@@ -1144,7 +1180,7 @@ fn open_playlist_track(state: &Rc<RefCell<PlayerState>>, item: PlaylistItem, req
     };
     let split = UrlStart { url, start };
     let private = queue_is_private(&state.borrow());
-    let intent = open_intent(true);
+    let intent = state.borrow().history.current_intent();
     let loaded = load_media_url_source(state, &split, intent, Some(request_id), private);
     let mut player = state.borrow_mut();
     if player.playlist.is_private() {
@@ -1526,6 +1562,7 @@ pub(crate) fn remember_loaded_url_source(state: &Rc<RefCell<PlayerState>>, url: 
         start,
         None,
         okp_core::history::HistoryOpenIntent::Explicit,
+        false,
     );
 }
 
@@ -1536,8 +1573,17 @@ fn remember_opened_url_source(
     remembered_resume: Option<f64>,
     url_start: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
 ) {
-    remember_url_source(state, url, remembered_resume, url_start, intent, false);
+    remember_url_source(
+        state,
+        url,
+        remembered_resume,
+        url_start,
+        intent,
+        private,
+        false,
+    );
 }
 
 /// [`remember_opened_url_source`] for a page the resolver starts on next: the Open URL
@@ -1548,8 +1594,17 @@ fn remember_resolving_url_source(
     remembered_resume: Option<f64>,
     url_start: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
 ) {
-    remember_url_source(state, url, remembered_resume, url_start, intent, true);
+    remember_url_source(
+        state,
+        url,
+        remembered_resume,
+        url_start,
+        intent,
+        private,
+        true,
+    );
 }
 
 fn remember_url_source(
@@ -1558,14 +1613,16 @@ fn remember_url_source(
     remembered_resume: Option<f64>,
     url_start: Option<f64>,
     intent: okp_core::history::HistoryOpenIntent,
+    private: bool,
     resolves: bool,
 ) {
     let mut state = state.borrow_mut();
     advance_source_generation(&mut state, resolves.then_some(url.as_str()));
     count_chosen_open(&mut state, intent);
+    let told = history_intent(&state, intent, private);
     state
         .history
-        .dispatched(PlaylistItem::Url(url.clone()), true, intent);
+        .dispatched(PlaylistItem::Url(url.clone()), true, told);
     let directives = state.next_launch_directives.take().unwrap_or_default();
     reset_video_transform_for_new_media(&mut state);
     state.ab_loop = AbLoopState::default();
@@ -1666,27 +1723,27 @@ pub(crate) fn load_playlist_item(
         let state = state.borrow();
         names_nothing(&state) || state.opening_from_private
     };
-    load_chosen_item(state, item, save_previous, private)
+    load_chosen_item(state, item, open_intent(save_previous), private)
 }
 
 /// `private`: it is looked up without the viewer's sign-in. The queue it opens is not there yet.
 pub(crate) fn load_chosen_item(
     state: &Rc<RefCell<PlayerState>>,
     item: PlaylistItem,
-    save_previous: bool,
+    intent: okp_core::history::HistoryOpenIntent,
     private: bool,
 ) -> bool {
-    // Saving the previous item marks a user-driven selection (see below), or a launch the queue
-    // applies, which `note_window_open` does not count. EOF auto-advance passes `false`.
+    // An explicit open is a user-driven selection (see below), or a launch the queue applies,
+    // which `note_window_open` does not count.
     let playable = match &item {
         PlaylistItem::Local(path) => is_media_path(path),
         PlaylistItem::Url(url) => is_playable_playlist_url(url),
     };
-    if save_previous && playable {
+    if intent == okp_core::history::HistoryOpenIntent::Explicit && playable {
         note_window_open(state);
     }
     let loaded = match item {
-        PlaylistItem::Local(path) => load_media_path_source(state, path, save_previous),
+        PlaylistItem::Local(path) => load_media_path_source(state, path, intent, private),
         PlaylistItem::Url(url) => {
             let mut split = split_start_time(&url);
             let page = PlaylistPage::parse(&split.url);
@@ -1694,8 +1751,7 @@ pub(crate) fn load_chosen_item(
             if let Some(page) = page {
                 split.url = page.into_url();
             }
-            let loaded =
-                load_media_url_source(state, &split, open_intent(save_previous), None, private);
+            let loaded = load_media_url_source(state, &split, intent, None, private);
             // A page URL an `ok-player:` link queued arms the replay cache when it is reached,
             // exactly as it would have had the link opened it.
             // Nothing of a private queue is left on the disk.
@@ -1705,9 +1761,8 @@ pub(crate) fn load_chosen_item(
             loaded
         }
     };
-    // All current callers that save the previous item are user-driven selections: the open
-    // tells the history so (`open_intent`). EOF passes `false`, so repeat/auto-advance never
-    // releases a per-session History removal guard.
+    // Only an explicit open releases a per-session History removal guard: repeat and
+    // auto-advance never do.
     loaded
 }
 

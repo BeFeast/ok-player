@@ -2419,3 +2419,205 @@ fn a_late_answer_from_the_disk_removes_nothing() {
     });
     assert_eq!(harness.saved(film).map(|entry| entry.position), Some(30.0));
 }
+
+fn local(path: &Path) -> MediaSource {
+    MediaSource {
+        kind: SourceKind::Local,
+        location: path.to_string_lossy().into_owned(),
+        path_bytes: None,
+    }
+}
+
+/// Episodes 1 to 3. The third one has a place in History, and was watched on in a private session
+/// that is over.
+fn an_episode_seen_in_private(root: &Path, removed: bool) -> (Harness, [PathBuf; 3]) {
+    let episodes = [1, 2, 3].map(|number| root.join(format!("episode-{number}.mkv")));
+    for episode in &episodes {
+        fs::write(episode, b"media").unwrap();
+    }
+    let data = root.join("data");
+    seed(&data, &[(&episodes[2].to_string_lossy(), 1200.0, 7200.0)]);
+    let harness = Harness::new(&data);
+    harness.act(HistoryAction::SetPrivate { enabled: true });
+    harness.open(&episodes[2].to_string_lossy());
+    harness.load(7200.0, vec![]);
+    harness.play_to(2400.0);
+    if removed {
+        let source = local(&episodes[2]);
+        assert_eq!(
+            harness.act(HistoryAction::Remove { source }),
+            HistoryActionResult::Done {}
+        );
+    }
+    harness.act(HistoryAction::SetPrivate { enabled: false });
+    (harness, episodes)
+}
+
+/// `episodes` as one queue. The first one plays to its end, and the queue moves on.
+fn one_follows_the_other(harness: &Harness, episodes: &[PathBuf], after_the_open: impl Fn()) {
+    let _ = harness.dispatch(Command::Playlist {
+        action: crate::protocol::PlaylistAction::Open {
+            sources: episodes.iter().map(|episode| local(episode)).collect(),
+            subtitles: vec![],
+        },
+    });
+    harness.load(7200.0, vec![]);
+    after_the_open();
+    harness.publish(|_| {}, vec![end_of_file(vec![])]);
+    assert_eq!(opened(harness), local(&episodes[1]), "the next one opens");
+}
+
+fn opened(harness: &Harness) -> MediaSource {
+    let Command::Open { source, .. } = harness.last_open() else {
+        unreachable!("an open");
+    };
+    source
+}
+
+fn watches_on(harness: &Harness, position: f64) {
+    harness.load(7200.0, vec![]);
+    harness.play_to(position);
+    let _ = harness.dispatch(Command::Close {});
+}
+
+#[test]
+fn an_ordinary_queue_that_comes_to_a_file_seen_in_private_keeps_it_from_the_place_before() {
+    let root = unique_temp_dir("okp-session-history-reached");
+    let (harness, episodes) = an_episode_seen_in_private(root.path(), false);
+    let key = episodes[2].to_string_lossy();
+    one_follows_the_other(&harness, &episodes[1..], || ());
+    assert_eq!(resume_of(&harness.last_open()), Some(1200.0));
+    watches_on(&harness, 3000.0);
+    assert_eq!(harness.saved(&key).unwrap().position, 3000.0);
+}
+
+#[test]
+fn a_file_removed_from_history_stays_out_when_a_queue_comes_to_it_after_a_private_session() {
+    let root = unique_temp_dir("okp-session-history-reached-removed");
+    let (harness, episodes) = an_episode_seen_in_private(root.path(), true);
+    let key = episodes[2].to_string_lossy();
+    one_follows_the_other(&harness, &episodes[1..], || ());
+    assert_eq!(resume_of(&harness.last_open()), None);
+    watches_on(&harness, 3000.0);
+    assert_eq!(harness.saved(&key), None);
+
+    // Nor does an open in a private session bring it back for the next queue.
+    harness.act(HistoryAction::SetPrivate { enabled: true });
+    harness.open(&key);
+    watches_on(&harness, 3000.0);
+    harness.act(HistoryAction::SetPrivate { enabled: false });
+    one_follows_the_other(&harness, &episodes[1..], || ());
+    watches_on(&harness, 3000.0);
+    assert_eq!(harness.saved(&key), None);
+
+    harness.open(&key);
+    watches_on(&harness, 3000.0);
+    assert_eq!(harness.saved(&key).unwrap().position, 3000.0);
+}
+
+#[test]
+fn a_queue_of_a_private_session_that_plays_on_after_it_keeps_its_files_out() {
+    let root = unique_temp_dir("okp-session-history-reached-private");
+    let (harness, episodes) = an_episode_seen_in_private(root.path(), false);
+    let key = episodes[2].to_string_lossy();
+    one_follows_the_other(&harness, &episodes[1..], || {
+        for enabled in [true, false] {
+            harness.act(HistoryAction::SetPrivate { enabled });
+        }
+    });
+    watches_on(&harness, 3000.0);
+    assert_eq!(harness.saved(&key).unwrap().position, 1200.0);
+}
+
+#[test]
+fn only_a_file_that_another_one_leads_to_and_that_loads_loses_the_mark_of_a_private_session() {
+    use HistoryOpenIntent::{Automatic, Explicit, QueueAdvance};
+    let film = PlaylistItem::Local("/media/film.mkv".into());
+    let before = PlaylistItem::Local("/media/before.mkv".into());
+    // What happens after an ordinary film has played, and whether the mark is left.
+    type Then = fn(&mut SessionHistory, &PlaylistItem, &mut Coalescer);
+    fn loads(history: &mut SessionHistory, queue: &mut Coalescer) {
+        let loaded = EngineReport {
+            loaded: true,
+            status: PlaybackStatus::Playing,
+            time_pos: Some(0.0),
+            duration: Some(7200.0),
+            end_reason: None,
+            end_failed: false,
+            title: None,
+        };
+        let _ = history.observe(loaded, queue, Instant::now());
+    }
+    let ways: [(&str, bool, Then); 9] = [
+        ("it follows", false, |history, film, queue| {
+            history.open_dispatched(film.clone(), true, QueueAdvance);
+            loads(history, queue);
+        }),
+        ("it has not loaded", true, |history, film, _| {
+            history.open_dispatched(film.clone(), true, QueueAdvance);
+        }),
+        ("it was refused", true, |history, film, queue| {
+            history.open_dispatched(film.clone(), false, QueueAdvance);
+            loads(history, queue);
+        }),
+        (
+            "its stream was asked for once more",
+            false,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, QueueAdvance);
+                history.open_dispatched(film.clone(), true, Automatic);
+                loads(history, queue);
+            },
+        ),
+        (
+            "it opens on its own, and not in its turn",
+            true,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, Automatic);
+                loads(history, queue);
+            },
+        ),
+        ("the same film repeats", true, |history, film, queue| {
+            history.open_dispatched(film.clone(), true, Automatic);
+            loads(history, queue);
+            history.open_dispatched(film.clone(), true, QueueAdvance);
+            loads(history, queue);
+        }),
+        (
+            "a private session begins first",
+            true,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, QueueAdvance);
+                for enabled in [true, false] {
+                    history.act(&HistoryAction::SetPrivate { enabled }, queue);
+                }
+                loads(history, queue);
+            },
+        ),
+        (
+            "its queue turns out to be private",
+            true,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, QueueAdvance);
+                history.suppress_guest_item(film);
+                loads(history, queue);
+            },
+        ),
+        ("the viewer opens it", false, |history, film, _| {
+            history.open_dispatched(film.clone(), true, Explicit);
+        }),
+    ];
+    for (way, marked, then) in ways {
+        let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+        let mut queue = Coalescer::new();
+        history.act(&HistoryAction::SetPrivate { enabled: true }, &mut queue);
+        history.open_dispatched(film.clone(), true, Explicit);
+        loads(&mut history, &mut queue);
+        history.act(&HistoryAction::SetPrivate { enabled: false }, &mut queue);
+        history.open_dispatched(before.clone(), true, Explicit);
+        loads(&mut history, &mut queue);
+        assert!(history.store().marks(&film).private);
+        then(&mut history, &film, &mut queue);
+        assert_eq!(history.store().marks(&film).private, marked, "{way}");
+    }
+}
