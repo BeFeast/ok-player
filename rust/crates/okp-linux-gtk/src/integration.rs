@@ -1603,13 +1603,14 @@ mod tests {
     /// The test's directory, for the process that a test starts itself in.
     const TOOLS_DIR: &str = "OKP_TEST_TOOLS_DIR";
 
-    /// An `xdg-mime` in `dir` that names OK Player, once the file `go` is there.
+    /// An `xdg-mime` in `dir` that names OK Player, once the file `go` is there. While `hold` is
+    /// there it sets no default.
     fn waiting_xdg_mime(dir: &Path) -> PathBuf {
         let program = dir.join("xdg-mime");
         okp_test_fixtures::write_executable(
             &program,
             format!(
-                "#!/bin/sh\ncd '{}'\necho $$ \"$@\" >>asked\nn=0\nwhile [ ! -e go ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n[ -e go ] || echo >>gave-up\n[ \"$1\" = query ] && echo {LINUX_DESKTOP_ID}\nexit 0\n",
+                "#!/bin/sh\ncd '{}'\necho $$ \"$@\" >>asked\nn=0\nwhile {{ [ ! -e go ] || [ \"$1\" = default -a -e hold ]; }} && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n[ -e go ] || echo >>gave-up\n[ \"$1\" = query ] && echo {LINUX_DESKTOP_ID}\nexit 0\n",
                 dir.display()
             ),
         );
@@ -1962,12 +1963,17 @@ mod tests {
                 page.report.take();
             }
             // One that Make Default overtakes is neither kept nor announced.
+            let hold = dir.join("hold");
+            fs::write(&hold, "").unwrap();
+            toast.show("");
             collect(&|| {
                 button("Make Default").emit_clicked();
                 assert!(says(&section, "Setting the default apps"));
             });
             assert!(page.report.borrow().is_none());
-            assert!(!says(&section, DIAGNOSTICS_ARE_READY));
+            assert!(says(&section, "Setting the default apps"));
+            assert_eq!(toast.label.text(), "");
+            fs::rename(&hold, dir.join("let-go")).unwrap();
             until("Make Default has ended", || {
                 says(&section, "OK Player set as default")
             });
