@@ -77,6 +77,17 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>
     public bool BeginsAnew(bool inQueue) => _guest && !_private && !_across && !inQueue;
 
+    /// <summary>What opens now is a list, which has to be read first. It may be the entry of another one.</summary>
+    /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>
+    /// <returns>For <see cref="OpensAcross"/> and <see cref="OpenedSince"/> once it has been read:
+    /// <see cref="PrivateSwitches"/>, or what that never is when the list comes from a private session that is over.</returns>
+    public int ReadsList(bool inQueue)
+    {
+        bool fromPrivate = OpensFromPrivate(inQueue);
+        _across = false; // something else may open while it is read
+        return fromPrivate && !_private ? -1 : PrivateSwitches;
+    }
+
     /// <summary>What was about to open did not. The next open has nothing to do with <see cref="OpensAcross"/>.</summary>
     public void DidNotOpen() => _across = false;
 

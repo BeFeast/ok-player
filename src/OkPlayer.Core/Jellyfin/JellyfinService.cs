@@ -223,8 +223,8 @@ public sealed partial class JellyfinService(
             reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
         }
         // Another policy is on its way or has come, as when the private session was switched. It withdraws the location, and
-        // opening it would only end what plays or waits.
-        if (_viewing is null || (policy is not null && !ReferenceEquals(policy, _viewing)))
+        // opening it would only end what plays or waits. Sharing progress or not is no other policy: it keeps the songs' set.
+        if (_viewing is null || (policy is not null && policy.SongStreams != _viewing.SongStreams))
             throw new OperationCanceledException();
         if (reply.Versions is { Count: > 0 } versions)
             return new JellyfinPlayResult(null, versions);

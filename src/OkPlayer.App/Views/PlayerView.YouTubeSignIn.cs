@@ -64,8 +64,12 @@ public sealed partial class PlayerView
         YouTubeSignIn.Show(() =>
         {
             // Only when the viewer has opened nothing else meanwhile.
-            if (!_viewUnloaded && !_history.Private && _currentPath == refused)
-                OpenMedia(again);
+            if (_viewUnloaded || _history.Private || _currentPath != refused)
+                return;
+            // Still the entry it was: it keeps its queue, and in one of a private session it stays out of History.
+            _queueStep = _playlist?.Contains(refused) == true;
+            try { OpenMedia(again); }
+            finally { _queueStep = false; }
         });
     }
 }
