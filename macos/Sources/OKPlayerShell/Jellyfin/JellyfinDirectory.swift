@@ -67,6 +67,21 @@ final class JellyfinDirectory {
         entries.contains(where: { $0 === node }) || retained[node.id] === node
     }
 
+    /// Take out the folders the server refuses. A later page may list them again.
+    func withdraw(_ closed: (JellyfinNode) -> Bool) -> [JellyfinNode] {
+        let gone = (entries + retained.values).filter { $0.folder && closed($0) }
+        guard !gone.isEmpty else { return [] }
+        entries.removeAll { $0.folder && closed($0) }
+        for node in gone {
+            retained[node.id] = nil
+            seen.remove(node.id)
+        }
+        return gone
+    }
+
+    /// Every row of this list, including those of the previous order.
+    var held: [JellyfinNode] { entries + retained.values }
+
     /// Start again from the first server page in another order. Pages already
     /// requested for the old order are dropped when they arrive.
     func restart(_ sort: JellyfinSort) {

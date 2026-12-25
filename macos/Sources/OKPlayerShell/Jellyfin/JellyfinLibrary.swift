@@ -72,6 +72,11 @@ struct JellyfinHome: Decodable {
     let continuing, recent: [JellyfinTitle]
 }
 
+/// A folder that a refusal has closed, under the library that listed it.
+struct JellyfinClosedFolder: Decodable, Hashable {
+    let root, id: String
+}
+
 struct JellyfinReply: Decodable {
     var error: String?
     var expired: Bool?
@@ -86,6 +91,7 @@ struct JellyfinReply: Decodable {
     var sortable: Bool?
     var preferenceProfile: String?
     var accessDenied: Bool?
+    var closed: [JellyfinClosedFolder]?
     var items: [JellyfinTitle]?
     var home: JellyfinHome?
     var searchItems: [JellyfinTitle]?
@@ -390,6 +396,8 @@ final class JellyfinLibrary {
     }
     var code: String? { pairing?.code }
     private(set) var problem: String?
+    /// The message of the last refused folder. It leaves when another one is opened.
+    @ObservationIgnored private var refusal: String?
     func clearLoginProblem() { if user == nil { problem = nil } }
     private(set) var busy = false
     private(set) var shelf = Shelf.home
@@ -1127,6 +1135,7 @@ final class JellyfinLibrary {
             guard musicGrid === root else { return }
         }
         guard let grid = musicGrid, let page = albumPage(album) else { return }
+        clearRefusal()
         folders = [grid, page]
         albumAppeared(album)
         loadMore(page)
@@ -1195,6 +1204,7 @@ final class JellyfinLibrary {
         // A menu can remain open while a different profile or visibility policy loads.
         guard user != nil, !applyingVisibility, node.folder,
               libraries.contains(where: { $0 === node }) else { return }
+        clearRefusal()
         selection = nil
         if shelf != .home || !searchTerm.isEmpty {
             show(.home)
@@ -1210,6 +1220,7 @@ final class JellyfinLibrary {
         guard user != nil, !applyingVisibility, selection == nil, shelf == .home, searchTerm.isEmpty,
               node.folder, (directory?.entries ?? libraries).contains(where: { $0 === node }),
               !folders.contains(where: { $0.node.id == node.id }) else { return }
+        clearRefusal()
         if folders.isEmpty, let path = savedPaths.removeValue(forKey: ObjectIdentifier(node)) {
             folders = path
             return
@@ -1229,6 +1240,7 @@ final class JellyfinLibrary {
 
     func backToParent() {
         guard !folders.isEmpty else { return }
+        clearRefusal()
         selection = nil
         if let page = directory, page.photo != nil { page.photo = nil; return }
         if folders.count == 1 { savePath() }
@@ -1253,16 +1265,12 @@ final class JellyfinLibrary {
         if isMusic(root.node) { request["music"] = true }
         // Album tracks always arrive in Disc -> Track order.
         if !album, let sort = page.sort { request["sort"] = sort.rawValue }
+        let asked = JellyfinClosedFolder(root: root.node.id, id: page.node.id)
         send(request) { [weak self, weak root, weak page, epoch = account, generation = page.generation] reply in
             guard let self, account == epoch else { return }
             if reply.expired == true { reset(); problem = reply.error; return }
             if reply.accessDenied == true {
-                clearDirectories()
-                selection = nil
-                playlistProfile = nil
-                if let updated = reply.queued { queued = updated }
-                viewingChanged?()
-                problem = reply.error
+                withdraw(reply, asked: asked)
                 return
             }
             // The core advances the cursor when it returns a page. Finish a
@@ -1292,6 +1300,53 @@ final class JellyfinLibrary {
                 finishAlbumPage(page)
             }
         }
+    }
+
+    /// The server refused a folder. The core has closed it and what only it led to, and names all of
+    /// that. The rest stays as it is, also what plays. The library stays on the list and is asked for
+    /// again when it is opened.
+    private func withdraw(_ reply: JellyfinReply, asked: JellyfinClosedFolder) {
+        let named = Set(reply.closed ?? []).union([asked])
+        let closed = { (root: JellyfinNode, node: JellyfinNode) in
+            named.contains(JellyfinClosedFolder(root: root.id, id: node.id))
+        }
+        /// The part of a path that is still open, and the pages behind it.
+        func split(_ path: [JellyfinDirectory]) -> (open: [JellyfinDirectory], left: [JellyfinDirectory]) {
+            guard let root = path.first?.node else { return ([], []) }
+            let depth = path.firstIndex { closed(root, $0.node) } ?? path.count
+            for page in path[..<depth] {
+                for node in page.withdraw({ closed(root, $0) }) { albumPages[ObjectIdentifier(node)] = nil }
+            }
+            for node in path[depth...].flatMap(\.held) { albumPages[ObjectIdentifier(node)] = nil }
+            return (Array(path[..<depth]), Array(path[depth...]))
+        }
+        let ended = musicSession.withdraw(closed)
+        trackLists = trackLists.filter { split($0.value).left.isEmpty }
+        for (root, path) in savedPaths {
+            let open = split(path).open
+            savedPaths[root] = open.isEmpty ? nil : open
+        }
+        let (open, left) = split(folders)
+        if !left.isEmpty {
+            // Films that were opened from this one go with it.
+            if let film = trail.first ?? selection, left.contains(where: { page in
+                page.entries.contains { $0.video == film } || page.files.values.contains { $0.contains(film) }
+            }) { selection = nil }
+            folders = open
+        }
+        if let updated = reply.queued, updated != queued {
+            queued = updated
+            viewingChanged?()
+        }
+        // Whoever has gone elsewhere is told when they open it again.
+        guard ended || !left.isEmpty else { return }
+        problem = reply.error ?? "Jellyfin does not allow access to this folder."
+        refusal = problem
+    }
+
+    private func clearRefusal() {
+        if refusal != nil, problem == refusal { problem = nil }
+        refusal = nil
     }
 
     func selectVideo(_ node: JellyfinNode) {

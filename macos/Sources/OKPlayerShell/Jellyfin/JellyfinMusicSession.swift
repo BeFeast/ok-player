@@ -104,6 +104,8 @@ final class JellyfinMusicSession {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var requestedNext: Int?
     @ObservationIgnored private var pending: (JellyfinDirectory, JellyfinDirectory, JellyfinNode?)?
+    /// The list that was chosen last, until its song opens.
+    @ObservationIgnored private var starting: (root: JellyfinDirectory, page: JellyfinDirectory)?
     @ObservationIgnored private var awaitingPlayback = false
     private(set) var recentAlbums: [JellyfinLibrary.HomeItem] = []
 
@@ -116,7 +118,26 @@ final class JellyfinMusicSession {
         request &+= 1
         awaitingPause = nil
         pending = nil
+        starting = nil
         loading = false
+    }
+
+    /// End what needs a folder that the server refuses. Returns whether something was playing or
+    /// starting from it.
+    func withdraw(_ closed: (_ root: JellyfinNode, _ folder: JellyfinNode) -> Bool) -> Bool {
+        recentAlbums.removeAll { closed($0.root, $0.node) }
+        var ended = false
+        if loading, let starting {
+            // A start from another folder replaces the closed list by itself.
+            guard closed(starting.root.node, starting.page.node) else { return false }
+            cancelStart()
+            ended = true
+        }
+        if let root, let playing, closed(root.node, playing.node) {
+            stop(keepingReturn: true)
+            ended = true
+        }
+        return ended
     }
 
     func stop(keepingReturn: Bool = false, then completion: (() -> Void)? = nil) {
@@ -153,6 +174,7 @@ final class JellyfinMusicSession {
         error = nil
         loading = true
         pending = (grid, page, song)
+        starting = (grid, page)
         if page.nextOffset != nil { library.loadMore(page) }
         else { ready(page, library: library) }
     }
@@ -200,6 +222,7 @@ final class JellyfinMusicSession {
                 paused = false
                 root = grid
                 playing = queue
+                starting = nil
                 awaitingPlayback = !library.privateSession
                 level = volume()
                 track = first
