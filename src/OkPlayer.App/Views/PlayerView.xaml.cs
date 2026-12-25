@@ -1414,11 +1414,13 @@ public sealed partial class PlayerView : UserControl
         if (!Vm.HasMedia && !waits)
         {
             AbandonYouTubeOpen(); // nothing is playing yet, but a YouTube lookup may be running
+            _queueReturn.Settle();
             return;
         }
         Unload();
         if (waits)
             ApplyMediaPresence(); // nothing was loaded, so nothing else says that it is gone
+        _queueReturn.Settle();
     }
 
     /// <summary>The part of <see cref="CloseFile"/> after the viewer's choice. By itself it leaves a playlist that is
@@ -1694,7 +1696,7 @@ public sealed partial class PlayerView : UserControl
         _queueReturn.PrivateChanged(_history.Private);
         _lyrics.SetPrivate(_history.Private);
         _ = App.Karaoke.SetPrivateAsync(_history.Private);
-        if (!_queueReturn.Unplayed(_lanes.Parked)) // nothing of that one was played
+        if (_history.Private) // what only waited is put away as it was, and comes back so
             _lanes.Withhold();
         RefreshRecordingLabel();
         HistorySurface.PrivateChanged();
@@ -3048,6 +3050,7 @@ public sealed partial class PlayerView : UserControl
         }
 
         // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
+        _queueReturn.OpensAcross(switches);
         OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks);
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
@@ -3063,6 +3066,7 @@ public sealed partial class PlayerView : UserControl
     private void FailPlaylistOpen(string message)
     {
         EndPlaylistFile();
+        _queueReturn.Settle();
         ShowToast(message);
     }
 

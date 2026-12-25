@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Microsoft.UI.Xaml;
 using OkPlayer.App.Services;
 using OkPlayer.Core;
@@ -96,7 +97,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Repeat = _repeat,
         Shuffle = _shuffle,
         Title = WaitingName(waiting.Row),
-        Withheld = _queueResume.Withholds(_playlist),
+        Withheld = _queueResume.Withheld,
     };
 
     /// <summary>After a start only History knows what a YouTube video is called.</summary>
@@ -111,7 +112,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _playlist = parked.Queue;
         (_repeat, _shuffle) = (parked.Repeat, parked.Shuffle);
         _currentPath = row;
-        _queueResume.QueueReturned(parked.Withheld, waiting: parked.Queue);
+        _queueResume.QueueReturned(parked.Withheld);
         _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0);
         RebuildUpNext();
         ApplyMediaPresence();
@@ -163,6 +164,14 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     {
         if (_currentPath is { } path)
             _queueReturn.PageFailed(path, reason);
+        _queueReturn.Settle();
+    }
+
+    /// <summary>The video that waited starts at its beginning now, also when it is looked up already.</summary>
+    private void ForgetPageStart()
+    {
+        if (_queueReturn.IsPage(_currentPath))
+            _resume.Clear();
     }
 
     void IQueueReturnPlayer.PlayPage(string page, double position)
@@ -182,6 +191,26 @@ public sealed partial class PlayerView : IQueueReturnPlayer
 
     Playlist? IQueueReturnPlayer.Queue => _playlist;
     Playlist? IQueueReturnPlayer.ParkedQueue => _lanes.Parked?.Queue;
+    ParkedLane? IQueueReturnPlayer.Parked => _lanes.Parked;
+    ParkedLane IQueueReturnPlayer.Waiting(WaitingTitle title) => WaitingLane(title);
+
+    void IQueueReturnPlayer.PutBack(ParkedLane queue, bool parked)
+    {
+        if (parked)
+        {
+            _lanes.PutBack(queue);
+            return;
+        }
+        if (_currentPath is not null)
+            Unload();
+        _lanes.Open(queue.Lane, inQueue: false, front: null);
+        _playlist = queue.Queue;
+        (_repeat, _shuffle) = (queue.Repeat, queue.Shuffle);
+        _currentPath = queue.Source;
+        RebuildUpNext();
+        ApplyMediaPresence();
+        MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
+    }
     string? IQueueReturnPlayer.Shown => _currentPath;
     bool IQueueReturnPlayer.Active => MediaActive;
     double? IQueueReturnPlayer.Place => _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration);
@@ -254,6 +283,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     {
         _queueReturn.HistoryRemoved(paths, _lanes.Parked);
         _lanes.HistoryRemoved(paths);
+        if (_currentPath is { } open && paths.Contains(open, StringComparer.OrdinalIgnoreCase))
+            ForgetPageStart();
     }
 
     private void SaveQueueForNextStart()

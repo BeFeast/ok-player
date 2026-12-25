@@ -79,6 +79,7 @@ public sealed partial class PlayerView
             _musicWindow?.Notify("This song cannot be opened. Its folder may be away, or the file was moved.");
             return;
         }
+        _queueReturn.OpensAcross(switches);
         OpenMedia(queue.First, fromStart: queue.FromStart, MediaLane.Music); // a film waits with its queue
         if (_currentPath != queue.First)
         {

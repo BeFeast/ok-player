@@ -54,6 +54,7 @@ public sealed partial class PlayerView
             return;
         }
         _history.AlsoKnownAs([(path, video.ShownPath)]); // what was saved for the path through a link still counts
+        _queueReturn.OpensAcross(switches);
         OpenMedia(path);
         if (_currentPath != path)
         {
