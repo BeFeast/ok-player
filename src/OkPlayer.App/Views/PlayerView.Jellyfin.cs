@@ -44,16 +44,75 @@ public sealed partial class PlayerView
     /// <summary>How long closing the player may wait for the last place in a film, as on macOS.</summary>
     private static readonly TimeSpan JellyfinCloseLimit = TimeSpan.FromSeconds(4);
 
-    private JellyfinService Jellyfin => _jellyfin ??= new JellyfinService(
-        () => new CoreJellyfinTransport(),
-        NewJellyfinSessionFile(),
-        () => _history.Private, Log.Step,
-        new JellyfinHistoryPlace( // next to history.json
-            AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
+    private JellyfinService Jellyfin => _jellyfin ??= NewJellyfin();
+
+    private JellyfinService NewJellyfin()
     {
-        PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
-        FromPrivate = _history.IsPrivate,
-    };
+        var jellyfin = new JellyfinService(
+            () => new CoreJellyfinTransport(),
+            NewJellyfinSessionFile(),
+            () => _history.Private, Log.Step,
+            new JellyfinHistoryPlace( // next to history.json
+                AppFolder(Environment.SpecialFolder.ApplicationData), () => App.Settings.SavedRetentionDays))
+        {
+            PlaylistInUse = () => _queueReturn.InUse, // it looks at songs too
+            FromPrivate = _history.IsPrivate,
+        };
+        jellyfin.Refused += OnJellyfinRefused;
+        return jellyfin;
+    }
+
+    /// <summary>The server refuses a library, or a folder of one: its songs leave the queues, and nothing else does. When one of
+    /// them plays, the queue goes on with what is not from there. Where it may not, it stays and waits for Play.</summary>
+    private void OnJellyfinRefused(IReadOnlyCollection<string> songs)
+    {
+        if (_viewUnloaded || songs.Count == 0)
+            return;
+        var gone = songs.ToHashSet();
+        bool parked = _lanes.Withdraw(gone, WaitingName, _history.IsFromPrivate);
+        _queueReturn.Withdraw(gone);
+        var (then, next) = RefusedSongs.TakeOut(_playlist, gone, _currentPath, MediaActive && !Vm.IsPaused, _autoAdvance);
+        switch (then)
+        {
+            case AfterRefusal.GoesOn:
+                OpenNext(next!);
+                break;
+            case AfterRefusal.Waits:
+                ShowQueueWaiting(next!);
+                break;
+            case AfterRefusal.Closes:
+                Unload();
+                ApplyMediaPresence(); // a song that was still loading says nothing by itself
+                _queueReturn.Settle();
+                break;
+        }
+        RebuildUpNext();
+        if (parked)
+            ApplyPage(); // the way back leads elsewhere now
+        if (parked || then != AfterRefusal.Stays)
+            ShowToast("Your Jellyfin account cannot open this album any more", TimeSpan.FromSeconds(7));
+    }
+
+    /// <summary>The queue goes on with the next entry that is none of these, unless the viewer has turned that off.</summary>
+    private void GoOnWithout(IReadOnlySet<string> gone)
+    {
+        if (_autoAdvance && _playlist?.NextWithout(gone) is { } next)
+            OpenNext(next); // the engine pauses at the end by itself
+    }
+
+    private void OpenNext(string next) => _opens.Open(movesOn: true, () => PlayFromPlaylist(next, keepPage: true));
+
+    /// <summary>What plays has stopped before its end. When the account or its policy has changed, the core reads no more of it,
+    /// and it would stand there without a word.</summary>
+    private void OnStoppedShort()
+    {
+        if (!_jellyfinQueue.Ended(_currentPath))
+            return;
+        var gone = (_playlist?.Items ?? []).Where(_jellyfinQueue.Ended).Append(_currentPath!).ToHashSet();
+        GoOnWithout(gone);
+        ShowToast("This title stopped: the Jellyfin account or the private session has changed. Open it again to go on",
+            TimeSpan.FromSeconds(7));
+    }
 
     private static JellyfinSessionFile NewJellyfinSessionFile() =>
         new(AppFolder(Environment.SpecialFolder.LocalApplicationData));

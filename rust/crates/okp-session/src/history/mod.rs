@@ -260,15 +260,28 @@ impl SessionHistory {
         }
     }
 
-    /// The viewer pressed Play on a restored queue: it counts as opened now.
+    /// The viewer pressed Play on a restored queue, or on what waited in one: it counts as opened now.
     pub(crate) fn play_restored(&mut self, now: Instant) {
         if let Some(current) = &mut self.current
             && current.awaiting_play
         {
             current.awaiting_play = false;
             current.last_saved = now;
+            let reached = std::mem::take(&mut current.reached);
+            if reached {
+                self.store.queue_reached(&current.source);
+            }
             self.store
                 .confirmed_open(&current.source, self.private_session);
+            if reached && matches!(current.source, PlaylistItem::Url(_)) {
+                // As when a queue comes to it and it plays at once.
+                self.store.record_source_opened(
+                    &current.source,
+                    None,
+                    self.private_session,
+                    current.title.clone(),
+                );
+            }
         }
     }
 

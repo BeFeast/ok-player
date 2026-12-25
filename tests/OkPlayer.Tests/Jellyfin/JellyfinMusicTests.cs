@@ -272,6 +272,9 @@ public sealed class JellyfinMusicTests : IDisposable
         {
             await _app.Service.SignOutAsync();
         }
+        Assert.All(music.Songs, song => Assert.True(_titles.Ended(song.Stream)));
+        _titles.Remember(new JellyfinPlayback(FakeJellyfin.Stream, "Night", 0));
+        Assert.All([FakeJellyfin.Stream, "/music/c.flac", null], other => Assert.False(_titles.Ended(other)));
         var (playback, problem) = await _titles.ReopenAsync(music.First.Stream, music.ToPlaylist);
         Assert.Null(playback);
         Assert.Equal("Choose it in the Jellyfin window again. The Jellyfin account or the private session has changed.", problem);
@@ -313,18 +316,77 @@ public sealed class JellyfinMusicTests : IDisposable
         Assert.False(_app.Service.OpensAgain(SongStream("s1")));
     }
 
-    [Fact]
-    public async Task A_folder_the_server_withdraws_takes_the_songs_with_it()
+    /// <summary>The core knows which songs came from there.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // it is another library
+    public async Task A_refused_folder_ends_its_own_songs_and_no_others(bool own)
     {
-        Core["visibility"] = _ => $$"""
-            {"viewing":true,"writable":true,"libraries":[
-              {"id":"{{Music}}","title":"Studio","kind":"CollectionFolder","folder":true,"collection":"music"}]}
-            """;
         var music = await PlayAsync();
-        _app.Service.Watch(new JellyfinPlayback(FakeJellyfin.Stream, "Night", 0)); // a film, so the policy has to wait
-        Core["children"] = _ => """{"accessDenied":true,"error":"This Jellyfin account cannot access that resource."}""";
-        await Assert.ThrowsAsync<JellyfinException>(() => _app.Service.ChildrenAsync(Music, Dawn, 0, music: true));
-        Assert.False(_app.Service.OpensAgain(music.First.Stream));
+        _titles.Remember(music);
+        string[] songs = [.. music.Songs.Select(song => song.Stream)];
+        var told = new List<IReadOnlyCollection<string>>();
+        _app.Service.Refused += told.Add;
+        Core["children"] = _ => Refusal;
+        if (own)
+            Core.WithdrawnSongs.UnionWith(songs[..4]); // the last one was queued from another album too
+        await Assert.ThrowsAsync<JellyfinException>(() => _app.Service.ChildrenAsync(Movies, Movies, 0));
+
+        Assert.Equal(own ? songs[..4] : [], Assert.Single(told).Order());
+        Assert.Equal(own ? songs[4..] : songs, songs.Where(_app.Service.OpensAgain));
+        Assert.Equal(own ? songs[..4] : [], songs.Where(_titles.Ended));
+        Assert.Equal(own, (await _titles.ReopenAsync(songs[3], music.ToPlaylist)).Problem is not null);
+        Assert.Single(Core.Requests("visibility"));
+        Assert.NotNull(_app.Service.User);
+    }
+
+    /// <summary>What is left of the queue goes on. The rest of it leaves.</summary>
+    [Theory]
+    [InlineData(RepeatMode.Off, "b", "/music/c.flac")]
+    [InlineData(RepeatMode.Off, "d", null)]
+    [InlineData(RepeatMode.All, "d", "/music/c.flac")]
+    [InlineData(RepeatMode.One, "b", "/music/c.flac")] // the song itself is gone
+    public void The_queue_goes_on_after_a_refusal_with_what_is_not_from_there(RepeatMode repeat, string plays, string? next)
+    {
+        string[] items = [SongStream("a"), SongStream("b"), "/music/c.flac", SongStream("d")];
+        var queue = new Playlist(items, SongStream(plays), sort: false) { Repeat = repeat };
+        HashSet<string> gone = [SongStream("a"), SongStream("b"), SongStream("d")];
+        Assert.Equal(next, queue.NextWithout(gone));
+        if (next is null)
+            return;
+        queue.SetCurrent(next);
+        foreach (string song in gone)
+            queue.RemoveMedia(song);
+        Assert.Equal(["/music/c.flac"], queue.Items);
+        Assert.Null(queue.NextWithout(gone));
+    }
+
+    /// <summary>The files of the viewer stay in Up Next, whatever the player does.</summary>
+    [Theory]
+    [InlineData("b", true, true, AfterRefusal.GoesOn, "/music/c.flac")]
+    [InlineData("b", true, false, AfterRefusal.Waits, "/music/c.flac")] // auto-advance is off
+    [InlineData("b", false, true, AfterRefusal.Waits, "/music/c.flac")] // it had not opened, or was paused
+    [InlineData("d", true, true, AfterRefusal.Waits, "/music/c.flac")] // nothing follows
+    [InlineData("/music/c.flac", true, true, AfterRefusal.Stays, null)]
+    public void Only_the_refused_songs_leave_the_queue(string open, bool plays, bool autoAdvance, AfterRefusal then, string? row)
+    {
+        string At(string name) => name.StartsWith('/') ? name : SongStream(name);
+        string[] items = ["/music/0.flac", SongStream("a"), SongStream("b"), "/music/c.flac", SongStream("d")];
+        var queue = new Playlist(items, At(open), sort: false);
+        HashSet<string> gone = [SongStream("a"), SongStream("b"), SongStream("d")];
+        Assert.Equal((then, row), RefusedSongs.TakeOut(queue, gone, At(open), plays, autoAdvance));
+        Assert.Equal(["/music/0.flac", "/music/c.flac"], queue.Items);
+        Assert.Equal("/music/c.flac", queue.Current);
+    }
+
+    [Fact]
+    public void A_queue_that_was_refused_whole_is_closed()
+    {
+        string song = SongStream("a");
+        Assert.Equal((AfterRefusal.Closes, null),
+            RefusedSongs.TakeOut(new Playlist([song], song), new HashSet<string> { song }, song, plays: true, autoAdvance: true));
+        Assert.Equal((AfterRefusal.Closes, null), RefusedSongs.TakeOut(null, new HashSet<string> { song }, song, true, true));
+        Assert.Equal((AfterRefusal.Stays, null), RefusedSongs.TakeOut(null, new HashSet<string> { song }, null, false, true));
     }
 
     [Fact]

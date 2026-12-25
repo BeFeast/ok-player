@@ -285,7 +285,9 @@ public sealed class HistoryService
     /// <param name="again">It goes on where it is: it was open already, or waited while something else played.</param>
     /// <param name="fromPrivate">It was chosen in a private session, also when that is over by now: see
     /// <see cref="OkPlayer.Core.Ffi.QueueResume.OpensFromPrivate"/>.</param>
-    public void Opened(string path, bool byViewer, bool again = false, bool fromPrivate = false)
+    /// <param name="reached">With <paramref name="again"/>: it <see cref="IsReached"/> when it went, and still has to
+    /// load.</param>
+    public void Opened(string path, bool byViewer, bool again = false, bool fromPrivate = false, bool reached = false)
     {
         lock (_lock)
         {
@@ -295,8 +297,8 @@ public sealed class HistoryService
                 _kept.Remove(key);
             bool ofPrivate = _private || fromPrivate;
             // The same entry once more is not reached, unless it is still on its way.
-            _reached = !byViewer && !again && !ofPrivate
-                && (_reached || !MediaPathComparer.Instance.Equals(key, _playing));
+            _reached = !ofPrivate && (again ? reached
+                : !byViewer && (_reached || !MediaPathComparer.Instance.Equals(key, _playing)));
             _playing = key;
             if (byViewer && !again && !ofPrivate) // a private session says nothing about what was removed
                 _removedWhilePlaying.Remove(_playing);
@@ -344,15 +346,25 @@ public sealed class HistoryService
     }
 
     /// <summary>An entry of a queue is another location now, and the same media: it is private if it was.</summary>
-    public void Renamed(string from, string to)
+    /// <param name="fromPrivate">Whether it was, when several entries had the same location. Null to look.</param>
+    public void Renamed(string from, string to, bool? fromPrivate = null)
     {
         lock (_lock)
         {
-            if (_openedInPrivate.Remove(Key(from)))
+            bool was = _openedInPrivate.Remove(Key(from));
+            if (fromPrivate ?? was)
                 _openedInPrivate.Add(Key(to));
             else
                 _openedInPrivate.Remove(Key(to));
         }
+    }
+
+    /// <summary>A queue of a private session waits at this one, which has not been open: it is of the session as well
+    /// (<see cref="IsFromPrivate"/>).</summary>
+    internal void WaitsFromPrivate(string path)
+    {
+        lock (_lock)
+            _openedInPrivate.Add(Key(path));
     }
 
     /// <summary>It was closed when a private session began, and waits again as it did before it.</summary>
@@ -410,6 +422,14 @@ public sealed class HistoryService
     {
         lock (_lock)
             return _removedWhilePlaying.Contains(Key(path));
+    }
+
+    /// <summary>An ordinary queue has come to this by itself, and it has not loaded yet. Once it has, it is no longer
+    /// <see cref="IsFromPrivate"/>.</summary>
+    public bool IsReached(string path)
+    {
+        lock (_lock)
+            return _reached && MediaPathComparer.Instance.Equals(Key(path), _playing);
     }
 
     /// <summary>It was open in a private session, and since then neither the viewer has opened it nor an ordinary queue has

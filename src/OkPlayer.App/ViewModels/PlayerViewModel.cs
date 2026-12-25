@@ -241,6 +241,7 @@ public partial class PlayerViewModel : ObservableObject
                 CurrentChapterIndex = -1; // a shorter/empty new file must not keep the prior index
             OnPropertyChanged(nameof(CurrentChapterIndex)); // re-sync the highlight after repopulation
             ApplyCurrentChapterFlags(); // partial setter doesn't fire on the manual notify above
+            Loaded?.Invoke();
         });
     }
 
@@ -277,6 +278,7 @@ public partial class PlayerViewModel : ObservableObject
         // false->true and re-fires the ready-time chrome reveal / idle countdown.
         HasMedia = false;
         _awaitingSeek = false;
+        EndAbLoop();
         ResetVideoAdjustments(force: false); // a rotation/aspect/fill tweak shouldn't carry into the next file
     }
 
@@ -284,6 +286,9 @@ public partial class PlayerViewModel : ObservableObject
     /// signalled by the eof-reached property, since keep-open suppresses the end-file event at EOF. The
     /// view uses it to auto-advance the folder playlist; the last frame is otherwise held.</summary>
     public event Action? EndReached;
+
+    /// <summary>Raised (on the UI thread) when a file has loaded and its tracks are listed.</summary>
+    public event Action? Loaded;
 
     /// <summary>Raised (on the UI thread) when a load attempt fails outright, so the view can tear down any
     /// "Loading…" overlay it put up at open time (otherwise a failed slow URL would spin forever).</summary>
@@ -305,6 +310,7 @@ public partial class PlayerViewModel : ObservableObject
                 return; // the previous file failed, and another one has replaced it
             HasMedia = false;
             MediaTitle = string.Empty;
+            EndAbLoop();
             _nfoTitle = null; // so a late media-title after the failure can't restore the dead file's .nfo title
             LoadFailed?.Invoke();
             ToastRequested?.Invoke("Couldn't play this file");
@@ -356,8 +362,8 @@ public partial class PlayerViewModel : ObservableObject
                 case "dwidth": if (value is long dw) VideoWidth = (int)dw; break;
                 case "dheight": if (value is long dh) VideoHeight = (int)dh; break;
                 case "demuxer-cache-time": if (value is double ct) BufferedFraction = Duration > 0 ? System.Math.Clamp(ct / Duration, 0, 1) : 0; break;
-                case "ab-loop-a": _abA = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopAFraction)); ScheduleAbAnnounce(); break;
-                case "ab-loop-b": _abB = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopBFraction)); ScheduleAbAnnounce(); break;
+                case "ab-loop-a": _abLoop.From = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopAFraction)); ScheduleAbAnnounce(); break;
+                case "ab-loop-b": _abLoop.To = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopBFraction)); ScheduleAbAnnounce(); break;
             }
         });
     }
@@ -383,6 +389,7 @@ public partial class PlayerViewModel : ObservableObject
             bool external = e.GetPropertyBool($"track-list/{i}/external") ?? false;
             string? title = e.GetPropertyString($"track-list/{i}/title");
             string? lang = e.GetPropertyString($"track-list/{i}/lang");
+            bool byDefault = e.GetPropertyBool($"track-list/{i}/default") ?? false;
             string baseName = !string.IsNullOrEmpty(title) ? title! : !string.IsNullOrEmpty(lang) ? lang! : $"Track {id}";
 
             if (type == "sub")
@@ -390,9 +397,10 @@ public partial class PlayerViewModel : ObservableObject
                 bool isSecondary = secondarySid == id.ToString(CultureInfo.InvariantCulture);
                 bool isPrimary = selected && !isSecondary; // 'selected' covers an auto/default pick; exclude the secondary track
                 if (isPrimary) anyPrimary = true;
+                string? file = external ? e.GetPropertyString($"track-list/{i}/external-filename") : null;
                 string ext = external ? $"   {Glyph(0x00B7)} EXT" : string.Empty;
-                subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, Label = Check(isPrimary) + baseName + ext });
-                secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, Label = Check(isSecondary) + baseName + ext });
+                subs.Add(new TrackInfo { Id = id, Selected = isPrimary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isPrimary) + baseName + ext });
+                secondarySubs.Add(new TrackInfo { Id = id, Selected = isSecondary, External = external, Language = lang, Default = byDefault, File = file, Label = Check(isSecondary) + baseName + ext });
             }
             else if (type == "audio" && KaraokeSession.IsStem(external, title))
             {
@@ -405,7 +413,7 @@ public partial class PlayerViewModel : ObservableObject
                 string? codec = e.GetPropertyString($"track-list/{i}/codec");
                 if (!string.IsNullOrEmpty(channels)) parts.Add(channels!);
                 if (!string.IsNullOrEmpty(codec)) parts.Add(codec!.ToUpperInvariant());
-                auds.Add(new TrackInfo { Id = id, Selected = selected, External = external, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
+                auds.Add(new TrackInfo { Id = id, Selected = selected, External = external, Language = lang, Default = byDefault, Label = Check(selected) + string.Join($" {Glyph(0x00B7)} ", parts) });
             }
         }
         return (!anyPrimary, secondarySid == "no", stemPlays);
@@ -664,6 +672,69 @@ public partial class PlayerViewModel : ObservableObject
         return _fillScreen;
     }
 
+    /// <summary>What the viewer has changed for this film.</summary>
+    /// <param name="subtitleFiles">Those they have added.</param>
+    /// <param name="settings">Where the speed and the size of the subtitles are from when they have not changed them.</param>
+    public FilmLook Look(IReadOnlyList<string> subtitleFiles, OkPlayer.App.Services.AppSettings settings)
+    {
+        TrackInfo? second = SecondarySubtitleTracks.FirstOrDefault(track => track.Selected);
+        return new()
+        {
+            Speed = FilmLook.Changed(Speed, settings.DefaultSpeed), SubtitleScale = FilmLook.Changed(SubScale, settings.SubtitleScale),
+            Rotation = _videoRotate, Aspect = _aspectOverride, Fill = _fillScreen,
+            SubtitleDelay = SubDelayMs / 1000.0, LoopFrom = _abLoop.From, LoopTo = _abLoop.To,
+            Audio = CurrentAudioId, Subtitle = CurrentSubtitleId, SecondSubtitle = (int?)second?.Id ?? -1,
+            SubtitleFile = Added(SubtitleTracks.FirstOrDefault(track => track.Selected)), SecondSubtitleFile = Added(second),
+            SubtitleFiles = [.. subtitleFiles],
+        };
+
+        string? Added(TrackInfo? track) => track?.File is { } file && subtitleFiles.Contains(file) ? file : null;
+    }
+
+    /// <summary>The same film is loaded once more. Call it when the defaults are set.</summary>
+    public void Restore(FilmLook look)
+    {
+        (_videoRotate, _aspectOverride, _fillScreen) = (look.Rotation, look.Aspect, look.Fill);
+        foreach (var (name, value) in look.Properties)
+            Set(name, value);
+    }
+
+    /// <summary>The rest of it, once the film has loaded.</summary>
+    public void RestoreLoaded(FilmLook look)
+    {
+        _abLoop.Returns(look);
+        foreach (var (name, value) in look.OnceLoaded)
+            Set(name, value);
+    }
+
+    /// <summary>Play these tracks of the file that has loaded.</summary>
+    public void SetTracks(TrackChoice choice)
+    {
+        foreach (var (name, value) in choice.Among(AudioTracks.Select(track => track.Id), SubtitleTracks.Select(track => track.Id)))
+            Set(name, value);
+    }
+
+    /// <summary>List the tracks again: a file was added without being chosen, which nothing else tells.</summary>
+    /// <param name="listed">Called when that is done, unless something else was opened meanwhile.</param>
+    public void ListTracksAgain(Action<IReadOnlyList<(long Number, string? File)>> listed)
+    {
+        if (_dispatcher is not { } dispatcher)
+            return;
+        int open = Opens.Current;
+        System.Threading.Tasks.Task.Run(() => // a read on the UI thread can deadlock a busy core
+        {
+            List<TrackInfo> subs = [], auds = [], secondarySubs = [];
+            var (subOff, secondaryOff, stemPlays) = ReadTracks(subs, auds, secondarySubs);
+            dispatcher.TryEnqueue(() =>
+            {
+                if (Opens.EngineIsWaiting || open != Opens.Current)
+                    return;
+                ApplyTracks(subs, auds, subOff, secondarySubs, secondaryOff, stemPlays);
+                listed([.. subs.Select(track => (track.Id, track.File))]);
+            });
+        });
+    }
+
     /// <summary>Undo every video-plane adjustment (rotation, aspect override, fill).</summary>
     public void ResetVideoAdjustments() => ResetVideoAdjustments(force: true);
 
@@ -713,6 +784,7 @@ public partial class PlayerViewModel : ObservableObject
     /// The caller persists the resume position (SaveProgress) before calling this.</summary>
     public void CloseFile()
     {
+        EndAbLoop(); // before libmpv says that it is gone
         Cmd("stop"); // halt playback + clear the internal playlist; the engine goes idle (keep-open holds no frame)
         HasMedia = false;
         MediaTitle = string.Empty;
@@ -809,15 +881,22 @@ public partial class PlayerViewModel : ObservableObject
 
     public void SetVolume(double value) => Set("volume", System.Math.Clamp(value, 0, 130));
 
-    private double? _abA, _abB; // A–B loop points in seconds (null = unset), tracked from the ab-loop-a/b observes
+    private readonly AbLoop _abLoop = new(); // tracked from the ab-loop-a/b observes
+
+    private void EndAbLoop()
+    {
+        _abLoop.Ends();
+        OnPropertyChanged(nameof(AbLoopAFraction));
+        OnPropertyChanged(nameof(AbLoopBFraction));
+    }
 
     /// <summary>A–B loop start/end as 0..1 fractions for the seek bar, or NaN when unset.</summary>
-    public double AbLoopAFraction => _abA is double a && Duration > 0 ? System.Math.Clamp(a / Duration, 0, 1) : double.NaN;
-    public double AbLoopBFraction => _abB is double b && Duration > 0 ? System.Math.Clamp(b / Duration, 0, 1) : double.NaN;
+    public double AbLoopAFraction => _abLoop.From is double a && Duration > 0 ? System.Math.Clamp(a / Duration, 0, 1) : double.NaN;
+    public double AbLoopBFraction => _abLoop.To is double b && Duration > 0 ? System.Math.Clamp(b / Duration, 0, 1) : double.NaN;
 
     /// <summary>A–B loop start/end in seconds, or null when unset.</summary>
-    public double? AbLoopA => _abA;
-    public double? AbLoopB => _abB;
+    public double? AbLoopA => _abLoop.From;
+    public double? AbLoopB => _abLoop.To;
 
     private static double? ParseAbLoop(string? s) =>
         s is null || s == "no" ? null
@@ -827,10 +906,15 @@ public partial class PlayerViewModel : ObservableObject
     // ab-loop has no toast here: the ab-loop-a/b observes are authoritative (mpv sets each point at its real
     // playback position), so the toast + seek-bar region are driven from them. That avoids both a stale predicted
     // state on rapid re-toggles and a drifted time when a seek is still pending.
-    public void ToggleAbLoop() => CmdOk("ab-loop");
+    public void ToggleAbLoop()
+    {
+        if (!HasMedia)
+            return; // see NudgeSubDelay
+        _abLoop.Toggled();
+        CmdOk("ab-loop");
+    }
 
     private int _abAnnounceVersion;  // coalesces the a/b observes of one toggle into a single toast
-    private bool _abWasActive;       // suppresses a spurious "cleared" toast on load (both points start unset)
 
     private void ScheduleAbAnnounce()
     {
@@ -841,23 +925,8 @@ public partial class PlayerViewModel : ObservableObject
 
     private void AnnounceAbLoop()
     {
-        bool active = _abA is not null || _abB is not null;
-        string? msg = (_abA, _abB) switch
-        {
-            (not null, not null) => $"A–B loop: {FormatClock(_abA.Value)} – {FormatClock(_abB.Value)}",
-            (not null, null)     => $"A–B loop: start at {FormatClock(_abA.Value)}",
-            (null, not null)     => $"A–B loop: end at {FormatClock(_abB.Value)}",
-            _                    => _abWasActive ? "A–B loop cleared" : null, // no toast on the initial unset state
-        };
-        _abWasActive = active;
-        if (msg is not null)
-            ToastRequested?.Invoke(msg);
-    }
-
-    private static string FormatClock(double seconds)
-    {
-        var ts = System.TimeSpan.FromSeconds(System.Math.Max(0, seconds));
-        return ts.TotalHours >= 1 ? $"{(int)ts.TotalHours}:{ts.Minutes:00}:{ts.Seconds:00}" : $"{ts.Minutes}:{ts.Seconds:00}";
+        if (_abLoop.News(HasMedia) is { } news)
+            ToastRequested?.Invoke(news);
     }
 
     public void SetSpeed(double speed) => Set("speed", speed);
@@ -870,10 +939,6 @@ public partial class PlayerViewModel : ObservableObject
     public void SelectSecondarySubtitle(TrackInfo track) => Set("secondary-sid", track.Id.ToString(CultureInfo.InvariantCulture));
     public void SelectAudio(TrackInfo track) => Set("aid", track.Id.ToString(CultureInfo.InvariantCulture));
 
-    // Track selection by raw id — used for launch-time preselection (mpv applies sid/aid as the file loads).
-    public void SelectSubtitleId(int id) => Set("sid", id.ToString(CultureInfo.InvariantCulture));
-    public void SelectAudioId(int id) => Set("aid", id.ToString(CultureInfo.InvariantCulture));
-    public void SetAudioOff() => Set("aid", "no");
     public void SetAudioAuto() => Set("aid", "auto");
     public void SeekToChapter(ChapterInfo chapter)
     {
@@ -883,6 +948,8 @@ public partial class PlayerViewModel : ObservableObject
 
     public void NudgeSubDelay(int ms)
     {
+        if (!HasMedia)
+            return; // libmpv would take it for the default, and go back to it with every file
         if (CmdOk("add", "sub-delay", Inv(ms / 1000.0)))
             ToastRequested?.Invoke($"Subtitle delay {SubDelayMs + ms:+0;-0;0} ms");
     }
@@ -892,6 +959,8 @@ public partial class PlayerViewModel : ObservableObject
     /// writes the result back through <see cref="SubDelayMs"/>, keeping the box in sync.</summary>
     public void SetSubDelay(int ms)
     {
+        if (!HasMedia)
+            return; // as above
         if (CmdOk("set", "sub-delay", Inv(ms / 1000.0)))
             ToastRequested?.Invoke($"Subtitle delay {ms:+0;-0;0} ms");
     }

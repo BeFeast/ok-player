@@ -314,4 +314,21 @@ public sealed class JellyfinShelfTests : IDisposable
         Assert.True(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film with { Id = item.ToString("N") })); // as the core writes it
         Assert.False(titles.Is("okpjellyfin://p1/Jellyfin.mkv", film));
     });
+
+    /// <summary>Otherwise cards that are shown stay until Home is opened again.</summary>
+    [Fact]
+    public Task A_film_of_a_library_that_is_refused_leaves_Home_at_once() => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        await OpenAsync(Local);
+        Assert.Equal(["a", "b"], Ids);
+        Resume("b");
+        Core["children"] = _ => Refusal;
+        await Assert.ThrowsAsync<JellyfinException>(() => _app.Service.ChildrenAsync(Movies, Movies, 0));
+        Assert.DoesNotContain("a", Ids);
+        await SettleAsync();
+        Assert.Equal(["b"], Ids);
+        Assert.True(_shelf.Shown);
+        Assert.Single(Core.Requests("visibility"));
+    });
 }

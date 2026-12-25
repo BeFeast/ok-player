@@ -7,7 +7,12 @@ namespace OkPlayer.Core.Jellyfin;
 /// <summary>How opening a title ended. Without a playback and a problem, something newer took
 /// over.</summary>
 /// <param name="Problem">Why it cannot be opened, for the viewer.</param>
-public sealed record JellyfinReopened(JellyfinPlayback? Playback, string? Problem);
+public sealed record JellyfinReopened(JellyfinPlayback? Playback, string? Problem)
+{
+    /// <summary>The viewer has chosen the title itself while the server was asked: see
+    /// <see cref="JellyfinQueue.ChooseOpening"/>.</summary>
+    public bool Chosen { get; init; }
+}
 
 /// <summary>
 /// The Jellyfin titles of the player's queue. The queue holds their locations, which name nothing and open once; this
@@ -24,6 +29,11 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
 
     /// <summary>The title that waits for the server, or null.</summary>
     public string? Opening { get; private set; }
+
+    private bool _chosen; // the one that is opening
+
+    /// <summary>The viewer chose the title that is <see cref="Opening"/>, which was asked for without that.</summary>
+    public void ChooseOpening() => _chosen = Opening is not null;
 
     /// <summary>Told when a title gets another location.</summary>
     public HistoryService? History { get; init; }
@@ -47,6 +57,12 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
 
     /// <summary>What is known of a location, or null.</summary>
     public JellyfinPlayback? Find(string? location) => location is null ? null : _titles.GetValueOrDefault(location);
+
+    /// <summary>A song, or a title of a saved playlist, whose location the core has withdrawn: another account, another policy
+    /// or a refused library. It opens no more, and one that plays stops where it was read to. The location of a film is given
+    /// for one opening and says nothing about that.</summary>
+    public bool Ended(string? location) =>
+        Find(location) is { OpensAgain: true } && service()?.OpensAgain(location!) != true;
 
     /// <summary>The title behind a location. Null for everything that is not from Jellyfin.</summary>
     public string? TitleOf(string? location) =>
@@ -85,6 +101,11 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
         });
     }
 
+    /// <summary>The same for a title that waits under a song. One of a saved playlist opens again by itself, but not after a
+    /// private session or another account: then it is asked for as the film the viewer chose, if they did.</summary>
+    public Task<JellyfinReopened> BringBackAsync(string location, Func<Playlist?> queue, JellyfinVideo? film = null) =>
+        ReopenAsync(location, queue, service()?.OpensAgain(location) == true ? null : film);
+
     /// <summary>Ask the core for a new location of a title in the queue, which starts at its kept place. The entry
     /// keeps its position. When this fails, the queue stays as it is.</summary>
     /// <param name="queue">The queue as it is when the answer comes. The title may be gone from it by then.</param>
@@ -103,7 +124,7 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
                     + " The Jellyfin account or the private session has changed.");
         }
         int request = ++_request;
-        Opening = location;
+        (Opening, _chosen) = (location, false);
         if (!_titles.TryGetValue(location, out var before) || (before.Video ?? film) is not { } video)
         {
             Opening = null;
@@ -123,9 +144,10 @@ public sealed class JellyfinQueue(Func<JellyfinService?> service, Func<bool> can
             Remember(playback);
             return new JellyfinReopened(playback, null);
         });
-        if (request == _request)
-            Opening = null;
-        return answer;
+        if (request != _request)
+            return answer;
+        Opening = null;
+        return answer with { Chosen = _chosen };
     }
 
     /// <summary>Run one request to its end, with a reason for the viewer when it fails. It says nothing once a newer

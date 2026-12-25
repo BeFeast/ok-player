@@ -399,3 +399,16 @@ fn a_film_whose_address_was_withdrawn_while_it_played_is_kept_for_the_next_start
     unsafe { okp_jellyfin_free(client) };
     calls.join().unwrap();
 }
+
+#[test]
+fn only_a_song_that_was_given_out_can_be_withdrawn() {
+    assert!(!unsafe { okp_jellyfin_song_withdrawn(ptr::null()) });
+    for (location, withdrawn) in [
+        (c"okpjellyfin://gone/Music.audio", true),
+        (c"okpjellyfin://gone/Jellyfin.mkv", false),
+        (c"/music/song.flac", false),
+    ] {
+        let said = unsafe { okp_jellyfin_song_withdrawn(location.as_ptr()) };
+        assert_eq!(said, withdrawn, "{location:?}");
+    }
+}

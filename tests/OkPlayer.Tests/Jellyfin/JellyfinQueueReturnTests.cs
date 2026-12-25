@@ -1431,6 +1431,339 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(released, Quit() is { } kept && kept.Items.SequenceEqual(films));
     }
 
+    /// <summary>Opening the file would list the same folder again. It may still be being listed.</summary>
+    [Theory]
+    [InlineData("folder", true)]
+    [InlineData("listing", true)]
+    [InlineData("added to", false)] // in the session, perhaps
+    [InlineData("added what is there", true)]
+    [InlineData("next is what is there", true)]
+    public void A_queue_of_the_folder_is_like_any_other_once_its_file_is_chosen_again(string queue, bool released)
+    {
+        string[] films = [.. new[] { "/films/one.mkv", "/films/two.mkv" }.Select(Path.GetFullPath)];
+        var folder = new Playlist(films, films[0]) { OfFolder = true };
+        if (queue == "added to")
+            folder.QueueInsert(films[0], [Path.GetFullPath("/other/private.mkv")], QueueInsertMode.PlayNext);
+        if (queue == "added what is there")
+            Assert.Null(folder.QueueInsert(films[0], [films[1]], QueueInsertMode.Append));
+        if (queue == "next is what is there")
+            Assert.Equal(1, folder.QueueInsert(films[0], [films[1]], QueueInsertMode.PlayNext));
+        Private(true);
+        _player.Opens(films[0], folder);
+        if (queue == "listing")
+            _player.Queue = null;
+        Resume.QueueOpened(privateSession: true);
+        Assert.False(_return.ChosenAnew(MediaLane.Video)); // not in the session
+        Private(false);
+        Assert.Equal(released, _return.ChosenAnew(MediaLane.Video));
+        Assert.Equal((!released, !released), (Resume.Withheld, Resume.Guest));
+        Assert.Equal(!released, Resume.OpensFromPrivate(inQueue: true)); // the next film
+    }
+
+    /// <summary>Its queue waited, was put away for the session, and is the one in front.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // YouTube has not answered yet
+    public void The_queue_of_a_waiting_video_is_like_any_other_once_that_is_chosen_while_it_plays(bool plays)
+    {
+        StartInAVideo();
+        SetPrivate(true);
+        _return.Open(Page);
+        if (plays)
+            _return.Plays(300, 600);
+        SetPrivate(false);
+        Assert.NotNull(Resume.PutAway);
+
+        int loads = _player.Loads.Count;
+        Playlist queue = _player.Queue!;
+        queue.Repeat = RepeatMode.All;
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+        Assert.Same(queue, _player.Queue);
+        Assert.Equal(RepeatMode.All, _player.Queue!.Repeat);
+        Assert.Equal([Page, File], _player.Queue!.Items);
+        Assert.Equal(Page, _player.Queue.Current);
+        Assert.True(_player.Active);
+        Assert.Equal(loads, _player.Loads.Count); // it goes on
+        Assert.Null(Resume.PutAway);
+        Assert.Equal((false, false), (Resume.Withheld, Resume.Guest));
+        Assert.Equal(!plays, _core.OnDisk); // it may still fail
+        _return.Plays(301, 600);
+        Assert.False(_core.OnDisk);
+        _player.Place = 301;
+        Assert.Equal((Page, 301.0), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    /// <summary>The viewer has changed the queue, or chose another one with the same video in the session.</summary>
+    [Theory]
+    [InlineData("added to")]
+    [InlineData("in another order")]
+    [InlineData("a playlist")]
+    public void Another_queue_with_the_waiting_video_stays_as_it_is_and_private(string queue)
+    {
+        var waiting = _core.Take([Page, File, "/films/last.mkv"], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        SetPrivate(true);
+        if (queue == "a playlist")
+        {
+            _player.Opens(Page, new Playlist([Page, "/films/private.mkv"], Page, sort: false));
+            Resume.QueueOpened(privateSession: true);
+        }
+        else
+        {
+            _return.Open(Page);
+        }
+        _return.Plays(300, 600);
+        SetPrivate(false);
+        if (queue == "added to")
+            _player.Queue!.QueueInsert(Page, ["/films/added.mkv"], QueueInsertMode.Append);
+        else if (queue == "in another order")
+            _player.Queue!.Reorder(1, 2);
+        Playlist before = _player.Queue!;
+        string[] entries = [.. before.Items];
+
+        Assert.False(_return.ChosenAnew(MediaLane.Video));
+        Assert.Same(before, _player.Queue);
+        Assert.Equal(entries, before.Items);
+        Assert.Equal((true, true), (Resume.Withheld, Resume.Guest));
+        Assert.True(Resume.OpensFromPrivate(inQueue: true));
+        Assert.NotNull(Resume.PutAway);
+        _player.Closes();
+        Assert.Equal([Page, File, "/films/last.mkv"], _player.Queue!.Items); // the one that waited
+    }
+
+    /// <summary>The viewer has cleared Up Next around it, or opened it alone in the session.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)] // the queue was of an earlier session
+    [InlineData(false, false)]
+    public void A_waiting_video_that_is_alone_in_the_queue_is_like_any_other_once_it_is_chosen(bool cleared, bool guest)
+    {
+        StartInAVideo();
+        if (guest)
+            Resume.QueueReturned(withheld: true, guest: true);
+        SetPrivate(true);
+        if (cleared)
+        {
+            _return.Open(Page);
+        }
+        else
+        {
+            _player.Opens(Page, new Playlist([Page], Page, sort: false));
+            Resume.QueueOpened(privateSession: true);
+        }
+        _return.Plays(300, 600);
+        SetPrivate(false);
+        if (cleared)
+            Assert.True(_player.Queue!.ClearQueue());
+        Assert.NotNull(Resume.PutAway);
+
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+        Assert.Equal((false, false), (Resume.Withheld, Resume.Guest));
+        _player.Queue!.QueueInsert(Page, ["/films/added.mkv"], QueueInsertMode.Append);
+        Assert.False(Resume.OpensFromPrivate(inQueue: true)); // it is written to History
+        Assert.Equal(cleared, Resume.PutAway is null);
+        if (cleared)
+            Assert.Equal([Page, "/films/added.mkv"], Quit()!.Value.Items);
+        _player.Closes();
+        string[]? left = cleared ? null : [Page, File]; // the viewer did not touch the other one
+        Assert.Equal(left, _player.Queue?.Items);
+    }
+
+    /// <summary>The private session takes its location, and it gets a new one afterwards.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // something of the session has played meanwhile
+    public Task A_film_that_waited_through_a_private_session_is_as_the_viewer_left_it(bool other) => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        Assert.Null(_player.LoadedWith);
+        FilmLeft left = new(new FilmLook { Audio = 2, SubtitleDelay = 0.5, LoopFrom = 3 }, new HandTracks(new HandTrack(2, [])));
+        _player.Left = left;
+        _return.Plays(300, 7200);
+        foreach (bool on in new[] { true, false })
+        {
+            SetPrivate(on);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+            if (on && other)
+            {
+                _player.Left = null;
+                OpenInPrivate();
+                _player.Closes();
+            }
+        }
+        await SettledAsync();
+        Assert.Equal(2, _player.Loads.Count(load => JellyfinPlayback.IsStream(load.Stream)));
+        Assert.Equal((left.Look, left.ByHand), (_player.LoadedWith!.Look, _player.LoadedWith.ByHand));
+    });
+
+    private static readonly FilmLeft Loop = new(new FilmLook { SubtitleDelay = 0.5, LoopFrom = 3 }, new HandTracks(new HandTrack(2, [])));
+
+    /// <summary>The film plays, as the viewer has set it, and a private session begins and ends.</summary>
+    /// <param name="away">The server is, once the session is over.</param>
+    private async Task WaitThroughASessionAsync(bool away = false)
+    {
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        _player.Left = Loop;
+        _return.Plays(300, 7200);
+        SetPrivate(true);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _player.Left = null;
+        _away = away;
+        SetPrivate(false);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+    }
+
+    /// <summary>The server did not give the file, and the viewer presses Retry.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the account has given it another location meanwhile
+    public Task A_film_that_did_not_load_is_as_the_viewer_left_it_at_the_second_attempt_too(bool moved) => Ui.RunAsync(async () =>
+    {
+        await WaitThroughASessionAsync();
+        Assert.Equal(Loop, _player.LoadedWith);
+        string first = _player.Shown!;
+        _player.Active = false; // it failed
+        if (moved)
+        {
+            _player.Choice++; // else it loads by itself
+            await _app.Service.RefreshAsync();
+            await SettledAsync();
+        }
+        int loads = _player.Loads.Count;
+        _player.Choice++;
+        _return.Open(_player.Shown!);
+        await SettledAsync();
+        Assert.Equal(loads + 1, _player.Loads.Count);
+        Assert.Equal(moved, first != _player.Shown);
+        Assert.Equal(Loop, _player.LoadedWith);
+
+        _return.Plays(310, 7200); // from here on it is what the viewer makes of it now
+        _return.Open(_player.Shown!);
+        Assert.Null(_player.LoadedWith);
+    });
+
+    [Fact]
+    public Task What_was_kept_for_a_film_does_not_replace_what_is_chosen_in_another_one_since() => Ui.RunAsync(async () =>
+    {
+        await WaitThroughASessionAsync(away: true);
+        Assert.Equal(_film, _return.Front!.Row);
+        _away = false;
+        _player.Choice++;
+        _return.Open(_later);
+        await SettledAsync();
+        Assert.Equal(_player.Queue!.Items[2], _player.Shown);
+        Assert.Null(_player.LoadedWith);
+        _return.Plays(5, 7200);
+        _player.Choice++;
+        _return.Open(_player.Queue.Items[1]); // Previous
+        await SettledAsync();
+        Assert.Equal(_player.Queue.Items[1], _player.Shown);
+        Assert.Null(_player.LoadedWith);
+    });
+
+    /// <summary>The server refused what played in it. Its next entry may never have been open.</summary>
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData(95.0, 95)]
+    public void A_queue_that_has_stopped_is_there_after_a_restart(double? remembered, double starts)
+    {
+        string own = Path.GetFullPath("/music/own.flac");
+        var queue = new Playlist([Path.GetFullPath("/music/one.flac"), own], own, sort: false);
+        void Leave() => Resume.Quit(FrontQueue.Stopped(queue, remembered, autoAdvance: false, MediaLane.Music),
+            privateSession: false, resume: true, TimeSpan.FromSeconds(1));
+        Leave();
+        Assert.Equal((own, starts), (_core.Kept!.Value.Current, _core.Kept.Value.Position));
+        Assert.Equal(queue.Items, _core.Kept.Value.Items);
+
+        Resume.QueueOpened(privateSession: true); // one of a private session leaves nothing
+        Leave();
+        Assert.Null(_core.Kept);
+    }
+
+    /// <summary>The viewer has opened it after the session, and so it has a location in the queue in front. The copy that was put
+    /// away has none.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task A_Jellyfin_title_of_the_queue_opens_after_the_session(bool chosen) => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        var waiting = _core.Take([Page, _film], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, Page, false);
+        _return.CameBack(waiting);
+        await SettledAsync();
+        foreach (bool on in new[] { true, false })
+        {
+            SetPrivate(on);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+            if (on)
+                _return.Open(Page);
+            _return.Plays(300, 600);
+        }
+        _player.Choice++;
+        _return.Open(_film);
+        await SettledAsync();
+        Assert.NotNull(Resume.PutAway);
+        Assert.NotEqual(_film, _player.Queue!.Items[1]);
+        Assert.Equal(_player.Queue.Items[1], _player.Shown);
+        if (chosen)
+        {
+            _player.Opens(Page, _player.Queue);
+            _return.Plays(310, 600);
+            Assert.True(_return.ChosenAnew(MediaLane.Video)); // it is the same queue
+            Assert.False(Resume.Guest);
+        }
+        else
+        {
+            _player.Closes();
+            Assert.Equal(Page, _return.Front!.Row);
+            Assert.True(_return.Knows(_player.Queue.Items[1]));
+            await SettledAsync();
+        }
+        string title = _player.Queue.Items[1];
+        Assert.NotEqual(_film, title);
+        Assert.True(_return.Knows(title));
+        _player.Choice++;
+        _return.Open(title);
+        await SettledAsync();
+        Assert.Equal(title, _player.Loads[^1].Stream);
+    });
+
+    /// <summary>Its rows are the same text, and get two locations.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task A_title_that_stands_in_the_queue_twice_is_as_private_as_it_was_in_both_places(bool isPrivate) => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        var queue = _core.Take([_film, _film, File], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, _film, false);
+        _return.CameBack(queue);
+        await SettledAsync();
+        string[] first = [.. _player.Queue.Items.Take(2)];
+        Assert.Equal(2, first.Distinct().Count());
+        _history.Opened(first[0], byViewer: true, fromPrivate: isPrivate);
+
+        await _app.Service.SignOutAsync();
+        Assert.Equal([_film, _film], _player.Queue.Items.Take(2));
+        Assert.Equal(isPrivate, _history.IsFromPrivate(_film));
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.Empty(first.Intersect(_player.Queue.Items));
+        Assert.All(_player.Queue.Items.Take(2), title => Assert.Equal(isPrivate, _history.IsFromPrivate(title)));
+        Assert.False(_history.IsFromPrivate(_film));
+    });
+
     /// <summary>A song of the session, and the video from before it waits. That is of the other lane, and stays.</summary>
     [Fact]
     public void Choosing_a_song_once_more_does_not_cost_the_video_that_was_put_away()
@@ -1891,8 +2224,12 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             (Queue, Shown, Active, Place) = (queue, path, true, 0);
         }
 
-        public bool Load(JellyfinPlayback playback, bool paused, bool keepPage)
+        public FilmLeft? Left { get; set; }
+        public FilmLeft? LoadedWith { get; private set; }
+
+        public bool Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left)
         {
+            LoadedWith = left;
             Opens(playback.Stream, Queue!);
             (Place, KeptPage) = (playback.Start, keepPage);
             Loads.Add((playback.Stream, playback.Start, paused));
@@ -1908,7 +2245,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         public ParkedLane Waiting(WaitingTitle title) => new(MediaLane.Video, title.Row, Queue)
         {
-            Position = title.Position, NotOpened = true, Withheld = Resume!.Withheld, Guest = Resume.Guest,
+            Position = title.Position, NotOpened = true, Look = Return!.LeftOf(title.Row)?.Look, ByHand = Return.LeftOf(title.Row)?.ByHand,
+            Withheld = Resume!.Withheld, Guest = Resume.Guest,
         };
 
         public void PutBack(ParkedLane queue, bool parked)

@@ -12,6 +12,7 @@ public sealed partial class PlayerView
 {
     private readonly MediaLanes _lanes = new();
     private ParkedLane? _returning; // OpenMedia is bringing it back
+    private int _parkedChosenAt; // QueueResume.PrivateSwitches when the viewer chose what was on its way back
 
     /// <summary>The queue in front as it is left. Null when nothing is open, or when it has played to its end: the last
     /// entry, not just the one in front.</summary>
@@ -20,6 +21,18 @@ public sealed partial class PlayerView
     {
         if (_queueReturn.Front is { } waiting)
             return WaitingLane(waiting);
+        if (QueueWaits && _currentPath is { } next)
+            return new ParkedLane(_lanes.Active, next, _playlist)
+            {
+                Paused = true,
+                AwaitingPlay = true,
+                Repeat = _repeat,
+                Shuffle = _shuffle,
+                Title = ParkedLane.DisplayTitle(WaitingName(next)),
+                Withheld = _queueResume.Withheld,
+                Guest = _queueResume.Guest,
+                Private = _history.IsFromPrivate(next),
+            };
         if (!MediaActive || _currentPath is not { } path)
             return null;
         bool ended = _reachedEnd && Vm.HasMedia && Vm.Position >= Vm.Duration - 1.0;
@@ -34,10 +47,13 @@ public sealed partial class PlayerView
             Ended = ended,
             Repeat = _repeat,
             Shuffle = _shuffle,
+            ByHand = _filmTracks.ByHand,
             Title = ParkedLane.DisplayTitle(string.IsNullOrWhiteSpace(title) ? DisplayNameFor(path) : title),
             Withheld = _queueResume.Withheld,
             Guest = _queueResume.Guest,
             Private = _history.IsFromPrivate(path),
+            Reached = _history.IsReached(path),
+            Look = LookNow(),
         };
     }
 
@@ -53,7 +69,7 @@ public sealed partial class PlayerView
             _playlist = back.Queue;
             (_repeat, _shuffle) = (back.Repeat, back.Shuffle);
         }
-        else if (_lanes.Open(chosen, _playlist?.Contains(path) == true, front))
+        else if (_lanes.Open(chosen, _queueResume.GoesOn(_playlist, path, _queueStep), front))
         {
             _playlist = null; // it waits with what was parked, and this open makes its own
             _queueReturn.Replaced(parked);
@@ -77,13 +93,21 @@ public sealed partial class PlayerView
     /// it cannot, everything stays as it is and the viewer is told why.</summary>
     /// <param name="chosen">The viewer chose the media itself, on Home, in History or in a list, which counts as opening it. The
     /// way back does not.</param>
-    private async Task ReturnToParkedAsync(bool chosen = false)
+    /// <param name="film">What it is, when they chose it on its card.</param>
+    private async Task ReturnToParkedAsync(bool chosen = false, JellyfinVideo? film = null)
     {
         if (_lanes.Parked is not { } parked)
             return;
         string source = parked.Source;
         if (_jellyfinQueue.Opening == source)
-            return; // on its way
+        {
+            if (chosen) // it is on its way, and counts as chosen when it is there
+            {
+                _jellyfinQueue.ChooseOpening();
+                _parkedChosenAt = _queueResume.PrivateSwitches;
+            }
+            return;
+        }
         int choice = Choose(), switches = _queueResume.PrivateSwitches;
         if (_queueReturn.Waits(source) || _queueReturn.IsPage(source))
         {
@@ -97,10 +121,13 @@ public sealed partial class PlayerView
         {
             if (_jellyfin?.OpensAgain(source) != true) // else there is nothing to wait for
                 ShowToast($"Opening \u201C{parked.Title}\u201D\u2026");
-            (playback, string? problem) = await _jellyfinQueue.ReopenAsync(
-                source, () => _lanes.Parked == parked ? parked.Queue : null); // the address opened once already
+            var answer = await _jellyfinQueue.BringBackAsync(
+                source, () => _lanes.Parked == parked ? parked.Queue : null, film); // the address opened once already
             if (Superseded())
                 return;
+            (playback, string? problem) = answer;
+            if (answer.Chosen)
+                (chosen, switches) = (true, _parkedChosenAt);
             if (playback is null)
             {
                 if (problem is not null)
@@ -177,13 +204,8 @@ public sealed partial class PlayerView
         Vm.Pause(); // before the file is there, so that it never starts
         _awaitingPlay = false;
         _returning = closed;
-        _keepPage = true;
-        try { OpenMedia(closed.Source, fromStart: closed.Position is not null); }
-        finally
-        {
-            _returning = null;
-            _keepPage = false;
-        }
+        try { _opens.OpenAgain(() => OpenMedia(closed.Source, fromStart: closed.Position is not null)); }
+        finally { _returning = null; }
         if (!_loading)
         {
             _navigation.Closed();

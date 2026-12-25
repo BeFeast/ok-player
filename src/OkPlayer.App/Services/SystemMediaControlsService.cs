@@ -118,8 +118,18 @@ internal sealed class SystemMediaControlsService : IDisposable, IMediaControlSur
         }
     }
 
-    private void OnPlaylistChanged(object? sender, EventArgs args) => UpdateState();
-    private void OnMetadataChanged(object? sender, EventArgs args) => RefreshMetadataAndArtwork();
+    private void OnPlaylistChanged(object? sender, EventArgs args)
+    {
+        UpdateState();
+        if (!_player.Vm.HasMedia)
+            RefreshMetadataAndArtwork(); // something may wait for Play now, or no more
+    }
+
+    private void OnMetadataChanged(object? sender, EventArgs args)
+    {
+        RefreshMetadataAndArtwork();
+        UpdateState(); // what waits is not there in a private session
+    }
 
     private void UpdateState()
     {
@@ -135,7 +145,7 @@ internal sealed class SystemMediaControlsService : IDisposable, IMediaControlSur
                 _player.Vm.Speed,
                 _player.CanPlayNext,
                 _player.CanPlayPrevious,
-                _player.WaitsForPlay));
+                _display.ShowsWaiting));
 
             _controls.IsPlayEnabled = projected.CanPlay;
             _controls.IsPauseEnabled = projected.CanPause;
@@ -157,7 +167,7 @@ internal sealed class SystemMediaControlsService : IDisposable, IMediaControlSur
                 MaxSeekTime = projected.Duration,
                 EndTime = projected.Duration,
             });
-            _controls.IsEnabled = _player.Vm.HasMedia || _player.WaitsForPlay;
+            _controls.IsEnabled = _player.Vm.HasMedia || _display.ShowsWaiting;
         }
         catch (Exception ex)
         {
@@ -182,6 +192,8 @@ internal sealed class SystemMediaControlsService : IDisposable, IMediaControlSur
     // What is shown, and when, is decided by MediaControlDisplay.
 
     string? IMediaControlSurface<RandomAccessStreamReference>.Loaded => _player.Vm.HasMedia ? _player.CurrentMediaPath : null;
+
+    (string Path, string Title)? IMediaControlSurface<RandomAccessStreamReference>.Waiting => _player.WaitingForPlay;
 
     bool IMediaControlSurface<RandomAccessStreamReference>.IsPrivate(string path) => App.History.IsPrivate(path);
 

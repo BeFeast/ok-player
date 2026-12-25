@@ -76,6 +76,16 @@ public sealed class JellyfinClient : IDisposable
             return NativeMethods.okp_jellyfin_film_event(json);
     }
 
+    /// <summary>Whether a song that the core gave a location opens no more. It waits for no request, so it is safe on the UI
+    /// thread.</summary>
+    /// <param name="stream">The location. Never log it.</param>
+    public static unsafe bool SongWithdrawn(string stream)
+    {
+        OkpCore.EnsureLoaded();
+        fixed (byte* location = Utf8Text.Encode(stream, nameof(stream)))
+            return NativeMethods.okp_jellyfin_song_withdrawn(location);
+    }
+
     /// <summary>Stop progress reports for what is playing now. Does not wait for a running request, so it is
     /// safe on the UI thread, and does not change the saved consent.</summary>
     public void CancelReports() => NativeMethods.okp_jellyfin_cancel_reports(_handle);

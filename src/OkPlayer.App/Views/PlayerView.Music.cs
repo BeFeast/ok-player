@@ -99,7 +99,7 @@ public sealed partial class PlayerView
     /// <summary>"Play Next" and "Add to Queue" of the library: what plays goes on, film or song.</summary>
     private void QueueMusic(IReadOnlyList<MusicSong> songs, QueueInsertMode mode)
     {
-        var insertion = MusicInsertion.Insert(_lanes, MediaActive ? _playlist : null, songs, mode);
+        var insertion = MusicInsertion.Insert(_lanes, MediaActive || QueueWaits ? _playlist : null, songs, mode);
         if (insertion is { Outcome: MusicInsertionOutcome.Queued, Waits: false })
             RebuildUpNext();
         _musicWindow?.Notify(insertion.Message, insertion.Outcome switch

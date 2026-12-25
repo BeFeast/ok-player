@@ -266,6 +266,13 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
 /// Retire the open source but keep Up Next as it is (the file went to Trash). No folder
 /// listing is wanted any more, nor a chooser or drop open still being read.
 pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
+    state.borrow_mut().playlist.stop_reading();
+    retire_all_but_a_read(state);
+}
+
+/// The same when the viewer did not end it: what they have chosen meanwhile, and is still being read,
+/// opens.
+pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
     // The history saves where it was and follows nothing.
     state.history.close();
@@ -275,7 +282,6 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     }
     state.current_file = None;
     state.current_url = None;
-    state.playlist.stop_reading();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -743,6 +749,8 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let replays = open.replays_current();
     let source_before = state.borrow().source_generation;
     let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
+    // Now, and not after the load: that can put another queue in front.
+    let private_queue = !new_media && state.borrow().playlist.is_private();
     let loaded = if replays {
         restart_current_file(state)
     } else {
@@ -765,7 +773,11 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         } else {
             okp_core::history::HistoryOpenIntent::QueueAdvance
         };
-        load_chosen_item(state, open.item().clone(), intent, private)
+        // A row can name the time it starts at, and its open does not: the list does not tell.
+        state.borrow_mut().queue_step = !new_media;
+        let loaded = load_chosen_item(state, open.item().clone(), intent, private);
+        state.borrow_mut().queue_step = false;
+        loaded
     };
     let subtitles = open.subtitles().to_vec();
     {
@@ -787,10 +799,10 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         // that repeats.
         if !state.lane_opening && !replays {
             if outcome != OpenOutcome::Refused {
-                if state.playlist.is_private() {
+                if private_queue || state.playlist.is_private() {
                     chosen_in_private(&mut state);
                 }
-            } else if (state.playlist.is_private() || across_private)
+            } else if (private_queue || state.playlist.is_private() || across_private)
                 && state.source_generation != source_before
             {
                 // Its failure card names it, and its queue may still be the one before.

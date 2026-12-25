@@ -131,6 +131,11 @@ internal static partial class NativeMethods
 
     [LibraryImport(Library)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static unsafe partial bool okp_jellyfin_song_withdrawn(byte* location);
+
+    [LibraryImport(Library)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static unsafe partial OwnedUtf8Handle okp_jellyfin_request(JellyfinHandle client, byte* requestJson);
 
     [LibraryImport(Library)]

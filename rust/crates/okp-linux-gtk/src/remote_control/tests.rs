@@ -2,7 +2,6 @@ use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop, test_application};
 use okp_remote_check::phone::{Answer, Failure, Phone};
 use serde_json::json;
-use std::net::TcpStream;
 
 struct Fixture {
     window: gtk::ApplicationWindow,
@@ -183,7 +182,7 @@ fn a_phone_pairs_controls_the_player_and_loses_it_in_a_private_session() {
         let port = player.port();
         set_private_session(&mut player.state.borrow_mut(), true);
         player.wait("the server stops", |state| state.remote.running.is_none());
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        okp_test_fixtures::assert_port_closes((Ipv4Addr::LOCALHOST, port));
         set_private_session(&mut player.state.borrow_mut(), false);
         player.wait("the server returns", |state| state.remote.running.is_some());
         phone.move_to((Ipv4Addr::LOCALHOST, player.port()).into());

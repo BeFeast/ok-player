@@ -147,7 +147,10 @@ public sealed class Playlist
 
         bool hadCurrent = IndexOf(current) >= 0;
         if (!hadCurrent)
+        {
             _items.Insert(0, current);
+            OfFolder = false;
+        }
         List<int>? order = null;
 
         if (mode == QueueInsertMode.Append)
@@ -164,11 +167,14 @@ public sealed class Playlist
             }
             _items.AddRange(selected);
             Origin = Origin.With(selected, current);
+            OfFolder = false;
         }
         else
         {
             var queued = new HashSet<string>(_items, _paths);
-            Origin = Origin.With(selected.FindAll(path => !queued.Contains(path)), current);
+            List<string> added = selected.FindAll(path => !queued.Contains(path));
+            Origin = Origin.With(added, current);
+            OfFolder &= added.Count == 0;
             if (_shuffle && hadCurrent)
                 order = OrderWithNext(IndexOf(current), known, selected.Count);
             _items.RemoveAll(known.Contains);
@@ -288,6 +294,53 @@ public sealed class Playlist
             removed |= SamePath(_items[index], path) && Remove(index);
         return removed;
     }
+
+    /// <summary>What plays when the current entry and all of <paramref name="gone"/> open no more: the next one that is not of
+    /// them. Null when there is none.</summary>
+    public string? NextWithout(IReadOnlySet<string> gone)
+    {
+        int from = _order.IndexOf(CurrentIndex);
+        for (int step = 1; from >= 0 && step < _order.Count; step++)
+        {
+            if (from + step >= _order.Count && Repeat != RepeatMode.All)
+                return null;
+            int index = _order[(from + step) % _order.Count];
+            if (gone.Contains(_items[index]))
+                continue;
+            _steppedTo = index;
+            return _items[index];
+        }
+        return null;
+    }
+
+    /// <summary>Take these out, also the current one: then the next entry that is left is current, or the last one before it when
+    /// none follows. The others keep their places in the play order, so what has played does not come again.</summary>
+    /// <returns>Whether the queue can go on with the entry that is current now, which had not had its turn.</returns>
+    public bool Withdraw(IReadOnlySet<string> gone)
+    {
+        int now = _order.IndexOf(CurrentIndex), current = CurrentIndex;
+        bool follows = false;
+        if (now >= 0 && gone.Contains(_items[current]))
+        {
+            List<int> before = _order[..now].FindAll(Stays), after = _order[(now + 1)..].FindAll(Stays);
+            follows = after.Count > 0 || (before.Count > 0 && Repeat == RepeatMode.All);
+            current = after.Count > 0 ? after[0] : before.Count == 0 ? -1 : follows ? before[0] : before[^1];
+        }
+        var places = new int[_items.Count]; // where each entry goes
+        for (int i = 0, place = 0; i < places.Length; i++)
+            places[i] = Stays(i) ? place++ : -1;
+        _order = _order.FindAll(Stays).ConvertAll(i => places[i]);
+        _items.RemoveAll(gone.Contains);
+        CurrentIndex = current < 0 ? -1 : places[current];
+        _steppedTo = -1;
+        return follows;
+
+        bool Stays(int index) => !gone.Contains(_items[index]);
+    }
+
+    /// <summary>The player has made it of the folder of the file that was opened, and nothing was put into it since. Opening
+    /// one of its files would make the same again.</summary>
+    public bool OfFolder { get; set; }
 
     /// <summary>Give an entry another address. It stays where it is, in the play order too. False when it is not in
     /// the list.</summary>

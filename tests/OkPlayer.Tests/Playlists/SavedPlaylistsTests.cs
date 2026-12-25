@@ -329,6 +329,9 @@ public sealed class SavedPlaylistsTests : IDisposable
         _app.Service.StopWatching();
 
         _app.Service.PlaylistInUse = () => true;
+        _app.Core["children"] = _ => FakeJellyfin.Refusal; // of any library: the titles came from none
+        await Assert.ThrowsAsync<JellyfinException>(() => _app.Service.ChildrenAsync("r", "p", 0));
+        Assert.True(_app.Service.OpensAgain(play.Items[2].Path));
         await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync); // it would withdraw the queue
         _app.Service.PlaylistInUse = () => false;
         await _app.Service.RefreshAsync();

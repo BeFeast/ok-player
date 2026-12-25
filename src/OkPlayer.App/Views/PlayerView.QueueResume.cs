@@ -97,6 +97,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Repeat = _repeat,
         Shuffle = _shuffle,
         Title = WaitingName(waiting.Row),
+        Look = _queueReturn.LeftOf(waiting.Row)?.Look,
+        ByHand = _queueReturn.LeftOf(waiting.Row)?.ByHand,
         Withheld = _queueResume.Withheld,
         Guest = _queueResume.Guest,
     };
@@ -116,7 +118,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _currentPath = row;
         _queueResume.QueueReturned(parked.Withheld, parked.Guest);
         bool released = chosen && ChosenWaiting(row);
-        _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0);
+        _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0, new(parked.Look, parked.ByHand));
         if (released && _queueReturn.Waits(row))
             _queueReturn.Open(row); // it begins anew, which what only comes back does not
         RebuildUpNext();
@@ -124,12 +126,21 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Focus(FocusState.Programmatic); // the button that was pressed is gone
     }
 
-    /// <summary>What the title in front waits for, on Home and in History.</summary>
+    /// <summary>What the title in front waits for, on Home and in History. Its Up Next button follows the queue: see
+    /// <see cref="RebuildUpNext"/>.</summary>
     /// <returns>Whether the bar is shown.</returns>
     private bool ShowWaitingBar(bool onPage)
     {
         WaitingTitle? waiting = onPage ? _queueReturn.Front : null;
-        WaitingBar.Visibility = VisIf(waiting is not null);
+        bool stopped = waiting is null && onPage && QueueWaits;
+        WaitingBar.Visibility = VisIf(waiting is not null || stopped);
+        if (stopped)
+        {
+            WaitingHeading.Text = "The queue has stopped";
+            (WaitingReason.Text, WaitingButtonText.Text) = (ParkedLane.DisplayTitle(WaitingName(_currentPath!)), "Play");
+            WaitingTime.Text = string.Empty;
+            return true;
+        }
         if (waiting is null)
             return false;
         bool untried = waiting is { IsPage: true, Reason: "" }; // nothing went wrong: it waits for Play
@@ -137,7 +148,6 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         WaitingReason.Text = untried ? WaitingName(waiting.Row) : waiting.Reason;
         WaitingButtonText.Text = untried ? "Play" : "Retry";
         WaitingTime.Text = FormatPreviewTime(waiting.Position);
-        WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
         return true;
     }
 
@@ -146,13 +156,36 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     private void RetryWaiting()
     {
         if (_queueReturn.Front is not { } waiting)
+        {
+            if (QueueWaits)
+                PlayFromPlaylist(_currentPath!, keepPage: false);
             return;
+        }
         Choose();
         _queueReturn.Open(waiting.Row);
     }
 
-    /// <summary>The YouTube video of the last start is in front and waits for Play.</summary>
-    internal bool WaitsForPlay => _queueReturn.Front is { IsPage: true };
+    /// <summary>The YouTube video of the last start is in front and waits for Play, or a queue that has stopped.</summary>
+    internal bool WaitsForPlay => _queueReturn.Front is { } front ? front.IsPage : QueueWaits;
+
+    /// <summary>The same with its name, for the panel of the system.</summary>
+    internal (string Path, string Title)? WaitingForPlay =>
+        WaitsForPlay && _currentPath is { } row ? (row, ParkedLane.DisplayTitle(WaitingName(row))) : null;
+
+    private string? _stoppedAt;
+
+    /// <summary>The queue in front lost what was open in it, and stands at an entry that opens when the viewer presses
+    /// Play.</summary>
+    private bool QueueWaits => _stoppedAt is { } row && row == _currentPath && !MediaActive;
+
+    /// <summary>Close what is loaded. The queue stays, at this entry.</summary>
+    private void ShowQueueWaiting(string row)
+    {
+        _stoppedAt = row;
+        _queueResume.StopsAt(_history, row);
+        ((IQueueReturnPlayer)this).ShowWaiting(row);
+        MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty); // the Play key of the system works too
+    }
 
     /// <summary>The play button, its key and the like: with nothing loaded they start the video that waits.</summary>
     private void PlayOrPause()
@@ -216,12 +249,24 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         ApplyMediaPresence();
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
     }
+
     string? IQueueReturnPlayer.Shown => _currentPath;
     bool IQueueReturnPlayer.Active => MediaActive;
     double? IQueueReturnPlayer.Place => _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration);
     int IQueueReturnPlayer.Choice => _opens.Choice;
+    FilmLeft? IQueueReturnPlayer.Left => new(LookNow(), _filmTracks.ByHand);
 
-    bool IQueueReturnPlayer.Load(JellyfinPlayback playback, bool paused, bool keepPage)
+    bool IQueueReturnPlayer.Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left)
+    {
+        if (left is null)
+            return LoadReturned(playback, paused, keepPage);
+        _filmTracks.Resumes(left);
+        _lookAgain = left.Look;
+        try { return LoadReturned(playback, paused, keepPage); }
+        finally { _lookAgain = null; }
+    }
+
+    private bool LoadReturned(JellyfinPlayback playback, bool paused, bool keepPage)
     {
         if (!paused)
         {
@@ -233,9 +278,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             _navigation.ShowHistory(active: true);
         Vm.Pause(); // before the file is there, so that it never starts
         _awaitingPlay = false; // OpenMedia would end that pause
-        _keepPage = stay;
-        try { OpenMedia(playback.Stream, fromStart: true); }
-        finally { _keepPage = false; }
+        _opens.OpenOnPage(stay, () => OpenMedia(playback.Stream, fromStart: true));
         if (_currentPath != playback.Stream || !MediaActive)
         {
             if (stay)
@@ -312,7 +355,9 @@ public sealed partial class PlayerView : IQueueReturnPlayer
                 _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null,
                 startsAt: position, kept: _history.KeptPlace);
             _queueResume.Quit(
-                waiting ?? new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active),
+                waiting ?? (QueueWaits && _playlist is { } stopped
+                    ? FrontQueue.Stopped(stopped, _history.Get(_currentPath!)?.Position, _autoAdvance, _lanes.Active)
+                    : new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active)),
                 _history.Private, App.Settings.Current.ResumePlayback, QueueSaveLimit);
         }
         catch (Exception ex) { Log.Exception("player shutdown: save the queue", ex); }

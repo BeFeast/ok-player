@@ -10,6 +10,9 @@ public interface IMediaControlSurface<TImage> where TImage : class
     /// <summary>The path or address of what is loaded, or null when nothing is.</summary>
     string? Loaded { get; }
 
+    /// <summary>What opens when the viewer presses Play while nothing is loaded, and its name. Null when nothing waits.</summary>
+    (string Path, string Title)? Waiting { get; }
+
     /// <summary><see cref="HistoryService.IsPrivate"/>.</summary>
     bool IsPrivate(string path);
 
@@ -40,14 +43,20 @@ public sealed class MediaControlDisplay<TImage>(IMediaControlSurface<TImage> sur
 
     private CancellationTokenSource? _reading;
 
-    /// <summary>Something else is loaded, its name has changed, or the private session was switched. What is private loses its
+    /// <summary>The panel is there for what waits for Play. Not for what is private: it would stand there without a name.</summary>
+    public bool ShowsWaiting => surface.Loaded is null && surface.Waiting is { } waiting && !surface.IsPrivate(waiting.Path);
+
+    /// <summary>Something else is loaded or waits, its name has changed, or the private session was switched. What is private loses its
     /// name before this returns.</summary>
     public async Task Refresh()
     {
         Dispose();
         if (surface.Loaded is not { Length: > 0 } path)
         {
-            surface.Clear();
+            if (ShowsWaiting && surface.Waiting is { } waiting)
+                surface.Show(new MediaControlMetadata(waiting.Title, null, null), MediaFormats.IsAudio(waiting.Path), null);
+            else
+                surface.Clear();
             return;
         }
         bool isAudio = MediaFormats.IsAudio(path);

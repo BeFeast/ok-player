@@ -65,7 +65,7 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
     };
 
     /// <summary>A mono 440 Hz WAV file of more than two blocks the core reads at once.</summary>
-    private static byte[] Tone()
+    internal static byte[] Tone()
     {
         const int rate = 22050, samples = rate * Seconds;
         using var bytes = new MemoryStream();
@@ -223,7 +223,7 @@ public sealed class JellyfinStreamProtocolTests : IDisposable
     }
 
     /// <summary>An engine without a window or a sound device, set up through the app's own wrapper.</summary>
-    private sealed class Engine : IDisposable
+    internal sealed class Engine : IDisposable
     {
         private int _loaded;
 

@@ -101,7 +101,7 @@ public sealed partial class PlayerView
                 RetryWaiting();
                 break;
             case JellyfinCardClick.BringBack:
-                _ = ReturnToParkedAsync(chosen: true);
+                _ = ReturnToParkedAsync(chosen: true, card.Film);
                 break;
             default:
                 _ = OpenJellyfinFilmAsync(card.Film);
@@ -129,7 +129,9 @@ public sealed partial class PlayerView
         }
         bool paused = Vm.IsPaused;
         double? place = ((IQueueReturnPlayer)this).Place;
-        PlayJellyfin(playback);
+        _lookAgain = LookNow();
+        try { _opens.OpenAgain(() => PlayJellyfin(playback)); }
+        finally { _lookAgain = null; }
         if (_currentPath != playback.Stream)
             return; // it did not open, and the viewer has been told
         if (place is > 0)

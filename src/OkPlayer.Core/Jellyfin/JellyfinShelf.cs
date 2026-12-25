@@ -29,6 +29,7 @@ public sealed class JellyfinShelf : IDisposable
         (_service, _saved, _isPrivate) = (service, saved, isPrivate);
         _service.Changed += OnAccountChanged;
         _service.ViewingSaved += Reload;
+        _service.Refused += OnRefused;
     }
 
     /// <summary>The row has its place on Home.</summary>
@@ -101,7 +102,11 @@ public sealed class JellyfinShelf : IDisposable
         _turn++;
         _service.Changed -= OnAccountChanged;
         _service.ViewingSaved -= Reload;
+        _service.Refused -= OnRefused;
     }
+
+    /// <summary>Films of a library that is closed now go at once. The server lists the others again.</summary>
+    private void OnRefused(IReadOnlyCollection<string> songs) => Clear();
 
     private void OnAccountChanged()
     {

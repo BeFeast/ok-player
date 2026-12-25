@@ -187,9 +187,9 @@ impl ShellHistory {
         playlist.restored(queue, jellyfin_rows, &self.history);
     }
 
-    /// The current item of a restored queue was loaded paused only now, when its
-    /// account was there. It counts as opened once it plays, as in
-    /// [`ShellHistory::restored`].
+    /// The current item was loaded paused by nobody's choice: that of a restored queue
+    /// only now, when its account was there, or what follows a withdrawn row and waits.
+    /// It counts as opened once it plays, as in [`ShellHistory::restored`].
     pub fn restored_item_loads(&mut self) {
         self.history.defer_restored_open();
     }

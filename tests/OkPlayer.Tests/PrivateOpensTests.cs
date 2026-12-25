@@ -431,6 +431,34 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal(!ofTheSession, _history.Records(Video));
     }
 
+    /// <summary>A song of an album that was played in the session is opened from Explorer, as any other file: it belongs to
+    /// Video then, and the album waits.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)] // it is the next one of the album
+    [InlineData(false, false)]
+    public void A_song_of_a_private_album_that_is_opened_from_elsewhere_leaves_the_music(bool ofTheSession, bool inQueue)
+    {
+        const string Other = "/music/b.flac";
+        var album = new Playlist([Song, Other], Song, sort: false);
+        var lanes = new MediaLanes();
+        Private(ofTheSession);
+        lanes.Open(MediaLane.Music, inQueue: false, front: null);
+        _queue.QueueOpened(ofTheSession);
+        if (ofTheSession)
+            Assert.True(_queue.GoesOn(album, Other, inQueue)); // still in the session
+        Private(false);
+        if (!ofTheSession)
+            _queue.QueueOpened(privateSession: false);
+
+        bool leaves = ofTheSession && !inQueue;
+        Assert.Equal(!leaves, _queue.GoesOn(album, Other, inQueue));
+        Assert.False(_queue.GoesOn(album, Film, inQueue));
+        lanes.Open(chosen: null, _queue.GoesOn(album, Other, inQueue), new ParkedLane(MediaLane.Music, Song, album));
+        Assert.Equal(leaves ? MediaLane.Video : MediaLane.Music, lanes.Active);
+        Assert.Equal(leaves, lanes.Parked is not null);
+    }
+
     [Fact]
     public void A_title_that_waits_is_released_when_the_viewer_chooses_it_but_not_in_the_session()
     {
@@ -471,6 +499,80 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal(inTheSession, _history.IsPrivate(Song));
         Assert.Equal(inTheSession ? 100 : 600, Saved().Get(Song)!.Position);
         Assert.True(_queue.OpensFromPrivate(inQueue: true)); // the song after it, either way
+    }
+
+    /// <summary>The server refused the song before it, so it was never open. It opens when the viewer presses Play.</summary>
+    [Theory]
+    [InlineData(true)] // the queue is of a private session, which is over by then
+    [InlineData(false)] // it only waited through one
+    public void What_a_stopped_queue_waits_at_is_as_private_as_the_queue(bool inTheSession)
+    {
+        var queue = new Playlist([Song, Next], Song, sort: false);
+        if (inTheSession)
+            Private(true);
+        Open(Song);
+        queue.SetCurrent(Next);
+        _queue.StopsAt(_history, Next);
+        _history.Closed();
+        if (!inTheSession)
+            Private(true);
+        Private(false);
+        Assert.Equal(inTheSession, _history.IsPrivate(Next));
+
+        _history.Opened(Next, byViewer: true, fromPrivate: FromPrivate(Next, queue, front: Next, inQueue: true));
+        _history.Loaded();
+        _history.Record(Next, 600, 6000);
+        Assert.Equal(!inTheSession, Saved().Get(Next) is not null);
+
+        _history.Opened(Next, byViewer: true); // chosen by itself
+        _history.Loaded();
+        _history.Record(Next, 700, 6000);
+        Assert.NotNull(Saved().Get(Next));
+    }
+
+    /// <summary>The viewer turns to a song before the file has loaded that an ordinary queue has come to, and goes back.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)] // twice
+    [InlineData(true, false)] // a private session began and ended under the song
+    public void A_file_that_was_on_its_way_when_a_song_parked_it_is_ordinary_once_it_loads(bool session, bool twice)
+    {
+        Private(true);
+        Open(Film);
+        Private(false);
+        Open(Next);
+        Assert.False(_history.IsReached(Next));
+        _history.Opened(Film, byViewer: false, fromPrivate: _queue.OpensFromPrivate(inQueue: true));
+        _open = null;
+        for (int i = 0; i < (twice ? 2 : 1); i++)
+        {
+            Assert.True(_history.IsReached(Film));
+            Assert.False(_history.IsReached(Next));
+            var lanes = new MediaLanes();
+            lanes.Open(MediaLane.Music, inQueue: false, new ParkedLane(MediaLane.Video, Film, null)
+            {
+                Guest = _queue.Guest, Private = _history.IsFromPrivate(Film), Reached = _history.IsReached(Film),
+            }.Copy(0));
+            Open(Song);
+            Assert.False(_history.IsReached(Film));
+            _open = null;
+            if (session)
+            {
+                Private(true);
+                lanes.Withhold(privateSession: true);
+                Private(false);
+            }
+            var parked = lanes.Parked!;
+            bool fromPrivate = _queue.OpensFromPrivate(
+                Film, inQueue: false, parked.Queue, front: Song, returning: true, parked.ReturnsPrivate);
+            _history.Opened(Film, byViewer: true, again: true, fromPrivate, parked.Arrives);
+            _queue.QueueReturned(parked.Withheld, parked.Guest);
+            Assert.True(_history.IsPrivate(Film)); // nothing of it is written down before it is there
+        }
+        _history.Loaded();
+        _history.Record(Film, 600, 6000);
+        Assert.Equal(session, _history.IsPrivate(Film));
+        Assert.Equal(session ? null : 600, Saved().Get(Film)?.Position);
     }
 
     [Fact]

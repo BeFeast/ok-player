@@ -32,7 +32,13 @@ public sealed record QueueRowsAnswer(IReadOnlyList<QueueRowChange> Rows, double?
 /// <param name="PutAway">It waited before a private session and was put away for it, so it is kept in the session too.</param>
 public sealed record FrontQueue(
     Playlist? Playlist, string? Source, double? Position, bool AutoAdvance, MediaLane Lane = MediaLane.Video,
-    bool PutAway = false);
+    bool PutAway = false)
+{
+    /// <summary>A queue that has stopped before its current entry: the next start goes on with that.</summary>
+    /// <param name="remembered">Its place in History. Without one it starts at its beginning.</param>
+    public static FrontQueue Stopped(Playlist queue, double? remembered, bool autoAdvance, MediaLane lane) =>
+        new(queue, queue.Current, remembered ?? 0, autoAdvance, lane);
+}
 
 /// <summary>
 /// Up Next across a restart of the player. What is kept, what is dropped and the document are the shared core's
@@ -91,6 +97,15 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         return _across || (entry && _guest && (!same || wasPrivate));
     }
 
+    /// <summary>The queue in front has stopped before this entry, which opens when the viewer presses Play, perhaps after the
+    /// private session the queue is of. It is as private then as if the queue had come to it by itself. One of an ordinary queue
+    /// stays ordinary, also when it waits through a private session.</summary>
+    public void StopsAt(OkPlayer.App.Services.HistoryService history, string path)
+    {
+        if (OpensFromPrivate(inQueue: true))
+            history.WaitsFromPrivate(path);
+    }
+
     /// <summary>Whether YouTube must not be asked with the viewer's sign-in for the video that opens now: during a private
     /// session, and after it for what is of its queue. A video that was open in one is ordinary in another queue, also while
     /// it is looked up, when History does not count it as reached yet.</summary>
@@ -108,6 +123,11 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// over, so what they open begins one of its own, and its next entries are kept in History.</summary>
     /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>
     public bool BeginsAnew(bool inQueue) => _guest && !_private && !_across && !inQueue;
+
+    /// <summary>What opens now is a step within the queue in front, which stays there.</summary>
+    /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>
+    public bool GoesOn(Playlist? queue, string path, bool inQueue) =>
+        queue?.Contains(path) == true && (Jellyfin.JellyfinPlayback.IsStream(path) || !BeginsAnew(inQueue));
 
     /// <summary>What opens now is a list, which has to be read first. It may be the entry of another one.</summary>
     /// <param name="inQueue">As for <see cref="OpensFromPrivate"/>.</param>

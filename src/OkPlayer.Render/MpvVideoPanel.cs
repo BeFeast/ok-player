@@ -129,6 +129,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
             _mpv.SetOption("title", "OK Player"); // after it: libmpv tells the volume mixer this, else the name of the film
             Diag("render init: mpv_initialize");
             _mpv.Initialize();
+            _mpv.KeepChoicesToTheirFile();
             if (_disposed) return;
             _mpv.RequestLogMessages(OkPlayer.Mpv.Interop.MpvLogLevel.Warn); // surface engine warnings/errors into the log
             // EnsureInitialized runs on the UI thread (Loaded), which is also where the render loop drives mpv.
@@ -334,10 +335,11 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
 
     // ---------- playback API (thin pass-through to the engine) ----------
 
-    public void Open(string pathOrUrl)
+    /// <param name="options">See <see cref="MpvContext.Loadfile"/>.</param>
+    public void Open(string pathOrUrl, string? options = null)
     {
         EnsureInitialized();
-        if (!_disposed) _mpv?.Loadfile(pathOrUrl);
+        if (!_disposed) _mpv?.Loadfile(pathOrUrl, options);
     }
 
     /// <summary>Take a screenshot to the screenshot directory. <paramref name="includeSubtitles"/> uses mpv's
@@ -386,13 +388,14 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     /// <summary>Load an external subtitle file and select it. Returns true if the command was submitted;
     /// <see cref="SubtitleAdded"/> then fires with whether mpv actually loaded it (a corrupt/unsupported
     /// file fails), so the caller can report success vs failure accurately rather than assuming success.</summary>
-    public bool AddSubtitle(string path)
+    /// <param name="select">Show it too.</param>
+    public bool AddSubtitle(string path, bool select = true)
     {
         if (_mpv is not { } mpv)
             return false;
         try
         {
-            mpv.CommandAsync(SubtitleAddReply, "sub-add", path, "select");
+            mpv.CommandAsync(SubtitleAddReply, "sub-add", path, select ? "select" : "auto");
             return true;
         }
         catch (MpvException)

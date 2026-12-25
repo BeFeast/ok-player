@@ -48,6 +48,9 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
 
     public bool Shuffle { get; init; }
 
+    /// <summary>The tracks the viewer has chosen in it by hand, for its next entries.</summary>
+    public HandTracks? ByHand { get; init; }
+
     public string Title { get; init; } = string.Empty;
 
     /// <summary>The next start must not bring it back, also when it is in front again by then.</summary>
@@ -61,6 +64,20 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     /// also when an ordinary queue has come to the same file since. Unlike <see cref="Guest"/>, not what only waited here
     /// during the session.</summary>
     public bool Private { get; init; }
+
+    /// <summary>An ordinary queue had come to it by itself, and it had not loaded yet: see
+    /// <see cref="OkPlayer.App.Services.HistoryService.IsReached"/> when it was parked.</summary>
+    public bool Reached { get; init; }
+
+    /// <summary>It is still on its way there when it comes back. After a private session that began meanwhile it is not: see
+    /// <see cref="Guest"/>.</summary>
+    public bool Arrives => Reached && !Guest;
+
+    /// <summary>What <see cref="Private"/> says when it comes back.</summary>
+    public bool ReturnsPrivate => Private && !Arrives;
+
+    /// <summary>What the viewer has changed for the film, or null when it had not loaded.</summary>
+    public FilmLook? Look { get; init; }
 
     /// <summary>The same with a queue of its own, which changes to this one do not reach.</summary>
     internal ParkedLane Copy(double? position)
@@ -80,10 +97,13 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
             Ended = Ended,
             Repeat = Repeat,
             Shuffle = Shuffle,
+            ByHand = ByHand,
             Title = Title,
             Withheld = Withheld,
             Guest = Guest,
             Private = Private,
+            Reached = Reached,
+            Look = Look,
         };
     }
 
@@ -171,6 +191,35 @@ public sealed class MediaLanes
         }
         parked.Queue?.RemoveMedia(path);
         return false;
+    }
+
+    /// <summary>The server does not give these any more. What waits loses them, and when it stood at one of them, it waits at the
+    /// next entry instead. It is gone only when nothing is left of it.</summary>
+    /// <param name="titleOf">What the way back calls an entry.</param>
+    /// <param name="isPrivate">Whether it was open in a private session itself.</param>
+    /// <returns>Whether it waits elsewhere now, or not at all.</returns>
+    public bool Withdraw(IReadOnlySet<string> gone, Func<string, string> titleOf, Func<string, bool> isPrivate)
+    {
+        if (Parked is not { } parked)
+            return false;
+        bool there = !gone.Contains(parked.Source);
+        parked.Queue?.Withdraw(gone);
+        if (there)
+            return false;
+        Parked = parked.Queue is { Current: { } next } queue
+            ? new ParkedLane(parked.Lane, next, queue)
+            {
+                Paused = parked.Paused,
+                AwaitingPlay = parked.AwaitingPlay,
+                Repeat = parked.Repeat,
+                Shuffle = parked.Shuffle,
+                Title = ParkedLane.DisplayTitle(titleOf(next)),
+                Withheld = parked.Withheld,
+                Guest = parked.Guest,
+                Private = parked.Guest || isPrivate(next), // as the next entry of a queue is
+            }
+            : null;
+        return true;
     }
 
     /// <summary>What the way back is called, as on Linux.</summary>

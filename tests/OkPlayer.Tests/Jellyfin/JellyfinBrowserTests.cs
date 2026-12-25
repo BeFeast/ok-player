@@ -201,21 +201,104 @@ public sealed class JellyfinBrowserTests : IDisposable
         Assert.Equal(JellyfinPageKind.Home, _browser.Current.Kind);
     }
 
+    /// <summary>It stays on the list, and the server is asked again. What the server lists itself has none of its titles any
+    /// more.</summary>
     [Fact]
-    public async Task A_withdrawn_library_leads_home_with_a_reason()
+    public async Task A_refused_library_leads_home_with_a_reason_and_the_others_stay()
     {
         await SignInAsync();
-        Core["children"] = _ => """{"accessDenied":true,"error":"This Jellyfin account cannot access that resource."}""";
+        AddShows();
+        var answer = Core["children"];
+        Core["children"] = request => request.GetProperty("parent").GetString() == Movies ? Refusal : answer(request);
+        (Core["resume"], Core["recent"]) = (_ => Items(), _ => Items(Video("a3", "Of the shows")));
+        Core["history"] = _ => Home([], [Video("a3", "Of the shows")]);
 
         await _browser.OpenAsync(Row("Movies"));
         await _browser.Background;
 
         Assert.Equal(JellyfinPageKind.Home, _browser.Current.Kind);
         Assert.False(_browser.CanGoBack);
+        Assert.Equal(["Movies", "Shows", "Of the shows"], Titles);
         Assert.Equal("This Jellyfin account cannot access that resource.", _browser.Notice);
-        Assert.Equal(2, Core.Requests("visibility").Count);
+        Assert.Single(Core.Requests("visibility"));
         _browser.DismissNotice();
         Assert.Null(_browser.Notice);
+        await _browser.OpenAsync(Row("Shows"));
+        Assert.Equal(["Space"], Titles);
+    }
+
+    [Fact]
+    public async Task A_refused_folder_goes_from_the_page_that_lists_it()
+    {
+        await SignInAsync();
+        AddShows();
+        await _browser.OpenAsync(Row("Shows"));
+        await _browser.OpenAsync(Row("Space"));
+        await _browser.OpenAsync(Row("Season 1"));
+        Assert.Equal(["One", "Two"], Titles);
+        Core["children"] = _ => Refusal;
+        await _browser.LoadMoreAsync();
+        await _browser.Background;
+
+        Assert.Equal("Space", _browser.Current.Title);
+        Assert.Empty(Titles);
+        Assert.NotNull(_browser.Notice);
+        _browser.GoBack();
+        Assert.Equal(["Space"], Titles);
+    }
+
+    [Fact]
+    public async Task A_title_chosen_on_a_page_that_is_refused_does_not_start()
+    {
+        await SignInAsync();
+        AddShows();
+        await _browser.OpenAsync(Row("Shows"));
+        await _browser.OpenAsync(Row("Space"));
+        await _browser.OpenAsync(Row("Season 1"));
+        Core["children"] = _ => Refusal;
+        Core["play"] = _ =>
+        {
+            SpinWait.SpinUntil(() => _browser.Notice is not null, TimeSpan.FromSeconds(30));
+            return $$"""{"stream":"{{FakeJellyfin.Stream}}","canResume":true}""";
+        };
+        var more = _browser.LoadMoreAsync(); // the server gets this one first
+        var play = _browser.PlayAsync(Row("One").Video!);
+        await more;
+        Assert.Null(await play);
+    }
+
+    /// <summary>The viewer does not wait for the page.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // they went back instead
+    public async Task A_refusal_that_comes_late_leaves_the_page_the_viewer_is_on(bool searches)
+    {
+        await SignInAsync();
+        using var release = new ManualResetEventSlim();
+        Core["children"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return Refusal;
+        };
+        var opening = _browser.OpenAsync(Row("Movies"));
+        var searching = Task.CompletedTask;
+        if (searches)
+            searching = _browser.SearchAsync("night");
+        else
+            _browser.GoBack();
+        release.Set();
+        await Task.WhenAll(opening, searching);
+        Core["search"] = _ => Items(Video("s2", "Of the shows"));
+        await _browser.Background;
+
+        Assert.NotNull(_browser.Notice);
+        Assert.Equal(searches ? JellyfinPageKind.Search : JellyfinPageKind.Home, _browser.Current.Kind);
+        if (searches)
+        {
+            Assert.Equal(2, Core.Requests("search").Count); // the first results may have had some of its titles
+            _browser.GoBack();
+        }
+        Assert.False(_browser.CanGoBack);
     }
 
     [Fact]

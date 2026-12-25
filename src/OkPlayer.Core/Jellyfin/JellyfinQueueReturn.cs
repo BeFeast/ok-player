@@ -24,6 +24,9 @@ public interface IQueueReturnPlayer
     /// <summary>Seconds into what is loaded, or where it is about to start.</summary>
     double? Place { get; }
 
+    /// <summary>What the viewer has made of the film that is loaded.</summary>
+    FilmLeft? Left { get; }
+
     /// <summary>Changes when the viewer chooses something else: see <see cref="OpenTracker.Choice"/>.</summary>
     int Choice { get; }
 
@@ -31,8 +34,9 @@ public interface IQueueReturnPlayer
     /// <param name="paused">It came back and waits for Play. Otherwise the viewer chose it.</param>
     /// <param name="keepPage">The queue or the account chose the moment, not a click. Whoever reads History stays
     /// there.</param>
+    /// <param name="left">How the viewer has left it, or null.</param>
     /// <returns>False when it did not open.</returns>
-    bool Load(JellyfinPlayback playback, bool paused, bool keepPage);
+    bool Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left);
 
     /// <summary>Open the YouTube video in front, which came back, with its queue.</summary>
     void PlayPage(string page, double position);
@@ -123,12 +127,14 @@ public sealed class JellyfinQueueReturn(
     private int _refusedAt;  // the choice of then: once something else has opened, they are asked for again
     private bool _goesOn;    // the question is over, and the queue looks for the next entry
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
+    private readonly Dictionary<string, FilmLeft> _left = []; // of those that wait after they have played, until they play again
     private bool _signInWaits; // it is saved, and the server did not answer
     private readonly HashSet<string> _cleared = []; // rows that were loaded or parked when the history was cleared
     private ParkedLane? _startsOver; // it waited when the history was cleared
     private JellyfinService? _account;
     private string? _page;            // the YouTube video that came back and has not played
     private bool _pageOpens;
+    private Playlist? _waited;        // the queue that was put away, as the player has it: the other one is a copy
     private bool _pageOfSession;      // it was started in a private session, which may be over
     private string _pageReason = "";  // why it did not, once it was tried
     private (string Row, double Position)? _lastPlayed; // where what is open was last
@@ -283,14 +289,20 @@ public sealed class JellyfinQueueReturn(
     }
 
     /// <summary>A parked title that waits is in front again.</summary>
-    public void Returned(string row, double position)
+    /// <param name="left">As it was when it was parked.</param>
+    public void Returned(string row, double position, FilmLeft? left = null)
     {
         _places[row] = position;
+        if (left is not null)
+            _left[row] = left;
         InFront();
         resume.Restoring(row, position);
         if (AnyWaits())
             Ask();
     }
+
+    /// <summary>How the viewer has left the title that waits, or null.</summary>
+    public FilmLeft? LeftOf(string row) => _left.GetValueOrDefault(row);
 
     /// <summary>What was parked is in front again, as the viewer chose.</summary>
     /// <param name="parked">What it was, when it has opened.</param>
@@ -322,6 +334,8 @@ public sealed class JellyfinQueueReturn(
             else
                 EndAside(front.Row, front.Position); // for a song that did not open
         }
+        if (!parks)
+            _left.Clear(); // from here on what the viewer chooses counts. A parked queue has its own.
         resume.Cancel();
         _lastPlayed = null;
         if (!parks && !_pageOpens && IsPage(player.Shown))
@@ -459,6 +473,8 @@ public sealed class JellyfinQueueReturn(
         }
         if (!_opened.ContainsKey(row))
             return;
+        if (player.Active)
+            _left.Remove(row);
         _played.Add(row);
         if (duration > 0 && position >= duration - 1)
             _places.Remove(row);
@@ -492,6 +508,8 @@ public sealed class JellyfinQueueReturn(
     /// <summary>A copy of the queue whose title has not opened, in front or under a song.</summary>
     private ParkedLane? WhatWaits()
     {
+        if (resume.PutAway is null)
+            _waited = Front is not null || LooksUpPage ? player.Queue : player.ParkedQueue;
         var front = Front ?? (LooksUpPage ? new WaitingTitle(_page!, PlaceOf(_page!) ?? 0, "", IsPage: true) : null);
         if (front is not null)
             return player.Waiting(front).Copy(front.Position);
@@ -524,6 +542,9 @@ public sealed class JellyfinQueueReturn(
         resume.PutAway?.Queue?.RemoveMedia(path);
         Settle();
     }
+
+    /// <summary>The server does not give these songs any more.</summary>
+    public void Withdraw(IReadOnlySet<string> songs) => resume.PutAway?.Queue?.Withdraw(songs);
 
     /// <summary>The queue that a private session has put away is shown again, once nothing of the session is open. What the
     /// session added to it is gone.</summary>
@@ -570,6 +591,8 @@ public sealed class JellyfinQueueReturn(
     {
         WaitsAgain(away);
         _places[away.Source] = away.Position ?? 0;
+        if (away.Look is not null || away.ByHand is not null)
+            _left[away.Source] = new(away.Look, away.ByHand);
         (_choice, _wish) = (player.Choice, null);
         GiveBack(away, parked: false);
         player.PutBack(away, parked: false);
@@ -586,6 +609,12 @@ public sealed class JellyfinQueueReturn(
     {
         if (YouTubeLink.Classify(away.Source, out _) == YouTubeLinkKind.Video)
             (_page, _pageReason) = (away.Source, "");
+        // Its titles may have had their locations from the account in another copy of the queue, and need new ones here.
+        foreach (string row in (away.Queue?.Items ?? []).Where(_opened.ContainsValue))
+        {
+            _waiting.Add(row);
+            Name(row, WaitingName, titles.Find(row)?.SavedItem);
+        }
     }
 
     /// <summary>A new queue replaced the one in front, which is of <paramref name="lane"/> now. A song replaces no film: after a
@@ -598,13 +627,34 @@ public sealed class JellyfinQueueReturn(
     }
 
     /// <summary>The viewer chose what is in front once more, on Home, in History or in a list. After a private session its
-    /// queue is one like any other then when it holds nothing else, as on Linux. A longer one may hold more of the session: it
-    /// stays private, and the next start does not bring it back.</summary>
+    /// queue is one like any other then when it holds nothing else, as on Linux, or only the folder of the file, which opening
+    /// the file would list again. A longer one may hold more of the session: it stays private, and the next start does not
+    /// bring it back. When what is in front had waited with its queue before the session, that one stays put away, unless it is
+    /// the queue in front, also when the viewer has taken everything else out of it.</summary>
     /// <param name="lane">The one in front.</param>
     /// <returns>Whether the queue is one like any other.</returns>
     public bool ChosenAnew(MediaLane lane)
     {
-        if (resume.InPrivate || resume.Across || player.Queue is not { Count: 1 })
+        if (resume.InPrivate || resume.Across)
+            return false;
+        if (player.Active && resume.PutAway is { } before && before.Lane == lane && before.Source == player.Shown)
+        {
+            bool same = IsInFront(before), alone = player.Queue is { Count: 1 };
+            if (!same && !alone)
+                return false;
+            _pageOfSession = false;
+            if (same || ReferenceEquals(player.Queue, _waited))
+            {
+                resume.GiveBack(before, parked: false);
+                if (!IsPage(before.Source)) // else YouTube has not answered, and it may still fail
+                    resume.PagePlaying();
+            }
+            if (alone)
+                resume.QueueReturned(withheld: false);
+            return !resume.Guest;
+        }
+        // It is null while the folder is still being listed.
+        if (player.Queue is not { Count: 1 } && !(resume.Guest && player.Queue is null or { OfFolder: true }))
             return false;
         if (Unplayed(player.Shown) || resume.PutAway is { } away && away.Lane != lane)
             resume.QueueReturned(withheld: false); // what is on disk or put away stays
@@ -612,6 +662,12 @@ public sealed class JellyfinQueueReturn(
             resume.QueueOpened(privateSession: false);
         return true;
     }
+
+    /// <summary>The queue in front has the entries of this one, in the same order. A title may have a location by now.</summary>
+    private bool IsInFront(ParkedLane before) =>
+        (player.Queue?.Items ?? [player.Shown!]).Select(RowOf).SequenceEqual((before.Queue?.Items ?? [before.Source]).Select(RowOf));
+
+    private string RowOf(string entry) => _opened.GetValueOrDefault(entry, entry);
 
     /// <summary>The player closes. Nothing opens any more.</summary>
     /// <param name="remembered">The place in History of the parked entry, when it had still to go there.</param>
@@ -692,6 +748,9 @@ public sealed class JellyfinQueueReturn(
     /// <param name="all">Every location is about to be.</param>
     private void WaitAgain(bool all = false)
     {
+        // The same title may stand in the queue twice: then both have one row.
+        var ofPrivate = _opened.Where(opened => titles.History?.IsFromPrivate(opened.Key) == true)
+            .Select(opened => opened.Value).ToHashSet();
         foreach (var (stream, row) in _opened.ToArray())
         {
             if (!all && _account?.OpensAgain(stream) == true)
@@ -706,11 +765,15 @@ public sealed class JellyfinQueueReturn(
             player.Queue?.Rename(stream, row);
             player.ParkedQueue?.Rename(stream, row);
             resume.PutAway?.Queue?.Rename(stream, row);
-            titles.History?.Renamed(stream, row);
+            titles.History?.Renamed(stream, row, ofPrivate.Contains(row));
+            if (_left.Remove(stream, out FilmLeft? kept))
+                _left[row] = kept; // it did not load
             if (shown)
             {
                 double place = (player.Active ? player.Place : null) ?? known ?? 0;
                 _places[row] = place;
+                if (player.Active && player.Left is { } left)
+                    _left[row] = left;
                 resume.Restoring(row, place);
                 player.ShowWaiting(row);
             }
@@ -892,17 +955,21 @@ public sealed class JellyfinQueueReturn(
             pair => pair.First, pair => (pair.Second as PlaylistSource.Jellyfin)?.Item);
         var wish = WantedWish();
         string? shown = player.Shown, wished = null, renamed = null;
+        var ofPrivate = answer.Rows.Select(change => change.Row)
+            .Where(row => titles.History?.IsFromPrivate(row) == true).ToHashSet();
         foreach (var (row, stream) in answer.Rows)
         {
             if (!queue.Rename(row, stream))
                 continue;
-            titles.History?.Renamed(row, stream);
+            titles.History?.Renamed(row, stream, ofPrivate.Contains(row));
             _waiting.Remove(row);
             _refused.Remove(row);
             _opened[stream] = row;
             Name(stream, names.GetValueOrDefault(stream, "Jellyfin title"), itemOf.GetValueOrDefault(stream));
             if (_places.Remove(row, out double place))
                 _places[stream] = place;
+            if (_left.Remove(row, out FilmLeft? left))
+                _left[stream] = left;
             if (wish?.Row == row)
                 wished = stream;
             if (shown == row)
@@ -931,7 +998,10 @@ public sealed class JellyfinQueueReturn(
             start = 0;
         var playback = (titles.Find(stream) ?? new JellyfinPlayback(stream, WaitingName, 0) { FromPlaylist = true })
             with { Start = start };
-        bool loads = player.Load(playback, paused, keepPage);
+        _left.Remove(stream, out FilmLeft? left);
+        bool loads = player.Load(playback, paused, keepPage, left);
+        if (left is not null)
+            _left[stream] = left; // it may still fail
         titles.Remember(playback with { Start = 0 }); // the place counts once
         _places[stream] = start;
         if (!loads)

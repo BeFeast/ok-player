@@ -112,7 +112,7 @@ public sealed partial class PlayerView
     /// <summary>The private session was switched. A queue that was there in one is never saved.</summary>
     private void PlaylistsPrivateChanged()
     {
-        _privateQueues.PrivateChanged(_history.Private, _playlist, _lanes.Parked?.Queue);
+        _privateQueues.PrivateChanged(_history.Private, _playlist, _queueResume.Guest, _lanes.Parked);
         _playlistsWindow?.PrivateChanged();
     }
 

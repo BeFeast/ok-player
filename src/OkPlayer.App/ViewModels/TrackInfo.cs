@@ -11,6 +11,11 @@ public sealed class TrackInfo
     public string Label { get; init; } = string.Empty;
     public bool Selected { get; init; }
     public bool External { get; init; }
+    public string? File { get; init; } // of an external subtitle
+    public string? Language { get; init; }
+    public bool Default { get; init; } // the file says that it is the one to begin with
+
+    public OkPlayer.Core.MediaTrack Track => new(Id, Language, Default, External, File);
 }
 
 /// <summary>An audio output device from libmpv's audio-device-list. <see cref="Name"/> is the mpv

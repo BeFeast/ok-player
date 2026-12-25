@@ -47,7 +47,6 @@ public sealed partial class PlayerView : UserControl
     private bool _shuffle;
     private readonly OkPlayer.Core.ResumePlace _resume = new(); // where the file being opened is to start
     private bool _reachedEnd; // latched when the current file plays through to a natural EOF; resets on open
-    private int? _resumeSubId, _resumeAudioId; // remembered per-file track choice from history, applied right after open (a launch --sub/--audio still wins)
 
     /// <summary>The full resumable continue-watching pool (most-recent first).</summary>
     public ObservableCollection<RecentEntry> Recents { get; } = new();
@@ -230,6 +229,7 @@ public sealed partial class PlayerView : UserControl
         _history.Removed += OnEntriesRemoved;
         _history.Removed += OnHistoryRemoved;
         Vm.EndReached += OnEndReached; // auto-advance the folder playlist when a file plays out
+        Vm.Loaded += OnFileLoaded;
         Vm.LoadFailed += OnLoadFailed; // tear down the loading spinner if an open fails (e.g. a dead URL)
         Vm.MetadataChanged += () =>
         {
@@ -277,6 +277,7 @@ public sealed partial class PlayerView : UserControl
         Vm.PropertyChanged -= OnVmPropertyChanged;
         Vm.ToastRequested -= ShowToast;
         Vm.EndReached -= OnEndReached;
+        Vm.Loaded -= OnFileLoaded;
         Vm.LoadFailed -= OnLoadFailed;
         try { SaveProgress(); }
         catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
@@ -362,6 +363,7 @@ public sealed partial class PlayerView : UserControl
         if (has)
         {
             _loading = false;       // the file is ready — drop the loading spinner
+            _opens.LoadEnded();
             _loadWatchdog.Stop();   // and disarm the never-hang backstop
         }
         if (has)
@@ -464,7 +466,8 @@ public sealed partial class PlayerView : UserControl
     private void OnLoadFailed()
     {
         _jellyfin?.StopWatching(); // a film that breaks is not a film watched to the end
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
+        _opens.LoadEnded();
         _loading = false;      // async open/decode failure — tear down the spinner (the VM also toasts the error)
         _loadWatchdog.Stop();
         PageFailed("The video could not be played. Retry goes on where you stopped.");
@@ -478,7 +481,8 @@ public sealed partial class PlayerView : UserControl
         sender.Stop();
         if (!_loading || Vm.HasMedia)
             return; // already resolved between the tick firing and now
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
+        _opens.LoadEnded();
         _loading = false;
         PageFailed("The video did not start in time. Retry goes on where you stopped.");
         ApplyMediaPresence();
@@ -1473,15 +1477,17 @@ public sealed partial class PlayerView : UserControl
         _history.Closed();
         _reachedEnd = false;
         _resume.Clear();
-        _resumeSubId = _resumeAudioId = null;
+        _filmTracks.Opened();
+        _openedLook = null;
         _opens.NextGeneration(); // invalidate any in-flight chapter/thumbnail warm for the closed file
         _thumbReady = _thumbs.CloseAsync(); // the previews hold the file too: one in the Recycle Bin could not be freed
         CloseLyrics();
         ForgetLyrics();
+        _opens.LoadEnded();
         _loading = false;        // a close during a slow playlist/file open owns the loading state: drop the spinner…
         _loadWatchdog.Stop();    // …and disarm the watchdog so a superseded open can't later fire a false toast
         TellPosters();
-        _navigation.Closed();
+        _navigation.Closed(_opens.NextIsRead);
         _playlist = null;        // drop the folder-as-playlist…
         UpNext.Show(null);       // …and its projected rows
         MediaControlPlaylistChanged?.Invoke(this, EventArgs.Empty);
@@ -1695,8 +1701,9 @@ public sealed partial class PlayerView : UserControl
             return;
         if (resume)
             _resume.Remembered = record.Position;
-        (_resumeSubId, _resumeAudioId) = (record.SubtitleId, record.AudioId);
-        ApplyRememberedTracks();
+        _filmTracks.Remembered(new(record.AudioId, record.SubtitleId));
+        if (Vm.HasMedia) // else once it has loaded
+            Vm.SetTracks(_filmTracks.Choice);
         TryResume();
     }
 
@@ -2026,7 +2033,7 @@ public sealed partial class PlayerView : UserControl
         RevealChrome();
     }
 
-    private void OnSubtitleOffClick(object sender, RoutedEventArgs e) { Vm.SetSubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
+    private void OnSubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts); Vm.SetSubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
 
     /// <summary>Raised when the user asks to load an external subtitle file; the owning window shows the
     /// picker (it holds the HWND) and calls <see cref="AddSubtitle"/> back.</summary>
@@ -2048,7 +2055,15 @@ public sealed partial class PlayerView : UserControl
         AddSubtitleRequested?.Invoke(this, EventArgs.Empty);
     }
 
-    private readonly Queue<string> _subtitlePending = new(); // submitted sub-add filenames, in reply order
+    private readonly OkPlayer.Core.FilmTracks _filmTracks = new();
+    private IEnumerable<OkPlayer.Core.MediaTrack> Sounds => Vm.AudioTracks.Select(track => track.Track);
+    private IEnumerable<OkPlayer.Core.MediaTrack> Texts => Vm.SubtitleTracks.Select(track => track.Track);
+    private OkPlayer.Core.FilmLook? _lookAgain; // while the same film is opened once more
+    private OkPlayer.Core.FilmLook? _openedLook; // what the film in front had before, until it is all there again
+
+    /// <summary>What the viewer has changed for the film in front, for when it is loaded once more. Call it before something else
+    /// is opened.</summary>
+    private OkPlayer.Core.FilmLook? LookNow() => Vm.HasMedia && !_filmTracks.Returns ? Vm.Look(_filmTracks.Files, App.Settings.Current) : _openedLook;
 
     /// <summary>Load an external subtitle file into the running engine and select it. mpv's sub-add with
     /// "select" flips <c>sid</c>, which re-reads the track list, so the new track appears in the switcher.
@@ -2058,35 +2073,72 @@ public sealed partial class PlayerView : UserControl
     {
         if (string.IsNullOrEmpty(path))
             return;
+        _filmTracks.AddsSubtitle();
         if (Video.AddSubtitle(path))
-            _subtitlePending.Enqueue(System.IO.Path.GetFileName(path));
+            _filmTracks.Asked(path);
         else
             ShowToast("Couldn't add subtitles");
         RevealChrome();
+    }
+
+    /// <summary>A file has loaded: play the tracks it had, a launch named, or the viewer chose in the entry before. The same
+    /// film once more gets the subtitle files of the viewer back too.</summary>
+    private void OnFileLoaded()
+    {
+        Vm.SetTracks(_filmTracks.Loaded(Sounds, Texts));
+        if (_openedLook is { } look)
+            Vm.RestoreLoaded(look);
+        if (_filmTracks.Returns)
+            AddSubtitlesAgain();
+    }
+
+    /// <summary>Add the next of them, and after the last one choose what was chosen.</summary>
+    private void AddSubtitlesAgain()
+    {
+        while (_filmTracks.NextAgain() is { } path)
+            if (Video.AddSubtitle(path, select: false))
+            {
+                _filmTracks.Asked(path, again: true);
+                return;
+            }
+        Vm.ListTracksAgain(subtitles => Vm.SetTracks(_filmTracks.Returned(subtitles)));
     }
 
     /// <summary>mpv finished a sub-add: <paramref name="ok"/> is whether it loaded. Dequeue regardless so the
     /// one-submit-one-reply pairing stays in sync; toast the real outcome.</summary>
     private void OnSubtitleAdded(bool ok)
     {
-        string name = _subtitlePending.Count > 0 ? _subtitlePending.Dequeue() : "subtitles";
+        var file = _filmTracks.Answered(ok);
+        if (file?.Again == true)
+        {
+            if (Vm.HasMedia) // else it was of the film before
+                AddSubtitlesAgain();
+            return;
+        }
+        string name = file is { } added ? System.IO.Path.GetFileName(added.Path) : "subtitles";
         ShowToast(ok ? $"Subtitles added: {name}" : "Couldn't add subtitles");
     }
 
     private void OnSubtitleTrackClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: TrackInfo track })
+        {
+            _filmTracks.ChoseSubtitle(track.Id, Texts);
             Vm.SelectSubtitle(track);
+        }
         SubtitleFlyout.Hide();   // picking a track dismisses the switcher (the Delay/Size steppers don't)
         RevealChrome();
     }
 
-    private void OnSecondarySubtitleOffClick(object sender, RoutedEventArgs e) { Vm.SetSecondarySubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
+    private void OnSecondarySubtitleOffClick(object sender, RoutedEventArgs e) { _filmTracks.ChoseSubtitle(-1, Texts, second: true); Vm.SetSecondarySubtitleOff(); SubtitleFlyout.Hide(); RevealChrome(); }
 
     private void OnSecondarySubtitleTrackClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { DataContext: TrackInfo track })
+        {
+            _filmTracks.ChoseSubtitle(track.Id, Texts, second: true);
             Vm.SelectSecondarySubtitle(track);
+        }
         SubtitleFlyout.Hide();
         RevealChrome();
     }
@@ -2108,8 +2160,12 @@ public sealed partial class PlayerView : UserControl
 
     private void OnAudioTrackClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { DataContext: TrackInfo track } && !LeavesTrackToKaraoke())
-            Vm.SelectAudio(track);
+        if (sender is FrameworkElement { DataContext: TrackInfo track })
+        {
+            _filmTracks.ChoseAudio(track.Id, Sounds);
+            if (!LeavesTrackToKaraoke())
+                Vm.SelectAudio(track);
+        }
         AudioFlyout.Hide();
         RevealChrome();
     }
@@ -2674,46 +2730,6 @@ public sealed partial class PlayerView : UserControl
             (_pendingInitialPath, _pendingInitialResume, _pendingInitialTracks) = (path, resumeSeconds, (subTrack, audioTrack));
     }
 
-    /// <summary>Apply a launch-time subtitle/audio track preselection (PRD §13.1). mpv honours sid/aid as the
-    /// file loads, so this is set once by the open itself: while a playlist is still being read, another film may play.
-    /// -1 means "none"/off.</summary>
-    private void ApplyLaunchTracks((int? Subtitle, int? Audio) tracks)
-    {
-        var (subTrack, audioTrack) = tracks;
-        // -1 = explicit off; >= 1 = a real (1-based) mpv track. 0 would mean "auto" to mpv, so ignore it —
-        // LaunchArgs already rejects 0, this just keeps the apply site self-defending.
-        if (subTrack is int s)
-        {
-            if (s < 0) Vm.SetSubtitleOff();
-            else if (s >= 1) Vm.SelectSubtitleId(s);
-        }
-        if (audioTrack is int a)
-        {
-            if (a < 0) Vm.SetAudioOff();
-            else if (a >= 1) Vm.SelectAudioId(a);
-        }
-    }
-
-    /// <summary>Restore the subtitle/audio track the user last chose for this file (captured into
-    /// <see cref="_resumeSubId"/>/<see cref="_resumeAudioId"/> from history in <see cref="OpenMedia"/>). Same
-    /// shape and lifecycle as <see cref="ApplyLaunchTracks"/> — set once by the open, since mpv applies
-    /// sid/aid as the file loads. Same value convention: -1 = off/none, &gt;= 1 = a real mpv track, null =
-    /// nothing remembered -> leave mpv's default. A launch preselect runs after this and overrides it.</summary>
-    private void ApplyRememberedTracks()
-    {
-        if (_resumeSubId is int s)
-        {
-            if (s < 0) Vm.SetSubtitleOff();
-            else if (s >= 1) Vm.SelectSubtitleId(s);
-        }
-        if (_resumeAudioId is int a)
-        {
-            if (a < 0) Vm.SetAudioOff();
-            else if (a >= 1) Vm.SelectAudioId(a);
-        }
-        _resumeSubId = _resumeAudioId = null; // apply once per open
-    }
-
     /// <summary>Load a local path or URL into the engine. Never throws to the caller — a failed open
     /// surfaces a toast (a genuine decode/format failure later arrives as an EndFile(Error) toast).</summary>
     /// <param name="lane">Where it was chosen, when that decides which queue waits; see <see cref="MediaLanes.Open"/>.</param>
@@ -2737,7 +2753,7 @@ public sealed partial class PlayerView : UserControl
         if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
             && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart, _queueStep))
             return;
-        if (!_keepPage)
+        if (!_opens.KeepsPage)
             Choose();
         RememberYouTubeAddress(youTube, pathOrUrl);
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
@@ -2754,18 +2770,30 @@ public sealed partial class PlayerView : UserControl
         try
         {
             SaveProgress();        // persist the outgoing file's position before we replace it
+            // The tracks a launch names, then those of the previous viewing. Nothing recorded: what the viewer has chosen by
+            // hand in the queue so far. Else the engine chooses.
+            var before = _history.Get(pathOrUrl);
+            bool inQueue = _queueStep
+                || (OkPlayer.Core.Jellyfin.JellyfinPlayback.IsStream(pathOrUrl) && _playlist?.Contains(pathOrUrl) == true);
+            OkPlayer.Core.FilmOpen film = _filmTracks.Next(
+                new OkPlayer.Core.TrackChoice(tracks.Audio, tracks.Subtitle).Or(new(before?.AudioId, before?.SubtitleId)),
+                recorded: before is { AudioId: not null } or { SubtitleId: not null }, inQueue, _lookAgain ?? _returning?.Look, _returning,
+                same: OkPlayer.Core.HomeLead.IsSameMedia(pathOrUrl, _currentPath));
+            OkPlayer.Core.FilmLook? look = film.Look;
             App.Karaoke.Leave();   // before the engine is told
             _opens.Begin();        // from here on, events of the outgoing file that still wait are stale
             if (youTube is null)
-                Video.Open(pathOrUrl); // may throw on engine-init failure — do this before mutating UI state
+                Video.Open(pathOrUrl, film.First.LoadOptions); // may throw on engine-init failure — do this before mutating UI state
             else
                 StopForYouTubeOpen();  // same contract; playback starts once the stream is resolved
             _queueReturn.Leave(parks: _returning is not null || (lane is { } chosen && chosen != _lanes.Active));
             EnterLane(pathOrUrl, lane); // likewise
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
+            _filmTracks.Opens(film);
+            _openedLook = look;
             _opens.Accept(engineIsWaiting: youTube is not null);
-            if (_keepPage)
+            if (_opens.KeepsPage)
                 _jellyfinQueue.MovesOn(_lanes.Parked?.Source);
             else
                 _jellyfinQueue.Cancel();
@@ -2776,16 +2804,16 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             bool fromPrivate = _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, front: _currentPath,
-                returning: _returning is not null, _returning?.Private ?? _history.IsFromPrivate(pathOrUrl));
+                returning: _returning is not null, _returning?.ReturnsPrivate ?? _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;
             // After the outgoing file, maybe this very one, was saved.
             _history.Opened(pathOrUrl, byViewer: !_opens.MovesOn, again: _returning is not null,
-                fromPrivate: fromPrivate);
+                fromPrivate: fromPrivate, reached: _returning?.Arrives == true);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
             _loading = true;
-            _navigation.Opening(_keepPage);
+            _navigation.Opening(_opens.KeepsPage);
             LoadingName.Text = DisplayNameFor(pathOrUrl);
             _loadWatchdog.Stop();
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
@@ -2802,19 +2830,13 @@ public sealed partial class PlayerView : UserControl
             var record = _history.Get(pathOrUrl);
             _resume.Remembered = !fromStart && App.Settings.Current.ResumePlayback ? record?.Position : null;
             _openedBeforeHistory = _history.Unread && !fromStart && _resume.Exact is null;
-            // Remember the per-file subtitle/audio track choice from a previous viewing. Independent of the
-            // resume position (and of ResumePlayback / "Play from start"): null = none recorded -> leave mpv's
-            // default. Applied right after open, mirroring the launch preselect; a launch --sub/--audio override
-            // (ApplyLaunchTracks) still wins by running last.
-            _resumeSubId = record?.SubtitleId;
-            _resumeAudioId = record?.AudioId;
             Vm.SetSpeed(App.Settings.Current.DefaultSpeed); // every file starts at the default speed, incl. 1x
                                                             // (so a manual speed change doesn't carry over)
             ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges.All); // default sub size/position (Settings -> Subtitles)
             ApplyAudioDefaults();    // loudness normalization (Settings -> Audio)
             ForgetKaraokeTrack();
-            ApplyRememberedTracks(); // reselect the remembered sub/audio track (mpv honours sid/aid as the file loads)
-            ApplyLaunchTracks(tracks);
+            if (look is not null)
+                Vm.Restore(look);
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
             LoadUserChapters();    // feed the file's user-added chapters in (merge with the file's own)
             RevealChrome();        // show the controls when a file opens (drag-drop / picker)
@@ -2934,7 +2956,7 @@ public sealed partial class PlayerView : UserControl
         });
         if (gen != _openGeneration || siblings is null || _playlist is not null)
             return; // superseded by a newer open, unreadable, or another path already set the playlist
-        _playlist = new OkPlayer.Core.Playlist(siblings, key) { Repeat = _repeat, Shuffle = _shuffle };
+        _playlist = new OkPlayer.Core.Playlist(siblings, key) { Repeat = _repeat, Shuffle = _shuffle, OfFolder = true };
         _privateQueues.Listed(_playlist);
         RebuildUpNext();
     }
@@ -2958,6 +2980,7 @@ public sealed partial class PlayerView : UserControl
         RefreshUpNextSearch(count);
         UpNextList.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
         UpNextEmpty.Visibility = hasFolder ? Visibility.Collapsed : Visibility.Visible;
+        WaitingUpNextButton.Visibility = VisIf(hasFolder); // on the bar of a queue that waits, which stays as it is
         QueueFilesButton.IsEnabled = _currentPath is not null;
         ClearQueueItem.IsEnabled = count > 1 && cur >= 0;
         RefreshModeButtons();
@@ -3057,13 +3080,13 @@ public sealed partial class PlayerView : UserControl
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
-        bool movesOn = _opens.BeginList(_loading);
+        // OpenMedia has just counted the choice; whatever is chosen meanwhile wins over it.
+        OkPlayer.Core.ListOpen list = _opens.BeginList(_loading);
         _loading = true;
         LoadingName.Text = DisplayNameFor(m3uPath);
         _loadWatchdog.Stop();
         _loadWatchdog.Start();
         ApplyMediaPresence();
-        int chosen = _opens.Choice; // OpenMedia has just counted this one; whatever is chosen meanwhile wins over it
         int switches = _queueResume.ReadsList(_queueStep);
 
         System.Collections.Generic.List<string> valid;
@@ -3085,22 +3108,22 @@ public sealed partial class PlayerView : UserControl
         }
         catch
         {
-            if (!_viewUnloaded && chosen == _opens.Choice) FailPlaylistOpen("Couldn't open this playlist");
+            if (!_viewUnloaded && _opens.IsWanted(list)) FailPlaylistOpen(list, "Couldn't open this playlist");
             return;
         }
 
-        if (_viewUnloaded || chosen != _opens.Choice)
-            return; // something else was chosen while we were validating, and Choose has given the spinner back
+        if (_viewUnloaded || !_opens.IsWanted(list))
+            return; // something else was chosen or opened while we were validating, and the spinner is not ours any more
 
         if (valid.Count == 0)
         {
-            FailPlaylistOpen("Empty playlist");
+            FailPlaylistOpen(list, "Empty playlist");
             return;
         }
 
         // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
         _queueReturn.OpensAcross(switches);
-        _opens.Open(movesOn, () => OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks));
+        _opens.OpenFrom(list, () => OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks));
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
@@ -3112,18 +3135,21 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>Tear down the loading spinner and surface a toast when a playlist open can't proceed.</summary>
-    private void FailPlaylistOpen(string message)
+    private void FailPlaylistOpen(OkPlayer.Core.ListOpen list, string message)
     {
-        EndPlaylistFile();
+        EndPlaylistFile(list);
+        if (!MediaActive)
+            _navigation.Closed(_opens.NextIsRead); // what was open went while it was read
         _queueReturn.Settle();
         ShowToast(message);
     }
 
     /// <summary>The .m3u that is being read gives the loading spinner back, unless something was opened since. A file that
     /// was loading before it goes on, and so does its spinner.</summary>
-    private void EndPlaylistFile()
+    /// <param name="list">Null for every one that is being read.</param>
+    private void EndPlaylistFile(OkPlayer.Core.ListOpen? list = null)
     {
-        if (_opens.EndList() is not { } fileLoads)
+        if (_opens.EndList(list) is not { } fileLoads)
             return;
         if (fileLoads && _currentPath is { } path)
         {
@@ -3178,7 +3204,7 @@ public sealed partial class PlayerView : UserControl
     private void OnUpNextRowClick(object sender, RoutedEventArgs e)
     {
         if (TryQueueIndex(sender, out int index) && _playlist?.Items.ElementAtOrDefault(index) is string path &&
-            (_queueReturn.Front?.Row == path || !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath)))
+            (_queueReturn.Front?.Row == path || QueueWaits || !OkPlayer.Core.HomeLead.IsSameMedia(path, _currentPath)))
         {
             PlayFromPlaylist(path, keepPage: false);
         }
@@ -3376,6 +3402,8 @@ public sealed partial class PlayerView : UserControl
         }
         if (atRealEof)
             MoveOn();
+        else
+            OnStoppedShort();
     }
 
     /// <summary>What is loaded has ended: play what follows it in the queue.</summary>
