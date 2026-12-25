@@ -2751,7 +2751,7 @@ fn what_waits_for_play_is_stored_when_it_plays_and_not_before() {
     for way in ["it stays", "set aside", "played early"] {
         for private_before in [false, true] {
             let mut history = SessionHistory::with_store(HistoryStore::in_memory());
-            let mut queue = Coalescer::default();
+            let mut queue = Coalescer::new();
             let now = Instant::now();
             let entry = |history: &SessionHistory| {
                 history

@@ -396,7 +396,7 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
                 );
                 assert_eq!(queue.in_history(&item), before, "{what}: it was only away");
             }
-            let faster = okp_core::history::PlaybackPreferences {
+            let faster = okp_core::history::Preferences {
                 speed: Some(1.5),
                 ..Default::default()
             };
