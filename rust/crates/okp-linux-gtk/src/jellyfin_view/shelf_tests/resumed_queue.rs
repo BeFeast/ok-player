@@ -1914,7 +1914,7 @@ fn an_album_chosen_in_a_private_session_is_not_named_to_the_phone_after_it() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn the_next_film_of_a_private_queue_keeps_no_place_after_the_session() {
     on_gtk_thread(|| {
-        for private in [true, false] {
+        for (private, ends_later) in [(true, false), (true, true), (false, false)] {
             let server = two_films_and_an_album();
             let folder = tempfile::tempdir().unwrap();
             let player = Player::plain_start(folder.path());
@@ -1940,11 +1940,45 @@ fn the_next_film_of_a_private_queue_keeps_no_place_after_the_session() {
             }
             if private {
                 player.set_private(true);
+            }
+            if !ends_later {
                 player.set_private(false);
             }
             assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
+            if ends_later {
+                player.set_private(false);
+            }
             assert_eq!(player.stream(), next);
             assert_eq!(okp_core::jellyfin::keeps_place(&next), !private);
         }
+    });
+}
+
+/// The film is asked for and given in the private session, which ends while it still loads.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_private_film_that_still_loads_when_the_session_ends_keeps_no_place() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.set_private(true);
+        // No poll has seen it play.
+        let film = player.open(FILM);
+        player.set_private(false);
+        assert!(!okp_core::jellyfin::keeps_place(&film));
+        player.is_on_screen(&film);
+        player.poll_at(30.0);
+        player.poll_at(40.0);
+        assert_eq!(player.library.viewing.followed(), None);
+        player.open_local("other.mkv");
+        player.poll();
+        player.continues(&[]);
+
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.poll_at(50.0);
+        assert_eq!(player.library.viewing.followed(), Some(film));
     });
 }

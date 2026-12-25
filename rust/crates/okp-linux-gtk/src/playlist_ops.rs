@@ -766,12 +766,19 @@ pub(crate) fn chosen_in_private(state: &mut PlayerState) {
     state.remote.keep_unnamed(state.source_generation);
 }
 
-/// The library keeps places of its own, and to it this film has just begun. One in a queue of a
-/// private session that is over has none.
+/// Whether what plays is kept from the desktop, which shows it on the lock screen too: the private
+/// session is on, or its queue plays on after it.
+pub(crate) fn names_nothing(state: &PlayerState) -> bool {
+    state.private_session
+        || state.playlist.is_private()
+        || state.remote.is_unnamed(state.source_generation)
+}
+
+/// The library keeps places of its own, and to it this film has just begun. One in the queue of a
+/// private session has none, also when the session ends before it is on screen.
 pub(crate) fn keep_private_place(state: &Rc<RefCell<PlayerState>>) {
     let state = state.borrow();
     if state.playlist.is_private()
-        && !state.private_session
         && let Some(url) = &state.current_url
     {
         okp_core::jellyfin::film_in_private(url, 0.0, true);

@@ -439,7 +439,7 @@ pub(crate) fn mpris_snapshot_from_state(
         .map(secs_to_mpris_us);
     let (tracklist, current_track_id) = mpris_tracklist_from_state(state, duration_us);
     let track_id = current_track_id.clone().unwrap_or_else(mpris_track_id);
-    let details = (has_media && !state.private_session).then_some(&state.now_playing.details);
+    let details = (has_media && !names_nothing(state)).then_some(&state.now_playing.details);
 
     MprisSnapshot {
         has_media,
@@ -513,7 +513,7 @@ pub(crate) fn mpris_tracklist_from_state(
 
 pub(crate) fn mpris_tracklist_items_from_state(state: &PlayerState) -> Vec<PlaylistItem> {
     // The queue names what plays, so a private session keeps it to itself.
-    if state.private_session {
+    if names_nothing(state) {
         return Vec::new();
     }
 
@@ -626,7 +626,7 @@ pub(crate) fn mpris_title_uri_and_art(
     state: &PlayerState,
 ) -> (String, Option<String>, Option<String>) {
     // The desktop shows this on the lock screen too: a private session is not named there.
-    if state.private_session {
+    if names_nothing(state) {
         return ("OK Player".to_owned(), None, mpris_app_icon_art_url());
     }
 
