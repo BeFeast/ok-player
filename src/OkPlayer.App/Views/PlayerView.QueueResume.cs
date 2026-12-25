@@ -134,7 +134,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         if (stopped)
         {
             WaitingHeading.Text = "The queue has stopped";
-            (WaitingReason.Text, WaitingButtonText.Text) = (WaitingName(_currentPath!), "Play");
+            (WaitingReason.Text, WaitingButtonText.Text) = (ParkedLane.DisplayTitle(WaitingName(_currentPath!)), "Play");
             WaitingTime.Text = string.Empty;
             WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
             return true;

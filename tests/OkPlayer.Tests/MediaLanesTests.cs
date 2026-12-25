@@ -132,9 +132,9 @@ public sealed class MediaLanesTests
         Assert.Same(before, lanes.Parked);
         Assert.Equal([Song, "b", Other, Last], queue.Items);
 
-        Assert.True(lanes.Withdraw(new HashSet<string> { Song, "b" }, path => "of " + path, path => path == Last));
+        Assert.True(lanes.Withdraw(new HashSet<string> { Song, "b" }, path => path == Other ? "Low Tide.flac" : path, path => path == Last));
         ParkedLane waits = lanes.Parked!;
-        Assert.Equal((Other, MediaLane.Music, "of own"), (waits.Source, waits.Lane, waits.Title));
+        Assert.Equal((Other, MediaLane.Music, "Low Tide"), (waits.Source, waits.Lane, waits.Title));
         Assert.Same(queue, waits.Queue);
         Assert.Equal([Other, Last], queue.Items);
         Assert.Null(waits.Position); // that was of the song

@@ -210,6 +210,16 @@ public sealed class FilmLookTests
     }
 
     [Fact]
+    public void The_subtitle_file_beside_each_episode_is_the_same_track()
+    {
+        MediaTrack[] Beside(int episode) => [new(1, "eng"), new(2, External: true, File: $"/films/{episode}.srt")];
+        _tracks.Loaded(Sounds, Beside(1));
+        _tracks.ChoseSubtitle(2, Beside(1));
+        Assert.Equal(new TrackChoice(null, 2), Next().First);
+        Assert.Equal(new TrackChoice(null, 2), _tracks.Loaded(Sounds, Beside(2)));
+    }
+
+    [Fact]
     public void Subtitles_that_are_off_stay_off_in_the_queue()
     {
         Choose();
