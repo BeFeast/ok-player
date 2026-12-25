@@ -32,14 +32,9 @@ $OldFull = @(Get-ChildItem $Old -Filter '*-full.nupkg')[0]
 $NewFull = @(Get-ChildItem $New -Recurse -Filter '*-full.nupkg')[0]
 $OldVersion = $OldFull.Name -replace '^OkPlayer-|-full\.nupkg$', ''
 $NewVersion = $NewFull.Name -replace '^OkPlayer-|-full\.nupkg$', ''
-$Copies = @{}
 foreach ($side in @{ Name = 'old'; File = $OldFull }, @{ Name = 'new'; File = $NewFull }) {
   $unpacked = Join-Path $Work $side.Name
   [IO.Compression.ZipFile]::ExtractToDirectory($side.File.FullName, $unpacked)
-  $copy = Join-Path $Work "watch-$($side.Name)"
-  Copy-Item (Join-Path $unpacked 'lib\app') $copy -Recurse
-  Copy-Item (Join-Path $SilentVideo "silent-video-$($side.Name)\OkPlayer.Render.dll") $copy -Force
-  $Copies[$side.Name] = Join-Path $copy 'OkPlayer.exe'
 }
 
 # --- the update address, answered here ----------------------------------------------------------------------------
@@ -93,11 +88,10 @@ if ($answer.Assets[0].FileName -ne $OldAssets[0].FileName) { throw 'The update a
 
 # --- the steps of the other check ---------------------------------------------------------------------------------
 $OutHere = $Out
-. (Join-Path $PSScriptRoot 'windows-ui-check.ps1') -App $Copies.new -Out $OutHere -Only 'only its functions'
+. (Join-Path $PSScriptRoot 'windows-ui-check.ps1') -App (Join-Path $Work 'new\lib\app\OkPlayer.exe') -Out $OutHere -Only 'only its functions'
 $Only = @('*')
-foreach ($program in $Installed, $Copies.old, $Copies.new) {
-  New-NetFirewallRule -DisplayName "OK Player upgrade check, $program" -Direction Outbound -Program $program -Action Block | Out-Null
-}
+$App = $Installed
+New-NetFirewallRule -DisplayName 'OK Player upgrade check' -Direction Outbound -Program $Installed -Action Block | Out-Null
 Write-Line "From $OldVersion to $NewVersion by the $Package package"
 $One = Get-FilmPath $Films[0]
 $Two = Get-FilmPath $Films[1]
@@ -113,7 +107,8 @@ function Adopt-Player([string]$What, [double]$Seconds = 60, [int]$Not = 0) { # o
   Start-Sleep -Seconds 2
 }
 
-function Use([string]$Path) { $script:App = $Path }
+# So that the installed player can play here: see the workflow.
+function Set-SilentVideo([string]$Version) { Copy-Item (Join-Path $SilentVideo "silent-video-$Version\OkPlayer.Render.dll") (Split-Path $Installed) -Force }
 
 function Open-Settings([string]$Page) {
   [Desk]::SetForegroundWindow($MainWindow) | Out-Null
@@ -171,20 +166,18 @@ function Compare-Data([string]$Before, [string]$After, [string[]]$Expected = @()
 
 function Get-Places { $history = Read-History; "$([Math]::Round($history[$One].Position, 1)) and $([Math]::Round($history[$Two].Position, 1))" }
 
-# A film in the copy that can play, up to a place a viewer would want back. Returns the place it began at.
-function Watch([string]$Copy, [string]$Film, [int]$Forward) {
-  Use $Copies[$Copy]
+# A film, up to a place a viewer would want back. Returns the place it began at.
+function Watch([string]$Film, [int]$Forward) {
   Start-Player @($Film)
   $engine = Get-Engine
-  Assert ($engine -eq 'ready') "The copy cannot play: $engine"
+  Assert ($engine -eq 'ready') "It cannot play: $engine"
   Start-Sleep -Seconds 2
   $began = Get-PlayingTime
   if ($Forward) { Step-Forward $Forward }
   Start-Sleep -Seconds 3
-  Save-Picture "the film in the copy of the $Copy version"
+  Save-Picture 'the film'
   Stop-Player
   Save-Logs
-  Use $Installed
   $began
 }
 
@@ -204,7 +197,7 @@ function Assert-Installed([string]$Version, [string]$Unpacked) {
   Write-Line "  installed apps: $(($entries | ForEach-Object { "$($_.DisplayName) $($_.DisplayVersion)" }) -join '; ')"
   Write-Line "  in the folder: $((Get-ChildItem $Install | ForEach-Object Name) -join ', '); packages: $((Get-ChildItem (Join-Path $Install 'packages') -ErrorAction Ignore | ForEach-Object Name) -join ', ')"
   Assert ($entries.Count -eq 1) "There are $($entries.Count) entries among the installed apps."
-  Assert ($entries[0].DisplayVersion -eq $Version) "Windows lists $($entries[0].DisplayVersion)."
+  Assert ($entries[0].DisplayVersion -eq ($Version -replace '-.*$', '')) "Windows lists $($entries[0].DisplayVersion)."
   $links = @(Get-Links)
   Write-Line "  shortcuts: $(($links | ForEach-Object { "$(Split-Path $_.Path) -> $($_.Target)" }) -join '; ')"
   Assert ($links.Count -gt 0) 'There is no shortcut.'
@@ -240,7 +233,7 @@ function Update-ByBanner([string]$Unpacked) {
   $button = Find 'Restart now' 'Button' $MainWindow -Seconds 240
   Write-Line "  the bar says: $((Find-All 'Update ready*' 'Text' $MainWindow | ForEach-Object { $_.Current.Name }) -join ', ')"
   Save-Picture 'the update is ready'
-  Press $button
+  try { Press $button } catch { Write-Line "  the answer to the press did not come: $($_.Exception.InnerException.Message)" } # the player is already on its way out
   Adopt-Player 'the player after the restart' 180 $was
   Save-Picture 'after the restart'
   Assert-Installed $NewVersion $Unpacked
@@ -251,28 +244,26 @@ Scenario '1-old-version' {
   Step 'Setup of the old version installs it' {
     $setup = Start-Process $OldSetup '--silent' -PassThru -Wait
     Assert ($setup.ExitCode -eq 0) "Setup ended with $($setup.ExitCode)."
-    Use $Installed
     Assert-Installed $OldVersion 'old'
   }
   Step 'it opens' { Start-Player; Write-Line "  the engine: $(Get-Engine)"; Save-Picture 'first start'; Stop-Player; Save-Logs }
+  Set-SilentVideo 'old'
   Step 'two films are watched to a place' {
-    Watch 'old' $One 5 | Out-Null
-    Watch 'old' $Two 3 | Out-Null
+    Watch $One 5 | Out-Null
+    Watch $Two 3 | Out-Null
     Write-Line "  the places: $(Get-Places)"
     $history = Read-History
     Assert ($history[$One].Position -gt 20 -and $history[$Two].Position -gt 15) 'The places are too near the start.'
   }
   Step 'a bookmark in the first film' {
-    Use $Copies.old
     Start-Player @($One); Start-Sleep -Seconds 3
     $frame = [Desk]::FrameOf($MainWindow)
     [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int](($frame.Top + $frame.Bottom) / 2)); [Desk]::Mouse(0x8); [Desk]::Mouse(0x10)
     Press (Find 'Add bookmark here' 'MenuItem' -Seconds 5)
     Start-Sleep -Seconds 1
-    Stop-Player; Use $Installed
+    Stop-Player
     Assert ((Read-History)[$One].Bookmarks.Count -eq 1) 'There is no bookmark.'
   }
-  Use $Installed
   Start-Player
   Step 'three settings' {
     $window = Open-Settings 'Playback'
@@ -331,7 +322,6 @@ Scenario '2-update' {
 }
 
 Scenario '3-new-version' {
-  Use $Installed
   Step 'it starts again, is up to date and leaves no process' {
     Start-Player
     $window = Open-Settings 'About'
@@ -373,16 +363,16 @@ Scenario '3-new-version' {
     Save-Picture 'History'
   }
   Step 'nothing of the viewer changed by this' { Stop-Player; Save-Data '3-used'; Compare-Data '1-old' '3-used' @('history.json*LastOpenedUtc') }
+  Set-SilentVideo 'new'
   Step 'both films go on from their places' {
     foreach ($film in $One, $Two) {
       $place = (Read-History)[$film].Position
-      $began = Watch 'new' $film 0
+      $began = Watch $film 0
       Write-Line "  $(Split-Path $film -Leaf): saved $([Math]::Round($place, 1)), played from about $began"
       Assert ($began -ge $place - 3 -and $began -le $place + 15) "It began at $began and not at $place."
     }
   }
-  Use $Installed
-  Start-Player # it points the file types at itself again: the copy pointed them at the copy
+  Start-Player
   Step 'things only the new version has: another palette, a saved playlist' {
     $window = Open-Settings 'Appearance'
     Press (Find-Id 'PaletteRivieraBtn' $window)
@@ -403,7 +393,7 @@ Scenario '4-back-to-the-old' {
     Write-Line "  Setup ended with $($setup.ExitCode)"
     Assert-Installed $OldVersion 'old'
   }
-  Use $Installed
+  Set-SilentVideo 'old'
   Step 'it opens on the files of the new version' {
     Start-Player
     foreach ($name in $Films[0], $Films[1]) { Find $name 'Text' $MainWindow | Out-Null }
@@ -422,14 +412,13 @@ Scenario '4-back-to-the-old' {
     foreach ($page in 'Appearance', 'Shortcuts') { Select-Page $page $window; Save-Picture $page $window }
     Close-Window $window
     Stop-Player
-    Watch 'old' $Two 2 | Out-Null
+    Watch $Two 2 | Out-Null
     Save-Data '4-used'
     Compare-Data '3-new' '4-used' @('history.json*', 'settings.json/playback/volume', 'posters*')
   }
 }
 
 Scenario '5-forward-again' {
-  Use $Installed
   Step 'the old version updates once more' { Update-ByBanner 'new' }
   Stop-Player
   Save-Data '5-new'

@@ -30,8 +30,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # A hosted runner cannot draw video, and without it the player plays nothing. Copies of both versions get a library
-  # that plays without a picture. They only watch the films: the installed player stays as it was published.
+  # A hosted runner cannot draw video, and without it the player plays nothing, and the published one crashes within
+  # seconds. So the installed player gets this one library, which plays without a picture. The update itself does not
+  # read the installed files, and every file is compared with the package after it.
   silent-video:
     name: The library that plays without a picture (${{ matrix.version }})
     runs-on: windows-latest
@@ -55,6 +56,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
+      # With the version of the packages: a library asks for the others by theirs.
       - name: Build it
         shell: pwsh
         run: |
@@ -69,7 +71,7 @@ jobs:
             $text = $text.Replace($change[0], $change[1])
           }
           Set-Content $file $text
-          dotnet build src/OkPlayer.Render/OkPlayer.Render.csproj -c Release -o out
+          dotnet build src/OkPlayer.Render/OkPlayer.Render.csproj -c Release -o out -p:Version=0.11.0
           if ($LASTEXITCODE -ne 0) { throw "The build failed ($LASTEXITCODE)." }
       - uses: actions/upload-artifact@v4
         with:
