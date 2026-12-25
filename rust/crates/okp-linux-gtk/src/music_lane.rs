@@ -243,15 +243,12 @@ pub(crate) fn parked_library_film(state: &PlayerState) -> Option<String> {
     }
 }
 
-/// A film of the library whose name is not told.
-const UNNAMED: &str = "Jellyfin title";
-
 /// The return pill does not name the film until it is back.
 pub(crate) fn unname_parked_film(state: &mut PlayerState) {
     if parked_library_film(state).is_some()
         && let Some(parked) = state.lanes.parked_mut()
     {
-        parked.title = UNNAMED.to_owned();
+        parked.title = "Jellyfin title".to_owned();
     }
 }
 
@@ -298,11 +295,6 @@ pub(crate) fn return_parked_film(
         }
         for (url, title) in titles {
             parked.queue.set_url_title(url, title);
-        }
-        if parked.title == UNNAMED
-            && let Some(title) = okp_core::jellyfin::direct_play_title(fresh)
-        {
-            parked.title = title;
         }
     }
     swap_loaded(state)

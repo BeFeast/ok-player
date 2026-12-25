@@ -735,6 +735,22 @@ fn the_picker_does_not_name_a_hidden_library() {
         );
         player.settle();
         assert_eq!(named(), "Overview");
+
+        // An account that has nothing else.
+        let server = two_films_and_an_album();
+        two_libraries(&server);
+        server.host.more_views.lock().unwrap().remove(0);
+        let folder = tempfile::tempdir().unwrap();
+        let player = shown_all(&server, folder.path());
+        player.library.open_root("00000000000000000000000000000906");
+        player.settle();
+        let named = || player.library.toolbar.picker_label.text();
+        assert_eq!(named(), "Late Night");
+        player.library.set_show_adult(false);
+        assert_eq!(named(), "Overview");
+        player.settle();
+        assert!(player.collections().is_empty());
+        assert_eq!(named(), "Overview");
     });
 }
 
@@ -883,6 +899,14 @@ fn a_page_that_loads_belongs_to_its_folder() {
             assert_eq!(listed(), 100, "{step}");
         }
 
+        // Back from a folder that still loads.
+        let show = library.model.borrow().path[0].entries[1].clone();
+        library.open_folder(&show);
+        assert!(!library.more_button.is_sensitive());
+        library.back();
+        ready("back from a page on its way");
+        player.settle();
+
         library.open_root(MOVIES);
         assert_eq!(library.status.text(), "Loading…");
         library.open_root("");
@@ -951,29 +975,5 @@ fn a_film_that_is_asked_for_again_does_not_replace_a_later_choice() {
         );
         let open = crate::current_history_source(&player.state.borrow());
         assert_eq!(open, Some(PlaylistItem::Local(file)));
-    });
-}
-
-/// The private session begins while the songs of the album are read.
-#[test]
-#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn an_album_that_begins_in_a_private_session_is_one_of_it() {
-    on_gtk_thread(|| {
-        let server = two_films_and_an_album();
-        let folder = tempfile::tempdir().unwrap();
-        let player = Player::plain_start(folder.path());
-        player.sign_in(&server);
-        let (root, id) = (MUSIC.to_owned(), ALBUM.to_owned());
-        player
-            .library
-            .read_and_play_album(root, id, 0, false, false, |_| {});
-        crate::playback::set_private_session(&mut player.state.borrow_mut(), true);
-        player.settle();
-        player.is_on_screen(&player.stream());
-        player.set_private(false);
-        let state = player.state.borrow();
-        let song = crate::current_history_source(&state).expect("a song plays");
-        assert!(state.history.is_source_suppressed(&song), "after Previous");
-        assert!(crate::playlist_ops::names_nothing(&state));
     });
 }

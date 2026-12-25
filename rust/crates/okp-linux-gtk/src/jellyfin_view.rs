@@ -3816,7 +3816,6 @@ impl LibrarySurface {
                     me.append_album(items);
                     return;
                 }
-                let private = private || me.state.borrow().private_session;
                 if late {
                     crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
                 }
