@@ -2404,6 +2404,34 @@ fn an_album_under_a_film_is_private_once_a_private_session_has_added_to_it() {
     }
 }
 
+/// #1629: the last thing that the viewer tried to open is not what they set aside.
+#[test]
+fn a_film_behind_a_refused_video_keeps_its_name_when_a_private_session_brings_it_back() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let mut state = run.state.borrow_mut();
+    let configured = state.url_resolver.configure(missing, None, None);
+    configured.unwrap();
+    drop(state);
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    load_media_url(&run.state, PAGE.to_owned());
+    run.until_refused();
+    assert_eq!(run.items(), [folder.item(0)], "it opened no queue");
+    run.play_a_song(&folder);
+    run.session(true);
+    assert_eq!(
+        crate::music_lane::swap_lanes(&run.state),
+        crate::music_lane::LaneReturn::Swapped
+    );
+    run.until_loaded();
+    run.session(false);
+    let state = run.state.borrow();
+    assert_eq!(current_history_source(&state), Some(folder.item(0)));
+    assert!(!state.remote.is_unnamed(state.source_generation));
+}
+
 /// #1629: the film that was set aside leaves its queue in the session, so that the video behind it
 /// is there first.
 #[test]
@@ -2428,9 +2456,8 @@ fn a_video_that_a_private_session_is_the_first_to_bring_in_front_stays_private()
             crate::history_actions::reconcile_player_after_trash(&run.state, &film, false);
             {
                 let mut state = run.state.borrow_mut();
-                let parked = &mut state.lanes.parked_mut().unwrap().queue;
-                parked.remove_unavailable_matching(|row| *row == film);
-                parked.select_first_remaining();
+                crate::music_lane::drop_parked_file(&mut state, &film);
+                let parked = &state.lanes.parked().unwrap().queue;
                 assert_eq!(parked.list().current(), Some(&video));
             }
             let come_back = || {
