@@ -36,7 +36,7 @@ mod writer;
 pub(crate) use karaoke_badges::KaraokeBadges;
 pub use okp_core::settings::HistoryRetention;
 pub use shell::{ShellHistory, apply_mpv_file_choices};
-pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore};
+pub use store::{HISTORY_FILE_NAME, HistoryPageRow, HistoryStore, OpenRestore, media_is_there};
 pub use wire::{
     HistoryAction, HistoryActionResult, HistoryBucket, HistoryEntry, HistoryEvent, HistoryQuery,
     HistoryQueryResult, HistoryRetentionOption, HistorySection, HistoryState,
@@ -343,12 +343,13 @@ impl SessionHistory {
             writer.set_waker(Waker::clone(&waker));
         }
         self.missing.set_waker(Waker::clone(&waker));
+        self.store.set_files_waker(Waker::clone(&waker));
         self.waker = Some(waker);
     }
 
     /// True once after a background check found a file gone or back.
-    pub(crate) fn take_missing_changed(&self) -> bool {
-        self.missing.take_changed()
+    pub(crate) fn take_missing_changed(&mut self) -> bool {
+        self.store.take_file_answers() | self.missing.take_changed()
     }
 
     /// Only check this profile's saved copies when History itself couldn't
@@ -406,8 +407,11 @@ impl SessionHistory {
         self.save_failing = false;
         self.unsaved_since = None;
         self.writer = self.store.take_file().map(Writer::start);
-        if let (Some(writer), Some(waker)) = (&self.writer, &self.waker) {
-            writer.set_waker(Waker::clone(waker));
+        if let Some(waker) = &self.waker {
+            self.store.set_files_waker(Waker::clone(waker));
+            if let Some(writer) = &self.writer {
+                writer.set_waker(Waker::clone(waker));
+            }
         }
         queue.push_once(Event::History {
             event: HistoryEvent::Changed {},
@@ -1007,6 +1011,11 @@ impl SessionHistory {
 
     /// Fold in what the writer has done since the last look.
     fn collect(&mut self, queue: &mut Coalescer) {
+        if self.store.take_file_answers() {
+            queue.push_once(Event::History {
+                event: HistoryEvent::Changed {},
+            });
+        }
         if let Some(titles) = self
             .snapshot_titles
             .as_ref()
