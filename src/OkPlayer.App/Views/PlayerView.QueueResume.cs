@@ -169,6 +169,10 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     /// <summary>The YouTube video of the last start is in front and waits for Play, or a queue that has stopped.</summary>
     internal bool WaitsForPlay => _queueReturn.Front is { } front ? front.IsPage : QueueWaits;
 
+    /// <summary>The same with its name, for the panel of the system.</summary>
+    internal (string Path, string Title)? WaitingForPlay =>
+        WaitsForPlay && _currentPath is { } row ? (row, ParkedLane.DisplayTitle(WaitingName(row))) : null;
+
     private string? _stoppedAt;
 
     /// <summary>The queue in front lost what was open in it, and stands at an entry that opens when the viewer presses
