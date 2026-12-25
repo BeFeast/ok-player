@@ -4150,17 +4150,17 @@ Scenario 'youtube-returns-names' {
     Step 'the search finds it by its address' {
       $search = (Find 'Search Up Next' 'Edit' $MainWindow).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
       $search.SetValue('uicheck0003')
-      Wait-For 'one row' { (Get-UpNext).Count -eq 1 } 5 | Out-Null
+      Wait-For 'one row' { @(Get-UpNext).Count -eq 1 } 5 | Out-Null
       $search.SetValue('')
-      Wait-For 'both rows' { (Get-UpNext).Count -eq 2 } 5 | Out-Null
-      Assert ((Get-UpNext)[0] -eq $name) "It is called '$((Get-UpNext)[0])'."
+      Wait-For 'both rows' { @(Get-UpNext).Count -eq 2 } 5 | Out-Null
+      Assert (@(Get-UpNext)[0] -eq $name) "It is called '$(@(Get-UpNext)[0])'."
     }
     Step 'a video that is removed from History loses its name at once' {
       Press (Find "More actions, $name" 'Button' $MainWindow)
       Remove-ByMenu
-      Wait-For 'the name to go' { (Get-UpNext)[0] -eq 'YouTube video' } 5 | Out-Null
+      Wait-For 'the name to go' { @(Get-UpNext)[0] -eq 'YouTube video' } 5 | Out-Null
       Save-Picture 'Up Next after the video was removed from History' $MainWindow
-      Assert ((Get-UpNext).Count -eq 2) 'The queue has changed.'
+      Assert (@(Get-UpNext).Count -eq 2) 'The queue has changed.'
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
