@@ -197,6 +197,21 @@ pub fn is_resume_placeholder(location: &str) -> bool {
     is_direct_play(location) && resume_placeholders().contains_key(location)
 }
 
+/// Whether `location` was given for one opening that has not happened yet. A new content policy
+/// takes it back. After a minute it opens nothing any more, so nobody waits longer for it.
+pub fn awaits_opening(location: &str) -> bool {
+    pending()
+        .get(location)
+        .is_some_and(|entry| entry.created.elapsed() <= LIFETIME)
+}
+
+/// A queued song of the library whose address a content policy or a sign-out has withdrawn.
+pub fn is_withdrawn_song(location: &str) -> bool {
+    is_direct_play(location)
+        && location.ends_with("/Music.audio")
+        && queued_music_track(location).is_none()
+}
+
 /// Whether a film goes on when the client applies a new content policy: the decoder has it, and
 /// its address was given for one opening. The policy withdraws a song and a saved row.
 pub fn outlives_policy(location: &str) -> bool {

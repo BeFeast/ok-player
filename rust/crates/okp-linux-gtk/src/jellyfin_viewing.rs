@@ -224,6 +224,9 @@ struct Tracking {
     unsaved: bool,
     /// A new content policy is on its way: nothing is said until it is answered.
     held: bool,
+    /// A film of the library that was followed or opened before a private policy: the viewer is
+    /// told when the core does not know it any more.
+    returns: bool,
 }
 
 /// Follows the one Jellyfin film or episode that is open, and tells the core where it is.
@@ -312,7 +315,23 @@ impl Viewing {
             checked_at: None,
             unsaved: false,
             held: false,
+            returns: false,
         });
+    }
+
+    /// [`Self::watch`] a film of the library again, which only paused in a private session or was
+    /// opened just before it ended. A private policy has made the core forget it: say so.
+    pub(crate) fn watch_again(&self, client: Client, stream: &str, writable: bool) {
+        self.watch(client, stream, false, writable);
+        if let Some(tracking) = self.tracking.borrow_mut().as_mut() {
+            tracking.returns = true;
+        }
+    }
+
+    /// The core cannot keep the place in the open film `stream`. Said once.
+    pub(crate) fn is_not_kept(&self, stream: &str) {
+        *self.refused.borrow_mut() = Some(stream.to_owned());
+        self.say(okp_core::jellyfin::NOT_KEPT);
     }
 
     /// One engine poll: the media open now, where its playhead is, and whether the session
@@ -478,6 +497,7 @@ impl Viewing {
         // has let go of the stream.
         let goes_on = error.is_none() || reply["watching"] == true;
         let mut said = false;
+        let mut forgotten = false;
         {
             let mut tracking = self.tracking.borrow_mut();
             let mut ended = false;
@@ -489,11 +509,15 @@ impl Viewing {
                     current.unsaved = false;
                 }
                 ended = !goes_on;
+                forgotten = ended && current.returns && reply["unknown"] == true;
             }
             if ended {
                 *self.refused.borrow_mut() = Some(stream.to_owned());
                 *tracking = None;
             }
+        }
+        if forgotten {
+            self.say(okp_core::jellyfin::NOT_KEPT);
         }
         // `unknown`: its place is not to be kept, which is no failure.
         if let Some(error) = error

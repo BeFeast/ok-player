@@ -50,9 +50,10 @@ use visibility::Visibility;
 
 pub use direct::saved::{is_saved_playlist_stream, is_unavailable_playlist_stream};
 pub use direct::{
-    AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, direct_play_title,
-    discard_music_stream, initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice,
-    outlives_policy, queued_music_album, queued_music_track, resume_pin,
+    AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, awaits_opening,
+    direct_play_title, discard_music_stream, initial_tracks, is_direct_play, is_resume_placeholder,
+    is_sidecar_choice, is_withdrawn_song, outlives_policy, queued_music_album, queued_music_track,
+    resume_pin,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
@@ -61,6 +62,9 @@ pub use films::{
 };
 pub use focus::{focus, focus_portrait};
 use server::{Failure, Server};
+
+/// What the viewer reads when the place in the open film is not kept any more.
+pub const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
 pub use subtitle_audio::subtitle_audio;
 pub use subtitles::{has_subtitle_audio, subtitles};
 pub use trickplay::{chapter_frame, has_trickplay_source, trickplay_preview, trickplay_time};
@@ -243,7 +247,8 @@ enum Action {
         /// The `edition` of the listed row, to go on where its place was kept.
         edition: Option<String>,
         /// Ask the server for a title that is not listed, as after a new content policy. The
-        /// policy decides about it as about every listed one.
+        /// policy decides about it as about every listed one. Without `version` and `edition` the
+        /// edition its place was kept in opens. An empty `edition` asks for none.
         #[serde(default)]
         lookup: bool,
     },
@@ -996,13 +1001,19 @@ impl Jellyfin {
                                 let item =
                                     Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
                                 found = title(server, visibility, item, self.viewing.private)?;
-                                if found["multiple"] == true && version.is_none() {
-                                    edition = edition.or_else(|| self.viewing.kept_edition(item));
-                                }
                                 &found
                             }
                             listed => listed?,
                         };
+                        // A shelf names the edition only once the history is there.
+                        if lookup
+                            && row["multiple"] == true
+                            && version.is_none()
+                            && edition.is_none()
+                            && let Ok(item) = Uuid::parse_str(&id)
+                        {
+                            edition = self.viewing.kept_edition(item);
+                        }
                         let wanted = match (&version, &edition) {
                             (Some(version), _) => direct::Wanted::Version(version),
                             (None, Some(edition)) => direct::Wanted::Kept(edition),
