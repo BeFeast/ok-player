@@ -68,10 +68,15 @@ public sealed partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            // Each step is named: when the window stops answering, the log says after which.
+            Services.Log.Step("close: the main window");
             Player.CloseYouTubeWindow();
+            Services.Log.Step("close: the player");
             Player.Shutdown(); // Closed may arrive without XAML Unloaded
+            Services.Log.Step("close: the media panel");
             _systemMediaControls?.Dispose();
             _systemMediaControls = null;
+            Services.Log.Step("close: the media panel is gone");
             App.Settings.Changed -= ApplyAppTheme; // don't keep this closed window rooted
             App.Settings.Changed -= Player.ApplyChangedSubtitleDefaults;
             App.Settings.Changed -= Player.ApplyAudioDefaults;

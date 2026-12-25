@@ -104,8 +104,11 @@ public sealed partial class YouTubeWindow : Window
             App.Settings.Changed -= ApplyTheme;
             YouTubeSignIn.Account.Replaced -= OnAccountReplaced;
             _toastTimer.Stop();
+            Log.Step("close: the lists of the YouTube window");
             _browser.Dispose();
+            Log.Step("close: its pictures");
             _pictures.Dispose();
+            Log.Step("close: the YouTube window is gone");
         };
         Sync();
         _ = _browser.RefreshAsync();

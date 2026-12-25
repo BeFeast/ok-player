@@ -71,6 +71,7 @@ internal static class YouTubeSignIn
     public static void Shutdown()
     {
         CloseWindow();
+        Log.Step("close: the YouTube account");
         Account.Shutdown();
     }
 
