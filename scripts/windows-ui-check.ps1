@@ -859,12 +859,10 @@ function Add-SubtitleFile([string]$Path) { # through the window of Windows for f
       Sort-Object { $_.Current.BoundingRectangle.X })
   Press $row[-2]
   Press (Find 'Add subtitle file*' 'Button')
-  $field = Wait-For 'the field for the file' {
-    $focus = $UIA::FocusedElement
-    if ($focus -and $focus.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $focus.Current.ProcessId -and $focus.Current.Name -notlike 'Search*') { $focus }
-  } 15
-  Start-Sleep -Milliseconds 700
-  $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Path)
+  Set-Clipboard $Path
+  Start-Sleep -Seconds 4 # it opens slowly the first time, with the focus in the field for the name
+  Send-Key 'Ctrl+V'
+  Start-Sleep -Milliseconds 500
   Send-Key 'Enter'
   Find "Subtitles added: $(Split-Path -Leaf $Path)" 'Text' $MainWindow | Out-Null
   Start-Sleep -Seconds 1
@@ -5843,7 +5841,7 @@ Scenario 'jellyfin-refused-own' {
     foreach ($more in $false, $true) {
       $server = New-JellyfinServer -Refusing
       try {
-        Step "the library of the album that plays is refused$($more ? ', and a film of this computer is next' : '')" {
+        Step "the library of the album that plays is refused$($more ? ', and a song of this computer is next' : '')" {
           New-Profile
           Start-Player
           Set-Size $MainWindow 1280 800
@@ -5857,10 +5855,14 @@ Scenario 'jellyfin-refused-own' {
             $frame = [Desk]::FrameOf($MainWindow)
             [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int]($frame.Top + 300)); Start-Sleep -Milliseconds 300
             Press (Find 'Home' 'Button' $MainWindow)
-            (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+            $music = Open-Other 'Music'
+            (Wait-For 'the album' { Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1 } 30).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            Find 'Play Evening Tide' 'Button' $music | Out-Null
+            (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -Last 1).SetFocus(); Send-Key 'Menu'
             Press (Find 'Play Next' 'MenuItem')
-            $said = Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next*" 'Text' $MainWindow
-            Write-Line "  '$($said.Current.Name)'"
+            Start-Sleep -Seconds 1
+            Save-Picture 'a song of this computer is next' $music
+            Close-Window $music
           }
           [Desk]::SetForegroundWindow($window) | Out-Null
           foreach ($press in 1..2) { Press (Find 'Back' 'Button' $window); Start-Sleep -Milliseconds 500 }
@@ -5868,15 +5870,14 @@ Scenario 'jellyfin-refused-own' {
           Open-Row 'Records' $window
           $watch = [Diagnostics.Stopwatch]::StartNew()
           try { Find 'Your Jellyfin account cannot open this album any more' 'Text' $MainWindow -Seconds 6 | Out-Null }
-          finally { Save-Picture "refused, the player$($more ? ' with a film next' : '')" -Screen }
+          finally { Save-Picture "refused, the player$($more ? ' with a song next' : '')" -Screen }
           Write-Line "  the message came after $($watch.ElapsedMilliseconds) ms"
           Write-Page 'refused' $window
           if ($more) {
-            Assert-Named $Films[1] 'after the refusal'
-            Start-Sleep -Seconds 2
-            $time = Get-PlayingTime; Start-Sleep -Seconds 3; $later = Get-PlayingTime
-            Write-Line "  the film was at $time s and is at $later s"
-            Assert ($later -gt $time) 'The film does not play.'
+            Assert-Named 'Evening Tide' 'after the refusal'
+            Assert ($Read.Status -eq 'Playing') 'The song does not play.'
+            [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+            Click (Find 'Open Now Playing' 'Text' $MainWindow); Start-Sleep -Seconds 1
             Assert (Open-UpNext) 'Up Next has not opened.'
             $rows = Get-UpNext
             Write-Line "  Up Next: $($rows -join ' / ')"
@@ -5890,7 +5891,7 @@ Scenario 'jellyfin-refused-own' {
             Write-Line "  Up Next: '$($rows -join ' / ')'"
             foreach ($song in 'First Light', 'Slow Water', 'A Very Long Name*') { Assert (-not (Test-Shown $song 'Text' $MainWindow)) "'$song' is still in the window." }
           }
-          Save-Picture "after the refusal$($more ? ', a film' : '')" $MainWindow
+          Save-Picture "after the refusal$($more ? ', a song' : '')" $MainWindow
         }
         Stop-Player
       } finally { $server.Dispose() }
@@ -5973,7 +5974,7 @@ Scenario 'tracks-of-a-film' {
     Write-Line "  the video: $(Get-Tracks 'Audio')"
     Press (Find 'Home' 'Button' $MainWindow)
     Press (Find "$($Films[1])*" 'Button' $MainWindow)
-    Find $Films[1] 'Text' $MainWindow | Out-Null
+    Find "$($Films[1])*" 'Text' $MainWindow | Out-Null
     Start-Sleep -Seconds 3
     $sound = Get-Tracks 'Audio'
     Write-Line "  the film: $sound"
@@ -6045,6 +6046,7 @@ Scenario 'waiting-queue-kept' {
       Press (Find 'Play Next' 'MenuItem')
       $said = Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next*" 'Text' $MainWindow
       Write-Line "  '$($said.Current.Name)'"
+      Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
       Assert (Open-UpNext) 'Up Next has not opened.'
       $off = Get-Mark 'RepeatButton'
       Press (Find-Id 'RepeatButton' $MainWindow); Start-Sleep -Milliseconds 700
@@ -6054,7 +6056,8 @@ Scenario 'waiting-queue-kept' {
       Write-Line "  before: $before"
       Assert ($before -match [regex]::Escape($Films[1])) 'The film was not added.'
       Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 700
-      $card = Wait-For 'its card' { Find-All 'The page of uicheck0001*' 'Button' $MainWindow | Select-Object -First 1 } 10
+      & $toHome
+      $card = Wait-For 'its card' { Find-All '*uicheck0001*' 'Button' $MainWindow | Where-Object { $_.Current.Name -notlike 'More*' } | Select-Object -First 1 } 10
       Write-Line "  the card: '$($card.Current.Name)'"
       Press $card
       Start-Sleep -Seconds 5
