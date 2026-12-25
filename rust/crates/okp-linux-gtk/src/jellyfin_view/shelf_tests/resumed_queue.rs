@@ -2080,6 +2080,7 @@ fn a_second_private_session_does_not_name_a_waiting_title_of_the_first() {
             "a song over it",
             "a file, and closes it",
             "a file, and then a song",
+            "a longer queue under a song",
         ];
         for signs_out in [true, false] {
             for what in meanwhile {
@@ -2153,17 +2154,29 @@ fn a_second_private_session_does_not_name_a_waiting_title_of_the_first() {
                 if what.ends_with("closes it") {
                     crate::playlist_ops::clear_loaded_media_state(&player.state);
                 }
+                if what.ends_with("under a song") {
+                    let more = PlaylistItem::Local(player.folder.join("song.wav"));
+                    let queued = crate::playlist_ops::queue_playlist_items(
+                        &player.state,
+                        vec![more],
+                        QueueInsertMode::Append,
+                    );
+                    assert!(matches!(queued, QueueOutcome::Queued(1)));
+                    assert!(play_a_song(), "{case}");
+                }
                 player.set_private(false);
                 if what.ends_with("then a song") {
                     play_a_song();
                 }
                 poll_queue_resume(&player.state);
-                if what.ends_with("a song over it") || what.ends_with("then a song") {
+                if what.contains("a song") {
                     assert!(player.state.borrow().remote.parks_unnamed(), "{case}");
                     player.return_to_film();
                 }
                 assert!(crate::queue_resume::title_waits(&player.state.borrow()));
                 is_unnamed("after the second session");
+                let rows = player.state.borrow().playlist.list().len();
+                assert_eq!(rows, 2, "{case}: nothing of the session is left in it");
 
                 if signs_out {
                     player.sign_in(&server);
