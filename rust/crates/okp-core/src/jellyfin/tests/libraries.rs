@@ -1072,3 +1072,111 @@ fn a_refused_folder_is_closed_in_every_library_that_lists_it() {
     assert!(children(&mut client, 3, 3, 0)["error"].is_null());
     assert_eq!(calls.join().unwrap().len(), 6);
 }
+
+#[test]
+fn songs_of_an_album_have_no_gap_when_two_read_it() {
+    let songs = |n: u128| {
+        let mut song = child(10, 20 + n, &format!("Song {n}"), "Audio");
+        song["AlbumId"] = format!("{:032x}", 10).into();
+        body(&json!({"Items":[song],"TotalRecordCount":3,"StartIndex":n}).to_string())
+    };
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![root(1, "Records", "music")]),
+        page(vec![child(1, 10, "An Album", "MusicAlbum")]),
+        songs(0),
+        songs(1),
+        songs(0),
+        songs(1),
+        songs(2),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    let other = |client: &mut Jellyfin, offset: u32| {
+        request(
+            client,
+            json!({"action":"children","music":true,"root":format!("{:032x}", 1),
+            "parent":format!("{:032x}", 10),"offset":offset,"reader":"albums"}),
+        )
+    };
+    music(&mut client, 1, 1, 0);
+    assert_eq!(music(&mut client, 1, 10, 0)["nextOffset"], 1);
+    assert_eq!(music(&mut client, 1, 10, 1)["nextOffset"], 2);
+    // The Music page begins the album anew, which takes the second page away.
+    assert_eq!(other(&mut client, 0)["nextOffset"], 1);
+    assert!(music(&mut client, 1, 10, 2)["error"].is_string());
+    assert_eq!(other(&mut client, 1)["nextOffset"], 2);
+    assert!(music(&mut client, 1, 10, 2)["nextOffset"].is_null());
+    let (root, album) = (Uuid::from_u128(1), Uuid::from_u128(10));
+    let tracks = client.catalogue.music_tracks(root, album);
+    assert_eq!(tracks.unwrap().len(), 3);
+    assert_eq!(calls.join().unwrap().len(), 8);
+}
+
+#[test]
+fn a_tv_stream_ends_only_with_the_folder_it_came_from() {
+    let (address, _calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(1, "Clips", "homevideos"),
+            root(8, "Attic", "movies"),
+        ]),
+        page(vec![child(1, 2, "Clip", "Video")]),
+        body(
+            &json!({"MediaSources":[{"Protocol":"File","SupportsTranscoding":true,"Id":"source",
+                "Container":"mov","MediaStreams":[{"Type":"Video","Codec":"prores"}]}]})
+            .to_string(),
+        ),
+        (403, vec![]),
+        (403, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    children(&mut client, 1, 1, 0);
+    let play = json!({"action":"tvplay","id":format!("{:032x}", 2)});
+    let reply = request(&mut client, play);
+    assert!(reply["stream"].is_string(), "{reply}");
+    assert_eq!(children(&mut client, 8, 8, 0)["accessDenied"], true);
+    assert!(client.tv_stream.is_some());
+    assert_eq!(children(&mut client, 1, 1, 0)["accessDenied"], true);
+    assert!(client.tv_stream.is_none());
+}
+
+/// The queued title was found in another folder too, and its own one is refused.
+#[test]
+fn a_queued_title_that_outlived_its_folder_is_not_lost_to_another_library() {
+    let feature = |parent: u128| child(parent, 7, "Feature", "Movie");
+    let set = || child(3, 5, "Trips by train", "Folder");
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(2, "Screen", "movies"),
+            root(3, "Trips", "movies"),
+        ]),
+        page(vec![set()]),
+        page(vec![feature(5)]),
+        page(vec![set(), feature(3)]),
+        (403, vec![]),
+        page(vec![set()]),
+        (403, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    configure(&mut client, false);
+    children(&mut client, 3, 3, 0);
+    let page = children(&mut client, 3, 5, 0);
+    let id = page["entries"][0]["video"]["id"].as_str().unwrap();
+    request(
+        &mut client,
+        json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
+    );
+    children(&mut client, 3, 3, 0);
+    assert_eq!(children(&mut client, 3, 5, 0)["queued"][0]["id"], id);
+    children(&mut client, 3, 3, 0);
+    let other = children(&mut client, 2, 2, 0);
+    assert_eq!(other["accessDenied"], true);
+    assert_eq!(other["queued"][0]["id"], id);
+    assert_eq!(calls.join().unwrap().len(), 8);
+}

@@ -77,6 +77,8 @@ struct Host {
     /// The page of albums that starts there is answered with this status, unless it is 0.
     bad_page: AtomicUsize,
     bad_status: AtomicUsize,
+    /// It does not tell its libraries.
+    no_views: AtomicBool,
     /// More libraries, and what is in these folders.
     more_views: Mutex<Vec<Value>>,
     folders: Mutex<HashMap<String, Vec<Value>>>,
@@ -108,6 +110,7 @@ impl Server {
             more_albums: AtomicUsize::new(0),
             bad_page: AtomicUsize::new(0),
             bad_status: AtomicUsize::new(0),
+            no_views: AtomicBool::new(false),
             more_views: Mutex::default(),
             folders: Mutex::default(),
             music: AtomicBool::new(false),
@@ -191,7 +194,9 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
     {
         (bad as u16, String::new(), Vec::new())
-    } else if host.away.load(Ordering::SeqCst) {
+    } else if host.away.load(Ordering::SeqCst)
+        || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
+    {
         (503, String::new(), Vec::new())
     } else if host.expired.load(Ordering::SeqCst) && !route.contains("/AuthenticateByName") {
         (401, String::new(), Vec::new())

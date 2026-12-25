@@ -17,6 +17,8 @@ struct Folder {
     ordered: bool,
     /// Where each reader goes on.
     next: [Option<Cursor>; 2],
+    /// How far the songs of an album were read without a gap. They are one list for both readers.
+    songs: u32,
 }
 
 type Cursor = (u32, bool, Option<Sort>);
@@ -254,6 +256,7 @@ impl Libraries {
                         .is_some_and(|s| s.eq_ignore_ascii_case("music")),
                     ordered: false,
                     next: [None; 2],
+                    songs: 0,
                 },
             );
             roots.push(node);
@@ -277,11 +280,18 @@ impl Libraries {
 
     fn close(&mut self, root: Uuid, parent: Uuid) -> HashSet<(Uuid, Uuid)> {
         self.inside.remove(&(root, parent));
+        if root != parent {
+            // Listed again by one of them, it is open through that one only.
+            let folders = self.inside.iter_mut().filter(|(key, _)| key.0 == root);
+            folders.for_each(|(_, children)| {
+                children.remove(&parent);
+            });
+        }
         let mut open = HashSet::from([root]);
         let mut next = vec![root];
         while let Some(folder) = next.pop() {
             for &child in self.inside.get(&(root, folder)).into_iter().flatten() {
-                if child != parent && open.insert(child) {
+                if open.insert(child) {
                     next.push(child);
                 }
             }
@@ -384,6 +394,7 @@ impl Libraries {
                 music: false,
                 ordered: true,
                 next: [None; 2],
+                songs: 0,
             });
             self.inside.entry((root, root)).or_default().insert(series);
             found.push(node);
@@ -427,6 +438,8 @@ impl Libraries {
             || (offset != 0 && Some((offset, music, sort)) != scope.next[reader as usize])
             || (music && !scope.music)
             || (reader == Reader::Albums && !music)
+            // The other reader has begun the list anew, and is not here yet.
+            || (songs && offset > scope.songs)
         {
             return Err(Failure::InvalidRequest);
         }
@@ -600,6 +613,7 @@ impl Libraries {
                         music: albums,
                         ordered: scope.ordered || ordered_folder(row),
                         next: [None; 2],
+                        songs: 0,
                     },
                 ));
             } else if !music && node["kind"] == "Photo" {
@@ -681,10 +695,16 @@ impl Libraries {
         }
         let mut places = scope.next;
         places[reader as usize] = next.map(|n| (n, music, sort));
+        let read = if offset == 0 {
+            end
+        } else {
+            end.max(scope.songs)
+        };
         self.folders.insert(
             key,
             Folder {
                 next: places,
+                songs: read,
                 ..scope
             },
         );

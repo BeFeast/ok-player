@@ -586,8 +586,8 @@ impl Jellyfin {
                             // Saved rows were proven one by one, not through a folder.
                             let closed = self.libraries.take_refused();
                             if let Some(stream) = &mut self.tv_stream {
-                                let listed = self.catalogue.title(&stream.id).is_ok();
-                                if !stream.source.survives(&closed, listed) {
+                                let TvStream { id, source, .. } = stream;
+                                if !source.survives(&closed, &self.catalogue, id) {
                                     self.tv_stream = None;
                                 }
                             }

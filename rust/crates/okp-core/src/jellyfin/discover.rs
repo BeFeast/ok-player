@@ -42,15 +42,22 @@ pub(super) struct Source {
 }
 
 impl Source {
-    /// These folders are closed. Whether the title is still open to the account: through another
-    /// folder, or `listed` now.
+    /// These folders are closed. Whether the title `id` is still open to the account: through
+    /// another folder that listed it then, or through whatever lists it now.
     pub(super) fn survives(
         &mut self,
         closed: &HashSet<(uuid::Uuid, uuid::Uuid)>,
-        listed: bool,
+        catalogue: &Catalogue,
+        id: &str,
     ) -> bool {
         self.folders.retain(|folder| !closed.contains(folder));
-        !self.folder_only || listed || !self.folders.is_empty()
+        if self.folder_only && self.folders.is_empty() {
+            if catalogue.row(id).is_err() {
+                return false;
+            }
+            *self = catalogue.source(id);
+        }
+        true
     }
 }
 

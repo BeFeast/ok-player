@@ -143,8 +143,8 @@ fn a_refused_library_does_not_close_the_others() {
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_click_in_the_library_sends_the_policy_that_is_due() {
     on_gtk_thread(|| {
-        for by_folder in [false, true] {
-            let server = two_films_and_an_album();
+        for by in ["a library", "a folder", "more"] {
+            let server = many_albums();
             let folder = tempfile::tempdir().unwrap();
             let player = Player::plain_start(folder.path());
             player.sign_in(&server);
@@ -157,10 +157,10 @@ fn a_click_in_the_library_sends_the_policy_that_is_due() {
             assert!(player.library.policy_owed.get());
             player.library.set_notice(None);
             let click = || {
-                if by_folder {
-                    player.library.open_folder(&album);
-                } else {
-                    player.library.open_root(MUSIC);
+                match by {
+                    "a library" => player.library.open_root(MUSIC),
+                    "a folder" => player.library.open_folder(&album),
+                    _ => player.library.more_button.emit_clicked(),
                 }
                 player.settle();
             };
@@ -172,9 +172,55 @@ fn a_click_in_the_library_sends_the_policy_that_is_due() {
             );
             server.host.away.store(false, Ordering::SeqCst);
             click();
-            assert!(!player.library.policy_owed.get(), "{by_folder}");
-            assert_eq!(player.listed(), 2);
+            assert!(!player.library.policy_owed.get(), "{by}");
+            assert_eq!(player.listed(), 36, "{by}");
             assert!(!player.library.status.is_visible());
         }
+    });
+}
+
+/// The viewer is refused the library while the Music page is in the middle of it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_music_page_begins_anew_after_a_refusal_took_its_place() {
+    on_gtk_thread(|| {
+        let server = many_albums();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.model.borrow_mut().music_albums.clear();
+        player.library.fetch_music_albums_for_shell();
+        player.until("the page has begun", || player.albums_on_page() == 36);
+        server.host.bad_status.store(403, Ordering::SeqCst); // the page that starts at 0
+        player.library.open_root(MUSIC);
+        player.settle();
+        assert_eq!(player.albums_on_page(), 72);
+        server.host.bad_status.store(0, Ordering::SeqCst);
+        player.library.shown();
+        player.settle();
+        assert_eq!(player.albums_on_page(), ALBUMS);
+    });
+}
+
+/// "Movies" on Home is clicked before the sign-in is back, and the first policy is lost.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_chosen_before_the_sign_in_opens_after_a_lost_policy() {
+    on_gtk_thread(|| {
+        let server = many_albums();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        server.host.no_views.store(true, Ordering::SeqCst);
+        *player.library.pending_collection.borrow_mut() = Some("music".to_owned());
+        player.library.server_entry.set_text(&server.url);
+        player.library.user_entry.set_text("Viewer");
+        player.library.password_entry.set_text("a secret");
+        player.library.keep_signed_in.set_active(false);
+        player.library.sign_in();
+        player.settle();
+        assert!(!player.library.is_signed_in());
+        server.host.no_views.store(false, Ordering::SeqCst);
+        player.sign_in(&server);
+        assert_eq!(player.listed(), 36);
     });
 }

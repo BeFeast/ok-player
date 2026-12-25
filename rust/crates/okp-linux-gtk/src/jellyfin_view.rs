@@ -667,9 +667,9 @@ pub(crate) struct LibrarySurface {
     plays_asked: Cell<u32>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
-    /// Pages of albums that did not come, by their library. They are asked for when the viewer
+    /// Libraries whose albums did not all come. They are read again when the viewer
     /// opens the Music page or the Library.
-    albums_left: RefCell<Vec<(String, u64)>>,
+    albums_left: RefCell<Vec<String>>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
@@ -1038,7 +1038,7 @@ impl LibrarySurface {
         let me = Rc::downgrade(&surface);
         surface.more_button.connect_clicked(move |_| {
             if let Some(me) = me.upgrade() {
-                me.load_more();
+                me.click_more();
             }
         });
         for (sort, row) in &surface.toolbar.sort_rows {
@@ -1221,8 +1221,8 @@ impl LibrarySurface {
 
     /// The viewer looks: ask for the albums that did not come.
     pub(crate) fn read_rest_of_albums(&self) {
-        for (root, offset) in self.albums_left.take() {
-            self.fetch_music_album_page(root, offset, false);
+        for root in self.albums_left.take() {
+            self.fetch_music_album_page(root, 0, false);
         }
     }
 
@@ -1237,12 +1237,12 @@ impl LibrarySurface {
                 return; // a newer policy may hide some of these, and its answer lists the rest
             }
             if reply["accessDenied"] == true {
-                me.albums_left.borrow_mut().push((root_id, 0));
+                me.albums_left.borrow_mut().push(root_id);
                 return;
             }
             if reply["error"].is_string() {
                 if again {
-                    me.albums_left.borrow_mut().push((root_id, offset));
+                    me.albums_left.borrow_mut().push(root_id);
                 } else {
                     me.fetch_music_album_page(root_id, offset, true);
                 }
@@ -2026,7 +2026,7 @@ impl LibrarySurface {
                     me.albums_failed.set(Some(Instant::now())); // they come with the policy
                 }
                 me.queue_still_waits(&reply);
-                let clicked = me.pending_collection.take().is_some() && me.is_signed_in();
+                let clicked = me.is_signed_in() && me.pending_collection.take().is_some();
                 if clicked
                     || !quiet
                     || me.content.visible_child_name().as_deref() == Some("connecting")
@@ -2394,6 +2394,14 @@ impl LibrarySurface {
                 (model.home_movies.clone(), model.textures.clone())
             };
             handler(&movies, &textures);
+        }
+    }
+
+    /// The viewer asks for the next page.
+    fn click_more(&self) {
+        let root = self.model.borrow().path.last().map(|f| f.root.clone());
+        if !root.is_some_and(|root| self.policy_goes_first(&root)) {
+            self.load_more();
         }
     }
 

@@ -9,7 +9,8 @@ pub(in crate::jellyfin) struct Music {
     /// What was started from an album, or another folder of songs, lives as long as its scope.
     scopes: HashMap<Uuid, Arc<()>>,
     handoffs: VecDeque<(Uuid, Handoff)>,
-    queued: HashMap<Uuid, String>,
+    /// By the album and the song: the same song of another album is another row.
+    queued: HashMap<(Uuid, Uuid), String>,
 }
 
 // A playlist can outlive a view and revisit a song. Only retain a lookup key,
@@ -98,7 +99,7 @@ impl Music {
             || self.queued.len()
                 + ids
                     .iter()
-                    .filter(|id| !self.queued.contains_key(id))
+                    .filter(|id| !self.queued.contains_key(&(album, **id)))
                     .count()
                 > 16384
         {
@@ -110,7 +111,7 @@ impl Music {
         for item in ids {
             let key = self
                 .queued
-                .entry(item)
+                .entry((album, item))
                 .or_insert_with(|| format!("{PREFIX}{}/Music.audio", Uuid::new_v4().simple()));
             songs.insert(
                 key.clone(),

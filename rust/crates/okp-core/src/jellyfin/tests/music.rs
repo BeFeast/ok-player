@@ -436,3 +436,30 @@ fn a_song_goes_on_when_another_library_is_refused_and_ends_with_its_own() {
     assert!(audio.seek_to(0) && audio.read_chunk(1).is_err());
     assert_eq!(calls.join().unwrap().len(), 9);
 }
+
+#[test]
+fn a_song_that_two_albums_hold_ends_only_with_its_own() {
+    let song = |album: u32| {
+        page(vec![
+            json!({"Id":item(3),"Name":"Overture","Type":"Audio","ParentId":item(album)}),
+        ])
+    };
+    let mut replies = catalogue();
+    replies.extend([song(6), (403, vec![], "")]);
+    let (address, calls) = serve_with_headers(replies);
+    let mut client = album(&address);
+    browse(&mut client, 6);
+    let mut queued = |album: u32| {
+        let reply = request(
+            &mut client,
+            json!({"action":"queuemusic","root":item(1),"parent":item(album),"ids":[item(3)]}),
+        );
+        reply["streams"][0].as_str().unwrap().to_owned()
+    };
+    let (first, second) = (queued(2), queued(6));
+    assert_eq!(queued(2), first, "the same row again");
+    assert_eq!(browse(&mut client, 6)["accessDenied"], true);
+    assert!(!is_withdrawn_song(&first));
+    assert!(is_withdrawn_song(&second));
+    calls.join().unwrap();
+}

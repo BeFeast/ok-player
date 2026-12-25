@@ -44,10 +44,8 @@ impl Queue {
         catalogue: &Catalogue,
     ) -> Value {
         // Preserve unrelated titles, including queued searches no longer on screen.
-        self.0.retain_mut(|entry| {
-            let listed = catalogue.row(&entry.id).is_ok();
-            entry.source.survives(closed, listed)
-        });
+        self.0
+            .retain_mut(|entry| entry.source.survives(closed, catalogue, &entry.id));
         json!(self.0.iter().map(|entry| &entry.row).collect::<Vec<_>>())
     }
 
