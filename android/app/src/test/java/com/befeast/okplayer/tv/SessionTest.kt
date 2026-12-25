@@ -71,13 +71,42 @@ class SessionTest {
     }
 
     @Test
-    fun aDeniedFolderClearsWhatWasShown() = runTest {
+    fun aDeniedFolderClosesAloneAndTheOtherLibrariesStay() = runTest {
         val core = FakeCore(this)
+        val shows = Item("shows", "Shows", "CollectionFolder", true, "tvshows")
+        val libraries = listOf(FakeCore.MOVIES, shows)
+        core.replies["visibility"] = { Reply(libraries = libraries) }
+        core.replies["children"] = { Reply(entries = listOf(FakeCore.FILM), nextOffset = 1) }
         core.session.pair()
         assertEquals(1, core.session.entries.size)
-        core.replies["children"] = { Reply(error = "Access denied", accessDenied = true) }
-        core.session.open(listOf(FakeCore.MOVIES))
-        assertTrue(core.session.libraries.isEmpty() && core.session.entries.isEmpty())
+        core.replies["children"] = { request ->
+            if (request.getString("root") == "movies") Reply(error = "Access denied", accessDenied = true)
+            else Reply(entries = listOf(FakeCore.EPISODE))
+        }
+        // More of a folder that was closed meanwhile takes away what it showed before.
+        core.session.open(listOf(FakeCore.MOVIES), 1)
+        assertEquals("Access denied", core.session.error)
+        assertTrue(core.session.entries.isEmpty())
+        assertNull(core.session.nextOffset)
+        assertEquals(libraries, core.session.libraries)
+        assertEquals(listOf(FakeCore.MOVIES), core.session.path)
+        core.session.open(listOf(shows))
+        assertNull(core.session.error)
+        assertEquals(listOf(FakeCore.EPISODE), core.session.entries)
+    }
+
+    @Test
+    fun aDeniedVideoClosesAloneAndTheListStays() = runTest {
+        val core = FakeCore(this)
+        core.session.pair()
+        core.session.play(FakeCore.FILM)
+        core.replies["tvplay"] = { Reply(error = "Access denied", accessDenied = true) }
+        assertNull(core.session.stream(core.session.presentation!!))
+        assertNull(core.session.presentation)
+        assertEquals("Access denied", core.session.error)
+        assertEquals(listOf(FakeCore.MOVIES), core.session.libraries)
+        assertEquals(listOf(FakeCore.FILM), core.session.entries)
+        assertNotNull(core.session.user)
     }
 
     @Test

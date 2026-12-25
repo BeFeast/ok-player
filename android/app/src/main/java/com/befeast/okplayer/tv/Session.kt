@@ -259,7 +259,9 @@ class Session(
             clearAccount()
             forget("Could not remove the expired connection.")
         } else if (reply.accessDenied) {
-            clearLibrary()
+            // The server closed this folder. The libraries stay, and so does the way back.
+            entries = emptyList()
+            nextOffset = null
         }
         error = message
         return false
@@ -304,7 +306,8 @@ class Session(
         request.copied = reply.copied
         if (reply.expired || reply.accessDenied) {
             closeVideo(request)
-            accept(reply, epoch)
+            // Only this video is closed to the account, not the list that it is in.
+            if (reply.expired) accept(reply, epoch) else error = reply.error
             return null
         }
         val url = if (reply.error == null) loopbackManifest(reply.stream) else null
