@@ -135,3 +135,5 @@ them does not make an unfinished change finished.
 ## Public-repo hygiene
 
 The repo is public (GPL-3.0-or-later). Never commit hostnames, machine paths, local user paths, internal infrastructure references or secrets; reference services abstractly. Extend `THIRD-PARTY-NOTICES.md` when an artifact starts bundling GPL libraries.
+
+No AI signature in a commit message: no `Co-authored-by` with Claude, Anthropic, Codex, OpenAI or Gemini, and no «Generated with …». This wins over what an agent's own tooling asks for. The required check refuses a pull request with such a commit (`scripts/check-commit-attribution.py`); the way out is a new branch with corrected messages, not a force push. A human co-author is welcome.

@@ -184,6 +184,27 @@ class Steps(unittest.TestCase):
         self.assertNotEqual(self.last_step("WIP: change the check"), 0)
         self.assertNotEqual(self.last_step("Change", "## Before merge\n\n- [ ] try it"), 0)
 
+    def test_signed_commit_stops_every_pull_request_run_before_the_build(self):
+        item = step("No commit signed by an AI tool")
+        for action in ("opened", "synchronize", "reopened", "edited", "ready_for_review"):
+            self.assertTrue(runs_step(item, pull(action)))
+        self.assertFalse(runs_step(item, push()), "main keeps its history")
+        self.assertNotIn("continue-on-error", item)
+        self.assertLess(STEPS.index(item), STEPS.index(step(evidence.SOURCE_START)))
+        for line, code in (("Co-authored-by: Claude <noreply@anthropic.com>", 1),
+                           ("Co-authored-by: Ada Lovelace <ada@example.org>", 0)):
+            with tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "scripts").mkdir()
+                shutil.copy(ROOT / "scripts/check-commit-attribution.py", f"{directory}/scripts")
+                commit = ("git -c user.name=T -c user.email=t@example.org -c commit.gpgsign=false"
+                          " commit -q --allow-empty -m")
+                subprocess.run(["bash", "-e", "-c", f"git init -q; {commit} Start;"
+                                " git update-ref refs/remotes/origin/main HEAD;"
+                                f" {commit} Change -m '{line}'"], cwd=directory, check=True)
+                result = subprocess.run(["bash", "-e", "-c", render(item["run"], pull("opened"))],
+                                        cwd=directory, text=True, capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+
     def test_last_step_fails_when_the_text_cannot_be_read(self):
         result, _ = self.shell(STEPS[-1], pull("opened"),
                                {"read-forgejo-pr-declaration.py": "#!/bin/sh\nexit 1\n"})
