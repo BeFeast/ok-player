@@ -932,7 +932,9 @@ impl MusicSurface {
             self.selected.borrow_mut().take();
             self.sync_source_buttons();
         }
-        if !has_remote && had_remote {
+        // A new content policy lists the albums anew, and the client plays only from what it has
+        // listed since.
+        if has_remote != had_remote {
             self.remote_tracks.borrow_mut().clear();
             self.remote_tracks_loading.borrow_mut().clear();
             self.bar_thumb_key.borrow_mut().take();
@@ -946,6 +948,20 @@ impl MusicSurface {
         self.source_switch.set_visible(has_remote);
         self.revision.set(self.revision.get() + 1);
         self.update();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pick_source(&self, jellyfin: bool) {
+        if jellyfin {
+            self.source_jellyfin_btn.emit_clicked();
+        } else {
+            self.source_local_btn.emit_clicked();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shows_jellyfin(&self) -> bool {
+        self.source.get() == MusicSource::Jellyfin
     }
 
     fn sync_source_buttons(&self) {
@@ -971,7 +987,8 @@ impl MusicSurface {
             let me = Rc::clone(&me);
             self.source_jellyfin_btn.connect_clicked(move |_| {
                 if !me.remote_albums.borrow().is_empty() {
-                    me.source_user_picked.set(true);
+                    // Only Local sticks: the albums go and come back with every content policy.
+                    me.source_user_picked.set(false);
                     me.source.set(MusicSource::Jellyfin);
                     me.selected.borrow_mut().take();
                     me.sync_source_buttons();
@@ -2013,7 +2030,7 @@ impl MusicSurface {
         card.upcast()
     }
 
-    fn play_remote_album(
+    pub(crate) fn play_remote_album(
         &self,
         album: &RemoteMusicAlbum,
         start_index: usize,

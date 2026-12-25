@@ -18,6 +18,8 @@ const EPISODE: &str = "51d0a6ed629f4ef78fbe19b4c451952d";
 const MUSIC: &str = "00000000000000000000000000000902";
 const ALBUM: &str = "00000000000000000000000000000903";
 const SONG: &str = "00000000000000000000000000000904";
+/// An album that the server labels for adults.
+const HIDDEN: &str = "00000000000000000000000000000905";
 const LENGTH: f64 = 120.0;
 const TICKS: f64 = 10_000_000.0;
 const WAIT: Duration = Duration::from_secs(60);
@@ -211,7 +213,11 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
         vec![json!({"Id":MUSIC,"Name":"Music","Type":"CollectionFolder",
             "CollectionType":"music","IsFolder":true})]
     } else if query.contains(&format!("parentId={MUSIC}")) {
-        vec![json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true})]
+        vec![
+            json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true}),
+            json!({"Id":HIDDEN,"Name":"Another Album","Type":"MusicAlbum","IsFolder":true,
+                "Tags":["Adult"]}),
+        ]
     } else if query.contains(&format!("parentId={ALBUM}")) {
         vec![json!({"Id":SONG,"Name":"A Song","Type":"Audio","AlbumId":ALBUM})]
     } else if route.ends_with("/PlaybackInfo") {
