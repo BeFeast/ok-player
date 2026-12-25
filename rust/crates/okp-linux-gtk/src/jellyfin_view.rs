@@ -635,6 +635,14 @@ pub(crate) struct LibrarySurface {
     plays_asked: Cell<u32>,
     /// When the albums of the Music page could not be read. They are asked for again.
     albums_failed: Cell<Option<Instant>>,
+    /// The libraries they are missing from. None of them after a policy that failed.
+    albums_missing: RefCell<HashSet<String>>,
+    /// The server refused one of them, which has cost the client every folder.
+    albums_denied: Cell<bool>,
+    /// How often that went wrong in a row.
+    albums_tries: Cell<u32>,
+    /// How many pages of the open folder are on their way.
+    pages_asked: Cell<u32>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
@@ -890,6 +898,10 @@ impl LibrarySurface {
             policy_sent: Cell::new(None),
             plays_asked: Cell::new(0),
             albums_failed: Cell::new(None),
+            albums_missing: RefCell::default(),
+            albums_denied: Cell::new(false),
+            albums_tries: Cell::new(0),
+            pages_asked: Cell::new(0),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
@@ -1164,6 +1176,8 @@ impl LibrarySurface {
 
     fn fetch_music_albums_for_shell(&self) {
         self.albums_failed.set(None);
+        self.albums_missing.take();
+        self.albums_denied.set(false);
         let roots: Vec<String> = self
             .model
             .borrow()
@@ -1177,6 +1191,18 @@ impl LibrarySurface {
         }
     }
 
+    /// The albums of `root` did not come.
+    fn albums_missed(&self, root: String, denied: bool) {
+        self.albums_missing.borrow_mut().insert(root);
+        // Several libraries that fail together are one try.
+        if self.albums_failed.replace(Some(Instant::now())).is_none() {
+            self.albums_tries.set(self.albums_tries.get() + 1);
+        }
+        if denied {
+            self.albums_denied.set(true);
+        }
+    }
+
     fn fetch_music_album_page(&self, root_id: String, offset: u64) {
         let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true});
         let turn = self.policy_turn.get();
@@ -1184,8 +1210,8 @@ impl LibrarySurface {
             if me.policy_turn.get() != turn {
                 return; // a newer policy may hide some of these, and its answer lists the rest
             }
-            if reply["error"].is_string() && reply["accessDenied"] != true {
-                me.albums_failed.set(Some(Instant::now()));
+            if reply["error"].is_string() {
+                me.albums_missed(root_id, reply["accessDenied"] == true);
                 return;
             }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
@@ -1252,6 +1278,8 @@ impl LibrarySurface {
                 && let Some(next_offset) = reply["nextOffset"].as_u64().filter(|n| *n > offset)
             {
                 me.fetch_music_album_page(root_id, next_offset);
+            } else if me.albums_missing.borrow().is_empty() {
+                me.albums_tries.set(0);
             }
         });
     }
@@ -1475,6 +1503,7 @@ impl LibrarySurface {
     pub(crate) fn shown(&self) {
         if self.model.borrow().user.is_some() {
             self.content.set_visible_child_name("browse");
+            self.albums_tries.set(0); // the viewer looks: try again
             if self.sends_owed_policy() {
                 self.resume_queue(None); // and then the collection
                 return;
@@ -1785,6 +1814,7 @@ impl LibrarySurface {
         if was == enabled {
             return;
         }
+        self.albums_tries.set(0);
         if was && !enabled {
             crate::queue_resume::wait_again(&self.state, true);
             crate::music_lane::retire_jellyfin(&self.state);
@@ -1842,6 +1872,7 @@ impl LibrarySurface {
                 me.policy_failed.set(Some(Instant::now()));
                 if me.model.borrow().user.is_some() {
                     me.albums_failed.set(Some(Instant::now())); // they come with the policy
+                    me.albums_tries.set(me.albums_tries.get() + 1);
                 }
                 me.queue_still_waits(&reply);
                 if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
@@ -1936,6 +1967,10 @@ impl LibrarySurface {
         self.policy_sent.set(None);
         self.plays_asked.set(0);
         self.albums_failed.set(None);
+        self.albums_missing.take();
+        self.albums_denied.set(false);
+        self.albums_tries.set(0);
+        self.pages_asked.set(0);
         self.returning.take();
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
@@ -2207,8 +2242,16 @@ impl LibrarySurface {
         self.more_button.set_sensitive(false);
         let epoch = self.epoch.get();
         self.render_grid();
-        self.send(request, move |me, reply| {
+        let offset = request["offset"].as_u64().unwrap_or(0);
+        self.pages_asked.set(self.pages_asked.get() + 1);
+        self.send(request.clone(), move |me, reply| {
+            me.pages_asked.set(me.pages_asked.get().saturating_sub(1));
             if me.epoch.get() != epoch {
+                return;
+            }
+            if offset > 0 && reply["error"].is_string() && reply["accessDenied"] != true {
+                // The client keeps one place in a folder, and the Music page reads the same one.
+                me.read_again(request, epoch, 0, Vec::new());
                 return;
             }
             me.more_button.set_sensitive(true);
@@ -2237,6 +2280,51 @@ impl LibrarySurface {
                 folder.entries.extend(entries);
                 let offset = folder.next.unwrap_or(0);
                 folder.next = reply["nextOffset"].as_u64().filter(|n| *n > offset);
+                child && folder.music && folder.next.is_some()
+            };
+            if more_songs {
+                me.load_more();
+                return;
+            }
+            me.status.set_visible(false);
+            me.render_grid();
+        });
+    }
+
+    /// Read the open folder again from its start, up to and with the page that `wanted` asked for.
+    /// What is listed stays on screen until then.
+    fn read_again(&self, wanted: Value, epoch: u64, offset: u64, mut entries: Vec<Value>) {
+        let mut request = wanted.clone();
+        request["offset"] = offset.into();
+        self.pages_asked.set(self.pages_asked.get() + 1);
+        self.send(request, move |me, reply| {
+            me.pages_asked.set(me.pages_asked.get().saturating_sub(1));
+            if me.epoch.get() != epoch {
+                return;
+            }
+            if let Some(error) = reply["error"].as_str() {
+                me.more_button.set_sensitive(true);
+                me.status.set_text(error);
+                me.status.set_visible(true);
+                return;
+            }
+            entries.extend(reply["entries"].as_array().cloned().unwrap_or_default());
+            let next = reply["nextOffset"].as_u64().filter(|n| *n > offset);
+            if let Some(next) = next
+                && offset < wanted["offset"].as_u64().unwrap_or(0)
+            {
+                me.read_again(wanted, epoch, next, entries);
+                return;
+            }
+            me.more_button.set_sensitive(true);
+            let more_songs = {
+                let mut model = me.model.borrow_mut();
+                let child = model.path.len() > 1;
+                let Some(folder) = model.path.last_mut() else {
+                    return;
+                };
+                folder.entries = entries;
+                folder.next = next;
                 child && folder.music && folder.next.is_some()
             };
             if more_songs {
