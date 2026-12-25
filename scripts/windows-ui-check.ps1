@@ -6041,8 +6041,15 @@ Scenario 'jellyfin-refused-own-kept' {
 # An album with songs of this computer behind it stops when its library is refused, since auto-advance is off.
 $Stopped = 'The queue has stopped'
 $OwnSong = Join-Path $Media 'Music\Evening Tide\03 Evening Tide.mp3'
-function Stop-AlbumQueue($Server, [string[]]$Own = @('Evening Tide'), [switch]$Private) {
+function Stop-AlbumQueue($Server, [string[]]$Own = @('Evening Tide'), [switch]$Private, [switch]$OnHome) { # -OnHome: with a card of "Slow Water"
   New-Profile
+  if ($OnHome) {
+    $file = Join-Path $Profiles 'history.json'
+    $history = Get-Content $file -Raw | ConvertFrom-Json -AsHashtable
+    $history[(Join-Path $Media 'Music\Evening Tide\02 Slow Water.mp3')] = [ordered]@{ Position = 40; Duration = 120; Finished = $false; LastOpenedUtc = [DateTime]::UtcNow.ToString('o'); Title = 'Slow Water'
+      Bookmarks = @(); UserChapters = @() }
+    $history | ConvertTo-Json -Depth 6 | Set-Content $file
+  }
   Start-Player
   Set-Size $MainWindow 1280 800
   $script:JellyfinBrowser = Open-JellyfinSignedIn $Server
@@ -6501,6 +6508,68 @@ Scenario 'second-subtitles' {
     Write-Line "  the second episode: '$(Get-Tracks 'Subtitles')', and below '$second'"
     Assert ($second -eq $first) 'The second episode has other second subtitles.'
   }
+}
+
+# The button for Up Next on the bar of a queue that waits follows the queue (#1646).
+Scenario 'waiting-bar-button' {
+  if (-not $StandIn) { Skip 'Up Next on the bar of a queue that waits' $NoStandIn; return }
+  $has = { [bool](Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'WaitingUpNextButton' -and -not $_.Current.BoundingRectangle.IsEmpty }) }
+  $server = New-JellyfinServer -Refusing
+  try {
+    Step 'the button is there while a queue that has stopped has more than one entry' {
+      Stop-AlbumQueue $server -OnHome
+      Assert (-not (& $has)) 'It is there for one entry.'
+      Add-OwnSong 'Slow Water'
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Save-Picture 'after Add to Queue' $MainWindow
+      Assert (& $has) 'It is not there after Add to Queue.'
+      Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 700
+      Write-Line "  Up Next: $((Get-UpNext) -join ' / ')"
+      Press (Find-All 'Queue actions' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
+      Press (Find 'Remove from queue' 'MenuItem'); Start-Sleep -Seconds 1
+      Save-Picture 'after the row was removed' $MainWindow
+      Assert (-not (& $has)) 'It stays when the row is removed.'
+      (Find 'Slow Water*' 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+      Press (Find 'Play Next' 'MenuItem')
+      $said = Find "$([char]0x201C)Slow Water$([char]0x201D)*" 'Text' $MainWindow
+      Write-Line "  '$($said.Current.Name)'"
+      Start-Sleep -Milliseconds 500
+      Save-Picture 'after Play Next on Home' $MainWindow
+      Assert (& $has) 'It is not there after Play Next on Home.'
+      if (-not (Test-UpNext)) { Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 700 }
+      Press (Find-Id 'QueueFilesButton' $MainWindow)
+      Press (Find 'Clear queue' 'MenuItem'); Start-Sleep -Seconds 1
+      Save-Picture 'after Clear' $MainWindow
+      Assert (-not (& $has)) 'It stays after Clear.'
+    }
+  } finally { Stop-Player; $server.Dispose() }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  try {
+    Step 'it comes for a YouTube video that waits alone when another one is added' {
+      New-Profile
+      Save-YouTubeSignIn
+      Set-YouTubeAnswers $server
+      $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+      Save-YtDlp $server.Port 300
+      Start-Player
+      Open-InPlayer @('https://www.youtube.com/watch?v=uicheck0002') 'The page of uicheck0002'
+      Start-Sleep -Seconds 3
+      Stop-Player
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+      Assert (-not (& $has)) 'It is there for one entry.'
+      (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+      Press (Find 'Play Next' 'MenuItem')
+      Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next*" 'Text' $MainWindow | Out-Null
+      Start-Sleep -Milliseconds 500
+      Save-Picture 'another video was added to the one that waits' $MainWindow
+      Assert (& $has) 'It is not there after Play Next.'
+      Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 700
+      Write-Line "  Up Next: $((Get-UpNext) -join ' / ')"
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
 
 # What the panel of Windows says of a queue that has stopped (#1646).
