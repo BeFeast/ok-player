@@ -45,17 +45,20 @@ public static class HistoryFormat
     public static string RecordingLabel(bool isPrivate) => isPrivate ? "Private mode" : "Recording history";
 
     /// <summary>Why a bookmark or a chapter was not added, in the words of the shared core.</summary>
+    /// <param name="fromPrivate"><see cref="HistoryService.IsFromPrivate"/>: the session itself may be over.</param>
     /// <param name="mark">"bookmark" or "chapter".</param>
     /// <returns>Null when there is no such reason, as for a stream or for a mark that is there already.</returns>
-    public static string? NotAddedLabel(bool isPrivate, bool removed, string mark) =>
+    public static string? NotAddedLabel(bool isPrivate, bool removed, bool fromPrivate, string mark) =>
         isPrivate ? $"Private session — {mark} not saved"
         : removed ? $"Removed from history — reopen the file to save {mark}s"
+        : fromPrivate ? $"Open since the private session — reopen the file to save {mark}s"
         : null;
 
     /// <summary>The same for a new name that was not taken.</summary>
-    public static string? NotRenamedLabel(bool isPrivate, bool removed, string mark) =>
+    public static string? NotRenamedLabel(bool isPrivate, bool removed, bool fromPrivate, string mark) =>
         isPrivate ? $"Private session — {mark} not renamed"
         : removed ? $"Removed from history — reopen the file to rename {mark}s"
+        : fromPrivate ? $"Open since the private session — reopen the file to rename {mark}s"
         : null;
 
     /// <summary>Bucket a file by its last-opened day relative to <paramref name="nowLocal"/>:

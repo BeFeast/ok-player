@@ -1483,6 +1483,25 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Null(_return.Front);
     }
 
+    /// <summary>What only waited is put away whole, so the session makes no private queue of it.</summary>
+    [Fact]
+    public void A_video_that_only_waited_through_a_private_session_has_a_queue_like_any_other()
+    {
+        StartInAVideo();
+        Private(true);
+        Assert.True(Resume.Guest);
+        Private(false);
+        Assert.False(Resume.Guest);
+        Assert.False(Resume.OpensFromPrivate(inQueue: true));
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        Assert.True(Resume.OpensFromPrivate(inQueue: true));
+        _player.Closes();
+        AssertTheVideoWaits();
+        Assert.False(Resume.Guest);
+    }
+
     [Fact]
     public void What_was_chosen_in_a_private_session_and_opens_after_it_costs_no_queue()
     {
@@ -1731,7 +1750,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         public ParkedLane Waiting(WaitingTitle title) => new(MediaLane.Video, title.Row, Queue)
         {
-            Position = title.Position, NotOpened = true, Withheld = Resume!.Withheld,
+            Position = title.Position, NotOpened = true, Withheld = Resume!.Withheld, Guest = Resume.Guest,
         };
 
         public void PutBack(ParkedLane queue, bool parked)

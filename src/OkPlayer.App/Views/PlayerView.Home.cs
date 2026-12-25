@@ -17,6 +17,7 @@ public sealed partial class PlayerView
 
     private readonly HomeNavigation _navigation = new();
     private bool _keepPage; // the playlist, not the user, opens the next item
+    private bool _queueStep;    // OpenMedia opens an entry of the queue in front
     private bool _queueMovesOn; // an item has ended and the next one opens without anybody asking for it
 
     /// <summary>The card Home leads with; empty when there is no history. A list so that the template binds it.</summary>
@@ -111,7 +112,7 @@ public sealed partial class PlayerView
         if (!fromStart && MediaActive && HomeLead.IsSameMedia(path, _currentPath))
         {
             Choose(); // a playlist that is still being read does not replace it
-            _history.Opened(path, byViewer: true, again: true); // also when it was removed from History meanwhile
+            _history.ChosenAgain(path); // also when it was removed from History meanwhile
             ReturnToVideo();
         }
         else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))
@@ -130,18 +131,24 @@ public sealed partial class PlayerView
             return;
         }
         if (keepPage)
+        {
             OpenFromPlaylist(path);
+        }
         else
-            OpenMedia(path);
+        {
+            _queueStep = true;
+            try { OpenMedia(path); }
+            finally { _queueStep = false; }
+        }
         Vm.Play();
     }
 
     /// <summary>Open another item of the playlist. Someone who is on Home or History stays there.</summary>
     private void OpenFromPlaylist(string path, double? startAt = null)
     {
-        _keepPage = true;
+        _keepPage = _queueStep = true;
         try { OpenMedia(path, startAt: startAt); }
-        finally { _keepPage = false; }
+        finally { _keepPage = _queueStep = false; }
     }
 
     private void OnHomeLeadClick(object sender, RoutedEventArgs e)

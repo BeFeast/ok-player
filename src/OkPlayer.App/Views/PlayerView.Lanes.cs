@@ -36,6 +36,7 @@ public sealed partial class PlayerView
             Shuffle = _shuffle,
             Title = ParkedLane.DisplayTitle(string.IsNullOrWhiteSpace(title) ? DisplayNameFor(path) : title),
             Withheld = _queueResume.Withheld,
+            Guest = _queueResume.Guest,
         };
     }
 
@@ -134,7 +135,7 @@ public sealed partial class PlayerView
             return;
         }
         _queueReturn.InFront(parked);
-        _queueResume.QueueReturned(parked.Withheld);
+        _queueResume.QueueReturned(parked.Withheld, parked.Guest);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
         double? place = _queueReturn.PlaceOf(parked) ?? playback?.Start;
@@ -180,7 +181,7 @@ public sealed partial class PlayerView
                 Vm.Play(); // it did not open; the next file must not wait
             return false;
         }
-        _queueResume.QueueReturned(closed.Withheld);
+        _queueResume.QueueReturned(closed.Withheld, closed.Guest);
         if (closed.Queue is null && closed.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
         if (closed.Position is > 0)
