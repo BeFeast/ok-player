@@ -1431,6 +1431,91 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(released, Quit() is { } kept && kept.Items.SequenceEqual(films));
     }
 
+    /// <summary>Opening the file would list the same folder again. It may still be being listed.</summary>
+    [Theory]
+    [InlineData("folder", true)]
+    [InlineData("listing", true)]
+    [InlineData("added to", false)] // in the session, perhaps
+    public void A_queue_of_the_folder_is_like_any_other_once_its_file_is_chosen_again(string queue, bool released)
+    {
+        string[] films = [.. new[] { "/films/one.mkv", "/films/two.mkv" }.Select(Path.GetFullPath)];
+        var folder = new Playlist(films, films[0]) { OfFolder = true };
+        if (queue == "added to")
+            folder.QueueInsert(films[0], [Path.GetFullPath("/other/private.mkv")], QueueInsertMode.PlayNext);
+        Private(true);
+        _player.Opens(films[0], folder);
+        if (queue == "listing")
+            _player.Queue = null;
+        Resume.QueueOpened(privateSession: true);
+        Assert.False(_return.ChosenAnew(MediaLane.Video)); // not in the session
+        Private(false);
+        Assert.Equal(released, _return.ChosenAnew(MediaLane.Video));
+        Assert.Equal((!released, !released), (Resume.Withheld, Resume.Guest));
+        Assert.Equal(!released, Resume.OpensFromPrivate(inQueue: true)); // the next film
+    }
+
+    /// <summary>It waited with its queue, was put away for the session, and was opened from elsewhere in there.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // it was started with Play, and YouTube has not answered yet
+    public void The_waiting_video_has_its_queue_back_when_it_is_chosen_while_it_plays(bool plays)
+    {
+        StartInAVideo();
+        SetPrivate(true);
+        if (plays)
+        {
+            _player.Opens(Page, new Playlist([Page], Page, sort: false));
+            Resume.QueueOpened(privateSession: true);
+            _return.Plays(300, 600);
+        }
+        else
+        {
+            _return.Open(Page);
+        }
+        SetPrivate(false);
+        Assert.NotNull(Resume.PutAway);
+
+        int loads = _player.Loads.Count;
+        Assert.True(_return.ChosenAnew(MediaLane.Video));
+        Assert.Equal([Page, File], _player.Queue!.Items);
+        Assert.Equal(Page, _player.Queue.Current);
+        Assert.True(_player.Active);
+        Assert.Equal(loads, _player.Loads.Count); // it goes on
+        Assert.Null(Resume.PutAway);
+        Assert.Equal((false, false), (Resume.Withheld, Resume.Guest));
+        Assert.Equal(!plays, _core.OnDisk); // it may still fail
+        _return.Plays(301, 600);
+        Assert.False(_core.OnDisk);
+        _player.Place = 301;
+        Assert.Equal((Page, 301.0), (Quit()!.Value.Current, _core.Kept!.Value.Position));
+        Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    /// <summary>Its rows are the same text, and get two locations.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task A_title_that_stands_in_the_queue_twice_is_as_private_as_it_was_in_both_places(bool isPrivate) => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        var queue = _core.Take([_film, _film, File], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (queue.Playlist, _film, false);
+        _return.CameBack(queue);
+        await SettledAsync();
+        string[] first = [.. _player.Queue.Items.Take(2)];
+        Assert.Equal(2, first.Distinct().Count());
+        _history.Opened(first[0], byViewer: true, fromPrivate: isPrivate);
+
+        await _app.Service.SignOutAsync();
+        Assert.Equal([_film, _film], _player.Queue.Items.Take(2));
+        Assert.Equal(isPrivate, _history.IsFromPrivate(_film));
+        await _app.SignInAsync();
+        await SettledAsync();
+        Assert.Empty(first.Intersect(_player.Queue.Items));
+        Assert.All(_player.Queue.Items.Take(2), title => Assert.Equal(isPrivate, _history.IsFromPrivate(title)));
+        Assert.False(_history.IsFromPrivate(_film));
+    });
+
     /// <summary>A song of the session, and the video from before it waits. That is of the other lane, and stays.</summary>
     [Fact]
     public void Choosing_a_song_once_more_does_not_cost_the_video_that_was_put_away()
@@ -1918,6 +2003,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             else
                 (Queue, Shown, Active, Place) = (queue.Queue, queue.Source, false, null);
         }
+
+        public void TakeQueue(ParkedLane queue) => Queue = queue.Queue;
 
         /// <summary>The viewer closes what is open.</summary>
         public void Closes()

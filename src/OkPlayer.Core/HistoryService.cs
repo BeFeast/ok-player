@@ -344,11 +344,13 @@ public sealed class HistoryService
     }
 
     /// <summary>An entry of a queue is another location now, and the same media: it is private if it was.</summary>
-    public void Renamed(string from, string to)
+    /// <param name="fromPrivate">Whether it was, when several entries had the same location. Null to look.</param>
+    public void Renamed(string from, string to, bool? fromPrivate = null)
     {
         lock (_lock)
         {
-            if (_openedInPrivate.Remove(Key(from)))
+            bool was = _openedInPrivate.Remove(Key(from));
+            if (fromPrivate ?? was)
                 _openedInPrivate.Add(Key(to));
             else
                 _openedInPrivate.Remove(Key(to));
