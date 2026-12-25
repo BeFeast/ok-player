@@ -70,15 +70,12 @@ rust/crates/okp-linux-gtk/src/tests.rs::file_association_launches_present_before
 rust/crates/okp-linux-gtk/src/tests.rs::floating_volume_css_pins_capsule_geometry_motion_and_state_colors
 rust/crates/okp-linux-gtk/src/tests.rs::screenshot_surfaces_share_the_same_capture_implementation
 rust/crates/okp-linux-gtk/src/tests.rs::media_info_window_classes_have_scoped_css
-rust/crates/okp-linux-gtk/src/tests.rs::command_confirmations_and_file_pickers_remain_modal
 rust/crates/okp-linux-gtk/src/tests.rs::player_window_move_drags_the_whole_non_interactive_surface
 rust/crates/okp-linux-gtk/src/tests.rs::player_shift_resize_owns_pointer_geometry_without_configure_feedback
 rust/crates/okp-linux-gtk/src/tests.rs::linux_packages_stamp_their_update_install_lane
 rust/crates/okp-linux-gtk/src/tests.rs::candidate_workflow_holds_one_close_on_exec_build_publish_section
 rust/crates/okp-linux-gtk/src/tests.rs::idle_return_smoke_waits_for_natural_eof_before_welcome_capture
-rust/crates/okp-linux-gtk/src/tests.rs::native_video_background_is_transparent_only_while_media_is_active
 rust/crates/okp-linux-gtk/src/tests.rs::fullscreen_toggle_wiring_decides_from_intent_not_the_lagging_platform_state
-rust/crates/okp-linux-gtk/src/tests.rs::settings_and_about_open_path_does_not_block_on_metadata_probes
 #
 # Found by the sharpened classifier, not newly written. Each of these three
 # already existed on main and was hidden from the first version of the detector:

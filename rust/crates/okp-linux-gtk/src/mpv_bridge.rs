@@ -2587,7 +2587,7 @@ fn sync_playback_subtitle_position(
     }
 }
 
-fn sync_native_video_background(
+pub(crate) fn sync_native_video_background(
     window: &gtk::ApplicationWindow,
     root_surface: &gtk::Overlay,
     has_media: bool,
