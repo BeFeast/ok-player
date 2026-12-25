@@ -137,6 +137,8 @@ mod tests {
             // Ahead of the queue, where the release waits now.
             glib::idle_add_local_full(glib::Priority::HIGH, move || {
                 clock.emit_by_name::<()>("flush-events", &[]);
+                // Only this frame is made up, so nothing else ends its pause of the events.
+                clock.emit_by_name::<()>("resume-events", &[]);
                 glib::ControlFlow::Break
             });
         });
