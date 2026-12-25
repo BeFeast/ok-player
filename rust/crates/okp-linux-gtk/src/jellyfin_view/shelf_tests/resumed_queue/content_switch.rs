@@ -237,7 +237,7 @@ fn shown_all(server: &Server, folder: &Path) -> Player {
 }
 
 impl Player {
-    fn lists_on_home(&self) -> Vec<String> {
+    pub(super) fn lists_on_home(&self) -> Vec<String> {
         let model = self.library.model.borrow();
         let mut ids: Vec<_> = model
             .home_movies
