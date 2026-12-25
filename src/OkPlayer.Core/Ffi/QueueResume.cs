@@ -162,6 +162,13 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <summary>The viewer has changed it since the session, in the copy that plays on.</summary>
     internal void Changed(ParkedLane putAway) => PutAway = putAway;
 
+    /// <summary>The viewer has taken what it waits at out of that copy: it does not come back.</summary>
+    internal void LetPutAwayGo()
+    {
+        (_holds, PutAway) = (false, null);
+        Ask(new LetQueueGo());
+    }
+
     /// <summary>The process started.</summary>
     /// <param name="named">Its command line named something to open, usable or not.</param>
     public void Launch(bool named, bool privateSession, bool resume)

@@ -6806,6 +6806,58 @@ Scenario 'waiting-queue-kept' {
       Assert ((Get-Difference $on $now) -eq 0 -and (Get-Difference $off $now) -gt 0) 'Repeat has changed.'
     }
     }
+    # The video of the last start plays in a session that ends, one more film is added after it and plays.
+    $goesOn = {
+      Start-InWaitingVideo $server
+      Switch-PrivateTo $true
+      Start-Waiting
+      Switch-PrivateTo $false -Playing
+      Get-PlayingTime | Out-Null
+      Press (Find 'Home' 'Button' $MainWindow); Start-Sleep -Milliseconds 700
+      (Find "$($Films[1])*" 'Button' $MainWindow).SetFocus(); Send-Key 'Menu'
+      Press (Find 'Play Next' 'MenuItem')
+      Find "$([char]0x201C)$($Films[1])$([char]0x201D) plays next*" 'Text' $MainWindow | Out-Null
+      Press (Find 'Return to video*' 'Button' $MainWindow); Start-Sleep -Seconds 1
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 2
+    }
+    $document = { Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1 | Get-Content -Raw | ConvertFrom-Json }
+    Step 'a film that was added after a private session and goes to the Trash while it plays costs no queue' {
+      & $goesOn
+      Copy-Item (Get-FilmPath $Films[1]) (Join-Path $env:RUNNER_TEMP 'kept.mkv') -Force
+      try {
+        Press (Find 'History' 'Button' $MainWindow)
+        Press (Find "More, $($Films[1])" 'Button' $MainWindow)
+        Press (Find 'Move to Trash…' 'MenuItem')
+        Press (Find 'Move to Trash' 'Button' $MainWindow)
+        Find 'Moved to Trash*' 'Text' $MainWindow | Out-Null
+        Press (Find 'Home' 'Button' $MainWindow)
+        foreach ($start in 'now', 'the next start') {
+          if ($start -ne 'now') { Stop-Player; Start-Player; Set-Size $MainWindow 1280 800 }
+          $now = Get-Waiting
+          Save-Picture "after the Trash, $start" $MainWindow
+          Write-Line "  ${start}: $($now.All)"
+          Assert ($now.Rows -eq 'The page of uicheck0001 / YouTube video') 'The queue is another one.'
+        }
+      } finally { Copy-Item (Join-Path $env:RUNNER_TEMP 'kept.mkv') (Get-FilmPath $Films[1]) -Force }
+    }
+    Step 'a queue that is shuffled after a private session begins with the video that waits' {
+      foreach ($turn in 1..2) { # the order is a matter of chance
+        & $goesOn
+        Assert (Open-UpNext) 'Up Next has not opened.'
+        Press (Find-Id 'ShuffleButton' $MainWindow); Start-Sleep -Milliseconds 700
+        Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 700
+        Close-Media
+        Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
+        Stop-Player
+        $kept = & $document
+        Write-Line "  it waits at $($kept.index) of $(@($kept.paths).Count), and plays in the order $($kept.playback.order -join ', ')"
+        Assert (@($kept.playback.order).Count -eq 3) 'It is not shuffled.'
+        Assert ($kept.playback.order[0] -eq $kept.index) 'It does not begin with what waits.'
+      }
+    }
     # Of what is changed in and after the session, the second stays with the queue that comes back (#1654).
     foreach ($way in 'the video is closed', 'a song is opened', 'the player quits') {
       Step "what was added after a private session, and Repeat, stay when $way, and what was added in it goes" {

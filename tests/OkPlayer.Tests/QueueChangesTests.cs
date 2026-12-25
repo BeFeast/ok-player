@@ -50,8 +50,31 @@ public sealed class QueueChangesTests
         var since = Since();
         _live.SetCurrent("b");
         Assert.True(_live.RemoveMedia("c"));
-        Assert.True(_live.RemoveMedia("v")); // the one it waits at
+        Assert.False(since.TookOut(_kept));
         Assert.Equal("v a b", Show(since.Onto(_kept)));
+        Assert.True(_live.RemoveMedia("v")); // the one it waits at
+        Assert.True(since.TookOut(_kept));
+    }
+
+    [Fact]
+    public void What_the_session_took_out_is_there_although_the_queue_waits_at_it()
+    {
+        _live.SetCurrent("a");
+        _live.RemoveMedia("v");
+        var since = Since();
+        _live.QueueInsert("a", ["last"], QueueInsertMode.Append);
+        Assert.False(since.TookOut(_kept));
+        Assert.Equal("v a b c last", Show(since.Onto(_kept)));
+    }
+
+    /// <summary>The session took it out, and the viewer chooses it to play next.</summary>
+    [Fact]
+    public void An_entry_that_is_put_in_again_comes_to_its_new_place()
+    {
+        _live.RemoveMedia("c");
+        var since = Since();
+        _live.QueueInsert("v", ["c"], QueueInsertMode.PlayNext);
+        Assert.Equal("v c a b", Show(since.Onto(_kept)));
     }
 
     [Fact]
@@ -94,6 +117,31 @@ public sealed class QueueChangesTests
         Assert.Equal("v next a b c last", Show(changed));
         Assert.Equal("v next c a b last", Played(changed));
         Assert.Equal("next", changed.PeekNext);
+    }
+
+    /// <summary>The queue has gone on when it is shuffled, or when the viewer jumps in it. What waits plays first, and everything
+    /// else is still to come.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Everything_plays_after_what_waits_when_the_other_queue_was_shuffled_elsewhere(bool shuffledBefore)
+    {
+        string[] items = [.. Enumerable.Range(0, 12).Select(number => $"{number}")];
+        for (int turn = 0; turn < 20; turn++) // the order is a matter of chance
+        {
+            var (kept, live) = (new Playlist(items, "0", sort: false), new Playlist(items, "0", sort: false));
+            kept.Shuffle = live.Shuffle = shuffledBefore;
+            var since = new QueueChanges(live, row => row);
+            live.SetCurrent("7");
+            live.Shuffle = true;
+            live.QueueInsert("7", ["last"], QueueInsertMode.Append);
+            Playlist changed = since.Onto(kept)!;
+            string[] played = Played(changed).Split(' ');
+            Assert.Equal("0", changed.Current);
+            Assert.Equal("0", played[0]);
+            Assert.Equal(items.Append("last").Order(), played.Order());
+            Assert.Equal(13, played.Distinct().Count());
+        }
     }
 
     [Fact]

@@ -28,7 +28,16 @@ internal sealed class QueueChanges(Playlist live, Func<string, string> rowOf)
     private readonly bool _shuffle = live.Shuffle;
     private readonly RepeatMode _repeat = live.Repeat;
 
-    /// <summary>The queue from before the session with these changes.</summary>
+    /// <summary>Whether the viewer has taken out what the queue from before the session waits at.</summary>
+    public bool TookOut(Playlist kept)
+    {
+        if (kept.CurrentIndex < 0)
+            return false;
+        Entry waits = Entries(kept, rowOf)[kept.CurrentIndex];
+        return _items.Contains(waits, SameEntry.Instance) && !Entries(live, rowOf).Contains(waits, SameEntry.Instance);
+    }
+
+    /// <summary>The queue from before the session with these changes. Not after <see cref="TookOut"/>.</summary>
     /// <returns>Null when nothing was changed.</returns>
     public Playlist? Onto(Playlist kept)
     {
@@ -37,9 +46,8 @@ internal sealed class QueueChanges(Playlist live, Func<string, string> rowOf)
         if (sameItems && !shuffles && live.Repeat == _repeat)
             return null;
 
-        // It comes back with the entry it waits at, also when that was taken out of the other one.
         Entry? current = kept.CurrentIndex >= 0 ? before[kept.CurrentIndex] : null;
-        List<Entry> items = Follow(before, _items, now, current);
+        List<Entry> items = Follow(before, _items, now, out _);
         var places = new Dictionary<Entry, int>(SameEntry.Instance);
         for (int i = 0; i < items.Count; i++)
             places[items[i]] = i;
@@ -47,8 +55,15 @@ internal sealed class QueueChanges(Playlist live, Func<string, string> rowOf)
         int[] order = [];
         if (shuffle)
         {
-            List<Entry> played = Follow(
-                InOrder(before, kept.ShuffledOrder), InOrder(_items, _order), InOrder(now, live.ShuffledOrder), current);
+            List<Entry> played = Follow(InOrder(before, kept.ShuffledOrder), InOrder(_items, _order),
+                InOrder(now, live.ShuffledOrder), out bool theirs);
+            // The other queue has gone on, and its order begins elsewhere. All of it is still to come here, as after
+            // Playlist.RebuildOrder.
+            if ((shuffles || theirs) && current is { } first)
+            {
+                played.RemoveAll(entry => SameEntry.Instance.Equals(entry, first));
+                played.Insert(0, first);
+            }
             order = [.. played.Select(entry => places[entry])];
         }
 
@@ -70,19 +85,19 @@ internal sealed class QueueChanges(Playlist live, Func<string, string> rowOf)
 
     /// <param name="kept">Before the session.</param>
     /// <param name="after">At its end.</param>
-    /// <param name="stays">Is not taken out.</param>
-    private static List<Entry> Follow(List<Entry> kept, List<Entry> after, List<Entry> now, Entry? stays)
+    /// <param name="theirs">The viewer has moved something since: then their order counts, otherwise the one from before the
+    /// session.</param>
+    private static List<Entry> Follow(List<Entry> kept, List<Entry> after, List<Entry> now, out bool theirs)
     {
         HashSet<Entry> before = kept.ToHashSet(SameEntry.Instance), then = after.ToHashSet(SameEntry.Instance),
             today = now.ToHashSet(SameEntry.Instance);
         bool Session(Entry entry) => then.Contains(entry) && !before.Contains(entry);
-        bool Removed(Entry entry) =>
-            then.Contains(entry) && !today.Contains(entry) && !(stays is { } one && SameEntry.Instance.Equals(entry, one));
+        // Taken out since, or taken out in the session and put in again since, perhaps elsewhere.
+        bool Leaves(Entry entry) => then.Contains(entry) != today.Contains(entry);
 
-        // The viewer has moved something since: then their order counts, otherwise the one from before the session.
-        bool moved = !after.Where(today.Contains).SequenceEqual(now.Where(then.Contains), SameEntry.Instance);
-        List<Entry> old = kept.FindAll(entry => !Removed(entry));
-        return moved ? Merge(now.FindAll(entry => !Session(entry)), old, _ => false) : Merge(old, now, Session);
+        theirs = !after.Where(today.Contains).SequenceEqual(now.Where(then.Contains), SameEntry.Instance);
+        List<Entry> old = kept.FindAll(entry => !Leaves(entry));
+        return theirs ? Merge(now.FindAll(entry => !Session(entry)), old, _ => false) : Merge(old, now, Session);
     }
 
     /// <summary>The first list, and what only the second one has: behind the entry that is before it there, or at the end

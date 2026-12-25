@@ -471,7 +471,7 @@ public sealed class JellyfinQueueReturn(
         {
             _lastPlayed = (row, duration > 0 && position >= duration - 1 ? 0 : position);
             // Started in a private session and watched on after it: its queue comes back there.
-            if (!resume.InPrivate && resume.PutAway is { } away && away.Source == row)
+            if (!resume.InPrivate && resume.PutAway is { } away && RowOf(away.Source) == RowOf(row))
                 away.MoveTo(_lastPlayed.Value.Position);
         }
         if (!_opened.ContainsKey(row))
@@ -550,6 +550,12 @@ public sealed class JellyfinQueueReturn(
     {
         if (_since is not { } since || _waited is not { } waited || resume.PutAway is not { Queue: { } kept } away)
             return;
+        if (since.TookOut(kept))
+        {
+            _since = null;
+            resume.LetPutAwayGo();
+            return;
+        }
         if (since.Onto(kept) is not { } changed)
             return;
         resume.Changed(away.With(changed));
@@ -559,6 +565,7 @@ public sealed class JellyfinQueueReturn(
     /// <summary>A file is gone, also from the queue that is put away.</summary>
     public void RemoveMedia(string path)
     {
+        BringOver(); // else it would come there afterwards, as something new
         resume.PutAway?.Queue?.RemoveMedia(path);
         Settle();
     }
@@ -579,7 +586,8 @@ public sealed class JellyfinQueueReturn(
         bool waits = Front is not null || LooksUpPage;
         double place = away.Position ?? 0;
         if (waits && player.Queue is { } now && away.Queue is { } before && now.Items.SequenceEqual(before.Items)
-            && now.CurrentIndex == before.CurrentIndex && (PlaceOf(player.Shown!) ?? 0) == place)
+            && now.CurrentIndex == before.CurrentIndex && now.Repeat == before.Repeat
+            && now.ShuffledOrder.SequenceEqual(before.ShuffledOrder) && (PlaceOf(player.Shown!) ?? 0) == place)
         {
             GiveBack(away, parked: false); // nothing of it was played or changed
             if (_pageReason.Length > 0 && !LooksUpPage)
@@ -660,7 +668,8 @@ public sealed class JellyfinQueueReturn(
     {
         if (resume.InPrivate || resume.Across)
             return false;
-        if (player.Active && resume.PutAway is { } before && before.Lane == lane && before.Source == player.Shown)
+        if (player.Active && resume.PutAway is { } before && before.Lane == lane
+            && player.Shown is { } shown && RowOf(before.Source) == RowOf(shown))
         {
             bool same = IsInFront(before), alone = player.Queue is { Count: 1 };
             if (!same && !alone)

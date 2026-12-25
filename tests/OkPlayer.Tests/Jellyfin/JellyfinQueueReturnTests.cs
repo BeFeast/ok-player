@@ -2003,6 +2003,94 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal([Page, File, "/films/after.mkv"], _player.Queue!.Items);
     }
 
+    /// <summary>It plays when it is moved to the Recycle Bin: the player unloads it, and only then takes it out of its queues.</summary>
+    [Fact]
+    public void What_was_added_after_a_private_session_and_is_gone_does_not_come_back_and_costs_no_queue()
+    {
+        PlaysThroughASession();
+        _player.Queue!.QueueInsert(Page, ["/films/after.mkv"], QueueInsertMode.PlayNext);
+        _player.Opens("/films/after.mkv", _player.Queue);
+        (_player.Queue, _player.Shown, _player.Active, _player.Place) = (null, null, false, null);
+        _return.RemoveMedia("/films/after.mkv");
+        _return.HistoryRemoved(["/films/after.mkv"], null);
+        Assert.Equal([Page, File], _player.Queue!.Items);
+        Assert.False(Resume.Withheld);
+        Assert.True(_core.OnDisk);
+        Assert.Equal([Page, File], Quit()!.Value.Items);
+    }
+
+    /// <summary>The queue has gone on, and the viewer takes the video out of it.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_video_that_the_viewer_takes_out_after_the_session_does_not_come_back(bool clears)
+    {
+        PlaysThroughASession();
+        _player.Queue!.QueueInsert(Page, ["/films/after.mkv"], QueueInsertMode.PlayNext);
+        _player.Opens("/films/after.mkv", _player.Queue);
+        Assert.True(clears ? _player.Queue.ClearQueue() : _player.Queue.RemoveMedia(Page));
+        _player.Closes();
+        Assert.Null(_return.Front);
+        Assert.Null(_player.Queue);
+        Assert.False(_core.OnDisk);
+        Assert.Null(Quit());
+    }
+
+    /// <summary>In the session the viewer changes how the queue plays, and nothing plays.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Play_modes_of_a_private_session_go_with_it_when_the_video_only_waited(bool repeats)
+    {
+        StartInAVideo();
+        Private(true);
+        if (repeats)
+            _player.Queue!.Repeat = RepeatMode.All;
+        else
+            _player.Queue!.Shuffle = true;
+        Private(false);
+        Assert.Equal((RepeatMode.Off, false), (_player.Queue!.Repeat, _player.Queue.Shuffle));
+        AssertTheVideoWaits();
+    }
+
+    /// <summary>In the session something else of its queue plays, and after it the film, which gets a location then.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task A_Jellyfin_film_that_is_watched_on_after_the_session_waits_where_it_was_left(bool chosen) => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        var waiting = _core.Take([_film, File], 0, Left);
+        (_player.Queue, _player.Shown, _player.Active) = (waiting.Playlist, _film, false);
+        _return.CameBack(waiting);
+        await SettledAsync();
+        SetPrivate(true);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _player.Opens(File, _player.Queue!);
+        _return.Plays(10, 600);
+        SetPrivate(false);
+        Assert.NotNull(Resume.PutAway);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _player.Choice++;
+        _return.Open(_player.Queue!.Items[0]);
+        await SettledAsync();
+        Assert.True(_player.Active);
+        Assert.NotEqual(_film, _player.Shown);
+        _return.Plays(Left, 7200);
+        _return.Plays(3000, 7200);
+        if (chosen)
+        {
+            Assert.True(_return.ChosenAnew(MediaLane.Video)); // it is the same queue
+            Assert.Equal((null, false), (Resume.PutAway, Resume.Guest));
+            return;
+        }
+        _player.Closes();
+        Assert.Equal(3000, _return.Front!.Position);
+        Assert.Equal(2, _player.Queue!.Items.Count);
+    });
+
     /// <summary>What was chosen in the session opens after it, over the queue that plays on, and then the account goes with the
     /// locations of its titles.</summary>
     [Fact]
