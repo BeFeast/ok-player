@@ -36,7 +36,7 @@ $sharedGates = @(
   'Assert the shipping installer artifacts exist',
   'Install the packaged application',
   'Assert the installed tree is complete',
-  'Assert the bundled ffmpeg runs',
+  'Assert the bundled ffmpeg is the pinned build and runs',
   'Assert the bundled yt-dlp runs',
   'Assert the bundled Deno runs',
   'Arm crash-dump collection for the installed app',
