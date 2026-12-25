@@ -13,6 +13,11 @@ public sealed class MpvContext : IDisposable
     private MpvHandle _handle;
     private Thread? _eventThread;
     private volatile bool _disposed;
+    private static int _running;
+
+    /// <summary>How many engines there are in the process, with those that <see cref="Dispose"/> had to leave alone.</summary>
+    public static int Running => Volatile.Read(ref _running);
+
     // Closes the check-then-call gap after IsDown, so that an off-thread caller can't use a freed handle. The event pump is
     // not counted: it blocks in mpv_wait_event(-1), and Dispose joins it before it destroys anything.
     private readonly NativeCalls _calls = new();
@@ -40,6 +45,7 @@ public sealed class MpvContext : IDisposable
         _handle = MpvNative.mpv_create();
         if (!_handle.IsValid)
             throw new InvalidOperationException("mpv_create() returned null — libmpv-2.dll could not initialize.");
+        Interlocked.Increment(ref _running);
     }
 
     /// <summary>Point the loader at a bundled libmpv-2.dll. Call before constructing any MpvContext.</summary>
@@ -299,6 +305,7 @@ public sealed class MpvContext : IDisposable
             {
                 MpvNative.mpv_terminate_destroy(_handle);
                 _handle = default;
+                Interlocked.Decrement(ref _running);
             }
             // If the pump or a call is still stuck, leak the handle rather than risk a use-after-free.
         }

@@ -26,6 +26,28 @@ public static class ClosingWork
 }
 
 /// <summary>
+/// How the process ends once the last window has closed: as every program does, or at once when something in it was left
+/// alone. An ordinary exit lets every library say goodbye, and one whose threads were stopped in the middle of something may
+/// wait there for ever.
+/// </summary>
+/// <param name="engines">How many video engines are still there. One can be left alone without anybody saying so.</param>
+/// <param name="exit">The ordinary way.</param>
+/// <param name="kill">At once. Everything the viewer has must be saved by then.</param>
+public sealed class ProcessEnd(Func<int> engines, Action exit, Action kill)
+{
+    private volatile bool _leftAlone;
+
+    /// <summary><see cref="ClosingWork.Finish"/> of the last things. Who does not make it changes how the process ends.</summary>
+    public void Finish(TimeSpan limit, Action<string> log, params (string Name, Action Work)[] work)
+    {
+        if (!ClosingWork.Finish(limit, log, work))
+            _leftAlone = true;
+    }
+
+    public void Now() => (_leftAlone || engines() > 0 ? kill : exit)();
+}
+
+/// <summary>
 /// Stands by while the UI thread does something at the close that cannot be given a limit, such as taking the video engine
 /// apart: that has to happen on the UI thread, and libmpv may wait there for a file that a dead network share never delivers.
 /// When it takes too long, what the viewer has is saved from here and the process ends under it. Dispose it when it is done.

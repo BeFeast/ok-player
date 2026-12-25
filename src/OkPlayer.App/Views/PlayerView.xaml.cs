@@ -306,13 +306,14 @@ public sealed partial class PlayerView : UserControl
         // Their gate holders use ConfigureAwait(false), so neither needs this dispatcher to exit.
         // One that reads from a drive that is gone may never end. It has nothing of the viewer's to save.
         Log.Step("player shutdown: waiting for thumbnail engines");
-        OkPlayer.Core.ClosingWork.Finish(ThumbnailCloseLimit, Log.Warn,
+        Program.Ending.Finish(ThumbnailCloseLimit, Log.Warn,
             ("the engine of the seek previews", _thumbs.Dispose), ("the pictures of History", _posters.Dispose));
         Log.Step("player shutdown: done");
     }
 
-    /// <summary>How long the video engine may take to end. It needs a fraction of a second, or 5 s when its event thread is
-    /// stuck.</summary>
+    /// <summary>How long the video engine may take to end. It needs a fraction of a second. When it is stuck it waits up to
+    /// 5 s for its event thread and up to 5 s more for the calls that have begun, which can be longer than this. Everything is
+    /// saved then all the same, and the viewer waits less.</summary>
     private static readonly TimeSpan EngineCloseLimit = TimeSpan.FromSeconds(6);
 
     /// <summary>The same for the engines of the small pictures; <see cref="OkPlayer.Core.PosterQueue"/> takes up to 3 s.</summary>
@@ -325,6 +326,7 @@ public sealed partial class PlayerView : UserControl
         ("the queue for the next start", _queueResume.Finish),
         ("the place in a Jellyfin film", () => _jellyfin?.Saved(JellyfinCloseLimit)),
         ("the export of a clip", () => _clipDialog?.Stop()),
+        ("the audio for Scribe", () => _scribeWindow?.StopSending()),
         ("the save of a video", _saveVideo.Dispose),
         ("karaoke", App.Karaoke.Dispose));
 
