@@ -1182,6 +1182,62 @@ mod tests {
         assert!(!state.playlist.list().items().contains(&film));
     }
 
+    /// The page of the last start waits while a folder is read over it, and the player closes.
+    #[test]
+    fn a_waiting_queue_under_a_folder_that_is_read_goes_only_with_its_own_file() {
+        use okp_core::{media_lanes::MediaLane, playlist::Playlist};
+        for own in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let film = root.path().join("film.mkv");
+            fs::write(&film, b"fixture").unwrap();
+            let page = PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".to_owned());
+            let film = PlaylistItem::Local(film);
+            let list = Playlist::from_items(vec![page.clone(), film.clone()], Some(&page), false);
+            let start = |side: &mut okp_core::queue_handoff::ShellQueueResume| {
+                side.launch(Some(root.path()), false, false, true);
+                side.player_ready();
+            };
+            let mut last = okp_core::queue_handoff::ShellQueueResume::default();
+            start(&mut last);
+            last.wait(page.clone(), 30.0);
+            let front = okp_core::queue_handoff::FrontQueue {
+                playlist: Some(&list),
+                lane: MediaLane::Video,
+                source: None,
+                position: None,
+                private_session: false,
+                resume_enabled: true,
+            };
+            let grace = Duration::from_secs(20);
+            let writer = last.quit(&front, grace).expect("the page is saved");
+            writer.join().unwrap();
+
+            let state = player_with(root.path(), &film);
+            let mut player = state.borrow_mut();
+            start(&mut player.queue_resume);
+            while player.queue_resume.take().is_none() {
+                assert!(player.queue_resume.is_reading(), "it did not come back");
+                thread::sleep(Duration::from_millis(2));
+            }
+            player.queue_resume.wait(page.clone(), 30.0);
+            player.playlist = list.into();
+            let folder = PlaylistItem::Local(root.path().to_owned());
+            player.playlist.open(&[folder], Vec::new());
+            assert!(player.playlist.is_opening());
+            drop(player);
+            assert!(crate::queue_resume::save_queue_for_next_start(&state, grace).is_none());
+
+            let gone = if own {
+                film
+            } else {
+                PlaylistItem::Local(root.path().join("other.mkv"))
+            };
+            crate::queue_resume::forget_source(&mut state.borrow_mut(), &gone);
+            let left = okp_core::queue_resume::latest(root.path()).is_some();
+            assert_eq!(left, !own);
+        }
+    }
+
     /// The song that goes was never in the queue that waits under it.
     #[test]
     fn a_song_that_reaches_the_trash_as_the_player_closes_leaves_the_waiting_queue() {

@@ -167,7 +167,8 @@ pub struct ShellQueueResume {
 /// The queue that is written, or was, for the next start.
 #[derive(Debug)]
 struct Saved {
-    /// Nothing when it is the one of the last start, which nobody has seen.
+    /// Nothing when it is not known: the one of the last start, which nobody has seen, or the one
+    /// that waits, until [`ShellQueueResume::kept_rows`].
     list: Option<Playlist>,
     /// It must not come back. Held while the document is published.
     taken_back: Arc<Mutex<bool>>,
@@ -603,7 +604,7 @@ impl ShellQueueResume {
             } else if self.kept {
                 // The one in front, which waits, is on disk as it is.
                 self.saved = Some(Saved {
-                    list: Some(front.playlist.cloned().unwrap_or_default()),
+                    list: front.playlist.cloned(),
                     taken_back: Arc::default(),
                 });
             }
@@ -627,6 +628,21 @@ impl ShellQueueResume {
                 }
             })
             .ok()
+    }
+
+    /// The queue that waits stayed on disk at [`Self::quit`], while an open that would replace it
+    /// was being read. These are its rows.
+    pub fn kept_rows(&mut self, list: &Playlist) {
+        let place = self.place.as_ref().map(|place| &place.row);
+        if let Some(saved) = &mut self.saved
+            && saved.list.is_none()
+            && list
+                .current()
+                .zip(place)
+                .is_some_and(|(row, place)| same_row(row, place))
+        {
+            saved.list = Some(list.clone());
+        }
     }
 
     /// `source` left History after [`Self::quit`]: as before it, a queue that holds it does not
@@ -899,6 +915,23 @@ mod tests {
                 side.forget_saved(&url("https://example.test/song"));
                 assert!(start(dir.path()).1.is_some(), "the queue is gone");
             }
+        }
+    }
+
+    #[test]
+    fn a_queue_that_waits_while_a_folder_is_read_is_known_by_its_rows_at_the_quit() {
+        for (gone, comes_back) in [(NEXT, false), ("https://example.test/other", true)] {
+            let dir = closed_in_a_page();
+            let (mut side, shown) = start(dir.path());
+            let (list, _) = shown.unwrap();
+            let reading = FrontQueue {
+                playlist: None,
+                ..front(&list, None)
+            };
+            quit(&mut side, &reading);
+            side.kept_rows(&list);
+            side.forget_saved(&url(gone));
+            assert_eq!(start(dir.path()).1.is_some(), comes_back, "{gone}");
         }
     }
 

@@ -1215,7 +1215,11 @@ pub(crate) fn save_queue_for_next_start(
         private_session: state.private_session,
         resume_enabled: state.settings.resume_enabled(),
     };
-    state.queue_resume.quit(&front, grace)
+    let writer = state.queue_resume.quit(&front, grace);
+    if state.playlist.is_opening() {
+        state.queue_resume.kept_rows(state.playlist.list());
+    }
+    writer
 }
 
 /// The viewer removed `source` from History: a queue that holds it is not kept.
