@@ -2383,3 +2383,35 @@ fn a_video_that_waits_again_after_a_private_session_is_named_to_the_phone() {
         assert!(!unnamed(&run));
     }
 }
+
+#[test]
+fn what_a_private_session_chose_opens_after_it_without_costing_the_waiting_queue() {
+    for opens in [true, false] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        let public = run.items();
+        run.private(true);
+        run.private(false);
+        run.poll();
+        crate::queue_resume::opens_late_from_private(&mut run.state.borrow_mut());
+        if opens {
+            assert!(crate::music_lane::start_lane(
+                &run.state,
+                MediaLane::Video,
+                vec![folder.item(4)],
+                0,
+                0.0
+            ));
+            chosen_in_private(&mut run.state.borrow_mut());
+            run.until_loaded();
+            run.is_told_to_nobody();
+            clear_loaded_media_state(&run.state);
+        }
+        run.until_the_video_waits();
+        run.poll();
+        assert_eq!((run.items(), run.place()), (public.clone(), Some(77.0)));
+        assert!(!run.state.borrow().playlist.is_kept_from_next_start());
+        run.stop();
+        folder.comes_back(&public);
+    }
+}
