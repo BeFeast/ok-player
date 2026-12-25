@@ -401,6 +401,9 @@ fn the_videos_of_a_private_queue_are_looked_up_without_the_sign_in_after_the_ses
         set_private_session(&mut state.borrow_mut(), false);
         settle_playlist(&state);
         settle(&state);
+        // The session is off, so the card does not ask to turn it off, and a retry stays private.
+        let card = state.borrow().last_load_diagnostic.clone().unwrap().message;
+        assert!(card.contains("Open the video again to use it."), "{card}");
         let first = asked();
         assert!(
             first.contains("guest") && !first.contains("signed"),

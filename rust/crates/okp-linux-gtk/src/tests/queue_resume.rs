@@ -2555,11 +2555,12 @@ fn the_desktop_is_told_nothing_of_a_private_queue_that_plays_on() {
     let shown = |run: &Run| {
         let mut state = run.state.borrow_mut();
         state.now_playing.details.artist = Some("Someone".to_owned());
-        mpris_snapshot_from_state(&state, Some(run_playback(&state)))
+        let playback = PlaybackState {
+            duration: Some(120.0),
+            ..PlaybackState::default()
+        };
+        mpris_snapshot_from_state(&state, Some(playback))
     };
-    fn run_playback(state: &PlayerState) -> PlaybackState {
-        state.mpv.as_ref().unwrap().observed_playback_state()
-    }
     run.private(true);
     let rows = [0, 1, 2].map(|index| folder.item(index)).to_vec();
     assert!(play_list(&run.state, rows.clone()));
