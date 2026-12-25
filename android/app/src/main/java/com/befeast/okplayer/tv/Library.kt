@@ -29,11 +29,16 @@ data class Item(
     val video: Video? = null,
 )
 
+/** A folder as one library lists it. */
+data class ClosedFolder(val root: String, val id: String)
+
 /** The core's answer to one Jellyfin action. */
 data class Reply(
     val error: String? = null,
     val expired: Boolean = false,
     val accessDenied: Boolean = false,
+    /** What the core has closed with the folder that the server refused. */
+    val closed: List<ClosedFolder> = emptyList(),
     val code: String? = null,
     val user: String? = null,
     val libraries: List<Item>? = null,
@@ -56,6 +61,8 @@ data class Reply(
                 error = json.text("error"),
                 expired = json.optBoolean("expired"),
                 accessDenied = json.optBoolean("accessDenied"),
+                closed = json.optJSONArray("closed")?.objects().orEmpty()
+                    .map { ClosedFolder(it.getString("root"), it.getString("id")) },
                 code = json.text("code"),
                 user = json.text("user"),
                 libraries = json.optJSONArray("libraries")?.objects()?.map(::item),
