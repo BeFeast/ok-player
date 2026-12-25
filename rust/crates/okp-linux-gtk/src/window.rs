@@ -907,6 +907,12 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
                     prefix: "idle-shelf",
                     css_class: "okp-continue-shelf",
                 },
+                // Continue, then Recently played: whether one covers the other.
+                NestedPlanes {
+                    host: "welcome",
+                    prefix: "home-section",
+                    css_class: "okp-home-section",
+                },
                 NestedPlanes {
                     host: "welcome",
                     prefix: "idle-actions",
