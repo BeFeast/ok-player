@@ -28,8 +28,8 @@ impl LibrarySurface {
             self.policy_owed.set(false);
             // Signed in during a private session. What follows comes back here.
             *self.chosen_title.borrow_mut() = chosen;
+            self.epoch.set(self.epoch.get() + 1);
             self.apply_visibility_mode(user, false, true);
-            self.epoch.set(self.epoch.get() + 1); // the folder that is open stays open
             return;
         }
         let chosen = chosen.or(self.chosen_title.take());
@@ -212,7 +212,8 @@ impl LibrarySurface {
             && self.is_signed_in()
             && self.takes_a_policy()
             && !self.costs_a_place(open)
-            && (film || self.pages_asked.get() == 0)
+            // The page that the viewer waits for would never arrive.
+            && self.pages_asked.get() == 0
         {
             self.renew_policy();
         }

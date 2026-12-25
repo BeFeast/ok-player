@@ -2477,7 +2477,7 @@ impl LibrarySurface {
             self.set_notice(Some(
                 error.unwrap_or("This library is no longer available."),
             ));
-            // The policy that follows takes the notice away. It goes at once: the viewer asked.
+            // The policy that follows takes the notice away, and goes without a pause: the viewer asked.
             self.show_toast(error.unwrap_or("This library is no longer available."));
             self.look_again();
             self.status.set_visible(false);

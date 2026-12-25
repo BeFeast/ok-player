@@ -503,19 +503,32 @@ fn a_folder_that_is_opened_while_the_way_to_it_is_listed_again_opens() {
     });
 }
 
-/// The policy of the private session is replaced at its end, and the open folder stays.
+/// A policy is due for the film as the viewer asks for more of a folder.
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
-fn the_open_folder_stays_when_the_private_session_ends() {
+fn a_policy_waits_for_the_page_that_the_viewer_asked_for() {
     on_gtk_thread(|| {
         let server = many_albums();
         let folder = tempfile::tempdir().unwrap();
-        let player = Player::signed_in_private(&server, folder.path());
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let film = player.open(FILM);
+        player.is_on_screen(&film);
+        player.poll_at(20.0);
         player.library.open_root(MUSIC);
         player.settle();
-        assert_eq!(player.albums_listed(), 36);
-        player.set_private(false);
-        assert!(!player.library.private_policy.get());
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.set_show_adult(true);
+        player.settle();
+        server.host.away.store(false, Ordering::SeqCst);
+        assert!(player.library.policy_owed.get());
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(3000));
+        player.library.policy_failed.set(long_ago);
+        player.library.load_more();
+        player.poll_at(21.0);
+        player.poll_at(22.0);
+        assert!(!player.library.policy_owed.get(), "it is sent after that");
+        assert!(player.library.more_button.is_sensitive(), "still loading");
         assert_eq!(player.albums_listed(), 36);
         player.load_more_albums();
         assert_eq!(player.albums_listed(), 72);
