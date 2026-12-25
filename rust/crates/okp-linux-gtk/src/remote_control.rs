@@ -242,6 +242,11 @@ impl RemoteControl {
         self.private_source.opened = Some(source);
     }
 
+    /// What waited before the session is in front again.
+    pub(crate) fn nothing_private_is_open(&mut self) {
+        self.private_source.opened = None;
+    }
+
     pub(crate) fn is_unnamed(&self, source: u64) -> bool {
         self.private_source.is(source)
     }
@@ -255,7 +260,7 @@ impl RemoteControl {
         self.private_source.parked
     }
 
-    /// The parked lane did not open and is parked again.
+    /// Another source is parked than [`Self::source_parked`] saw.
     pub(crate) fn parked_again(&mut self, unnamed: bool) {
         self.private_source.parked = unnamed;
     }

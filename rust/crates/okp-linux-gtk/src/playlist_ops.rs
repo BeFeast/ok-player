@@ -696,8 +696,10 @@ pub(crate) fn settle_playlist(state: &Rc<RefCell<PlayerState>>) -> Option<&'stat
 /// source, then tell the playlist how it went so that the cursor moves only when it loaded.
 pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) -> bool {
     let new_media = open.opens_new_queue();
+    let replays = open.replays_current();
+    let source_before = state.borrow().source_generation;
     let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
-    let loaded = if open.replays_current() {
+    let loaded = if replays {
         restart_current_file(state)
     } else {
         // An automatic advance does not save the previous item's progress as a user choice:
@@ -720,9 +722,20 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
             let private = state.private_session || across_private;
             state.playlist.new_queue_opened(private);
         }
-        // A lane that comes back is what it was before: see `music_lane::swap_lanes`.
-        if outcome != OpenOutcome::Refused && state.playlist.is_private() && !state.lane_opening {
-            chosen_in_private(&mut state);
+        // A lane that comes back is what it was before: see `music_lane::swap_lanes`. So is a file
+        // that repeats.
+        if !state.lane_opening && !replays {
+            if outcome != OpenOutcome::Refused {
+                if state.playlist.is_private() {
+                    chosen_in_private(&mut state);
+                }
+            } else if (state.playlist.is_private() || across_private)
+                && state.source_generation != source_before
+            {
+                // Its failure card names it, and its queue may still be the one before.
+                let source = state.source_generation;
+                state.remote.keep_unnamed(source);
+            }
         }
         let state = &mut *state;
         forget_replay_on_reach_outside(&mut state.replay_on_reach, state.playlist.list().items());
@@ -736,6 +749,14 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     // A lane that comes back goes on where it was.
     if loaded && !state.borrow().lane_opening {
         item_begins(state);
+        let state = state.borrow();
+        // The library keeps places of its own, and to it this film has just begun.
+        if state.playlist.is_private()
+            && !state.private_session
+            && let Some(url) = &state.current_url
+        {
+            okp_core::jellyfin::film_in_private(url, 0.0, true);
+        }
     }
     loaded
 }
