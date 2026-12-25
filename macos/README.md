@@ -94,8 +94,8 @@ done
 prefix (`OKP_MPV_PREFIX`), into an empty `OKP_MACOS_OUTPUT`, with an isolated
 `CARGO_TARGET_DIR`:
 
-1. It runs the Rust tests (`scripts/macos-unit-tests.sh`: okp-ffi, okp-session and the
-   library tests of okp-core) and builds the opt-in `live-mpv` dylib of okp-ffi.
+1. It runs the Rust tests (`scripts/macos-unit-tests.sh`: okp-ffi, okp-session, okp-mpv
+   and the library tests of okp-core) and builds the opt-in `live-mpv` dylib of okp-ffi.
 2. It copies that dylib and the whole runtime dylib closure into a staging directory
    and rewrites install names and absolute references to `@rpath`.
 3. It writes the document types okp-core generates

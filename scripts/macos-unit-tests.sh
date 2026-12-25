@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# The unit tests of the macOS app: okp-ffi, okp-session and okp-core on macOS, and the Swift
-# package. scripts/build-macos-preview.sh runs all of them. The hosted workflow runs one stage
+# The unit tests of the macOS app: okp-ffi, okp-session, okp-mpv and okp-core on macOS, and the
+# Swift package. scripts/build-macos-preview.sh runs all of them. The hosted workflow runs one stage
 # per step, on whichever Mac took them (UNIT_PARTS in scripts/verify-macos-shards.py).
 #
 #   macos-unit-tests.sh STAGE...
 #     ffi            the okp-ffi library tests with the engine linked
-#     session-build  compile the okp-session tests
-#     session        run them: they drive the pinned libmpv through the session and its C ABI
+#     session-build  compile the tests of okp-session and okp-mpv
+#     session        run them: they drive the pinned libmpv through the session and its C ABI,
+#                    and directly
 #     core           okp-core's macOS-only tests and the document-type generator's
 #     swift-inputs   take what the Swift package needs from OKP_MACOS_RECEIPT, the folder with
 #                    the packaged app, instead of from a build on this Mac
@@ -15,7 +16,7 @@
 #
 # Needs OKP_MPV_PREFIX and CARGO_TARGET_DIR for the Rust stages, and OKP_MACOS_WORK, a folder
 # without spaces in its path, for the Swift ones: Frameworks/ in it holds the dylibs they load.
-# The session tests make small videos with ffmpeg: OKP_VERIFY_FFMPEG, or else the one in PATH.
+# These tests make small videos with ffmpeg: OKP_VERIFY_FFMPEG, or else the one in PATH.
 set -Eeuo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 package="$root/macos"
@@ -70,8 +71,8 @@ test $# -gt 0 || { echo "usage: macos-unit-tests.sh STAGE..." >&2; exit 64; }
 for stage in "$@"; do
   case "$stage" in
     ffi) with_engine --lib -p okp-ffi --features live-mpv ;;
-    session-build) with_engine -p okp-session --no-run ;;
-    session) with_ffmpeg with_engine -p okp-session ;;
+    session-build) with_engine -p okp-session -p okp-mpv --no-run ;;
+    session) with_ffmpeg with_engine -p okp-session -p okp-mpv ;;
     core) cargo_test --features signed-updates --lib -p okp-core ;;
     swift-inputs) swift_inputs ;;
     swift-build) swift_package build --build-tests ;;

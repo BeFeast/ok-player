@@ -47,7 +47,7 @@ fn the_content_switch_in_settings_goes_on_and_off() {
 type Given = Rc<RefCell<Vec<Vec<String>>>>;
 
 /// The Music page over the library of `player`.
-fn music_page(player: &Player) -> (Rc<crate::music_view::MusicSurface>, Given) {
+pub(super) fn music_page(player: &Player) -> (Rc<crate::music_view::MusicSurface>, Given) {
     let window = gtk::ApplicationWindow::builder().build();
     let music = crate::music_view::MusicSurface::new(&window, Rc::clone(&player.state));
     music.set_library(&player.library);
@@ -63,7 +63,7 @@ fn music_page(player: &Player) -> (Rc<crate::music_view::MusicSurface>, Given) {
     (music, given)
 }
 
-fn found(music: &crate::music_view::MusicSurface) -> Vec<String> {
+pub(super) fn found(music: &crate::music_view::MusicSurface) -> Vec<String> {
     let found = music.search_albums("Album", 10);
     found.into_iter().map(|album| album.title).collect()
 }
@@ -237,7 +237,7 @@ fn shown_all(server: &Server, folder: &Path) -> Player {
 }
 
 impl Player {
-    fn lists_on_home(&self) -> Vec<String> {
+    pub(super) fn lists_on_home(&self) -> Vec<String> {
         let model = self.library.model.borrow();
         let mut ids: Vec<_> = model
             .home_movies

@@ -585,6 +585,11 @@ impl Jellyfin {
                         if reply["accessDenied"] == true {
                             // Saved rows were proven one by one, not through a folder.
                             let closed = self.libraries.take_refused();
+                            let folders = closed.iter().map(|(root, folder)| {
+                                json!({"root":root.simple().to_string(),
+                                    "id":folder.simple().to_string()})
+                            });
+                            reply["closed"] = folders.collect();
                             if let Some(stream) = &mut self.tv_stream {
                                 let TvStream { id, source, .. } = stream;
                                 if !source.survives(&closed, &self.catalogue, id) {
