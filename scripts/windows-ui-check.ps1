@@ -6058,19 +6058,31 @@ Scenario 'stopped-queue' {
       }
     }
     }
-    Step 'Add to Queue puts a song into it' {
+    Step 'a song that is added to it plays after the one where it stands' {
       & $in {
         Stop-AlbumQueue $server
         Add-OwnSong 'Slow Water'
         Write-Line "  the Music window says '$MusicSaid'"
         [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Start-Stopped
+        Assert-Named 'Evening Tide' 'Play on the bar'
+        Skip-Song
+        Assert-Named 'Slow Water' 'the next one'
+      }
+    }
+    Step 'the bar offers Up Next when a song was added' {
+      & $in {
+        Stop-AlbumQueue $server
+        Add-OwnSong 'Slow Water'
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Start-Sleep -Seconds 1
         Save-Picture 'a song was added to the queue that has stopped' $MainWindow
         $button = Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'WaitingUpNextButton' -and -not $_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
-        Assert $button 'There is no Up Next: the queue has one entry.'
+        Assert $button 'The bar has no Up Next, though the queue has two entries.'
         Press $button; Start-Sleep -Milliseconds 700
         $rows = Get-UpNext
         Write-Line "  Up Next: $($rows -join ' / ')"
-        Assert ($rows -match 'Evening Tide$' -and $rows -match 'Slow Water$') 'The song was not added.'
+        Assert ($rows -match 'Evening Tide$' -and $rows -match 'Slow Water$') 'The song is not in Up Next.'
       }
     }
   } finally { if (-not $Panel.HasExited) { $Panel.Kill() } }
