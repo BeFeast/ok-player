@@ -749,6 +749,8 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     let replays = open.replays_current();
     let source_before = state.borrow().source_generation;
     let across_private = new_media && state.borrow_mut().playlist.take_open_across_private();
+    // Now, and not after the load: that can put another queue in front.
+    let private_queue = !new_media && state.borrow().playlist.is_private();
     let loaded = if replays {
         restart_current_file(state)
     } else {
@@ -793,10 +795,10 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         // that repeats.
         if !state.lane_opening && !replays {
             if outcome != OpenOutcome::Refused {
-                if state.playlist.is_private() {
+                if private_queue || state.playlist.is_private() {
                     chosen_in_private(&mut state);
                 }
-            } else if (state.playlist.is_private() || across_private)
+            } else if (private_queue || state.playlist.is_private() || across_private)
                 && state.source_generation != source_before
             {
                 // Its failure card names it, and its queue may still be the one before.
