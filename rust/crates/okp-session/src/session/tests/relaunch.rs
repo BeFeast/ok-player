@@ -374,6 +374,7 @@ fn relaunch_a_queue_whose_disk_has_not_answered_stays_for_the_next_launch() {
         },
     };
     let clear = || history(HistoryAction::Clear {});
+    let discard = || Command::DiscardQueueResume {};
     let cases = [
         (vec![], true),
         (vec![private(true)], true),
@@ -384,6 +385,10 @@ fn relaunch_a_queue_whose_disk_has_not_answered_stays_for_the_next_launch() {
         (vec![resume(false)], false),
         (vec![clear()], false),
         (vec![private(true), clear()], false),
+        (vec![private(true), discard()], true),
+        (vec![private(true), discard(), clear()], false),
+        (vec![private(true), link(), clear()], false),
+        (vec![link(), clear()], false),
         (vec![title()], false),
         (vec![link(), title()], false),
         (vec![private(true), private(false), title()], false),
