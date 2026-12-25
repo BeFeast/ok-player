@@ -1005,7 +1005,9 @@ pub(crate) fn toggle_auto_advance(state: &Rc<RefCell<PlayerState>>, status_toast
 /// Turn the private session on or off, for the shell and its session history together.
 pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     if state.private_session != enabled {
-        state.remote.private_switched(state.source_generation);
+        state
+            .remote
+            .private_switched(enabled, state.source_generation);
         // As in the shared session, a link that is still being checked belongs to the time before.
         state.window_open_serial = state.window_open_serial.wrapping_add(1);
         state.links_void_before = state.window_open_serial;
@@ -1037,7 +1039,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
     state.karaoke.set_private(enabled);
     // Its queue is still looked up without the viewer's sign-in once it is over.
-    let private = enabled || state.playlist.is_private();
+    let private = crate::playlist_ops::names_nothing(state);
     crate::playlist_ops::look_up_in_private(state, private);
     if let Some(posters) = &state.url_posters {
         posters.set_private(enabled);

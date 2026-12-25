@@ -1260,7 +1260,7 @@ impl Run {
 }
 
 #[test]
-fn retry_after_a_private_session_goes_on_from_history_and_the_queue_comes_back() {
+fn retry_after_a_private_session_goes_on_at_its_own_place_and_stays_private() {
     // Refused at once, and broken off at a place reached in private.
     for reached in [None, Some(2400.0)] {
         let folder = Folder::new();
@@ -1278,12 +1278,17 @@ fn retry_after_a_private_session_goes_on_from_history_and_the_queue_comes_back()
         }
         run.private(false);
         run.answer_with(&folder, NEVER);
-        assert!(crate::queue_resume::retry(&run.state, PAGE));
-        assert_eq!(run.place(), Some(1200.0));
+        retry_failed_media(&run.state);
+        assert_eq!(run.place(), Some(reached.unwrap_or(0.0)));
+        {
+            let state = run.state.borrow();
+            let page = PlaylistItem::Url(PAGE.to_owned());
+            assert!(state.history.is_source_suppressed(&page));
+            assert!(names_nothing(&state) && state.url_resolver.is_private());
+        }
+        assert_eq!(run.in_history(), Some(1200.0));
         run.stop();
-        let run = folder.start();
-        run.until_a_video_waits();
-        assert_eq!(run.place(), Some(1200.0));
+        assert!(!folder.page_document().exists());
     }
 }
 
@@ -2299,6 +2304,7 @@ fn a_private_film_that_comes_back_from_under_a_song_is_told_to_nobody() {
         } else {
             // It was open and named before the session, which has shown nothing of it.
             run.is_public();
+            assert!(!names_nothing(&run.state.borrow()));
         }
     }
 }
@@ -2584,4 +2590,314 @@ fn the_desktop_is_told_nothing_of_a_private_queue_that_plays_on() {
     assert_ne!(desktop.title, "OK Player");
     assert_eq!(desktop.tracklist.len(), 3);
     assert!(desktop.uri.is_some() && desktop.artist.is_some());
+}
+
+#[test]
+fn retry_repeats_the_choice_of_the_viewer_as_private_as_it_was() {
+    let site = "https://example.com/episode";
+    for what in ["a file", "a page", "a video", "a video in a queue"] {
+        for (private, session_after) in [(true, false), (false, false), (false, true)] {
+            let case = format!("{what}, private: {private}, a session after it: {session_after}");
+            let folder = Folder::new();
+            let run = folder.start();
+            run.answer_with(&folder, NEVER);
+            {
+                let mut state = run.state.borrow_mut();
+                state.settings.set_replay_cache_enabled(true);
+                state.replay_cache = crate::replay_cache::ReplayCacheRuntime::with_tool_for_tests(
+                    folder.root.path().join("replay"),
+                );
+            }
+            run.session(private);
+            match what {
+                "a file" => load_media_path(&run.state, folder.files[0].clone()),
+                "a page" => load_media_url(&run.state, site.to_owned()),
+                "a video" => load_media_url(&run.state, PAGE.to_owned()),
+                _ => {
+                    let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
+                    assert!(play_list(&run.state, rows));
+                }
+            }
+            run.session(session_after);
+            run.session(false);
+            let before = run.state.borrow().source_generation;
+            retry_failed_media(&run.state);
+
+            let state = run.state.borrow();
+            assert_ne!(state.source_generation, before, "{case}");
+            let source = current_history_source(&state).unwrap();
+            assert_eq!(
+                state.history.is_source_suppressed(&source),
+                private,
+                "{case}"
+            );
+            // The rest of a queue that a session went through is private.
+            let rest = session_after && what == "a video in a queue";
+            assert_eq!(
+                state.playlist.is_kept_from_next_start(),
+                private || rest,
+                "{case}"
+            );
+            assert_eq!(names_nothing(&state), private, "{case}");
+            assert_eq!(
+                state.remote.is_unnamed(state.source_generation),
+                private,
+                "{case}"
+            );
+            if what != "a file" {
+                assert_eq!(state.replay_cache.armed_url().is_some(), !private, "{case}");
+                assert_eq!(state.url_resolver.is_private(), private, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_that_waited_in_a_private_session_opens_after_it_as_a_private_one() {
+    for (private, url) in [(true, false), (true, true), (false, false)] {
+        let folder = Folder::new();
+        let run = folder.waiting();
+        run.answer_with(&folder, NEVER);
+        let public = run.items();
+        let site = "https://example.com/episode".to_owned();
+        let item = if url {
+            PlaylistItem::Url(site)
+        } else {
+            folder.item(4)
+        };
+        let request = LaunchRequest::Open(item.clone());
+        // As the launch queue kept it while a link before it was checked.
+        let request = if private {
+            LaunchRequest::Private(Box::new(request))
+        } else {
+            request
+        };
+        deliver_launch_request(&run.delivery, &run.state, request);
+        assert_eq!(current_history_source(&run.state.borrow()), Some(item));
+        if url {
+            assert!(run.state.borrow().url_resolver.is_private());
+        } else {
+            run.until_loaded();
+        }
+        if !private {
+            run.is_public();
+            run.poll();
+            assert!(!folder.page_document().exists());
+            continue;
+        }
+        run.is_told_to_nobody();
+        run.stop();
+        folder.comes_back(&public);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Told(Rc<Cell<usize>>);
+
+impl okp_core::progress_report::ProgressSink for Told {
+    fn report(&mut self, _event: okp_core::progress_report::ProgressEvent) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+#[test]
+fn a_companion_hears_nothing_of_a_private_queue_that_plays_on() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        let told = Told::default();
+        run.state.borrow_mut().progress_reporter =
+            okp_core::progress_report::ProgressReporter::new(told.clone());
+        run.session(private);
+        let rows = [0, 1].map(|index| folder.item(index)).to_vec();
+        assert!(play_list(&run.state, rows));
+        run.until_loaded();
+        run.session(false);
+        run.until("it plays", |run| run.position() > 0.2);
+        let was = |what: &str| assert_eq!(told.0.take() > 0, !private, "{what}");
+        save_current_progress(&run.state);
+        was("while it plays");
+        let playback = run.playback();
+        record_progress_sample(
+            &mut run.state.borrow_mut(),
+            &folder.item(0),
+            &playback,
+            history::PlaybackPreferences::default(),
+            false,
+            okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+        );
+        was("a sample");
+        let entry = run.state.borrow().current_engine_entry;
+        assert!(current_item_ended(
+            &run.state,
+            entry,
+            folder.files[0].to_str(),
+            Some(120.0)
+        ));
+        was("at its end");
+    }
+}
+
+#[test]
+fn the_waiting_video_that_a_private_session_plays_stays_private_until_it_waits_again() {
+    for alone in [true, false] {
+        for late in [true, false] {
+            let folder = Folder::new();
+            let run = if alone {
+                folder.waiting_alone()
+            } else {
+                folder.waiting()
+            };
+            let public = run.items();
+            run.answer_with(&folder, NEVER);
+            run.private(true);
+            if late {
+                // Its address waited behind a link that was checked.
+                run.private(false);
+                let request = LaunchRequest::Open(PlaylistItem::Url(PAGE.to_owned()));
+                let request = LaunchRequest::Private(Box::new(request));
+                deliver_launch_request(&run.delivery, &run.state, request);
+            } else {
+                toggle_play_pause(&run.state);
+                run.private(false);
+            }
+            assert!(run.state.borrow().url_resolver.is_resolving());
+            for _ in 0..3 {
+                run.poll();
+                let state = run.state.borrow();
+                assert!(state.url_resolver.is_private(), "{alone} {late}");
+                assert!(names_nothing(&state), "{alone} {late}");
+                assert!(state.remote.is_unnamed(state.source_generation));
+            }
+            // Closed, it waits as it did, with its name.
+            clear_loaded_media_state(&run.state);
+            run.until_a_video_waits();
+            assert_eq!((run.items(), run.place()), (public.clone(), Some(77.0)));
+            assert!(!names_nothing(&run.state.borrow()));
+            run.stop();
+            folder.comes_back(&public);
+        }
+    }
+}
+
+#[test]
+fn a_late_private_page_that_is_refused_leaves_the_queue_of_the_viewer_public() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    let page = "https://x.com/someone/status/1234567890".to_owned();
+    let request = LaunchRequest::Open(PlaylistItem::Url(page.clone()));
+    let request = LaunchRequest::Private(Box::new(request));
+    deliver_launch_request(&run.delivery, &run.state, request);
+    {
+        let state = run.state.borrow();
+        assert_eq!(state.current_url, Some(page));
+        assert!(state.remote.is_unnamed(state.source_generation));
+        assert!(!state.playlist.is_private());
+    }
+    assert!(navigate_playlist(&run.state, 1));
+    run.until_loaded();
+    run.is_public();
+}
+
+#[test]
+fn a_private_video_that_is_tried_again_after_the_session_plays_no_saved_copy() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.save_a_copy(&folder);
+        run.session(private);
+        let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
+        let _ = play_list(&run.state, rows);
+        run.session(false);
+        run.until_refused();
+        retry_failed_media(&run.state);
+        assert_eq!(run.state.borrow().replay_engine_path.is_some(), !private);
+    }
+}
+
+#[test]
+fn a_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up_as_it_was() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.answer_with(&folder, NEVER);
+        run.session(private);
+        let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
+        assert!(play_list(&run.state, rows));
+        run.poll(); // only what is open is set aside
+        run.play_a_song(&folder);
+        run.session(!private);
+        run.session(false);
+        let _ = crate::music_lane::swap_lanes(&run.state);
+        for _ in 0..2 {
+            let state = run.state.borrow();
+            assert_eq!(state.current_url.as_deref(), Some(PAGE));
+            assert_eq!(state.url_resolver.is_private(), private);
+            assert_eq!(names_nothing(&state), private);
+            let title = mpris_snapshot_from_state(&state, None).title;
+            assert_eq!(title == "OK Player", private, "{title}");
+            drop(state);
+            sync_queue_prefetch(&run.state);
+        }
+        // What follows in its queue is private either way, as on macOS.
+        assert!(navigate_playlist(&run.state, 1));
+        run.until_loaded();
+        run.is_told_to_nobody();
+        assert!(names_nothing(&run.state.borrow()));
+    }
+}
+
+#[test]
+fn the_video_under_a_song_that_a_private_session_asked_for_is_looked_up_without_the_sign_in() {
+    let folder = Folder::new();
+    let run = folder.waiting();
+    run.play_a_song(&folder);
+    run.answer_with(&folder, NEVER);
+    {
+        let mut state = run.state.borrow_mut();
+        state.settings.set_replay_cache_enabled(true);
+        state.replay_cache = crate::replay_cache::ReplayCacheRuntime::with_tool_for_tests(
+            folder.root.path().join("replay"),
+        );
+    }
+    let request = LaunchRequest::Open(PlaylistItem::Url(PAGE.to_owned()));
+    let request = LaunchRequest::Private(Box::new(request));
+    deliver_launch_request(&run.delivery, &run.state, request);
+    let state = run.state.borrow();
+    assert_eq!(state.current_url.as_deref(), Some(PAGE));
+    assert!(state.url_resolver.is_resolving() && state.url_resolver.is_private());
+    assert_eq!(state.replay_cache.armed_url(), None);
+    assert!(names_nothing(&state) && !state.opening_from_private);
+}
+
+#[test]
+fn a_private_film_under_a_song_stays_unnamed_when_another_film_does_not_start() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.private(true);
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    run.private(false);
+    run.play_a_song(&folder);
+    let gone = "okpjellyfin://later/film.mkv".to_owned();
+    assert!(!crate::music_lane::start_lane(
+        &run.state,
+        MediaLane::Video,
+        vec![PlaylistItem::Url(gone)],
+        0,
+        0.0
+    ));
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    assert_eq!(
+        current_history_source(&run.state.borrow()),
+        Some(folder.item(0))
+    );
+    run.is_told_to_nobody();
 }

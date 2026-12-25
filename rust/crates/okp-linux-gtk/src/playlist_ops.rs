@@ -350,7 +350,10 @@ fn load_media_url_with_intent(
     intent: okp_core::history::HistoryOpenIntent,
     arm_replay: bool,
 ) {
-    let private = state.borrow().private_session;
+    let private = {
+        let state = state.borrow();
+        state.private_session || state.opening_from_private
+    };
     open_url_with_intent(state, split_start_time(&url), intent, arm_replay, private);
 }
 
@@ -435,7 +438,7 @@ pub(crate) fn load_saved_copy(
             .ytdl_format()
             .map(str::to_owned);
         let enabled = state.settings.replay_cache_enabled();
-        let private_session = state.private_session;
+        let private_session = state.private_session || state.opening_from_private;
         state
             .replay_cache
             .history_replay(url, selector.as_deref(), enabled, private_session)
@@ -672,7 +675,7 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     let current = current_history_source(state);
     // A queue that came back, or a file that needed no lookup, says what the next one is like.
     if !state.url_resolver.is_resolving() {
-        let private = queue_is_private(state);
+        let private = names_nothing(state);
         look_up_in_private(state, private);
     }
     // Only once the engine took the current source: a URL becomes the source as its resolve
@@ -729,8 +732,8 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         // EOF already finished it.
         let private = {
             let state = state.borrow();
-            if new_media {
-                state.private_session || across_private
+            if new_media || state.lane_opening {
+                state.private_session || across_private || state.opening_from_private
             } else {
                 queue_is_private(&state)
             }
@@ -797,19 +800,77 @@ pub(crate) fn chosen_in_private(state: &mut PlayerState) {
     state.remote.keep_unnamed(state.source_generation);
 }
 
+/// Run `open` for something that a private session chose and that opens only now, after it. It is
+/// looked up without the viewer's sign-in, and told to nobody.
+pub(crate) fn open_from_private<T>(
+    state: &Rc<RefCell<PlayerState>>,
+    open: impl FnOnce() -> T,
+) -> T {
+    let before = {
+        let mut state = state.borrow_mut();
+        state.opening_from_private = true;
+        state.source_generation
+    };
+    let result = open();
+    let mut state = state.borrow_mut();
+    state.opening_from_private = false;
+    if state.source_generation != before
+        && let Some(source) = current_history_source(&state)
+    {
+        if crate::queue_resume::current_row(&state, &source).is_some() {
+            chosen_in_private(&mut state);
+        } else {
+            // It was refused, and the queue is still the one before.
+            state.history.suppress_source(&source);
+            let source = state.source_generation;
+            state.remote.keep_unnamed(source);
+        }
+    }
+    result
+}
+
+/// Retry on the failure card. The viewer repeats what they chose: what a private session chose is
+/// still private.
+pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
+    let (source, private) = {
+        let state = state.borrow();
+        let private = state.remote.is_unnamed(state.source_generation);
+        (state.retry_load_source.clone(), private)
+    };
+    let open = || match source {
+        Some(network_media::LoadFailureSource::Url(url)) => {
+            if !crate::queue_resume::retry(state, &url) {
+                load_media_url(state, url);
+            }
+        }
+        Some(network_media::LoadFailureSource::Local(path)) => load_media_path(state, path),
+        None => {}
+    };
+    if private {
+        open_from_private(state, open);
+    } else {
+        open();
+    }
+}
+
 /// Whether what plays is kept from the desktop, which shows it on the lock screen too: the private
 /// session is on, or its queue plays on after it.
+///
+/// A film from before the session that comes back from under a song is none of these, although
+/// what follows in its queue is private.
 pub(crate) fn names_nothing(state: &PlayerState) -> bool {
     state.private_session
-        || state.playlist.is_private()
         || state.remote.is_unnamed(state.source_generation)
+        || state.playlist.is_private()
+            && current_history_source(state)
+                .is_none_or(|source| state.history.is_source_suppressed(&source))
 }
 
 /// The library keeps places of its own, and to it this film has just begun. One in the queue of a
 /// private session has none, also when the session ends before it is on screen.
 pub(crate) fn keep_private_place(state: &Rc<RefCell<PlayerState>>) {
     let state = state.borrow();
-    if state.playlist.is_private()
+    if (state.playlist.is_private() || state.opening_from_private)
         && let Some(url) = &state.current_url
     {
         okp_core::jellyfin::film_in_private(url, 0.0, true);
@@ -1586,7 +1647,8 @@ pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: 
     let format_selector = configured_url_load_options(&state.settings, &url)
         .ytdl_format()
         .map(str::to_owned);
-    let private_session = state.private_session;
+    // Nothing of a private queue is left on the disk.
+    let private_session = names_nothing(&state) || state.opening_from_private;
     state
         .replay_cache
         .offer_stream(url, generation, enabled, private_session, format_selector);
@@ -1599,12 +1661,15 @@ pub(crate) fn load_playlist_item(
     item: PlaylistItem,
     save_previous: bool,
 ) -> bool {
-    let private = queue_is_private(&state.borrow());
+    let private = {
+        let state = state.borrow();
+        names_nothing(&state) || state.opening_from_private
+    };
     load_chosen_item(state, item, save_previous, private)
 }
 
 /// `private`: it is looked up without the viewer's sign-in. The queue it opens is not there yet.
-fn load_chosen_item(
+pub(crate) fn load_chosen_item(
     state: &Rc<RefCell<PlayerState>>,
     item: PlaylistItem,
     save_previous: bool,
@@ -2363,6 +2428,7 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
     let (source, playback, preferences, private_session) = snapshot;
     let mut state = state.borrow_mut();
     state.history.observe_choices(preferences);
+    let unnamed = names_nothing(&state);
     let position = playback.time_pos.unwrap_or(0.0);
     let youtube = if let Some(duration) = playback
         .duration
@@ -2370,7 +2436,7 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
         && position.is_finite()
     {
         state.progress_reporter.observe(
-            private_session,
+            private_session || unnamed,
             &source.history_key(),
             position,
             duration,
@@ -2415,9 +2481,10 @@ pub(crate) fn record_progress_sample(
         .history
         .record_source_preferences(source, preferences, private_session);
     state.history.save();
+    let unnamed = names_nothing(state);
     if let Some(duration) = duration.filter(|_| position.is_finite()) {
         state.progress_reporter.observe(
-            private_session,
+            private_session || unnamed,
             &source.history_key(),
             position,
             duration,
@@ -2614,8 +2681,9 @@ pub(crate) fn finish_current_progress(
         // sitting at 0%, and would say so even when the `Watched` event is suppressed
         // because an earlier sample already crossed the threshold.
         if let Some(duration) = duration {
+            let unnamed = names_nothing(&state);
             state.progress_reporter.observe(
-                private_session,
+                private_session || unnamed,
                 &source.history_key(),
                 duration,
                 duration,
@@ -2837,7 +2905,7 @@ pub(crate) fn fallback_cached_replay_to_url(
     }
     // A video of the last start keeps its queue and its place.
     if !crate::queue_resume::goes_on_without_copy(state, &url) {
-        let looked_up_in_private = queue_is_private(&state.borrow());
+        let looked_up_in_private = names_nothing(&state.borrow());
         open_url_with_intent(
             state,
             split_start_time(&url),
