@@ -4016,7 +4016,11 @@ Scenario 'youtube-returns' {
       }
       Step "${where}: a song, and back to the video that waits" {
         $time = & $said 'WaitingTime'
-        & $App (Join-Path $Media 'Music\Evening Tide\01 First Light.mp3') | Out-Null
+        $why = & $said 'WaitingReason'
+        $music = Open-Other 'Music' # only a song from there leaves the video waiting
+        Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+        (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Press (Find 'Play First Light' 'Button' $music)
         Wait-For 'the song' { -not (Test-Shown $heading 'Text' $MainWindow) } 15 | Out-Null
         Start-Sleep -Seconds 1
         Save-Picture "$where, a song plays" $MainWindow
@@ -4028,10 +4032,14 @@ Scenario 'youtube-returns' {
         Press $back
         Find $heading 'Text' $MainWindow | Out-Null
         Save-Picture "$where, back to the video" $MainWindow
+        Close-Window $music
         Assert ((& $said 'WaitingTime') -eq $time) "Its place was $time and is $(& $said 'WaitingTime')."
+        Assert ((& $said 'WaitingReason') -eq $why) "It said '$why' and says '$(& $said 'WaitingReason')'."
       }
       Step "${where}: X closes it, and the next start has no bar" {
         [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Find $heading 'Text' $MainWindow -Seconds 2 | Out-Null
+        Assert ((& $said 'WaitingButtonText') -eq 'Retry') 'It is not the video that was refused.'
         Send-Key 'X'
         Wait-Gone $heading 'Text' 5
         Stop-Player
