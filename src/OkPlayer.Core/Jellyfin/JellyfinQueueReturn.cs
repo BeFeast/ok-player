@@ -12,6 +12,9 @@ public interface IQueueReturnPlayer
     /// <summary>The queue that waits while the other lane plays.</summary>
     Playlist? ParkedQueue { get; }
 
+    /// <summary>The same with its place.</summary>
+    ParkedLane? Parked { get; }
+
     /// <summary>What was opened last, or the title that waits in front.</summary>
     string? Shown { get; }
 
@@ -33,6 +36,13 @@ public interface IQueueReturnPlayer
 
     /// <summary>Open the YouTube video in front, which came back, with its queue.</summary>
     void PlayPage(string page, double position);
+
+    /// <summary>The queue in front, whose title waits, as it would be parked.</summary>
+    ParkedLane Waiting(WaitingTitle title);
+
+    /// <summary>Show this queue again as it was before a private session: its title waits.</summary>
+    /// <param name="parked">In place of the one under a song. Else in front, where nothing is open.</param>
+    void PutBack(ParkedLane queue, bool parked);
 
     /// <summary>Close what is loaded and show this entry of the queue, which waits.</summary>
     void ShowWaiting(string row);
@@ -343,8 +353,11 @@ public sealed class JellyfinQueueReturn(
         _lastPlayed = null;
         if (front is not null)
         {
-            _places[front.Row] = 0;
-            resume.Restoring(front.Row, 0);
+            StartsOver(front.Row);
+        }
+        else if (IsPage(loaded))
+        {
+            StartsOver(loaded!); // it is still looked up
         }
         else if (at is { } place)
         {
@@ -360,6 +373,12 @@ public sealed class JellyfinQueueReturn(
         return films;
     }
 
+    private void StartsOver(string row)
+    {
+        _places[row] = 0;
+        resume.Restoring(row, 0);
+    }
+
     /// <summary>Where a parked entry goes on.</summary>
     public double? PlaceOf(ParkedLane parked) => ReferenceEquals(_startsOver, parked) ? 0 : parked.Position;
 
@@ -368,6 +387,15 @@ public sealed class JellyfinQueueReturn(
     public void HistoryRemoved(IReadOnlyCollection<string> paths, ParkedLane? parked)
     {
         resume.HistoryRemoved(paths, player.Queue);
+        if (_page is { } page && paths.Contains(page, StringComparer.OrdinalIgnoreCase))
+        {
+            // It has not come to its place, so it starts at its beginning.
+            if (parked?.Source == page)
+                _startsOver = parked;
+            else
+                StartsOver(page);
+            player.Refresh();
+        }
         if (parked is not null && Unplayed(parked) && QueueResume.MayHold(parked.Queue, paths))
             resume.DiscardKept();
     }
@@ -434,7 +462,8 @@ public sealed class JellyfinQueueReturn(
         // may take its time, and what is watched meanwhile is private.
         if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
             WaitAgain(all: true);
-        resume.PrivateChanged(privateSession, Front is not null ? player.Queue : null);
+        resume.PrivateChanged(privateSession, privateSession ? WhatWaits() : null);
+        SettlePutAway();
         if (!AnyWaits())
             return; // when a title that is open loses its location, the account says so
         if (privateSession)
@@ -446,6 +475,69 @@ public sealed class JellyfinQueueReturn(
         {
             Ask();
         }
+    }
+
+    /// <summary>A copy of the queue whose title has not opened, in front or under a song.</summary>
+    private ParkedLane? WhatWaits()
+    {
+        var front = Front ?? (LooksUpPage ? new WaitingTitle(_page!, PlaceOf(_page!) ?? 0, "", IsPage: true) : null);
+        if (front is not null)
+            return player.Waiting(front).Copy(front.Position);
+        return player.Parked is { } parked && Unplayed(parked) ? parked.Copy(PlaceOf(parked)) : null;
+    }
+
+    /// <summary>The video that waited was started, and YouTube has not answered yet.</summary>
+    private bool LooksUpPage => player.Active && IsPage(player.Shown);
+
+    /// <summary>What was open is closed or did not open. After a private session the queue that waited before it is back
+    /// then.</summary>
+    public void Closed()
+    {
+        if (SettlePutAway() && AnyWaits())
+            Ask();
+    }
+
+    /// <summary>What opens now was chosen when <see cref="QueueResume.PrivateSwitches"/> was <paramref name="switches"/>.
+    /// Chosen in a private session that is over, it costs no queue that waits. Call it before it opens, and
+    /// <see cref="QueueResume.OpenedSince"/> once it has.</summary>
+    public void OpensAcross(int switches)
+    {
+        if (resume.OpensAcross(switches) && !resume.InPrivate && resume.PutAway is null)
+            resume.Hold(WhatWaits());
+    }
+
+    /// <summary>The queue that a private session has put away is shown again, once nothing of the session is open. What the
+    /// session added to it is gone.</summary>
+    /// <returns>Whether another queue than before is shown.</returns>
+    private bool SettlePutAway()
+    {
+        if (resume.InPrivate || resume.PutAway is not { } away)
+            return false;
+        bool waits = Front is not null || LooksUpPage;
+        double place = away.Position ?? 0;
+        if (waits && player.Queue is { } now && away.Queue is { } before && now.Items.SequenceEqual(before.Items)
+            && now.CurrentIndex == before.CurrentIndex && (PlaceOf(player.Shown!) ?? 0) == place)
+        {
+            resume.GiveBack(away, parked: false); // nothing of it was played or changed
+            return false;
+        }
+        if (!waits && player.Parked is { } parked && Unplayed(parked) && parked.Source == away.Source)
+        {
+            resume.GiveBack(away, parked: true);
+            player.PutBack(away, parked: true);
+            player.Refresh();
+            return true;
+        }
+        if (player.Active)
+            return false; // something of the session
+        string row = away.Source;
+        if (YouTubeLink.Classify(row, out _) == YouTubeLinkKind.Video)
+            (_page, _pageReason) = (row, "");
+        _places[row] = place;
+        (_choice, _wish) = (player.Choice, null);
+        resume.GiveBack(away, parked: false);
+        player.PutBack(away, parked: false);
+        return true;
     }
 
     /// <summary>The player closes. Nothing opens any more.</summary>
@@ -461,6 +553,11 @@ public sealed class JellyfinQueueReturn(
         _turn++;
         if (_account is { } account)
             account.Changed -= OnAccountChanged;
+        if (!resume.InPrivate && resume.PutAway is { } away)
+        {
+            resume.GiveBack(away, parked: false); // something of the private session is still open
+            return new FrontQueue(away.Queue, null, null, autoAdvance, away.Lane);
+        }
         bool unplayed = Unplayed(parked);
         if (parked is { Withheld: false } && (unplayed || player.Queue?.Items.Any(JellyfinPlayback.IsSong) == true))
         {
@@ -534,6 +631,7 @@ public sealed class JellyfinQueueReturn(
             _places.Remove(stream);
             player.Queue?.Rename(stream, row);
             player.ParkedQueue?.Rename(stream, row);
+            resume.PutAway?.Queue?.Rename(stream, row);
             if (shown)
             {
                 double place = (player.Active ? player.Place : null) ?? known ?? 0;

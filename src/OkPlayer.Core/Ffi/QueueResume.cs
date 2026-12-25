@@ -47,7 +47,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     private bool _unusable;
     private bool _private;
     private bool _withheld; // the queue in front stays away from the next start
-    private string[]? _waited; // in a private session, what it held when that began, if it only waited for its account
+    private bool _holds;    // the core holds the document of what was put away, if there is one
+    private bool _across;   // see OpensAcross
 
     /// <summary>For tests without the library.</summary>
     /// <param name="core">Answers a request in place of the core.</param>
@@ -63,6 +64,13 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
 
     /// <summary>Changes when the private session is switched; see <see cref="OpenedSince"/>.</summary>
     public int PrivateSwitches { get; private set; }
+
+    /// <summary>A private session is on.</summary>
+    internal bool InPrivate => _private;
+
+    /// <summary>What waited when the private session began, as it was. It stays until it is shown again or something else
+    /// is opened after the session. See <c>okp_core::queue_handoff</c>.</summary>
+    internal ParkedLane? PutAway { get; private set; }
 
     /// <summary>The process started.</summary>
     /// <param name="named">Its command line named something to open, usable or not.</param>
@@ -149,52 +157,82 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// place.</summary>
     public void Restoring(string row, double position) => Ask(new RestoreQueueRow(row, position));
 
-    /// <summary>A new queue replaced the one in front.</summary>
-    public void QueueOpened(bool privateSession) => _withheld = privateSession;
+    /// <summary>A new queue replaced the one in front. After a private session it replaces what was put away too.</summary>
+    public void QueueOpened(bool privateSession)
+    {
+        _withheld = privateSession;
+        if (privateSession || _private || _across || !_holds)
+            return;
+        (_holds, PutAway) = (false, null);
+        Ask(new LetQueueGo());
+    }
+
+    /// <summary>What opens now was chosen when <see cref="PrivateSwitches"/> was <paramref name="switches"/>. When the
+    /// private session was switched since, it belongs to that session and replaces nothing.
+    /// <see cref="OpenedSince"/> follows.</summary>
+    /// <returns>Whether it was.</returns>
+    internal bool OpensAcross(int switches) => _across = switches != PrivateSwitches;
+
+    /// <summary>The queue that waits is put away, and nothing drops its document until <see cref="GiveBack"/>.</summary>
+    /// <param name="waiting">Null when nothing waits, or when it was not shown yet.</param>
+    internal void Hold(ParkedLane? waiting)
+    {
+        PutAway ??= waiting;
+        _holds = true;
+        Ask(new HoldQueue());
+    }
+
+    /// <summary>What was put away is shown again as it was.</summary>
+    /// <param name="parked">Under a song, else in front.</param>
+    internal void GiveBack(ParkedLane queue, bool parked)
+    {
+        (_holds, _across, PutAway) = (false, false, null);
+        if (!parked)
+            _withheld = queue.Withheld;
+        Ask(new GiveQueueBack(queue.Source, queue.Position ?? 0, parked));
+    }
 
     /// <summary>A parked queue is in front again.</summary>
     /// <param name="withheld">What <see cref="Withheld"/> is for it.</param>
-    /// <param name="waiting">The queue when it only waits for its Jellyfin account; see <see cref="PrivateChanged"/>.</param>
-    public void QueueReturned(bool withheld, Playlist? waiting = null)
-    {
-        _withheld = withheld;
-        _waited = null;
-        if (_private && !withheld && waiting is not null)
-            Await(waiting);
-    }
-
-    /// <summary>Whether a queue in front that only waits for its Jellyfin account stays away from the next start. A private
-    /// session alone does not keep it away: nothing of it was played.</summary>
-    public bool Withholds(Playlist? waiting) => _withheld && !IsAsBefore(waiting);
-
-    private void Await(Playlist waiting) => (_withheld, _waited) = (true, [.. waiting.Items]);
-
-    /// <summary>The viewer has not changed the queue in the private session.</summary>
-    private bool IsAsBefore(Playlist? waiting) =>
-        _waited is { } items && waiting is not null && waiting.Items.SequenceEqual(items);
+    public void QueueReturned(bool withheld) => _withheld = withheld;
 
     /// <summary>The queue in front was chosen when <see cref="PrivateSwitches"/> was <paramref name="switches"/> and
     /// had to be read first. When the private session was switched meanwhile, the queue stays private.</summary>
-    public void OpenedSince(int switches) => _withheld |= switches != PrivateSwitches;
+    public void OpenedSince(int switches)
+    {
+        _across = false;
+        _withheld |= switches != PrivateSwitches;
+    }
 
     /// <summary>The private session was switched. What is in front was played in it, or is seen in it now.</summary>
-    /// <param name="waiting">The queue in front when it only waits for its Jellyfin account. Nothing of it was played, so
-    /// it may come back, unless the viewer changed it in the private session.</param>
-    public void PrivateChanged(bool privateSession, Playlist? waiting = null)
+    /// <param name="waiting">When it begins, a copy of the queue that only waits, in front or under a song. Nothing of it was
+    /// played: it is put away whole.</param>
+    public void PrivateChanged(bool privateSession, ParkedLane? waiting = null)
     {
         PrivateSwitches++;
-        bool keeps = privateSession ? !_withheld : !Withholds(waiting);
-        _private = privateSession;
-        QueueReturned(waiting is null || !keeps, waiting);
-        Ask(new SetQueuePrivate(privateSession)); // a title that waits for its account stays on disk
+        if (privateSession)
+            Hold(waiting);
+        (_private, _withheld) = (privateSession, true);
+        Ask(new SetQueuePrivate(privateSession));
     }
 
     /// <summary>The viewer cleared History.</summary>
     public void HistoryCleared()
     {
         _withheld = true;
-        _waited = null;
         DiscardKept();
+        ForgetPutAway(fromStart: true);
+    }
+
+    private void ForgetPutAway(bool fromStart)
+    {
+        if (!_holds)
+            return;
+        Ask(new DiscardHeldQueue());
+        if (PutAway is not { } away)
+            return;
+        PutAway = away.Copy(fromStart ? 0 : away.Position);
+        PutAway.Withheld = true;
     }
 
     /// <summary>The viewer removed files from History. A queue that holds one of them, or may hold it, is not
@@ -204,9 +242,9 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     {
         bool held = MayHold(queue, paths);
         _withheld |= held;
-        if (held)
-            _waited = null;
         Ask(held ? new DiscardKeptQueue() : new DiscardUnreadQueue());
+        if (MayHold(PutAway?.Queue, paths)) // one that was not shown yet may hold anything
+            ForgetPutAway(fromStart: PutAway is { } away && paths.Contains(away.Source, StringComparer.OrdinalIgnoreCase));
     }
 
     internal static bool MayHold(Playlist? queue, IReadOnlyCollection<string> paths) =>
@@ -307,6 +345,10 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
 [JsonDerivedType(typeof(SetQueueAside), "setAside")]
 [JsonDerivedType(typeof(SetQueuePrivate), "setPrivate")]
+[JsonDerivedType(typeof(HoldQueue), "hold")]
+[JsonDerivedType(typeof(GiveQueueBack), "giveBack")]
+[JsonDerivedType(typeof(LetQueueGo), "letGo")]
+[JsonDerivedType(typeof(DiscardHeldQueue), "discardHeld")]
 [JsonDerivedType(typeof(PageOpens), "pageOpens")]
 [JsonDerivedType(typeof(PagePlays), "pagePlays")]
 [JsonDerivedType(typeof(RestoreQueueRow), "restoring")]
@@ -339,6 +381,14 @@ internal sealed record PageOpens(bool Opens) : QueueResumeRequest;
 internal sealed record PagePlays : QueueResumeRequest;
 
 internal sealed record SetQueuePrivate(bool Private) : QueueResumeRequest;
+
+internal sealed record HoldQueue : QueueResumeRequest;
+
+internal sealed record GiveQueueBack(string Row, double Position, bool Parked) : QueueResumeRequest;
+
+internal sealed record LetQueueGo : QueueResumeRequest;
+
+internal sealed record DiscardHeldQueue : QueueResumeRequest;
 
 internal sealed record RestoreQueueRow(string Row, double Position) : QueueResumeRequest;
 

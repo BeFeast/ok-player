@@ -197,6 +197,7 @@ public sealed partial class PlayerView
         if (answer?.Queue is not { Current: { } first } queue)
             return;
         // A song in front is parked with its queue.
+        _queueReturn.OpensAcross(switches);
         OpenMedia(first, lane: MediaLane.Video, startAt: startAt, tracks: tracks);
         if (_currentPath != first)
             return; // it did not open, and the viewer has been told

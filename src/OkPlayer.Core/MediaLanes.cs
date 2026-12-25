@@ -48,6 +48,29 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     /// <summary>The next start must not bring it back, also when it is in front again by then.</summary>
     public bool Withheld { get; set; }
 
+    /// <summary>The same with a queue of its own, which changes to this one do not reach.</summary>
+    internal ParkedLane Copy(double? position)
+    {
+        Playlist? copy = null;
+        if (queue is not null)
+        {
+            copy = Playlist.Restore([.. queue.Items], queue.CurrentIndex, [.. queue.ShuffledOrder], queue.Repeat);
+            copy.Origin = queue.Origin;
+        }
+        return new ParkedLane(lane, Source, copy)
+        {
+            Position = position,
+            Paused = Paused,
+            AwaitingPlay = AwaitingPlay,
+            NotOpened = NotOpened,
+            Ended = Ended,
+            Repeat = Repeat,
+            Shuffle = Shuffle,
+            Title = Title,
+            Withheld = Withheld,
+        };
+    }
+
     /// <summary>"Interstellar.mp4" is "Interstellar": the way back names the film, not its file.</summary>
     public static string DisplayTitle(string title)
     {
@@ -97,7 +120,10 @@ public sealed class MediaLanes
         return back;
     }
 
-    /// <summary>The private session was switched, or History was cleared: see <see cref="QueueResume"/>, which does the
+    /// <summary>What waits is as it was before the private session again.</summary>
+    public void PutBack(ParkedLane parked) => Parked = parked;
+
+    /// <summary>The private session began, or History was cleared: see <see cref="QueueResume"/>, which does the
     /// same for the queue in front.</summary>
     public void Withhold()
     {
