@@ -271,6 +271,9 @@ enum Private {
     Never,
     BeforeTheOpen,
     WhileItOpens,
+    /// It ends again before the lookup does.
+    ForAMomentWhileItOpens,
+    WhileTheCookiesAreUsed,
 }
 
 #[test]
@@ -279,13 +282,16 @@ fn the_viewers_youtube_cookies_stay_out_of_a_private_session() {
         Private::Never,
         Private::BeforeTheOpen,
         Private::WhileItOpens,
+        Private::ForAMomentWhileItOpens,
+        Private::WhileTheCookiesAreUsed,
     ] {
         let dir = TestDir::new();
         // YouTube refuses everybody who is not signed in, once the test lets it answer.
         let fake = write_fake_yt_dlp(
             dir.path(),
             r#"case "$*" in
-  *--cookies*) printf '{"title":"Fixture","duration":60,"url":"http://127.0.0.1:9/source.mp4"}'; exit 0 ;;
+  *--cookies*) [ -e "$0.hold" ] && : > "$0.signed" && exec sleep 600
+    printf '{"title":"Fixture","duration":60,"url":"http://127.0.0.1:9/source.mp4"}'; exit 0 ;;
 esac
 n=0
 while [ ! -e "$0.answer" ] && [ $n -lt 1000 ]; do sleep 0.02; n=$((n + 1)); done
@@ -293,27 +299,41 @@ echo "ERROR: [youtube] fixture0001: Sign in to confirm you are not a bot." >&2
 exit 1"#,
         );
         let answer = format!("{fake}.answer");
+        let signed = PathBuf::from(format!("{fake}.signed"));
+        let used = private == Private::WhileTheCookiesAreUsed;
+        if used {
+            fs::write(format!("{fake}.hold"), "").unwrap();
+        }
         let (session, engine) = fake_session();
         configure_fake(&session, fake);
         let firefox = okp_core::youtube_access::ExternalCookies::Browser("firefox".to_owned());
         lock(&session.shared.state)
             .url_resolver
             .set_external_cookies(Some(firefox));
-        let go_private = || {
+        let set_private = |enabled| {
             session.dispatch(&Command::History {
-                action: HistoryAction::SetPrivate { enabled: true },
+                action: HistoryAction::SetPrivate { enabled },
             });
         };
 
         if private == Private::BeforeTheOpen {
-            go_private();
+            set_private(true);
         }
         session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"));
         assert!(wait_for(|| dir.path().join(FAKE_INVOCATIONS).exists()));
-        if private == Private::WhileItOpens {
-            go_private();
+        match private {
+            Private::WhileItOpens => set_private(true),
+            Private::ForAMomentWhileItOpens => {
+                set_private(true);
+                set_private(false);
+            }
+            _ => {}
         }
         fs::write(&answer, "").unwrap();
+        if used {
+            assert!(wait_for(|| signed.exists()));
+            set_private(true);
+        }
         let mut refused = false;
         assert!(wait_for(|| {
             refused |= session
@@ -325,7 +345,54 @@ exit 1"#,
 
         let calls = fake_invocations(dir.path());
         let public = private == Private::Never;
-        assert_eq!(calls.contains("--cookies"), public, "{calls}");
+        let with_cookies = calls.matches("--cookies").count();
+        assert_eq!(with_cookies, usize::from(public || used), "{calls}");
         assert_eq!(refused, !public, "{calls}");
+    }
+}
+
+#[test]
+fn a_video_whose_lookup_a_private_session_met_reaches_neither_history_nor_the_replay_cache() {
+    for ends_at_once in [false, true] {
+        let dir = TestDir::new();
+        let answer = dir.path().join("answer");
+        let fake = write_fake_yt_dlp(
+            dir.path(),
+            &format!(
+                r#"while [ ! -e '{}' ]; do sleep 0.02; done
+printf '{{"title":"Fixture","duration":4000,"url":"http://127.0.0.1:9/source.mp4"}}'"#,
+                answer.display()
+            ),
+        );
+        let handle = Arc::new(FakeState::default());
+        let session = Session::start_with_cache(
+            Box::new(FakeEngine(Arc::clone(&handle))),
+            SessionHistory::open(&dir.path().join("data")),
+            None,
+            Some(dir.path().join("cache")),
+        );
+        configure_fake(&session, fake);
+        session.dispatch(&open_url_cmd("https://youtu.be/fixture0001"));
+        assert!(wait_for(|| dir.path().join(FAKE_INVOCATIONS).exists()));
+        for enabled in [true, false] {
+            if enabled || ends_at_once {
+                session.dispatch(&Command::History {
+                    action: HistoryAction::SetPrivate { enabled },
+                });
+            }
+        }
+        fs::write(&answer, "").unwrap();
+        play_resolved(&session, &handle, 1);
+        position(&session, &handle, 900.0);
+        {
+            let state = lock(&session.shared.state);
+            assert!(state.replay_cache.is_private());
+            assert_eq!(state.replay_cache.armed_url(), None);
+            assert_eq!(state.url_resolver.cached_streams(), 0);
+        }
+        session.dispatch(&Command::Close {});
+        drop(session);
+        let history = fs::read_to_string(dir.path().join("data/history.json")).unwrap_or_default();
+        assert!(!history.contains("fixture0001"), "{history}");
     }
 }

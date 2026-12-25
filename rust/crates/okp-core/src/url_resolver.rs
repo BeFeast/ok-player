@@ -365,6 +365,8 @@ impl UrlResolveError {
 #[derive(Default)]
 pub struct ResolveControl {
     cancelled: AtomicBool,
+    /// A private session began during this lookup ([`Self::withdraw_viewer_cookies`]).
+    viewer_cookies_withdrawn: AtomicBool,
     #[cfg(unix)]
     process_group: Mutex<Option<libc::pid_t>>,
     /// The running `yt-dlp` with everything it started.
@@ -392,6 +394,26 @@ impl ResolveControl {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// From now on no `yt-dlp` of this lookup starts with the viewer's cookies, and one that
+    /// runs with them is stopped. The lookup goes on without them. There is no way back: the
+    /// cookies stay out of this lookup also when the private session ends before it does.
+    pub fn withdraw_viewer_cookies(&self) {
+        self.viewer_cookies_withdrawn.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn viewer_cookies_withdrawn(&self) -> bool {
+        self.viewer_cookies_withdrawn.load(Ordering::Acquire)
+    }
+
+    /// Whether a run with these arguments may not start, or go on.
+    fn refuses(&self, args: &[String]) -> bool {
+        self.viewer_cookies_withdrawn()
+            && args
+                .iter()
+                .any(|arg| arg == "--cookies" || arg == "--cookies-from-browser")
     }
 
     #[cfg(unix)]
@@ -865,6 +887,7 @@ impl StandbyYtDlp {
             .expect("stderr_reader present until resolve_url");
         let stdout = await_yt_dlp_child(
             &mut self.child,
+            &[],
             pid,
             stdout_reader,
             stderr_reader,
@@ -960,6 +983,9 @@ fn run_yt_dlp_with_env(
     if control.is_cancelled() {
         return Err(UrlResolveError::Cancelled);
     }
+    if control.refuses(args) {
+        return Err(cookies_withdrawn());
+    }
 
     let mut command = Command::new(executable);
     command
@@ -1028,6 +1054,7 @@ fn run_yt_dlp_with_env(
     let stderr_reader = thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
     await_yt_dlp_child(
         &mut child,
+        args,
         pid,
         stdout_reader,
         stderr_reader,
@@ -1036,8 +1063,15 @@ fn run_yt_dlp_with_env(
     )
 }
 
+fn cookies_withdrawn() -> UrlResolveError {
+    UrlResolveError::Failed {
+        detail: "A private session does not use your YouTube cookies.".to_owned(),
+    }
+}
+
 fn await_yt_dlp_child(
     child: &mut Child,
+    args: &[String],
     pid: u32,
     stdout_reader: thread::JoinHandle<PipeResult>,
     stderr_reader: thread::JoinHandle<PipeResult>,
@@ -1049,6 +1083,10 @@ fn await_yt_dlp_child(
         if control.is_cancelled() {
             terminate_child(child, control);
             break Err(UrlResolveError::Cancelled);
+        }
+        if control.refuses(args) {
+            terminate_child(child, control);
+            break Err(cookies_withdrawn());
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -2678,6 +2716,24 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_run_with_the_viewers_cookies_does_not_start_once_they_are_withdrawn() {
+        let missing = Path::new("/nonexistent/yt-dlp");
+        let run = |control: &ResolveControl, arg: &str| {
+            let args = [arg.to_owned(), "value".to_owned()];
+            run_yt_dlp(missing, &args, Duration::from_secs(5), control, 1024).unwrap_err()
+        };
+        let control = ResolveControl::new();
+        // A program that is not there says that a start was tried.
+        let started = run(&control, "--cookies");
+        assert_ne!(started, cookies_withdrawn());
+        control.withdraw_viewer_cookies();
+        for arg in ["--cookies", "--cookies-from-browser"] {
+            assert_eq!(run(&control, arg), cookies_withdrawn(), "{arg}");
+        }
+        assert_eq!(run(&control, "--format"), started);
+    }
 
     /// As the single-file `yt-dlp.exe`: a loader whose child does the work and holds the
     /// output. Nothing here ends by itself for a minute.
