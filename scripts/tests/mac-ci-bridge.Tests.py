@@ -1074,6 +1074,7 @@ class ScopeTests(unittest.TestCase):
             # Read by the verification, by the Swift and Rust tests and by okp-core's signed updates.
             "scripts/verify-jellyfin-hover.py", "scripts/verify-jellyfin-history.py",
             "scripts/tests/serve-fake-jellyfin.py", "rust/crates/okp-test-fixtures/src/lib.rs",
+            "rust/crates/okp-remote-check/src/phone.rs",
             "rust/packaging/linux/ok-player-archive-keyring.asc",
             "tests/OkPlayer.IntegrationTests/fixtures/subtest.srt",
         ]

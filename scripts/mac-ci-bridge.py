@@ -81,6 +81,7 @@ MACOS_PATHS = (
     "rust/crates/okp-core/**",
     "rust/crates/okp-pairing/**",
     "rust/crates/okp-test-fixtures/**",
+    "rust/crates/okp-remote-check/**",
     "rust/packaging/linux/ok-player-archive-keyring.asc",
     "tests/OkPlayer.IntegrationTests/fixtures/subtest.srt",
     ".github/workflows/macos-player-preview.yml",
