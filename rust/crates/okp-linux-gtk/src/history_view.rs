@@ -3132,14 +3132,22 @@ mod tests {
                 }
             };
             // The first pixel of the picture on screen.
-            let shown = |widget: &gtk::Widget| {
-                crate::tests::settle_main_loop(30);
-                let picture = crate::tests::find_descendant::<gtk::Picture>(widget).unwrap();
-                let texture = picture.paintable().and_downcast::<gdk::Texture>().unwrap();
+            let first_pixel = |widget: &gtk::Widget| {
+                let picture = crate::tests::find_descendant::<gtk::Picture>(widget)?;
+                let texture = picture.paintable().and_downcast::<gdk::Texture>()?;
                 let stride = texture.width() as usize * 4;
                 let mut pixels = vec![0; stride * texture.height() as usize];
                 texture.download(&mut pixels, stride);
-                [pixels[2], pixels[1], pixels[0]]
+                Some([pixels[2], pixels[1], pixels[0]])
+            };
+            // It is decoded on another thread and is there when that is done: a busy machine takes
+            // its time.
+            let becomes = |widget: &gtk::Widget, colour: [u8; 3]| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while first_pixel(widget) != Some(colour) && std::time::Instant::now() < deadline {
+                    crate::tests::settle_main_loop(1);
+                }
+                assert_eq!(first_pixel(widget), Some(colour));
             };
 
             let window = gtk::ApplicationWindow::builder().default_width(960).build();
@@ -3149,13 +3157,13 @@ mod tests {
             let dim = write([200, 0, 0], 0);
             let row = history_row(&dim, surface.clone(), Rc::clone(&state), &window, toast);
             let home = crate::home_view::shelf_card_for_test(&dim.item);
-            assert_eq!(shown(row.widget.upcast_ref()), [200, 0, 0]);
-            assert_eq!(shown(&home(&dim.item)), [200, 0, 0]);
+            becomes(row.widget.upcast_ref(), [200, 0, 0]);
+            becomes(&home(&dim.item), [200, 0, 0]);
 
             let lit = write([0, 0, 200], 60);
             (row.show)(&lit);
-            assert_eq!(shown(row.widget.upcast_ref()), [0, 0, 200]);
-            assert_eq!(shown(&home(&lit.item)), [0, 0, 200]);
+            becomes(row.widget.upcast_ref(), [0, 0, 200]);
+            becomes(&home(&lit.item), [0, 0, 200]);
             window.close();
         });
     }

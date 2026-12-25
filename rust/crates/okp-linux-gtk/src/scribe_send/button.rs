@@ -156,15 +156,19 @@ impl ScribeButton {
         let Some(state) = self.state.upgrade() else {
             return;
         };
-        let (page, private, timed) = {
+        let (page, kept, timed) = {
             let state = state.borrow();
             let duration = state
                 .mpv
                 .as_ref()
                 .and_then(|mpv| mpv.observed_playback_state().duration);
+            let page = current_youtube_page(&state);
+            let kept = page
+                .as_deref()
+                .and_then(|page| kept_from_scribe(&state, page));
             (
-                current_youtube_page(&state),
-                state.private_session,
+                page,
+                kept,
                 okp_core::network_media::duration_is_known(duration),
             )
         };
@@ -177,14 +181,15 @@ impl ScribeButton {
         }
         let stage = Stage::of(self.dialog().as_deref());
         self.button
-            .set_sensitive(stage != Stage::Idle || (!private && timed));
-        self.button.set_tooltip_text(Some(if private {
-            "Nothing is sent to Scribe in a private session"
-        } else if !timed {
-            "Live streams cannot be sent to Scribe"
-        } else {
-            "Transcribe this video with your Scribe server"
-        }));
+            .set_sensitive(stage != Stage::Idle || (kept.is_none() && timed));
+        self.button
+            .set_tooltip_text(Some(if let Some(reason) = kept {
+                reason
+            } else if !timed {
+                "Live streams cannot be sent to Scribe"
+            } else {
+                "Transcribe this video with your Scribe server"
+            }));
         if self.label.text() != stage.label() {
             self.label.set_text(stage.label());
         }

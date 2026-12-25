@@ -4,6 +4,7 @@ using OkPlayer.Render;
 
 namespace OkPlayer.Tests.Render;
 
+[Collection("engine probe")] // it is static in part
 public sealed class MpvVideoPanelTests : IDisposable
 {
     private readonly MpvVideoPanel _panel = new();
@@ -139,6 +140,25 @@ public sealed class MpvVideoPanelTests : IDisposable
         Assert.Equal(["update", "render", "swap"], engine.Calls);
     }
 
+    [Theory]
+    [InlineData("invalid parameter", 1)] // and not once for every frame
+    [InlineData(null, 0)]
+    public void An_engine_that_does_not_skip_a_frame_is_logged_once(string? error, int lines)
+    {
+        var log = new List<string>();
+        MpvVideoPanel.MpvLogMessage = (level, prefix, text) => log.Add($"{level} {prefix} {text}");
+        var engine = LoadOutOfSight();
+        engine.SkipError = error;
+        for (int frame = 0; frame < 3; frame++)
+        {
+            engine.Asks(frame: true);
+            _panel.DispatcherQueue.RunNext();
+        }
+        Assert.Equal(3, engine.Calls.Count(call => call == "skip"));
+        Assert.Equal(lines, log.Count);
+        Assert.All(log, line => Assert.EndsWith(error!, line));
+    }
+
     [Fact]
     public void A_frame_that_can_be_drawn_waits_for_its_tick()
     {
@@ -167,6 +187,7 @@ public sealed class MpvVideoPanelTests : IDisposable
     public void Dispose()
     {
         GlInteropDevice.OnCreate = null;
+        MpvVideoPanel.MpvLogMessage = null;
         _panel.Dispose();
         CompositionTarget.Trace.Clear();
     }

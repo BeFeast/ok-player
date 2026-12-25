@@ -355,6 +355,17 @@ impl Access {
     }
 }
 
+/// Why the video at `page` is not sent: a private session is on, or left it playing.
+fn kept_from_scribe(state: &PlayerState, page: &str) -> Option<&'static str> {
+    if state.private_session {
+        Some("Nothing is sent to Scribe in a private session")
+    } else if names_nothing(state) && current_youtube_page(state).as_deref() == Some(page) {
+        Some("This video is from a private session. Open it again to send it to Scribe.")
+    } else {
+        None
+    }
+}
+
 fn is_private(state: &Rc<RefCell<PlayerState>>) -> bool {
     state.borrow().private_session
 }
@@ -419,8 +430,8 @@ pub(crate) fn send_video_to_scribe(
         dialog.window.present();
         return;
     }
-    if is_private(state) {
-        status_toast.show("Nothing is sent to Scribe in a private session");
+    if let Some(reason) = kept_from_scribe(&state.borrow(), &page) {
+        status_toast.show(reason);
         return;
     }
 
@@ -964,6 +975,24 @@ mod tests {
             current_url: Some(url.to_owned()),
             ..PlayerState::default()
         }))
+    }
+
+    #[test]
+    fn a_video_that_a_private_session_left_playing_is_not_sent() {
+        const PAGE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let state = playing(PAGE);
+        let mut state = state.borrow_mut();
+        assert_eq!(kept_from_scribe(&state, PAGE), None);
+        set_private_session(&mut state, true);
+        let during = kept_from_scribe(&state, PAGE);
+        assert!(during.unwrap().contains("in a private session"));
+        chosen_in_private(&mut state);
+        set_private_session(&mut state, false);
+        let after = kept_from_scribe(&state, PAGE);
+        assert!(after.unwrap().contains("Open it again"), "{after:?}");
+        // One on the YouTube page is not what plays.
+        let other = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+        assert_eq!(kept_from_scribe(&state, other), None);
     }
 
     #[test]

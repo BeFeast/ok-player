@@ -2101,3 +2101,66 @@ fn the_window_of_a_photo_does_not_carry_its_name() {
         windows[0].destroy();
     });
 }
+
+/// #1629: what the viewer opened after the click on a film stays.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_the_server_answers_late_replaces_nothing_that_was_opened_since() {
+    on_gtk_thread(|| {
+        let play_songs = |player: &Player| {
+            let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+            let ids = vec![SONG.to_owned()];
+            player.library.queue_songs(root, album, ids, 0, false);
+        };
+        let opened = |player: &Player| {
+            let film = player.library.playing.borrow();
+            let film = film.as_ref().expect("a film");
+            (film.id.clone(), film.stream.clone())
+        };
+        for editions in [1, 2] {
+            let mut item = film(FILM, "A Night at Sea");
+            item["MediaSourceCount"] = editions.into();
+            let server = Server::start(vec![item, film(OTHER, "Harbour")]);
+            server.host.music.store(true, Ordering::SeqCst);
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album(); // the client plays only what it has listed
+
+            server.host.slow.store(true, Ordering::SeqCst);
+            let links = player.state.borrow().window_open_serial;
+            player.library.play_home_movie(FILM.to_owned(), 0.0);
+            // A link clicked before it gives way.
+            assert_ne!(player.state.borrow().window_open_serial, links);
+            let file = player.open_local("other.mkv");
+            server.host.slow.store(false, Ordering::SeqCst);
+            player.settle();
+            let current = current_history_source(&player.state.borrow());
+            assert_eq!(current, Some(PlaylistItem::Local(file)));
+
+            // A song asked for before the film is no later choice.
+            let albums = player.library.albums_opened.get();
+            play_songs(&player);
+            player.library.play_home_movie(FILM.to_owned(), 0.0);
+            player.settle();
+            assert_eq!(opened(&player), (FILM.to_owned(), player.stream()));
+            assert!(
+                player.library.albums_opened.get() > albums,
+                "the song played"
+            );
+
+            // One asked for after the film is, also when the film has several editions, which are
+            // asked for behind it.
+            player.library.play_home_movie(FILM.to_owned(), 0.0);
+            play_songs(&player);
+            player.settle();
+            assert!(player.stream().ends_with("/Music.audio"));
+
+            // Of two films the last one opens, also when both were asked for at once.
+            player.library.play_home_movie(OTHER.to_owned(), 0.0);
+            player.library.play_home_movie(FILM.to_owned(), 0.0);
+            player.settle();
+            assert_eq!(opened(&player), (FILM.to_owned(), player.stream()));
+        }
+    });
+}

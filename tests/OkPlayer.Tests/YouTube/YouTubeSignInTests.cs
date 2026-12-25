@@ -930,6 +930,138 @@ public class YouTubeAccountTests
         Assert.Equal(Path.GetDirectoryName(profile), account.ProfilesFolder);
         Assert.False(Directory.Exists(account.ProfilesFolder)); // it ended before the sign-in window's browser let go
     }
+
+    private string LeftProfile => Path.Combine(_folder, "youtube-signin-profiles", "left");
+
+    /// <summary>Root may write where nobody may, so there a profile cannot be held.</summary>
+    private static bool CannotHold => !OperatingSystem.IsWindows() && Environment.UserName == "root";
+
+    [Fact]
+    public async Task A_profile_that_is_still_held_at_the_start_goes_when_its_browser_lets_go()
+    {
+        if (CannotHold)
+            return;
+        YouTubeAccount account;
+        string mine;
+        var seen = new List<YouTubeAccountState>();
+        using (new HeldProfile(LeftProfile))
+        {
+            var start = System.Diagnostics.Stopwatch.StartNew();
+            account = Open();
+            Assert.True(start.ElapsedMilliseconds < 900, $"The start took {start.ElapsedMilliseconds} ms.");
+            account.Changed += () => seen.Add(account.State());
+            Assert.Equal(YouTubeAccountState.LeftoverFiles, account.State());
+
+            // A sign-in that begins meanwhile. Its window has not made the folder yet.
+            mine = account.BeginSignIn()!.ProfileFolder;
+            await Task.Delay(1000);
+            Assert.True(Directory.Exists(LeftProfile));
+            Assert.False(account.Clearing.IsCompleted);
+            Directory.CreateDirectory(Path.Combine(mine, "EBWebView"));
+        }
+
+        await account.Clearing.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(Directory.Exists(LeftProfile));
+        Assert.True(Directory.Exists(Path.Combine(mine, "EBWebView")));
+        Assert.Equal([YouTubeAccountState.NotSignedIn], seen); // whoever shows the state is told
+    }
+
+    [Fact]
+    public async Task The_folder_of_the_profiles_stays_for_a_sign_in_window_that_has_just_opened()
+    {
+        if (CannotHold)
+            return;
+        YouTubeAccount account;
+        using (new HeldProfile(LeftProfile))
+        {
+            account = Open();
+            Assert.NotNull(account.BeginSignIn());
+        }
+
+        await account.Clearing.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(Directory.Exists(LeftProfile));
+        Assert.True(Directory.Exists(account.ProfilesFolder));
+    }
+
+    [Fact]
+    public async Task A_player_that_gets_the_sign_in_later_does_not_wait_for_a_held_profile()
+    {
+        if (CannotHold)
+            return;
+        var first = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        using var second = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        Assert.False(second.Available);
+        using (new HeldProfile(LeftProfile))
+        {
+            first.Dispose();
+            var ask = System.Diagnostics.Stopwatch.StartNew();
+            Assert.True(second.Available); // under the lock
+            Assert.True(ask.ElapsedMilliseconds < 900, $"It took {ask.ElapsedMilliseconds} ms.");
+            Assert.True(Directory.Exists(LeftProfile));
+        }
+
+        await second.Clearing.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(Directory.Exists(second.ProfilesFolder));
+    }
+
+    [Fact]
+    public async Task Signing_out_while_a_held_profile_is_tried_again_removes_it_too()
+    {
+        if (CannotHold)
+            return;
+        YouTubeAccount account;
+        Task<YouTubeSignOutResult> signOut;
+        using (new HeldProfile(LeftProfile))
+        {
+            account = Open();
+            signOut = Task.Run(() => account.SignOut());
+            await Task.Delay(600);
+            Assert.False(signOut.IsCompleted);
+        }
+
+        Assert.True((await signOut.WaitAsync(TimeSpan.FromSeconds(15))).Complete);
+        await account.Clearing.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(account.HasData);
+    }
+
+    [Fact]
+    public async Task A_player_that_closes_leaves_a_held_profile_to_the_next_start()
+    {
+        if (CannotHold)
+            return;
+        using (new HeldProfile(LeftProfile))
+        {
+            var first = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+            var close = System.Diagnostics.Stopwatch.StartNew();
+            Assert.True(first.Shutdown());
+            first.Dispose();
+            Assert.True(close.ElapsedMilliseconds < 900, $"The close took {close.ElapsedMilliseconds} ms.");
+            await first.Clearing.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        await Task.Delay(600);
+        Assert.True(Directory.Exists(LeftProfile)); // it does not go on behind the back of the next player
+
+        using var next = new YouTubeAccount(_folder, _flip, () => _now, () => _private);
+        Assert.False(Directory.Exists(next.ProfilesFolder));
+    }
+
+    [Fact]
+    public void What_a_link_in_place_of_the_profiles_points_at_is_left_alone()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // making a link needs a right that the account of the tests may not have
+        string elsewhere = Path.Combine(_folder, "elsewhere");
+        Directory.CreateDirectory(Path.Combine(elsewhere, "not-ours"));
+        Directory.CreateSymbolicLink(Path.Combine(_folder, "youtube-signin-profiles"), elsewhere);
+
+        YouTubeAccount account = Open();
+
+        Assert.False(Path.Exists(account.ProfilesFolder));
+        Assert.True(Directory.Exists(Path.Combine(elsewhere, "not-ours")));
+    }
 }
 
 public class YouTubeSignInPolicyTests
@@ -1134,14 +1266,29 @@ public class YouTubeSignInResolveTests
     public async Task What_was_chosen_in_a_private_session_does_not_get_the_sign_in_after_it(bool fromPrivate)
     {
         var history = new HistoryService(null);
-        history.Opened(Link().WatchUrl, byViewer: true, fromPrivate: fromPrivate);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        void Switch(bool on)
+        {
+            history.Private = on;
+            queue.PrivateChanged(on);
+        }
+        if (fromPrivate)
+        {
+            Switch(true); // the queue is chosen in it, and goes on to the video after it
+            queue.QueueOpened(privateSession: true);
+            Switch(false);
+        }
+        history.Opened(Link().WatchUrl, byViewer: true, fromPrivate: queue.OpensFromPrivate(inQueue: true));
         if (!fromPrivate)
-            (history.Private, history.Private) = (true, false);
+        {
+            Switch(true);
+            Switch(false);
+        }
         var signIn = new FakeSignIn(SignInSamples.SignedIn());
         YouTubeResolver resolver = Resolver(
             (_, arguments, _, _) => CookiesPath(arguments) is null ? Refuse(AgeGate) : Play(), signIn);
 
-        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link(), history));
+        var error = await Assert.ThrowsAsync<YouTubeResolveException>(() => resolver.ResolveAsync(Link(), queue.PrivateLookup(history, Link().WatchUrl)));
 
         Assert.Equal(YouTubeSignInOffer.PrivateSession, error.Offer); // the window offers no sign-in then
         Assert.Equal(0, signIn.Asked);
@@ -1149,8 +1296,71 @@ public class YouTubeSignInResolveTests
         Assert.Equal(error.Message, YouTubeErrors.Message(error, privateSession: true));
 
         history.Opened(Link().WatchUrl, byViewer: true); // chosen anew
-        Assert.Equal("T", (await resolver.ResolveAsync(Link(), history)).Title);
+        Assert.Equal("T", (await resolver.ResolveAsync(Link(), queue.PrivateLookup(history, Link().WatchUrl))).Title);
         Assert.Equal(1, signIn.Asked);
+    }
+
+    /// <summary>It was tried in a private session, and an ordinary queue comes to it later by itself.</summary>
+    [Fact]
+    public async Task A_video_of_an_ordinary_queue_gets_the_sign_in_also_when_it_was_open_in_a_private_session()
+    {
+        var history = new HistoryService(null);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        string page = Link().WatchUrl;
+        history.Private = true;
+        queue.PrivateChanged(true);
+        queue.QueueOpened(privateSession: true);
+        history.Opened(page, byViewer: true);
+        history.Private = false;
+        queue.PrivateChanged(false);
+
+        queue.QueueOpened(privateSession: false);
+        history.Opened("/films/a.mkv", byViewer: true);
+        history.Opened(page, byViewer: false, fromPrivate: queue.OpensFromPrivate(inQueue: true));
+        Assert.True(history.IsPrivate(page)); // History counts it as reached only when it has loaded
+        var signIn = new FakeSignIn(SignInSamples.SignedIn());
+        YouTubeResolver resolver = Resolver(
+            (_, arguments, _, _) => CookiesPath(arguments) is null ? Refuse(AgeGate) : Play(), signIn);
+        Func<bool> isPrivate = queue.PrivateLookup(history, page);
+        Assert.Equal("T", (await resolver.ResolveAsync(Link(), isPrivate)).Title);
+        Assert.Equal(1, signIn.Asked);
+
+        history.Private = true; // a session that comes and goes during the lookup counts
+        queue.PrivateChanged(true);
+        Assert.True(isPrivate());
+        history.Private = false;
+        queue.PrivateChanged(false);
+        Assert.True(isPrivate());
+    }
+
+    /// <summary>It comes back from under a song, whose queue is still in front when the lookup begins.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_parked_video_is_looked_up_as_its_own_queue_says(bool guest)
+    {
+        var history = new HistoryService(null);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        string page = Link().WatchUrl;
+        history.Opened(page, byViewer: true, fromPrivate: true);
+        queue.QueueReturned(withheld: false, guest: !guest);
+        Assert.Equal(guest, queue.PrivateLookup(history, page, new ParkedLane(MediaLane.Video, page, null) { Guest = guest })());
+    }
+
+    /// <summary>A list that was chosen in the session and read after it: its first video opens before the queue is there.</summary>
+    [Fact]
+    public void The_first_video_of_a_list_from_a_private_session_is_looked_up_without_the_sign_in()
+    {
+        var history = new HistoryService(null);
+        OkPlayer.Core.Ffi.QueueResume queue = new Jellyfin.FakeQueueCore().Resume;
+        string page = Link().WatchUrl;
+        queue.PrivateChanged(true);
+        int switches = queue.ReadsList(inQueue: false);
+        queue.PrivateChanged(false);
+        queue.QueueReturned(withheld: false); // an ordinary queue is in front meanwhile
+        queue.OpensAcross(switches);
+        history.Opened(page, byViewer: true, fromPrivate: queue.OpensFromPrivate(inQueue: false));
+        Assert.True(queue.PrivateLookup(history, page)());
     }
 
     [Theory]
@@ -1335,11 +1545,18 @@ public class YouTubeSignInResolveTests
 
     // ---- a stand-in yt-dlp as a real process ----
 
+    /// <summary>A program for the player to start. Another process writes it: a file that is open for writing cannot be started
+    /// ("Text file busy"), and a process that another test starts just then holds what is open here for a moment
+    /// longer.</summary>
     private static string Script(string body)
     {
-        string path = Path.Combine(SignInSamples.NewFolder(), "yt-dlp");
-        File.WriteAllText(path, "#!/bin/sh\n" + body.ReplaceLineEndings("\n"));
-        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string folder = SignInSamples.NewFolder();
+        string text = Path.Combine(folder, "text"), path = Path.Combine(folder, "yt-dlp");
+        File.WriteAllText(text, "#!/bin/sh\n" + body.ReplaceLineEndings("\n"));
+        File.SetUnixFileMode(text, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var copy = System.Diagnostics.Process.Start("/bin/cp", [text, path]);
+        copy.WaitForExit();
+        Assert.Equal(0, copy.ExitCode);
         return path;
     }
 

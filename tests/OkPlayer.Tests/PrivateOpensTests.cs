@@ -39,6 +39,7 @@ public sealed class PrivateOpensTests : IDisposable
     {
         Watch();
         _history.Opened(path, byViewer, fromPrivate: _queue.OpensFromPrivate(inQueue));
+        _history.Loaded();
         if (!inQueue && (anew || _queue.BeginsAnew(inQueue)))
             _queue.QueueOpened(_history.Private);
         _open = path;
@@ -133,18 +134,91 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal([Next, Third], Kept);
     }
 
-    /// <summary>As the shared session: only a choice of the viewer brings it back.</summary>
+    /// <summary>As the shared session, from the place it had before the private one.</summary>
     [Fact]
-    public void A_later_queue_that_comes_to_the_file_by_itself_does_not_bring_it_back()
+    public void A_later_queue_that_comes_to_the_file_by_itself_brings_it_back()
+    {
+        Open(Film);
+        Close();
+        Private(true);
+        Open(Film);
+        _history.Record(Film, 3000, 6000);
+        Private(false);
+        Open(Next); // another queue, which has the film too
+        _history.Opened(Film, byViewer: false);
+        Assert.Equal(100, _history.Get(Film)!.Position);
+        _history.Record(Film, 4000, 6000);
+        Assert.Equal(100, Saved().Get(Film)!.Position); // it has not loaded
+        _history.Loaded();
+        _history.Record(Film, 4000, 6000);
+        Assert.Equal(4000, Saved().Get(Film)!.Position);
+    }
+
+    /// <summary>What the viewer removed stays removed, whatever private session comes and goes.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // removed first, and opened in a private session after that
+    public void A_queue_that_comes_to_a_removed_file_does_not_bring_it_back(bool before)
+    {
+        Open(Film);
+        if (before)
+            _history.Remove(Film);
+        Private(true);
+        Open(Film);
+        _history.ChosenAgain(Film);
+        if (!before)
+            _history.Remove(Film);
+        Private(false);
+        Open(Next);
+        Open(Film, inQueue: true, byViewer: false);
+        Assert.False(_history.IsFromPrivate(Film));
+        Assert.True(_history.IsRemoved(Film));
+        Assert.Equal([Next], Kept);
+
+        _history.Opened(Film, byViewer: true, again: true); // back from under a song
+        _history.Loaded();
+        Assert.True(_history.IsRemoved(Film));
+        Open(Film);
+        Assert.Equal([Film, Next], Kept);
+    }
+
+    [Fact]
+    public void Only_a_file_that_the_queue_comes_to_from_another_one_loses_the_mark()
     {
         Private(true);
         Open(Film);
         Private(false);
-        Open(Next); // another queue, which has the film too
-        Open(Film, inQueue: true, byViewer: false);
-        Assert.Equal([Next], Kept);
-        Open(Film, inQueue: true);
-        Assert.Equal([Film, Next], Kept);
+        _history.Opened(Film, byViewer: false); // it repeats
+        _history.Loaded();
+        Assert.True(_history.IsFromPrivate(Film));
+
+        Open(Next);
+        foreach (bool byViewer in new[] { false, true })
+        {
+            _history.Opened(Film, byViewer, again: true); // back from under a song
+            _history.Loaded();
+            Assert.True(_history.IsFromPrivate(Film));
+        }
+
+        Open(Next);
+        _history.Opened(Film, byViewer: false); // its private session begins before it has loaded
+        Private(true);
+        Private(false);
+        _history.Loaded();
+        Assert.True(_history.IsFromPrivate(Film));
+
+        _queue.QueueOpened(false);
+        Open(Next);
+        _history.Opened(Film, byViewer: false); // it did not load
+        _history.Closed();
+        _history.Loaded();
+        Assert.True(_history.IsFromPrivate(Film));
+
+        Open(Next);
+        _history.Opened(Film, byViewer: false);
+        _history.Opened(Film, byViewer: false); // asked for once more on its way
+        _history.Loaded();
+        Assert.False(_history.IsFromPrivate(Film));
     }
 
     /// <summary>The queue was there before the session, and was in front in it.</summary>
@@ -292,7 +366,7 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.False(FromPrivate(Film, queue, front: New));  // from outside
         Assert.False(FromPrivate(Other, queue, front: New)); // chosen now
 
-        Assert.False(FromPrivate(New, queue, front: Song, returning: true)); // from under a song: History knows
+        Assert.Equal(played, FromPrivate(New, queue, front: Song, returning: true)); // from under a song
         _history.Opened(New, byViewer: true, again: true);
         Assert.Equal(played, _history.IsFromPrivate(New));
     }
@@ -332,6 +406,31 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.True(FromPrivate(After, queue, front: Video, inQueue: true));
     }
 
+    /// <summary>A queue has come to a video that was open in the session. YouTube asks for an account, the viewer signs in, and
+    /// the video opens once more before it has ever loaded.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the viewer opened the queue after the session
+    public void A_video_that_opens_again_after_the_sign_in_is_as_private_as_its_queue(bool ofTheSession)
+    {
+        Private(true);
+        Open(Video);
+        if (ofTheSession)
+            Open(Film);
+        Private(false);
+        if (!ofTheSession)
+            Open(Film);
+        var queue = new Playlist([Film, Video], Film, sort: false);
+        _history.Opened(Video, byViewer: false, fromPrivate: FromPrivate(Video, queue, front: Film, inQueue: true));
+        Assert.True(_history.IsFromPrivate(Video)); // so far
+        queue.SetCurrent(Video);
+
+        _history.Opened(Video, byViewer: true, fromPrivate: FromPrivate(Video, queue, front: Video, inQueue: true));
+        Assert.Equal(ofTheSession, _queue.PrivateLookup(_history, Video)());
+        _history.Loaded();
+        Assert.Equal(!ofTheSession, _history.Records(Video));
+    }
+
     [Fact]
     public void A_title_that_waits_is_released_when_the_viewer_chooses_it_but_not_in_the_session()
     {
@@ -342,6 +441,36 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.True(_history.IsFromPrivate(Film));
         _history.Chosen(Film);
         Assert.False(_history.IsFromPrivate(Film));
+    }
+
+    /// <summary>An album of the session is parked, and an ordinary queue comes to one of its songs.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // it only waited there while the session was on
+    public void A_song_that_comes_back_is_as_private_as_it_was_whatever_came_to_it_since(bool inTheSession)
+    {
+        Private(inTheSession);
+        Open(Song);
+        Private(false);
+        var parked = new ParkedLane(MediaLane.Music, Song, null) { Private = _history.IsFromPrivate(Song) }.Copy(0);
+        Open(Film);
+        Private(true);
+        Private(false);
+        parked.Guest = true;
+        Open(Next);
+        Open(Song, inQueue: true, byViewer: false);
+        Assert.False(_history.IsFromPrivate(Song));
+        Assert.Equal(100, _history.Get(Song)!.Position);
+
+        bool fromPrivate = _queue.OpensFromPrivate(
+            Song, inQueue: false, parked.Queue, front: Song, returning: true, parked.Private);
+        _history.Opened(Song, byViewer: true, again: true, fromPrivate);
+        _queue.QueueReturned(parked.Withheld, parked.Guest);
+        _history.Loaded();
+        _history.Record(Song, 600, 6000);
+        Assert.Equal(inTheSession, _history.IsPrivate(Song));
+        Assert.Equal(inTheSession ? 100 : 600, Saved().Get(Song)!.Position);
+        Assert.True(_queue.OpensFromPrivate(inQueue: true)); // the song after it, either way
     }
 
     [Fact]

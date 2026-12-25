@@ -43,6 +43,7 @@ final class HistoryPosters: @unchecked Sendable {
     private let queue: DispatchQueue
     private let decodes: PosterDecodes
     private let decode: @Sendable (String, Double) -> CGImage?
+    private let isTurned: @Sendable (String) -> Bool?
     private let lookupQueue: DispatchQueue
     private weak var peer: HistoryPosters?
     private let images = NSCache<NSString, CGImage>()
@@ -57,6 +58,7 @@ final class HistoryPosters: @unchecked Sendable {
     private let canDecode: Bool
     private let diskLimit: Int?
     private var writesUntilTrim = 0 // Lookup queue only.
+    private var lookedInto: Set<String> = [] // Lookup queue only.
     // lookupQueue only. Visible URL cards share one descriptor per profile.
     private var urlChanges: DispatchSourceFileSystemObject?
     private var waiting: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -64,7 +66,8 @@ final class HistoryPosters: @unchecked Sendable {
     init(directory: URL? = nil, urlPosterRoot: URL? = nil, canDecode: Bool = true,
          diskLimit: Int? = nil, queue: DispatchQueue? = nil,
          decoder: (@Sendable (String, Double) -> CGImage?)? = nil,
-         sharing history: HistoryPosters? = nil) {
+         sharing history: HistoryPosters? = nil,
+         isTurned: @escaping @Sendable (String) -> Bool? = UprightPicture.isTurned) {
         let sibling: URL? = directory.flatMap { folder in
             let other: String
             switch folder.lastPathComponent {
@@ -77,6 +80,7 @@ final class HistoryPosters: @unchecked Sendable {
         let shared = sibling != nil && history?.directory?.path == sibling?.path ? history : nil
         self.queue = shared?.queue ?? queue ?? DispatchQueue(label: "uk.oklabs.ok-player.history-posters", qos: .utility)
         self.decodes = shared?.decodes ?? PosterDecodes(queue: queue)
+        self.isTurned = isTurned
         self.decode = decoder ?? { HistoryPosters.decodeFrame(path: $0, duration: $1) }
         self.lookupQueue = shared?.lookupQueue ?? DispatchQueue(label: "uk.oklabs.ok-player.poster-lookup", qos: .userInitiated)
         self.directory = directory
@@ -228,7 +232,35 @@ final class HistoryPosters: @unchecked Sendable {
             return cached
         }
         if linked, let diskLimit { trimPosters(in: directory, limit: diskLimit) }
+        if result != nil, warm == nil, let shown = own == nil ? other : file,
+           UprightPicture.isUnchecked(shown, of: path), lookedInto.insert(key).inserted {
+            decodes.submit(key: key) { [weak self] in self?.renewTurned(path: path, key: key, generation: generation) }
+        }
         return result
+    }
+
+    /// Make the saved picture of a turned video again, for both surfaces: either would link
+    /// the old one back. It goes on showing until then, and stays if the new one fails.
+    private func renewTurned(path: String, key: String, generation: UInt64) {
+        let saved = [directory, peerDirectory].compactMap { $0?.appendingPathComponent(key + ".png") }
+        guard current(generation), saved.contains(where: { UprightPicture.isUnchecked($0, of: path) }),
+              let turned = isTurned(path), current(generation) else { return }
+        let image = turned ? decode(path, 0) : nil
+        let png = image.flatMap(pngData)
+        guard !turned || png != nil, fingerprint(path) == key else { return }
+        lookupQueue.sync {
+            lock.withLock {
+                guard !isPrivate, generation == self.generation else { return }
+                for file in saved where Self.fileType(file.deletingLastPathComponent()) == .typeDirectory
+                    && Self.fileType(file) == .typeRegular {
+                    if let png, (try? png.write(to: file, options: .atomic)) == nil { continue }
+                    UprightPicture.markChecked(file)
+                }
+                guard let image else { return }
+                images.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
+                peer?.images.removeObject(forKey: key as NSString)
+            }
+        }
     }
 
     func image(for entry: HistoryEntry, privateSession: Bool) async -> CGImage? {
@@ -427,7 +459,9 @@ final class HistoryPosters: @unchecked Sendable {
                 guard !isPrivate, generation == self.generation else { return nil }
                 if let directory, let url, let png {
                     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                    if Self.fileType(directory) == .typeDirectory { try? png.write(to: url, options: .atomic) }
+                    if Self.fileType(directory) == .typeDirectory, (try? png.write(to: url, options: .atomic)) != nil {
+                        UprightPicture.markChecked(url)
+                    }
                 }
                 images.setObject(decoded, forKey: identity, cost: decoded.bytesPerRow * decoded.height)
                 return decoded

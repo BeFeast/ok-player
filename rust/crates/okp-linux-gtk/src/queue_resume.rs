@@ -9,6 +9,7 @@
 //! stopped in a YouTube video waits for Play (#1313): a start asks YouTube for nothing.
 
 use super::*;
+use okp_core::history::HistoryMarks;
 use okp_core::queue_handoff::same_row;
 use okp_session::queue_handoff::{FrontQueue, JellyfinRows};
 
@@ -315,7 +316,7 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
             || state.remote.is_unnamed(state.source_generation)
             || !chosen && names_nothing(&state)
     };
-    let loads = copy || load_chosen_item(state, row.clone(), chosen, private);
+    let loads = copy || load_chosen_item(state, row.clone(), open_intent(chosen), private);
     // It is saved while it plays, as any page the viewer opens.
     if loads
         && !copy
@@ -1044,18 +1045,32 @@ fn history_source(row: &PlaylistItem) -> PlaylistItem {
 
 /// What is under a song, or about to come back from there, when History is not told of it. Its
 /// return is no new open of the viewer's.
-pub(crate) fn kept_out_row(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
-    let row = queue.list().current()?;
-    Some(history_source(row)).filter(|source| state.history.is_source_suppressed(source))
+pub(crate) fn kept_out_row(
+    state: &PlayerState,
+    queue: &SessionPlaylist,
+) -> Option<(PlaylistItem, HistoryMarks)> {
+    let source = history_source(queue.list().current()?);
+    let marks = state.history.marks(&source);
+    (marks != HistoryMarks::default()).then_some((source, marks))
 }
 
-/// What was removed from History, or all of it, held the video under a song: it stays out until
+/// Whether History keeps `row`: not a film of the library, which has places of its own.
+fn is_kept_in_history(row: &PlaylistItem) -> bool {
+    !matches!(row, PlaylistItem::Url(url) if okp_core::jellyfin::is_direct_play(url))
+}
+
+/// What was removed from History, or all of it, held the media that is parked: it stays out until
 /// the viewer opens it anew, and starts at its beginning unless it had come to its place.
-fn forget_parked_video(state: &mut PlayerState) {
+fn forget_parked_media(state: &mut PlayerState) {
     let Some(parked) = state.lanes.parked_mut() else {
         return;
     };
-    let Some(row) = parked.queue.list().current().filter(|row| is_video(row)) else {
+    let Some(row) = parked
+        .queue
+        .list()
+        .current()
+        .filter(|row| is_kept_in_history(row))
+    else {
         return;
     };
     state.history.suppress_source(&history_source(row));
@@ -1214,8 +1229,8 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     }
     let parked = state.lanes.parked();
     let parked = parked.and_then(|parked| parked.queue.list().current());
-    if parked.is_some_and(|row| is_video(row) && same_video(row, source)) {
-        forget_parked_video(state);
+    if parked.is_some_and(|row| is_kept_in_history(row) && same_video(row, source)) {
+        forget_parked_media(state);
         forget_waiting_parked(state);
     }
     if let Some(away) = &mut state.put_away
@@ -1249,7 +1264,7 @@ pub(crate) fn drop_from_put_away(state: &mut PlayerState, source: &PlaylistItem)
 pub(crate) fn forget_places(state: &mut PlayerState) {
     forget_place_to_open_at(state);
     forget_waiting_front(state);
-    forget_parked_video(state);
+    forget_parked_media(state);
     forget_waiting_parked(state);
     if let Some(away) = &mut state.put_away {
         away.begins_at_its_start();

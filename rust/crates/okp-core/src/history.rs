@@ -121,26 +121,73 @@ pub enum HistoryOpenIntent {
     Explicit,
     /// Repeat, auto-advance, or another lifecycle-driven load.
     Automatic,
+    /// An ordinary queue moved on by itself to this entry. Unlike [`Self::Automatic`] this ends
+    /// what a private session left on it, once it has loaded
+    /// ([`HistoryRecordingSession::queue_reached`]).
+    QueueAdvance,
 }
 
-/// Session-only suppression for active sources removed from History.
+/// Why nothing is written down for a source. Each reason holds on its own.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HistoryMarks {
+    /// The viewer removed it from History while it played, or cleared History.
+    pub removed: bool,
+    /// It was open in a private session, which may be over.
+    pub private: bool,
+}
+
+/// Session-only suppression for active sources removed from History, and for what was open in a
+/// private session.
 ///
 /// The guard is deliberately independent from `record_opened`: periodic saves use that method
 /// for duration-unknown URLs, so treating every call as a reopen would immediately resurrect a
-/// removed stream. Only [`HistoryOpenIntent::Explicit`] releases the matching identity.
+/// removed stream. [`HistoryOpenIntent::Explicit`] releases the matching identity. The mark of a
+/// private session also goes when an ordinary queue comes to the source; a removed one stays out.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HistoryRecordingSession {
-    suppressed_sources: BTreeSet<String>,
+    removed_sources: BTreeSet<String>,
+    private_sources: BTreeSet<String>,
 }
 
 impl HistoryRecordingSession {
+    /// The viewer removed `source` from History.
     pub fn suppress(&mut self, source: &PlaylistItem) {
-        self.suppressed_sources.insert(source.history_key());
+        self.removed_sources.insert(source.history_key());
+    }
+
+    /// `source` is open in a private session, or in a queue of one.
+    pub fn suppress_private(&mut self, source: &PlaylistItem) {
+        self.private_sources.insert(source.history_key());
+    }
+
+    /// An ordinary queue came to `source` by itself, and it has loaded.
+    pub fn queue_reached(&mut self, source: &PlaylistItem) {
+        self.private_sources.remove(&source.history_key());
+    }
+
+    pub fn marks(&self, source: &PlaylistItem) -> HistoryMarks {
+        let key = source.history_key();
+        HistoryMarks {
+            removed: self.removed_sources.contains(&key),
+            private: self.private_sources.contains(&key),
+        }
+    }
+
+    /// Put back the `marks` that `source` had before an open which was none of the viewer's.
+    pub fn restore_marks(&mut self, source: &PlaylistItem, marks: HistoryMarks) {
+        if marks.removed {
+            self.suppress(source);
+        }
+        if marks.private {
+            self.suppress_private(source);
+        }
     }
 
     pub fn source_opened(&mut self, source: &PlaylistItem, intent: HistoryOpenIntent) {
         if intent == HistoryOpenIntent::Explicit {
-            self.suppressed_sources.remove(&source.history_key());
+            let key = source.history_key();
+            self.removed_sources.remove(&key);
+            self.private_sources.remove(&key);
         }
     }
 
@@ -151,7 +198,7 @@ impl HistoryRecordingSession {
             || matches!(source, PlaylistItem::Url(url) if crate::jellyfin::is_direct_play(url))
         {
             HistoryWriteMode::Private
-        } else if self.suppressed_sources.contains(&source.history_key()) {
+        } else if self.is_suppressed(source) {
             HistoryWriteMode::RemovedFromHistory
         } else {
             HistoryWriteMode::Record
@@ -159,7 +206,7 @@ impl HistoryRecordingSession {
     }
 
     pub fn is_suppressed(&self, source: &PlaylistItem) -> bool {
-        self.suppressed_sources.contains(&source.history_key())
+        self.marks(source) != HistoryMarks::default()
     }
 }
 
@@ -2117,6 +2164,39 @@ mod tests {
             HistoryWriteResult::Changed
         );
         assert!(history.files.contains_key(&key));
+    }
+
+    #[test]
+    fn a_queue_that_comes_to_a_source_ends_the_private_mark_and_never_a_removal() {
+        let source = PlaylistItem::Local("/media/episode-3.mkv".into());
+        for removed_first in [true, false] {
+            let mut session = HistoryRecordingSession::default();
+            session.suppress_private(&source);
+            session.source_opened(&source, HistoryOpenIntent::QueueAdvance);
+            assert!(session.marks(&source).private, "it has not loaded yet");
+            session.queue_reached(&source);
+            assert_eq!(session.write_mode(&source, false), HistoryWriteMode::Record);
+
+            if removed_first {
+                session.suppress(&source);
+                session.suppress_private(&source);
+            } else {
+                session.suppress_private(&source);
+                session.suppress(&source);
+            }
+            session.queue_reached(&source);
+            let removed = HistoryMarks {
+                removed: true,
+                private: false,
+            };
+            assert_eq!(session.marks(&source), removed);
+            assert_ne!(session.write_mode(&source, false), HistoryWriteMode::Record);
+
+            session.source_opened(&source, HistoryOpenIntent::Explicit);
+            assert!(!session.is_suppressed(&source));
+            session.restore_marks(&source, removed);
+            assert_eq!(session.marks(&source), removed);
+        }
     }
 
     #[test]

@@ -91,7 +91,7 @@ public sealed class PosterQueueTests : IDisposable
         public Func<string, double?, PosterShot?> Film = (_, _) => new PosterShot(Bright, 0);
         public PosterCover Cover = PosterCover.Found;
         public Queue<double> Playing = new();
-        public int Captures, MostOpen;
+        public int Captures, MostOpen, Lumas;
         public bool HeedsStop = true;
 
         /// <summary>Every frame waits from now on.</summary>
@@ -128,16 +128,23 @@ public sealed class PosterQueueTests : IDisposable
             return Task.FromResult(Cover);
         }
 
-        public Task<bool> CaptureAsync(string file, CancellationToken cancel)
+        public async Task<bool> CaptureAsync(string file, CancellationToken cancel)
         {
             Captures++;
+            if (_hold is { } hold)
+                await hold.Task; // the engine finishes a picture it has begun
             if (Playing.Count == 0)
-                return Task.FromResult(false);
+                return false;
             File.WriteAllBytes(file, [(byte)Playing.Dequeue()]);
-            return Task.FromResult(true);
+            return true;
         }
 
-        public Task<double?> LumaAsync(string picture) => Task.FromResult<double?>(File.ReadAllBytes(picture)[^1]);
+        public Task<double?> LumaAsync(string picture)
+        {
+            double luma = File.ReadAllBytes(picture)[^1];
+            Interlocked.Increment(ref Lumas);
+            return Task.FromResult<double?>(luma);
+        }
     }
 
     // ---- helpers ----
@@ -573,6 +580,53 @@ public sealed class PosterQueueTests : IDisposable
         Queue.PrivateChanged();
         await Idle();
         Assert.All([.. films, Video], path => Assert.True(File.Exists(_history.Get(path)!.PosterPath)));
+    }
+
+    /// <summary>The video is in History from before the session and has no picture there.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the engine is at a frame meanwhile, and done before the queue is told of the session
+    public async Task A_video_that_plays_on_after_a_private_session_gets_no_frame_of_it(bool underWay)
+    {
+        Add(Video);
+        _maker.Playing = new([Bright, Bright]);
+        _history.Opened(Video, byViewer: true);
+        Queue.Playing(active: true, loaded: Video);
+        if (underWay)
+        {
+            Queue.Observe(Video, 0, 600); // YouTube has no picture
+            await Idle();
+            _maker.Hold();
+            Queue.Observe(Video, 0, 600);
+            await Until(() => _maker.Captures == 1);
+        }
+        foreach (bool on in new[] { true, false })
+        {
+            _history.Private = on;
+            if (!underWay)
+                Queue.PrivateChanged();
+        }
+        _maker.Release();
+        for (double at = 0; at < 50; at += 5)
+        {
+            Queue.Observe(Video, at, 600);
+            await Idle();
+        }
+        if (underWay) // it is looked at, and then kept or thrown away
+            await Until(() => Volatile.Read(ref _maker.Lumas) == 1 && Directory.GetFiles(Path.Combine(_folder, "new")).Length == 0);
+        Assert.Equal(underWay ? 1 : 0, _maker.Captures);
+        Assert.Empty(Pictures());
+        Assert.DoesNotContain(_changes, change => change.Poster is not null);
+
+        _history.Opened(Video, byViewer: true); // chosen again
+        Queue.Playing(active: true, loaded: null);
+        Queue.Playing(active: true, loaded: Video);
+        for (double at = 0; at < 50; at += 5)
+        {
+            Queue.Observe(Video, at, 600);
+            await Idle();
+        }
+        Assert.Equal(PictureOf(Video, ".jpg"), _history.Get(Video)!.PosterPath);
     }
 
     [Fact]

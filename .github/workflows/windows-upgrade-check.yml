@@ -64,12 +64,14 @@ jobs:
           $text = Get-Content $file -Raw
           foreach ($change in @(
               @('_device = new GlInteropDevice();', ''),
-              @('_mpv.SetOption("vo", "libmpv");', '_mpv.SetOption("vo", "null"); _mpv.SetOption("ao", "null");'),
-              @('_render = new MpvRenderContext(_mpv, GlInteropDevice.GetProcAddress);', ''),
-              @('_render.SetUpdateCallback(() => _forceRender = true);', ''))) {
+              @('_mpv.SetOption("vo", "libmpv");', '_mpv.SetOption("vo", "null"); _mpv.SetOption("ao", "null");'))) {
             if (-not $text.Contains($change[0])) { throw "Not in ${file}: $($change[0])" }
             $text = $text.Replace($change[0], $change[1])
           }
+          # What draws, with the answer to the engine. That was one line at first, and is several now.
+          $drawing = [regex]'(?s)_render = new MpvRenderContext\(.*?_render\.SetUpdateCallback\(\(\) =>(?:[^;{]*|\s*\{.*?\n\s*\})\);'
+          if ($drawing.Matches($text).Count -ne 1) { throw "Not once in ${file}: the render context" }
+          $text = $drawing.Replace($text, '')
           Set-Content $file $text
           dotnet build src/OkPlayer.Render/OkPlayer.Render.csproj -c Release -o out -p:Version=0.11.0
           if ($LASTEXITCODE -ne 0) { throw "The build failed ($LASTEXITCODE)." }

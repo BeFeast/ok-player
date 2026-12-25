@@ -86,8 +86,10 @@ public sealed class HistoryService
     private readonly HashSet<string> _kept = new(MediaPathComparer.Instance);
     // Removed by the viewer while it played: nothing is written down for these until the viewer opens them again.
     private readonly HashSet<string> _removedWhilePlaying = new(MediaPathComparer.Instance);
-    // Opened in a private session, or open when one began: the same, also when the session is over.
+    // Opened in a private session, or open when one began: the same, also when the session is over, until the viewer
+    // opens it or an ordinary queue comes to it.
     private readonly HashSet<string> _openedInPrivate = new(MediaPathComparer.Instance);
+    private bool _reached; // an ordinary queue came to what is open by itself, and it has not loaded yet
     private int _keepDays;    // the retention asked for last; a file that is read late still has to be pruned
     private bool _busyNotice, _damagedNotice; // the viewer has yet to be told
 
@@ -97,8 +99,8 @@ public sealed class HistoryService
     /// so watching leaves no trace (no resume position, no recents entry). Existing history stays
     /// readable (resume from before still works), and deletions (<see cref="Clear"/>, removes) still
     /// apply. Session-scoped: defaults off every launch, opt-in per session. What was open in it stays out when it is
-    /// over, also what was open before it began, until the viewer opens it again (<see cref="IsFromPrivate"/>). The rule
-    /// is the shared session's (<c>okp_session::history</c>).
+    /// over, also what was open before it began, until the viewer opens it again or an ordinary queue comes to it
+    /// (<see cref="IsFromPrivate"/>). The rule is the shared session's (<c>okp_session::history</c>).
     /// </summary>
     public bool Private
     {
@@ -108,7 +110,10 @@ public sealed class HistoryService
             lock (_lock) // after this, a picture under way does not come through
             {
                 if (value && !_private && _playing is not null)
+                {
                     _openedInPrivate.Add(_playing);
+                    _reached = false;
+                }
                 _private = value;
             }
         }
@@ -288,13 +293,29 @@ public sealed class HistoryService
             _foundPlaying &= again && MediaPathComparer.Instance.Equals(key, _playing);
             if (!again)
                 _kept.Remove(key);
+            bool ofPrivate = _private || fromPrivate;
+            // The same entry once more is not reached, unless it is still on its way.
+            _reached = !byViewer && !again && !ofPrivate
+                && (_reached || !MediaPathComparer.Instance.Equals(key, _playing));
             _playing = key;
-            if (byViewer)
+            if (byViewer && !again && !ofPrivate) // a private session says nothing about what was removed
                 _removedWhilePlaying.Remove(_playing);
-            if (_private || fromPrivate)
+            if (ofPrivate)
                 _openedInPrivate.Add(_playing);
             else if (byViewer && !again)
                 _openedInPrivate.Remove(_playing);
+        }
+    }
+
+    /// <summary>What is open has loaded. When an ordinary queue came to it by itself, it is written down again from now on,
+    /// although a private session had it open. Not what the viewer removed.</summary>
+    public void Loaded()
+    {
+        lock (_lock)
+        {
+            if (_reached && _playing is not null)
+                _openedInPrivate.Remove(_playing);
+            _reached = false;
         }
     }
 
@@ -315,9 +336,10 @@ public sealed class HistoryService
     {
         lock (_lock)
         {
+            if (_private)
+                return;
             _removedWhilePlaying.Remove(Key(path));
-            if (!_private)
-                _openedInPrivate.Remove(Key(path));
+            _openedInPrivate.Remove(Key(path));
         }
     }
 
@@ -390,8 +412,8 @@ public sealed class HistoryService
             return _removedWhilePlaying.Contains(Key(path));
     }
 
-    /// <summary>It was open in a private session, and the viewer has not opened it since: nothing is written down for
-    /// it.</summary>
+    /// <summary>It was open in a private session, and since then neither the viewer has opened it nor an ordinary queue has
+    /// come to it: nothing is written down for it.</summary>
     public bool IsFromPrivate(string path)
     {
         lock (_lock)
@@ -399,7 +421,7 @@ public sealed class HistoryService
     }
 
     /// <summary>This is private now: everything during a private session, and what was open in one also after it. It is not
-    /// named outside the player, and YouTube is not asked for it with the viewer's sign-in.</summary>
+    /// named outside the player. For the YouTube sign-in see <see cref="OkPlayer.Core.Ffi.QueueResume.PrivateLookup"/>.</summary>
     public bool IsPrivate(string path) => Private || IsFromPrivate(path);
 
     /// <summary>Whether what is watched of this may be written down: here, and in the YouTube lists. Not in a private
@@ -592,12 +614,13 @@ public sealed class HistoryService
     /// <summary>Put a picture that was just made in its place and name it, in one step: an entry that was removed
     /// meanwhile gets none, and nor does any during a private session.</summary>
     /// <param name="made">The new picture, on the same drive as <paramref name="poster"/>.</param>
+    /// <param name="watched">It is a frame of what the viewer sees: none is kept of what <see cref="IsPrivate"/>.</param>
     /// <returns>False when nothing was put there; <paramref name="made"/> is left as it is then.</returns>
-    public bool AddPoster(string path, string made, string poster)
+    public bool AddPoster(string path, string made, string poster, bool watched = false)
     {
         lock (_lock)
         {
-            if (Private || Find(path) is null)
+            if ((watched ? IsPrivate(path) : Private) || Find(path) is null)
                 return false;
             try { File.Move(made, poster, overwrite: true); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }

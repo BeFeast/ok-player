@@ -94,7 +94,7 @@ impl SoftwareRotation {
 
 /// The clockwise display rotation of the selected video track, from its container. With
 /// `video-rotate=no` the decoded frame no longer carries it.
-fn source_rotation(reader: &RawReader) -> i64 {
+pub(super) fn source_rotation(reader: &RawReader) -> i64 {
     reader
         .get_i64("current-tracks/video/demux-rotation")
         .ok()

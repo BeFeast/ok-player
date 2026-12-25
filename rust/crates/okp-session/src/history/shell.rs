@@ -148,11 +148,30 @@ impl ShellHistory {
     /// Say how the load of `source` went: `loaded` when the engine took it, and
     /// the history follows it from now on; otherwise the history follows
     /// nothing. `intent` says whether the user chose it (an explicit reopen
-    /// lists a removed source again) or it came on its own.
+    /// lists a removed source again) or it came on its own, and then whether an
+    /// ordinary queue moved on to it.
     pub fn dispatched(&mut self, source: PlaylistItem, loaded: bool, intent: HistoryOpenIntent) {
         self.status = PlaybackStatus::Opening;
         self.observed_choices = None;
         let _ = self.history.open_dispatched(source, loaded, intent);
+    }
+
+    /// A page that was parked before it was read is back, opened with `intent` at first.
+    pub fn returned_as(&mut self, intent: HistoryOpenIntent) {
+        self.history.returned_as(intent);
+    }
+
+    /// How the open media was opened, for the first video of a playlist page that opens in its
+    /// place.
+    #[must_use]
+    pub fn current_intent(&self) -> HistoryOpenIntent {
+        self.history.current_intent()
+    }
+
+    /// `source` is of a private session, which may be over: History learns nothing of it until
+    /// the viewer opens it, or an ordinary queue comes to it.
+    pub fn suppress_private(&mut self, source: &PlaylistItem) {
+        self.history.suppress_guest_item(source);
     }
 
     /// Fill `playlist` with the queue the last start left, after its current item

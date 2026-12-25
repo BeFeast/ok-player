@@ -408,12 +408,19 @@ public sealed class JellyfinServiceTests : IDisposable
     public async Task A_film_whose_answer_is_overtaken_by_another_policy_does_not_open()
     {
         await _app.SignInAsync();
+        using var release = new ManualResetEventSlim(); // an answer that is there at once does not come through the window
+        Core["play"] = _ =>
+        {
+            release.Wait(TimeSpan.FromSeconds(30));
+            return $$"""{"stream":"{{FakeJellyfin.Stream}}","canResume":true}""";
+        };
         var (before, window) = (SynchronizationContext.Current, new Held());
         SynchronizationContext.SetSynchronizationContext(window);
         Task<JellyfinPlayResult> play;
         try
         {
             play = Service.PlayAsync(new JellyfinVideo("a1", "Half seen", "Movie"));
+            release.Set();
             Action answer = window.Take();
             for (Task policy = Service.RefreshAsync(); !policy.IsCompleted;)
                 window.Take()();

@@ -491,6 +491,17 @@ fn take_file_loaded(run: &Run) {
     }
 }
 
+/// For a file that is opened over another: until it has loaded, the engine shows the length of the
+/// one before, which is enough for [`Run::until_loaded`], and a seek would be lost with that one.
+fn until_file_loaded(run: &Run) {
+    let deadline = Instant::now() + LIMIT;
+    while run.state.borrow().media_load_state != network_media::MediaLoadState::Playing {
+        assert!(Instant::now() < deadline, "the file never loaded");
+        take_file_loaded(run);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_file_opened_over_another_starts_from_its_own_place() {
     // The place History remembers, and one that a link or a command line names.
@@ -522,12 +533,7 @@ fn a_file_opened_over_another_starts_from_its_own_place() {
         try_pending_resume(&run.state, before);
         assert_eq!(pending(), Some(place), "the first file took the seek");
 
-        let deadline = Instant::now() + LIMIT;
-        while run.state.borrow().media_load_state != network_media::MediaLoadState::Playing {
-            assert!(Instant::now() < deadline, "the second file never loaded");
-            take_file_loaded(&run);
-            thread::sleep(Duration::from_millis(5));
-        }
+        until_file_loaded(&run);
         // Some streams tell their length later than they load.
         try_pending_resume(&run.state, 0.0);
         assert_eq!(pending(), Some(place));
@@ -3115,5 +3121,192 @@ fn a_private_page_under_a_song_that_cannot_come_back_is_not_named() {
         assert_eq!(state.current_url.as_deref(), Some(page));
         assert_eq!(state.remote.is_unnamed(state.source_generation), private);
         assert_eq!(names_nothing(&state), private);
+    }
+}
+
+/// Track 2 has a place in History, and a private session that is over played it from another one.
+fn track_two_seen_in_private(folder: &Folder) -> Run {
+    let run = folder.start();
+    run.state.borrow_mut().history.record_source_with_title(
+        &folder.item(2),
+        60.0,
+        120.0,
+        false,
+        false,
+        okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
+    );
+    run.session(true);
+    assert!(play_list(&run.state, vec![folder.item(2)]));
+    run.until_loaded();
+    seek_absolute(&run.state, 90.0);
+    run.until("it plays on", |run| run.position() > 90.0);
+    run
+}
+
+fn marks(run: &Run, source: &PlaylistItem) -> (bool, bool) {
+    let marks = run.state.borrow().history.marks(source);
+    (marks.removed, marks.private)
+}
+
+#[test]
+fn an_ordinary_queue_that_comes_to_a_track_seen_in_private_tells_of_it_again() {
+    for repeats in [false, true] {
+        let folder = Folder::new();
+        let run = track_two_seen_in_private(&folder);
+        run.session(false);
+        if repeats {
+            // Its folder, from the track behind it to the end and round to it.
+            load_media_path(&run.state, folder.files[3].clone());
+            settle_playlist(&run.state);
+            let mut state = run.state.borrow_mut();
+            state.playlist.set_repeat(RepeatMode::All);
+            drop(state);
+            for _ in 0..3 {
+                run.until_loaded();
+                assert!(advance_playlist_on_eof(&run.state));
+            }
+        } else {
+            assert!(play_list(&run.state, vec![folder.item(1), folder.item(2)]));
+            run.until_loaded();
+        }
+        assert_eq!(marks(&run, &folder.item(2)), (false, true));
+        assert!(advance_playlist_on_eof(&run.state));
+        let source = current_history_source(&run.state.borrow());
+        assert_eq!(source, Some(folder.item(2)));
+        assert_eq!(marks(&run, &folder.item(2)), (false, true), "it loads");
+        until_file_loaded(&run);
+        // The place before the session.
+        let place = run.state.borrow().pending_resume;
+        assert_eq!(place.map(|place| place.target.seconds), Some(60.0));
+        let asked = Instant::now();
+        try_pending_resume(&run.state, 120.0); // as the window does once it knows the length
+        run.until("it goes on there", |run| run.position() >= 59.5);
+        assert!(asked.elapsed().as_secs() < 45, "it played there by itself");
+        run.is_public();
+        assert_eq!(marks(&run, &folder.item(2)), (false, false));
+    }
+}
+
+#[test]
+fn a_track_removed_from_history_stays_out_whatever_queue_comes_to_it() {
+    let folder = Folder::new();
+    let run = track_two_seen_in_private(&folder);
+    let two = folder.item(2);
+    let removed = run
+        .state
+        .borrow_mut()
+        .history
+        .remove_source_persisted(&two, true);
+    assert!(removed.unwrap());
+    // Chosen in the queue of a private session, during it and after it.
+    assert!(play_list(&run.state, vec![folder.item(1), two.clone()]));
+    assert!(jump_playlist_index(&run.state, 1));
+    run.until_loaded();
+    run.session(false);
+    assert!(jump_playlist_index(&run.state, 0));
+    run.until_loaded();
+    assert!(jump_playlist_index(&run.state, 1));
+    run.until_loaded();
+    assert_eq!(marks(&run, &two), (true, true));
+
+    assert!(play_list(&run.state, vec![folder.item(1), two.clone()]));
+    run.until_loaded();
+    assert!(advance_playlist_on_eof(&run.state));
+    run.until_loaded();
+    run.until("it plays", |run| run.position() > 0.2);
+    save_current_progress(&run.state);
+    assert_eq!(marks(&run, &two), (true, false));
+    assert!(!run.lists(&run.state.borrow(), &two));
+
+    // Its return from under a song is no open of the viewer's, and no turn of its own.
+    run.play_a_song(&folder);
+    assert_eq!(
+        crate::music_lane::swap_lanes(&run.state),
+        crate::music_lane::LaneReturn::Swapped
+    );
+    run.until_loaded();
+    assert_eq!(marks(&run, &two), (true, false));
+
+    assert!(jump_playlist_index(&run.state, 0));
+    run.until_loaded();
+    assert!(navigate_playlist(&run.state, 1));
+    run.until_loaded();
+    run.is_public();
+}
+
+#[test]
+fn pictures_stay_on_the_disk_only_for_a_file_that_history_may_name() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let kept = || {
+        run.poll();
+        thumbnails::keeps_pictures(&folder.files[0])
+    };
+    assert!(!kept());
+    run.session(true);
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    assert!(!kept());
+    run.until_loaded();
+    run.session(false);
+    assert!(!kept(), "it was chosen in the session");
+
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    assert!(kept());
+    // At once, and not at the next look: a picture may be under way.
+    run.session(true);
+    assert!(!thumbnails::keeps_pictures(&folder.files[0]));
+    run.session(false);
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    save_current_progress(&run.state);
+    assert!(kept());
+    clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    assert!(!thumbnails::keeps_pictures(&folder.files[0]));
+
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    assert!(kept());
+    assert!(play_list(&run.state, vec![folder.item(1)]));
+    assert!(!kept(), "it has closed");
+}
+
+/// #1641
+#[test]
+fn a_file_removed_from_history_under_a_song_stays_out_when_it_comes_back() {
+    type Forget = fn(&mut PlayerState, &PlaylistItem);
+    let ways: [Option<Forget>; 3] = [
+        Some(|state, film| {
+            assert!(state.history.remove_source_persisted(film, false).unwrap());
+            forget_source(state, film);
+        }),
+        Some(|state, _| {
+            clear_history_state(state).unwrap();
+        }),
+        None,
+    ];
+    for forget in ways {
+        let folder = Folder::new();
+        let run = folder.start();
+        let film = folder.item(0);
+        assert!(play_list(&run.state, vec![film.clone()]));
+        run.until_loaded();
+        seek_absolute(&run.state, 60.0);
+        run.until("it plays on", |run| run.position() > 60.0);
+        run.play_a_song(&folder);
+        assert!(run.lists(&run.state.borrow(), &film));
+        if let Some(forget) = forget {
+            forget(&mut run.state.borrow_mut(), &film);
+        }
+        assert_eq!(
+            crate::music_lane::swap_lanes(&run.state),
+            crate::music_lane::LaneReturn::Swapped
+        );
+        run.until_loaded();
+        run.until("it goes on where it was", |run| run.position() > 60.0);
+        save_current_progress(&run.state);
+        assert_eq!(run.lists(&run.state.borrow(), &film), forget.is_none());
+
+        assert!(play_list(&run.state, vec![film]));
+        run.until_loaded();
+        run.is_public();
     }
 }
