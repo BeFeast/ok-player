@@ -71,10 +71,13 @@ int main(void) {
     const char *reopened = getenv("OKP_UPDATE_RESTART_ERROR");
     const char *record = getenv("OKP_TEST_REOPEN_RECORD");
     if (reopened && record) {
-        FILE *out = fopen(record, "w");
+        // The test reads the record as soon as it is there, so it appears whole.
+        char part[4096];
+        snprintf(part, sizeof part, "%s.part", record);
+        FILE *out = fopen(part, "w");
         if (!out) return 3;
         fprintf(out, "%d\\n%s\\n", BUILD, reopened);
-        fclose(out);
+        if (fclose(out) || rename(part, record)) return 3;
     }
     if (!receipt) return 0;
     if (!PUBLISH_RECEIPT) return 1;
