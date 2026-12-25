@@ -1302,8 +1302,18 @@ pub(crate) fn change_play_mode(state: &mut PlayerState, change: impl Fn(&mut Ses
     }
 }
 
+/// The file `source` is gone: its rows leave every queue, and the others stay.
+pub(crate) fn drop_file(state: &mut PlayerState, source: &PlaylistItem) {
+    state.playlist.file_left(source);
+    drop_from_put_away(state, source);
+    if let Some(parked) = state.lanes.parked_mut() {
+        parked.queue.read_without(source);
+    }
+    crate::music_lane::drop_parked_rows(state, |row| row == source);
+}
+
 /// The file `source` is gone, also from the queue that is put away.
-pub(crate) fn drop_from_put_away(state: &mut PlayerState, source: &PlaylistItem) {
+fn drop_from_put_away(state: &mut PlayerState, source: &PlaylistItem) {
     if let Some(away) = &mut state.put_away {
         away.aside.queue.file_left(source);
     }

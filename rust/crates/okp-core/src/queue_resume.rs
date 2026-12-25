@@ -853,6 +853,31 @@ impl ResumeQueue {
         })
     }
 
+    /// The queue without the rows of the local file `gone`, or none when it stops in that file.
+    #[must_use]
+    pub fn without_file(mut self, gone: &Path) -> Option<Self> {
+        let stays: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| entry.local_path() != Some(gone))
+            .collect();
+        if !*stays.get(self.index)? {
+            return None;
+        }
+        // Where a row that stays is afterwards.
+        let after = |index: usize| stays[..index].iter().filter(|stays| **stays).count();
+        self.index = after(self.index);
+        if let Some(playback) = &mut self.playback {
+            playback.order.retain(|index| stays[*index]);
+            for index in &mut playback.order {
+                *index = after(*index);
+            }
+        }
+        let mut stays = stays.iter();
+        self.entries.retain(|_| stays.next() == Some(&true));
+        Some(self)
+    }
+
     /// Remember that the captured queue played in `lane`.
     #[must_use]
     pub fn in_lane(mut self, lane: MediaLane) -> Self {

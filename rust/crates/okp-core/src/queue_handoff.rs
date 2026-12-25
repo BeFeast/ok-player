@@ -170,6 +170,13 @@ struct Saved {
     /// Nothing when it is not known: the one of the last start, which nobody has seen, or the one
     /// that waits, until [`ShellQueueResume::kept_rows`].
     list: Option<Playlist>,
+    queue: Option<ResumeQueue>,
+    /// It was not written: the document of the last start is it.
+    stays: bool,
+    /// The files that have left it since.
+    gone: Vec<PathBuf>,
+    /// Nothing is written later.
+    deadline: Instant,
     /// It must not come back. Held while the document is published.
     taken_back: Arc<Mutex<bool>>,
 }
@@ -605,6 +612,10 @@ impl ShellQueueResume {
                 // The one in front, which waits, is on disk as it is.
                 self.saved = Some(Saved {
                     list: front.playlist.cloned(),
+                    queue: None,
+                    stays: true,
+                    gone: Vec::new(),
+                    deadline,
                     taken_back: Arc::default(),
                 });
             }
@@ -613,6 +624,10 @@ impl ShellQueueResume {
         let taken_back = Arc::<Mutex<bool>>::default();
         self.saved = Some(Saved {
             list: front.playlist.filter(|_| queue.is_some()).cloned(),
+            queue: queue.clone(),
+            stays: false,
+            gone: Vec::new(),
+            deadline,
             taken_back: Arc::clone(&taken_back),
         });
         thread::Builder::new()
@@ -643,6 +658,46 @@ impl ShellQueueResume {
         {
             saved.list = Some(list.clone());
         }
+    }
+
+    /// The local file `gone` left after [`Self::quit`]: its rows do not come back, the others do.
+    /// Returns what writes the queue anew, which takes as long as the disk does.
+    pub fn saved_without(&mut self, gone: &Path) -> Option<impl FnOnce() + Send + use<>> {
+        let source = PlaylistItem::Local(gone.to_owned());
+        let saved = self.saved.as_mut()?;
+        let list = saved.list.as_mut()?;
+        if list.remove_unavailable_source(&source) == 0 {
+            return None;
+        }
+        *lock(&saved.taken_back) = true;
+        saved.taken_back = Arc::default();
+        saved.gone.push(gone.to_owned());
+        saved.queue = saved
+            .queue
+            .take()
+            .and_then(|queue| queue.without_file(gone));
+        let profile = self.profile.clone()?;
+        let (queue, deadline) = (saved.queue.clone(), saved.deadline);
+        let gone = saved.gone.clone();
+        let stays = saved.stays;
+        let taken_back = Arc::clone(&saved.taken_back);
+        Some(move || {
+            let on_disk = || {
+                let slot = queue_resume::latest(&profile)?;
+                let queue = queue_resume::waiting(&profile, slot).ok()??.read().ok()??;
+                gone.iter()
+                    .try_fold(queue, |queue, gone| queue.without_file(gone))
+            };
+            let written = queue
+                .or_else(|| stays.then(on_disk).flatten())
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+                .and_then(|queue| save(&profile, &queue, deadline, &taken_back));
+            if written.is_err() {
+                // Rather none than one that opens with a file that is gone.
+                drop_all(queue_resume::clear(&profile));
+                drop_waiting(&profile);
+            }
+        })
     }
 
     /// `source` left History after [`Self::quit`]: as before it, a queue that holds it does not
@@ -932,6 +987,95 @@ mod tests {
             side.kept_rows(&list);
             side.forget_saved(&url(gone));
             assert_eq!(start(dir.path()).1.is_some(), comes_back, "{gone}");
+        }
+    }
+
+    /// Nothing of it was written at the quit, as a folder was still being read over it.
+    #[test]
+    fn a_queue_that_stayed_on_disk_comes_back_without_the_files_that_are_gone() {
+        let films = tempfile::tempdir().unwrap();
+        let [one, two] = ["one.mkv", "two.mkv"].map(|name| {
+            let path = films.path().join(name);
+            std::fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let rows = [
+            PlaylistItem::Local(one.clone()),
+            url(PAGE),
+            PlaylistItem::Local(two.clone()),
+            url(NEXT),
+        ];
+        let list = Playlist::from_items(rows.to_vec(), Some(&url(PAGE)), false);
+        let dir = tempfile::tempdir().unwrap();
+        let (mut side, _) = start(dir.path());
+        let playing = FrontQueue {
+            position: Some(77.5),
+            ..front(&list, list.current())
+        };
+        quit(&mut side, &playing);
+
+        let (mut side, shown) = start(dir.path());
+        let (list, _) = shown.unwrap();
+        let reading = FrontQueue {
+            playlist: None,
+            ..front(&list, None)
+        };
+        quit(&mut side, &reading);
+        side.kept_rows(&list);
+        // The second write may come first.
+        let first = side.saved_without(&one).unwrap();
+        let second = side.saved_without(&two).unwrap();
+        second();
+        first();
+        let (list, position) = start(dir.path()).1.expect("the rest comes back");
+        assert_eq!(list.items(), [url(PAGE), url(NEXT)]);
+        assert_eq!(position, 77.5);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_after_the_quit_takes_only_its_own_rows_along() {
+        let films = tempfile::tempdir().unwrap();
+        let [one, two, three] = ["one", "two", "three"].map(|name| {
+            let path = films.path().join(name).with_extension("mkv");
+            std::fs::write(&path, b"fixture").unwrap();
+            path
+        });
+        let item = |path: &PathBuf| PlaylistItem::Local(path.clone());
+        let rows = vec![item(&two), item(&one), item(&two), item(&three)];
+        for (shuffle, early) in [(false, false), (false, true), (true, false)] {
+            let mut list = Playlist::from_items(rows.clone(), Some(&item(&one)), false);
+            list.set_shuffle(shuffle);
+            for (gone, left) in [(&two, Some(vec![item(&one), item(&three)])), (&one, None)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut side = ShellQueueResume::default();
+                side.launch(Some(dir.path()), false, false, true);
+                side.player_ready();
+                let front = FrontQueue {
+                    playlist: Some(&list),
+                    lane: MediaLane::Video,
+                    source: Some(&item(&one)),
+                    position: Some(30.0),
+                    private_session: false,
+                    resume_enabled: true,
+                };
+                let writer = side.quit(&front, WAIT).unwrap();
+                if early {
+                    side.saved_without(gone).unwrap()();
+                    writer.join().unwrap();
+                } else {
+                    writer.join().unwrap();
+                    side.saved_without(gone).unwrap()();
+                }
+                assert!(side.saved_without(gone).is_none(), "once is enough");
+                let saved = queue_resume::take(dir.path()).unwrap().map(|queue| {
+                    let mut restored = Playlist::default();
+                    assert!(queue.restore(&mut restored));
+                    assert_eq!(restored.current(), Some(&item(&one)));
+                    assert_eq!(restored.shuffle(), shuffle);
+                    restored.items().to_vec()
+                });
+                assert_eq!(saved, left, "{shuffle} {early}");
+            }
         }
     }
 

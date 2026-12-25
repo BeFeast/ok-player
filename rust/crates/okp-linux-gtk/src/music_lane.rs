@@ -545,6 +545,18 @@ pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem)
     video_or_album_starts(state, MediaLane::Video, outgoing);
 }
 
+/// `song` starts from Music, over the film in front.
+#[cfg(test)]
+pub(crate) fn park_for(state: &mut PlayerState, song: &PlaylistItem) {
+    let outgoing = snapshot_loaded(state);
+    state.playlist = SessionPlaylist::from(okp_core::playlist::Playlist::from_items(
+        vec![song.clone()],
+        Some(song),
+        false,
+    ));
+    video_or_album_starts(state, MediaLane::Music, outgoing);
+}
+
 /// A fresh queue of `lane` is in front. What was parked may go for it.
 fn video_or_album_starts(
     state: &mut PlayerState,
@@ -712,6 +724,11 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     state.parked_opened_as = state.history.opened_as();
     state.parked_row_is_new = false;
     state.parked_choices = std::mem::take(&mut state.choices);
+    // An open that was still being read gives way to what is chosen now. A queue that waits for it
+    // would not come back at the next start. The folder of the film itself is read to its end.
+    if state.playlist.is_opening() {
+        state.playlist.stop_reading();
+    }
     let queue = std::mem::take(&mut state.playlist);
     Some(ParkedLane {
         lane,
