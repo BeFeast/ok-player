@@ -6359,6 +6359,17 @@ Scenario 'saved-queue' {
     Start-Player
     & $assertNothing 'the start after the file'
   }
+  Step 'a queue that is open in a private session, and the player is closed in it, does not come back' {
+    & $leave
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 1
+    Switch-PrivateTo $true -Playing
+    Stop-Player
+    Start-Player
+    & $assertNothing 'the start after the session'
+  }
   # The film is on a computer that does not answer: Windows asks for it for some twenty seconds.
   $silence = {
     $watch = [Diagnostics.Stopwatch]::StartNew()
