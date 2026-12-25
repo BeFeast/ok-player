@@ -1448,7 +1448,24 @@ mod tests {
                 .default_width(1050)
                 .default_height(640)
                 .build();
-            let surface = build_empty_surface(&window, state.clone(), toast.clone());
+            // The history can be on a sleeping network disk: its check is held here, and the
+            // window must not wait for it.
+            let window_thread = std::thread::current().id();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let checked_on = Arc::new(std::sync::Mutex::new(None));
+            let (thread, held) = (checked_on.clone(), std::sync::Mutex::new(held));
+            let look = move |_: &crate::disk_facts::Question| {
+                *thread.lock().unwrap() = Some(std::thread::current().id());
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                crate::disk_facts::Fact {
+                    available: true,
+                    poster: None,
+                    title: None,
+                }
+            };
+            let surface = crate::disk_facts::with_look(look, || {
+                build_empty_surface(&window, state.clone(), toast.clone())
+            });
             let view = &surface.youtube;
             {
                 let mut data = view.data.borrow_mut();
@@ -1465,21 +1482,8 @@ mod tests {
                     "okp-history-row",
                 )
             };
-            // The history can be on a sleeping network disk: its check is held here, and the
-            // window must not wait for it.
-            let window_thread = std::thread::current().id();
-            let (release, held) = std::sync::mpsc::channel();
-            let checked_on = Arc::new(std::sync::Mutex::new(None));
-            let thread = checked_on.clone();
             view.prepare(1050);
-            surface.prepare_history(&window, &state, toast.clone(), move |items| {
-                *thread.lock().unwrap() = Some(std::thread::current().id());
-                let _ = held.recv_timeout(Duration::from_secs(10));
-                items
-                    .into_iter()
-                    .map(okp_session::history::HistoryPageRow::check)
-                    .collect()
-            });
+            surface.prepare_history(&window, &state, toast.clone());
             settle_main_loop(20);
             assert!(
                 checked_on
@@ -1488,7 +1492,7 @@ mod tests {
                     .is_some_and(|id| id != window_thread)
             );
             assert!(rows().is_empty(), "no rows before the check is over");
-            release.send(()).unwrap();
+            drop(release);
             settle_main_loop(80);
 
             assert_eq!(surface.page.get(), IdlePage::Welcome);

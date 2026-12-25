@@ -1015,6 +1015,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     state.private_session = enabled;
     state.remote.set_private(enabled);
     if enabled {
+        crate::thumbnails::suspend_poster_generation();
         state.scribe_send.stop();
         if let Some(cancel) = state.storyboard_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Release);

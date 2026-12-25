@@ -548,9 +548,15 @@ impl PosterShelf {
     /// Fill each row's `poster_path` from the cache and, unless the session is private, kick
     /// off bounded generation for any still missing. Private sessions keep existing history
     /// fully readable but never generate a new poster trace.
+    #[cfg(test)]
     fn project(&self, items: &mut [HistoryItem], private_session: bool) {
         for item in items.iter_mut() {
-            item.poster_path = self.resolve(item, !private_session);
+            let permit = if private_session {
+                PosterPermit::Never
+            } else {
+                PosterPermit::Always
+            };
+            item.poster_path = self.resolve(item, permit);
             item.poster_modified = item
                 .poster_path
                 .as_deref()
@@ -586,7 +592,7 @@ impl PosterShelf {
     /// playback and are lookup-only here: rendering History never resolves or downloads the
     /// online source. Audio/network paths and a local file whose durable sentinel says it has
     /// no usable frame keep the honest placeholder.
-    fn resolve(&self, item: &HistoryItem, allow_generation: bool) -> Option<String> {
+    fn resolve(&self, item: &HistoryItem, permit: PosterPermit) -> Option<String> {
         if let Some(existing) = item.poster_path.as_deref()
             && is_nonempty_file(Path::new(existing))
         {
@@ -626,7 +632,7 @@ impl PosterShelf {
         };
         let source = classify_source(&media_path.to_string_lossy());
         if source == PosterSource::Audio {
-            return resolve_audio_poster(&self.dir, &media_path, allow_generation);
+            return resolve_audio_poster(&self.dir, &media_path, permit);
         }
         if source != PosterSource::LocalVideo {
             return None; // network / unknown path: honest non-video fallback, no decode
@@ -651,14 +657,13 @@ impl PosterShelf {
             return None; // durably no usable frame — keep the placeholder, never re-derive
         }
 
-        if allow_generation {
-            self.enqueue(PosterJob {
-                media_path,
-                duration: item.duration,
-                poster,
-                sentinel,
-            });
-        }
+        let job = PosterJob {
+            media_path,
+            duration: item.duration,
+            poster,
+            sentinel,
+        };
+        self.enqueue(job, permit);
         // A poster from before stands in until the sharp one above is written.
         EARLIER_POSTER_SUFFIXES
             .iter()
@@ -667,7 +672,7 @@ impl PosterShelf {
             .map(|earlier| earlier.to_string_lossy().into_owned())
     }
 
-    fn enqueue(&self, job: PosterJob) {
+    fn enqueue(&self, job: PosterJob, permit: PosterPermit) {
         let key = poster_key_of(&job);
         let mut state = self
             .shared
@@ -676,6 +681,7 @@ impl PosterShelf {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.shutdown
             || state.suspended
+            || !permit.holds()
             || state.active.contains(&key)
             || state.done.contains(&key)
         {
@@ -714,6 +720,55 @@ pub(crate) fn posters_finished() -> u64 {
 /// its cache directory come from the environment in effect at first use (the smokes set
 /// `XDG_CACHE_HOME` before launch).
 static POSTER_SHELF: OnceLock<PosterShelf> = OnceLock::new();
+
+/// Counts what ends the permission to make posters: a private session, a film in front, an entry
+/// that left History.
+static POSTER_PERMITS_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Held while a poster is put in its place, and to end the permission.
+static PERMIT_IN_USE: Mutex<()> = Mutex::new(());
+
+fn permit_lock() -> std::sync::MutexGuard<'static, ()> {
+    PERMIT_IN_USE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a missing poster may be made. A question to the disk takes it along: the answer can
+/// come after the permission has ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PosterPermit {
+    Never,
+    Until(u64),
+    #[cfg(test)]
+    Always,
+}
+
+impl PosterPermit {
+    pub(crate) fn now(private_session: bool) -> Self {
+        if private_session {
+            Self::Never
+        } else {
+            Self::Until(POSTER_PERMITS_ENDED.load(Ordering::Acquire))
+        }
+    }
+
+    /// Do `write` if the permission holds. It does not end meanwhile: what deletes a poster comes
+    /// after its end.
+    fn while_it_holds<T>(self, write: impl FnOnce() -> T) -> Option<T> {
+        let _held = permit_lock();
+        self.holds().then(write)
+    }
+
+    pub(crate) fn holds(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Until(ended) => POSTER_PERMITS_ENDED.load(Ordering::Acquire) == ended,
+            #[cfg(test)]
+            Self::Always => true,
+        }
+    }
+}
 
 fn poster_shelf() -> &'static PosterShelf {
     POSTER_SHELF.get_or_init(|| PosterShelf::production(poster_cache_dir()))
@@ -758,7 +813,7 @@ fn lookup_cached_poster_in_dir(dir: &Path, item: &HistoryItem) -> Option<String>
     };
     let source = classify_source(&media_path.to_string_lossy());
     if source == PosterSource::Audio {
-        return resolve_audio_poster(dir, &media_path, false);
+        return resolve_audio_poster(dir, &media_path, PosterPermit::Never);
     }
     if source != PosterSource::LocalVideo {
         return None;
@@ -784,22 +839,31 @@ fn lookup_cached_poster_in_dir(dir: &Path, item: &HistoryItem) -> Option<String>
         .map(|earlier| earlier.to_string_lossy().into_owned())
 }
 
-/// Fill the rows' posters from the cache and enqueue any missing generations. The single entry
-/// point both idle surfaces call so they share one cached result and one crop/selection policy.
-pub(crate) fn project_posters(items: &mut [HistoryItem], private_session: bool) {
-    let shelf = poster_shelf();
-    shelf.resume();
-    shelf.project(items, private_session);
-    for item in items.iter_mut() {
-        if let Some(title) = tag_title(item) {
-            item.title = title;
-        }
+/// Home, History or the search is on screen. In a private session no poster is made, also not one
+/// that was asked for before it: its frame would be written now.
+pub(crate) fn resume_poster_generation(private_session: bool) {
+    if private_session {
+        suspend_poster_generation();
+    } else {
+        poster_shelf().resume();
     }
 }
 
+/// The poster of `item` in the cache and when it was written. One that is missing is made when
+/// `permit` allows it. Asks the disk for the media: never on the window's thread.
+pub(crate) fn find_poster(
+    item: &HistoryItem,
+    permit: PosterPermit,
+) -> Option<(String, Option<std::time::SystemTime>)> {
+    let poster = poster_shelf().resolve(item, permit)?;
+    let modified = poster_modified(Path::new(&poster));
+    Some((poster, modified))
+}
+
 /// A song that History names after its file is named by its title tag instead, as Music
-/// and Home name it. Read once per file revision: History is rebuilt often.
-fn tag_title(item: &HistoryItem) -> Option<String> {
+/// and Home name it. Read once per file revision: History is rebuilt often. Never on the
+/// window's thread.
+pub(crate) fn tag_title(item: &HistoryItem) -> Option<String> {
     use std::collections::HashMap;
     /// Title tags by history key, file size and modification time.
     type TitleCache = Mutex<HashMap<(String, u64, u64), Option<String>>>;
@@ -834,8 +898,15 @@ fn tag_title(item: &HistoryItem) -> Option<String> {
     title
 }
 
+/// No question that is under way may still have a poster made.
+fn end_poster_permits() {
+    let _held = permit_lock();
+    POSTER_PERMITS_ENDED.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Stop idle-only poster work as soon as loading/playback/error content replaces Welcome.
 pub(crate) fn suspend_poster_generation() {
+    end_poster_permits();
     if let Some(shelf) = POSTER_SHELF.get() {
         shelf.suspend();
     }
@@ -997,6 +1068,8 @@ fn process_poster(job: &PosterJob, cancel: &PosterCancel) {
         PosterVerdict::Usable { offset, .. } => {
             let _ = generate_poster_thumbnail(&job.media_path, offset, &job.poster, cancel);
         }
+        // Of a run that was ended the brightest frame may be the one it did not come to.
+        PosterVerdict::Unusable if cancel.is_cancelled() => {}
         PosterVerdict::Unusable => write_poster_sentinel(&job.sentinel),
         PosterVerdict::NoFrame => { /* transient — leave the cache clean and retry next launch */
         }
@@ -1585,6 +1658,22 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_comes_after_the_permission_ended_makes_no_poster() {
+        let dir = unique_dir("late");
+        let media = dir.join("movie.mkv");
+        touch(&media, b"fake video bytes");
+        let (shelf, processed) = recording_shelf(dir);
+        let permit = PosterPermit::now(false);
+        // A private session began, or the entry left History, while the disk was silent.
+        end_poster_permits();
+        let item = video_item(&media.to_string_lossy(), 600.0);
+        assert_eq!(shelf.resolve(&item, permit), None);
+        assert!(processed.recv_timeout(Duration::from_millis(100)).is_err());
+        shelf.resolve(&item, PosterPermit::Always);
+        assert_eq!(processed.recv_timeout(Duration::from_secs(5)), Ok(media));
+    }
+
+    #[test]
     fn missing_url_network_and_audio_rows_keep_an_honest_fallback_without_enqueuing() {
         let dir = unique_dir("fallbacks");
         let audio = dir.join("song.flac");
@@ -1810,7 +1899,7 @@ mod tests {
     }
 }
 
-fn resolve_audio_poster(dir: &Path, media_path: &Path, allow_generation: bool) -> Option<String> {
+fn resolve_audio_poster(dir: &Path, media_path: &Path, permit: PosterPermit) -> Option<String> {
     use okp_core::local_artwork::{LocalPoster, POSTER_HEIGHT, POSTER_WIDTH};
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
@@ -1825,7 +1914,7 @@ fn resolve_audio_poster(dir: &Path, media_path: &Path, allow_generation: bool) -
         return Some(output.to_string_lossy().into_owned());
     }
     let sentinel = dir.join(format!("{key}.png.none"));
-    if sentinel.is_file() || !allow_generation {
+    if sentinel.is_file() || !permit.holds() {
         return None;
     }
 
@@ -1863,15 +1952,24 @@ fn resolve_audio_poster(dir: &Path, media_path: &Path, allow_generation: bool) -
                     &bytes,
                     stride,
                 );
+                // The song may be on a drive that answered only now.
+                if !permit.holds() {
+                    return None;
+                }
                 let _ = fs::create_dir_all(&dir);
                 let staging = dir.join(format!("{key}.png.tmp"));
                 texture.save_to_png(&staging).ok()?;
-                fs::rename(&staging, &output).ok()?;
-                Some(())
+                let placed = permit.while_it_holds(|| fs::rename(&staging, &output).is_ok());
+                if placed.is_none() {
+                    let _ = fs::remove_file(&staging);
+                }
+                placed.filter(|placed| *placed).map(drop)
             });
             if outcome.is_none() {
-                let _ = fs::create_dir_all(&dir);
-                let _ = fs::write(&sentinel, b"");
+                permit.while_it_holds(|| {
+                    let _ = fs::create_dir_all(&dir);
+                    let _ = fs::write(&sentinel, b"");
+                });
             }
             if let Some(in_flight) = AUDIO_IN_FLIGHT.get()
                 && let Ok(mut guard) = in_flight.lock()

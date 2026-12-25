@@ -3783,6 +3783,8 @@ pub(crate) fn build_empty_surface(
     state: Rc<RefCell<PlayerState>>,
     status_toast: Rc<StatusToast>,
 ) -> EmptySurface {
+    let facts = crate::disk_facts::DiskFacts::new();
+    crate::history_view::ask_disk_ahead(&facts, &state.borrow());
     let initial_dark = resolve_live_appearance(&state.borrow().settings).is_dark();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("okp-idle-canvas");
@@ -3934,7 +3936,7 @@ pub(crate) fn build_empty_surface(
         history_scrolled: Rc::new(Cell::new(false)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
-        known: Rc::default(),
+        facts,
         history_update: Rc::new(RefCell::new(None)),
         history_fill: Rc::new(RefCell::new(None)),
         preparing: Rc::new(Cell::new(false)),
@@ -4193,21 +4195,23 @@ pub(crate) fn build_empty_surface(
                 }
                 let history_items = cmd_state.borrow().history.welcome_shelf(60);
                 if let okp_core::recents_shelf::WelcomeShelf::Items(mut items) = history_items {
-                    crate::thumbnails::project_posters(
-                        &mut items,
-                        cmd_state.borrow().private_session,
-                    );
+                    let permit =
+                        crate::thumbnails::PosterPermit::now(cmd_state.borrow().private_session);
+                    cmd_surface
+                        .facts
+                        .ask(items.iter().map(|item| (item.clone(), permit)));
+                    cmd_surface.facts.take_in();
+                    let available: Vec<bool> = items
+                        .iter_mut()
+                        .map(|item| cmd_surface.facts.apply(item))
+                        .collect();
                     let titles: Vec<&str> = items.iter().map(|i| i.title.as_str()).collect();
                     for idx in okp_core::command_field::search(trimmed, titles, 5) {
                         let item = &items[idx];
-                        let available = match item.source() {
-                            PlaylistItem::Local(path) => path.is_file(),
-                            PlaylistItem::Url(_) => true,
-                        };
                         rows.push(crate::top_bar::CommandRow {
                             leading: crate::top_bar::CommandLeading::Thumb(
                                 Box::new(item.clone()),
-                                available,
+                                available[idx],
                             ),
                             title: item.title.clone(),
                             detail: crate::home_view::item_meta(item),
@@ -4351,6 +4355,15 @@ pub(crate) fn build_empty_surface(
         }));
     }
 
+    {
+        let (news_surface, news_state) = (surface.clone(), Rc::clone(&state));
+        let (news_parent, news_toast) = (window.downgrade(), Rc::clone(&status_toast));
+        surface.facts.set_news(move || {
+            if let Some(parent) = news_parent.upgrade() {
+                news_surface.disk_answered(&parent, &news_state, &news_toast);
+            }
+        });
+    }
     surface.refresh(window, &state, Rc::clone(&status_toast));
     if !state.borrow().private_session
         && env::var("OKP_WELCOME_STATE").ok().as_deref() != Some("empty")
