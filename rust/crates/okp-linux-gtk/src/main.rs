@@ -437,6 +437,9 @@ struct PlayerState {
     opening_from_private: bool,
     /// How the media that is parked came to be open: its return is no open of its own.
     parked_opened_as: Option<okp_session::history::OpenedAs>,
+    /// The row that was open in the parked queue is gone from it. The one in its place has not
+    /// been in front yet.
+    parked_row_is_new: bool,
     /// The file whose pictures may stay on the disk: see `keep_pictures_with_history`.
     kept_pictures: Option<PathBuf>,
     pending_subtitles: Vec<PathBuf>,

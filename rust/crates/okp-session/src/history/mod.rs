@@ -176,12 +176,6 @@ pub struct OpenedAs {
 }
 
 impl OpenedAs {
-    /// What was open, as History knows it.
-    #[must_use]
-    pub fn source(&self) -> &PlaylistItem {
-        &self.source
-    }
-
     /// Its queue is one of a private session by now: that it came to the source ends nothing.
     pub fn in_private_queue(&mut self) {
         self.reached = false;

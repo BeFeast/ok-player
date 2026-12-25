@@ -727,6 +727,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
             state.queue_resume.give_back(row, away.position, true);
             state.lanes.park(away);
             state.parked_opened_as = None; // it was that of what is replaced
+            state.parked_row_is_new = false;
             state.remote.parked_again(false);
             return true;
         }
@@ -786,6 +787,7 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     state.queue_resume.give_back(row, position, true);
     if let Some(parked) = state.lanes.parked_mut() {
         *parked = before;
+        state.parked_row_is_new = false;
         state.remote.parked_again(false);
     }
     true
@@ -1037,7 +1039,7 @@ fn place_in_history(state: &PlayerState, row: &PlaylistItem) -> f64 {
 }
 
 /// The source History knows a row by.
-pub(crate) fn history_source(row: &PlaylistItem) -> PlaylistItem {
+fn history_source(row: &PlaylistItem) -> PlaylistItem {
     match row {
         PlaylistItem::Url(url) => PlaylistItem::Url(okp_core::url_start::url_identity(url)),
         PlaylistItem::Local(_) => row.clone(),
