@@ -194,7 +194,8 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
                 .trim()
                 .strip_prefix("bytes=")
                 .and_then(|range| range.split_once('-'))
-                .map(|(from, to)| (from.parse().unwrap(), to.parse().unwrap()));
+                // Without an end it is the rest.
+                .map(|(from, to)| (from.parse().unwrap(), to.parse().unwrap_or(usize::MAX)));
         }
     }
     reader.read_exact(&mut vec![0; length])?;
