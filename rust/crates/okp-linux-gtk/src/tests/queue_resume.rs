@@ -2829,6 +2829,7 @@ fn a_public_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up
     run.answer_with(&folder, NEVER);
     let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
     assert!(play_list(&run.state, rows));
+    run.poll(); // only what is open is set aside
     run.play_a_song(&folder);
     run.private(true);
     run.private(false);
