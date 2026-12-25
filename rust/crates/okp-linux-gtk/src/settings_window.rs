@@ -2068,15 +2068,15 @@ mod tests {
     }
 
     /// Run `test` again in a process of its own, on a bus whose portal has to be started and does
-    /// not come up: its program gives up after `waits` tenths of a second, before the bus does.
-    /// What the player remembers of the portal is of that process too.
-    fn with_a_portal_that_does_not_come_up(test: &str, waits: u32) {
+    /// not come up: its program gives up when the file `over` is there, or after 15 seconds, before
+    /// the bus does. What the player remembers of the portal is of that process too.
+    fn with_a_portal_that_does_not_come_up(test: &str) {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("portal");
         okp_test_fixtures::write_executable(
             &program,
             format!(
-                "#!/bin/sh\ncd '{}'\necho >>asked\nn=0\nwhile [ ! -e over ] && [ $n -lt {waits} ]; do sleep 0.1; n=$((n+1)); done\necho >>gave-up\nexit 1\n",
+                "#!/bin/sh\ncd '{}'\necho >>asked\nn=0\nwhile [ ! -e over ] && [ $n -lt 150 ]; do sleep 0.1; n=$((n+1)); done\necho >>gave-up\nexit 1\n",
                 dir.path().display()
             ),
         );
@@ -2098,6 +2098,12 @@ mod tests {
         // The player that the test leaves does not wait for an answer either.
         let at_the_end = times(dir.path(), "gave-up");
         fs::write(dir.path().join("over"), "").unwrap();
+        // Its program is gone before its directory is.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while times(dir.path(), "gave-up") < times(dir.path(), "asked") && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let said = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && said.contains("1 passed"),
@@ -2150,15 +2156,20 @@ mod tests {
         let Some(dir) = env::var_os(PORTAL_TEST_DIR).map(PathBuf::from) else {
             with_a_portal_that_does_not_come_up(
                 "a_window_opens_before_the_portal_has_answered_and_takes_its_answer_later",
-                150,
             );
             return;
         };
         on_gtk_thread(move || {
-            let (window, parent, _state) = settings_beside_a_silent_portal(&dir);
+            let (window, parent, state) = settings_beside_a_silent_portal(&dir);
             // It comes up after all.
             let _portal = dark_portal();
             until("the window is dark", || window.has_css_class("is-dark"));
+            // The main window takes its colours first and listens once it is built. The answer may
+            // come between the two.
+            let late = gtk::Window::new();
+            watch_system_settings_theme(&late, state);
+            until("the late window is dark", || late.has_css_class("is-dark"));
+            late.destroy();
             window.destroy();
             parent.destroy();
         });
@@ -2171,12 +2182,12 @@ mod tests {
         let Some(dir) = env::var_os(PORTAL_TEST_DIR).map(PathBuf::from) else {
             with_a_portal_that_does_not_come_up(
                 "a_portal_that_failed_is_asked_once_and_a_later_change_of_the_desktop_still_arrives",
-                20,
             );
             return;
         };
         on_gtk_thread(move || {
             let (window, parent, state) = settings_beside_a_silent_portal(&dir);
+            fs::write(dir.join("over"), "").unwrap();
             until("it gives up", || {
                 times(&dir, "gave-up") == times(&dir, "asked")
                     && PORTAL_DARK_SCHEME.load(std::sync::atomic::Ordering::Acquire) == -1
@@ -2216,7 +2227,6 @@ mod tests {
         let Some(dir) = env::var_os(PORTAL_TEST_DIR).map(PathBuf::from) else {
             with_a_portal_that_does_not_come_up(
                 "a_portal_that_never_answers_holds_up_neither_the_next_look_nor_the_exit",
-                150,
             );
             return;
         };
