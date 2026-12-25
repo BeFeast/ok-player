@@ -1529,8 +1529,13 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal((true, true), (Resume.Withheld, Resume.Guest));
         Assert.True(Resume.OpensFromPrivate(inQueue: true));
         Assert.NotNull(Resume.PutAway);
-        _player.Closes();
-        Assert.Equal([Page, File, "/films/last.mkv"], _player.Queue!.Items); // the one that waited
+        _player.Closes(); // the one that waited, with what the viewer has done to it since the session
+        Assert.Equal(queue switch
+        {
+            "added to" => [Page, File, "/films/last.mkv", "/films/added.mkv"],
+            "in another order" => [Page, "/films/last.mkv", File],
+            _ => new[] { Page, File, "/films/last.mkv" },
+        }, _player.Queue!.Items);
     }
 
     /// <summary>The viewer has cleared Up Next around it, or opened it alone in the session.</summary>
@@ -1901,6 +1906,114 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _player.Place = 90;
         Assert.Equal((Page, 90.0), (Quit()!.Value.Current, _core.Kept!.Value.Position));
         Assert.Equal([Page, File], _core.Kept!.Value.Items);
+    }
+
+    /// <summary>The video that waited plays in a private session and after it. Of the changes to its queue, those of the
+    /// session go with it.</summary>
+    [Theory]
+    [InlineData("closed")]
+    [InlineData("a song")]
+    [InlineData("quit")]
+    [InlineData("its card")]
+    public void What_the_viewer_changes_after_a_private_session_stays_with_the_queue(string way)
+    {
+        PlaysThroughASession();
+        _player.Queue!.QueueInsert(Page, ["/films/after.mkv"], QueueInsertMode.PlayNext);
+        _player.Queue.QueueInsert(Page, ["/films/last.mkv"], QueueInsertMode.Append);
+        _player.Queue.Repeat = RepeatMode.All;
+        string[] expected = [Page, "/films/after.mkv", File, "/films/last.mkv"];
+
+        if (way == "quit")
+        {
+            var front = _return.Close(null, MediaLane.Video, autoAdvance: true)!;
+            Assert.Equal((RepeatMode.All, true), (front.Playlist!.Repeat, front.PutAway));
+            Assert.Equal(expected, front.Playlist.Items);
+            return;
+        }
+        ParkedLane? parked = null;
+        if (way == "a song")
+        {
+            _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+            _return.QueueOpened(MediaLane.Music);
+            parked = _player.Parked!;
+            Assert.Equal((RepeatMode.All, false), (parked.Repeat, parked.Shuffle)); // the buttons follow these
+        }
+        else if (way == "its card")
+        {
+            _player.Opens("/films/other.mkv", _player.Queue); // a step within the queue, which Home knows nothing of
+            Assert.True(_return.PlaysPage(Page));
+        }
+        else
+        {
+            _player.Closes();
+            Assert.Equal(new WaitingTitle(Page, Left, "", IsPage: true), _return.Front);
+        }
+        Playlist queue = parked?.Queue ?? _player.Queue!;
+        Assert.Equal((RepeatMode.All, Page), (queue.Repeat, queue.Current));
+        Assert.Equal(expected, queue.Items);
+        Assert.Equal(expected, Quit(parked)!.Value.Items);
+    }
+
+    /// <summary>In the session the viewer adds a film, takes one out and has the queue repeat one.</summary>
+    private void PlaysThroughASession()
+    {
+        StartInAVideo();
+        Private(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        _player.Queue!.QueueInsert(Page, ["/films/private.mkv"], QueueInsertMode.PlayNext);
+        Assert.True(_player.Queue.RemoveMedia(File));
+        _player.Queue.Repeat = RepeatMode.One;
+        Private(false);
+        Assert.NotNull(Resume.PutAway);
+    }
+
+    [Fact]
+    public void Nothing_of_the_session_stays_with_the_queue_when_the_viewer_changes_nothing_after_it()
+    {
+        PlaysThroughASession();
+        _player.Closes();
+        Assert.Equal([Page, File], _player.Queue!.Items);
+        Assert.Equal(RepeatMode.Off, _player.Queue.Repeat);
+    }
+
+    [Fact]
+    public void Another_private_session_adds_nothing_and_takes_nothing_of_what_was_changed_before_it()
+    {
+        PlaysThroughASession();
+        _player.Queue!.QueueInsert(Page, ["/films/between.mkv"], QueueInsertMode.Append);
+        Private(true);
+        _player.Queue.QueueInsert(Page, ["/films/private2.mkv"], QueueInsertMode.Append);
+        _player.Queue.Repeat = RepeatMode.All;
+        Private(false);
+        _player.Queue.QueueInsert(Page, ["/films/after.mkv"], QueueInsertMode.Append);
+        _player.Closes();
+        Assert.Equal([Page, File, "/films/between.mkv", "/films/after.mkv"], _player.Queue!.Items);
+        Assert.Equal(RepeatMode.Off, _player.Queue.Repeat);
+    }
+
+    [Fact]
+    public void What_was_added_after_a_private_session_and_left_History_does_not_come_back_at_the_next_start()
+    {
+        PlaysThroughASession();
+        _player.Queue!.QueueInsert(Page, ["/films/after.mkv"], QueueInsertMode.Append);
+        _return.HistoryRemoved(["/films/after.mkv"], null);
+        _player.Closes();
+        Assert.True(Resume.Withheld);
+        Assert.Equal([Page, File, "/films/after.mkv"], _player.Queue!.Items);
+    }
+
+    /// <summary>The queue of the session is another one. What is added to that goes with it.</summary>
+    [Fact]
+    public void What_is_added_to_a_queue_of_the_session_does_not_come_to_the_one_that_waited()
+    {
+        StartInAVideo();
+        Private(true);
+        OpenInPrivate();
+        Private(false);
+        _player.Queue!.QueueInsert("/films/private.mkv", ["/films/after.mkv"], QueueInsertMode.Append);
+        _player.Closes();
+        AssertTheVideoWaits();
     }
 
     [Theory]
