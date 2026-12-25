@@ -140,8 +140,8 @@ public sealed class YouTubeBrowser : IDisposable
             return ("No matching videos", Feed.StartsWith("group:", StringComparison.Ordinal)
                 ? "Add channels to this group from a video\u2019s menu."
                 : "Try another filter or refresh the list."
-                    + (Feed == Subscriptions ? " If you use YouTube with a Brand Account: OK Player can only read the "
-                        + "subscriptions of your personal channel so far." : ""));
+                    + (Feed == Subscriptions && Page?.AccountNote is null
+                        ? " These are the subscriptions of the channel that was active on YouTube when you signed in." : ""));
         }
     }
 
@@ -159,7 +159,8 @@ public sealed class YouTubeBrowser : IDisposable
     /// <summary>What to know about the page as a whole, or null.</summary>
     public string? Banner => Page?.Damaged == true
         ? "Your local YouTube data could not be read. Changes are paused."
-        : IsPrivate ? "Private session. Account feeds are off, and nothing is saved. Search works without signing in." : null;
+        : IsPrivate ? "Private session. Account feeds are off, and nothing is saved. Search works without signing in."
+        : Page?.AccountNote;
 
     /// <summary>Draw the current feed from what is saved.</summary>
     public async Task RefreshAsync()
@@ -422,10 +423,14 @@ public sealed class YouTubeBrowser : IDisposable
             return new Answer(null, account.FeedAccess());
         _hadLists = true;
         var reply = core.Fetch(feed, more, session,
-            [.. run.Cookies.Where(cookie => YouTubeCookies.BelongsTo(cookie, "www.youtube.com", "/youtubei/v1/browse"))]);
+            [.. run.Cookies.Where(cookie => YouTubeCookies.BelongsTo(cookie, "www.youtube.com", "/youtubei/v1/browse"))],
+            run.Channel);
+        // Both are dropped there unless it is still the same sign-in.
         if (reply.Rotated is { Count: > 0 } rotated)
-            run.Rotated(rotated); // dropped there unless it is still the same sign-in
-        return new Answer(reply with { Rotated = null }, reply.SignedOut ? YouTubeFeedAccess.Expired : YouTubeFeedAccess.Ready);
+            run.Rotated(rotated);
+        if (reply.AccountChannel is { } channel)
+            run.Learned(channel);
+        return new Answer(reply with { Rotated = null, AccountChannel = null }, reply.SignedOut ? YouTubeFeedAccess.Expired : YouTubeFeedAccess.Ready);
     }
 
     private bool HasLists(IYouTubePage core)

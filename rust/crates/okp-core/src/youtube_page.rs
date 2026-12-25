@@ -7,7 +7,12 @@
 //!
 //! The shell owns the account: it passes the cookies of its own sign-in with a
 //! `fetch`. They are used for that request only, never stored here, and never
-//! read in a private session or for a search.
+//! read in a private session or for anything but the account's own lists.
+//!
+//! Which channel of the account those lists are of, YouTube's web page is asked
+//! once after a sign-in ([`crate::youtube_channel`]). The reply to a `fetch` has
+//! the answer as `channel`; the shell keeps it with the cookies, exactly as long
+//! as them, and passes it with the next `fetch`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,6 +26,7 @@ use crate::youtube_access::{WebCookie, has_youtube_browse_sign_in, youtube_video
 use crate::youtube_browse::{
     BrowseError, BrowseIdentity, BrowsePage, FeedVideo, YoutubeBrowseClient, is_channel_id,
 };
+use crate::youtube_channel::{AccountChannel, UNKNOWN_CHANNEL};
 use crate::youtube_manager::{
     FeedCache, FeedKey, TastePolarity, TasteTarget, TriageAction, ViewPrefs, ViewedOverride,
     YoutubeManager, YoutubeManagerStore, normalize_keyword,
@@ -46,6 +52,14 @@ enum Request {
     Forget {
         session: u64,
     },
+    /// Before the first `view`, from a shell that cannot tell by itself whose the
+    /// saved lists are: they stay only when they are of the `channel` kept with the
+    /// sign-in there is now. A removal that failed is made up for here.
+    Account {
+        #[serde(default)]
+        channel: Option<String>,
+        session: u64,
+    },
     /// Everything the page draws.
     View {
         feed: String,
@@ -62,6 +76,9 @@ enum Request {
         more: bool,
         #[serde(default)]
         cookies: Vec<WebCookie>,
+        /// The channel kept with these cookies, as an earlier reply gave it.
+        #[serde(default)]
+        channel: Option<String>,
         /// The session the shell asked in. A request from an earlier one is dropped.
         session: u64,
     },
@@ -126,6 +143,10 @@ struct Model {
     /// The shell's session number: it changes with the private session and the
     /// account, and a request or reply of another session is dropped.
     epoch: u64,
+    /// The channel this session reads the account's lists as, once it is known.
+    channel: Option<AccountChannel>,
+    /// The lists of the account come from the disk, not from this session.
+    from_disk: bool,
     /// The state file as this page last read or wrote it.
     revision: Revision,
 }
@@ -195,6 +216,8 @@ impl Model {
             private,
             damaged,
             epoch,
+            channel: None,
+            from_disk: true,
             revision,
         };
         if model.writable() && store.holds_account_progress() && model.manager.edit(|_| {}).is_ok()
@@ -450,6 +473,9 @@ impl Model {
             "can_undo": self.manager.can_undo(),
             "has_more": cached.is_some_and(|feed| feed.continuation.is_some()),
             "loaded": cached.is_some(),
+            "account_note": (source == Some(FeedKey::Subscriptions))
+                .then(|| self.cache.account_note())
+                .flatten(),
             "subscriptions_fresh": self.cache.is_fresh(&FeedKey::Subscriptions, now),
             "channels_fresh": self.cache.channels_fresh(now),
             "saved_topic": match feed {
@@ -573,12 +599,29 @@ impl YoutubePage {
             Request::Forget { session } => {
                 let mut model = self.model();
                 model.epoch = session;
+                model.channel = None;
+                model.from_disk = false;
                 model.cache = FeedCache::default();
                 // The saved copy goes even in a private session.
                 match self.store.save_feed_cache(&model.cache, false) {
                     Ok(_) => json!({}),
                     Err(_) => problem("Could not clear the saved YouTube feed"),
                 }
+            }
+            Request::Account { channel, session } => {
+                let mut model = self.model();
+                let channel = channel.as_deref().and_then(AccountChannel::parse);
+                let owner = channel.as_ref().map_or("", |channel| channel.lists());
+                if model.epoch == session
+                    && std::mem::take(&mut model.from_disk)
+                    && !model.cache.owner().is_empty()
+                    && model.cache.owner() != owner
+                {
+                    model.cache = FeedCache::default();
+                    // Not shown in any case; the next list that is saved replaces it.
+                    let _ = self.store.save_feed_cache(&model.cache, model.private);
+                }
+                json!({})
             }
             Request::View {
                 feed,
@@ -593,8 +636,12 @@ impl YoutubePage {
                 feed,
                 more,
                 cookies,
+                channel,
                 session,
-            } => self.fetch(&feed, more, cookies, session),
+            } => {
+                let channel = channel.as_deref().and_then(AccountChannel::parse);
+                self.fetch(&feed, more, cookies, channel, session)
+            }
             Request::Prefs { prefs } => {
                 let mut model = self.model();
                 model.prefs = prefs.clone();
@@ -746,7 +793,51 @@ impl YoutubePage {
         self.apply(&mut model, Some(action))
     }
 
-    fn fetch(&self, feed: &str, more: bool, mut cookies: Vec<WebCookie>, epoch: u64) -> Value {
+    /// The channel to read the account's lists as. YouTube is asked when neither
+    /// the shell nor this session knows. `None` in the first place when the
+    /// session changed meanwhile, in the second when YouTube did not say.
+    fn channel_of(
+        &self,
+        epoch: u64,
+        kept: Option<AccountChannel>,
+        client: &YoutubeBrowseClient,
+        cookies: &[WebCookie],
+        goes_on: bool,
+    ) -> Option<Option<AccountChannel>> {
+        {
+            let mut model = self.model();
+            if model.epoch != epoch {
+                return None;
+            }
+            if kept.is_some() {
+                model.channel = kept;
+            }
+            // A list begun as an unknown channel goes on as it is. The next
+            // refresh asks again.
+            if model.channel.is_some() || (goes_on && model.cache.owner() == UNKNOWN_CHANNEL) {
+                return Some(model.channel.clone());
+            }
+        }
+        let found = client.fetch_active_channel(BrowseIdentity::Account(cookies));
+        let mut model = self.model();
+        if model.epoch != epoch {
+            return None;
+        }
+        // Two requests may have asked at the same time: the first answer counts.
+        if model.channel.is_none() {
+            model.channel = found.ok();
+        }
+        Some(model.channel.clone())
+    }
+
+    fn fetch(
+        &self,
+        feed: &str,
+        more: bool,
+        mut cookies: Vec<WebCookie>,
+        kept: Option<AccountChannel>,
+        epoch: u64,
+    ) -> Value {
         // `None` is the subscribed-channels list.
         let key = if feed == "channels" {
             None
@@ -756,16 +847,19 @@ impl YoutubePage {
                 None => return problem(NOT_VALID),
             }
         };
-        let (private, name, token) = {
+        let of_account = matches!(key, None | Some(FeedKey::Subscriptions));
+        let next_page = |model: &Model| {
+            key.as_ref()
+                .filter(|_| more)
+                .and_then(|key| model.cache.feed(key))
+                .and_then(|feed| feed.continuation.clone())
+        };
+        let (private, name, mut token) = {
             let model = self.model();
             if model.epoch != epoch {
                 return json!({});
             }
-            let token = key
-                .as_ref()
-                .filter(|_| more)
-                .and_then(|key| model.cache.feed(key))
-                .and_then(|feed| feed.continuation.clone());
+            let token = next_page(&model);
             if more && token.is_none() {
                 return json!({});
             }
@@ -775,23 +869,43 @@ impl YoutubePage {
             };
             (model.private, name, token)
         };
-        // An authenticated search can be recorded in the account's history.
-        if private
-            || matches!(key, Some(FeedKey::Search(_)))
-            || !has_youtube_browse_sign_in(&cookies, unix_now() as u64)
-        {
+        // Only the account's own lists are read as the account: YouTube could
+        // record the rest in its history.
+        if private || !of_account || !has_youtube_browse_sign_in(&cookies, unix_now() as u64) {
             cookies.clear();
         }
         let collected = Arc::new(Mutex::new(Vec::new()));
-        let client = self.client.clone().collecting_rotated(collected.clone());
+        let take_rotated =
+            || std::mem::take(&mut *collected.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut client = self.client.clone().collecting_rotated(collected.clone());
         let mut rotated: Vec<WebCookie> = Vec::new();
-        let mut token = token;
+        let mut channel = None;
+        if !cookies.is_empty() {
+            let known = kept.clone();
+            let goes_on = more || key.is_none();
+            let found = self.channel_of(epoch, known, &client, &cookies, goes_on);
+            rotated.append(&mut take_rotated());
+            let Some(found) = found else {
+                return outdated(&rotated);
+            };
+            apply_cookie_updates(&mut cookies, &rotated, unix_now() as u64);
+            client = client.with_channel(found.as_ref());
+            channel = found;
+        }
+        let owner = channel.as_ref().map_or(UNKNOWN_CHANNEL, |c| c.lists());
+        let mut first = !more;
+        if of_account && more {
+            let model = self.model();
+            // The next page of another channel's list is no page of this one.
+            first = model.cache.owner() != owner;
+            token = next_page(&model).filter(|_| !first);
+        }
         let mut signed = false;
         let mut error = None;
         let mut channels = Vec::new();
         for page_number in 0..MAX_CHANNEL_PAGES {
             let reply = read(&client, &key, &name, token.as_deref(), private, &cookies);
-            rotated.append(&mut collected.lock().unwrap_or_else(PoisonError::into_inner));
+            rotated.append(&mut take_rotated());
             let mut page = match reply {
                 Ok(page) => page,
                 Err(failure) => {
@@ -814,7 +928,8 @@ impl YoutubePage {
                 page.channels = std::mem::take(&mut channels);
                 page.continuation = None;
             }
-            if !self.keep(epoch, key.as_ref(), &page, !more) {
+            let owner = of_account.then_some(owner);
+            if !self.keep(epoch, key.as_ref(), &page, first, owner) {
                 return outdated(&rotated);
             }
             break;
@@ -822,22 +937,44 @@ impl YoutubePage {
         if self.model().epoch != epoch {
             return outdated(&rotated);
         }
+        let signed_out = matches!(
+            error,
+            Some(BrowseError::SessionExpired { .. } | BrowseError::SignInRequired)
+        );
         json!({
             "signed": signed,
             "rotated": rotated,
-            "signed_out": matches!(
-                error,
-                Some(BrowseError::SessionExpired { .. } | BrowseError::SignInRequired)
-            ),
+            // Only when the shell does not have it yet.
+            "channel": channel
+                .filter(|_| !signed_out)
+                .filter(|channel| kept.as_ref() != Some(channel))
+                .map(|channel| channel.to_text()),
+            "signed_out": signed_out,
             "error": error.map(|error| error.user_message()),
         })
     }
 
-    /// Store a reply. `false` when the session changed while it was read.
-    fn keep(&self, epoch: u64, key: Option<&FeedKey>, page: &BrowsePage, first: bool) -> bool {
+    /// Store a reply. `false` when the session changed while it was read, or
+    /// when a list of the account is not `owner`'s any more.
+    fn keep(
+        &self,
+        epoch: u64,
+        key: Option<&FeedKey>,
+        page: &BrowsePage,
+        first: bool,
+        owner: Option<&str>,
+    ) -> bool {
         let mut model = self.model();
         if model.epoch != epoch {
             return false;
+        }
+        if let Some(owner) = owner {
+            let another = model.channel.as_ref().is_some_and(|c| c.lists() != owner);
+            if another || (!first && model.cache.owner() != owner) {
+                return false;
+            }
+            model.cache.claim(owner);
+            model.from_disk = false;
         }
         // The whole cache is written, so what another copy has cleared goes first.
         model.catch_up(&self.store);
