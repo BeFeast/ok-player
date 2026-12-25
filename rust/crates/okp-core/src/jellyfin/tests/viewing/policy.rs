@@ -14,8 +14,15 @@ fn rows(items: &Value) -> (u16, Vec<u8>, &'static str) {
     (200, json!({"Items":items}).to_string().into_bytes(), "")
 }
 
-fn for_adults() -> Value {
+/// The film as a shelf lists it. Nobody has seen any of it.
+fn unseen() -> Value {
     let mut row = movie();
+    row["UserData"] = json!({"PlaybackPositionTicks":0,"Played":false});
+    row
+}
+
+fn for_adults() -> Value {
+    let mut row = unseen();
     row["Tags"] = json!(["Adult"]);
     row
 }
@@ -24,7 +31,7 @@ fn for_adults() -> Value {
 fn opened() -> Answers {
     vec![
         (200, account(1), ""),
-        (200, page(), ""),
+        rows(&json!([unseen()])),
         (200, original(&["edit"]), ""),
         (206, vec![0], PROBE),
     ]
@@ -219,7 +226,7 @@ fn a_saved_row_ends_with_its_policy_and_a_library_film_does_not() {
 fn a_film_chosen_before_the_public_policy_opens_after_it_at_its_place() {
     let dir = tempfile::tempdir().unwrap();
     let two = || (200, original(&["edit", "cut"]), "");
-    let mut listed = movie();
+    let mut listed = unseen();
     listed["MediaSourceCount"] = json!(2);
     let (url, calls) = serve_with_headers(vec![
         (200, account(1), ""),
@@ -241,6 +248,7 @@ fn a_film_chosen_before_the_public_policy_opens_after_it_at_its_place() {
         &mut client,
         json!({"action":"play","id":ID,"version":"cut"}),
     );
+    request(&mut client, observe(&play["stream"], 1199.0, false));
     request(&mut client, observe(&play["stream"], 1200.0, true));
 
     let mut client = Jellyfin::default();
@@ -254,9 +262,10 @@ fn a_film_chosen_before_the_public_policy_opens_after_it_at_its_place() {
     let play = request(&mut client, json!({"action":"play","id":ID,"lookup":true}));
     assert_eq!(play["resumeAt"], 1200.0, "{play}");
     assert_eq!(play["version"], "cut", "the edition its place is in");
-    let saved = request(&mut client, observe(&play["stream"], 2400.0, true));
+    request(&mut client, observe(&play["stream"], 1201.0, false));
+    let saved = request(&mut client, observe(&play["stream"], 1300.0, true));
     assert_eq!(saved["saved"], true, "{saved}");
-    assert_eq!(kept(dir.path()), [2400.0]);
+    assert_eq!(kept(dir.path()), [1300.0]);
     calls.join().unwrap();
 }
 

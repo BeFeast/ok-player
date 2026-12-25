@@ -1194,8 +1194,13 @@ fn a_film_opened_over_a_private_one_has_its_place_after_the_session() {
             Player::start(&server, folder.path()).leave_at(OTHER, 50.0);
 
             let player = Player::plain_start(folder.path());
+            if late {
+                player.sign_in(&server); // the public policy is in force until the switch below
+            }
             player.set_private(true);
-            player.sign_in(&server);
+            if !late {
+                player.sign_in(&server);
+            }
             let private = player.open(FILM);
             player.poll_at(70.0);
             if late {
@@ -1209,9 +1214,11 @@ fn a_film_opened_over_a_private_one_has_its_place_after_the_session() {
                 assert_eq!(player.library.viewing.followed(), None);
             }
             player.open(OTHER);
+            let opened = Instant::now();
             player.until("it starts at its place", || {
                 player.playback().time_pos.is_some_and(|time| time >= 50.0)
             });
+            assert!(opened.elapsed().as_secs() < 40, "it played up to there");
             player.poll_at(60.0);
             player.open_local("other.mkv");
             player.poll();
