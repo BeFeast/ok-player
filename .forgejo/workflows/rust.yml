@@ -160,7 +160,7 @@ jobs:
           if grep -E \
             -e '^(\.forgejo/workflows/rust\.yml$|scripts/|installer/|rust/packaging/)' \
             -e '^rust/crates/okp-core/src/(bin/|signed_update)' \
-            -e '^rust/crates/okp-linux-gtk/(icons/|src/(window|compact_mode|top_bar|osc_bar|controls|home_view|settings_window|css|shell_css|chrome_icons))' \
+            -e '^rust/crates/okp-linux-gtk/(icons/|src/(window|mpv_bridge|held_buttons|compact_mode|top_bar|osc_bar|controls|home_view|settings_window|css|shell_css|chrome_icons))' \
             <<<"$changed"; then
             echo "smokes=true" >>"$GITHUB_OUTPUT"
           else
@@ -621,6 +621,15 @@ jobs:
       - name: Window geometry diagnostic under a virtual display
         if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
         run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-window-geometry.sh
+
+      # Both read what the X server and the player's log say, so no image tooling is needed.
+      - name: Dragging the video moves the window under a virtual display
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-window-drag.sh "$PWD/rust/target/debug/okp-linux-gtk"
+
+      - name: Shift keeps the shape of a window that is resized under a virtual display
+        if: ${{ !cancelled() && steps.source-evidence.outputs.reused != 'true' }}
+        run: ./scripts/ci-check.sh --needs player ./scripts/smoke-linux-shift-resize.sh "$PWD/rust/target/debug/okp-linux-gtk"
 
       # A single click on the video toggles play/pause at once, and a
       # double-click undoes it before toggling fullscreen (#1182). Verdicts come
