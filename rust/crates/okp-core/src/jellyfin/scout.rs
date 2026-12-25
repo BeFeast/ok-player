@@ -101,7 +101,10 @@ impl From<Failure> for Unready {
         match failure {
             Failure::Expired => Self::Closed,
             // A redirect to a sign-in page of the network is an outage too.
-            Failure::Unavailable | Failure::RateLimited | Failure::Redirect => Self::Later,
+            Failure::Unavailable
+            | Failure::RateLimited
+            | Failure::Redirect
+            | Failure::AccountClosed => Self::Later,
             _ => Self::Never,
         }
     }

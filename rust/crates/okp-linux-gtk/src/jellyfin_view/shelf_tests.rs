@@ -23,6 +23,8 @@ const OTHER_SONG: &str = "00000000000000000000000000000914";
 const THIRD_SONG: &str = "00000000000000000000000000000924";
 /// An album that the server labels for adults.
 const HIDDEN: &str = "00000000000000000000000000000905";
+/// The answer of a server, with 401, for a folder that it closes to the account.
+const NOT_PERMITTED: &[u8] = br#""Viewer is not permitted to access Library Music.""#;
 const LENGTH: f64 = 120.0;
 const TICKS: f64 = 10_000_000.0;
 const WAIT: Duration = Duration::from_secs(60);
@@ -207,9 +209,9 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
         && query.contains(&format!("parentId={MUSIC}"))
         && first_row(query) == host.bad_page.load(Ordering::SeqCst)
     {
-        (bad as u16, String::new(), Vec::new())
+        (bad as u16, String::new(), NOT_PERMITTED.to_vec())
     } else if host.refuses(query) {
-        (403, String::new(), Vec::new())
+        (401, String::new(), NOT_PERMITTED.to_vec())
     } else if host.away.load(Ordering::SeqCst)
         || host.no_views.load(Ordering::SeqCst) && route.ends_with("/UserViews")
     {
@@ -264,7 +266,10 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     }
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
-    let rows: Vec<Value> = if route.ends_with("/Users/AuthenticateByName") {
+    let rows: Vec<Value> = if route.ends_with("/Users/Me") {
+        let user = host.account.load(Ordering::SeqCst);
+        return json!({"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),"Name":"Viewer"});
+    } else if route.ends_with("/Users/AuthenticateByName") {
         let user = host.account.load(Ordering::SeqCst);
         return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),
             "Name":"Viewer"},"ServerId":"00000000-0000-0000-0000-000000000801",
