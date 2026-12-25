@@ -24,6 +24,9 @@ public interface IQueueReturnPlayer
     /// <summary>Seconds into what is loaded, or where it is about to start.</summary>
     double? Place { get; }
 
+    /// <summary>What the viewer has made of the film that is loaded.</summary>
+    FilmLeft? Left { get; }
+
     /// <summary>Changes when the viewer chooses something else: see <see cref="OpenTracker.Choice"/>.</summary>
     int Choice { get; }
 
@@ -31,8 +34,9 @@ public interface IQueueReturnPlayer
     /// <param name="paused">It came back and waits for Play. Otherwise the viewer chose it.</param>
     /// <param name="keepPage">The queue or the account chose the moment, not a click. Whoever reads History stays
     /// there.</param>
+    /// <param name="left">How the viewer has left it, or null.</param>
     /// <returns>False when it did not open.</returns>
-    bool Load(JellyfinPlayback playback, bool paused, bool keepPage);
+    bool Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left);
 
     /// <summary>Open the YouTube video in front, which came back, with its queue.</summary>
     void PlayPage(string page, double position);
@@ -123,6 +127,7 @@ public sealed class JellyfinQueueReturn(
     private int _refusedAt;  // the choice of then: once something else has opened, they are asked for again
     private bool _goesOn;    // the question is over, and the queue looks for the next entry
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
+    private readonly Dictionary<string, FilmLeft> _left = []; // of those that wait after they have played
     private bool _signInWaits; // it is saved, and the server did not answer
     private readonly HashSet<string> _cleared = []; // rows that were loaded or parked when the history was cleared
     private ParkedLane? _startsOver; // it waited when the history was cleared
@@ -284,14 +289,20 @@ public sealed class JellyfinQueueReturn(
     }
 
     /// <summary>A parked title that waits is in front again.</summary>
-    public void Returned(string row, double position)
+    /// <param name="left">As it was when it was parked.</param>
+    public void Returned(string row, double position, FilmLeft? left = null)
     {
         _places[row] = position;
+        if (left is not null)
+            _left[row] = left;
         InFront();
         resume.Restoring(row, position);
         if (AnyWaits())
             Ask();
     }
+
+    /// <summary>How the viewer has left the title that waits, or null.</summary>
+    public FilmLeft? LeftOf(string row) => _left.GetValueOrDefault(row);
 
     /// <summary>What was parked is in front again, as the viewer chose.</summary>
     /// <param name="parked">What it was, when it has opened.</param>
@@ -322,6 +333,8 @@ public sealed class JellyfinQueueReturn(
                 resume.SetAside();
             else
                 EndAside(front.Row, front.Position); // for a song that did not open
+            if (!parks)
+                _left.Clear();
         }
         resume.Cancel();
         _lastPlayed = null;
@@ -576,6 +589,8 @@ public sealed class JellyfinQueueReturn(
     {
         WaitsAgain(away);
         _places[away.Source] = away.Position ?? 0;
+        if (away.Look is not null || away.ByHand is not null)
+            _left[away.Source] = new(away.Look, away.ByHand);
         (_choice, _wish) = (player.Choice, null);
         GiveBack(away, parked: false);
         player.PutBack(away, parked: false);
@@ -753,6 +768,8 @@ public sealed class JellyfinQueueReturn(
             {
                 double place = (player.Active ? player.Place : null) ?? known ?? 0;
                 _places[row] = place;
+                if (player.Active && player.Left is { } left)
+                    _left[row] = left;
                 resume.Restoring(row, place);
                 player.ShowWaiting(row);
             }
@@ -947,6 +964,8 @@ public sealed class JellyfinQueueReturn(
             Name(stream, names.GetValueOrDefault(stream, "Jellyfin title"), itemOf.GetValueOrDefault(stream));
             if (_places.Remove(row, out double place))
                 _places[stream] = place;
+            if (_left.Remove(row, out FilmLeft? left))
+                _left[stream] = left;
             if (wish?.Row == row)
                 wished = stream;
             if (shown == row)
@@ -975,7 +994,8 @@ public sealed class JellyfinQueueReturn(
             start = 0;
         var playback = (titles.Find(stream) ?? new JellyfinPlayback(stream, WaitingName, 0) { FromPlaylist = true })
             with { Start = start };
-        bool loads = player.Load(playback, paused, keepPage);
+        _left.Remove(stream, out FilmLeft? left);
+        bool loads = player.Load(playback, paused, keepPage, left);
         titles.Remember(playback with { Start = 0 }); // the place counts once
         _places[stream] = start;
         if (!loads)

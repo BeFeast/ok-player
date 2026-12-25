@@ -278,9 +278,7 @@ public partial class PlayerViewModel : ObservableObject
         // false->true and re-fires the ready-time chrome reveal / idle countdown.
         HasMedia = false;
         _awaitingSeek = false;
-        (_abA, _abB, _abWasActive, _abReturns) = (null, null, false, false); // the loop goes with its file, without a word
-        OnPropertyChanged(nameof(AbLoopAFraction));
-        OnPropertyChanged(nameof(AbLoopBFraction));
+        EndAbLoop();
         ResetVideoAdjustments(force: false); // a rotation/aspect/fill tweak shouldn't carry into the next file
     }
 
@@ -363,8 +361,8 @@ public partial class PlayerViewModel : ObservableObject
                 case "dwidth": if (value is long dw) VideoWidth = (int)dw; break;
                 case "dheight": if (value is long dh) VideoHeight = (int)dh; break;
                 case "demuxer-cache-time": if (value is double ct) BufferedFraction = Duration > 0 ? System.Math.Clamp(ct / Duration, 0, 1) : 0; break;
-                case "ab-loop-a": _abA = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopAFraction)); ScheduleAbAnnounce(); break;
-                case "ab-loop-b": _abB = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopBFraction)); ScheduleAbAnnounce(); break;
+                case "ab-loop-a": _abLoop.From = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopAFraction)); ScheduleAbAnnounce(); break;
+                case "ab-loop-b": _abLoop.To = ParseAbLoop(value as string); OnPropertyChanged(nameof(AbLoopBFraction)); ScheduleAbAnnounce(); break;
             }
         });
     }
@@ -675,14 +673,15 @@ public partial class PlayerViewModel : ObservableObject
 
     /// <summary>What the viewer has changed for this film.</summary>
     /// <param name="subtitleFiles">Those they have added.</param>
-    public FilmLook Look(IReadOnlyList<string> subtitleFiles)
+    /// <param name="settings">Where the speed and the size of the subtitles are from when they have not changed them.</param>
+    public FilmLook Look(IReadOnlyList<string> subtitleFiles, OkPlayer.App.Services.AppSettings settings)
     {
         TrackInfo? second = SecondarySubtitleTracks.FirstOrDefault(track => track.Selected);
         return new()
         {
-            Speed = Speed, SubtitleScale = SubScale,
+            Speed = FilmLook.Changed(Speed, settings.DefaultSpeed), SubtitleScale = FilmLook.Changed(SubScale, settings.SubtitleScale),
             Rotation = _videoRotate, Aspect = _aspectOverride, Fill = _fillScreen,
-            SubtitleDelay = SubDelayMs / 1000.0, LoopFrom = _abA, LoopTo = _abB,
+            SubtitleDelay = SubDelayMs / 1000.0, LoopFrom = _abLoop.From, LoopTo = _abLoop.To,
             Audio = CurrentAudioId, Subtitle = CurrentSubtitleId, SecondSubtitle = (int?)second?.Id ?? -1,
             SubtitleFile = Added(SubtitleTracks.FirstOrDefault(track => track.Selected)), SecondSubtitleFile = Added(second),
             SubtitleFiles = [.. subtitleFiles],
@@ -702,7 +701,7 @@ public partial class PlayerViewModel : ObservableObject
     /// <summary>The rest of it, once the film has loaded.</summary>
     public void RestoreLoaded(FilmLook look)
     {
-        _abReturns = look.LoopFrom is not null || look.LoopTo is not null;
+        _abLoop.Returns(look);
         foreach (var (name, value) in look.OnceLoaded)
             Set(name, value);
     }
@@ -784,6 +783,7 @@ public partial class PlayerViewModel : ObservableObject
     /// The caller persists the resume position (SaveProgress) before calling this.</summary>
     public void CloseFile()
     {
+        EndAbLoop(); // before libmpv says that it is gone
         Cmd("stop"); // halt playback + clear the internal playlist; the engine goes idle (keep-open holds no frame)
         HasMedia = false;
         MediaTitle = string.Empty;
@@ -880,15 +880,22 @@ public partial class PlayerViewModel : ObservableObject
 
     public void SetVolume(double value) => Set("volume", System.Math.Clamp(value, 0, 130));
 
-    private double? _abA, _abB; // A–B loop points in seconds (null = unset), tracked from the ab-loop-a/b observes
+    private readonly AbLoop _abLoop = new(); // tracked from the ab-loop-a/b observes
+
+    private void EndAbLoop()
+    {
+        _abLoop.Ends();
+        OnPropertyChanged(nameof(AbLoopAFraction));
+        OnPropertyChanged(nameof(AbLoopBFraction));
+    }
 
     /// <summary>A–B loop start/end as 0..1 fractions for the seek bar, or NaN when unset.</summary>
-    public double AbLoopAFraction => _abA is double a && Duration > 0 ? System.Math.Clamp(a / Duration, 0, 1) : double.NaN;
-    public double AbLoopBFraction => _abB is double b && Duration > 0 ? System.Math.Clamp(b / Duration, 0, 1) : double.NaN;
+    public double AbLoopAFraction => _abLoop.From is double a && Duration > 0 ? System.Math.Clamp(a / Duration, 0, 1) : double.NaN;
+    public double AbLoopBFraction => _abLoop.To is double b && Duration > 0 ? System.Math.Clamp(b / Duration, 0, 1) : double.NaN;
 
     /// <summary>A–B loop start/end in seconds, or null when unset.</summary>
-    public double? AbLoopA => _abA;
-    public double? AbLoopB => _abB;
+    public double? AbLoopA => _abLoop.From;
+    public double? AbLoopB => _abLoop.To;
 
     private static double? ParseAbLoop(string? s) =>
         s is null || s == "no" ? null
@@ -900,13 +907,13 @@ public partial class PlayerViewModel : ObservableObject
     // state on rapid re-toggles and a drifted time when a seek is still pending.
     public void ToggleAbLoop()
     {
-        _abReturns = false;
+        if (!HasMedia)
+            return; // see NudgeSubDelay
+        _abLoop.Toggled();
         CmdOk("ab-loop");
     }
 
     private int _abAnnounceVersion;  // coalesces the a/b observes of one toggle into a single toast
-    private bool _abWasActive;       // suppresses a spurious "cleared" toast on load (both points start unset)
-    private bool _abReturns;         // the loop is one the film had before, which is no news until the viewer changes it
 
     private void ScheduleAbAnnounce()
     {
@@ -917,23 +924,8 @@ public partial class PlayerViewModel : ObservableObject
 
     private void AnnounceAbLoop()
     {
-        bool active = _abA is not null || _abB is not null;
-        string? msg = (_abA, _abB) switch
-        {
-            (not null, not null) => $"A–B loop: {FormatClock(_abA.Value)} – {FormatClock(_abB.Value)}",
-            (not null, null)     => $"A–B loop: start at {FormatClock(_abA.Value)}",
-            (null, not null)     => $"A–B loop: end at {FormatClock(_abB.Value)}",
-            _                    => _abWasActive ? "A–B loop cleared" : null, // no toast on the initial unset state
-        };
-        _abWasActive = active;
-        if (msg is not null && !_abReturns)
-            ToastRequested?.Invoke(msg);
-    }
-
-    private static string FormatClock(double seconds)
-    {
-        var ts = System.TimeSpan.FromSeconds(System.Math.Max(0, seconds));
-        return ts.TotalHours >= 1 ? $"{(int)ts.TotalHours}:{ts.Minutes:00}:{ts.Seconds:00}" : $"{ts.Minutes}:{ts.Seconds:00}";
+        if (_abLoop.News() is { } news)
+            ToastRequested?.Invoke(news);
     }
 
     public void SetSpeed(double speed) => Set("speed", speed);
@@ -955,6 +947,8 @@ public partial class PlayerViewModel : ObservableObject
 
     public void NudgeSubDelay(int ms)
     {
+        if (!HasMedia)
+            return; // libmpv would take it for the default, and go back to it with every file
         if (CmdOk("add", "sub-delay", Inv(ms / 1000.0)))
             ToastRequested?.Invoke($"Subtitle delay {SubDelayMs + ms:+0;-0;0} ms");
     }
@@ -964,6 +958,8 @@ public partial class PlayerViewModel : ObservableObject
     /// writes the result back through <see cref="SubDelayMs"/>, keeping the box in sync.</summary>
     public void SetSubDelay(int ms)
     {
+        if (!HasMedia)
+            return; // as above
         if (CmdOk("set", "sub-delay", Inv(ms / 1000.0)))
             ToastRequested?.Invoke($"Subtitle delay {ms:+0;-0;0} ms");
     }

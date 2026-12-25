@@ -45,8 +45,12 @@ public sealed record TrackChoice(int? Audio = null, int? Subtitle = null, int? S
 /// on as it was; every load begins with the defaults.</summary>
 public sealed record FilmLook
 {
-    public double Speed { get; init; } = 1;
-    public double SubtitleScale { get; init; } = 1;
+    // Null where the viewer has not changed them: then they are as the settings say by the time the film is there again.
+    public double? Speed { get; init; }
+    public double? SubtitleScale { get; init; }
+
+    /// <summary>What the viewer has made of a setting for this film.</summary>
+    public static double? Changed(double now, double setting) => Math.Abs(now - setting) < 0.001 ? null : now;
 
     /// <summary>Degrees: 0, 90, 180 or 270.</summary>
     public int Rotation { get; init; }
@@ -82,7 +86,9 @@ public sealed record FilmLook
     {
         get
         {
-            var all = new List<(string, string)> { ("speed", Text(Speed)), ("sub-scale", Text(SubtitleScale)) };
+            var all = new List<(string, string)>();
+            if (Speed is { } speed) all.Add(("speed", Text(speed)));
+            if (SubtitleScale is { } scale) all.Add(("sub-scale", Text(scale)));
             if (Rotation != 0) all.Add(("video-rotate", Text(Rotation)));
             if (Aspect != "no") all.Add(("video-aspect-override", Aspect));
             if (Fill) all.Add(("panscan", "1"));
@@ -138,6 +144,9 @@ public sealed record HandTracks(HandTrack? Audio = null, HandTrack? Subtitle = n
         new(Audio?.For(sounds), Subtitle?.For(texts), SecondSubtitle?.For(texts));
 }
 
+/// <summary>How the viewer has left a film whose title waits, for when it opens again.</summary>
+public sealed record FilmLeft(FilmLook? Look, HandTracks? ByHand);
+
 /// <summary>How a file is opened: see <see cref="FilmTracks.Next"/>.</summary>
 /// <param name="Choice">Its own tracks: from a launch, from History, or those it had a moment ago.</param>
 /// <param name="ByHand">What the entries after it go on with.</param>
@@ -160,6 +169,7 @@ public sealed class FilmTracks
     private bool _follows; // it has no tracks of its own, and goes on with those of ByHand
     private bool _recorded; // its own tracks are from History
     private bool _loaded;
+    private bool _adds; // a file of the viewer is to be the subtitles
     private TrackChoice _first = new(); // what libmpv was given with it
     private IReadOnlyList<MediaTrack> _sounds = [], _texts = []; // of the last file that loaded
 
@@ -183,10 +193,23 @@ public sealed class FilmTracks
     {
         TrackChoice choice = look?.OfFilm ?? own;
         HandTracks byHand = back is not null ? back.ByHand ?? new() : look is not null || inQueue ? ByHand : new();
-        bool follows = inQueue && !recorded && look is null && back is null;
+        bool follows = inQueue && look is null && back is null;
         // A number that may be wrong is not given along. Loaded takes back one that was.
-        return new(choice, look, byHand, follows, follows ? choice.Or(byHand.For(_sounds, _texts)) : choice, recorded && look is null);
+        return new(choice, look, byHand, follows, follows ? Following(choice, byHand, recorded) : choice, recorded && look is null);
     }
+
+    /// <summary>Its own tracks, and what it does not have from the entries before. History says nothing of the second
+    /// subtitles.</summary>
+    private TrackChoice Following(TrackChoice own, HandTracks byHand, bool recorded)
+    {
+        TrackChoice before = byHand.For(_sounds, _texts);
+        if (recorded)
+            before = new(SecondSubtitle: own.Subtitle < 0 || before.SecondSubtitle == own.Subtitle ? null : before.SecondSubtitle);
+        return own.Or(before);
+    }
+
+    /// <summary>The film that opens next is one that waited.</summary>
+    public void Resumes(FilmLeft left) => ByHand = left.ByHand ?? new();
 
     /// <summary>It is opened.</summary>
     public void Opens(FilmOpen film)
@@ -203,7 +226,7 @@ public sealed class FilmTracks
         _files.Clear();
         _again.Clear();
         (Choice, _look, ByHand, _follows) = (choice ?? new(), look, new(), false);
-        (_first, _recorded, _loaded) = (Choice, false, false);
+        (_first, _recorded, _loaded, _adds) = (Choice, false, false, false);
         (_choseAudio, _choseSubtitle) = (false, false);
         foreach (string file in look?.SubtitleFiles ?? [])
             _again.Enqueue(file);
@@ -214,7 +237,7 @@ public sealed class FilmTracks
     public TrackChoice Loaded(IEnumerable<MediaTrack> sounds, IEnumerable<MediaTrack> texts)
     {
         (_sounds, _texts, _loaded) = (Listed(sounds), Listed(texts), true);
-        TrackChoice choice = _follows ? Choice.Or(ByHand.For(_sounds, _texts)) : Choice;
+        TrackChoice choice = _follows ? Following(Choice, ByHand, _recorded) : Choice;
         TakeRecorded();
         // A number that came with it is not taken back by libmpv when a song or the like has played since it was chosen.
         return new(
@@ -245,7 +268,6 @@ public sealed class FilmTracks
     public void Remembered(TrackChoice choice)
     {
         _recorded |= choice is not { Audio: null, Subtitle: null };
-        _follows &= !_recorded;
         Choice = Choice.Or(new(_choseAudio ? null : choice.Audio, _choseSubtitle ? null : choice.Subtitle));
         TakeRecorded();
     }
@@ -267,6 +289,7 @@ public sealed class FilmTracks
         EndSubtitles();
         MediaTrack[] all = [.. texts];
         // The next episode does not have a file of the viewer.
+        _adds &= second;
         HandTrack? chosen = all.Any(track => track.Number == number && IsAdded(track)) ? null : new((int)number, Listed(all));
         ByHand = second ? ByHand with { SecondSubtitle = chosen } : ByHand with { Subtitle = chosen };
     }
@@ -275,7 +298,7 @@ public sealed class FilmTracks
     public void AddsSubtitle()
     {
         EndSubtitles();
-        ByHand = ByHand with { Subtitle = null };
+        _adds = true;
     }
 
     private void EndSubtitles()
@@ -300,7 +323,11 @@ public sealed class FilmTracks
         if (!_asked.TryDequeue(out var file))
             return null;
         if (file.Film == _film && loaded)
+        {
             _files.Add(file.Path);
+            if (_adds && !file.Again)
+                ByHand = ByHand with { Subtitle = null }; // the next episode does not have it
+        }
         return (file.Path, file.Again);
     }
 

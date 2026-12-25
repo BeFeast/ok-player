@@ -1571,6 +1571,36 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(left, _player.Queue?.Items);
     }
 
+    /// <summary>The private session takes its location, and it gets a new one afterwards.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // something of the session has played meanwhile
+    public Task A_film_that_waited_through_a_private_session_is_as_the_viewer_left_it(bool other) => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        Assert.Null(_player.LoadedWith);
+        FilmLeft left = new(new FilmLook { Audio = 2, SubtitleDelay = 0.5, LoopFrom = 3 }, new HandTracks(new HandTrack(2, [])));
+        _player.Left = left;
+        _return.Plays(300, 7200);
+        foreach (bool on in new[] { true, false })
+        {
+            SetPrivate(on);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+            if (on && other)
+            {
+                _player.Left = null;
+                OpenInPrivate();
+                _player.Closes();
+            }
+        }
+        await SettledAsync();
+        Assert.Equal(2, _player.Loads.Count(load => JellyfinPlayback.IsStream(load.Stream)));
+        Assert.Equal((left.Look, left.ByHand), (_player.LoadedWith!.Look, _player.LoadedWith.ByHand));
+    });
+
     /// <summary>The server refused what played in it. Its next entry may never have been open.</summary>
     [Theory]
     [InlineData(null, 0)]
@@ -2125,8 +2155,12 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             (Queue, Shown, Active, Place) = (queue, path, true, 0);
         }
 
-        public bool Load(JellyfinPlayback playback, bool paused, bool keepPage)
+        public FilmLeft? Left { get; set; }
+        public FilmLeft? LoadedWith { get; private set; }
+
+        public bool Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left)
         {
+            LoadedWith = left;
             Opens(playback.Stream, Queue!);
             (Place, KeptPage) = (playback.Start, keepPage);
             Loads.Add((playback.Stream, playback.Start, paused));
@@ -2142,7 +2176,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         public ParkedLane Waiting(WaitingTitle title) => new(MediaLane.Video, title.Row, Queue)
         {
-            Position = title.Position, NotOpened = true, Withheld = Resume!.Withheld, Guest = Resume.Guest,
+            Position = title.Position, NotOpened = true, Look = Return!.LeftOf(title.Row)?.Look, ByHand = Return.LeftOf(title.Row)?.ByHand,
+            Withheld = Resume!.Withheld, Guest = Resume.Guest,
         };
 
         public void PutBack(ParkedLane queue, bool parked)

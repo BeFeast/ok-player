@@ -2063,7 +2063,7 @@ public sealed partial class PlayerView : UserControl
 
     /// <summary>What the viewer has changed for the film in front, for when it is loaded once more. Call it before something else
     /// is opened.</summary>
-    private OkPlayer.Core.FilmLook? LookNow() => Vm.HasMedia && !_filmTracks.Returns ? Vm.Look(_filmTracks.Files) : _openedLook;
+    private OkPlayer.Core.FilmLook? LookNow() => Vm.HasMedia && !_filmTracks.Returns ? Vm.Look(_filmTracks.Files, App.Settings.Current) : _openedLook;
 
     /// <summary>Load an external subtitle file into the running engine and select it. mpv's sub-add with
     /// "select" flips <c>sid</c>, which re-reads the track list, so the new track appears in the switcher.

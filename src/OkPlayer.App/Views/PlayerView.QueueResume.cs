@@ -97,6 +97,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Repeat = _repeat,
         Shuffle = _shuffle,
         Title = WaitingName(waiting.Row),
+        Look = _queueReturn.LeftOf(waiting.Row)?.Look,
+        ByHand = _queueReturn.LeftOf(waiting.Row)?.ByHand,
         Withheld = _queueResume.Withheld,
         Guest = _queueResume.Guest,
     };
@@ -116,7 +118,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _currentPath = row;
         _queueResume.QueueReturned(parked.Withheld, parked.Guest);
         bool released = chosen && ChosenWaiting(row);
-        _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0);
+        _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0, new(parked.Look, parked.ByHand));
         if (released && _queueReturn.Waits(row))
             _queueReturn.Open(row); // it begins anew, which what only comes back does not
         RebuildUpNext();
@@ -249,8 +251,19 @@ public sealed partial class PlayerView : IQueueReturnPlayer
     bool IQueueReturnPlayer.Active => MediaActive;
     double? IQueueReturnPlayer.Place => _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration);
     int IQueueReturnPlayer.Choice => _opens.Choice;
+    FilmLeft? IQueueReturnPlayer.Left => new(LookNow(), _filmTracks.ByHand);
 
-    bool IQueueReturnPlayer.Load(JellyfinPlayback playback, bool paused, bool keepPage)
+    bool IQueueReturnPlayer.Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left)
+    {
+        if (left is null)
+            return LoadReturned(playback, paused, keepPage);
+        _filmTracks.Resumes(left);
+        _lookAgain = left.Look;
+        try { return LoadReturned(playback, paused, keepPage); }
+        finally { _lookAgain = null; }
+    }
+
+    private bool LoadReturned(JellyfinPlayback playback, bool paused, bool keepPage)
     {
         if (!paused)
         {
