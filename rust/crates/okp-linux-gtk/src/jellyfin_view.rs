@@ -2243,11 +2243,13 @@ impl LibrarySurface {
     }
 
     /// The same for what is inside a library. The client has to list the library anew before that
-    /// opens, so the library opens then, unless the viewer goes elsewhere meanwhile.
+    /// opens, so the library opens then, unless the viewer goes elsewhere meanwhile. A second click
+    /// waits for the same answer.
     fn policy_goes_first(&self, collection: &str) -> bool {
-        let sent = self.send_owed_policy();
-        *self.pending_collection.borrow_mut() = sent.then(|| collection.to_owned());
-        sent
+        self.send_owed_policy();
+        let waits = self.policy_sent.get() == Some(false);
+        *self.pending_collection.borrow_mut() = waits.then(|| collection.to_owned());
+        waits
     }
 
     /// Show `root` from its start. When a policy is due that goes first, and the page says that the
@@ -2684,6 +2686,7 @@ impl LibrarySurface {
         ) else {
             return;
         };
+        self.set_notice(None); // it was about another one
         if self.policy_goes_first(&parent.root) {
             return;
         }
@@ -2703,6 +2706,7 @@ impl LibrarySurface {
     }
 
     fn back(&self) {
+        self.set_notice(None);
         self.epoch.set(self.epoch.get() + 1);
         let empty = {
             let mut model = self.model.borrow_mut();
@@ -3098,6 +3102,7 @@ impl LibrarySurface {
 
     fn open_details(&self, entry: Value, id: String, resume_at: f64) {
         self.pending_collection.take(); // this choice is the later one
+        self.set_notice(None);
         while let Some(child) = self.details_box.first_child() {
             self.details_box.remove(&child);
         }

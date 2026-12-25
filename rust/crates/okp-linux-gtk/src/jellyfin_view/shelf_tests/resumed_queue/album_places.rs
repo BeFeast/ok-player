@@ -5,7 +5,7 @@ use super::*;
 
 const ALBUMS: usize = 100;
 
-fn many_albums() -> Server {
+pub(super) fn many_albums() -> Server {
     let server = two_films_and_an_album();
     server.host.more_albums.store(ALBUMS, Ordering::SeqCst);
     server
@@ -21,7 +21,7 @@ impl Player {
         self.library.model.borrow().music_albums.len()
     }
 
-    fn listed(&self) -> usize {
+    pub(super) fn listed(&self) -> usize {
         let model = self.library.model.borrow();
         model.path.last().map_or(0, |folder| folder.entries.len())
     }
@@ -238,12 +238,12 @@ fn a_library_chosen_before_the_sign_in_opens_after_a_lost_policy() {
 }
 
 /// Another library of music, with an album of its own, and another album in the first one.
-const RECORDS: &str = "00000000000000000000000000000921";
-const RECORD: &str = "00000000000000000000000000000922";
-const SPARE: &str = "00000000000000000000000000000923";
+pub(super) const RECORDS: &str = "00000000000000000000000000000921";
+pub(super) const RECORD: &str = "00000000000000000000000000000922";
+pub(super) const SPARE: &str = "00000000000000000000000000000923";
 
 /// Two libraries of music and one of films, which nothing but that library lists.
-fn three_libraries() -> Server {
+pub(super) fn three_libraries() -> Server {
     let server = two_films_and_an_album();
     for id in [FILM, OTHER] {
         server.change(id, |film| film["Unlisted"] = true.into());
@@ -273,19 +273,19 @@ fn three_libraries() -> Server {
     server
 }
 
-fn refuse(server: &Server, folders: &[&str]) {
+pub(super) fn refuse(server: &Server, folders: &[&str]) {
     let folders = folders.iter().map(|id| (*id).to_owned());
     *server.host.refused.lock().unwrap() = folders.collect();
 }
 
 impl Player {
-    fn album(&self, id: &str) -> Option<RemoteMusicAlbum> {
+    pub(super) fn album(&self, id: &str) -> Option<RemoteMusicAlbum> {
         let model = self.library.model.borrow();
         model.music_albums.iter().find(|a| a.id == id).cloned()
     }
 
     /// The open folders of the Library page, by title.
-    fn path(&self) -> Vec<String> {
+    pub(super) fn path(&self) -> Vec<String> {
         let model = self.library.model.borrow();
         model.path.iter().map(|f| f.title.clone()).collect()
     }

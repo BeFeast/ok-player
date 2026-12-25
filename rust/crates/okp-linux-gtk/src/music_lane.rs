@@ -53,13 +53,23 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
 
 /// Take the rows that `gone` names out of the parked queue, and the queue with its last one.
 fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
-    if let Some(parked) = state.lanes.parked_mut()
-        && parked.queue.remove_unavailable_matching(gone)
-        && parked.queue.list().current().is_none()
-    {
-        if parked.queue.select_first_remaining() {
-            let first = parked.queue.list().current().expect("selected item");
-            parked.title = display_title(&first.display_name());
+    if let Some(parked) = state.lanes.parked_mut() {
+        let before = parked.queue.list().current().cloned();
+        let rows = parked.queue.list().items().len();
+        parked.queue.withdraw_matching(gone);
+        let current = parked.queue.list().current();
+        let stays = current.is_some() && current == before.as_ref();
+        if stays || parked.queue.list().items().len() == rows {
+            return;
+        }
+        if current.is_some() || parked.queue.select_first_remaining() {
+            let row = parked.queue.list().current().expect("selected item");
+            let title = match row {
+                PlaylistItem::Url(url) => okp_core::jellyfin::direct_play_title(url),
+                PlaylistItem::Local(_) => None,
+            };
+            let title = title.or_else(|| parked.queue.entry_title(row));
+            parked.title = display_title(&title.unwrap_or_else(|| row.display_name()));
             parked.position = 0.0;
             // Another row than the one that was set aside. In a private queue it has not been
             // open in public.
@@ -82,35 +92,33 @@ pub(crate) fn drop_withdrawn_album(state: &mut PlayerState) {
 }
 
 /// The server refused an album or a library, which ended its songs. Up Next and the return pill name
-/// none of them any more. The song that plays gives way to the next one that is still open.
+/// none of them any more, and the others keep their order. The song that plays gives way to the next
+/// one that is still open. That one waits, paused, when songs do not follow each other by themselves
+/// or when it is the first one again.
 pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
     let gone = |item: &PlaylistItem| matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_withdrawn_song(url));
-    let current = current_history_source(&state.borrow()).filter(gone);
-    if let Some(current) = current {
-        let (repeats, paused) = {
-            let mut state = state.borrow_mut();
-            let others = |item: &PlaylistItem| gone(item) && *item != current;
-            state.playlist.remove_unavailable_matching(others);
+    let ended = current_history_source(&state.borrow()).is_some_and(|item| gone(&item));
+    let follows = state.borrow_mut().playlist.withdraw_matching(gone);
+    if ended {
+        let paused = {
+            let state = state.borrow();
             let mpv = state.mpv.as_ref();
-            (
-                state.playlist.list().repeat() == RepeatMode::One,
-                mpv.is_some_and(|mpv| mpv.observed_playback_state().paused),
-            )
+            mpv.is_some_and(|mpv| mpv.observed_playback_state().paused)
         };
-        // As at its end: nobody chose the next one, so a film that was asked for still opens.
-        if !repeats && crate::playlist_ops::advance_playlist_on_eof(state) {
-            set_paused(state, paused);
-        } else {
+        let plays_on = follows.as_ref().is_some_and(|next| next.plays_on);
+        let row = follows.as_ref().map(|next| next.open.item().clone());
+        // Nobody chose the next one, so a film that was asked for still opens.
+        if follows.is_some_and(|next| crate::playlist_ops::play_planned(state, next.open)) {
+            set_paused(state, paused || !plays_on);
+        } else if row.is_none_or(|row| !crate::queue_resume::video_failed(&state.borrow(), &row)) {
             if let Some(mpv) = state.borrow().mpv.as_ref() {
                 let _ = mpv.stop();
             }
-            crate::playlist_ops::retire_loaded_media(state);
+            crate::playlist_ops::retire_all_but_a_read(state);
             state.borrow_mut().lanes.set_loaded(false);
         }
     }
-    let mut state = state.borrow_mut();
-    state.playlist.remove_unavailable_matching(gone);
-    drop_parked_rows(&mut state, gone);
+    drop_parked_rows(&mut state.borrow_mut(), gone);
 }
 
 /// Whether songs of the library are set aside, or queued in front, that a new content policy
