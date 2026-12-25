@@ -635,7 +635,7 @@ pub(crate) struct LibrarySurface {
     plays_asked: Cell<u32>,
     /// Counts the films the viewer asked for: only the last one opens.
     film_turn: Cell<u64>,
-    /// How much of `chosen_open_serial` were albums that this library was asked for earlier.
+    /// How much of `chosen_open_serial` were albums that were asked for before a film.
     albums_opened: Cell<u64>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
@@ -3150,6 +3150,7 @@ impl LibrarySurface {
         phone: Option<PhonePlay>,
     ) {
         let private = self.state.borrow().private_session;
+        crate::playlist_ops::note_window_open(&self.state); // a link clicked before it gives way
         self.film_turn.set(self.film_turn.get() + 1);
         let asked = self.film_asked();
         self.open_chosen_video(id, version, start, phone, private, asked);
@@ -3159,7 +3160,6 @@ impl LibrarySurface {
     /// server answers after that gives way.
     fn film_asked(&self) -> (u64, u64) {
         let opened = self.state.borrow().chosen_open_serial;
-        // The server answers in turn, so an album that opens now was asked for before the film.
         let elsewhere = opened.wrapping_sub(self.albums_opened.get());
         (self.film_turn.get(), elsewhere)
     }
@@ -3502,6 +3502,7 @@ impl LibrarySurface {
             self.returning.take();
         }
         let private = self.state.borrow().private_session;
+        let films = self.film_turn.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
@@ -3541,9 +3542,12 @@ impl LibrarySurface {
                 let before = me.state.borrow().chosen_open_serial;
                 let starts =
                     crate::music_lane::start_lane(&me.state, MediaLane::Music, items, index, 0.0);
-                let opened = me.state.borrow().chosen_open_serial.wrapping_sub(before);
-                me.albums_opened
-                    .set(me.albums_opened.get().wrapping_add(opened));
+                if me.film_turn.get() != films {
+                    // A film was asked for after the album, and still comes.
+                    let opened = me.state.borrow().chosen_open_serial.wrapping_sub(before);
+                    let albums = me.albums_opened.get().wrapping_add(opened);
+                    me.albums_opened.set(albums);
+                }
                 if starts {
                     if let Some(handler) = me.on_played.borrow().clone() {
                         handler(MediaLane::Music);

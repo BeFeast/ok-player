@@ -113,13 +113,16 @@ fn make_chapter_pictures(
             return;
         }
         let output = thumbnail_path(media_path, chapter);
-        if output.exists() {
+        let keeps = keeps_pictures(media_path);
+        if keeps && output.exists() {
             continue;
         }
-        let Some(picture) = decode(media_path, chapter.time) else {
+        // One that is on the disk may be deleted at any moment: the file was removed from History.
+        let picture = fs::read(&output).ok();
+        let Some(picture) = picture.or_else(|| decode(media_path, chapter.time)) else {
             continue;
         };
-        let stored = keeps_pictures(media_path)
+        let stored = keeps
             && output
                 .parent()
                 .is_some_and(|folder| fs::create_dir_all(folder).is_ok())
@@ -235,6 +238,13 @@ fn decode_frame(media_path: &Path, seconds: f64) -> Option<Vec<u8>> {
 
 const PICTURES_DIR: &str = "chapter-thumbnails";
 
+/// Delete the pictures of one file, by its [`media_fingerprint`] from when it was there.
+pub(crate) fn forget_media_pictures(cache_dir: &Path, fingerprint: &str) {
+    if !fingerprint.is_empty() {
+        let _ = fs::remove_dir_all(cache_dir.join(PICTURES_DIR).join(fingerprint));
+    }
+}
+
 /// Delete the pictures of chapters and timelines: History was cleared.
 pub(crate) fn clear_media_pictures(cache_dir: &Path) {
     let folder = cache_dir.join(PICTURES_DIR);
@@ -263,7 +273,7 @@ pub(crate) fn cache_base() -> PathBuf {
     env::temp_dir().join("ok-player")
 }
 
-fn media_fingerprint(path: &Path) -> String {
+pub(crate) fn media_fingerprint(path: &Path) -> String {
     fingerprint_of(path, fs::metadata(path).ok().as_ref())
 }
 
@@ -853,8 +863,8 @@ fn forget_local_poster_with(
         .spawn(move || {
             if let Ok(metadata) = look(&media_path) {
                 remove_posters_named(&cache_dir, &poster_keys_of(&media_path, &metadata));
-                let name = fingerprint_of(&media_path, Some(&metadata));
-                let _ = fs::remove_dir_all(cache_dir.join(PICTURES_DIR).join(name));
+                let fingerprint = fingerprint_of(&media_path, Some(&metadata));
+                forget_media_pictures(&cache_dir, &fingerprint);
             }
         });
 }

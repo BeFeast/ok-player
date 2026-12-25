@@ -359,16 +359,12 @@ fn load_media_url_with_intent(
 }
 
 /// Pictures of the chapters and of the timeline are kept on the disk only for a file that History
-/// may name, or for the saved copy of such a page.
+/// may name. Those of the saved copy of a page are not: nothing would delete them with its entry.
 pub(crate) fn keep_pictures_with_history(state: &mut PlayerState) {
-    let file = state
-        .current_file
-        .as_ref()
-        .or(state.replay_engine_path.as_ref());
     // What was open in a private session carries its mark, so History would not record it.
     let ordinary =
         current_history_source(state).is_some_and(|source| state.history.records(&source));
-    let next = file.filter(|_| ordinary);
+    let next = state.current_file.as_ref().filter(|_| ordinary);
     if state.kept_pictures.as_ref() != next {
         let next = next.cloned();
         thumbnails::keep_pictures_of(state.kept_pictures.as_deref(), next.as_deref());
