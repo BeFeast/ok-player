@@ -73,8 +73,8 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     public bool OpensFromPrivate(bool inQueue) => _across || (inQueue && _guest);
 
     /// <summary>The same for <paramref name="path"/>, as the player opens it. The next entry of a queue is private when the
-    /// queue is. The one in front, opened once more, is what it was: it may only have waited during the session, or the viewer
-    /// has chosen it since.</summary>
+    /// queue is. The one in front of a private queue, opened once more, is what it was: it may only have waited during the
+    /// session, or the viewer has chosen it since. In an ordinary queue the mark says only that it has not loaded yet.</summary>
     /// <param name="queue">The queue in front. A Jellyfin title has its new location there by now.</param>
     /// <param name="front">What is open or waits until now.</param>
     /// <param name="returning">What was parked is brought back.</param>
@@ -88,7 +88,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         bool entry = inQueue || (stream && queue?.Contains(path) == true);
         // Not the cursor of the queue for anything else: it may have moved on already.
         bool same = MediaPathComparer.Instance.Equals(path, front) || (stream && queue?.Current == path);
-        return _across || (entry && (same ? wasPrivate : _guest));
+        return _across || (entry && _guest && (!same || wasPrivate));
     }
 
     /// <summary>Whether YouTube must not be asked with the viewer's sign-in for the video that opens now: during a private

@@ -406,6 +406,31 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.True(FromPrivate(After, queue, front: Video, inQueue: true));
     }
 
+    /// <summary>A queue has come to a video that was open in the session. YouTube asks for an account, the viewer signs in, and
+    /// the video opens once more before it has ever loaded.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the viewer opened the queue after the session
+    public void A_video_that_opens_again_after_the_sign_in_is_as_private_as_its_queue(bool ofTheSession)
+    {
+        Private(true);
+        Open(Video);
+        if (ofTheSession)
+            Open(Film);
+        Private(false);
+        if (!ofTheSession)
+            Open(Film);
+        var queue = new Playlist([Film, Video], Film, sort: false);
+        _history.Opened(Video, byViewer: false, fromPrivate: FromPrivate(Video, queue, front: Film, inQueue: true));
+        Assert.True(_history.IsFromPrivate(Video)); // so far
+        queue.SetCurrent(Video);
+
+        _history.Opened(Video, byViewer: true, fromPrivate: FromPrivate(Video, queue, front: Video, inQueue: true));
+        Assert.Equal(ofTheSession, _queue.PrivateLookup(_history, Video)());
+        _history.Loaded();
+        Assert.Equal(!ofTheSession, _history.Records(Video));
+    }
+
     [Fact]
     public void A_title_that_waits_is_released_when_the_viewer_chooses_it_but_not_in_the_session()
     {
