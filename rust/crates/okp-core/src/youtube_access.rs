@@ -2043,6 +2043,9 @@ pub fn resolve_with_recovery(
                 }
             }
             AccessStep::SignedIn => {
+                if control.is_sign_in_forbidden() {
+                    continue;
+                }
                 if let Some(cookies) = material.cookies.as_ref() {
                     started(step);
                     match CookieFile::write(&material.cookie_dir, cookies) {

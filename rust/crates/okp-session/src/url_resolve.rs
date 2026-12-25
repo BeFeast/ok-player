@@ -704,6 +704,11 @@ impl SessionUrlResolver {
         self.private = private;
         if private {
             self.binary_warm_allowed.store(false, Ordering::Release);
+            // The open that is running took the viewer's cookies along when it began.
+            if let Some(active) = &self.active {
+                active.control.forbid_sign_in();
+            }
+            self.carried_race = None;
             self.cancel_account();
             self.cancel_prefetch();
             self.cancel_queue_prefetch();

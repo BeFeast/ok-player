@@ -266,7 +266,7 @@ fn a_refused_track_is_not_loaded_twice_or_retried_on_user_pause() {
     assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Private {
     Never,
     BeforeTheOpen,
@@ -325,7 +325,7 @@ exit 1"#,
 
         let calls = fake_invocations(dir.path());
         let public = private == Private::Never;
-        assert_eq!(calls.contains("--cookies"), public, "{calls}");
-        assert_eq!(refused, !public, "{calls}");
+        assert_eq!(calls.contains("--cookies"), public, "{private:?}: {calls}");
+        assert_eq!(refused, !public, "{private:?}: {calls}");
     }
 }

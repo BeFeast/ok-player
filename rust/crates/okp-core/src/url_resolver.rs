@@ -365,6 +365,7 @@ impl UrlResolveError {
 #[derive(Default)]
 pub struct ResolveControl {
     cancelled: AtomicBool,
+    sign_in_forbidden: AtomicBool,
     #[cfg(unix)]
     process_group: Mutex<Option<libc::pid_t>>,
     /// The running `yt-dlp` with everything it started.
@@ -392,6 +393,16 @@ impl ResolveControl {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// The viewer went private: the run goes on, but no longer turns to their sign-in.
+    pub fn forbid_sign_in(&self) {
+        self.sign_in_forbidden.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_sign_in_forbidden(&self) -> bool {
+        self.sign_in_forbidden.load(Ordering::Acquire)
     }
 
     #[cfg(unix)]
