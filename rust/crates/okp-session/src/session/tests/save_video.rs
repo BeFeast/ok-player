@@ -724,6 +724,103 @@ fn ready_replay_cache_exports_without_re_downloading_and_preserves_extension() {
     assert_eq!(fs::read(&dest).unwrap(), payload);
 }
 
+/// The cached copy went bad on the disk, which only reading all of it shows.
+#[cfg(unix)]
+#[test]
+fn a_damaged_cached_copy_fails_one_save_and_the_next_one_downloads() {
+    let temp = unique_temp_dir("okp-save-video-cache-damaged");
+    let root = temp.path();
+    let cache = ReplayCache::open(root.join("cache/replay-cache"), 1024 * 1024).unwrap();
+    let url = "https://video.example.test/watch/cached.webm";
+    let staging = cache
+        .begin_download_for_format(url, DownloadJobId(1), None)
+        .unwrap();
+    let staged = staging
+        .download_target()
+        .staging_directory
+        .join("media.webm");
+    let good = b"cached-webm-bytes-from-replay-cache";
+    fs::write(&staged, good).unwrap();
+    let fingerprint = okp_core::replay_handoff::compute_content_fingerprint(&staged).unwrap();
+    let copy = cache
+        .complete_download_with_metadata(
+            staging,
+            DownloadedMedia::new(staged, good.len() as u64).unwrap(),
+            1_700_000_000,
+            Some(fingerprint),
+            None,
+        )
+        .unwrap()
+        .path;
+    drop(cache);
+    let modified = fs::metadata(&copy).unwrap().modified().unwrap();
+    fs::write(&copy, vec![b'?'; good.len()]).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+
+    let (session, _engine) = session_with_profile(root);
+    let payload_path = root.join("source.mkv");
+    fs::write(&payload_path, b"downloaded again").unwrap();
+    let fake_yt_dlp = write_fake_yt_dlp(root, &payload_path, &root.join("gate"));
+    let _ = session.dispatch(&Command::ConfigureUrlResolver {
+        mode: UrlResolverMode::Executable,
+        executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
+    });
+    // Whether the save took the cached copy, and how it ended.
+    let save = |name: &str| {
+        let DispatchResult::SaveVideo {
+            result:
+                SaveVideoActionResult::Prepared {
+                    job_id, from_cache, ..
+                },
+        } = session.dispatch(&Command::SaveVideo {
+            action: SaveVideoAction::Prepare {
+                source_url: Some(url.to_owned()),
+                title: Some("Clip".to_owned()),
+            },
+        })
+        else {
+            panic!("{name} was refused");
+        };
+        let _ = session.dispatch(&Command::SaveVideo {
+            action: SaveVideoAction::ConfirmDestination {
+                job_id,
+                path: root.join(name).to_string_lossy().into_owned(),
+            },
+        });
+        let mut events = Vec::new();
+        wait_for_save_event(&session, &mut events, WAIT_LIMIT, |event| {
+            matches!(
+                event,
+                SaveVideoEvent::Saved { .. } | SaveVideoEvent::Failed { .. }
+            )
+        });
+        (from_cache, events.pop())
+    };
+
+    let first = save("Clip.webm");
+    assert!(
+        matches!(&first, (true, Some(SaveVideoEvent::Failed { .. }))),
+        "{first:?}"
+    );
+    assert!(!root.join("Clip.webm").exists());
+
+    let second = save("Clip.mkv");
+    assert!(
+        matches!(&second, (false, Some(SaveVideoEvent::Saved { .. }))),
+        "{second:?}"
+    );
+    assert_eq!(
+        fs::read(root.join("Clip.mkv")).unwrap(),
+        b"downloaded again"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn uncached_direct_url_requires_tooling_and_saves_as_matroska() {

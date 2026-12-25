@@ -600,15 +600,20 @@ public sealed class HistoryService
         return added; // false when a chapter already sits within 0.5s, so the caller won't claim it added one
     }
 
-    public void RenameUserChapter(string path, double time, string title)
+    /// <summary>False when nothing may be written down for this now (<see cref="Records"/>), or the viewer has no
+    /// chapter there. A new name is new text, so unlike a removal it does not count in a private session.</summary>
+    public bool RenameUserChapter(string path, double time, string title)
     {
+        if (!Records(path))
+            return false;
         lock (_lock)
         {
-            if (Own(path) is { } r &&
-                r.UserChapters.FirstOrDefault(c => Math.Abs(c.Time - time) < 0.01) is { } mark)
-                mark.Title = title;
+            if (Own(path)?.UserChapters.FirstOrDefault(c => Math.Abs(c.Time - time) < 0.01) is not { } mark)
+                return false;
+            mark.Title = title;
         }
         Save();
+        return true;
     }
 
     /// <summary>False when that could not be saved; the chapter is still there then.</summary>

@@ -134,12 +134,16 @@ public sealed class FolderLibraryTests : IDisposable
     {
         _files.Folder("away", "a.mkv").Folder("here", "b.mkv").Silence("away");
         _chosen.List.AddRange([new(_files["away"], false), new(_files["here"], false)]);
+        var read = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        _files.Listing = read.Enqueue;
         var library = Open();
 
         await library.ReloadAsync();
         await Until(library, it => State(it, "here") == FolderState.Ready);
         Assert.Equal(FolderState.Waiting, State(library, "away")); // it still has all its time
         Assert.Equal(["b.mkv"], Names(Page(library, "here")));
+        // Its thread may be slower to start than all of the other folder was.
+        await Task.Run(() => Assert.True(SpinWait.SpinUntil(() => _files.AskedSilent > 0, Forever)));
 
         // Asked again meanwhile, it is not given a second thread to hold.
         await library.ReloadAsync();
@@ -148,6 +152,7 @@ public sealed class FolderLibraryTests : IDisposable
         _files.Wake();
         await Until(library, IsRead);
         Assert.Equal(["a.mkv"], Names(Page(library, "away")));
+        Assert.Single(read, _files["away"]); // nor by one that came after the wait
     }
 
     [Fact]
