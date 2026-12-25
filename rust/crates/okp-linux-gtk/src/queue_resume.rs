@@ -719,10 +719,13 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     if same {
         // Nothing of it was played or changed. It may be on its way to the engine.
         let forgotten = before.queue.is_kept_from_next_start();
-        if let Some(queue) = waiting_playlist(state).filter(|_| !forgotten) {
+        if let Some(queue) = waiting_playlist(state) {
             // An open that was read in the session and came to nothing has left its mark.
             queue.take_open_across_private();
             queue.new_queue_opened(false);
+            if forgotten {
+                queue.keep_from_next_start();
+            }
         }
         // The row as it is on screen: a Jellyfin title has another address in the copy.
         let shown = waiting_playlist(state).and_then(|queue| queue.list().current().cloned());
@@ -832,6 +835,9 @@ fn copy_of(
     }
     if queue.is_kept_from_next_start() {
         copy.keep_from_next_start();
+    }
+    if queue.is_private() {
+        copy.keep_private();
     }
     copy
 }
@@ -986,10 +992,10 @@ fn history_source(row: &PlaylistItem) -> PlaylistItem {
     }
 }
 
-/// The video under a song, or the one that is about to come back from there, when History is not
-/// told of it. Its return is no new open of the viewer's.
-pub(crate) fn kept_out_video(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
-    let row = queue.list().current().filter(|row| is_video(row))?;
+/// What is under a song, or about to come back from there, when History is not told of it. Its
+/// return is no new open of the viewer's.
+pub(crate) fn kept_out_row(state: &PlayerState, queue: &SessionPlaylist) -> Option<PlaylistItem> {
+    let row = queue.list().current()?;
     Some(history_source(row)).filter(|source| state.history.is_source_suppressed(source))
 }
 

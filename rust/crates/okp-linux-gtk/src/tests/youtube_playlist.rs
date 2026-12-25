@@ -321,3 +321,34 @@ fn up_next_edit_above_the_playing_track_keeps_the_mpris_position() {
     assert_eq!(mpris_track_transition_seek(&edited, &mut changed), Some(0));
     assert_eq!(changed.position_us, 0);
 }
+
+#[test]
+fn a_playlist_page_opened_in_a_private_session_names_no_video_that_starts_after_it() {
+    let root = tempfile::tempdir().unwrap();
+    let state = player(root.path());
+    set_private_session(&mut state.borrow_mut(), true);
+    assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+    set_private_session(&mut state.borrow_mut(), false);
+    let is_private = |id: &str| {
+        let state = state.borrow();
+        let video = format!("https://www.youtube.com/watch?v={id}");
+        assert_eq!(state.current_url.as_deref(), Some(video.as_str()));
+        state
+            .history
+            .is_source_suppressed(&PlaylistItem::Url(video))
+            && state.remote.is_unnamed(state.source_generation)
+            && state.playlist.is_kept_from_next_start()
+    };
+    // Only this poll takes the answer, and the session is over.
+    settle(&state);
+    assert!(is_private("fixture0001"));
+    assert!(navigate_playlist(&state, 1));
+    settle(&state);
+    assert!(is_private("fixture0002"));
+
+    let video = "https://www.youtube.com/watch?v=fixture0001";
+    assert_eq!(route_open_url_text(&state, video.to_owned()), None);
+    settle(&state);
+    assert!(!is_private("fixture0001"));
+    assert!(!state.borrow().playlist.is_kept_from_next_start());
+}

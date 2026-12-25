@@ -419,6 +419,9 @@ struct PlayerState {
     /// automatic advances do not count. A link that arrived before the latest such open never
     /// replaces what plays (#849): the user's later choice wins.
     window_open_serial: u64,
+    /// `window_open_serial` when the private session was last switched. A link that arrived
+    /// before that is dropped, also one that only adds to Up Next.
+    links_void_before: u64,
     /// Counts the opens that replace what plays, wherever they came from. The engine poll
     /// brings the player forward over the browse pages when it changes.
     player_open_serial: u64,

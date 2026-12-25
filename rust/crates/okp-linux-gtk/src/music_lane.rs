@@ -235,9 +235,13 @@ pub(crate) fn return_parked_film(
             })
             .collect();
         let kept_out = parked.queue.is_kept_from_next_start();
+        let private = parked.queue.is_private();
         parked.queue = SessionPlaylist::from(list);
         if kept_out {
             parked.queue.keep_from_next_start();
+        }
+        if private {
+            parked.queue.keep_private();
         }
         for (url, title) in titles {
             parked.queue.set_url_title(url, title);
@@ -250,6 +254,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if state.borrow().lanes.parked().is_none() {
         return false;
     }
+    let unnamed = state.borrow().remote.parks_unnamed();
     let outgoing = park_loaded(state);
     let Some(incoming) = state.borrow_mut().lanes.swap(outgoing) else {
         return false;
@@ -257,19 +262,25 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let (lane, position, paused) = (incoming.lane, incoming.position, incoming.paused);
     let (arrived, private) = (incoming.arrived, incoming.private);
     let title = incoming.title;
-    let kept_out = crate::queue_resume::kept_out_video(&state.borrow(), &incoming.queue);
+    let kept_out = crate::queue_resume::kept_out_row(&state.borrow(), &incoming.queue);
     state.borrow_mut().playlist = incoming.queue;
     let opened = open_current(state, position, private);
-    if let Some(video) = kept_out {
-        state.borrow_mut().history.suppress_source(&video);
+    if let Some(row) = kept_out {
+        state.borrow_mut().history.suppress_source(&row);
     }
     if opened {
+        if unnamed {
+            let mut state = state.borrow_mut();
+            let source = state.source_generation;
+            state.remote.keep_unnamed(source);
+        }
         set_paused(state, paused);
         log_lane(state, "swap");
         return true;
     }
     // Nothing changed hands: what was loaded is loaded, and the other lane is parked again.
     let mut state = state.borrow_mut();
+    state.remote.parked_again(unnamed);
     let refused = ParkedLane {
         lane,
         queue: std::mem::take(&mut state.playlist),
@@ -506,6 +517,7 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     let paused = set_aside || playback.is_some_and(|playback| playback.paused);
     let title = display_title(&crate::nfo_title::current_media_title(state));
     let lane = state.lanes.active();
+    state.remote.source_parked(state.source_generation);
     let queue = std::mem::take(&mut state.playlist);
     Some(ParkedLane {
         lane,
