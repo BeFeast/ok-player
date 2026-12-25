@@ -4496,17 +4496,7 @@ fn player_shift_resize_owns_pointer_geometry_without_configure_feedback() {
 }
 
 #[test]
-fn subtitle_delay_projection_drives_quick_popover_and_settings_refresh() {
-    // Both visible surfaces retain the exact projected delay instead of
-    // immediately replacing it with the asynchronous mpv observer snapshot.
-    let quick_popover = include_str!("track_popovers.rs");
-    assert!(quick_popover.contains("button_delay.set(applied_delay)"));
-    assert!(quick_popover.contains("format_label(applied_delay)"));
-
-    let settings = include_str!("settings_pages.rs");
-    assert!(settings.contains("projected_delay.set(applied_delay)"));
-    assert!(settings.contains("format_label(projected_delay.get())"));
-
+fn steps_of_the_subtitle_delay_add_up_exactly() {
     let target = subtitle_delay_target(-0.25, SubtitleAdjustment::Delay(0.05))
         .expect("delay adjustment should produce an exact target");
     assert_eq!(target, -0.2);

@@ -29,22 +29,34 @@ pub(crate) fn settings_subtitles_page(
             ("Reset", SubtitleAdjustment::SetDelay(0.0)),
         ],
     );
-    let projected_delay = Rc::new(Cell::new(snapshot.delay_seconds));
+    let (shown, buttons) = (
+        delay_label.clone(),
+        delay_buttons
+            .iter()
+            .map(|(button, _)| button.clone())
+            .collect::<Vec<_>>(),
+    );
+    crate::file_choices::follow_delay(
+        &delay_row,
+        &state,
+        crate::file_choices::subtitle_delay,
+        move |delay, has_media| {
+            shown.set_text(&subtitle_delay::format_label(delay));
+            for button in &buttons {
+                button.set_sensitive(has_media);
+            }
+        },
+    );
 
     for (button, adjustment) in delay_buttons {
-        button.set_sensitive(snapshot.has_media);
         let button_state = Rc::clone(&state);
         let button_toast = Rc::clone(&status_toast);
         let button_delay = delay_label.clone();
-        let projected_delay = Rc::clone(&projected_delay);
         button.connect_clicked(move |_| {
-            if let Some(applied_delay) =
-                apply_subtitle_adjustment(&button_state, adjustment, projected_delay.get())
-            {
-                projected_delay.set(applied_delay);
+            if let Some(delay) = apply_subtitle_adjustment(&button_state, adjustment) {
+                button_delay.set_text(&subtitle_delay::format_label(delay));
+                button_toast.show("Subtitle settings updated");
             }
-            button_delay.set_text(&subtitle_delay::format_label(projected_delay.get()));
-            button_toast.show("Subtitle settings updated");
         });
     }
     summary.append(&delay_row);
@@ -340,7 +352,11 @@ pub(crate) fn settings_audio_page(
         &selected_track_summary(&state, TrackKind::Audio),
     ));
     summary.append(&settings_volume_row(Rc::clone(&state)));
-    let audio_delay = audio_delay_adjustment_row(read_audio_delay(&state), &state, &status_toast);
+    let audio_delay = audio_delay_adjustment_row(
+        crate::file_choices::audio_delay(&state.borrow()),
+        &state,
+        &status_toast,
+    );
     audio_delay.add_css_class("okp-settings-audio-delay-row");
     summary.append(&audio_delay);
     summary.append(&settings_audio_normalization_row(

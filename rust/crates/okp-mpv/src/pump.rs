@@ -31,6 +31,7 @@ use crate::player::{
     VideoDimensions, WaylandPresentationFeedback, audio_device_selected,
     audio_devices_from_entries, end_file_reason, media_info_with_source, played_end_reason,
 };
+use crate::start_choices::StartSlot;
 
 /// Properties the pump observes so mpv wakes it (and refreshes the snapshot)
 /// whenever any of them changes. Most use `MPV_FORMAT_NONE` and are re-read on
@@ -188,6 +189,7 @@ struct PumpShared {
     decoder_warning_reported: AtomicBool,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
+    starts: Arc<StartSlot>,
     /// The highest playlist entry id known or reserved for this engine. libmpv
     /// allocates entry ids in increasing order, so the next queued load gets at
     /// least `entry_floor + 1` (#769, #1162).
@@ -213,12 +215,14 @@ impl EventPump {
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        starts: Arc<StartSlot>,
     ) -> Self {
         Self::start_with_audio_devices(
             handle,
             true,
             auto_load_external_subtitles,
             software_rotation,
+            starts,
         )
     }
 
@@ -226,12 +230,14 @@ impl EventPump {
         handle: NonNull<ffi::mpv_handle>,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        starts: Arc<StartSlot>,
     ) -> Self {
         Self::start_with_audio_devices(
             handle,
             false,
             auto_load_external_subtitles,
             software_rotation,
+            starts,
         )
     }
 
@@ -240,6 +246,7 @@ impl EventPump {
         observe_audio_devices: bool,
         auto_load_external_subtitles: Arc<AtomicBool>,
         software_rotation: Arc<SoftwareRotation>,
+        starts: Arc<StartSlot>,
     ) -> Self {
         let shared = Arc::new(PumpShared {
             presentation_log: std::env::var_os("OKP_PRESENT_LOG").is_some(),
@@ -259,6 +266,7 @@ impl EventPump {
             decoder_warning_reported: AtomicBool::new(false),
             auto_load_external_subtitles,
             software_rotation,
+            starts,
             entry_floor: AtomicI64::new(0),
             ab_loop_writes: AtomicU64::new(0),
             onset: Mutex::new(OnsetTrace::default()),
@@ -634,6 +642,9 @@ fn drain_events(
 
         match event.event_id {
             ffi::MPV_EVENT_NONE => break,
+            ffi::MPV_EVENT_HOOK if event.reply_userdata == crate::start_choices::HOOK => {
+                crate::start_choices::handle_hook(&shared.reader, event, &shared.starts);
+            }
             ffi::MPV_EVENT_HOOK => crate::sidecar_subtitles::handle_hook(
                 &shared.reader,
                 event,

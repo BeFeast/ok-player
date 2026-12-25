@@ -146,7 +146,7 @@ pub enum Opens {
     Again,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct HandPickedTracks {
     /// A file of this queue has loaded.
     begun: bool,

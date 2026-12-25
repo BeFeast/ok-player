@@ -1437,6 +1437,8 @@ pub struct Mpv {
     native_subtitle_autoload: String,
     auto_load_external_subtitles: Arc<AtomicBool>,
     software_rotation: Arc<SoftwareRotation>,
+    /// Set when the shell gives each file its choices; see [`Mpv::give_files_their_choices`].
+    starts: Option<Arc<crate::start_choices::StartSlot>>,
     #[cfg(debug_assertions)]
     blocking_read_guard: crate::guard::BlockingReadGuard,
 }
@@ -1611,6 +1613,7 @@ impl Mpv {
             native_subtitle_autoload: "exact".to_owned(),
             auto_load_external_subtitles: Arc::new(AtomicBool::new(true)),
             software_rotation: Arc::default(),
+            starts: None,
             #[cfg(debug_assertions)]
             blocking_read_guard: Default::default(),
         };
@@ -1742,12 +1745,14 @@ impl Mpv {
                     self.handle,
                     Arc::clone(&self.auto_load_external_subtitles),
                     Arc::clone(&self.software_rotation),
+                    self.starts.clone().unwrap_or_default(),
                 )
             } else {
                 EventPump::start_without_audio_devices(
                     self.handle,
                     Arc::clone(&self.auto_load_external_subtitles),
                     Arc::clone(&self.software_rotation),
+                    self.starts.clone().unwrap_or_default(),
                 )
             });
         }
@@ -1766,11 +1771,43 @@ impl Mpv {
                 self.handle,
                 Arc::clone(&self.auto_load_external_subtitles),
                 Arc::clone(&self.software_rotation),
+                self.starts.clone().unwrap_or_default(),
             ));
         }
     }
 
+    /// Each file waits for the choices of [`Mpv::files_start_with`] before mpv selects its
+    /// tracks. Call it before the event pump starts, which hands them over.
+    pub fn give_files_their_choices(&mut self) {
+        debug_assert!(self.pump.is_none(), "the pump has started");
+        self.starts.get_or_insert_default();
+    }
+
+    /// The choices for the file that is loading and those after it, until others come.
+    pub fn files_start_with(&self, choices: Arc<crate::StartChoices>) {
+        if let Some(starts) = &self.starts {
+            starts.known(Some(choices));
+        }
+    }
+
+    /// Say this before a load whose choices are known only after it.
+    pub fn next_choices_follow(&self) {
+        if let Some(starts) = &self.starts {
+            starts.wait_for_them();
+        }
+    }
+
+    /// They do not come: the load was refused.
+    pub fn no_choices_follow(&self) {
+        if let Some(starts) = &self.starts {
+            starts.known(None);
+        }
+    }
+
     fn enable_sidecar_discovery(&mut self) {
+        if self.starts.is_some() {
+            crate::start_choices::register(self.handle);
+        }
         let registered = crate::sidecar_subtitles::register(
             self.handle,
             self.discover_subtitles,

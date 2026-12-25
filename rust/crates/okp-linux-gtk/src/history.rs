@@ -146,12 +146,19 @@ impl HistoryStore {
         self.0.refresh(report)
     }
 
-    /// The tracks History has for the open media; see [`ShellHistory::own_tracks`].
-    pub fn own_tracks(
-        &self,
-        tracks: &[okp_core::player::TrackInfo],
-    ) -> Option<okp_core::hand_picked_tracks::PickedTracks> {
-        self.0.own_tracks(tracks)
+    /// The choices History has for the open media; see [`ShellHistory::own_choices`].
+    pub fn own_choices(&self) -> Option<PlaybackPreferences> {
+        self.0.own_choices()
+    }
+
+    /// What the open media is given once it has loaded; see [`ShellHistory::remembered`].
+    pub fn remembered(&self) -> Option<PlaybackPreferences> {
+        self.0.remembered()
+    }
+
+    /// The viewer added a file of subtitles; see [`ShellHistory::subtitle_added`].
+    pub fn subtitle_added(&mut self) {
+        self.0.subtitle_added();
     }
 
     /// Record a choice the user made; see [`ShellHistory::choose`].

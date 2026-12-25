@@ -420,9 +420,9 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         asked
     };
     let before = state.borrow().source_generation;
-    let (of_queue, give_back) = choices.split(!row_is_new);
-    state.borrow_mut().choices = of_queue;
+    state.borrow_mut().choices = choices.coming_back(!row_is_new);
     let opened = open_current(state, position, private);
+    state.borrow_mut().choices.came_back();
     state.borrow_mut().opening_from_private = asked;
     if let Some((row, marks)) = kept_out {
         state.borrow_mut().history.restore_marks(&row, marks);
@@ -430,9 +430,6 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if opened {
         {
             let mut state = state.borrow_mut();
-            if !row_is_new {
-                give_back(&mut state);
-            }
             if state.private_session {
                 state.playlist.keep_private(); // the session shows it from now on
             }
@@ -459,7 +456,6 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let mut state = state.borrow_mut();
     state.parked_opened_as = opened_as;
     state.parked_row_is_new = row_is_new;
-    give_back(&mut state);
     let state = &mut *state;
     std::mem::swap(&mut state.choices, &mut state.parked_choices);
     state.remote.parked_again(unnamed);

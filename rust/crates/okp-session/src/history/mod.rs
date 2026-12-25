@@ -558,18 +558,30 @@ impl SessionHistory {
     /// The tracks that History has for the open media, which has loaded with `tracks`, when it had
     /// an entry for it before that opened. They can be none.
     pub(crate) fn own_tracks(&self, tracks: &[TrackInfo]) -> Option<PickedTracks> {
+        Some(tracks_of(&self.own_choices()?, tracks))
+    }
+
+    /// The choices that History has for the open media, when it had an entry for it before that
+    /// opened. They can be empty.
+    pub(crate) fn own_choices(&self) -> Option<Preferences> {
         let current = self.current.as_ref().filter(|current| current.known)?;
         let choices = self.store.playback_preferences_for_source(&current.source);
-        let own = FileChoices::for_loaded_file(&choices.unwrap_or_default(), |kind, id| {
-            tracks
-                .iter()
-                .any(|track| track.kind == kind && track.id == id)
-        });
-        Some(PickedTracks {
-            audio: own.audio,
-            subtitle: own.subtitle,
-            secondary_subtitle: own.secondary_subtitle,
-        })
+        Some(choices.unwrap_or_default())
+    }
+
+    /// The viewer added a file of subtitles to the open media, which is not remembered by its
+    /// path. That subtitles were off is over all the same.
+    pub(crate) fn subtitle_added(&mut self, now: Instant) {
+        let current = self.current.as_ref();
+        let choices =
+            current.and_then(|current| self.store.playback_preferences_for_source(&current.source));
+        if choices.is_some_and(|choices| choices.subtitle_enabled == Some(false)) {
+            let on = Preferences {
+                subtitle_enabled: Some(true), // whichever the file starts with
+                ..Preferences::default()
+            };
+            self.record_choice(on, now);
+        }
     }
 
     /// How the media the history follows was opened. The first video of a playlist page opens
@@ -680,6 +692,12 @@ impl SessionHistory {
                 subtitle_track_id: *id,
                 ..Preferences::default()
             },
+            Command::AddSubtitle { .. } => {
+                if forwarded {
+                    self.subtitle_added(now);
+                }
+                return;
+            }
             Command::SetSubtitleDelay { seconds } => Preferences {
                 subtitle_delay: Some(*seconds),
                 ..Preferences::default()
@@ -704,8 +722,6 @@ impl SessionHistory {
             | Command::Playlist { .. }
             | Command::NudgeVolume { .. }
             | Command::ToggleMute {}
-            // An added subtitle file is not remembered by path yet.
-            | Command::AddSubtitle { .. }
             | Command::NudgeSubtitleScale { .. }
             | Command::SetAppearanceTheme { .. }
             | Command::SetPlaybackSettings { .. }
@@ -2007,6 +2023,20 @@ impl FileChoices {
             speed: choices.speed.filter(|value| value.is_finite()),
             video_geometry: choices.video_geometry,
         }
+    }
+}
+
+/// The tracks that `choices` name for a file with `tracks`.
+#[must_use]
+pub fn tracks_of(choices: &Preferences, tracks: &[TrackInfo]) -> PickedTracks {
+    let own = FileChoices::for_loaded_file(choices, |kind, id| {
+        let mut tracks = tracks.iter();
+        tracks.any(|track| track.kind == kind && track.id == id)
+    });
+    PickedTracks {
+        audio: own.audio,
+        subtitle: own.subtitle,
+        secondary_subtitle: own.secondary_subtitle,
     }
 }
 

@@ -1303,7 +1303,13 @@ pub(crate) fn compact_subtitle_delay_row(
     value.set_width_chars(6);
     value.set_xalign(1.0);
     row.append(&value);
-    let projected_delay = Rc::new(Cell::new(delay_seconds));
+    let shown = value.clone();
+    crate::file_choices::follow_delay(
+        &row,
+        state,
+        crate::file_choices::subtitle_delay,
+        move |delay, _| shown.set_text(&subtitle_delay::format_label(delay)),
+    );
 
     for (icon, tooltip, adjustment) in [
         (
@@ -1328,12 +1334,8 @@ pub(crate) fn compact_subtitle_delay_row(
         button.set_child(Some(&quick_control_icon(icon)));
         let button_state = Rc::clone(state);
         let button_value = value.clone();
-        let button_delay = Rc::clone(&projected_delay);
         button.connect_clicked(move |_| {
-            if let Some(applied_delay) =
-                apply_subtitle_adjustment(&button_state, adjustment, button_delay.get())
-            {
-                button_delay.set(applied_delay);
+            if let Some(applied_delay) = apply_subtitle_adjustment(&button_state, adjustment) {
                 button_value.set_text(&subtitle_delay::format_label(applied_delay));
             }
         });
@@ -1582,27 +1584,14 @@ pub(crate) fn read_subtitle_adjustments(state: &Rc<RefCell<PlayerState>>) -> (f6
     values.unwrap_or((0.0, 1.0))
 }
 
+/// Every step goes on from the delay of the file that is open now, not from the one a row shows.
 pub(crate) fn apply_subtitle_adjustment(
     state: &Rc<RefCell<PlayerState>>,
     adjustment: SubtitleAdjustment,
-    projected_delay: f64,
 ) -> Option<f64> {
-    let applied_delay = subtitle_delay_target(projected_delay, adjustment);
-
-    if with_mpv(state, |mpv| match adjustment {
-        SubtitleAdjustment::Delay(_) | SubtitleAdjustment::SetDelay(_) => {
-            mpv.set_subtitle_delay(applied_delay.unwrap_or_default())
-        }
-    }) {
-        if let Some(delay) = applied_delay {
-            save_current_preferences_with_subtitle_delay(state, delay);
-        } else {
-            save_current_preferences(state);
-        }
-        applied_delay
-    } else {
-        None
-    }
+    let now = crate::file_choices::subtitle_delay(&state.borrow());
+    let delay = subtitle_delay_target(now, adjustment)?;
+    crate::file_choices::set_subtitle_delay(state, delay).then_some(delay)
 }
 
 pub(crate) fn subtitle_delay_target(
@@ -1625,15 +1614,6 @@ pub(crate) fn format_scale(scale: f64) -> String {
     format!("{:.0}%", scale * 100.0)
 }
 
-pub(crate) fn read_audio_delay(state: &Rc<RefCell<PlayerState>>) -> f64 {
-    state
-        .borrow()
-        .mpv
-        .as_ref()
-        .map(Mpv::observed_audio_delay)
-        .unwrap_or(0.0)
-}
-
 /// The OSD line echoed on an audio-delay change. Reuses the subtitle-delay
 /// readout format (`Audio delay: +250 ms`) so both sync nudges read the same,
 /// with an "Audio delay:" prefix that makes the surface unmistakable.
@@ -1653,11 +1633,7 @@ pub(crate) fn apply_audio_delay(
     target_seconds: f64,
 ) -> Option<f64> {
     let target = okp_session::audio_settings::normalized_delay(target_seconds)?;
-    if with_mpv(state, |mpv| mpv.set_audio_delay(target)) {
-        // Persist the value we just applied. `observed_audio_delay()` reads the
-        // async pump snapshot, which may still hold the previous delay, so a
-        // reset to `0` could otherwise re-save the old delay.
-        save_current_preferences_with_audio_delay(state, target);
+    if crate::file_choices::set_audio_delay(state, target) {
         status_toast.show(&audio_delay_toast(target));
         Some(target)
     } else {
@@ -1703,10 +1679,17 @@ pub(crate) fn audio_delay_adjustment_row(
 
     row.append(&top);
 
-    // The entry is the row's source of truth for the current delay: each nudge
-    // reads it, applies the sum, and writes the clamped result straight back.
-    // This keeps rapid taps accumulating correctly and the readout live without
-    // waiting on the pump snapshot to catch up after the set.
+    // Another file has another delay. What the viewer types stays until then.
+    let shown = entry.clone();
+    crate::file_choices::follow_delay(
+        &row,
+        state,
+        crate::file_choices::audio_delay,
+        move |delay, _| shown.set_text(&subtitle_delay::format_entry(delay)),
+    );
+
+    // Each nudge goes on from the delay of the open file, which counts rapid taps
+    // without waiting for the pump snapshot to catch up after the set.
     let quick = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     quick.set_halign(gtk::Align::End);
     for (text, delta) in [("-50", -0.05), ("+50", 0.05)] {
@@ -1718,10 +1701,11 @@ pub(crate) fn audio_delay_adjustment_row(
         button.connect_clicked(move |_| {
             // Reject unparsable text rather than treating it as zero, so a nudge
             // never silently replaces invalid input with a real delay.
-            let Some(current) = entry_delay_seconds(&button_entry) else {
+            if entry_delay_seconds(&button_entry).is_none() {
                 mark_delay_entry_error(&button_entry);
                 return;
-            };
+            }
+            let current = crate::file_choices::audio_delay(&button_state.borrow());
             if let Some(applied) = apply_audio_delay(&button_state, &button_toast, current + delta)
             {
                 button_entry.set_text(&subtitle_delay::format_entry(applied));

@@ -4,6 +4,7 @@ mod guard;
 mod player;
 mod pump;
 mod sidecar_subtitles;
+mod start_choices;
 
 pub use player::{
     AbLoopState, AlbumPlayer, AlbumState, AudioDevice, AudioMetadata, AudioOutput, Chapter,
@@ -18,3 +19,4 @@ pub use player::{
     MARKER_THUMB_HEIGHT, MARKER_THUMB_WIDTH, POSTER_HEIGHT, POSTER_WIDTH, decode_frame_at,
     decode_history_poster, history_poster_key,
 };
+pub use start_choices::StartChoices;

@@ -339,6 +339,12 @@ fn an_added_file_of_subtitles_ends_the_wish_for_none() {
     season.has((own.0, Some(3), None), "the added ones");
     season.next(&two);
     assert_eq!(season.selected(), own, "episode 2 has subtitles of its own");
+    season.queue(&[&one]);
+    assert_eq!(
+        season.selected(),
+        own,
+        "nor is episode 1 without them again"
+    );
 }
 
 /// The episode that plays goes to the Trash. Up Next stays, and so does what was picked in it.

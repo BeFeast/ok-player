@@ -376,6 +376,9 @@ pub(crate) fn toggle_stage_two_line_loop(
     state: &Rc<RefCell<PlayerState>>,
     bounds: Option<(f64, f64)>,
 ) -> bool {
+    if !crate::file_choices::engine_has_it(&state.borrow()) {
+        return false;
+    }
     let currently_active = state.borrow().ab_loop.is_active();
     if currently_active {
         let cleared = with_mpv(state, |mpv| mpv.clear_ab_loop());

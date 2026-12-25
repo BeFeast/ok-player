@@ -1895,7 +1895,7 @@ fn create_regular_mpv_with<T, E: std::fmt::Display>(
     attempt(hwdec_policy::HWDEC_OFF, &[]).map(|mpv| (mpv, source))
 }
 
-pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) -> Mpv {
+pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mut mpv: Mpv) -> Mpv {
     let (subtitle_scale, subtitle_position, subtitle_style) = {
         let state = state.borrow();
         (
@@ -1909,6 +1909,7 @@ pub(crate) fn finish_configured_mpv(state: &Rc<RefCell<PlayerState>>, mpv: Mpv) 
         .resolved_playback
         .configure(&mpv, &thumbnails::cache_base());
     mpv.mark_ui_thread();
+    mpv.give_files_their_choices();
     let per_file = okp_core::hand_picked_tracks::PER_FILE_OPTIONS;
     if let Err(error) = mpv.reset_with_each_file(per_file) {
         eprintln!("Tracks and delays will carry into the next file: {error}");

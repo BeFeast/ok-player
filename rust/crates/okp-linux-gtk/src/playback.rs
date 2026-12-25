@@ -167,9 +167,7 @@ pub(crate) fn save_settings_now(state: &mut PlayerState) -> bool {
 
 pub(crate) fn adjust_subtitle_delay(state: &Rc<RefCell<PlayerState>>, delta_seconds: f64) {
     let target = crate::file_choices::subtitle_delay(&state.borrow()) + delta_seconds;
-    if with_mpv(state, |mpv| mpv.set_subtitle_delay(target)) {
-        save_current_preferences_with_subtitle_delay(state, target);
-    }
+    crate::file_choices::set_subtitle_delay(state, target);
 }
 
 pub(crate) fn adjust_subtitle_scale(state: &Rc<RefCell<PlayerState>>, delta: f64) {
@@ -784,7 +782,7 @@ pub(crate) fn toggle_ab_loop(state: &Rc<RefCell<PlayerState>>, status_toast: &St
     let Some(mpv) = state
         .mpv
         .as_ref()
-        .filter(|_| has_loaded_media_state(&state))
+        .filter(|_| crate::file_choices::engine_has_it(&state))
     else {
         status_toast.show("Open media first");
         return;
@@ -1048,6 +1046,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
         posters.set_private(enabled);
     }
     crate::playlist_ops::keep_pictures_with_history(state);
+    crate::file_choices::tell_engine(state); // History forgets for it what it remembered
 }
 
 /// Switch the private session. Returns whether it is on now.

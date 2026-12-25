@@ -1,7 +1,7 @@
 //! Tracks, delays and the A-B loop belong to one file (#1662), over the real libmpv.
 
 use super::*;
-use crate::file_choices::{looped, pick_track};
+use crate::file_choices::{looped, pick_track, set_audio_delay, subtitle_delay};
 use crate::music_lane::{LaneReturn, start_lane, swap_lanes};
 use okp_core::hand_picked_tracks::TrackSlot;
 use okp_core::media_lanes::MediaLane;
@@ -30,7 +30,8 @@ struct Player {
     root: tempfile::TempDir,
 }
 
-fn silence(path: &Path, seconds: u32) {
+/// Sound of one constant `level`, which says in the output what it came from.
+fn sound(path: &Path, seconds: u32, level: i16) {
     let bytes = 16_000 * seconds;
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + bytes).to_le_bytes());
@@ -39,16 +40,20 @@ fn silence(path: &Path, seconds: u32) {
     wav.extend(16_000u32.to_le_bytes());
     wav.extend(b"\x02\0\x10\0data");
     wav.extend(bytes.to_le_bytes());
-    wav.resize(44 + bytes as usize, 0);
+    wav.extend(level.to_le_bytes().repeat(8_000 * seconds as usize));
     fs::write(path, wav).unwrap();
 }
 
 impl Player {
-    /// Three episodes, each with two audio tracks and two files of subtitles, and a song.
     fn new() -> Self {
+        Self::with_output(&[("ao", "null")])
+    }
+
+    /// Three episodes, each with two audio tracks and two files of subtitles, and a song.
+    fn with_output(output: &[(&str, &str)]) -> Self {
         let root = tempfile::tempdir().unwrap();
         let song = root.path().join("song.wav");
-        silence(&song, 60);
+        sound(&song, 60, 0);
         let films = (1..=3).map(|number| {
             let folder = root.path().join(format!("episode-{number}"));
             fs::create_dir(&folder).unwrap();
@@ -68,8 +73,11 @@ impl Player {
             history: history::HistoryStore::open_test(root.path().join("history.json")),
             ..PlayerState::default()
         }));
-        let silent = [("ao".to_owned(), "null".to_owned())];
-        let mpv = Mpv::new_headless_with_options(&silent).expect("libmpv is required");
+        let output: Vec<_> = output
+            .iter()
+            .map(|(option, value)| ((*option).to_owned(), (*value).to_owned()))
+            .collect();
+        let mpv = Mpv::new_headless_with_options(&output).expect("libmpv is required");
         let mut mpv = crate::mpv_bridge::finish_configured_mpv(&state, mpv);
         mpv.start_event_pump();
         state.borrow_mut().mpv = Some(mpv);
@@ -222,8 +230,7 @@ impl Player {
         assert!(pick_track(&self.state, slot, Some(second)));
         adjust_subtitle_delay(&self.state, 0.25);
         adjust_subtitle_delay(&self.state, 0.25); // before the engine has reported the first
-        self.mpv(|mpv| mpv.set_audio_delay(0.25)).unwrap();
-        save_current_preferences_with_audio_delay(&self.state, 0.25);
+        assert!(set_audio_delay(&self.state, 0.25));
         self.mpv(|mpv| mpv.restore_ab_loop(LOOP)).unwrap();
         looped(&mut self.state.borrow_mut(), LOOP);
         let all = Shown {
@@ -421,4 +428,342 @@ fn a_file_of_subtitles_that_is_added_ends_the_wish_for_none() {
     player.has(Shown { first, ..own }, "the added ones");
     player.next(1);
     assert_eq!(player.shown(), own);
+    // Nor does episode 1 open without subtitles again.
+    player.queue(&[0]);
+    assert_eq!(player.shown(), own);
+}
+
+impl Player {
+    fn path(&self, film: usize) -> PathBuf {
+        let PlaylistItem::Local(path) = &self.films[film] else {
+            unreachable!()
+        };
+        path.clone()
+    }
+
+    /// The film in front has failed, and the engine is empty.
+    fn fails(&self, film: usize) {
+        self.mpv(Mpv::stop_sync).unwrap();
+        set_local_load_failure(&self.state, self.path(film), "it is away".to_owned());
+        self.engine_has_answered();
+    }
+
+    fn no_subtitles_and_late(&self) {
+        adjust_subtitle_delay(&self.state, 0.5);
+        set_audio_delay(&self.state, 0.25);
+        pick_track(&self.state, TrackSlot::Subtitle, None);
+        pick_track(&self.state, TrackSlot::Audio, Some(2));
+    }
+}
+
+#[test]
+fn what_is_chosen_while_the_engine_is_empty_does_not_begin_every_file_after_it() {
+    let player = Player::new();
+    player.no_subtitles_and_late(); // nothing is open at all
+    let own = player.own();
+    player.queue(&[0]);
+    player.fails(0);
+    player.no_subtitles_and_late();
+    for film in [1, 2] {
+        player.queue(&[film]);
+        assert_eq!(player.shown(), own, "{film}");
+        assert_eq!(player.in_history(film), (None, None, None, None));
+    }
+
+    // It is for the film whose card is there, once that opens.
+    player.queue(&[0]);
+    let known = player.shown();
+    player.fails(0);
+    adjust_subtitle_delay(&player.state, 0.5);
+    retry_failed_media(&player.state);
+    player.has_loaded(&player.films[0]);
+    let later = Shown {
+        subtitle_delay: known.subtitle_delay + 0.5,
+        ..known
+    };
+    player.has(later, "after Retry");
+
+    // The film was the last one, and the engine has let go of it.
+    player.queue(&[1]);
+    player.mpv(Mpv::stop_sync).unwrap();
+    player.engine_has_answered();
+    player.no_subtitles_and_late();
+    player.queue(&[2]);
+    assert_eq!(player.shown(), own);
+
+    // Home has no film.
+    player.mpv(Mpv::stop_sync).unwrap();
+    clear_loaded_media_state(&player.state);
+    player.engine_has_answered();
+    assert_eq!(subtitle_delay(&player.state.borrow()), 0.0);
+    player.no_subtitles_and_late();
+    player.queue(&[2]);
+    assert_eq!(player.shown(), own);
+}
+
+#[test]
+fn tracks_that_a_private_queue_handed_on_end_with_it() {
+    let player = Player::new();
+    let own = player.own();
+    player.private(true);
+    player.queue(&[0, 1]);
+    assert!(pick_track(&player.state, TrackSlot::Audio, Some(2)));
+    player.next(1);
+    let handed = Shown {
+        audio: Some(2),
+        ..own
+    };
+    player.has(handed, "episode 2 in the session");
+    player.fails(1);
+    player.private(false);
+    player.queue(&[1]);
+    assert_eq!(player.shown(), own);
+    assert_eq!(player.in_history(1), (None, None, None, None));
+}
+
+#[test]
+fn a_card_that_comes_to_the_front_has_nothing_of_the_film_before_it() {
+    let player = Player::new();
+    player.queue(&[0]);
+    adjust_subtitle_delay(&player.state, 0.5);
+    assert_eq!(subtitle_delay(&player.state.borrow()), 0.5);
+    let page = PlaylistItem::Url("https://www.youtube.com/watch?v=vidWaits001".to_owned());
+    crate::queue_resume::wait_for_play(&player.state, page, 0.0);
+    assert_eq!(subtitle_delay(&player.state.borrow()), 0.0);
+}
+
+/// What the engine plays goes into a file. The two tracks of an episode are told apart there: one
+/// is loud and the other louder.
+struct Heard {
+    player: Player,
+    folder: tempfile::TempDir,
+}
+
+const LOUD: i16 = 4_000;
+const LOUDER: i16 = 12_000;
+
+impl Heard {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let output = folder.path().join("sound.raw");
+        let player = Player::with_output(&[
+            ("ao", "pcm"),
+            ("ao-pcm-file", output.to_str().unwrap()),
+            ("ao-pcm-waveheader", "no"),
+        ]);
+        // The sound is written as fast as it is read. Each film waits until it is to be heard.
+        let mut state = player.state.borrow_mut();
+        state.settings.set_raw_mpv_config("pause=yes");
+        drop(state);
+        player.mpv(|mpv| mpv.set_paused(true)).unwrap();
+        Self { player, folder }
+    }
+
+    fn episode(&self, number: usize, levels: [i16; 2]) -> PlaylistItem {
+        let folder = self.player.root.path().join(format!("heard-{number}"));
+        fs::create_dir(&folder).unwrap();
+        let mut track = 0;
+        let tracks = levels.map(|level| {
+            track += 1;
+            let file = folder.join(format!("{track}.wav"));
+            sound(&file, 5, level);
+            let file = file.to_str().unwrap().to_owned();
+            format!("%{}%{file},0,5\n", file.len())
+        });
+        let film = folder.join("film.mkv");
+        let list = "# mpv EDL v0\n".to_owned() + &tracks.join("!new_stream\n");
+        fs::write(&film, list).unwrap();
+        PlaylistItem::Local(film)
+    }
+
+    fn samples(&self, level: i16) -> usize {
+        let bytes = fs::read(self.folder.path().join("sound.raw")).unwrap_or_default();
+        let (samples, _) = bytes.as_chunks::<2>();
+        let samples = samples.iter().map(|sample| i16::from_le_bytes(*sample));
+        samples
+            .filter(|sample| (sample - level).abs() < 100)
+            .count()
+    }
+
+    /// The film plays, and the shell hears nothing of it. Returns how much of each track came.
+    fn plays(&self) -> [usize; 2] {
+        self.player.mpv(|mpv| mpv.set_paused(false)).unwrap();
+        let heard = || [LOUD, LOUDER].map(|level| self.samples(level));
+        self.player.until("a second is heard", || {
+            heard().iter().sum::<usize>() > 8_000
+        });
+        heard()
+    }
+}
+
+/// The shell hears of a loaded file on its timer, and by then it plays.
+#[test]
+fn not_a_sound_of_the_next_episode_is_in_another_language() {
+    let alone = Heard::new();
+    let film = alone.episode(1, [LOUD, LOUDER]);
+    assert!(play_list(&alone.player.state, vec![film.clone()]));
+    alone.player.has_loaded(&film);
+    let own = alone.player.shown().audio.unwrap();
+    let by_itself = alone.plays();
+    assert!(by_itself.contains(&0), "one track: {by_itself:?}");
+
+    let series = Heard::new();
+    let episodes = vec![series.episode(1, [0, 0]), series.episode(2, [LOUD, LOUDER])];
+    let state = &series.player.state;
+    assert!(play_list(state, episodes.clone()));
+    series.player.has_loaded(&episodes[0]);
+    assert!(pick_track(state, TrackSlot::Audio, Some(3 - own)));
+    series.player.engine_has_answered();
+    assert!(advance_playlist_on_eof(state));
+    let heard = series.plays();
+    let other = by_itself.iter().position(|samples| *samples == 0).unwrap();
+    assert_eq!(heard[1 - other], 0, "of the track nobody wants: {heard:?}");
+}
+
+#[test]
+fn a_track_that_is_picked_while_its_episode_loads_wins_and_goes_on() {
+    let player = Player::new();
+    player.own();
+    player.queue(&[0, 1, 2]);
+    assert!(pick_track(&player.state, TrackSlot::Audio, Some(2)));
+    player.engine_has_answered();
+    assert!(advance_playlist_on_eof(&player.state));
+    assert!(pick_track(&player.state, TrackSlot::Audio, Some(1)));
+    player.has_loaded(&player.films[1]);
+    player.until("the last choice", || player.shown().audio == Some(1));
+    assert_eq!(player.in_history(1).0, Some(1));
+    player.next(2);
+    assert_eq!(player.shown().audio, Some(1));
+    assert_eq!(player.in_history(2).0, Some(1));
+}
+
+#[test]
+fn the_second_subtitles_can_become_the_first_ones() {
+    let player = Player::new();
+    let own = player.own();
+    player.queue(&[0]);
+    let all = player.change_all(own);
+    assert!(pick_track(&player.state, TrackSlot::Subtitle, all.second));
+    let swapped = Shown {
+        first: all.second,
+        second: None,
+        ..all
+    };
+    player.has(swapped, "the second became the first");
+    assert_eq!(player.in_history(0).1, all.second);
+    let slot = TrackSlot::SecondarySubtitle;
+    assert!(!pick_track(&player.state, slot, all.second), "it is both");
+    player.queue(&[1]);
+    player.queue(&[0]);
+    let without_loop = Shown {
+        ab_loop: AbLoopState::default(),
+        ..swapped
+    };
+    player.has(without_loop, "episode 1 again");
+}
+
+/// Only a card came back from under the song. What the viewer opens then is no return.
+#[test]
+fn a_return_that_waits_is_not_the_return_of_another_film() {
+    let player = Player::new();
+    let own = player.own();
+    player.queue(&[0]);
+    player.change_all(own);
+    let song = vec![player.song.clone()];
+    assert!(start_lane(&player.state, MediaLane::Music, song, 0, 0.0));
+    player.has_loaded(&player.song);
+    let page = PlaylistItem::Url("https://www.youtube.com/watch?v=vidWaits001".to_owned());
+    {
+        let mut state = player.state.borrow_mut();
+        let list = okp_core::playlist::Playlist::from_items(vec![page.clone()], Some(&page), false);
+        state.lanes.parked_mut().unwrap().queue = list.into();
+        state.queue_resume.wait(page.clone(), 1.0);
+        assert!(state.queue_resume.waits_for_play(&page));
+    }
+    assert_eq!(swap_lanes(&player.state), LaneReturn::Swapped);
+    assert_eq!(current_history_source(&player.state.borrow()), Some(page));
+    player.queue(&[2]);
+    assert_eq!(player.shown(), own);
+    assert_eq!(player.in_history(2), (None, None, None, None));
+}
+
+fn button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+    if let Some(button) = widget.downcast_ref::<gtk::Button>()
+        && button.label().as_deref() == Some(label)
+    {
+        return Some(button.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        if let Some(found) = button(&next, label) {
+            return Some(found);
+        }
+        child = next.next_sibling();
+    }
+    None
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_delay_rows_of_settings_are_about_the_film_that_is_open_now() {
+    on_gtk_thread(|| {
+        let player = Player::new();
+        player.queue(&[0]);
+        adjust_subtitle_delay(&player.state, 0.5);
+        assert!(set_audio_delay(&player.state, 0.5));
+        let window = gtk::ApplicationWindow::builder().build();
+        let toast = Rc::new(StatusToast::new());
+        let subtitles = settings_subtitles_page(&window, player.state.clone(), toast.clone());
+        let sound = settings_audio_page(player.state.clone(), toast);
+        let pages = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        pages.append(&subtitles);
+        pages.append(&sound);
+        window.set_child(Some(&pages));
+        window.present();
+        let shown = || {
+            let texts = |page: &gtk::Box| format!("{:?}", texts_in(page.upcast_ref()));
+            (texts(&subtitles), texts(&sound))
+        };
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + LIMIT;
+            while !done() {
+                assert!(Instant::now() < deadline, "never: {what}: {:?}", shown());
+                settle_main_loop(1);
+            }
+        };
+        until("the delays of film 1", &|| {
+            shown().0.contains("+500 ms") && shown().1.contains("\"500\"")
+        });
+
+        player.queue(&[1]);
+        // At once, before the rows know of the film.
+        button(subtitles.upcast_ref(), "+50 ms")
+            .unwrap()
+            .emit_clicked();
+        button(sound.upcast_ref(), "+50").unwrap().emit_clicked();
+        let (_, _, subtitle, audio) = player.in_history(1);
+        assert_eq!((subtitle, audio), (Some(0.05), Some(0.05)));
+
+        player.queue(&[2]);
+        until("the delays of film 3", &|| {
+            shown().0.contains("\"0 ms\"") && shown().1.contains("\"0\"")
+        });
+        window.close();
+    });
+}
+
+/// What the labels and entries of `widget` say.
+fn texts_in(widget: &gtk::Widget) -> Vec<String> {
+    let mut texts = Vec::new();
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        texts.push(label.text().to_string());
+    } else if let Some(entry) = widget.downcast_ref::<gtk::Entry>() {
+        texts.push(entry.text().to_string());
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        texts.extend(texts_in(&next));
+        child = next.next_sibling();
+    }
+    texts
 }

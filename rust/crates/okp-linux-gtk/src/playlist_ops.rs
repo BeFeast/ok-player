@@ -260,6 +260,7 @@ pub(crate) fn clear_loaded_media_state(state: &Rc<RefCell<PlayerState>>) {
     retire_loaded_media(state);
     let mut state = state.borrow_mut();
     state.playlist.closed();
+    state.choices.closed();
     state.lanes.set_loaded(false);
 }
 
@@ -282,6 +283,7 @@ pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     }
     state.current_file = None;
     state.current_url = None;
+    state.choices.file_gone();
     state.replay_engine_path = None;
     state.replay_cache_pin = None;
     state.current_nfo_title = okp_core::nfo_metadata::NfoTitleState::NotApplicable;
@@ -497,7 +499,7 @@ pub(crate) fn load_saved_copy(
         } else if okp_core::youtube_open::is_youtube_url(url) {
             options.push(("force-media-title", "YouTube".to_owned()));
         }
-        load_new_source(&state, |mpv| match path.to_str() {
+        load_before_it_is_known(&state, |mpv| match path.to_str() {
             Some(target) => mpv.load_with_file_options(target, &options),
             None => mpv.load_file_async(&path),
         })
@@ -541,7 +543,7 @@ pub(crate) fn load_media_path(state: &Rc<RefCell<PlayerState>>, path: PathBuf) {
 
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| mpv.load_file_async(&path))
+        load_before_it_is_known(&state, |mpv| mpv.load_file_async(&path))
     };
 
     match result {
@@ -957,7 +959,7 @@ fn load_media_path_source(
 
     let result = {
         let state = state.borrow();
-        load_new_source(&state, |mpv| match (lane_start, path.to_str()) {
+        load_before_it_is_known(&state, |mpv| match (lane_start, path.to_str()) {
             (Some(seconds), Some(target)) => {
                 mpv.load_with_file_options(target, &[("start", format!("{seconds:.3}"))])
             }
@@ -1083,6 +1085,7 @@ fn remember_opened_media_source(
     state.media_load_state = network_media::MediaLoadState::Loading;
     state.retry_load_source = Some(retry_source);
     state.last_load_diagnostic = None;
+    crate::file_choices::tell_engine(&state);
 }
 
 /// Remember a fresh URL open the history was not asked about first (tests): it plays alone in
@@ -1525,6 +1528,21 @@ fn fail_url_resolution(
     state.last_load_diagnostic = Some(diagnostic);
 }
 
+/// Load what becomes the open source only after this call. The file waits with its first sound
+/// until [`crate::file_choices::tell_engine`] has said what it starts with.
+fn load_before_it_is_known<T>(
+    state: &PlayerState,
+    load: impl FnOnce(&Mpv) -> Result<T, okp_mpv::MpvError>,
+) -> Option<Result<T, okp_mpv::MpvError>> {
+    let mpv = state.mpv.as_ref()?;
+    mpv.next_choices_follow();
+    let result = load_new_source(state, load);
+    if !matches!(result, Some(Ok(_))) {
+        mpv.no_choices_follow();
+    }
+    result
+}
+
 fn load_new_source<T>(
     state: &PlayerState,
     load: impl FnOnce(&Mpv) -> Result<T, okp_mpv::MpvError>,
@@ -1712,6 +1730,7 @@ fn remember_url_source(
         .clone()
         .map(network_media::LoadFailureSource::url);
     state.last_load_diagnostic = None;
+    crate::file_choices::tell_engine(&state);
 }
 
 /// Count an open the user made in the window: the file chooser, a drop, Open URL, History, Up
@@ -2074,6 +2093,7 @@ pub(crate) fn restart_current_file(state: &Rc<RefCell<PlayerState>>) -> bool {
     let source = PlaylistItem::Local(path);
     let mut state = state.borrow_mut();
     state.current_engine_entry = entry;
+    state.choices.loads_again();
     state.pending_resume = None;
     state.pending_preferences = state
         .history
@@ -2276,16 +2296,7 @@ pub(crate) fn apply_video_geometry_to_mpv(
 }
 
 pub(crate) fn save_current_preferences(state: &Rc<RefCell<PlayerState>>) {
-    save_current_preferences_impl(state, None, None, None);
-}
-
-/// Persist the subtitle delay just sent to mpv instead of re-reading the
-/// asynchronous observed snapshot, which may still expose the previous value.
-pub(crate) fn save_current_preferences_with_subtitle_delay(
-    state: &Rc<RefCell<PlayerState>>,
-    subtitle_delay: f64,
-) {
-    save_current_preferences_impl(state, Some(subtitle_delay), None, None);
+    save_current_preferences_impl(state, None);
 }
 
 /// Persist the subtitle scale just sent to mpv instead of re-reading the asynchronous observed
@@ -2294,37 +2305,15 @@ pub(crate) fn save_current_preferences_with_subtitle_scale(
     state: &Rc<RefCell<PlayerState>>,
     subtitle_scale: f64,
 ) {
-    save_current_preferences_impl(state, None, Some(subtitle_scale), None);
+    save_current_preferences_impl(state, Some(subtitle_scale));
 }
 
-/// Save preferences right after applying an audio delay, persisting the value
-/// that was just set instead of re-reading `observed_audio_delay()`. The async
-/// pump snapshot may still report the previous delay, so re-reading it here
-/// could persist a stale value — a reset to `0` would otherwise re-save the old
-/// `+500 ms`.
-pub(crate) fn save_current_preferences_with_audio_delay(
-    state: &Rc<RefCell<PlayerState>>,
-    audio_delay: f64,
-) {
-    save_current_preferences_impl(state, None, None, Some(audio_delay));
-}
-
-fn save_current_preferences_impl(
-    state: &Rc<RefCell<PlayerState>>,
-    subtitle_delay_override: Option<f64>,
-    subtitle_scale_override: Option<f64>,
-    audio_delay_override: Option<f64>,
-) {
+fn save_current_preferences_impl(state: &Rc<RefCell<PlayerState>>, subtitle_scale: Option<f64>) {
     let mut state = state.borrow_mut();
     let Some(preferences) = state.mpv.as_ref().map(read_current_playback_preferences) else {
         return;
     };
-    let choice = playback_preferences_with_overrides(
-        preferences,
-        subtitle_delay_override,
-        subtitle_scale_override,
-        audio_delay_override,
-    );
+    let choice = playback_preferences_with_overrides(preferences, None, subtitle_scale, None);
     // Written with the history's next save, as on macOS: a slider or a held key sends many.
     crate::file_choices::chose(&mut state, choice);
 }

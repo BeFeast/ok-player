@@ -204,6 +204,7 @@ fn show_waiting_page(state: &mut PlayerState, row: PlaylistItem, position: f64) 
     } else {
         title
     };
+    crate::file_choices::waits_in_front(state, &row);
     state.current_file = None;
     state.current_url = Some(url.clone());
     state.media_load_state = network_media::MediaLoadState::Failed;
@@ -573,6 +574,7 @@ fn show_waiting_film(state: &mut PlayerState, row: PlaylistItem, position: f64) 
     let PlaylistItem::Url(url) = &row else {
         return;
     };
+    crate::file_choices::waits_in_front(state, &row);
     state.current_file = None;
     state.current_url = Some(url.clone());
     state.media_load_state = network_media::MediaLoadState::Failed;
