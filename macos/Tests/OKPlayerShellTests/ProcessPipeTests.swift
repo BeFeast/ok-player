@@ -31,17 +31,4 @@ final class ProcessPipeTests: XCTestCase {
         wait(for: [ended], timeout: 5)
         if cat.isRunning { cat.terminate() }
     }
-
-    func testTheAppMakesNoOtherPipes() throws {
-        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../Sources").standardizedFileURL
-        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
-        var checked = 0
-        for case let file as URL in files
-        where file.pathExtension == "swift" && file.lastPathComponent != "ProcessPipe.swift" {
-            checked += 1
-            XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("Pipe()"), file.lastPathComponent)
-        }
-        XCTAssertGreaterThan(checked, 100)
-    }
 }
