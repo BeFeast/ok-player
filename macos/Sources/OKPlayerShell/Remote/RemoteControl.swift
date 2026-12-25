@@ -288,6 +288,10 @@ final class RemoteControl {
         if renamed && running { advertise() }
     }
 
+    /// The account was signed out, or another sign-in took its place. The phones must not go on
+    /// with the old one until the next look.
+    func accountReplaced() { if running { refreshCookies() } }
+
     private func refreshCookies() {
         cookieRequest += 1
         cookiesAt = clock()

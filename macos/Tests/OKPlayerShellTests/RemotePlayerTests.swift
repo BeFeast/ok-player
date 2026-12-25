@@ -133,6 +133,19 @@ final class JellyfinPhonePlayTests: XCTestCase {
 /// with a phone on loopback. No window, no sound, no network.
 @MainActor
 final class RemotePlayerEndToEndTests: XCTestCase {
+    /// An account that only counts how often its cookies are read.
+    private final class CountedAccount: YouTubeWebAccessing {
+        var playbackAuthorized = true
+        var exports = 0
+        func exportCookies(completion: @escaping ([WebCookie]) -> Void) { exports += 1; completion([]) }
+        func mintPoToken(videoId: String, completion: @escaping (MintedPoToken?) -> Void) { completion(nil) }
+        func store(cookies: [WebCookie], completion: @escaping () -> Void) { completion() }
+        func accountChannel(completion: @escaping (String?) -> Void) { completion(nil) }
+        func store(accountChannel: String?, completion: @escaping () -> Void) { completion() }
+        func presentSignIn(completion: @escaping (Bool) -> Void) { completion(false) }
+        func signOut(completion: @escaping () -> Void) { completion() }
+    }
+
     private var root: URL!
     private var client: SessionClient!
     private var app: PlayerApp!
@@ -184,6 +197,20 @@ final class RemotePlayerEndToEndTests: XCTestCase {
             }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
+    }
+
+    func testThePhonesHearOfAReplacedAccountWithThePage() async throws {
+        let account = CountedAccount()
+        app.youTubeAccess = YouTubeAccessController(web: account)
+        app.connectYouTubePage(SessionConfig(app: AppIdentity(name: "OK Player", platform: .macos),
+                                             dataDir: root.appendingPathComponent("data").path,
+                                             configDir: root.appendingPathComponent("config").path,
+                                             cacheDir: root.appendingPathComponent("cache").path, hwdec: "no",
+                                             mpvOptions: []))
+        XCTAssertNotNil(app.remote.port)
+        let before = account.exports
+        try XCTUnwrap(app.youTubeAccess.onAccountReplaced)()
+        XCTAssertEqual(account.exports, before + 1)
     }
 
     private func pair() async throws -> LoopbackPhone {
