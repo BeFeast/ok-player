@@ -577,9 +577,10 @@ impl Jellyfin {
                     }
                     Action::Children(page) => {
                         let folder = page.key();
-                        // A phone met the refusal, and the window still shows what it closed.
-                        let closed = !self.libraries.is_open(&folder);
-                        if closed && self.remote.untold.contains(&folder) {
+                        // A phone met the refusal, and the window still shows what that closed. Only
+                        // a folder that is open is read again, and only from its start.
+                        let anew = page.begins() && self.libraries.is_open(&folder);
+                        if !anew && self.remote.untold.contains(&folder) {
                             let mut reply = libraries::refusal();
                             self.tell_refused(&mut reply);
                             return Ok(reply);
@@ -1151,12 +1152,14 @@ impl Jellyfin {
         self.remote.catalogue.forget_folders(&closed, &titles);
         if let Some(stream) = &mut self.tv_stream {
             let TvStream { id, source, .. } = stream;
-            if !source.survives(&closed, &self.catalogue, id) {
+            if titles.contains(id) && !source.survives(&closed, &self.catalogue, id) {
                 self.tv_stream = None;
             }
         }
         self.music.close(&self.libraries.gone(&closed));
-        self.queue.revoke_folders(&closed, &self.catalogue);
+        self.queue
+            .revoke_folders(&closed, &titles, &self.catalogue);
+        self.remote.doubted.extend(titles);
         closed
     }
 
@@ -1171,13 +1174,13 @@ impl Jellyfin {
         reply["queued"] = self.queue.rows();
     }
 
-    /// `folder` was read, so nothing of an earlier refusal is left to tell about it, nor about what
-    /// it lists.
+    /// The window has read `folder`, so nothing of an earlier refusal is left to tell about it, nor
+    /// about what it lists.
     fn opens_again(&mut self, folder: (Uuid, Uuid)) {
-        let open = |key: &(Uuid, Uuid)| key.0 != key.1 && self.libraries.is_open(key);
+        let libraries = &self.libraries;
         self.remote
             .untold
-            .retain(|key| *key != folder && !open(key));
+            .retain(|key| *key != folder && !libraries.lists(folder, *key));
     }
 }
 

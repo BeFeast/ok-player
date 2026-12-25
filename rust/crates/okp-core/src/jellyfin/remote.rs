@@ -25,8 +25,11 @@ const ADOPTED: usize = 16;
 #[derive(Default)]
 pub(super) struct Remote {
     pub(super) catalogue: Catalogue,
-    /// What the refusals that phones have met closed, until the window hears of it.
+    /// What the refusals that phones have met closed, until the window hears of it. It still shows
+    /// the rows, and they are void also when a phone has opened the folder again.
     pub(super) untold: HashSet<(Uuid, Uuid)>,
+    /// Titles of refused folders. The window may still list one of them on a shelf of its own.
+    pub(super) doubted: HashSet<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -173,7 +176,7 @@ impl Jellyfin {
 
     /// The visible library roots of one collection type, in server order.
     pub(crate) fn remote_roots(&mut self, collection: &str) -> Result<Vec<Value>, RemoteFailure> {
-        self.remote(|me, _, policy| Ok(library_roots(policy, collection)))
+        self.remote(|_, _, policy| Ok(library_roots(policy, collection)))
     }
 
     /// One page under a folder this phone session was given. A video entry
@@ -199,7 +202,6 @@ impl Jellyfin {
             if reply["accessDenied"] == true {
                 return Err(Failure::Denied);
             }
-            me.opens_again((root, parent));
             // The offered rows below replace the per-folder shelves.
             me.remote.catalogue.forget_children();
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
@@ -247,14 +249,19 @@ impl Jellyfin {
                 .listed_id(id, |catalogue, id| catalogue.row(id).is_ok())
                 .ok_or(Failure::InvalidRequest)?;
             let copy = me.remote.catalogue.copy(&id);
-            if copy.is_some_and(Source::is_unsure) {
-                // It may be in the library that was refused after the phone has found it.
+            let unsure = match copy.or_else(|| me.catalogue.copy(&id)) {
+                Some(copy) if copy.is_unsure() => true,
+                _ => copy.is_none() && me.remote.doubted.contains(&id),
+            };
+            if unsure {
+                // It may be in the library that was refused after it was listed.
                 match title(server, policy, item, me.viewing.private) {
                     Ok(row) => {
                         me.offer(vec![(row, None)], None)?;
                     }
                     Err(Failure::Denied | Failure::NotListed) => {
                         me.remote.catalogue.forget_copy(&id);
+                        me.catalogue.forget_copy(&id);
                         return Err(Failure::InvalidRequest);
                     }
                     Err(error) => return Err(error),
@@ -299,6 +306,9 @@ impl Jellyfin {
     }
 
     fn remember(&mut self, fresh: Vec<(Value, Option<(Uuid, Uuid)>)>) -> Result<(), Failure> {
+        for id in fresh.iter().filter_map(|(row, _)| row["id"].as_str()) {
+            self.remote.doubted.remove(id);
+        }
         let fresh = fresh
             .into_iter()
             .map(|(row, folder)| (row, Source::listed(folder)));

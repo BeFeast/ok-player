@@ -150,6 +150,10 @@ impl Page {
     pub(super) fn key(&self) -> (Uuid, Uuid) {
         (self.root, self.parent)
     }
+
+    pub(super) fn begins(&self) -> bool {
+        self.offset == 0
+    }
 }
 
 pub(super) fn refusal() -> Value {
@@ -338,6 +342,15 @@ impl Libraries {
             let closed = self.close(root, parent);
             self.refused.extend(closed);
         }
+    }
+
+    /// Whether `folder` lists the folder `child`, both under their library.
+    pub(super) fn lists(&self, folder: (Uuid, Uuid), child: (Uuid, Uuid)) -> bool {
+        let listings = self.inside.get(&folder).into_iter().flatten();
+        child.0 == folder.0
+            && listings
+                .flat_map(|(_, listed)| listed.folders())
+                .any(|listed| listed == child.1)
     }
 
     pub(super) fn is_open(&self, folder: &(Uuid, Uuid)) -> bool {
@@ -763,7 +776,9 @@ impl Libraries {
         }
         let mut places = scope.next;
         places[reader as usize] = next.map(|n| (n, music, sort));
-        let read = if offset == 0 {
+        let read = if !songs {
+            scope.songs
+        } else if offset == 0 {
             end
         } else {
             end.max(scope.songs)
