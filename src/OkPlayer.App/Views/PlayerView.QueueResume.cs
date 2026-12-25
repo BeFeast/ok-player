@@ -98,6 +98,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Shuffle = _shuffle,
         Title = WaitingName(waiting.Row),
         Withheld = _queueResume.Withheld,
+        Guest = _queueResume.Guest,
     };
 
     /// <summary>After a start only History knows what a YouTube video is called.</summary>
@@ -112,7 +113,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _playlist = parked.Queue;
         (_repeat, _shuffle) = (parked.Repeat, parked.Shuffle);
         _currentPath = row;
-        _queueResume.QueueReturned(parked.Withheld);
+        _queueResume.QueueReturned(parked.Withheld, parked.Guest);
         _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0);
         RebuildUpNext();
         ApplyMediaPresence();

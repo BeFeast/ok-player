@@ -632,11 +632,16 @@ public sealed class HistorySafetyTests : IDisposable
     {
         Assert.Equal("Recording history", HistoryFormat.RecordingLabel(isPrivate: false));
         Assert.Equal("Private mode", HistoryFormat.RecordingLabel(isPrivate: true));
-        Assert.Equal("Private session — bookmark not saved", HistoryFormat.NotAddedLabel(true, true, "bookmark"));
-        Assert.Equal("Removed from history — reopen the file to save bookmarks", HistoryFormat.NotAddedLabel(false, true, "bookmark"));
-        Assert.Null(HistoryFormat.NotAddedLabel(false, false, "chapter"));
-        Assert.Equal("Private session — chapter not renamed", HistoryFormat.NotRenamedLabel(true, true, "chapter"));
-        Assert.Equal("Removed from history — reopen the file to rename chapters", HistoryFormat.NotRenamedLabel(false, true, "chapter"));
-        Assert.Null(HistoryFormat.NotRenamedLabel(false, false, "chapter"));
+        Assert.Equal("Private session — bookmark not saved", HistoryFormat.NotAddedLabel(true, true, true, "bookmark"));
+        Assert.Equal("Removed from history — reopen the file to save bookmarks", HistoryFormat.NotAddedLabel(false, true, true, "bookmark"));
+        Assert.Null(HistoryFormat.NotAddedLabel(false, false, false, "chapter"));
+        Assert.Equal("Private session — chapter not renamed", HistoryFormat.NotRenamedLabel(true, true, true, "chapter"));
+        Assert.Equal("Removed from history — reopen the file to rename chapters", HistoryFormat.NotRenamedLabel(false, true, true, "chapter"));
+        Assert.Null(HistoryFormat.NotRenamedLabel(false, false, false, "chapter"));
+        // The session is over, so it is not to blame by itself.
+        Assert.Equal("Open since the private session — reopen the file to save bookmarks",
+            HistoryFormat.NotAddedLabel(false, false, true, "bookmark"));
+        Assert.Equal("Open since the private session — reopen the file to rename chapters",
+            HistoryFormat.NotRenamedLabel(false, false, true, "chapter"));
     }
 }

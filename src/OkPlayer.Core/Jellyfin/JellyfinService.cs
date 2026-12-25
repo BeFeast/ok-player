@@ -208,6 +208,7 @@ public sealed partial class JellyfinService(
         JellyfinPlayReply reply;
         string? edition = video.Edition;
         int clearings = _clearings;
+        var policy = _viewing;
         try
         {
             reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
@@ -218,8 +219,13 @@ public sealed partial class JellyfinService(
             var found = (await SearchAsync(video.Title)).FirstOrDefault(listed => listed.Id == video.Id)
                 ?? throw new JellyfinException(JellyfinFailureKind.Failed, "This title is not in your Jellyfin libraries any more.");
             video = found;
+            policy = _viewing;
             reply = await AskAsync(JellyfinRequests.Play(video.Id, version, edition), JellyfinContract.Default.JellyfinPlayReply);
         }
+        // Another policy is on its way or has come, as when the private session was switched. It withdraws the location, and
+        // opening it would only end what plays or waits.
+        if (_viewing is null || (policy is not null && !ReferenceEquals(policy, _viewing)))
+            throw new OperationCanceledException();
         if (reply.Versions is { Count: > 0 } versions)
             return new JellyfinPlayResult(null, versions);
         if (!JellyfinPlayback.IsStream(reply.Stream))

@@ -1,0 +1,240 @@
+using OkPlayer.App.Services;
+using OkPlayer.Core;
+using OkPlayer.Core.Ffi;
+using OkPlayer.Tests.Jellyfin;
+
+namespace OkPlayer.Tests;
+
+/// <summary>What was open in a private session stays out of History when the session is over, as on macOS and Linux
+/// (<c>closing_a_private_open_after_turning_privacy_off_leaves_no_trace</c> in <c>okp-session</c>).</summary>
+public sealed class PrivateOpensTests : IDisposable
+{
+    private const string Film = "/films/a.mkv", Next = "/films/b.mkv", Third = "/films/c.mkv", Song = "/music/a.flac";
+    private const string Video = "https://www.youtube.com/watch?v=abcdefghijk";
+
+    private readonly string _dir = Directory.CreateTempSubdirectory("okplayer-private-").FullName;
+    private readonly HistoryService _history;
+    private readonly QueueResume _queue = new FakeQueueCore().Resume;
+
+    public PrivateOpensTests() => _history = Saved();
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    /// <summary>What the next start finds.</summary>
+    private HistoryService Saved() => new(Path.Combine(_dir, "history.json"));
+
+    private string[] Kept => [.. Saved().All().Select(entry => entry.Path).Order()];
+
+    // The calls of the player, in its order.
+
+    private void Private(bool on)
+    {
+        _history.Private = on;
+        _queue.PrivateChanged(on);
+    }
+
+    /// <param name="inQueue">From Up Next, or because the entry before has ended.</param>
+    /// <param name="anew">It gets a queue of its own.</param>
+    private void Open(string path, bool inQueue = false, bool byViewer = true, bool anew = true)
+    {
+        Watch();
+        _history.Opened(path, byViewer, fromPrivate: _queue.OpensFromPrivate(inQueue));
+        if (!inQueue && (anew || _queue.BeginsAnew(inQueue)))
+            _queue.QueueOpened(_history.Private);
+        _open = path;
+        Watch();
+    }
+
+    private string? _open;
+
+    private void Watch()
+    {
+        if (_open is { } path)
+            _history.Record(path, 100, 6000);
+    }
+
+    private void Close()
+    {
+        Watch();
+        _open = null;
+        _history.Closed();
+    }
+
+    [Theory]
+    [InlineData(Film, Film)]
+    [InlineData("https://youtu.be/abcdefghijk?t=9", Video)]
+    public void What_was_opened_in_a_private_session_leaves_no_trace_when_it_ends_first(string opened, string listed)
+    {
+        Private(true);
+        Open(opened);
+        Private(false);
+        Watch(); // the timer, going Home
+        Assert.False(_history.Records(listed)); // and the YouTube lists hear of nothing
+        Assert.False(_history.AddBookmark(opened, 5));
+        Assert.False(_history.AddUserChapter(opened, 5, "x"));
+        Assert.True(_history.IsFromPrivate(listed));
+        Close();
+        Assert.Empty(_history.All());
+        Assert.Empty(_history.Recents(10));
+        Assert.Empty(Kept);
+
+        Open(opened);
+        Assert.True(_history.Records(listed));
+        Assert.True(_history.AddBookmark(opened, 5));
+        Assert.Equal([listed], Kept);
+    }
+
+    /// <summary>As the shared session: it stops being written down when the session begins, with the place it had.</summary>
+    [Fact]
+    public void What_was_open_before_the_session_is_not_written_down_after_it_either()
+    {
+        Open(Film);
+        Private(true);
+        _history.Record(Film, 3000, 6000);
+        Private(false);
+        _history.Record(Film, 4000, 6000);
+        Assert.Equal(100, Saved().Get(Film)!.Position);
+        _history.Closed();
+        _history.Record(Film, 4000, 6000);
+        Assert.Equal(100, Saved().Get(Film)!.Position);
+
+        Open(Film);
+        _history.Record(Film, 4000, 6000);
+        Assert.Equal(4000, Saved().Get(Film)!.Position);
+    }
+
+    [Fact]
+    public void Nothing_open_when_the_session_began_is_nothing_to_remember()
+    {
+        Open(Film);
+        Close();
+        Private(true);
+        Private(false);
+        Open(Next, byViewer: false);
+        _history.Record(Film, 200, 6000);
+        Assert.Equal([Film, Next], Kept);
+    }
+
+    [Theory]
+    [InlineData(true)]  // Next, or a click in Up Next
+    [InlineData(false)] // the entry before has ended
+    public void The_next_files_of_a_queue_of_the_session_stay_out_until_a_new_one_begins(bool byViewer)
+    {
+        Private(true);
+        Open(Film);
+        Private(false);
+        Open(Next, inQueue: true, byViewer);
+        Open(Third, inQueue: true, byViewer);
+        Assert.Empty(Kept);
+
+        Open(Next, anew: false); // from the folder, which is that of the queue
+        Assert.False(_queue.Guest);
+        Open(Third, inQueue: true, byViewer: true);
+        Assert.Equal([Next, Third], Kept);
+    }
+
+    /// <summary>As the shared session: only a choice of the viewer brings it back.</summary>
+    [Fact]
+    public void A_later_queue_that_comes_to_the_file_by_itself_does_not_bring_it_back()
+    {
+        Private(true);
+        Open(Film);
+        Private(false);
+        Open(Next); // another queue, which has the film too
+        Open(Film, inQueue: true, byViewer: false);
+        Assert.Equal([Next], Kept);
+        Open(Film, inQueue: true);
+        Assert.Equal([Film, Next], Kept);
+    }
+
+    /// <summary>The queue was there before the session, and was in front in it.</summary>
+    [Fact]
+    public void The_queue_that_was_in_front_in_the_session_is_one_of_it()
+    {
+        Open(Film);
+        Private(true);
+        Private(false);
+        Open(Next, inQueue: true);
+        Assert.Equal([Film], Kept);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the session goes on
+    public void What_was_chosen_in_the_session_and_read_after_it_stays_out(bool over)
+    {
+        Private(true);
+        int switches = _queue.PrivateSwitches;
+        if (over)
+            Private(false);
+        _queue.OpensAcross(switches);
+        Open(Film);
+        _queue.OpenedSince(switches);
+        if (!over)
+            Private(false);
+        Watch();
+        Open(Next, inQueue: true, byViewer: false);
+        Assert.Empty(Kept);
+        Open(Third);
+        Assert.Equal([Third], Kept);
+    }
+
+    [Fact]
+    public void A_choice_of_the_session_that_does_not_open_does_not_count_for_the_next_one()
+    {
+        Private(true);
+        int switches = _queue.PrivateSwitches;
+        Private(false);
+        _queue.OpensAcross(switches);
+        _queue.DidNotOpen();
+        Open(Film);
+        Assert.Equal([Film], Kept);
+    }
+
+    [Fact]
+    public void Coming_back_to_what_waited_is_not_opening_it_but_choosing_it_on_Home_is()
+    {
+        Private(true);
+        Open(Film);
+        Private(false);
+        _history.Opened(Song, byViewer: true); // the film is parked
+        _history.Opened(Film, byViewer: true, again: true);
+        Watch();
+        Assert.Empty(Kept);
+        _history.ChosenAgain(Film);
+        Watch();
+        Assert.Equal([Film], Kept);
+    }
+
+    [Fact]
+    public void In_the_session_no_choice_brings_it_back()
+    {
+        Open(Film);
+        Private(true);
+        _history.ChosenAgain(Film);
+        Open(Film);
+        Private(false);
+        _history.Record(Film, 4000, 6000);
+        Assert.Equal(100, Saved().Get(Film)!.Position);
+    }
+
+    [Fact]
+    public void A_parked_queue_takes_along_whose_it_is()
+    {
+        var lanes = new MediaLanes();
+        Open(Film);
+        lanes.Open(MediaLane.Music, inQueue: false, new ParkedLane(MediaLane.Video, Film, null) { Guest = _queue.Guest });
+        lanes.Withhold(); // History was cleared: that makes it none of a private session
+        Assert.False(lanes.Parked!.Guest);
+        lanes.Withhold(privateSession: true);
+        Assert.True(lanes.Parked.Copy(0).Guest);
+
+        _queue.QueueReturned(lanes.Parked.Withheld, lanes.Parked.Guest);
+        Open(Next, inQueue: true);
+        Assert.Equal([Film], Kept);
+        _queue.HistoryCleared();
+        _queue.QueueOpened(privateSession: false);
+        _queue.HistoryCleared();
+        Assert.Equal((true, false), (_queue.Withheld, _queue.Guest));
+    }
+}
