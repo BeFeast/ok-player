@@ -2411,6 +2411,18 @@ fn a_video_that_waits_again_after_a_private_session_is_named_to_the_phone() {
 }
 
 #[test]
+fn a_file_opened_and_left_playing_between_two_looks_of_the_phone_stays_unnamed() {
+    let folder = Folder::new();
+    let run = folder.start();
+    // Only the timer of the remote control looks at the session, and it has not run here.
+    run.private(true);
+    load_media_path(&run.state, folder.files[0].clone());
+    run.private(false);
+    let state = run.state.borrow();
+    assert!(state.remote.is_unnamed(state.source_generation));
+}
+
+#[test]
 fn what_a_private_session_chose_opens_after_it_without_costing_the_waiting_queue() {
     for opens in [true, false] {
         let folder = Folder::new();
@@ -2450,14 +2462,4 @@ fn what_a_private_session_chose_opens_after_it_without_costing_the_waiting_queue
         run.stop();
         folder.comes_back(&public);
     }
-
-fn a_file_opened_and_left_playing_between_two_looks_of_the_phone_stays_unnamed() {
-    let folder = Folder::new();
-    let run = folder.start();
-    // Only the timer of the remote control looks at the session, and it has not run here.
-    run.private(true);
-    load_media_path(&run.state, folder.files[0].clone());
-    run.private(false);
-    let state = run.state.borrow();
-    assert!(state.remote.is_unnamed(state.source_generation));
 }
