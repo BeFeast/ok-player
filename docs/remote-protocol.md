@@ -393,6 +393,11 @@ signed request. One that starts with `https://` is a public picture the phone lo
 A source that needs a sign-in on the player still has its folder; opening it
 gives 503 `unavailable` with a sentence that says what to do on the player.
 
+A library that the server refuses to the account gives the same 503 with a sentence that
+says so. It hides nothing of the other libraries: `continue` and `search` list what they
+have found there, and answer 503 only when that is nothing. An `id` from a refused library
+is 404 `not_found` from then on.
+
 ## `GET /v1/search?source=jellyfin|youtube&q=…&cursor=…`
 
 The same reply as `browse`. Library results start with the shows of that name, as

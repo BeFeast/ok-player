@@ -1,12 +1,14 @@
-//! What a paired phone browses. The phone has its own shelves and folder
-//! grants over the window's session, so a list opened on the phone never
-//! evicts rows the window still shows. The visibility policy is the session's
-//! own: nothing here reads or changes it.
+//! What a paired phone browses. The phone has its own shelves and its own place
+//! in every folder over the window's session, so a list opened on the phone never
+//! evicts rows the window still shows. The folders themselves are shared: what the
+//! server refuses to one is closed for the other. The visibility policy is the
+//! session's own: nothing here reads or changes it.
+use super::discover::Source;
 use super::libraries::{self, Libraries};
 use super::visibility::Visibility;
 use super::{
     Catalogue, Failure, Jellyfin, Scope, Server, Session, Shelf, catalogue, discover, movies,
-    posters,
+    posters, title,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -22,8 +24,12 @@ const ADOPTED: usize = 16;
 
 #[derive(Default)]
 pub(super) struct Remote {
-    catalogue: Catalogue,
-    libraries: Libraries,
+    pub(super) catalogue: Catalogue,
+    /// What the refusals that phones have met closed, until the window hears of it. It still shows
+    /// the rows, and they are void also when a phone has opened the folder again.
+    pub(super) untold: HashSet<(Uuid, Uuid)>,
+    /// Titles of refused folders. The window may still list one of them on a shelf of its own.
+    pub(super) doubted: HashSet<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,7 +38,15 @@ pub(crate) enum RemoteFailure {
     SignedOut,
     /// The id was not issued in this session, or its list was withdrawn.
     Unknown,
+    /// The server does not let the account open what was asked for.
+    Refused(&'static str),
     Unavailable(&'static str),
+}
+
+/// Shows with the library each is in, and why libraries are missing when some were refused.
+pub(crate) struct RemoteShows {
+    pub(crate) found: Vec<(Uuid, Value)>,
+    pub(crate) refused: Option<&'static str>,
 }
 
 pub(crate) struct RemotePage {
@@ -54,17 +68,25 @@ impl Jellyfin {
             let mut within: Vec<_> = library_ids(policy, "movies").into_iter().take(1).collect();
             within.extend(library_ids(policy, "tvshows"));
             let mut rows = Vec::new();
-            for root in &within {
-                let (page, _) =
-                    catalogue(server, policy, Some(*root), true, None, true, &me.viewing)?;
-                rows.extend(page["items"].as_array().cloned().unwrap_or_default());
+            let mut refused = false;
+            for &root in &within {
+                let page = catalogue(server, policy, Some(root), true, None, true, &me.viewing);
+                let Some((page, _)) = me.unless_refused(root, page)? else {
+                    refused = true;
+                    continue;
+                };
+                let items = page["items"].as_array().cloned().unwrap_or_default();
+                rows.extend(items.into_iter().map(|row| (row, Some((root, root)))));
             }
             let hides = me.viewing.home_dismissals().unwrap_or_default();
-            rows.retain(|row| !discover::dismissed(&hides, row));
-            if within.len() > 1 {
-                rows.sort_by_key(|row| Reverse(row["lastPlayed"].as_u64()));
+            rows.retain(|(row, _)| !discover::dismissed(&hides, row));
+            if refused && rows.is_empty() {
+                return Err(Failure::Denied);
             }
-            me.offer(json!({"items":rows}), None)
+            if within.len() > 1 {
+                rows.sort_by_key(|(row, _)| Reverse(row["lastPlayed"].as_u64()));
+            }
+            me.offer(rows, None)
         })
     }
 
@@ -87,31 +109,42 @@ impl Jellyfin {
                 // Without a film library, films anywhere are better than none.
                 None => known.first().copied(),
             };
-            let (page, _) = movies(server, policy, within, offset, true, me.viewing.private)?;
+            let page = movies(server, policy, within, offset, true, me.viewing.private);
+            let (page, _) = match within {
+                Some(root) => me.unless_refused(root, page)?.ok_or(Failure::Denied)?,
+                None => page?,
+            };
             let next = page["page"]["next"]
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok());
-            me.offer(page, next)
+            let rows = page["items"].as_array().cloned().unwrap_or_default();
+            let folder = within.map(|root| (root, root));
+            me.offer(rows.into_iter().map(|row| (row, folder)).collect(), next)
         })
     }
 
-    /// Shows with that name, each with the library it is in.
+    /// Shows with that name. A library that the server refuses does not hide those of the others.
     pub(crate) fn remote_search_shows(
         &mut self,
         query: &str,
-    ) -> Result<Vec<(Uuid, Value)>, RemoteFailure> {
+    ) -> Result<RemoteShows, RemoteFailure> {
         self.remote(|me, server, policy| {
-            me.remote.libraries.issue(policy);
             let mut found = Vec::new();
+            let mut refused = None;
             for root in library_ids(policy, "tvshows") {
-                let shows = me
-                    .remote
-                    .libraries
-                    .find_series(server, policy, root, query.trim())?;
-                found.extend(shows.into_iter().map(|show| (root, show)));
+                let shows = me.libraries.find_series(server, policy, root, query.trim());
+                match me.unless_refused(root, shows)? {
+                    Some(shows) => found.extend(shows.into_iter().map(|show| (root, show))),
+                    None => refused = Some(Failure::Denied.message()),
+                }
             }
-            me.remember(found.iter().map(|(_, show)| show.clone()).collect())?;
-            Ok(found)
+            let shows = found.iter();
+            me.remember(
+                shows
+                    .map(|(root, show)| (show.clone(), Some((*root, *root))))
+                    .collect(),
+            )?;
+            Ok(RemoteShows { found, refused })
         })
     }
 
@@ -127,16 +160,23 @@ impl Jellyfin {
                 true,
                 &me.viewing,
             )?;
-            me.offer(page, None)
+            let rows = page["items"].as_array().cloned().unwrap_or_default();
+            // The policy may know the library. Otherwise nobody does.
+            let library = |row: &Value| {
+                let item = Uuid::try_parse(row["id"].as_str()?).ok()?;
+                policy.proven_root(item).map(|root| (root, root))
+            };
+            let rows = rows.into_iter().map(|row| {
+                let library = library(&row);
+                (row, library)
+            });
+            me.offer(rows.collect(), None)
         })
     }
 
     /// The visible library roots of one collection type, in server order.
     pub(crate) fn remote_roots(&mut self, collection: &str) -> Result<Vec<Value>, RemoteFailure> {
-        self.remote(|me, _, policy| {
-            me.remote.libraries.issue(policy);
-            Ok(library_roots(policy, collection))
-        })
+        self.remote(|_, _, policy| Ok(library_roots(policy, collection)))
     }
 
     /// One page under a folder this phone session was given. A video entry
@@ -148,13 +188,11 @@ impl Jellyfin {
         offset: u32,
     ) -> Result<RemotePage, RemoteFailure> {
         self.remote(|me, server, policy| {
-            me.remote.libraries.issue(policy);
             let page = me
-                .remote
                 .libraries
                 .continue_at(root, parent, offset)
                 .ok_or(Failure::InvalidRequest)?;
-            let reply = me.remote.libraries.children(
+            let reply = me.libraries.children(
                 server,
                 policy,
                 &me.viewing,
@@ -162,7 +200,6 @@ impl Jellyfin {
                 page,
             )?;
             if reply["accessDenied"] == true {
-                me.remote = Remote::default();
                 return Err(Failure::Denied);
             }
             // The offered rows below replace the per-folder shelves.
@@ -175,6 +212,7 @@ impl Jellyfin {
                     (_, true) => Some(entry.clone()),
                     _ => None,
                 })
+                .map(|row| (row, Some((root, parent))))
                 .collect();
             me.remember(rows)?;
             Ok(RemotePage {
@@ -205,27 +243,42 @@ impl Jellyfin {
     /// Make a row the phone chose known to the window's own catalogue, which
     /// is what authorizes `play`. Returns the row.
     pub(crate) fn remote_adopt(&mut self, id: Uuid) -> Result<Value, RemoteFailure> {
-        self.remote(|me, _, _| {
+        self.remote(|me, server, policy| {
+            let item = id;
             let id = me
                 .listed_id(id, |catalogue, id| catalogue.row(id).is_ok())
                 .ok_or(Failure::InvalidRequest)?;
+            let copy = me.remote.catalogue.copy(&id);
+            let unsure = match copy.or_else(|| me.catalogue.copy(&id)) {
+                Some(copy) if copy.is_unsure() => true,
+                _ => copy.is_none() && me.remote.doubted.contains(&id),
+            };
+            if unsure {
+                // It may be in the library that was refused after it was listed.
+                match title(server, policy, item, me.viewing.private) {
+                    Ok(row) => {
+                        me.offer(vec![(row, None)], None)?;
+                    }
+                    Err(Failure::Denied | Failure::NotListed) => {
+                        me.remote.catalogue.forget_copy(&id);
+                        me.catalogue.forget_copy(&id);
+                        return Err(Failure::InvalidRequest);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             let row = me
                 .remote
                 .catalogue
                 .row(&id)
                 .or_else(|_| me.catalogue.row(&id))?
                 .clone();
-            let mut rows = vec![row.clone()];
-            rows.extend(
-                me.catalogue
-                    .offered()
-                    .iter()
-                    .filter(|old| old["id"] != row["id"])
-                    .take(ADOPTED - 1)
-                    .cloned(),
-            );
+            // The choice opens it for the window as long as what listed it for the phone.
+            let source = me.remote.catalogue.copy(&id).cloned();
+            let source = source.unwrap_or_else(|| me.catalogue.source(&id));
+            let chosen = vec![(row.clone(), source)];
             me.catalogue
-                .update(Shelf::Offered, json!({"items":rows}), &me.viewing)?;
+                .keep_copies(Shelf::Offered, chosen, ADOPTED, &me.viewing)?;
             Ok(row)
         })
     }
@@ -238,32 +291,42 @@ impl Jellyfin {
             .find(|id| known(&self.remote.catalogue, id) || known(&self.catalogue, id))
     }
 
-    fn offer(&mut self, mut page: Value, next: Option<u32>) -> Result<RemotePage, Failure> {
+    /// Rows with the folder that listed each, when it is known.
+    fn offer(
+        &mut self,
+        listed: Vec<(Value, Option<(Uuid, Uuid)>)>,
+        next: Option<u32>,
+    ) -> Result<RemotePage, Failure> {
+        let (rows, folders): (Vec<_>, Vec<_>) = listed.into_iter().unzip();
+        let mut page = json!({"items":rows});
         self.viewing.redact(&mut page);
         let rows = page["items"].as_array().cloned().unwrap_or_default();
-        self.remember(rows.clone())?;
+        self.remember(rows.iter().cloned().zip(folders).collect())?;
         Ok(RemotePage { rows, next })
     }
 
-    fn remember(&mut self, fresh: Vec<Value>) -> Result<(), Failure> {
-        let ids: HashSet<String> = fresh
-            .iter()
-            .filter_map(|row| row["id"].as_str().map(str::to_owned))
-            .collect();
-        let mut rows = fresh;
-        rows.extend(
-            self.remote
-                .catalogue
-                .offered()
-                .iter()
-                .filter(|row| row["id"].as_str().is_some_and(|id| !ids.contains(id)))
-                .cloned(),
-        );
-        rows.truncate(OFFERED);
+    fn remember(&mut self, fresh: Vec<(Value, Option<(Uuid, Uuid)>)>) -> Result<(), Failure> {
+        let fresh = fresh
+            .into_iter()
+            .map(|(row, folder)| (row, Source::listed(folder)));
         self.remote
             .catalogue
-            .update(Shelf::Offered, json!({"items":rows}), &self.viewing)
-            .map(drop)
+            .keep_copies(Shelf::Offered, fresh.collect(), OFFERED, &self.viewing)
+    }
+
+    /// The answer for a whole library, or nothing when the server refuses the library.
+    fn unless_refused<T>(
+        &mut self,
+        root: Uuid,
+        answer: Result<T, Failure>,
+    ) -> Result<Option<T>, Failure> {
+        match answer {
+            Err(Failure::Denied) => {
+                self.libraries.refuse(root);
+                Ok(None)
+            }
+            answer => answer.map(Some),
+        }
     }
 
     fn remote<T>(
@@ -279,7 +342,10 @@ impl Jellyfin {
         }
         let server = Arc::clone(server);
         let policy = server.visibility().map_err(RemoteFailure::from)?;
+        self.libraries.issue(&policy);
         let result = work(self, &server, &policy);
+        let closed = self.close_refused();
+        self.remote.untold.extend(closed);
         if matches!(&result, Err(error) if error.expired()) {
             // As in `request`: the window learns of it from its next request.
             self.clear_playback();
@@ -322,6 +388,7 @@ impl From<Failure> for RemoteFailure {
         match failure {
             Failure::Expired => Self::SignedOut,
             Failure::InvalidRequest => Self::Unknown,
+            Failure::Denied => Self::Refused(failure.message()),
             other => Self::Unavailable(other.message()),
         }
     }

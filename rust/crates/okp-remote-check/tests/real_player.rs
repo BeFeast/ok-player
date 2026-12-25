@@ -10,13 +10,16 @@ use okp_core::remote::{
 };
 use okp_remote_check::phone::{Answer, Ask, Channel, Failure, Phone, Signature};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Shell {
     code: Mutex<String>,
+    library: Mutex<Option<Arc<Mutex<Jellyfin>>>>,
+    plays: Mutex<Vec<PlayRequest>>,
 }
 
 impl RemoteHost for Shell {
@@ -37,13 +40,15 @@ impl RemoteHost for Shell {
         HostState::default()
     }
     fn command(&self, _: Command) {}
-    fn play(&self, _: PlayRequest) {}
+    fn play(&self, request: PlayRequest) {
+        self.plays.lock().unwrap().push(request);
+    }
     fn show_pairing(&self, prompt: PairingPrompt) {
         *self.code.lock().unwrap() = prompt.code;
     }
     fn hide_pairing(&self, _: &str) {}
     fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>> {
-        None
+        self.library.lock().unwrap().clone()
     }
     fn youtube_account(&self) -> YoutubeAccount {
         YoutubeAccount::SignedOut
@@ -489,4 +494,136 @@ fn neither_a_relay_nor_silent_connections_get_in_the_way_of_the_real_player() {
     for _ in 0..5 {
         assert_eq!(phone.get("/v1/state").unwrap().status, 200);
     }
+}
+
+const OPEN: &str = "00000000000000000000000000000002";
+const CLOSED: &str = "00000000000000000000000000000003";
+
+/// A Jellyfin server with two libraries of shows, each with one show and one episode, until it
+/// refuses the account one of them. Returns its address and the switch.
+fn two_libraries() -> (String, Arc<AtomicBool>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let refuses = Arc::new(AtomicBool::new(false));
+    let refused = Arc::clone(&refuses);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let target = read_target(&mut stream);
+            let (status, body) = library_answer(&target, refused.load(Ordering::SeqCst));
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (address, refuses)
+}
+
+/// The target of one request, whose body is read and forgotten.
+fn read_target(stream: &mut TcpStream) -> String {
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let Some((name, value)) = line.trim_end().split_once(':') else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    reader.read_exact(&mut vec![0; length]).unwrap();
+    first.split(' ').nth(1).unwrap_or_default().to_owned()
+}
+
+fn library_answer(target: &str, refuses: bool) -> (u16, Value) {
+    let page = |rows: Vec<Value>| (200, json!({"TotalRecordCount":rows.len(),"Items":rows}));
+    let show = |library: &str| format!("{}0", &library[1..]);
+    let episode = |library: &str| format!("{}5", &library[1..]);
+    if target.contains("/Users/AuthenticateByName") {
+        let user = "00000000-0000-0000-0000-000000000021";
+        return (
+            200,
+            json!({"User":{"Name":"Viewer","Id":user},"ServerId":user,"AccessToken":"private-token"}),
+        );
+    }
+    if target.contains("/UserViews") {
+        let view = |id: &str, name: &str| json!({"Id":id,"Name":name,"Type":"CollectionFolder","CollectionType":"tvshows"});
+        return page(vec![view(CLOSED, "Closed"), view(OPEN, "Open")]);
+    }
+    for (library, name) in [(CLOSED, "Closed"), (OPEN, "Open")] {
+        if target.contains(&format!("parentId={library}")) {
+            if library == CLOSED && refuses {
+                return (403, json!({}));
+            }
+            return page(vec![json!({"Id":show(library),"ParentId":library,
+                "Name":format!("{name} show"),"Type":"Series"})]);
+        }
+        if target.contains(&format!("parentId={}", show(library))) {
+            return page(vec![json!({"Id":episode(library),"ParentId":show(library),
+                "Name":format!("{name} episode"),"Type":"Episode"})]);
+        }
+    }
+    page(Vec::new())
+}
+
+/// A phone searches, opens and plays while the server refuses one of two libraries (#1645).
+#[test]
+fn a_refused_library_leaves_a_phone_the_other_one() {
+    let (address, refuses) = two_libraries();
+    let mut client = Jellyfin::default();
+    for request in [
+        json!({"action":"login","server":address,"username":"a","password":"b"}),
+        json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]}),
+    ] {
+        let reply = client.request(request.to_string().as_bytes());
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+    let real = Real::start();
+    *real.shell.library.lock().unwrap() = Some(Arc::new(Mutex::new(client)));
+    let mut phone = Phone::new(real.address());
+    phone.pair_with("Phone", |_| real.code()).unwrap();
+
+    let items = |answer: Answer| -> Vec<(String, String)> {
+        assert_eq!(answer.status, 200, "{}", answer.json);
+        let items = answer.json["items"].as_array().unwrap().iter();
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        items
+            .map(|item| (text(&item["title"]), text(&item["id"])))
+            .collect()
+    };
+    let titles = |items: &[(String, String)]| -> Vec<String> {
+        items.iter().map(|(title, _)| title.clone()).collect()
+    };
+    let search = "/v1/search?source=jellyfin&q=show";
+    let before = items(phone.get(search).unwrap());
+    assert_eq!(titles(&before), ["Closed show", "Open show"]);
+    let node = |id: &str| format!("/v1/browse?node={id}");
+    let closed_episode = items(phone.get(&node(&before[0].1)).unwrap());
+    let open_episode = items(phone.get(&node(&before[1].1)).unwrap());
+    assert_eq!(titles(&closed_episode), ["Closed episode"]);
+
+    refuses.store(true, Ordering::SeqCst);
+    assert_eq!(titles(&items(phone.get(search).unwrap())), ["Open show"]);
+    // The phone still shows what the first answers listed.
+    assert_eq!(phone.get(&node(&before[0].1)).unwrap().status, 404);
+    let mut play = |id: &str, item: &str| {
+        let play = json!({"id":id,"item":item});
+        phone.post("/v1/play", &play).unwrap().status
+    };
+    assert_eq!(play("one", &closed_episode[0].1), 404);
+    assert_eq!(play("two", &open_episode[0].1), 202);
+    assert_eq!(real.shell.plays.lock().unwrap().len(), 1);
+
+    refuses.store(false, Ordering::SeqCst);
+    let after = items(phone.get(search).unwrap());
+    assert_eq!(titles(&after), ["Closed show", "Open show"]);
+    let episode = items(phone.get(&node(&after[0].1)).unwrap());
+    assert_eq!(titles(&episode), ["Closed episode"]);
 }

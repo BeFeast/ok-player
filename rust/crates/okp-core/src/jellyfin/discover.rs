@@ -31,20 +31,41 @@ pub(super) enum Shelf {
     // server's order and, like Music, only authorize the audio handoff.
     Tracks(uuid::Uuid, uuid::Uuid, u32),
     /// The titles whose page was opened, as they were listed then. What listed them decides whether
-    /// they are still open: see [`Catalogue::opened`].
+    /// they are still open: see [`Catalogue::copies`].
     Opened,
-    /// Rows a paired phone was given or chose. Last, so that a row the window
-    /// lists itself always wins.
+    /// Rows a paired phone was given or chose, copies like the ones above. Last, so that a row the
+    /// window lists itself always wins.
     Offered,
 }
 
 /// The folders that listed a title, each under its library.
+#[derive(Clone)]
 pub(super) struct Source {
     folder_only: bool,
     folders: HashSet<(uuid::Uuid, uuid::Uuid)>,
+    /// Nobody knows which library it is in, and one was refused since the server listed it.
+    unsure: bool,
 }
 
 impl Source {
+    /// A title that was listed in `folder`, or by a search of everything, which does not say where
+    /// it is.
+    pub(super) fn listed(folder: Option<(uuid::Uuid, uuid::Uuid)>) -> Self {
+        Self {
+            folder_only: true,
+            folders: folder.into_iter().collect(),
+            unsure: false,
+        }
+    }
+
+    pub(super) fn touches(&self, closed: &HashSet<(uuid::Uuid, uuid::Uuid)>) -> bool {
+        !self.folders.is_disjoint(closed)
+    }
+
+    pub(super) fn is_unsure(&self) -> bool {
+        self.unsure
+    }
+
     /// These folders are closed. Whether the title `id` is still open to the account: through
     /// another folder that listed it then, or through whatever lists it now.
     pub(super) fn survives(
@@ -188,8 +209,9 @@ impl MovieIdentity {
 pub(super) struct Catalogue {
     generation: u64,
     pages: BTreeMap<Shelf, Page>,
-    /// Where each row of [`Shelf::Opened`] comes from.
-    opened: HashMap<String, Source>,
+    /// Where the rows of [`Shelf::Opened`] and [`Shelf::Offered`] come from: a copy opens a title
+    /// only as long as what listed it does.
+    copies: HashMap<String, Source>,
 }
 
 #[derive(Default, Deserialize)]
@@ -493,7 +515,7 @@ impl Catalogue {
         }
         self.pages.retain(|&key, _| keep(key));
         if shelf == Shelf::Single {
-            self.opened.clear();
+            self.copies.clear();
         }
         // A final page can be empty after filtering a denied or duplicate
         // track. Keep the completion marker for the preceding pages.
@@ -567,14 +589,65 @@ impl Catalogue {
         rows.extend(self.rows(Shelf::Related).iter().take(240).cloned());
         self.update_with_identities(Shelf::Related, json!({"items":rows}), identities, viewing)?;
         // The server did not list this one here.
-        let mut rows = vec![row];
-        rows.extend(self.rows(Shelf::Opened).iter().take(240).cloned());
-        self.update(Shelf::Opened, json!({"items":rows}), viewing)?;
-        self.opened.insert(id.to_owned(), source);
-        let rows = self.pages.get(&Shelf::Opened).map(|page| &page.rows);
-        let kept = |id: &String| rows.is_some_and(|rows| rows.iter().any(|row| row["id"] == *id));
-        self.opened.retain(|id, _| kept(id));
+        self.keep_copies(Shelf::Opened, vec![(row, source)], 241, viewing)?;
         Ok(json!({"items":items}))
+    }
+
+    /// Put `fresh` in front of the copies on `shelf`, and let the oldest go beyond `limit`.
+    pub(super) fn keep_copies(
+        &mut self,
+        shelf: Shelf,
+        fresh: Vec<(Value, Source)>,
+        limit: usize,
+        viewing: &Viewing,
+    ) -> Result<(), Failure> {
+        let ids = |rows: &[Value]| -> HashSet<String> {
+            let ids = rows.iter().filter_map(|row| row["id"].as_str());
+            ids.map(str::to_owned).collect()
+        };
+        let mut rows: Vec<_> = fresh.iter().map(|(row, _)| row.clone()).collect();
+        let known = ids(&rows);
+        let old = self.rows(shelf).iter();
+        let old = old.filter(|row| row["id"].as_str().is_some_and(|id| !known.contains(id)));
+        rows.extend(old.cloned());
+        rows.truncate(limit);
+        self.update(shelf, json!({"items":rows}), viewing)?;
+        for (row, source) in fresh {
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
+            match self.copies.get_mut(id) {
+                Some(copy) => {
+                    copy.folder_only &= source.folder_only;
+                    copy.folders.extend(source.folders);
+                    copy.unsure = source.unsure;
+                }
+                None => {
+                    self.copies.insert(id.to_owned(), source);
+                }
+            }
+        }
+        let mut kept = ids(self.rows(Shelf::Opened));
+        kept.extend(ids(self.rows(Shelf::Offered)));
+        self.copies.retain(|id, _| kept.contains(id));
+        Ok(())
+    }
+
+    /// Where the copy of `id` comes from, when there is one.
+    pub(super) fn copy(&self, id: &str) -> Option<&Source> {
+        self.copies.get(id)
+    }
+
+    /// The titles that these folders have listed, as far as it is known here.
+    pub(super) fn titles_in(&self, closed: &HashSet<(uuid::Uuid, uuid::Uuid)>) -> HashSet<String> {
+        let pages = self.pages.iter().filter(
+            |(shelf, _)| matches!(shelf, Shelf::Children(r, p, _) if closed.contains(&(*r, *p))),
+        );
+        let rows = pages.flat_map(|(_, page)| &page.rows);
+        let listed = rows.filter_map(|row| row["id"].as_str());
+        let copies = self.copies.iter().filter(|(_, copy)| copy.touches(closed));
+        let copies = copies.map(|(id, _)| id.as_str());
+        listed.chain(copies).map(str::to_owned).collect()
     }
 
     pub(super) fn resolve_folder_movie_key(
@@ -641,10 +714,6 @@ impl Catalogue {
             }
         }
         map
-    }
-
-    pub(super) fn offered(&self) -> &[Value] {
-        self.rows(Shelf::Offered)
     }
 
     fn rows(&self, shelf: Shelf) -> &[Value] {
@@ -925,11 +994,12 @@ impl Catalogue {
             }
             _ => None,
         });
-        let opened = self.opened.get(id);
-        let before = opened.into_iter().flat_map(|source| &source.folders);
+        let copy = self.copies.get(id);
+        let before = copy.into_iter().flat_map(|source| &source.folders);
         Source {
-            folder_only: self.folder_only(id) && opened.is_none_or(|source| source.folder_only),
+            folder_only: self.folder_only(id) && copy.is_none_or(|source| source.folder_only),
             folders: folders.chain(before.copied()).collect(),
+            unsure: false,
         }
     }
 
@@ -946,24 +1016,49 @@ impl Catalogue {
         })
     }
 
-    /// The account may not open these folders, each under its library, any more.
-    pub(super) fn forget_folders(&mut self, closed: &HashSet<(uuid::Uuid, uuid::Uuid)>) {
+    /// The account may not open these folders, each under its library, any more. `titles` are what
+    /// they have listed for anybody: see [`Self::titles_in`].
+    pub(super) fn forget_folders(
+        &mut self,
+        closed: &HashSet<(uuid::Uuid, uuid::Uuid)>,
+        titles: &HashSet<String>,
+    ) {
         self.pages.retain(|shelf, _| match *shelf {
             Shelf::Children(root, parent, _)
             | Shelf::Music(root, parent, _, _)
             | Shelf::Tracks(root, parent, _) => !closed.contains(&(root, parent)),
             _ => true,
         });
-        // The page of an opened title is a copy. It goes with the last folder that listed the title,
-        // unless something else lists it now.
-        let copies = self.pages.remove(&Shelf::Opened);
-        let mut opened = std::mem::take(&mut self.opened);
-        opened.retain(|id, source| source.survives(closed, self, id));
-        self.opened = opened;
-        if let Some(mut page) = copies {
-            let open = |row: &Value| row["id"].as_str().map(|id| self.opened.contains_key(id));
-            page.rows.retain(|row| open(row) == Some(true));
-            self.pages.insert(Shelf::Opened, page);
+        // A copy goes with the last folder that listed the title, unless something else lists it
+        // now. The other copies do not count for that.
+        let shelves = [Shelf::Opened, Shelf::Offered];
+        let pages = shelves.map(|shelf| (shelf, self.pages.remove(&shelf)));
+        let mut copies = std::mem::take(&mut self.copies);
+        copies.retain(|id, source| {
+            if titles.contains(id) {
+                return source.survives(closed, self, id);
+            }
+            source.unsure |= source.folder_only && source.folders.is_empty();
+            true
+        });
+        for (shelf, page) in pages {
+            if let Some(mut page) = page {
+                let kept =
+                    |row: &Value| row["id"].as_str().is_some_and(|id| copies.contains_key(id));
+                page.rows.retain(kept);
+                self.pages.insert(shelf, page);
+            }
+        }
+        self.copies = copies;
+    }
+
+    /// The server does not list this title any more.
+    pub(super) fn forget_copy(&mut self, id: &str) {
+        self.copies.remove(id);
+        for shelf in [Shelf::Opened, Shelf::Offered] {
+            if let Some(page) = self.pages.get_mut(&shelf) {
+                page.rows.retain(|row| row["id"] != id);
+            }
         }
     }
 
