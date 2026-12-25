@@ -18,6 +18,17 @@ public sealed class FilmLookTests
         Assert.Equal([("speed", "1"), ("sub-scale", "1")], new FilmLook().Properties); // the rest may be from mpv.conf
     }
 
+    /// <summary>Also when there was none: mpv.conf may name one.</summary>
+    [Fact]
+    public void The_delay_and_the_loop_wait_until_the_film_has_loaded()
+    {
+        var look = new FilmLook { SubtitleDelay = -0.25, LoopFrom = 1.5, LoopTo = 3 };
+        Assert.Equal([("sub-delay", "-0.25"), ("ab-loop-a", "1.5"), ("ab-loop-b", "3")], look.OnceLoaded);
+        Assert.Equal([("sub-delay", "0"), ("ab-loop-a", "no"), ("ab-loop-b", "no")], new FilmLook().OnceLoaded);
+        Assert.DoesNotContain(look.Properties, property => property.Name is "sub-delay" or "ab-loop-a" or "ab-loop-b");
+        Assert.Same(look, new ParkedLane(MediaLane.Video, "/a.mkv", null) { Look = look }.Copy(0).Look); // under a song
+    }
+
     [Fact]
     public void A_choice_is_given_with_the_file_and_set_once_its_tracks_are_known()
     {
