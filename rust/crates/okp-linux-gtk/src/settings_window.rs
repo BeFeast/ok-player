@@ -638,8 +638,73 @@ pub(crate) fn watch_system_settings_theme(window: &gtk::Window, state: Rc<RefCel
     ensure_portal_color_scheme_watcher(window, state);
 }
 
-static PORTAL_DARK_SCHEME: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-2);
+/// What the desktop portal says about dark: yes, no, nothing, or one of the two below.
+static PORTAL_DARK_SCHEME: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(PORTAL_NOT_ASKED);
+const PORTAL_NOT_ASKED: i8 = -2;
+const PORTAL_ASKED: i8 = -3;
+/// The portal answered only after a window was shown without it.
+static PORTAL_WAS_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long the first window waits, so that it does not show in light first on a dark desktop. A
+/// portal that runs answers in a few milliseconds, and one that has to be started was measured at
+/// a tenth to less than half a second. One that does not come up answers after two minutes, and
+/// one that hangs never does.
+const PORTAL_WAIT: Duration = Duration::from_millis(500);
 
+type ThemeListener = Box<dyn Fn() + Send + 'static>;
+static THEME_LISTENERS: std::sync::Mutex<Vec<ThemeListener>> = std::sync::Mutex::new(Vec::new());
+
+fn tell_theme_listeners() {
+    if let Ok(listeners) = THEME_LISTENERS.lock() {
+        for listener in listeners.iter() {
+            listener();
+        }
+    }
+}
+
+/// The dark setting of the desktop portal. A thread asks once; the window waits [`PORTAL_WAIT`] at
+/// most, and an answer that comes later reaches it as a change of the setting does.
+fn portal_dark_scheme() -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    let ask = PORTAL_DARK_SCHEME.compare_exchange(
+        PORTAL_NOT_ASKED,
+        PORTAL_ASKED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    if ask.is_ok() {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("okp-portal-ask".to_owned())
+            .spawn(move || {
+                let encoded = match query_portal_color_scheme_once() {
+                    Some(true) => 1,
+                    Some(false) => 0,
+                    None => -1,
+                };
+                // A change that was signalled meanwhile is newer.
+                let _ = PORTAL_DARK_SCHEME.compare_exchange(
+                    PORTAL_ASKED,
+                    encoded,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                if answer.send(()).is_err() {
+                    PORTAL_WAS_LATE.store(true, Ordering::Release);
+                    tell_theme_listeners();
+                }
+            });
+        let _ = answered.recv_timeout(PORTAL_WAIT);
+        drop(answered); // before the look below: from here on the answer is a late one
+    }
+    match PORTAL_DARK_SCHEME.load(Ordering::Acquire) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// Waits for the portal, without a limit: never on the thread of the window.
 fn query_portal_color_scheme_once() -> Option<bool> {
     let conn = zbus::blocking::Connection::session().ok()?;
     let reply = conn
@@ -670,35 +735,11 @@ fn gtk_or_portal_dark_theme() -> bool {
     if env::var_os("OKP_GTK_THEME_PREVIEW").is_some() {
         return false;
     }
-    let cached = PORTAL_DARK_SCHEME.load(std::sync::atomic::Ordering::Acquire);
-    let known = if cached == -2 {
-        let probed = query_portal_color_scheme_once();
-        let encoded = match probed {
-            Some(true) => 1,
-            Some(false) => 0,
-            None => -1,
-        };
-        let _ = PORTAL_DARK_SCHEME.compare_exchange(
-            -2,
-            encoded,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        );
-        probed
-    } else {
-        match cached {
-            1 => Some(true),
-            0 => Some(false),
-            _ => None,
-        }
-    };
-    known.unwrap_or(false)
+    portal_dark_scheme().unwrap_or(false)
 }
 
 fn ensure_portal_color_scheme_watcher(window: &gtk::Window, state: Rc<RefCell<PlayerState>>) {
-    use std::sync::{Mutex, OnceLock};
-    type ThemeListener = Box<dyn Fn() + Send + 'static>;
-    static LISTENERS: OnceLock<Mutex<Vec<ThemeListener>>> = OnceLock::new();
+    static WATCHER: std::sync::Once = std::sync::Once::new();
 
     let (sender, receiver) = std::sync::mpsc::channel::<()>();
     {
@@ -715,8 +756,7 @@ fn ensure_portal_color_scheme_watcher(window: &gtk::Window, state: Rc<RefCell<Pl
         });
     }
 
-    let listeners = LISTENERS.get_or_init(|| {
-        let list = Mutex::new(Vec::<ThemeListener>::new());
+    WATCHER.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("okp-portal-theme".to_owned())
             .spawn(move || {
@@ -749,22 +789,20 @@ fn ensure_portal_color_scheme_watcher(window: &gtk::Window, state: Rc<RefCell<Pl
                             _ => -1,
                         };
                         PORTAL_DARK_SCHEME.store(encoded, std::sync::atomic::Ordering::Release);
-                        if let Some(list) = LISTENERS.get()
-                            && let Ok(guard) = list.lock()
-                        {
-                            for cb in guard.iter() {
-                                cb();
-                            }
-                        }
+                        tell_theme_listeners();
                     }
                 }
             });
-        list
     });
-    if let Ok(mut guard) = listeners.lock() {
-        guard.push(Box::new(move || {
+    let first = sender.clone();
+    if let Ok(mut listeners) = THEME_LISTENERS.lock() {
+        listeners.push(Box::new(move || {
             let _ = sender.send(());
         }));
+    }
+    // The answer may have come after the window was given its colours and before this.
+    if PORTAL_WAS_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = first.send(());
     }
 }
 
@@ -1997,6 +2035,216 @@ pub(crate) fn settings_section(title: &str) -> gtk::Box {
 mod tests {
     use super::*;
     use crate::tests::{descendants_with_class, on_gtk_thread, settle_main_loop, test_application};
+
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+    const PORTAL_TEST_DIR: &str = "OKP_TEST_PORTAL_DIR";
+
+    /// A portal that says dark, on the bus of the player.
+    struct DarkPortal;
+
+    #[zbus::interface(name = "org.freedesktop.portal.Settings")]
+    impl DarkPortal {
+        fn read_one(&self, _namespace: String, _key: String) -> zbus::zvariant::Value<'static> {
+            zbus::zvariant::Value::U32(1)
+        }
+    }
+
+    /// The portal is there from here on.
+    fn dark_portal() -> zbus::blocking::Connection {
+        zbus::blocking::connection::Builder::session()
+            .unwrap()
+            .serve_at(PORTAL_PATH, DarkPortal)
+            .unwrap()
+            .name(PORTAL)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    /// How often `what` happened to the portal's program.
+    fn times(dir: &Path, what: &str) -> usize {
+        fs::read_to_string(dir.join(what)).map_or(0, |lines| lines.lines().count())
+    }
+
+    /// Run `test` again in a process of its own, on a bus whose portal has to be started and does
+    /// not come up: its program gives up when the file `over` is there, or after 15 seconds, before
+    /// the bus does. What the player remembers of the portal is of that process too.
+    fn with_a_portal_that_does_not_come_up(test: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("portal");
+        okp_test_fixtures::write_executable(
+            &program,
+            format!(
+                "#!/bin/sh\ncd '{}'\necho >>asked\nn=0\nwhile [ ! -e over ] && [ $n -lt 150 ]; do sleep 0.1; n=$((n+1)); done\necho >>gave-up\nexit 1\n",
+                dir.path().display()
+            ),
+        );
+        let bus = crate::file_reveal::test_bus::PrivateBus::with_activatable(&[(
+            PORTAL,
+            program.to_str().unwrap(),
+        )]);
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg(format!("settings_window::tests::{test}"))
+            .env(PORTAL_TEST_DIR, dir.path())
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            .env_remove("GTK_THEME")
+            .env_remove("OKP_SETTINGS_COLOR_SCHEME")
+            .env_remove("OKP_IDLE_THEME")
+            .env_remove("OKP_GTK_THEME_PREVIEW")
+            .output()
+            .unwrap();
+        // The player that the test leaves does not wait for an answer either.
+        let at_the_end = times(dir.path(), "gave-up");
+        fs::write(dir.path().join("over"), "").unwrap();
+        // Its program is gone before its directory is.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while times(dir.path(), "gave-up") < times(dir.path(), "asked") && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if let Ok(before) = fs::read_to_string(dir.path().join("leaves")) {
+            assert_eq!(before.parse(), Ok(at_the_end), "the exit waited");
+        }
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            settle_main_loop(1);
+        }
+    }
+
+    /// Settings, opened after the main window has asked for its colours.
+    fn settings_beside_a_silent_portal(
+        dir: &Path,
+    ) -> (
+        gtk::Window,
+        gtk::ApplicationWindow,
+        Rc<RefCell<PlayerState>>,
+    ) {
+        let app = test_application();
+        let parent = gtk::ApplicationWindow::builder().application(&app).build();
+        let state = Rc::new(RefCell::new(PlayerState {
+            settings: settings::SettingsStore::open_at(dir.join("settings.json")),
+            ..PlayerState::default()
+        }));
+        // Newer versions of GTK have waited for the portal themselves by now.
+        let before = times(dir, "gave-up");
+        // As the main window does, before it exists.
+        let first = resolve_live_appearance(&state.borrow().settings);
+        open_settings_window(&parent, Rc::clone(&state), Rc::new(StatusToast::new()));
+        let window = existing_companion_window(&state, CompanionWindowKind::Settings).unwrap();
+        assert_eq!(times(dir, "gave-up"), before, "the window waited");
+        assert!(!first.is_dark() && !window.has_css_class("is-dark"));
+        until("the portal is asked", || times(dir, "asked") > before);
+        (window, parent, state)
+    }
+
+    /// #1642
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_window_opens_before_the_portal_has_answered_and_takes_its_answer_later() {
+        let Some(dir) = env::var_os(PORTAL_TEST_DIR).map(PathBuf::from) else {
+            with_a_portal_that_does_not_come_up(
+                "a_window_opens_before_the_portal_has_answered_and_takes_its_answer_later",
+            );
+            return;
+        };
+        on_gtk_thread(move || {
+            let (window, parent, state) = settings_beside_a_silent_portal(&dir);
+            // It comes up after all.
+            let _portal = dark_portal();
+            until("the window is dark", || window.has_css_class("is-dark"));
+            // The main window takes its colours first and listens once it is built. The answer may
+            // come between the two.
+            let late = gtk::Window::new();
+            watch_system_settings_theme(&late, state);
+            until("the late window is dark", || late.has_css_class("is-dark"));
+            late.destroy();
+            window.destroy();
+            parent.destroy();
+        });
+    }
+
+    /// #1642
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_portal_that_failed_is_asked_once_and_a_later_change_of_the_desktop_still_arrives() {
+        let Some(dir) = env::var_os(PORTAL_TEST_DIR).map(PathBuf::from) else {
+            with_a_portal_that_does_not_come_up(
+                "a_portal_that_failed_is_asked_once_and_a_later_change_of_the_desktop_still_arrives",
+            );
+            return;
+        };
+        on_gtk_thread(move || {
+            let (window, parent, state) = settings_beside_a_silent_portal(&dir);
+            fs::write(dir.join("over"), "").unwrap();
+            until("it gives up", || {
+                times(&dir, "gave-up") == times(&dir, "asked")
+                    && PORTAL_DARK_SCHEME.load(std::sync::atomic::Ordering::Acquire) == -1
+            });
+            let asked = times(&dir, "asked");
+            for _ in 0..20 {
+                assert!(!resolve_live_appearance(&state.borrow().settings).is_dark());
+                settle_main_loop(1);
+            }
+            assert_eq!(times(&dir, "asked"), asked, "asked again");
+
+            // The portal is there now, and the viewer changes the desktop to dark.
+            let portal = dark_portal();
+            until("the window is dark", || {
+                let dark = zbus::zvariant::Value::U32(1);
+                let change = ("org.freedesktop.appearance", "color-scheme", dark);
+                portal
+                    .emit_signal(
+                        None::<&str>,
+                        PORTAL_PATH,
+                        "org.freedesktop.portal.Settings",
+                        "SettingChanged",
+                        &change,
+                    )
+                    .unwrap();
+                window.has_css_class("is-dark")
+            });
+            window.destroy();
+            parent.destroy();
+        });
+    }
+
+    /// #1642
+    #[test]
+    #[ignore = "requires GTK on Wayland or X11"]
+    fn a_portal_that_never_answers_holds_up_neither_the_next_look_nor_the_exit() {
+        let Some(dir) = env::var_os(PORTAL_TEST_DIR).map(PathBuf::from) else {
+            with_a_portal_that_does_not_come_up(
+                "a_portal_that_never_answers_holds_up_neither_the_next_look_nor_the_exit",
+            );
+            return;
+        };
+        on_gtk_thread(move || {
+            let (window, parent, state) = settings_beside_a_silent_portal(&dir);
+            let before = times(&dir, "gave-up");
+            let began = Instant::now();
+            // Buttons and pictures of the Appearance page look on every click and every frame.
+            for _ in 0..1000 {
+                assert!(!resolve_live_appearance(&state.borrow().settings).is_dark());
+            }
+            // With a wait for each this were over eight minutes.
+            assert!(began.elapsed() < Duration::from_secs(10));
+            window.destroy();
+            parent.destroy();
+            fs::write(dir.join("leaves"), before.to_string()).unwrap();
+        });
+    }
 
     #[test]
     #[ignore = "requires GTK on Wayland or X11"]

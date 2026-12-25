@@ -491,6 +491,17 @@ fn take_file_loaded(run: &Run) {
     }
 }
 
+/// For a file that is opened over another: until it has loaded, the engine shows the length of the
+/// one before, which is enough for [`Run::until_loaded`], and a seek would be lost with that one.
+fn until_file_loaded(run: &Run) {
+    let deadline = Instant::now() + LIMIT;
+    while run.state.borrow().media_load_state != network_media::MediaLoadState::Playing {
+        assert!(Instant::now() < deadline, "the file never loaded");
+        take_file_loaded(run);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_file_opened_over_another_starts_from_its_own_place() {
     // The place History remembers, and one that a link or a command line names.
@@ -522,12 +533,7 @@ fn a_file_opened_over_another_starts_from_its_own_place() {
         try_pending_resume(&run.state, before);
         assert_eq!(pending(), Some(place), "the first file took the seek");
 
-        let deadline = Instant::now() + LIMIT;
-        while run.state.borrow().media_load_state != network_media::MediaLoadState::Playing {
-            assert!(Instant::now() < deadline, "the second file never loaded");
-            take_file_loaded(&run);
-            thread::sleep(Duration::from_millis(5));
-        }
+        until_file_loaded(&run);
         // Some streams tell their length later than they load.
         try_pending_resume(&run.state, 0.0);
         assert_eq!(pending(), Some(place));
@@ -3168,10 +3174,14 @@ fn an_ordinary_queue_that_comes_to_a_track_seen_in_private_tells_of_it_again() {
         let source = current_history_source(&run.state.borrow());
         assert_eq!(source, Some(folder.item(2)));
         assert_eq!(marks(&run, &folder.item(2)), (false, true), "it loads");
-        run.until_loaded();
-        run.until("the place before the session", |run| {
-            (59.5..80.0).contains(&run.position())
-        });
+        until_file_loaded(&run);
+        // The place before the session.
+        let place = run.state.borrow().pending_resume;
+        assert_eq!(place.map(|place| place.target.seconds), Some(60.0));
+        let asked = Instant::now();
+        try_pending_resume(&run.state, 120.0); // as the window does once it knows the length
+        run.until("it goes on there", |run| run.position() >= 59.5);
+        assert!(asked.elapsed().as_secs() < 45, "it played there by itself");
         run.is_public();
         assert_eq!(marks(&run, &folder.item(2)), (false, false));
     }
