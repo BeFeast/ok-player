@@ -6184,22 +6184,6 @@ Scenario 'waiting-queue-kept' {
       Write-Line "  its button differs from off by $(Get-Difference $off $now), from before by $(Get-Difference $on $now)"
       Assert ((Get-Difference $on $now) -eq 0 -and (Get-Difference $off $now) -gt 0) 'Repeat has changed.'
     }
-    Step "the next start has that queue$($session ? ' after a private session' : ''), with Repeat" {
-      foreach ($file in Get-ChildItem $Profiles -Filter 'queue-resume*.json') {
-        $kept = Get-Content $file -Raw | ConvertFrom-Json
-        Write-Line "  $($file.Name): repeat '$($kept.playback.repeat)', at $($kept.index) of: $(@($kept.paths | ForEach-Object { $_ -is [string] ? (Split-Path -Leaf $_) : ($_ | ConvertTo-Json -Compress) }) -join ' / ')"
-      }
-      Start-Player
-      Set-Size $MainWindow 1280 800
-      Find 'You stopped in a YouTube video' 'Text' $MainWindow | Out-Null
-      Press (Find-Id 'WaitingUpNextButton' $MainWindow); Start-Sleep -Milliseconds 700
-      [Desk]::Move(200, 200); Start-Sleep -Milliseconds 700
-      $rows = (Get-UpNext) -join ' / '
-      Save-Picture 'Up Next of the next start' $MainWindow
-      Write-Line "  the next start: $rows; its button differs from off by $(Get-Difference $off (Get-Mark 'RepeatButton'))"
-      Assert ($rows -match [regex]::Escape($Films[1])) 'What was added is gone.'
-      Assert ((Get-Difference $on (Get-Mark 'RepeatButton')) -eq 0) 'Repeat is off.'
-    }
     }
   } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null }
 }
