@@ -126,7 +126,8 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         Focus(FocusState.Programmatic); // the button that was pressed is gone
     }
 
-    /// <summary>What the title in front waits for, on Home and in History.</summary>
+    /// <summary>What the title in front waits for, on Home and in History. Its Up Next button follows the queue: see
+    /// <see cref="RebuildUpNext"/>.</summary>
     /// <returns>Whether the bar is shown.</returns>
     private bool ShowWaitingBar(bool onPage)
     {
@@ -138,7 +139,6 @@ public sealed partial class PlayerView : IQueueReturnPlayer
             WaitingHeading.Text = "The queue has stopped";
             (WaitingReason.Text, WaitingButtonText.Text) = (ParkedLane.DisplayTitle(WaitingName(_currentPath!)), "Play");
             WaitingTime.Text = string.Empty;
-            WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
             return true;
         }
         if (waiting is null)
@@ -148,7 +148,6 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         WaitingReason.Text = untried ? WaitingName(waiting.Row) : waiting.Reason;
         WaitingButtonText.Text = untried ? "Play" : "Retry";
         WaitingTime.Text = FormatPreviewTime(waiting.Position);
-        WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
         return true;
     }
 

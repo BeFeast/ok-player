@@ -2980,6 +2980,7 @@ public sealed partial class PlayerView : UserControl
         RefreshUpNextSearch(count);
         UpNextList.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
         UpNextEmpty.Visibility = hasFolder ? Visibility.Collapsed : Visibility.Visible;
+        WaitingUpNextButton.Visibility = VisIf(hasFolder); // on the bar of a queue that waits, which stays as it is
         QueueFilesButton.IsEnabled = _currentPath is not null;
         ClearQueueItem.IsEnabled = count > 1 && cur >= 0;
         RefreshModeButtons();
