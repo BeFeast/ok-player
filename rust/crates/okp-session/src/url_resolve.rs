@@ -3311,6 +3311,13 @@ impl SessionUrlResolver {
             });
     }
 
+    /// Whether the last lookup left out the cookies that the viewer has set up, because a
+    /// private session was on during it. A retry uses them.
+    #[must_use]
+    pub fn sign_in_left_out(&self) -> bool {
+        !self.private && self.cookies_withheld && self.external_cookies.is_some()
+    }
+
     fn sign_in_offer(&self, job: &Job) -> SignInOffer {
         if job.video_id.is_none() {
             return SignInOffer::Unavailable;
@@ -3343,7 +3350,7 @@ impl SessionUrlResolver {
                 SignInOffer::PrivateSession
             } else if job.tried.contains(&AccessStep::SignedIn) {
                 SignInOffer::AlreadySignedIn
-            } else if self.cookies_withheld && self.external_cookies.is_some() {
+            } else if self.sign_in_left_out() {
                 SignInOffer::LeftOut
             } else {
                 SignInOffer::ConfigureSettings
@@ -4311,6 +4318,7 @@ printf '{"title":"%s","duration":50,"url":"http://127.0.0.1:9/movie.mp4?expire=4
                 panic!("{:?}", done.outcome);
             };
             assert_eq!(sign_in, SignInOffer::LeftOut, "account: {account}");
+            assert_eq!(resolver.sign_in_left_out(), !account);
         }
     }
 
