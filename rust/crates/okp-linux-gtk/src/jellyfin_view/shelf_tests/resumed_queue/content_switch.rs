@@ -645,10 +645,17 @@ fn the_switch_says_what_it_ended_and_leaves_no_loading_page() {
             folder.entries.push(photo.clone());
         }
         player.library.open_photo(&photo);
-        let window = player.library.photo_window.upgrade().expect("a window");
-        assert!(window.is_visible());
+        player.library.open_photo(&photo);
+        let windows: Vec<_> = {
+            let open = player.library.photo_windows.borrow();
+            open.iter()
+                .map(|window| window.upgrade().unwrap())
+                .collect()
+        };
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().all(|window| window.is_visible()));
         player.library.set_show_adult(false);
-        assert!(!window.is_visible());
+        assert!(windows.iter().all(|window| !window.is_visible()));
     });
 }
 

@@ -659,8 +659,8 @@ pub(crate) struct LibrarySurface {
     songs_hidden: Cell<bool>,
     /// Bumps with every film and album that is chosen here or from a phone.
     choice: Cell<u64>,
-    /// The photo that is open in a window of its own.
-    photo_window: glib::WeakRef<gtk::Window>,
+    /// The photos that are open, each in a window of its own.
+    photo_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
     /// When the albums of the Music page could not be read. They are asked for again.
@@ -931,7 +931,7 @@ impl LibrarySurface {
             plain_roots: RefCell::default(),
             songs_hidden: Cell::new(false),
             choice: Cell::new(0),
-            photo_window: glib::WeakRef::new(),
+            photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
             albums_failed: Cell::new(None),
             albums_missing: RefCell::default(),
@@ -1986,8 +1986,10 @@ impl LibrarySurface {
         while let Some(child) = self.details_box.first_child() {
             self.details_box.remove(&child);
         }
-        if let Some(photo) = self.photo_window.upgrade() {
-            photo.destroy();
+        for photo in self.photo_windows.take() {
+            if let Some(photo) = photo.upgrade() {
+                photo.destroy();
+            }
         }
         self.status.set_visible(false); // nobody hears what was loading
         self.render_collections();
@@ -3317,7 +3319,10 @@ impl LibrarySurface {
             .default_height(720)
             .modal(false)
             .build();
-        self.photo_window.set(Some(&win));
+        let mut windows = self.photo_windows.borrow_mut();
+        windows.retain(|window| window.upgrade().is_some());
+        windows.push(win.downgrade());
+        drop(windows);
         if let Some(parent) = self
             .page
             .root()
