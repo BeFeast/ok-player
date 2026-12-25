@@ -430,12 +430,16 @@ impl EventPump {
         self.shared.entry_floor.load(Ordering::Acquire) + 1
     }
 
-    pub(crate) fn begin_media_load(&self) {
+    /// `path` is the local file that loads. One that repeats keeps its performer and album.
+    pub(crate) fn begin_media_load(&self, path: Option<&Path>) {
+        let repeats = path.is_some() && lock(&self.shared.media_source).as_deref() == path;
         let mut snapshot = lock(&self.shared.snapshot);
         snapshot.video_dimensions = None;
         snapshot.media_info = None;
         snapshot.media_info_entry = None;
-        snapshot.audio_metadata = None;
+        if !repeats {
+            snapshot.audio_metadata = None;
+        }
         drop(snapshot);
         lock(&self.shared.diagnostic_messages).clear();
         self.shared

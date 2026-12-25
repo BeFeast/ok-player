@@ -2170,7 +2170,7 @@ impl Mpv {
     /// against [`EntryEvent::playlist_entry_id`].
     pub fn load_file_entry(&self, path: &Path) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(Some(path));
         }
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
@@ -2202,7 +2202,7 @@ impl Mpv {
         queue: impl FnOnce(&[*const c_char]) -> Result<(), MpvError>,
     ) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(Some(path));
         }
         let command = CString::new("loadfile")?;
         let path = path_to_cstring(path)?;
@@ -2229,7 +2229,7 @@ impl Mpv {
         ytdl_format: Option<&str>,
     ) -> Result<(), MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(None);
         }
 
         let args = load_url_command_args(url, ytdl_format, self.loadfile_has_index);
@@ -2248,7 +2248,7 @@ impl Mpv {
         options: &[(&str, String)],
     ) -> Result<Option<i64>, MpvError> {
         if let Some(pump) = self.pump.as_ref() {
-            pump.begin_media_load();
+            pump.begin_media_load(None);
         }
         let args = load_command_args(target, options, self.loadfile_has_index);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -5056,12 +5056,33 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
+        let is_tagged = || {
+            mpv.observed_audio_metadata()
+                .is_some_and(|tags| tags.artist.as_deref() == Some("Private Artist"))
+        };
+        // Repeat One: the same song again keeps them all the way.
+        mpv.load_file_async(&song).unwrap();
+        mpv.set_media_source(Some(song.clone()));
+        until("the tags are read", &is_tagged);
+        let _ = mpv.take_lifecycle_events();
+        mpv.set_paused(false).unwrap();
+        until("it ends", &|| {
+            let mut events = mpv.take_lifecycle_events().into_iter();
+            events.any(|event| matches!(event, MpvEvent::EndFile { reason, .. } if reason.is_eof()))
+        });
+        assert!(is_tagged());
+        mpv.load_file_async(&song).unwrap();
+        assert!(is_tagged());
+        mpv.set_paused(true).unwrap();
+        mpv.stop_sync().unwrap();
+        mpv.set_media_source(None);
+
         type Leave = fn(&Mpv, &Path);
         let ways: [(&str, bool, Leave); 4] = [
             ("stopped", true, |mpv, _| mpv.stop().unwrap()),
             ("stopped at once", true, |mpv, _| mpv.stop_sync().unwrap()),
             ("another load", true, |mpv, root| {
-                // Nothing answers there, so it is still loading.
+                // Whatever comes of it, the song is over.
                 let _ = mpv.load_file_async(&root.join("gone.wav"));
             }),
             // As a read that was under way sees it.
@@ -5071,13 +5092,10 @@ mod tests {
         ];
         for (how, at_once, leave) in ways {
             mpv.load_file_async(&song).unwrap();
-            until("the tags are read", &|| {
-                mpv.observed_audio_metadata()
-                    .is_some_and(|tags| tags.artist.as_deref() == Some("Private Artist"))
-            });
+            until("the tags are read", &is_tagged);
             let reader = RawReader::new(mpv.handle);
             assert_eq!(
-                reader.media_title().unwrap().as_deref(),
+                reader.get_string("media-title").unwrap().as_deref(),
                 Some("Private Title")
             );
             assert_eq!(
