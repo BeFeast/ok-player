@@ -6435,6 +6435,20 @@ Scenario 'silent-disk' {
     $Kept | Set-Content $Document -NoNewline # the disk is back
     Start-Player
     & $assertBack 'the start with the disk'
+    Stop-Player
+  }
+  # By now Windows knows that this network is away, and says so at once.
+  Step 'a queue whose disk is away is there again once the disk is back' {
+    Start-OnSilentDisk
+    Start-Sleep -Seconds 2
+    Stop-Player
+    $left = & $documents
+    $watch = [Diagnostics.Stopwatch]::StartNew(); [IO.File]::Exists('\\10.255.255.1\films\film.mkv') | Out-Null
+    Write-Line "  the answer takes $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s; on disk: '$left'"
+    Assert $left 'The document is gone.'
+    $Kept | Set-Content $Document -NoNewline
+    Start-Player
+    & $assertBack 'the start with the disk back'
   }
 }
 Scenario 'silent-disk-clear' {
