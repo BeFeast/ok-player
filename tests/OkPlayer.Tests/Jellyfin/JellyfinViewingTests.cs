@@ -181,7 +181,7 @@ public sealed class JellyfinViewingTests : IDisposable
     }
 
     [Fact]
-    public async Task Home_offers_the_kept_place_and_follows_a_stopped_film()
+    public Task Home_offers_the_kept_place_and_follows_a_stopped_film() => Ui.RunAsync(async () =>
     {
         using var browser = new JellyfinBrowser(Service, () => true);
         double Place() => browser.Current.Sections.Single(s => s.Title == "Continue watching").Entries.Single().Video!.Position;
@@ -196,7 +196,7 @@ public sealed class JellyfinViewingTests : IDisposable
         await Until(() => Core.Requests("history").Count == 2);
         await browser.Background;
         Assert.Equal(1200, Place());
-    }
+    });
 
     [Fact]
     public async Task Every_frame_may_be_observed_but_the_core_is_not_asked_every_time()
