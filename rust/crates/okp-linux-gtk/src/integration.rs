@@ -4,6 +4,10 @@ use std::rc::Weak;
 
 const CHECKING: &str = "Checking…";
 const NO_ANSWER: &str = "No answer";
+/// Diagnostics that come later than this after the press are not put into the clipboard by
+/// themselves.
+const COPY_AT_ONCE: Duration = Duration::from_secs(1);
+const DIAGNOSTICS_ARE_READY: &str = "Diagnostics are ready. Press Copy Diagnostics again.";
 const XDG_MIME_IS_SILENT: &str =
     "xdg-mime does not answer, so whether it names OK Player for them is not known.";
 /// How long one answer of a desktop tool is waited for, on a thread of its own. The tools are
@@ -30,13 +34,28 @@ struct IntegrationPage {
     status: gtk::Label,
     /// Counts the questions: only the answer to the last one is shown.
     asked: Cell<u64>,
+    /// The diagnostics that came too late to be copied without a further press.
+    report: RefCell<Option<String>>,
 }
 
 impl IntegrationPage {
-    /// Read this user's desktop, show it, then call `then`.
-    fn read(self: &Rc<Self>, then: impl FnOnce(&Self, &LinuxIntegrationSnapshot) + 'static) {
+    /// What was found out before is old now.
+    fn asks_anew(&self) -> u64 {
+        self.report.take();
         let asked = self.asked.get() + 1;
         self.asked.set(asked);
+        asked
+    }
+
+    fn copy(&self, status_toast: &StatusToast, report: &str) {
+        self.status.clipboard().set_text(report);
+        self.status.set_text("Integration diagnostics copied.");
+        status_toast.show("Diagnostics copied");
+    }
+
+    /// Read this user's desktop, show it, then call `then`.
+    fn read(self: &Rc<Self>, then: impl FnOnce(&Self, &LinuxIntegrationSnapshot) + 'static) {
+        let asked = self.asks_anew();
         let page = Rc::clone(self);
         glib::spawn_future_local(async move {
             let answer = gtk::gio::spawn_blocking(LinuxIntegrationSnapshot::capture).await;
@@ -87,7 +106,7 @@ impl IntegrationPage {
             return;
         }
         // An earlier question does not say how it ends.
-        self.asked.set(self.asked.get() + 1);
+        self.asks_anew();
         self.make_default.set_sensitive(false);
         self.status.set_text("Setting the default apps…");
         let (saved, made) = mpsc::channel::<()>();
@@ -163,6 +182,7 @@ pub(crate) fn settings_integration_section(
         refresh: refresh.clone(),
         status: status.clone(),
         asked: Cell::new(0),
+        report: RefCell::new(None),
     });
     section.append(&uri_links_toggle_row(
         mimeapps::user_config_home()
@@ -234,40 +254,35 @@ pub(crate) fn settings_integration_section(
     copy.add_css_class("okp-settings-button");
     let copy_page = Rc::clone(&page);
     copy.connect_clicked(move |button| {
+        if let Some(report) = copy_page.report.take() {
+            copy_page.copy(&status_toast, &report);
+            return;
+        }
         button.set_sensitive(false);
         let (button, page, toast) = (
             button.clone(),
             Rc::clone(&copy_page),
             Rc::clone(&status_toast),
         );
-        // What the viewer copies until the answer is there is theirs.
-        let clipboard = button.clipboard();
-        let taken = Rc::new(Cell::new(false));
-        let watched = {
-            let taken = Rc::clone(&taken);
-            clipboard.connect_changed(move |_| taken.set(true))
-        };
+        let pressed = Instant::now();
         glib::spawn_future_local(async move {
             while MAKING_DEFAULT.get() {
                 page.status.set_text(STILL_MAKING_DEFAULT);
                 glib::timeout_future(Duration::from_millis(100)).await;
             }
             let snapshot = gtk::gio::spawn_blocking(LinuxIntegrationSnapshot::capture).await;
-            clipboard.disconnect(watched);
             button.set_sensitive(true);
             let Ok(snapshot) = snapshot else {
                 return;
             };
-            if taken.get() {
-                page.status.set_text(
-                    "Diagnostics not copied: something else was copied meanwhile. Choose Copy Diagnostics again.",
-                );
-                toast.show("Diagnostics not copied");
-                return;
+            let report = linux_integration_diagnostics(&snapshot);
+            if pressed.elapsed() < COPY_AT_ONCE {
+                page.copy(&toast, &report);
+            } else {
+                // The clipboard may be somebody else's by now.
+                page.report.replace(Some(report));
+                page.status.set_text(DIAGNOSTICS_ARE_READY);
             }
-            clipboard.set_text(&linux_integration_diagnostics(&snapshot));
-            page.status.set_text("Integration diagnostics copied.");
-            toast.show("Diagnostics copied");
         });
     });
     actions.append(&copy);
@@ -505,6 +520,7 @@ pub(crate) struct XdgMime {
     environment: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
     /// How long one answer is waited for.
     limit: Duration,
+    tools: &'static Tools,
     /// It did not answer in time, and is not asked again.
     silent: Cell<bool>,
 }
@@ -516,6 +532,7 @@ impl XdgMime {
             program,
             environment: None,
             limit: TOOL_LIMIT,
+            tools: &TOOLS,
             silent: Cell::new(false),
         })
     }
@@ -527,6 +544,7 @@ impl XdgMime {
             program,
             environment: None,
             limit: TOOL_LIMIT,
+            tools: &TOOLS,
             silent: Cell::new(false),
         }
     }
@@ -541,6 +559,7 @@ impl XdgMime {
             program,
             environment: Some(environment),
             limit: TOOL_LIMIT,
+            tools: &TOOLS,
             silent: Cell::new(false),
         }
     }
@@ -552,7 +571,7 @@ impl XdgMime {
             if let Some(environment) = &self.environment {
                 command.env_clear().envs(environment.iter().cloned());
             }
-            if let Some(output) = output_within(command.args(arguments), self.limit)? {
+            if let Some(output) = output_within(self.tools, command.args(arguments), self.limit)? {
                 return Ok(output);
             }
             self.silent.set(true);
@@ -603,27 +622,71 @@ impl XdgMime {
     }
 }
 
-/// The process groups of the tools that run now.
-static RUNNING_TOOLS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+/// The tools that run now, and whether the player lets them.
+#[derive(Debug, Default)]
+struct Tools(Mutex<ToolsState>);
 
-fn running_tools() -> std::sync::MutexGuard<'static, Vec<libc::pid_t>> {
-    RUNNING_TOOLS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+#[derive(Debug, Default)]
+struct ToolsState {
+    /// Their process groups.
+    running: Vec<libc::pid_t>,
+    /// The player ends: nobody would end a tool that is silent after it.
+    ended: bool,
 }
 
-/// The player ends: nobody would end a tool that is silent after it.
-pub(crate) fn end_tools() {
-    for group in running_tools().drain(..) {
-        unsafe { libc::kill(-group, libc::SIGKILL) };
+static TOOLS: Tools = Tools(Mutex::new(ToolsState {
+    running: Vec::new(),
+    ended: false,
+}));
+
+impl Tools {
+    fn state(&self) -> std::sync::MutexGuard<'_, ToolsState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn end(&self) {
+        let mut state = self.state();
+        state.ended = true;
+        for group in state.running.drain(..) {
+            end_group(group);
+        }
+    }
+
+    /// Whether `group` may go on. One that comes too late is ended at once.
+    fn begins(&self, group: libc::pid_t) -> bool {
+        let mut state = self.state();
+        if state.ended {
+            end_group(group);
+        } else {
+            state.running.push(group);
+        }
+        !state.ended
     }
 }
 
+fn end_group(group: libc::pid_t) {
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+}
+
+/// End the tools that run, and start no other.
+pub(crate) fn end_tools() {
+    TOOLS.end();
+}
+
 /// Run `command` and take what it prints, or end it with everything it started when it has not
-/// ended after `limit`.
-fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<Output>> {
+/// ended after `limit`. One that the end of the player has ended did not answer either.
+fn output_within(
+    tools: &Tools,
+    command: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<Output>> {
     use std::os::unix::process::CommandExt;
 
+    if tools.state().ended {
+        return Ok(None);
+    }
     let deadline = Instant::now() + limit;
     command
         .process_group(0)
@@ -632,12 +695,13 @@ fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Opti
         .stderr(Stdio::null());
     // The player may also end without a word. The kernel ends the tool with this thread, which
     // waits for it here; what the tool has started is left to [`end_tools`].
+    let player = libc::pid_t::try_from(std::process::id()).map_err(std::io::Error::other)?;
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::getppid() == 1 {
+            if libc::getppid() != player {
                 libc::raise(libc::SIGKILL);
             }
             Ok(())
@@ -645,7 +709,7 @@ fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Opti
     }
     let mut child = okp_core::process_spawn::spawn(command)?;
     let group = libc::pid_t::try_from(child.id()).map_err(std::io::Error::other)?;
-    running_tools().push(group);
+    let mut silent = !tools.begins(group);
     let mut pipe = child.stdout.take().expect("the output is piped");
     let (send, printed) = mpsc::channel();
     thread::spawn(move || {
@@ -656,14 +720,13 @@ fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Opti
     // Its number belongs to the group until it is waited for: under the lock of the list, so
     // that no other group is ended for it.
     let mut ended = || -> std::io::Result<Option<ExitStatus>> {
-        let mut running = running_tools();
+        let mut state = tools.state();
         let status = child.try_wait()?;
         if status.is_some() {
-            running.retain(|running| *running != group);
+            state.running.retain(|running| *running != group);
         }
         Ok(status)
     };
-    let mut silent = false;
     let stdout = printed.recv_timeout(limit).unwrap_or_else(|_| {
         silent = true;
         Vec::new()
@@ -671,9 +734,10 @@ fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<Opti
     loop {
         if silent || Instant::now() >= deadline {
             silent = true;
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+            end_group(group);
         }
         if let Some(status) = ended()? {
+            silent |= tools.state().ended;
             return Ok((!silent).then_some(Output {
                 status,
                 stdout,
@@ -1387,7 +1451,7 @@ pub(crate) fn refresh_linux_desktop_database() -> Result<String, String> {
         .filter(|dir| user_data_home().is_some_and(|home| dir == &home.join("applications")))
     {
         attempted.push(dir.clone());
-        match output_within(Command::new(&updater).arg(&dir), TOOL_LIMIT) {
+        match output_within(&TOOLS, Command::new(&updater).arg(&dir), TOOL_LIMIT) {
             Ok(Some(output)) if output.status.success() => {
                 return Ok(format!("Refreshed {}.", dir.to_string_lossy()));
             }
@@ -1461,7 +1525,8 @@ pub(crate) fn linux_integration_diagnostics(snapshot: &LinuxIntegrationSnapshot)
             if silent { "no answer" } else { "unavailable" }.to_owned()
         });
     let mut uri_scheme = snapshot.uri_scheme.diagnostics();
-    if snapshot.uri_scheme.default.is_none()
+    if snapshot.uri_scheme.advertised
+        && snapshot.uri_scheme.default.is_none()
         && snapshot.xdg_mime_is_silent()
         && let Some((handling, _)) = uri_scheme.split_once("; ")
     {
@@ -1542,12 +1607,12 @@ mod tests {
     /// What the page and Copy Diagnostics say without an answer claims nothing.
     #[test]
     fn a_silent_xdg_mime_is_nowhere_taken_for_an_answer() {
-        let snapshot = |handling| LinuxIntegrationSnapshot {
+        let snapshot = |handling, advertised| LinuxIntegrationSnapshot {
             desktop_entry_path: None,
             registered_key_mimes: 0,
             default_key_mimes: None,
             uri_scheme: UriSchemeState {
-                advertised: true,
+                advertised,
                 handling,
                 default: None,
             },
@@ -1555,7 +1620,10 @@ mod tests {
             update_desktop_database_available: true,
         };
         for handling in [true, false] {
-            let snapshot = snapshot(handling);
+            // No entry names the scheme: that is known without the tool.
+            let missing = linux_integration_diagnostics(&snapshot(handling, false));
+            assert!(missing.contains("; missing"), "{missing}");
+            let snapshot = snapshot(handling, true);
             assert_eq!(linux_integration_tools_value(&snapshot), NO_ANSWER);
             let report = linux_integration_diagnostics(&snapshot);
             assert_eq!(report.matches("no answer").count(), 3, "{report}");
@@ -1573,7 +1641,7 @@ mod tests {
             restore_default_on_enable: false,
             restored_default: false,
         };
-        let said = link_toggle_answer(false, change, &snapshot(false));
+        let said = link_toggle_answer(false, change, &snapshot(false, true));
         assert!(
             said.contains("does not answer") && !said.contains("removed"),
             "{said}"
@@ -1583,19 +1651,20 @@ mod tests {
     #[test]
     fn a_tool_that_is_silent_ends_with_the_player() {
         let dir = tempfile::tempdir().unwrap();
-        let program = waiting_xdg_mime(dir.path());
-        let mut xdg_mime = XdgMime::find_at(program);
+        let tools: &'static Tools = Box::leak(Box::default());
+        let mut xdg_mime = XdgMime::find_at(waiting_xdg_mime(dir.path()));
         xdg_mime.limit = Duration::from_secs(120); // nothing else ends it here
-        let asks = thread::spawn(move || xdg_mime.query_default("video/mp4"));
+        xdg_mime.tools = tools;
+        // All the types, one after another: the end of one starts no other.
+        let asks = thread::spawn(move || {
+            let count = count_default_key_media_mimes(&xdg_mime);
+            xdg_mime.unless_silent(count)
+        });
         let deadline = Instant::now() + Duration::from_secs(20);
         let ours = || {
             let asked = asked(dir.path());
             let first = asked.first()?.split(' ').next()?.parse().ok()?;
-            let running = running_tools();
-            running
-                .iter()
-                .position(|group| *group == first)
-                .map(|_| first)
+            tools.state().running.contains(&first).then_some(first)
         };
         let group: libc::pid_t = loop {
             if let Some(group) = ours() {
@@ -1604,8 +1673,9 @@ mod tests {
             assert!(Instant::now() < deadline, "it never started");
             thread::sleep(Duration::from_millis(5));
         };
-        end_tools();
+        tools.end();
         assert_eq!(asks.join().unwrap(), None);
+        assert_eq!(asked(dir.path()).len(), 1, "another one was started");
         while unsafe { libc::kill(-group, 0) } == 0 {
             assert!(Instant::now() < deadline, "a program was left behind");
             thread::sleep(Duration::from_millis(5));
@@ -1754,6 +1824,8 @@ mod tests {
             };
             copy(&section).emit_clicked();
             section.clipboard().set_text("of the viewer");
+            // Longer than a press is followed by its copy.
+            thread::sleep(COPY_AT_ONCE);
             settle_main_loop(20);
             assert!(!copy(&section).is_sensitive());
             fs::rename(&held, &go).unwrap();
@@ -1777,9 +1849,12 @@ mod tests {
                 text.take().unwrap().to_string()
             };
             assert_eq!(copied(), "of the viewer");
-            assert!(says(&section, "Diagnostics not copied"));
+            assert!(says(&section, DIAGNOSTICS_ARE_READY));
+            // The second press copies what is there and asks nobody.
+            let asked_before = asked(&dir).len();
             copy(&section).emit_clicked();
-            until("it is copied", || copy(&section).is_sensitive());
+            assert!(copy(&section).is_sensitive());
+            assert_eq!(asked(&dir).len(), asked_before);
             assert!(copied().starts_with("OK Player Linux Integration"));
             window.destroy();
         });

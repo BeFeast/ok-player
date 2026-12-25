@@ -159,6 +159,9 @@ pub struct ShellQueueResume {
     films: HashMap<String, JellyfinRef>,
     /// What [`Self::quit`] keeps, until the process ends.
     saved: Option<Saved>,
+    /// [`Self::quit`] has decided what the next start finds. From then on only
+    /// [`Self::forget_saved`] changes it, whatever is still open or played meanwhile.
+    has_quit: bool,
 }
 
 /// The queue that is written, or was, for the next start.
@@ -278,6 +281,7 @@ impl ShellQueueResume {
     /// History forgot the queue that was put away.
     pub fn discard_held(&mut self) {
         if std::mem::take(&mut self.held)
+            && !self.has_quit
             && let Some(profile) = &self.profile
         {
             drop_waiting(profile);
@@ -552,6 +556,7 @@ impl ShellQueueResume {
 
     fn drop_kept(&mut self) {
         if std::mem::take(&mut self.kept)
+            && !self.has_quit
             && let Some(profile) = &self.profile
         {
             drop_waiting(profile);
@@ -573,6 +578,12 @@ impl ShellQueueResume {
     /// comes back. Returns the thread that writes, which publishes nothing once
     /// `grace` has passed.
     pub fn quit(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
+        let writer = self.keep(front, grace);
+        self.has_quit = true;
+        writer
+    }
+
+    fn keep(&mut self, front: &FrontQueue<'_>, grace: Duration) -> Option<JoinHandle<()>> {
         let pending = self.pending.take();
         if front.private_session {
             return None;
@@ -589,6 +600,12 @@ impl ShellQueueResume {
             let left = !self.held && (!on_disk || self.waiting_row_left(front));
             if left || !front.resume_enabled {
                 self.clear();
+            } else if self.kept {
+                // The one in front, which waits, is on disk as it is.
+                self.saved = Some(Saved {
+                    list: Some(front.playlist.cloned().unwrap_or_default()),
+                    taken_back: Arc::default(),
+                });
             }
             return None;
         }
@@ -843,6 +860,46 @@ mod tests {
         quit(&mut side, &playing);
         let (list, position) = start(dir.path()).1.unwrap();
         assert_eq!((position, list.current_index()), (5.0, Some(1)));
+    }
+
+    #[test]
+    fn what_ends_after_the_quit_does_not_cost_the_queue_that_was_saved() {
+        // A page of the last start waits. It is parked under a song, or was put away for a
+        // private session, when the player closes.
+        type Before = fn(&mut ShellQueueResume);
+        let befores: [Before; 2] = [
+            |side| side.set_aside(),
+            |side| {
+                side.set_private(true);
+                side.hold();
+                side.give_back(url(PAGE), 30.0, false);
+            },
+        ];
+        type After = fn(&mut ShellQueueResume);
+        let afters: [After; 4] = [
+            ShellQueueResume::discard_kept,
+            ShellQueueResume::discard_held,
+            ShellQueueResume::cancel,
+            |side| {
+                side.set_private(false);
+                side.page_plays();
+            },
+        ];
+        let list = pages();
+        for before in befores {
+            for after in afters {
+                let dir = closed_in_a_page();
+                let (mut side, read) = start(dir.path());
+                assert!(read.is_some());
+                side.wait(url(PAGE), 30.0);
+                before(&mut side);
+                side.wait(url(PAGE), 30.0);
+                quit(&mut side, &front(&list, None));
+                after(&mut side);
+                side.forget_saved(&url("https://example.test/song"));
+                assert!(start(dir.path()).1.is_some(), "the queue is gone");
+            }
+        }
     }
 
     #[test]

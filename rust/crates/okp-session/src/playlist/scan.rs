@@ -287,6 +287,44 @@ pub(crate) enum Outcome {
     Resolved(Resolution),
 }
 
+impl Outcome {
+    /// The result without the files that have left since they were seen.
+    pub(crate) fn without(self, gone: &[PlaylistItem]) -> Self {
+        if gone.is_empty() {
+            return self;
+        }
+        let left = |path: &PathBuf| {
+            gone.iter()
+                .any(|item| matches!(item, PlaylistItem::Local(gone) if gone == path))
+        };
+        let stays = |items: Vec<PlaylistItem>| -> Vec<PlaylistItem> {
+            items
+                .into_iter()
+                .filter(|item| !gone.contains(item))
+                .collect()
+        };
+        match self {
+            Self::Folder { file, siblings } => Self::Folder {
+                file,
+                siblings: siblings
+                    .map(|files| files.into_iter().filter(|path| !left(path)).collect()),
+            },
+            Self::Resolved(resolution) => Self::Resolved(match resolution {
+                Resolution::Folder(path) if left(&path) => Resolution::Nothing,
+                Resolution::List(items) => match stays(items) {
+                    items if items.is_empty() => Resolution::Nothing,
+                    items => Resolution::List(items),
+                },
+                Resolution::Saved(items, titles) => match stays(items) {
+                    items if items.is_empty() => Resolution::Nothing,
+                    items => Resolution::Saved(items, titles),
+                },
+                other => other,
+            }),
+        }
+    }
+}
+
 /// A finished job, tagged with the id it was started under.
 #[derive(Debug)]
 pub(crate) struct Finished {

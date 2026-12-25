@@ -354,10 +354,7 @@ pub(crate) fn reconcile_player_after_trash(
             // libmpv refuses its stop command. Advancing the generation drops late callbacks.
             eprintln!("Failed to stop media after moving it to Trash: {error}");
         }
-        state
-            .borrow_mut()
-            .playlist
-            .remove_unavailable_source(source);
+        state.borrow_mut().playlist.file_left(source);
         // What the viewer opened after they had confirmed goes on being read, and plays.
         if state.borrow().playlist.is_opening() {
             crate::playlist_ops::retire_all_but_a_read(state);
@@ -367,10 +364,7 @@ pub(crate) fn reconcile_player_after_trash(
         return;
     }
 
-    state
-        .borrow_mut()
-        .playlist
-        .remove_unavailable_source(source);
+    state.borrow_mut().playlist.file_left(source);
 }
 
 #[cfg(test)]
@@ -1152,6 +1146,89 @@ mod tests {
         }
     }
 
+    /// The folder may have been read before the film was gone from it.
+    #[test]
+    fn a_folder_that_was_read_before_the_film_left_opens_without_it() {
+        let root = tempfile::tempdir().unwrap();
+        let [path, next] = ["1.mkv", "2.mkv"].map(|name| root.path().join(name));
+        fs::write(&path, b"fixture").unwrap();
+        fs::write(&next, b"fixture").unwrap();
+        let film = PlaylistItem::Local(path.clone());
+        let state = player_with(root.path(), &film);
+        {
+            let mut state = state.borrow_mut();
+            state.current_file = Some(path);
+            state.playlist = test_playlist(vec![film.clone()], Some(&film), false);
+            let folder = PlaylistItem::Local(root.path().to_owned());
+            state.playlist.open(&[folder], Vec::new());
+            assert!(state.playlist.is_opening());
+        }
+        // The file is there for the whole test, so the read sees it whenever it looks.
+        reconcile_player_after_trash(&state, &film, true);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let opened = loop {
+            assert!(Instant::now() < deadline, "the folder never opened");
+            let steps = state.borrow_mut().playlist.poll(None);
+            if let Some(okp_session::playlist::Background::Open(open)) = steps.into_iter().next() {
+                break open;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(opened.item(), &PlaylistItem::Local(next));
+        let mut state = state.borrow_mut();
+        state
+            .playlist
+            .opened(opened, okp_session::playlist::OpenOutcome::Opened);
+        assert!(!state.playlist.list().items().contains(&film));
+    }
+
+    /// The song that goes was never in the queue that waits under it.
+    #[test]
+    fn a_song_that_reaches_the_trash_as_the_player_closes_leaves_the_waiting_queue() {
+        use okp_core::media_lanes::{MediaLane, ParkedLane};
+        let root = tempfile::tempdir().unwrap();
+        let song = PlaylistItem::Local(root.path().join("song.flac"));
+        let page = PlaylistItem::Url("https://www.youtube.com/watch?v=SameVideo01".to_owned());
+        let state = player_with(root.path(), &song);
+        {
+            let mut state = state.borrow_mut();
+            let side = &mut state.queue_resume;
+            side.launch(Some(root.path()), false, false, true);
+            side.player_ready();
+            // The page of the last start waited for Play, and the song was played over it.
+            side.wait(page.clone(), 30.0);
+            side.set_aside();
+            state.lanes.started(
+                MediaLane::Music,
+                Some(ParkedLane {
+                    lane: MediaLane::Video,
+                    queue: test_playlist(vec![page.clone()], Some(&page), false),
+                    position: 30.0,
+                    arrived: false,
+                    private: false,
+                    paused: true,
+                    title: "page".to_owned(),
+                }),
+            );
+            state.playlist = test_playlist(vec![song.clone()], Some(&song), false);
+        }
+        let context = glib::MainContext::new();
+        let (trash, answer, asked) = slow_trash();
+        let result = begin(&context, &state, &song, trash);
+        until(&context, "the trash is asked", || {
+            asked.load(Ordering::SeqCst) == 1
+        });
+        let grace = Duration::from_secs(20);
+        let writer = crate::queue_resume::save_queue_for_next_start(&state, grace);
+        writer.expect("the queue is saved").join().unwrap();
+        let saved = || okp_core::queue_resume::latest(root.path());
+        let written = saved();
+        assert!(written.is_some());
+        answer.send(Ok(())).unwrap();
+        until(&context, "the answer", || result.borrow().is_some());
+        assert_eq!(saved(), written, "the queue that waits is gone");
+    }
+
     #[test]
     fn a_folder_opened_while_the_film_moves_plays_after_it() {
         let root = tempfile::tempdir().unwrap();
@@ -1195,8 +1272,8 @@ mod tests {
         let next = PlaylistItem::Local(PathBuf::from("/media/next.mkv"));
         use okp_core::media_lanes::{MediaLane, ParkedLane};
         for (private, place) in [(false, 2700.0), (true, 0.0)] {
-            let state = Rc::new(RefCell::new(PlayerState::default()));
-            state.borrow_mut().history.record_source_with_title(
+            let player = Rc::new(RefCell::new(PlayerState::default()));
+            player.borrow_mut().history.record_source_with_title(
                 &next,
                 2700.0,
                 5400.0,
@@ -1204,9 +1281,9 @@ mod tests {
                 false,
                 okp_core::nfo_metadata::HistoryTitleUpdate::Preserve,
             );
-            state.borrow_mut().private_session = private;
+            player.borrow_mut().private_session = private;
             let queue = test_playlist(vec![film.clone(), next.clone()], Some(&film), false);
-            state.borrow_mut().lanes.started(
+            player.borrow_mut().lanes.started(
                 MediaLane::Music,
                 Some(ParkedLane {
                     lane: MediaLane::Video,
@@ -1218,13 +1295,18 @@ mod tests {
                     title: "film".to_owned(),
                 }),
             );
-            reconcile_player_after_trash(&state, &film, false);
-            let state = state.borrow();
+            reconcile_player_after_trash(&player, &film, false);
+            let state = player.borrow();
             let parked = state.lanes.parked().expect("the rest of the queue stays");
             assert_eq!(parked.queue.list().items(), std::slice::from_ref(&next));
             assert_eq!(parked.queue.list().current(), Some(&next));
             // Its own place, and not the one of the film that left.
             assert_eq!(parked.position, place);
+            // It never was there, so the place goes with the history it came from.
+            drop(state);
+            crate::queue_resume::forget_places(&mut player.borrow_mut());
+            let state = player.borrow();
+            assert_eq!(state.lanes.parked().unwrap().position, 0.0);
         }
     }
 

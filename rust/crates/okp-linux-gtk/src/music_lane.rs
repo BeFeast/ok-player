@@ -74,6 +74,9 @@ pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistI
             // It opens where History has it, as from Up Next. A song has no place there.
             let place = state.history.resume_position_for_source(row);
             parked.position = place.filter(|_| resumes).unwrap_or(0.0);
+            // It was never there: History can still take this place back.
+            parked.arrived = false;
+            parked.private = false;
             // Another row than the one that was set aside. In a private queue it has not been
             // open in public.
             if parked.queue.is_private() {

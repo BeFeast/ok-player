@@ -401,6 +401,8 @@ struct ActiveJob {
     cancel: Arc<AtomicBool>,
     subtitles: Vec<PathBuf>,
     kind: JobKind,
+    /// Files that have left since it began.
+    gone: Vec<PlaylistItem>,
 }
 
 enum JobKind {
@@ -919,6 +921,15 @@ impl SessionPlaylist {
     /// Returns whether the playlist changed.
     pub fn remove_unavailable_source(&mut self, source: &PlaylistItem) -> bool {
         self.remove_unavailable_matching(|item| item == source)
+    }
+
+    /// The local file `gone` has left the disk. What is being read may have seen it before, so it
+    /// is left out of that too.
+    pub fn file_left(&mut self, gone: &PlaylistItem) -> bool {
+        if let Some(active) = &mut self.active {
+            active.gone.push(gone.clone());
+        }
+        self.remove_unavailable_source(gone)
     }
 
     pub fn remove_unavailable_matching(
@@ -1550,7 +1561,7 @@ impl SessionPlaylist {
                 continue;
             };
             self.touch();
-            match (outcome, active.kind) {
+            match (outcome.without(&active.gone), active.kind) {
                 // The listing is for the file it was last retargeted at.
                 (
                     Outcome::Folder {
@@ -1813,6 +1824,7 @@ impl SessionPlaylist {
                 cancel,
                 subtitles: Vec::new(),
                 kind,
+                gone: Vec::new(),
             });
         }
         started
