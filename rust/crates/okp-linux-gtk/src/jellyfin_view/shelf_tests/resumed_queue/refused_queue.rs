@@ -78,18 +78,12 @@ impl Queue {
         format!("{}/Audio/clip.wav", self.server.url)
     }
 
-    /// What History has on the disk of `source`.
-    fn in_history(&self, source: &PlaylistItem) -> Value {
-        self.player.state.borrow_mut().history.save();
-        let file = self.player.folder.join("history.json");
-        let text = fs::read_to_string(file).unwrap_or_else(|_| "{}".to_owned());
-        fn find(value: &Value, key: &str) -> Option<Value> {
-            let fields = value.as_object()?;
-            let inside = || fields.values().find_map(|value| find(value, key));
-            fields.get(key).cloned().or_else(inside)
-        }
-        let history: Value = serde_json::from_str(&text).unwrap();
-        find(&history, &source.history_key()).unwrap_or_default()
+    /// What History has of `source`, in words.
+    fn in_history(&self, source: &PlaylistItem) -> Option<String> {
+        let state = self.player.state.borrow();
+        let rows = state.history.search_including_missing("");
+        let row = rows.iter().find(|row| row.path == source.history_key());
+        row.map(|row| format!("{row:?}"))
     }
 
     /// The engine has the row in front, and the window's poll tells History so.
@@ -375,7 +369,7 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
             }
             queue.add_next(item.clone());
             let before = queue.in_history(&item);
-            assert_eq!(before.is_null(), what != "watched");
+            assert_eq!(before.is_none(), what != "watched");
             queue.refuse();
             queue.is_loaded(true);
             assert!(state.borrow().history.awaiting_play(), "{what}");
@@ -400,7 +394,7 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
             crate::playlist_ops::refresh_history(state);
             crate::playlist_ops::save_current_progress(state);
             let after = queue.in_history(&item);
-            assert!(!after.is_null() && after != before, "{what}: {after}");
+            assert!(after.is_some() && after != before, "{what}: {after:?}");
         }
     });
 }
@@ -460,7 +454,7 @@ fn a_next_row_with_a_start_time_stays_as_private_as_its_queue() {
             assert!(crate::playlist_ops::names_nothing(&state.borrow()), "{by}");
             crate::playlist_ops::save_current_progress(state);
             let written = queue.in_history(&PlaylistItem::Url(queue.clip()));
-            assert!(written.is_null(), "{by}: {written}");
+            assert_eq!(written, None, "{by}");
         }
     });
 }
