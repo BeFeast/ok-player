@@ -89,8 +89,18 @@ impl Queue {
     /// The engine has the row in front, and the window's poll tells History so.
     fn is_loaded(&self, paused: bool) {
         let state = &self.player.state;
+        let end = Instant::now() + Duration::from_secs(20);
         self.player.until("the row is loaded", || {
             let playback = self.player.playback();
+            let state = state.borrow();
+            assert!(
+                Instant::now() < end,
+                "paused {paused}: {playback:?} {:?} {:?} {:?} {:?}",
+                state.current_url,
+                state.current_file,
+                state.media_load_state,
+                state.playlist.list().current()
+            );
             playback.time_pos.is_some() && playback.duration.is_some() && playback.paused == paused
         });
         state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
