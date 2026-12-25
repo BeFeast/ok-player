@@ -175,7 +175,7 @@ namespace OkPlayer.Mpv
         public void MarkRenderThread() { }
         public void RequestLogMessages(MpvLogLevel level) { }
         public void Loadfile(string path, string? options = null) { }
-        public void KeepTracksToTheirFile() { }
+        public void KeepChoicesToTheirFile() { }
         public void Dispose() => CompositionTarget.Trace.Add("mpv");
     }
 

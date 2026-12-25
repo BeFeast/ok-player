@@ -15,7 +15,18 @@ public sealed class FilmLookTests
         Assert.Equal(
             [("speed", "1.25"), ("sub-scale", "1.4"), ("video-rotate", "90"), ("video-aspect-override", "2.35:1"), ("panscan", "1")],
             look.Properties);
-        Assert.Equal([("speed", "1"), ("sub-scale", "1")], new FilmLook().Properties); // the rest may be from mpv.conf
+        Assert.Empty(new FilmLook().Properties); // it is as Settings and mpv.conf say then
+    }
+
+    /// <summary>Also when there was none: mpv.conf may name one.</summary>
+    [Fact]
+    public void The_delay_and_the_loop_wait_until_the_film_has_loaded()
+    {
+        var look = new FilmLook { SubtitleDelay = -0.25, LoopFrom = 1.5, LoopTo = 3 };
+        Assert.Equal([("sub-delay", "-0.25"), ("ab-loop-a", "1.5"), ("ab-loop-b", "3")], look.OnceLoaded);
+        Assert.Equal([("sub-delay", "0"), ("ab-loop-a", "no"), ("ab-loop-b", "no")], new FilmLook().OnceLoaded);
+        Assert.DoesNotContain(look.Properties, property => property.Name is "sub-delay" or "ab-loop-a" or "ab-loop-b");
+        Assert.Same(look, new ParkedLane(MediaLane.Video, "/a.mkv", null) { Look = look }.Copy(0).Look); // under a song
     }
 
     [Fact]
@@ -268,6 +279,99 @@ public sealed class FilmLookTests
         Assert.Equal([("secondary-sid", "no"), ("aid", "auto"), ("sid", "auto")], set.Among([1, 2], [1, 2]));
         Next();
         Assert.Equal(new TrackChoice(), _tracks.Loaded(others, others)); // none was given with it
+    }
+
+    /// <summary>Settings may change while a song plays over the film.</summary>
+    [Fact]
+    public void A_speed_and_a_size_that_are_those_of_Settings_are_not_kept_for_the_film()
+    {
+        Assert.Null(FilmLook.Changed(1.25, 1.25));
+        Assert.Null(FilmLook.Changed(1.1 + 0.1, 1.2)); // as libmpv counts
+        Assert.Equal(1.0, FilmLook.Changed(1, 1.25));
+    }
+
+    [Fact]
+    public void An_episode_from_History_has_the_second_subtitles_that_were_chosen_by_hand()
+    {
+        Choose();
+        Assert.Equal(new TrackChoice(2, 1, 2), Next(new(2, 1), recorded: true).First);
+        Assert.Equal(new TrackChoice(2, 1, 2), _tracks.Loaded(Sounds, Texts));
+        Assert.Equal(new TrackChoice(2, 2), Next(new(2, 2), recorded: true).First); // they are its first ones
+        Assert.Equal(new TrackChoice(2, -1), Next(new(2, -1), recorded: true).First);
+        Assert.Equal(new TrackChoice(2, 1), Next(new(2, 1), recorded: true, inQueue: false).First);
+    }
+
+    [Fact]
+    public void A_subtitle_file_that_could_not_be_read_does_not_cost_the_choice()
+    {
+        Choose();
+        _tracks.AddsSubtitle();
+        Add("/broken.srt", loads: false);
+        Assert.Equal(new TrackChoice(1, 1, 2), Next().First);
+        _tracks.Loaded(Sounds, Texts);
+        _tracks.AddsSubtitle();
+        _tracks.Asked("/a.srt");
+        _tracks.ChoseSubtitle(1, Texts); // before libmpv has read it
+        _tracks.Answered(true);
+        Assert.Equal(new TrackChoice(1, 1, 2), Next().First);
+    }
+
+    [Fact]
+    public void The_viewer_is_told_of_the_loop_only_when_they_change_it()
+    {
+        var loop = new AbLoop { From = 65 };
+        Assert.Equal("A\u2013B loop: start at 1:05", loop.News(loaded: true));
+        loop.To = 3700;
+        Assert.Equal("A\u2013B loop: 1:05 \u2013 1:01:40", loop.News(loaded: true));
+        loop.From = loop.To = null;
+        Assert.Equal("A\u2013B loop cleared", loop.News(loaded: true));
+        Assert.Null(loop.News(loaded: true));
+
+        (loop.From, loop.To) = (1, 2);
+        loop.News(loaded: true);
+        loop.Ends(); // the film is closed, and libmpv says so a little later
+        Assert.Null(loop.News(loaded: true));
+
+        loop.Returns(new FilmLook { LoopFrom = 1, LoopTo = 2 });
+        (loop.From, loop.To) = (1, 2);
+        Assert.Null(loop.News(loaded: true));
+        loop.Toggled();
+        loop.From = loop.To = null;
+        Assert.Equal("A\u2013B loop cleared", loop.News(loaded: true));
+    }
+
+    /// <summary>It is the reason of the failure that the viewer has to read.</summary>
+    [Fact]
+    public void Nothing_is_said_of_the_loop_when_the_file_has_failed()
+    {
+        var loop = new AbLoop { From = 1, To = 2 };
+        loop.News(loaded: true);
+        loop.From = loop.To = null;
+        Assert.Null(loop.News(loaded: false));
+        Assert.Null(loop.News(loaded: true)); // nor with the next one
+    }
+
+    /// <summary>YouTube asks for a sign-in first, or the server did not give the file.</summary>
+    [Fact]
+    public void A_film_that_did_not_load_has_at_the_second_attempt_what_it_was_to_have_at_the_first()
+    {
+        FilmLook look = Look("/a.srt") with { SubtitleDelay = 0.5, Speed = 1.25 };
+        Choose();
+        HandTracks byHand = _tracks.ByHand;
+        Next(inQueue: false, back: new ParkedLane(MediaLane.Video, "/films/1.mkv", null) { ByHand = byHand }, look: look);
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            FilmOpen again = _tracks.Next(new(1), recorded: true, inQueue: true, same: true);
+            Assert.Same(look, again.Look);
+            Assert.Equal(look.OfFilm, again.First);
+            _tracks.Opens(again);
+        }
+        Assert.Same(byHand, _tracks.ByHand);
+        Assert.Equal("/a.srt", _tracks.NextAgain());
+
+        Assert.Null(_tracks.Next(new(), recorded: false, inQueue: true).Look); // another one
+        _tracks.Loaded(Sounds, Texts);
+        Assert.Null(_tracks.Next(new(), recorded: false, inQueue: true, same: true).Look); // it is the viewer's from here on
     }
 
     [Fact]

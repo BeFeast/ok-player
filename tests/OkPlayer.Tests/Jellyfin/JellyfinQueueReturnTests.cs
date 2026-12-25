@@ -1571,6 +1571,105 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal(left, _player.Queue?.Items);
     }
 
+    /// <summary>The private session takes its location, and it gets a new one afterwards.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // something of the session has played meanwhile
+    public Task A_film_that_waited_through_a_private_session_is_as_the_viewer_left_it(bool other) => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        Assert.Null(_player.LoadedWith);
+        FilmLeft left = new(new FilmLook { Audio = 2, SubtitleDelay = 0.5, LoopFrom = 3 }, new HandTracks(new HandTrack(2, [])));
+        _player.Left = left;
+        _return.Plays(300, 7200);
+        foreach (bool on in new[] { true, false })
+        {
+            SetPrivate(on);
+            await _app.Service.PrivateChangedAsync();
+            await SettledAsync();
+            if (on && other)
+            {
+                _player.Left = null;
+                OpenInPrivate();
+                _player.Closes();
+            }
+        }
+        await SettledAsync();
+        Assert.Equal(2, _player.Loads.Count(load => JellyfinPlayback.IsStream(load.Stream)));
+        Assert.Equal((left.Look, left.ByHand), (_player.LoadedWith!.Look, _player.LoadedWith.ByHand));
+    });
+
+    private static readonly FilmLeft Loop = new(new FilmLook { SubtitleDelay = 0.5, LoopFrom = 3 }, new HandTracks(new HandTrack(2, [])));
+
+    /// <summary>The film plays, as the viewer has set it, and a private session begins and ends.</summary>
+    /// <param name="away">The server is, once the session is over.</param>
+    private async Task WaitThroughASessionAsync(bool away = false)
+    {
+        SaveSignIn();
+        Start();
+        await SettledAsync();
+        _player.Left = Loop;
+        _return.Plays(300, 7200);
+        SetPrivate(true);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        _player.Left = null;
+        _away = away;
+        SetPrivate(false);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+    }
+
+    /// <summary>The server did not give the file, and the viewer presses Retry.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the account has given it another location meanwhile
+    public Task A_film_that_did_not_load_is_as_the_viewer_left_it_at_the_second_attempt_too(bool moved) => Ui.RunAsync(async () =>
+    {
+        await WaitThroughASessionAsync();
+        Assert.Equal(Loop, _player.LoadedWith);
+        string first = _player.Shown!;
+        _player.Active = false; // it failed
+        if (moved)
+        {
+            _player.Choice++; // else it loads by itself
+            await _app.Service.RefreshAsync();
+            await SettledAsync();
+        }
+        int loads = _player.Loads.Count;
+        _player.Choice++;
+        _return.Open(_player.Shown!);
+        await SettledAsync();
+        Assert.Equal(loads + 1, _player.Loads.Count);
+        Assert.Equal(moved, first != _player.Shown);
+        Assert.Equal(Loop, _player.LoadedWith);
+
+        _return.Plays(310, 7200); // from here on it is what the viewer makes of it now
+        _return.Open(_player.Shown!);
+        Assert.Null(_player.LoadedWith);
+    });
+
+    [Fact]
+    public Task What_was_kept_for_a_film_does_not_replace_what_is_chosen_in_another_one_since() => Ui.RunAsync(async () =>
+    {
+        await WaitThroughASessionAsync(away: true);
+        Assert.Equal(_film, _return.Front!.Row);
+        _away = false;
+        _player.Choice++;
+        _return.Open(_later);
+        await SettledAsync();
+        Assert.Equal(_player.Queue!.Items[2], _player.Shown);
+        Assert.Null(_player.LoadedWith);
+        _return.Plays(5, 7200);
+        _player.Choice++;
+        _return.Open(_player.Queue.Items[1]); // Previous
+        await SettledAsync();
+        Assert.Equal(_player.Queue.Items[1], _player.Shown);
+        Assert.Null(_player.LoadedWith);
+    });
+
     /// <summary>The server refused what played in it. Its next entry may never have been open.</summary>
     [Theory]
     [InlineData(null, 0)]
@@ -2125,8 +2224,12 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             (Queue, Shown, Active, Place) = (queue, path, true, 0);
         }
 
-        public bool Load(JellyfinPlayback playback, bool paused, bool keepPage)
+        public FilmLeft? Left { get; set; }
+        public FilmLeft? LoadedWith { get; private set; }
+
+        public bool Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left)
         {
+            LoadedWith = left;
             Opens(playback.Stream, Queue!);
             (Place, KeptPage) = (playback.Start, keepPage);
             Loads.Add((playback.Stream, playback.Start, paused));
@@ -2142,7 +2245,8 @@ public sealed class JellyfinQueueReturnTests : IDisposable
 
         public ParkedLane Waiting(WaitingTitle title) => new(MediaLane.Video, title.Row, Queue)
         {
-            Position = title.Position, NotOpened = true, Withheld = Resume!.Withheld, Guest = Resume.Guest,
+            Position = title.Position, NotOpened = true, Look = Return!.LeftOf(title.Row)?.Look, ByHand = Return.LeftOf(title.Row)?.ByHand,
+            Withheld = Resume!.Withheld, Guest = Resume.Guest,
         };
 
         public void PutBack(ParkedLane queue, bool parked)

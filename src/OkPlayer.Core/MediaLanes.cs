@@ -65,6 +65,20 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
     /// during the session.</summary>
     public bool Private { get; init; }
 
+    /// <summary>An ordinary queue had come to it by itself, and it had not loaded yet: see
+    /// <see cref="OkPlayer.App.Services.HistoryService.IsReached"/> when it was parked.</summary>
+    public bool Reached { get; init; }
+
+    /// <summary>It is still on its way there when it comes back. After a private session that began meanwhile it is not: see
+    /// <see cref="Guest"/>.</summary>
+    public bool Arrives => Reached && !Guest;
+
+    /// <summary>What <see cref="Private"/> says when it comes back.</summary>
+    public bool ReturnsPrivate => Private && !Arrives;
+
+    /// <summary>What the viewer has changed for the film, or null when it had not loaded.</summary>
+    public FilmLook? Look { get; init; }
+
     /// <summary>The same with a queue of its own, which changes to this one do not reach.</summary>
     internal ParkedLane Copy(double? position)
     {
@@ -88,6 +102,8 @@ public sealed class ParkedLane(MediaLane lane, string path, Playlist? queue)
             Withheld = Withheld,
             Guest = Guest,
             Private = Private,
+            Reached = Reached,
+            Look = Look,
         };
     }
 

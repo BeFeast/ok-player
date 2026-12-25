@@ -20,6 +20,8 @@ public sealed class MediaControlDisplayTests
 
         public string? Loaded { get; set; }
 
+        public (string Path, string Title)? Waiting { get; set; }
+
         public bool IsPrivate(string path) => History.IsPrivate(path);
 
         // None of these heeds the cancellation: an answer may be on its way when it comes.
@@ -94,6 +96,45 @@ public sealed class MediaControlDisplayTests
         _surface.Shown.Clear();
         await Open(path); // chosen anew
         Assert.Equal(Named(path), _surface.Shown);
+    });
+
+    [Fact]
+    public Task What_waits_for_Play_is_named_unless_it_is_private() => Ui.RunAsync(async () =>
+    {
+        _surface.Waiting = (Next, "B");
+        await _display.Refresh();
+        Assert.Equal(["B||| no picture"], _surface.Shown);
+        Assert.True(_display.ShowsWaiting);
+
+        _surface.History.Private = true;
+        await _display.Refresh();
+        Assert.Equal("nothing", _surface.Shown[^1]);
+        Assert.False(_display.ShowsWaiting); // else it would stand there without a name
+
+        _surface.History.Private = false;
+        await Open(Film);
+        Assert.False(_display.ShowsWaiting);
+        Assert.DoesNotContain("B|", _surface.Shown[^1]);
+    });
+
+    /// <summary>The queue of a private session stopped there, and the viewer presses Play after the session.</summary>
+    [Fact]
+    public Task What_a_private_queue_waits_at_has_no_name_before_and_after_Play() => Ui.RunAsync(async () =>
+    {
+        var queue = new FakeQueueCore().Resume;
+        _surface.History.Private = true;
+        queue.PrivateChanged(true);
+        queue.StopsAt(_surface.History, Next);
+        _surface.Waiting = (Next, "B");
+        _surface.History.Private = false;
+        queue.PrivateChanged(false);
+        await _display.Refresh();
+        Assert.Equal(["nothing"], _surface.Shown);
+
+        await Open(Next, fromPrivate: queue.OpensFromPrivate(Next, inQueue: true, new Playlist([Next], Next), front: Next,
+            returning: false, _surface.History.IsFromPrivate(Next)));
+        Assert.Equal(["nothing", Nameless], _surface.Shown);
+        Assert.Equal(0, _surface.Read);
     });
 
     [Fact]
