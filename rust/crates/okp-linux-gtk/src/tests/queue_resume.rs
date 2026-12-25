@@ -2321,6 +2321,31 @@ fn a_video_that_a_private_session_played_stays_private_when_its_copy_is_refused_
 }
 
 #[test]
+fn a_page_of_another_site_stays_private_when_its_copy_is_refused_after_the_session() {
+    let root = tempfile::tempdir().unwrap();
+    let url = "https://example.com/episode";
+    let copy = root.path().join("cached.mp4");
+    let page = PlaylistItem::Url(url.to_owned());
+    let state = Rc::new(RefCell::new(PlayerState {
+        history: history::HistoryStore::open_test(root.path().join("history.json")),
+        current_url: Some(url.to_owned()),
+        replay_engine_path: Some(copy.clone()),
+        playlist: test_playlist(vec![page.clone()], Some(&page), false),
+        replay_cache: crate::replay_cache::ReplayCacheRuntime::without_tool_for_tests(
+            root.path().join("cache"),
+        ),
+        ..PlayerState::default()
+    }));
+    set_private_session(&mut state.borrow_mut(), true);
+    set_private_session(&mut state.borrow_mut(), false);
+    assert!(fallback_cached_replay_to_url(&state, copy.to_str()));
+    let state = state.borrow();
+    assert_eq!(state.current_url.as_deref(), Some(url));
+    assert!(state.replay_engine_path.is_none());
+    assert!(state.playlist.is_kept_from_next_start());
+}
+
+#[test]
 fn a_page_of_a_private_queue_that_cannot_open_after_the_session_is_not_named_to_the_phone() {
     let folder = Folder::new();
     let run = folder.start();
