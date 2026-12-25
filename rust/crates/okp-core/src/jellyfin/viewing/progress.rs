@@ -57,7 +57,7 @@ pub(super) struct Playback {
     baseline: Option<Value>,
     local: Option<VerifiedFile>,
     pub(super) sync: bool,
-    report_generation: u64,
+    pub(super) report_generation: u64,
     guard: PreviewGuard,
     main: f64,
     last_save: Option<Instant>,
