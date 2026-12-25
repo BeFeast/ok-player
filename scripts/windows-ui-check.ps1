@@ -3568,7 +3568,8 @@ Scenario 'newer-settings' {
 
 # --- YouTube without YouTube ---------------------------------------------------------------------------------------
 # Three of these scenarios need a build made for them: its engine plays without a picture, and it asks the address in
-# OKP_UI_CHECK_YOUTUBE instead of YouTube. OKP_UI_CHECK_STAND_IN=1 says that this is such a build.
+# OKP_UI_CHECK_YOUTUBE instead of YouTube. OKP_UI_CHECK_STAND_IN=1 says that this is such a build. Its sign-in window
+# opens no page; when the player starts with OKP_UI_CHECK_SIGN_IN=1, that window signs in by itself with made-up cookies.
 $StandIn = $env:OKP_UI_CHECK_STAND_IN -eq '1'
 $NoStandIn = 'It needs the build with a stand-in for YouTube.'
 
@@ -3603,9 +3604,14 @@ $Uploads = @(
 $Found = @(New-Video 21 'Tide tables explained' 5 '9:12' '1 year ago'; New-Video 22 'A low tide walk' 1 '18:44' '3 weeks ago')
 
 # What YouTube would answer. Each request goes to one of two addresses, and what it asks for is inside.
-function Set-YouTubeAnswers([FakeServer]$Server, [switch]$Empty, [switch]$Refused) {
+function Set-YouTubeAnswers([FakeServer]$Server, [switch]$Empty, [switch]$Refused, [switch]$NoChannel) {
   $json = { param($items) @{ contents = @($items) } | ConvertTo-Json -Depth 20 -Compress }
   $Server.Forget()
+  # The web page says which channel of the account is active.
+  if (-not $NoChannel) {
+    $Server.Bytes('^GET /(\?|\|)', 'text/html', [Text.Encoding]::UTF8.GetBytes(
+        '<html><script>ytcfg.set({"LOGGED_IN":true,"SESSION_INDEX":"0","DATASYNC_ID":"123456789012345678901||"});</script></html>'))
+  }
   if ($Refused) { $Server.Inside('^POST /youtubei/v1/browse', '"browseId":"FE', '{}', 401) }
   $Server.Inside('^POST /youtubei/v1/browse', '"browseId":"FEsubscriptions"', (& $json ($Empty ? @() : $Uploads)))
   $Server.Inside('^POST /youtubei/v1/browse', '"browseId":"FEchannels"', (& $json ($Empty ? @() : @(
@@ -3733,15 +3739,17 @@ Scenario 'youtube-subscriptions' {
         }
         $title = (Find-Id 'PageTitle' $window).Current.BoundingRectangle
         Assert ($title.Width -ge 125 * $look.Size / 100) "The title of the page has $($title.Width) to be read in."
+        $title = Get-Inside (Find-Video 'Fog over the harbour' $window) 'Fog over the harbour' 'Text'
+        Assert ($title.Current.BoundingRectangle.Width -ge 60) "A title has $($title.Current.BoundingRectangle.Width) to be read in."
         # The end of a name that goes on: nothing, or the points on the line, and not the upper half of a letter.
-        $link = Get-Inside (Find-Video 'Barometers, part two' $window) $Channels[1] 'Hyperlink'
+        $barometers = Find-Video 'Barometers, part two' $window
+        Show-Element $barometers # large text leaves few rows on show
+        $link = Get-Inside $barometers $Channels[1] 'Hyperlink'
         $box = $link.Current.BoundingRectangle
         $wide = 5 * $look.Size / 100
         $end = Get-Look ([System.Windows.Rect]::new($box.Right - $wide, $box.Top + $box.Height * 0.2, $wide, $box.Height * 0.35))
         Write-Line "  the end of the long name: contrast $($end.Contrast)"
         if ($box.Width -lt 400 * $look.Size / 100) { Assert ($end.Contrast -lt 40) 'The name of the channel breaks off in a letter.' }
-        $title = Get-Inside (Find-Video 'Fog over the harbour' $window) 'Fog over the harbour' 'Text'
-        Assert ($title.Current.BoundingRectangle.Width -ge 60) "A title has $($title.Current.BoundingRectangle.Width) to be read in."
       }
       Step "${where}: the words on the buttons are whole" {
         foreach ($id in 'SearchButton', 'FiltersButton') {
@@ -3801,12 +3809,31 @@ Scenario 'youtube-subscriptions' {
       Set-Size $window $look.Width $look.Height
       Step "${where}: an account with nothing in it" {
         Open-Feed 'Subscriptions' $window
-        Assert-Message $where 'No matching videos' '*Brand Account*' '' $window
+        Assert-Message $where 'No matching videos' '*These are the subscriptions of the channel that was active on YouTube when you signed in.' '' $window
+        Assert (-not (Test-Shown '*could not find out*' 'Text' $window)) 'It says that the channel is not known.'
       }
       Step "${where}: YouTube refuses the account" {
         Set-YouTubeAnswers $server -Refused
         Press (Find-Id 'RefreshButton' $window)
         Assert-Message $where 'Your YouTube sign-in has expired' 'Sign in again to see new videos*' "Sign in again$Later" $window
+      }
+      if ($look.Width -eq 760) {
+        Stop-Player
+        New-Profile -Theme $look.Theme
+        Save-YouTubeSignIn
+        Set-YouTubeAnswers $server -NoChannel
+        Start-Player
+        $window = Open-Other 'YouTube'
+        Set-Size $window $look.Width $look.Height
+        Step "${where}: it says when the channel of the account is not known, and still shows videos" {
+          Open-Feed 'Subscriptions' $window
+          $first = Find-Video 'Fog over the harbour' $window
+          $note = (Find 'These are the subscriptions of the personal channel of your Google account.*' 'Text' $window).Current.BoundingRectangle
+          Save-Picture "$where, a channel that is not known" $window
+          $row = $first.Current.BoundingRectangle
+          Assert ($note.Bottom -le $row.Top + 1) 'The line is over the videos.'
+          Assert ($row.Bottom -le [Desk]::FrameOf($window).Bottom) 'Not one video is whole.'
+        }
       }
       Stop-Player
     }
@@ -3815,7 +3842,7 @@ Scenario 'youtube-subscriptions' {
 }
 
 # A yt-dlp that asks nobody: every video is the first film. Its folder goes with the profile.
-function Save-YtDlp([int]$Port, [int]$Wait, [switch]$Refuse) {
+function Save-YtDlp([int]$Port, [int]$Wait, [switch]$Refuse, [string]$SignInFor) { # the video that asks for a sign-in
   $tools = New-Item -ItemType Directory -Force (Join-Path $LocalData 'tools')
   $built = Join-Path $env:TEMP 'ui-check-yt-dlp.exe'
   if (-not (Test-Path $built)) {
@@ -3835,6 +3862,7 @@ static class Program
         {
             Thread.Sleep(wait);
             if (told[3] == "refuse") { Console.Error.WriteLine("ERROR: [youtube] " + id + ": Video unavailable. This video has been removed by the uploader"); Environment.Exit(1); }
+            if (told[3] == id && Array.IndexOf(args, "--cookies") < 0) { Console.Error.WriteLine("ERROR: [youtube] " + id + ": Sign in to confirm your age. This video may be inappropriate for some users."); Environment.Exit(1); }
             output.Write("{\"id\":\"" + id + "\",\"title\":\"The page of " + id + "\",\"channel\":\"Harbour Radio\",\"duration\":600,\"availability\":\"public\","
                 + "\"is_live\":false,\"live_status\":\"not_live\",\"ext\":\"mkv\",\"vcodec\":\"h264\",\"acodec\":\"aac\",\"height\":720,\"fps\":5,\"url\":\"" + address + "\"}");
             return;
@@ -3859,7 +3887,7 @@ static class Program
     if (-not (Test-Path $built)) { throw 'The stand-in for yt-dlp was not built.' }
   }
   Copy-Item $built (Join-Path $tools 'yt-dlp.exe') -Force
-  @((Get-FilmPath $Films[0]), "http://127.0.0.1:$Port/film.mkv", $Wait, ($Refuse ? 'refuse' : 'play')) | Set-Content (Join-Path $tools 'stand-in.txt')
+  @((Get-FilmPath $Films[0]), "http://127.0.0.1:$Port/film.mkv", $Wait, ($Refuse ? 'refuse' : $SignInFor ? $SignInFor : 'play')) | Set-Content (Join-Path $tools 'stand-in.txt')
 }
 
 function Get-UpNext { # the titles, from the top
@@ -4572,6 +4600,59 @@ Scenario 'lyrics' {
   }
 }
 
+# What was open in a private session stays out of History when the session is over, until the viewer opens it again (#1620).
+function Open-InPlayer([string[]]$Arguments, [string]$Title) { # as Explorer does it: the player that runs gets it
+  $start = [Diagnostics.ProcessStartInfo]::new($App)
+  foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+  $start.UseShellExecute = $false
+  Assert ([Diagnostics.Process]::Start($start).WaitForExit(20000)) 'The second start did not end.'
+  Find "$Title*" 'Text' $MainWindow -Seconds 20 | Out-Null
+  Start-Sleep -Seconds 3
+}
+function Switch-PrivateTo([bool]$On, [switch]$Playing) {
+  Switch-Private -Playing:$Playing
+  Find ($On ? 'Private session on*' : 'Private session off') 'Text' $MainWindow -Seconds 3 | Out-Null
+}
+function Close-Media {
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  Send-Key 'X'
+  Find 'Pick up where you left off*' 'Text' $MainWindow | Out-Null
+  Start-Sleep -Milliseconds 700
+}
+# The files of the profile that name it.
+function Get-Traces([string]$Text) {
+  @(Get-ChildItem $Profiles -Recurse -File | Where-Object { [IO.File]::ReadAllText($_.FullName).Contains($Text) } | ForEach-Object Name | Sort-Object)
+}
+# On Home, in the files, and once more after the next start.
+function Assert-NoTrace([string[]]$Names, [string]$When) {
+  foreach ($look in $When, 'after the next start') {
+    if ($look -ne $When) { Stop-Player; Start-Player; Find 'Pick up where you left off*' 'Text' $MainWindow | Out-Null }
+    foreach ($name in $Names) {
+      $left = Get-Traces $name
+      Assert (-not $left) "${look}: '$name' is in $($left -join ', ')."
+      Assert (-not (Test-Shown "*$name*" '' $MainWindow)) "${look}: Home shows '$name'."
+    }
+    Save-Picture "Home $look" $MainWindow
+  }
+}
+function Get-Place([string]$Path) { $entry = (Read-History)[$Path]; $entry ? $entry.Position : $null }
+function Open-ChaptersTab {
+  $frame = [Desk]::FrameOf($MainWindow)
+  [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  [Desk]::Move([int](($frame.Left + $frame.Right) / 2), [int](($frame.Top + $frame.Bottom) / 2)); Start-Sleep -Milliseconds 300
+  Press (Find-Id 'ChaptersButton' $MainWindow)
+  Start-Sleep -Milliseconds 700
+  if (-not (Test-Shown 'Bookmark here' 'Button' $MainWindow)) { Click (Find 'Chapters' 'Text' $MainWindow) }
+  Find 'Bookmark here' 'Button' $MainWindow
+}
+function Start-WithOneFilm { # so that a film that comes into History is seen
+  New-Profile
+  $all = Read-History
+  @{ (Get-FilmPath $Films[0]) = $all[(Get-FilmPath $Films[0])] } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'history.json')
+  Start-Player
+  Set-Size $MainWindow 1280 800
+}
+
 # A chapter of the viewer in a private session: its name is new text, and stays as it was.
 Scenario 'chapter-rename' {
   if (-not $StandIn) { Skip 'the name of a chapter in a private session' $NoStandIn; return }
@@ -4615,16 +4696,265 @@ Scenario 'chapter-rename' {
     Assert (-not (Test-Shown 'A secret name' 'Text' $MainWindow)) 'The new name is shown.'
     Assert ((Get-Content $file -Raw) -notmatch 'A secret name') 'The new name was written down.'
   }
-  Step 'after the private session the name is the old one, and can be changed' {
+  Step 'after the private session the name is the old one, and can be changed once the film is opened again' {
     Press (Find-Id 'ChaptersButton' $MainWindow) # a click beside the open panel would only close it
     Start-Sleep -Milliseconds 700
     Switch-Private -Playing
     Find 'Private session off' 'Text' $MainWindow -Seconds 2 | Out-Null
+    & $rename 'Another name'
+    Find 'Open since the private session — reopen the file to rename chapters' 'Text' $MainWindow -Seconds 3 | Out-Null
+    Find 'The harbour wall' 'Text' $MainWindow | Out-Null
+    Press (Find-Id 'ChaptersButton' $MainWindow)
+    Close-Media
+    Open-InPlayer @($film) $Films[0]
     & $rename 'The old lighthouse'
     Find 'The old lighthouse' 'Text' $MainWindow | Out-Null
     Save-Picture 'a chapter after the private session' $MainWindow
     Wait-For 'the name to be saved' { (Read-History)[$film].UserChapters[0].Title -eq 'The old lighthouse' } 5 | Out-Null
-    Assert ((Get-Content $file -Raw) -notmatch 'A secret name') 'The name of the private session was written down.'
+    Assert ((Get-Content $file -Raw) -notmatch 'A secret name|Another name') 'A name that was refused was written down.'
+  }
+}
+
+Scenario 'private-opens' {
+  if (-not $StandIn) { Skip 'a film of a private session that is over' $NoStandIn; return }
+  $private = 'Paper Boats'
+  Step 'a film opened in a private session that ends first is not in History' {
+    Start-WithOneFilm
+    Switch-PrivateTo $true
+    Open-InPlayer @(Get-FilmPath $private) $private
+    Step-Forward 2
+    Switch-PrivateTo $false -Playing
+    Step-Forward 2
+    Write-Line "  after the session it plays at $(Get-PlayingTime) s"
+    Save-Picture 'the film after the private session' $MainWindow
+    Close-Media
+    Assert-NoTrace $private 'after it was closed'
+  }
+  Step 'opened again without a private session, its place is kept' {
+    Open-InPlayer @(Get-FilmPath $private) $private
+    Step-Forward 2
+    $time = Get-PlayingTime
+    Close-Media
+    $place = Get-Place (Get-FilmPath $private)
+    Write-Line "  closed at $time s, kept $place"
+    Assert ($null -ne $place -and $place -ge $time - 2 -and $place -le $time + 15) "It keeps $place, and was closed at $time s."
+    Assert (Test-Shown "*$private*" '' $MainWindow) 'Home does not show it.'
+  }
+  Step 'the next film of a folder of the session is not in History either' {
+    Start-WithOneFilm
+    Switch-PrivateTo $true
+    Open-InPlayer @('--resume', '570', (Get-FilmPath 'Blue Hour')) 'Blue Hour'
+    Switch-PrivateTo $false -Playing
+    Find 'Copper Sky*' 'Text' $MainWindow -Seconds 50 | Out-Null # the first has ended
+    Start-Sleep -Seconds 3
+    Step-Forward 2
+    Save-Picture 'the next film of the folder' $MainWindow
+    Close-Media
+    Assert-NoTrace 'Blue Hour', 'Copper Sky' 'after the folder'
+  }
+  Step 'nor are the next ones of a playlist of the session' {
+    Start-WithOneFilm
+    $list = Join-Path $Media 'evening.m3u'
+    '#EXTM3U', (Get-FilmPath 'Paper Boats'), (Get-FilmPath 'Night Ferry'), (Get-FilmPath 'Signal Hill') | Set-Content $list
+    Switch-PrivateTo $true
+    Open-InPlayer @($list) 'Paper Boats'
+    Switch-PrivateTo $false -Playing
+    foreach ($next in 'Night Ferry', 'Signal Hill') {
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find "$next*" 'Text' $MainWindow -Seconds 15 | Out-Null
+      Start-Sleep -Seconds 3
+      Step-Forward 1
+    }
+    Close-Media
+    Assert-NoTrace 'Paper Boats', 'Night Ferry', 'Signal Hill' 'after the playlist'
+  }
+  Step 'Next after the session keeps the second film of the folder out, and a third one from Explorer is kept' {
+    Start-WithOneFilm
+    Switch-PrivateTo $true
+    Open-InPlayer @(Get-FilmPath 'Blue Hour') 'Blue Hour'
+    Switch-PrivateTo $false -Playing
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Copper Sky*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    Step-Forward 1
+    Open-InPlayer @(Get-FilmPath 'Night Ferry') 'Night Ferry'
+    Step-Forward 1
+    Close-Media
+    Assert (Get-Place (Get-FilmPath 'Night Ferry')) 'The third film has no place in History.'
+    foreach ($name in 'Blue Hour', 'Copper Sky') { Assert ($null -eq (Get-Place (Get-FilmPath $name))) "'$name' is in History." }
+    Save-Picture 'Home with the third film alone' $MainWindow
+    foreach ($name in 'Blue Hour', 'Copper Sky') { Assert (-not (Test-Shown "*$name*" '' $MainWindow)) "Home shows '$name'." }
+  }
+  Step 'a film chosen after the session begins a queue that is kept' {
+    Open-InPlayer @(Get-FilmPath 'Copper Sky') 'Copper Sky'
+    Step-Forward 1
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'PageDown'
+    Find 'Glass Mountain*' 'Text' $MainWindow -Seconds 15 | Out-Null
+    Start-Sleep -Seconds 3
+    Step-Forward 1
+    Close-Media
+    foreach ($name in 'Copper Sky', 'Glass Mountain') { Assert (Get-Place (Get-FilmPath $name)) "'$name' has no place in History." }
+  }
+  Step 'a film that played before the session keeps the place it had, until it is opened again' {
+    Start-WithOneFilm
+    $film = Get-FilmPath 'Signal Hill'
+    Open-InPlayer @($film) 'Signal Hill'
+    Step-Forward 2
+    Wait-For 'its place to be saved' { (Get-Place $film) -gt 30 } 30 | Out-Null
+    Switch-PrivateTo $true -Playing
+    Start-Sleep -Seconds 1
+    $before = Get-Place $film
+    Step-Forward 2
+    Switch-PrivateTo $false -Playing
+    Step-Forward 2
+    $time = Get-PlayingTime
+    Start-Sleep -Seconds 12 # longer than between two saves
+    Close-Media
+    $after = Get-Place $film
+    Write-Line "  the place $before, played on to $time s, after it $after"
+    Assert ($time -gt $before + 30) 'It was not played on.'
+    Assert ($after -eq $before) "The place was $before, and is $after."
+    Open-InPlayer @($film) 'Signal Hill'
+    $again = Get-PlayingTime
+    Step-Forward 2
+    Close-Media
+    Write-Line "  opened again at $again s, then the place $(Get-Place $film)"
+    Assert ($again -ge $before - 5 -and $again -le $before + 20) "It was opened again at $again s."
+    Assert ((Get-Place $film) -gt $before + 30) 'Its place is not kept after it was opened again.'
+  }
+  Step 'a bookmark after the session is refused with its reason, and taken when the film is opened again' {
+    Start-WithOneFilm
+    $film = Get-FilmPath $private
+    Switch-PrivateTo $true
+    Open-InPlayer @($film) $private
+    Switch-PrivateTo $false -Playing
+    Press (Open-ChaptersTab)
+    Find 'Open since the private session — reopen the file to save bookmarks' 'Text' $MainWindow -Seconds 3 | Out-Null
+    Save-Picture 'a bookmark after the private session' $MainWindow
+    Press (Find 'Add chapter here' 'Button' $MainWindow)
+    Find 'Open since the private session — reopen the file to save chapters' 'Text' $MainWindow -Seconds 3 | Out-Null
+    Press (Find-Id 'ChaptersButton' $MainWindow)
+    Close-Media
+    Assert (-not (Get-Traces $private)) "It is in $((Get-Traces $private) -join ', ')."
+    Open-InPlayer @($film) $private
+    Press (Open-ChaptersTab)
+    Find 'Bookmark added at *' 'Text' $MainWindow -Seconds 3 | Out-Null
+    Press (Find-Id 'ChaptersButton' $MainWindow)
+    Close-Media
+    Assert (@((Read-History)[$film].Bookmarks).Count -eq 1) 'The bookmark is not in History.'
+  }
+}
+
+Scenario 'private-opens-youtube' {
+  if (-not $StandIn) { Skip 'a YouTube video of a private session that is over' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $id = 'uicheck0002'; $name = "The page of $id"
+  $address = "https://www.youtube.com/watch?v=$id"
+  $script:OwnYtDlp = ''
+  $marked = { # whether Subscriptions has a bar of what was watched for it
+    $window = Open-Other 'YouTube'
+    Open-Feed 'Subscriptions' $window
+    $video = Find-Video 'How a tide clock' $window
+    Start-Sleep -Seconds 1
+    # The bar is there at nothing too.
+    $bar = $video.FindFirst($Descendants, [System.Windows.Automation.PropertyCondition]::new($ByType, [System.Windows.Automation.ControlType]::ProgressBar))
+    $percent = $bar ? $bar.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).Current.Value : 0
+    Write-Line "  $($args[0]): watched $percent %"
+    $script:HasBar = $percent -gt 0
+    Save-Picture "Subscriptions, $($args[0])" $window
+    Close-Window $window
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+  }
+  try {
+    Step 'a YouTube video opened in a private session that ends first is in no list' {
+      New-Profile
+      Save-YouTubeSignIn
+      Set-YouTubeAnswers $server
+      $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+      Save-YtDlp $server.Port 300
+      Start-Player
+      Set-Size $MainWindow 1280 800
+      & $marked 'before'
+      Assert (-not $HasBar) 'It has a bar to begin with.'
+      $before = (Get-Traces $id) -join ', '
+      Switch-PrivateTo $true
+      Open-InPlayer @($address) $name
+      Step-Forward 2
+      Switch-PrivateTo $false -Playing
+      Step-Forward 2
+      Write-Line "  after the session it plays at $(Get-PlayingTime) s; before it named in: '$before'"
+      Save-Picture 'the video after the private session' $MainWindow
+      Close-Media
+      foreach ($look in 'after it was closed', 'after the next start') {
+        if ($look -ne 'after it was closed') { Stop-Player; Start-Player; Set-Size $MainWindow 1280 800; Find 'Pick up where you left off*' 'Text' $MainWindow | Out-Null }
+        $now = (Get-Traces $id) -join ', '
+        Assert ($now -eq $before) "${look}: it is in $now, and was in '$before'."
+        Assert (-not (Read-History).ContainsKey($address)) "${look}: it is in History."
+        Assert (-not (Test-Shown "*$name*" '' $MainWindow)) "${look}: Home shows it."
+        & $marked $look
+        Assert (-not $HasBar) "${look}: YouTube shows it as watched in part."
+      }
+    }
+    Step 'opened again without a private session, it is in History and in the list of YouTube' {
+      Open-InPlayer @($address) $name
+      Step-Forward 2
+      Start-Sleep -Seconds 2
+      Close-Media
+      Assert ((Get-Place $address) -gt 30) "Its place is $(Get-Place $address)."
+      & $marked 'after it was opened again'
+      Assert $HasBar 'YouTube does not show it as watched in part.'
+    }
+    # The sign-in window of this build gets made-up cookies by itself, and a page of YouTube that no network has given.
+    Step 'a sign-in for a video of a playlist of the session keeps the playlist, and the video out of History' {
+      New-Profile
+      Set-YouTubeAnswers $server
+      $server.Bytes('^GET /film.mkv', 'video/x-matroska', [IO.File]::ReadAllBytes((Get-FilmPath $Films[0])))
+      Save-YtDlp $server.Port 300 -SignInFor $id
+      # Only the copy that came with the player is ever given a sign-in, so the stand-in takes its place for this step.
+      $own = (Get-ChildItem (Split-Path $App) -Recurse -Filter yt-dlp.exe | Select-Object -First 1).FullName
+      Assert $own 'No yt-dlp came with the player.'
+      if (-not (Test-Path "$own.kept")) { Move-Item $own "$own.kept" }
+      $script:OwnYtDlp = $own
+      foreach ($file in 'yt-dlp.exe', 'stand-in.txt') { Move-Item (Join-Path $LocalData "tools\$file") (Join-Path (Split-Path $own) $file) -Force }
+      $list = Join-Path $Media 'with-a-video.m3u'
+      '#EXTM3U', (Get-FilmPath 'Paper Boats'), $address, (Get-FilmPath 'Signal Hill') | Set-Content $list
+      $env:OKP_UI_CHECK_SIGN_IN = '1'
+      Start-Player
+      $env:OKP_UI_CHECK_SIGN_IN = $null
+      Set-Size $MainWindow 1280 800
+      Switch-PrivateTo $true
+      Open-InPlayer @($list) 'Paper Boats'
+      Switch-PrivateTo $false -Playing
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      Send-Key 'PageDown'
+      Find 'Sign in to YouTube to play this video' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Save-Picture 'the video asks for a sign-in' $MainWindow
+      Press (Find 'Sign in to YouTube' 'Button' $MainWindow)
+      Find $name 'Text' $MainWindow -Seconds 40 | Out-Null
+      Start-Sleep -Seconds 3
+      Assert (Test-Path (Join-Path $LocalData 'youtube-account.bin')) 'Nobody is signed in.'
+      Step-Forward 2
+      Assert (Open-UpNext) 'There is no Up Next.'
+      $rows = @(Get-UpNext) -join ' / '
+      Write-Line "  Up Next: $rows"
+      Save-Picture 'the playlist after the sign-in' $MainWindow
+      Assert ($rows -match 'Paper Boats' -and $rows -match 'Signal Hill') "Up Next is: $rows."
+      Press (Find-Id 'ChaptersButton' $MainWindow)
+      Close-Media
+      Assert (-not (Read-History).ContainsKey($address)) 'The video is in History.'
+      Assert (-not (Test-Shown "*$name*" '' $MainWindow)) 'Home shows the video.'
+    }
+  } finally {
+    $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null
+    if ($OwnYtDlp) {
+      Stop-Player
+      Move-Item "$OwnYtDlp.kept" $OwnYtDlp -Force
+      Remove-Item (Join-Path (Split-Path $OwnYtDlp) 'stand-in.txt') -ErrorAction Ignore
+    }
   }
 }
 
