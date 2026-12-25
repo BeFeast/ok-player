@@ -71,8 +71,21 @@ public static class Program
     {
         // Else the next start removes it. Not Wait: that would throw what went wrong in the removal, here at the exit.
         Task.WaitAny(new[] { YouTubeSignInWindow.ProfileRemoval }, TimeSpan.FromSeconds(2));
+        Ending.Now();
+    }
+
+    internal static OkPlayer.Core.ProcessEnd Ending { get; } = new(() => OkPlayer.Mpv.MpvContext.Running, () =>
+    {
         Log.Step("the last window has closed; this process exits");
         Environment.Exit(0);
+    }, EndStuckProcess);
+
+    /// <summary>The UI thread is stuck, or an engine was left alone, and everything is saved. Not <see cref="Environment.Exit"/>: that lets every library
+    /// say goodbye, and one whose threads were stopped in the middle of something may wait there for ever.</summary>
+    internal static void EndStuckProcess()
+    {
+        Log.Step("the player could not close by itself; this process is ended");
+        System.Diagnostics.Process.GetCurrentProcess().Kill();
     }
 
     /// <summary>Claim (or find) the single-instance key. If another instance already owns it, forward this

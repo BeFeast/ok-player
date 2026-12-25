@@ -67,7 +67,9 @@ public sealed class MpvRenderContext : IDisposable
             _context, Marshal.GetFunctionPointerForDelegate(_updateCallback), IntPtr.Zero);
     }
 
-    /// <summary>Poll for pending updates; returns Frame when a new frame should be rendered.</summary>
+    /// <summary>Do what the engine asks of the render thread, such as making room for the decoder, and say whether a new frame
+    /// should be rendered. It has to be called after every update callback, as soon as possible: with advanced control the
+    /// player core waits for it, for ever if need be.</summary>
     public MpvRenderUpdateFlag Update() => MpvNative.mpv_render_context_update(_context);
 
     /// <summary>Render the current frame into the given GL FBO (physical pixels). FlipY=0: the FBO's
@@ -94,6 +96,24 @@ public sealed class MpvRenderContext : IDisposable
             Marshal.FreeHGlobal(fboPtr);
             Marshal.FreeHGlobal(flipPtr);
         }
+    }
+
+    /// <summary>Take the current frame without drawing it, where there is nothing to draw on. Left alone, the engine waits
+    /// 200 ms for each before it drops it. Does not wait for the time of the frame. <see cref="ReportSwap"/> follows as
+    /// after any other.</summary>
+    public void Skip()
+    {
+        IntPtr values = Marshal.AllocHGlobal(2 * sizeof(int));
+        Marshal.WriteInt32(values, 1);
+        Marshal.WriteInt32(values, sizeof(int), 0);
+        var parameters = new[]
+        {
+            new MpvRenderParam { Type = MpvRenderParamType.SkipRendering, Data = values },
+            new MpvRenderParam { Type = MpvRenderParamType.BlockForTargetTime, Data = values + sizeof(int) },
+            new MpvRenderParam { Type = MpvRenderParamType.Invalid, Data = IntPtr.Zero },
+        };
+        try { MpvNative.mpv_render_context_render(_context, parameters); }
+        finally { Marshal.FreeHGlobal(values); }
     }
 
     /// <summary>Tell mpv a present happened (keeps its A/V timing model correct).</summary>

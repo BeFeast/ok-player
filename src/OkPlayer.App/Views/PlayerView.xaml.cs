@@ -286,7 +286,8 @@ public sealed partial class PlayerView : UserControl
         _jellyfin?.StopWatching(); // saved while the engine stops; CloseJellyfin waits for it
 
         Vm.Detach();
-        Video.Dispose();
+        using (new OkPlayer.Core.CloseGuard("the video engine", EngineCloseLimit, Log.Step, SaveWithoutTheEngine, Program.EndStuckProcess))
+            Video.Dispose();
         CloseJellyfin(); // after the engine, which may still read from it
         _mediaInfoWindow?.Close();
         _scribeWindow?.Shutdown();
@@ -303,12 +304,31 @@ public sealed partial class PlayerView : UserControl
 
         // The two independent decoders cancel their pending waits and drain off the UI thread.
         // Their gate holders use ConfigureAwait(false), so neither needs this dispatcher to exit.
+        // One that reads from a drive that is gone may never end. It has nothing of the viewer's to save.
         Log.Step("player shutdown: waiting for thumbnail engines");
-        System.Threading.Tasks.Task.WhenAll(
-            System.Threading.Tasks.Task.Run(_thumbs.Dispose),
-            System.Threading.Tasks.Task.Run(_posters.Dispose)).GetAwaiter().GetResult();
+        Program.Ending.Finish(ThumbnailCloseLimit, Log.Warn,
+            ("the engine of the seek previews", _thumbs.Dispose), ("the pictures of History", _posters.Dispose));
         Log.Step("player shutdown: done");
     }
+
+    /// <summary>How long the video engine may take to end. It needs a fraction of a second. When it is stuck it waits up to
+    /// 5 s for its event thread and up to 5 s more for the calls that have begun, which can be longer than this. Everything is
+    /// saved then all the same, and the viewer waits less.</summary>
+    private static readonly TimeSpan EngineCloseLimit = TimeSpan.FromSeconds(6);
+
+    /// <summary>The same for the engines of the small pictures; <see cref="OkPlayer.Core.PosterQueue"/> takes up to 3 s.</summary>
+    private static readonly TimeSpan ThumbnailCloseLimit = TimeSpan.FromSeconds(4);
+
+    /// <summary>The UI thread is stuck in the engine, and the process ends after this. The place, History, the settings and the
+    /// YouTube sign-in are saved by then. What follows the engine in <see cref="Shutdown"/> and matters after the process is
+    /// done here, on other threads.</summary>
+    private void SaveWithoutTheEngine() => OkPlayer.Core.ClosingWork.Finish(TimeSpan.FromSeconds(7), Log.Warn,
+        ("the queue for the next start", _queueResume.Finish),
+        ("the place in a Jellyfin film", () => _jellyfin?.Saved(JellyfinCloseLimit)),
+        ("the export of a clip", () => _clipDialog?.Stop()),
+        ("the audio for Scribe", () => _scribeWindow?.StopSending()),
+        ("the save of a video", _saveVideo.Dispose),
+        ("karaoke", App.Karaoke.Dispose));
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {

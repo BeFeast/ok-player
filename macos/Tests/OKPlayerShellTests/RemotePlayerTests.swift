@@ -316,6 +316,27 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         XCTAssertNotNil(app.navigation.section, "back in the library")
     }
 
+    func testAPhonesFilmStopsWithTheAdultSettingThoughLibraryWasNeverOpen() async throws {
+        app.configureJellyfinSignIn(directory: root.appendingPathComponent("config"))
+        app.jellyfinLibrary.hintCache = { nil } // The launch names the cache of the installed app.
+        try await signIn(try makeMedia(seconds: 120), seconds: 120)
+        app.jellyfinLibrary.setShowAdult(true)
+        try await wait("everything is listed") { !app.jellyfinLibrary.applyingVisibility }
+        XCTAssertTrue(app.jellyfinLibrary.showAdult)
+        let phone = try await pair()
+        let movies = await phone.get("/v1/browse?node=jellyfin.movies")
+        let film = try XCTUnwrap((movies?.json["items"] as? [[String: Any]])?.first)
+        _ = await phone.post("/v1/play", ["id": "a", "item": try XCTUnwrap(film["id"]), "start": "beginning"])
+        try await wait("the film plays") { client.store.snapshot.status == .playing }
+        XCTAssertNil(app.jellyfinHost)
+
+        app.jellyfinLibrary.setShowAdult(false)
+        try await wait("the film is closed") { client.store.snapshot.source == nil }
+        XCTAssertFalse(app.jellyfinLibrary.libraryVisible())
+        app.navigation.browse(.library)
+        XCTAssertTrue(app.jellyfinLibrary.libraryVisible())
+    }
+
     func testSubscriptionsNeedTheAccountAndAPrivateSessionHangsUp() async throws {
         let phone = try await pair()
         let feed = await phone.get("/v1/browse?node=youtube.subscriptions")

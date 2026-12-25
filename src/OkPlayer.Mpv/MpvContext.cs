@@ -13,11 +13,14 @@ public sealed class MpvContext : IDisposable
     private MpvHandle _handle;
     private Thread? _eventThread;
     private volatile bool _disposed;
-    // Serializes native handle USE (external reads/commands) against handle DESTRUCTION in Dispose, closing
-    // the check-then-call gap after IsDown so an off-thread caller can't use a freed handle. The event pump
-    // never takes it — it blocks in mpv_wait_event(-1), which would otherwise serialize every call — and
-    // Dispose joins the pump before taking it, so the pump can't race the destroy regardless.
-    private readonly object _handleLock = new();
+    private static int _running;
+
+    /// <summary>How many engines there are in the process, with those that <see cref="Dispose"/> had to leave alone.</summary>
+    public static int Running => Volatile.Read(ref _running);
+
+    // Closes the check-then-call gap after IsDown, so that an off-thread caller can't use a freed handle. The event pump is
+    // not counted: it blocks in mpv_wait_event(-1), and Dispose joins it before it destroys anything.
+    private readonly NativeCalls _calls = new();
 
     /// <summary>Raised when a file finishes loading (event data has no payload).</summary>
     public event EventHandler? FileLoaded;
@@ -42,6 +45,7 @@ public sealed class MpvContext : IDisposable
         _handle = MpvNative.mpv_create();
         if (!_handle.IsValid)
             throw new InvalidOperationException("mpv_create() returned null — libmpv-2.dll could not initialize.");
+        Interlocked.Increment(ref _running);
     }
 
     /// <summary>Point the loader at a bundled libmpv-2.dll. Call before constructing any MpvContext.</summary>
@@ -66,8 +70,10 @@ public sealed class MpvContext : IDisposable
     /// <returns>False also when the engine is down.</returns>
     public bool AddStreamProtocol(Func<IntPtr, IntPtr, bool> register)
     {
-        lock (_handleLock)
-            return !IsDown && register(_handle.Value, MpvNative.FunctionAddress("mpv_stream_cb_add_ro"));
+        if (IsDown || !_calls.TryEnter())
+            return false;
+        try { return register(_handle.Value, MpvNative.FunctionAddress("mpv_stream_cb_add_ro")); }
+        finally { _calls.Exit(); }
     }
 
     public void RequestLogMessages(MpvLogLevel level)
@@ -118,12 +124,13 @@ public sealed class MpvContext : IDisposable
         var argv = new string?[args.Length + 1];
         Array.Copy(args, argv, args.Length);
         argv[args.Length] = null;
-        lock (_handleLock)
+        if (!_calls.TryEnter())
+            return;
+        try
         {
-            if (IsDown)
-                return;
             MpvException.Check(MpvNative.mpv_command(_handle, argv), $"command({string.Join(' ', args)})");
         }
+        finally { _calls.Exit(); }
     }
 
     /// <summary>Fire-and-forget command — does not block the caller. Use for actions that may need a
@@ -139,12 +146,13 @@ public sealed class MpvContext : IDisposable
         var argv = new string?[args.Length + 1];
         Array.Copy(args, argv, args.Length);
         argv[args.Length] = null;
-        lock (_handleLock)
+        if (!_calls.TryEnter())
+            return;
+        try
         {
-            if (IsDown)
-                return;
             MpvException.Check(MpvNative.mpv_command_async(_handle, replyUserData, argv), $"command_async({string.Join(' ', args)})");
         }
+        finally { _calls.Exit(); }
     }
 
     // Async: a synchronous mpv_command("loadfile") blocks the caller until the core accepts it, which
@@ -168,16 +176,17 @@ public sealed class MpvContext : IDisposable
         if (IsDown)
             return null;
         GuardBlockingCall("get " + name);
-        lock (_handleLock)
+        if (!_calls.TryEnter())
+            return null;
+        try
         {
-            if (IsDown)
-                return null;
             IntPtr ptr = MpvNative.mpv_get_property_string_raw(_handle, name);
             if (ptr == IntPtr.Zero)
                 return null;
             try { return Marshal.PtrToStringUTF8(ptr); }
             finally { MpvNative.mpv_free(ptr); } // mpv owns the heap string — free it (fixes reference leak)
         }
+        finally { _calls.Exit(); }
     }
 
     public double? GetPropertyDouble(string name)
@@ -185,12 +194,13 @@ public sealed class MpvContext : IDisposable
         if (IsDown)
             return null;
         GuardBlockingCall("get " + name);
-        lock (_handleLock)
+        if (!_calls.TryEnter())
+            return null;
+        try
         {
-            if (IsDown)
-                return null;
             return MpvNative.mpv_get_property_double(_handle, name, MpvFormat.Double, out double v) == MpvError.Success ? v : null;
         }
+        finally { _calls.Exit(); }
     }
 
     public long? GetPropertyLong(string name)
@@ -198,12 +208,13 @@ public sealed class MpvContext : IDisposable
         if (IsDown)
             return null;
         GuardBlockingCall("get " + name);
-        lock (_handleLock)
+        if (!_calls.TryEnter())
+            return null;
+        try
         {
-            if (IsDown)
-                return null;
             return MpvNative.mpv_get_property_long(_handle, name, MpvFormat.Int64, out long v) == MpvError.Success ? v : null;
         }
+        finally { _calls.Exit(); }
     }
 
     public bool? GetPropertyBool(string name)
@@ -211,12 +222,13 @@ public sealed class MpvContext : IDisposable
         if (IsDown)
             return null;
         GuardBlockingCall("get " + name);
-        lock (_handleLock)
+        if (!_calls.TryEnter())
+            return null;
+        try
         {
-            if (IsDown)
-                return null;
             return MpvNative.mpv_get_property_flag(_handle, name, MpvFormat.Flag, out int v) == MpvError.Success ? v != 0 : null;
         }
+        finally { _calls.Exit(); }
     }
 
     public void ObserveProperty(string name, MpvFormat format = MpvFormat.None)
@@ -288,18 +300,14 @@ public sealed class MpvContext : IDisposable
         {
             MpvNative.mpv_wakeup(_handle); // unblock the pump's mpv_wait_event so it observes _disposed
             bool pumpExited = _eventThread is null || _eventThread.Join(TimeSpan.FromSeconds(5));
-            if (pumpExited)
+            // Only then wait for the reads and commands that other threads have begun: the core still answers them.
+            if (pumpExited && _calls.Close(TimeSpan.FromSeconds(5)))
             {
-                // Pump has returned; take the handle lock so we can't destroy while an external read/command
-                // is mid-native-call (the join above is outside the lock, so the render thread never blocks
-                // on a call held across the multi-second join).
-                lock (_handleLock)
-                {
-                    MpvNative.mpv_terminate_destroy(_handle);
-                    _handle = default;
-                }
+                MpvNative.mpv_terminate_destroy(_handle);
+                _handle = default;
+                Interlocked.Decrement(ref _running);
             }
-            // If the pump is still stuck, leak the handle rather than risk a use-after-free.
+            // If the pump or a call is still stuck, leak the handle rather than risk a use-after-free.
         }
     }
 }

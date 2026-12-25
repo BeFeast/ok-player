@@ -140,7 +140,7 @@ pub(crate) fn open_move_to_trash_dialog(
         .unwrap_or("this file");
     let title = format!("Move “{file_name}” to Trash?");
     let dialog = gtk::Dialog::builder()
-        .title(&title)
+        .title("Move to Trash?") // the task bar shows it; the name is in the dialog
         .transient_for(parent)
         .modal(true)
         .build();
@@ -785,5 +785,39 @@ mod tests {
             std::slice::from_ref(&retained)
         );
         assert_eq!(state.playlist.list().current_index(), None);
+    }
+
+    /// The task bar and the window list show the title, also after a private session.
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn the_question_about_the_trash_names_the_file_only_inside_the_window() {
+        use crate::tests::{descendants_with_class, on_gtk_thread, settle_main_loop};
+        on_gtk_thread(|| {
+            const FILM: &str = "a film nobody should see.mkv";
+            let state = Rc::new(RefCell::new(PlayerState::default()));
+            let toast = Rc::new(StatusToast::new());
+            let parent = gtk::ApplicationWindow::builder().build();
+            let surface = build_empty_surface(&parent, Rc::clone(&state), Rc::clone(&toast));
+            parent.set_child(Some(surface.widget()));
+            parent.present();
+            let film = PlaylistItem::Local(PathBuf::from("/media").join(FILM));
+            open_move_to_trash_dialog(surface, &parent, state, toast, film);
+            settle_main_loop(20);
+
+            let question = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|window| window.downcast::<gtk::Window>().ok())
+                .find(|window| {
+                    window.is_visible()
+                        && window.transient_for().as_ref() == Some(parent.upcast_ref())
+                })
+                .expect("the question is on screen");
+            assert_eq!(question.title().as_deref(), Some("Move to Trash?"));
+            let shown = descendants_with_class(question.upcast_ref(), "okp-command-dialog-title");
+            let shown = shown[0].downcast_ref::<gtk::Label>().unwrap().text();
+            assert!(shown.contains(FILM), "which file is not said: {shown}");
+            question.destroy();
+            parent.destroy();
+        });
     }
 }

@@ -18,10 +18,16 @@ namespace Microsoft.UI.Xaml.Controls
         public VerticalAlignment VerticalContentAlignment { get; set; }
         public bool IsTabStop { get; set; }
         public object? Content { get; set; }
-        public double ActualWidth => 100;
-        public double ActualHeight => 100;
+        public double ActualWidth { get; private set; } = 100;
+        public double ActualHeight { get; private set; } = 100;
+        public Microsoft.UI.Dispatching.DispatcherQueue DispatcherQueue { get; } = new();
         public event EventHandler? Loaded, Unloaded;
-        public event Action<object, SizeChangedEventArgs> SizeChanged { add { } remove { } }
+        public event Action<object, SizeChangedEventArgs>? SizeChanged;
+        public void Resize(double width, double height)
+        {
+            (ActualWidth, ActualHeight) = (width, height);
+            SizeChanged?.Invoke(this, new SizeChangedEventArgs());
+        }
         public void RaiseLoaded() => Loaded?.Invoke(this, EventArgs.Empty);
         public void RaiseUnloaded() => Unloaded?.Invoke(this, EventArgs.Empty);
     }
@@ -35,17 +41,44 @@ namespace Microsoft.UI.Xaml.Controls
     }
 }
 
+namespace Microsoft.UI.Dispatching
+{
+    /// <summary>Work for the UI thread, until the test lets it run.</summary>
+    public class DispatcherQueue
+    {
+        private readonly Queue<Action> _work = [];
+        public int Waiting { get { lock (_work) return _work.Count; } }
+        public bool TryEnqueue(Action work)
+        {
+            lock (_work)
+                _work.Enqueue(work);
+            return true;
+        }
+        public void RunNext()
+        {
+            Action work;
+            lock (_work)
+                work = _work.Dequeue();
+            work();
+        }
+    }
+}
+
 namespace Microsoft.UI.Xaml.Media
 {
-    public class RenderingEventArgs { public TimeSpan RenderingTime { get; } }
+    public class RenderingEventArgs { public TimeSpan RenderingTime { get; init; } }
     public static class CompositionTarget
     {
         public static readonly List<string> Trace = [];
         public static event Action<object?, object> Rendering
         {
-            add => Trace.Add("start");
-            remove => Trace.Add("stop");
+            add { Trace.Add("start"); _rendering += value; }
+            remove { Trace.Add("stop"); _rendering -= value; }
         }
+        private static Action<object?, object>? _rendering;
+        private static int _ticks;
+        public static void Tick() =>
+            _rendering?.Invoke(null, new RenderingEventArgs { RenderingTime = TimeSpan.FromMilliseconds(16 * ++_ticks) });
     }
 }
 
@@ -106,10 +139,13 @@ namespace OkPlayer.Mpv
     {
         public event Action<ulong, bool> CommandReply { add { } remove { } }
         public event Action<MpvLogLevel, string, string> LogMessageReceived { add { } remove { } }
-        public void SetOption(string key, string value) { }
+        /// <summary>The options of the one that was made last, as they stood when it was initialized.</summary>
+        public static Dictionary<string, string> Options { get; private set; } = [];
+        private readonly Dictionary<string, string> _options = [];
+        public void SetOption(string key, string value) => _options[key] = value;
         public void SetProperty(string key, bool value) { }
         public void CommandAsync(ulong token, params string[] args) { }
-        public void Initialize() { }
+        public void Initialize() => Options = new(_options);
         public void MarkRenderThread() { }
         public void RequestLogMessages(MpvLogLevel level) { }
         public void Loadfile(string path) { }
@@ -118,11 +154,45 @@ namespace OkPlayer.Mpv
 
     public sealed class MpvRenderContext : IDisposable
     {
-        public MpvRenderContext(MpvContext engine, Func<string, IntPtr> resolve) { }
-        public void SetUpdateCallback(Action onUpdate) { }
-        public MpvRenderUpdateFlag Update() => default;
-        public void Render(int handle, int width, int height) { }
-        public void ReportSwap() { }
+        private Action? _onUpdate;
+        private bool _frame;
+
+        /// <summary>The one that was made last.</summary>
+        public static MpvRenderContext? Last { get; private set; }
+
+        /// <summary>What the panel did, in order.</summary>
+        public List<string> Calls { get; } = [];
+
+        /// <summary>Runs inside the next update.</summary>
+        public Action? During { get; set; }
+
+        public MpvRenderContext(MpvContext engine, Func<string, IntPtr> resolve) => Last = this;
+        public void SetUpdateCallback(Action onUpdate) => _onUpdate = onUpdate;
+
+        /// <summary>The engine wants the render thread.</summary>
+        public void Asks(bool frame)
+        {
+            _frame |= frame;
+            _onUpdate!();
+        }
+
+        public MpvRenderUpdateFlag Update()
+        {
+            Calls.Add("update");
+            var during = During;
+            During = null;
+            during?.Invoke();
+            return _frame ? MpvRenderUpdateFlag.Frame : default;
+        }
+
+        public void Render(int handle, int width, int height) => Take("render");
+        public void Skip() => Take("skip");
+        private void Take(string how)
+        {
+            _frame = false;
+            Calls.Add(how);
+        }
+        public void ReportSwap() => Calls.Add("swap");
         public void Dispose() => CompositionTarget.Trace.Add("render");
     }
 }

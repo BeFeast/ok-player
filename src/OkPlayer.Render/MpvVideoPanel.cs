@@ -26,6 +26,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
     private bool _disposed;
     private bool _renderingHooked;
     private volatile bool _forceRender;
+    private int _updateQueued; // 1 while an answer to the engine waits for its turn on the UI thread
     private TimeSpan _lastRenderTime = TimeSpan.FromSeconds(-1);
     // Reply ids are shared across this ONE MpvContext (the VM attaches to the same engine): keep them distinct
     // from PlayerViewModel.SeekReply (= 2) or a reply is read as the wrong command's completion.
@@ -119,6 +120,7 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
                 _mpv.SetOption("screenshot-directory", pictures);
             Diag("render init: applying user mpv.conf (reads %APPDATA%\\OkPlayer\\mpv.conf)");
             ApplyUserConfig(_mpv); // power-user escape hatch — applied last so it can override the soft defaults above
+            _mpv.SetOption("title", "OK Player"); // after it: libmpv tells the volume mixer this, else the name of the film
             Diag("render init: mpv_initialize");
             _mpv.Initialize();
             if (_disposed) return;
@@ -129,7 +131,13 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
 
             Diag("render init: creating render context (GL)");
             _render = new MpvRenderContext(_mpv, GlInteropDevice.GetProcAddress);
-            _render.SetUpdateCallback(() => _forceRender = true);
+            var dispatcher = DispatcherQueue; // the callback comes on threads of the engine
+            _render.SetUpdateCallback(() =>
+            {
+                _forceRender = true;
+                if (Interlocked.Exchange(ref _updateQueued, 1) == 0 && !dispatcher.TryEnqueue(AnswerEngine))
+                    Volatile.Write(ref _updateQueued, 0);
+            });
             if (_disposed) return;
 
             // SizeChanged often fires before Loaded (before the device existed), so create the swap
@@ -270,13 +278,35 @@ public sealed class MpvVideoPanel : ContentControl, IDisposable
         Draw();
     }
 
+    /// <summary>The engine has asked for the render thread, which this is. It may be the decoder that waits, and the player
+    /// core for the decoder, so this waits neither for the next composition tick, which a window out of sight may not get,
+    /// nor for the video to be on screen.</summary>
+    private void AnswerEngine()
+    {
+        Volatile.Write(ref _updateQueued, 0); // first: what it asks from here on is asked anew
+        if (!_disposed && _render is { } render)
+            Update(render);
+    }
+
+    /// <returns>Whether there is a new frame to draw.</returns>
+    private bool Update(MpvRenderContext render)
+    {
+        bool hasFrame = (render.Update() & MpvRenderUpdateFlag.Frame) != 0;
+        if (!hasFrame || _swapChain != null)
+            return hasFrame;
+        // The video page has not been shown yet. The first swap chain draws the last frame that was taken here.
+        render.Skip();
+        render.ReportSwap();
+        return false;
+    }
+
     private void Draw()
     {
-        if (_disposed || _swapChain == null || _render == null)
+        if (_disposed || _render == null)
             return;
 
-        bool hasFrame = (_render.Update() & MpvRenderUpdateFlag.Frame) != 0;
-        if (!hasFrame && !_forceRender)
+        bool hasFrame = Update(_render);
+        if (_swapChain == null || (!hasFrame && !_forceRender))
             return;
         _forceRender = false;
 

@@ -166,6 +166,49 @@ public class MpvThreadGuardTests
     }
 
     [Fact]
+    public void Title_NamesThePlayer_AlsoAfterTheUsersConfig()
+    {
+        // The audio output hands the title to the system, whose mixer shows it. mpv's own default names the media.
+        using (var plain = new MpvContext())
+        {
+            plain.Initialize();
+            Assert.Contains("media-title", plain.GetPropertyString("title"));
+        }
+        using var ctx = new MpvContext();
+        ctx.SetOption("title", "${media-title}"); // mpv.conf
+        ctx.SetOption("title", "OK Player");
+        ctx.Initialize();
+        Assert.Equal("OK Player", ctx.GetPropertyString("title"));
+        ctx.Command("set", "force-media-title", "A film"); // as for a YouTube video
+        Assert.Equal("OK Player", ctx.GetPropertyString("title"));
+    }
+
+    [Fact]
+    public void ACommand_DoesNotWaitForACallOnAnotherThread_AndDisposeDoes()
+    {
+        var ctx = new MpvContext();
+        ctx.Initialize();
+        using var inside = new System.Threading.ManualResetEventSlim();
+        using var release = new System.Threading.ManualResetEventSlim();
+        var soon = TimeSpan.FromSeconds(4);
+
+        // Registering a protocol runs our code inside a counted call, which stands for a read that waits for the core.
+        var call = System.Threading.Tasks.Task.Run(() => ctx.AddStreamProtocol((_, _) =>
+        {
+            inside.Set();
+            return release.Wait(TimeSpan.FromSeconds(30));
+        }));
+        Assert.True(inside.Wait(soon));
+        Assert.True(System.Threading.Tasks.Task.Run(() => ctx.CommandAsync("set", "volume", "50")).Wait(soon));
+
+        var dispose = System.Threading.Tasks.Task.Run(ctx.Dispose);
+        Assert.False(dispose.Wait(TimeSpan.FromMilliseconds(500)));
+        release.Set();
+        Assert.True(dispose.Wait(TimeSpan.FromSeconds(20)));
+        Assert.True(call.Result);
+    }
+
+    [Fact]
     public void BlockingReads_FromOtherThreads_AreAllowed()
     {
         using var ctx = new MpvContext();
