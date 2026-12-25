@@ -790,6 +790,7 @@ fn load_more_goes_on_after_the_music_page_was_reading_the_same_albums() {
         player.poll();
         player.settle();
 
+        assert_eq!(on_page(), 100, "the rest came later");
         for listed in [36, 72, 100] {
             let text = player.library.status.text();
             assert!(!player.library.status.is_visible(), "{listed}: {text}");

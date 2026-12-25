@@ -1273,7 +1273,7 @@ impl LibrarySurface {
                 listed.then(|| model.path.len() - 1)
             };
             if let Some(depth) = open {
-                me.list_path_again(me.epoch.get(), depth, 0);
+                me.list_path_again(depth, 0);
             }
             let mut art_ids = Vec::new();
             let mut reached_limit = false;
@@ -1766,7 +1766,7 @@ impl LibrarySurface {
             self.leave_private_policy();
         }
         self.retry_policy(open);
-        self.retry_albums();
+        self.retry_albums(open);
         if !private {
             self.follow_restored(open, playhead);
         }
@@ -2103,7 +2103,7 @@ impl LibrarySurface {
                 me.load_shelves();
             } else if stays {
                 me.load_shelves();
-                me.list_path_again(me.epoch.get(), 0, 0);
+                me.list_path_again(0, 0);
             } else {
                 me.show_overview();
             }
@@ -2477,6 +2477,9 @@ impl LibrarySurface {
             self.set_notice(Some(
                 error.unwrap_or("This library is no longer available."),
             ));
+            // The policy that follows takes the notice away. It goes at once: the viewer asked.
+            self.show_toast(error.unwrap_or("This library is no longer available."));
+            self.look_again();
             self.status.set_visible(false);
             self.render_grid();
         }
@@ -2484,16 +2487,17 @@ impl LibrarySurface {
     }
 
     /// The open folder outlives a new policy, and the client opens only what it has listed since:
-    /// list the way there, down to where the viewer has read.
-    fn list_path_again(&self, epoch: u64, depth: usize, offset: u64) {
-        let (request, last, listed) = {
+    /// list the way there, down to where the viewer has read. That goes on when they open something
+    /// inside it meanwhile.
+    fn list_path_again(&self, depth: usize, offset: u64) {
+        let (request, id, listed) = {
             let model = self.model.borrow();
             let Some(folder) = model.path.get(depth) else {
                 return;
             };
-            let last = depth + 1 == model.path.len();
             if folder.entries.is_empty() {
                 // Opened while the client had no policy: that has failed, unless it is on its way.
+                let last = depth + 1 == model.path.len();
                 let failed = last && folder.next == Some(0) && self.pages_asked.get() == 0;
                 drop(model);
                 if failed {
@@ -2510,20 +2514,27 @@ impl LibrarySurface {
             if folder.music {
                 request["music"] = true.into();
             }
-            (request, last, folder.next)
+            (request, folder.id.clone(), folder.next)
         };
+        let turn = self.policy_turn.get();
         self.pages_asked.set(self.pages_asked.get() + 1);
         self.send(request, move |me, reply| {
             me.pages_asked.set(me.pages_asked.get().saturating_sub(1));
-            if me.epoch.get() != epoch || reply["error"].is_string() {
+            let open = me
+                .model
+                .borrow()
+                .path
+                .get(depth)
+                .is_some_and(|f| f.id == id);
+            if !open || me.policy_turn.get() != turn || reply["error"].is_string() {
                 return;
             }
             let next = reply["nextOffset"].as_u64().filter(|n| *n > offset);
             match next {
-                Some(next) if !last || listed.is_none_or(|listed| next < listed) => {
-                    me.list_path_again(epoch, depth, next);
+                Some(next) if listed.is_none_or(|listed| next < listed) => {
+                    me.list_path_again(depth, next);
                 }
-                _ => me.list_path_again(epoch, depth + 1, 0),
+                _ => me.list_path_again(depth + 1, 0),
             }
         });
     }

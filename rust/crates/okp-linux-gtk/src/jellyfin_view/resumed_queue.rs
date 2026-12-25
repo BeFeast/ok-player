@@ -28,8 +28,8 @@ impl LibrarySurface {
             self.policy_owed.set(false);
             // Signed in during a private session. What follows comes back here.
             *self.chosen_title.borrow_mut() = chosen;
-            self.epoch.set(self.epoch.get() + 1);
             self.apply_visibility_mode(user, false, true);
+            self.epoch.set(self.epoch.get() + 1); // the folder that is open stays open
             return;
         }
         let chosen = chosen.or(self.chosen_title.take());
@@ -211,14 +211,24 @@ impl LibrarySurface {
             && self.policy_owed.get()
             && self.is_signed_in()
             && self.takes_a_policy()
+            && !self.costs_a_place(open)
             && (film || self.pages_asked.get() == 0)
         {
             self.renew_policy();
         }
     }
 
+    /// A film of before the private session is on screen. The client forgets it with a policy that
+    /// is sent in the session, and its place would not be kept after it.
+    fn costs_a_place(&self, open: Option<&str>) -> bool {
+        self.state.borrow().private_session
+            && open.is_some_and(|open| {
+                self.playing_item(open).is_some() && okp_core::jellyfin::keeps_place(open)
+            })
+    }
+
     /// The Music page has no albums, or not all of them, because the server did not answer.
-    pub(super) fn retry_albums(&self) {
+    pub(super) fn retry_albums(&self, open: Option<&str>) {
         if self.albums_failed.get().is_none_or(|at| !self.albums_are_due(at))
             || !self.is_signed_in()
             || self.policy_owed.get()
@@ -229,7 +239,7 @@ impl LibrarySurface {
         }
         if self.albums_denied.get() {
             // The client gives no folder away until it has a policy again.
-            if self.takes_a_policy() {
+            if self.takes_a_policy() && !self.costs_a_place(open) {
                 self.renew_policy();
             }
             return;

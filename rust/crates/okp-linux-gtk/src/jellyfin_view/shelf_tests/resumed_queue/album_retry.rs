@@ -280,13 +280,17 @@ fn a_folder_that_is_refused_to_the_viewer_brings_the_policy_as_well() {
         let folder = tempfile::tempdir().unwrap();
         let player = Player::plain_start(folder.path());
         player.sign_in(&server);
-        server.host.bad_status.store(403, Ordering::SeqCst);
-        player.library.open_root(MUSIC);
-        player.settle();
-        assert!(player.library.model.borrow().path.is_empty());
-        server.host.bad_status.store(0, Ordering::SeqCst);
-        player.poll();
-        assert_eq!(asked(&server, "/UserViews"), 2);
+        for again in [1, 2, 3] {
+            server.host.bad_status.store(403, Ordering::SeqCst);
+            player.library.open_root(MUSIC);
+            player.settle();
+            assert!(player.library.model.borrow().path.is_empty());
+            let toasts = player.toasts.borrow().len();
+            assert_eq!(toasts, again, "why it closed");
+            server.host.bad_status.store(0, Ordering::SeqCst);
+            player.poll();
+            assert_eq!(asked(&server, "/UserViews"), 1 + again, "at once");
+        }
         player.library.open_root(MUSIC);
         player.settle();
         assert_eq!(player.albums_listed(), 36);
@@ -337,5 +341,183 @@ fn what_is_open_works_again_once_the_policy_gets_through() {
                 assert_eq!(player.albums_listed(), 2);
             }
         }
+    });
+}
+
+/// The policy got through, and the first albums after it did not.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_albums_come_back_when_only_the_first_page_after_a_new_policy_failed() {
+    on_gtk_thread(|| {
+        let server = many_albums();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        server.host.bad_status.store(500, Ordering::SeqCst); // the page that starts at 0
+        player.library.set_show_adult(true);
+        player.settle();
+        assert!(!player.library.policy_owed.get());
+        assert_eq!(player.albums_on_page(), 0);
+        server.host.bad_status.store(0, Ordering::SeqCst);
+        player.later(31);
+        assert_eq!(player.albums_on_page(), ALBUMS);
+        assert_eq!(asked(&server, "/UserViews"), 2, "no other policy");
+    });
+}
+
+/// The viewer opens the albums ahead of the answer to a new policy, and the Music page then reads
+/// past their place.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn load_more_goes_on_after_the_music_page_went_past_the_viewer() {
+    on_gtk_thread(|| {
+        let server = many_albums();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.set_show_adult(true);
+        player.library.open_root(MUSIC);
+        player.settle();
+        assert_eq!(player.albums_listed(), 36);
+        assert_eq!(player.albums_on_page(), ALBUMS);
+        player.load_more_albums();
+        assert_eq!(player.albums_listed(), 72);
+        player.load_more_albums();
+        assert_eq!(player.albums_listed(), ALBUMS);
+    });
+}
+
+/// A policy in a private session makes the client forget the film from before it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_pauses_through_a_private_session_keeps_its_place_when_a_folder_is_refused() {
+    on_gtk_thread(|| {
+        for lost in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            let film = player.open(FILM);
+            player.is_on_screen(&film);
+            player.poll_at(20.0);
+            if lost {
+                server.host.away.store(true, Ordering::SeqCst);
+                player.library.set_show_adult(true);
+                player.settle();
+                server.host.away.store(false, Ordering::SeqCst);
+            }
+            let paused = Playhead::new(Some(20.0), Some(LENGTH), false);
+            player.set_private(true);
+            player.library.follow_playback(Some(&film), paused, true);
+            if lost {
+                let long_ago = Instant::now().checked_sub(Duration::from_secs(3000));
+                player.library.policy_failed.set(long_ago);
+            } else {
+                server.host.bad_status.store(403, Ordering::SeqCst);
+                player.library.open_root(MUSIC);
+                player.settle();
+                server.host.bad_status.store(0, Ordering::SeqCst);
+            }
+            player.library.follow_playback(Some(&film), paused, true);
+            player.settle();
+            player.set_private(false);
+            for at in [21.0, 40.0, 80.0] {
+                player.poll_at(at);
+            }
+            assert!(!player.library.policy_owed.get(), "{lost}");
+            assert!(!player.library.albums_denied.get(), "{lost}");
+            assert_eq!(player.told("Your place in this film"), 0, "{lost}");
+            player.open_local("other.mkv");
+            player.poll();
+            player.continues(&[(FILM, 80)]);
+        }
+    });
+}
+
+/// After a new policy the folders are listed as far as the viewer has read, also when they open
+/// one of them meanwhile.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_folder_that_is_opened_while_the_way_to_it_is_listed_again_opens() {
+    on_gtk_thread(|| {
+        const SHOWS: &str = "00000000000000000000000000000908";
+        let show = |n: usize| format!("000000000000000000000000000c{n:04}");
+        let server = many_albums();
+        *server.host.more_views.lock().unwrap() = vec![
+            view(MUSIC, "Music", "music"),
+            view(SHOWS, "Shows", "tvshows"),
+        ];
+        let shows = (0..180)
+            .map(|n| json!({"Id":show(n),"Name":format!("Show {n}"),"Type":"Series","IsFolder":true}))
+            .collect();
+        let season = json!({"Id":"000000000000000000000000000b0001","Name":"Season 1","Type":"Season","IsFolder":true});
+        *server.host.folders.lock().unwrap() = HashMap::from([
+            (SHOWS.to_owned(), shows),
+            (show(1), vec![season.clone()]),
+            (show(100), vec![season]),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.open_root(SHOWS);
+        player.settle();
+        for _ in 0..2 {
+            player.load_more_albums();
+        }
+        assert_eq!(player.albums_listed(), 108);
+        let row = |n: usize| player.library.model.borrow().path[0].entries[n].clone();
+        let pages = || {
+            let lines = server.host.lines.lock().unwrap();
+            let of_shows = |line: &&String| line.contains(&format!("parentId={SHOWS}"));
+            lines.iter().filter(of_shows).count()
+        };
+
+        // A policy that is asked for once more, and a show of the third page.
+        let refuse = || {
+            server.host.bad_status.store(403, Ordering::SeqCst);
+            player.library.look_again();
+            player.library.fetch_music_albums_for_shell();
+            player.settle();
+            server.host.bad_status.store(0, Ordering::SeqCst);
+        };
+        refuse();
+        let (late, before) = (row(100), pages());
+        crate::playlist_ops::refresh_history(&player.state);
+        player.until("the first page is asked for", || pages() > before);
+        player.library.open_folder(&late);
+        player.settle();
+        let text = player.library.status.text();
+        assert!(!player.library.status.is_visible(), "{text}");
+        assert_eq!(player.albums_listed(), 1);
+
+        // And one of the first page: the rest of the library is not read for it.
+        player.library.back();
+        player.settle();
+        player.library.open_folder(&row(1));
+        player.settle();
+        refuse();
+        let before = pages();
+        player.poll();
+        assert_eq!(pages() - before, 3, "as far as the viewer has read");
+        assert_eq!(player.albums_listed(), 1);
+    });
+}
+
+/// The policy of the private session is replaced at its end, and the open folder stays.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_open_folder_stays_when_the_private_session_ends() {
+    on_gtk_thread(|| {
+        let server = many_albums();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::signed_in_private(&server, folder.path());
+        player.library.open_root(MUSIC);
+        player.settle();
+        assert_eq!(player.albums_listed(), 36);
+        player.set_private(false);
+        assert!(!player.library.private_policy.get());
+        assert_eq!(player.albums_listed(), 36);
+        player.load_more_albums();
+        assert_eq!(player.albums_listed(), 72);
     });
 }
