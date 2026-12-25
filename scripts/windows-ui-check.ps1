@@ -1021,6 +1021,26 @@ Scenario 'home-menu' {
     Save-Picture 'first card by its button'
     Close-Menu
   }
+  Step 'a menu that is asked for while it is open, and at once after it closed' {
+    $more = Find "More actions, $($Films[0])" 'Button'
+    foreach ($turn in 1..5) { Press $more; Start-Sleep -Milliseconds 40 }
+    Assert-Menu $FilmMenu
+    Send-Key 'Esc'
+    Press $more
+    Assert-Menu $FilmMenu
+    Close-Menu
+  }
+  Step 'three hundred menus need no more memory than one hundred' {
+    $more = Find "More actions, $($Films[0])" 'Button'
+    $used = foreach ($hundred in 1..3) {
+      foreach ($turn in 1..100) { Press $more; Start-Sleep -Milliseconds 60; [Desk]::Key(27, $false, $false); [Desk]::Key(27, $true, $false); Start-Sleep -Milliseconds 60 }
+      Start-Sleep -Seconds 2
+      $Player.Refresh()
+      [Math]::Round($Player.PrivateMemorySize64 / 1MB)
+    }
+    Write-Line "  after 100, 200 and 300: $($used -join ', ') MB"
+    Assert ($used[2] - $used[0] -lt 60) "It grew from $($used[0]) to $($used[2]) MB."
+  }
   Step 'a right-click on a card under Recent' {
     Open-ByRightClick (Find "$($Films[1])*" 'Button')
     Assert-Menu $FilmMenu
