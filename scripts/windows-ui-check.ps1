@@ -3462,6 +3462,18 @@ Scenario 'newer-settings' {
         Find "Your settings are from a newer OK Player, so your shortcuts can't be shown or changed here. They are kept." 'Text' $Settings -Seconds 3 | Out-Null
         Assert (-not (Test-Shown 'Try again' 'Button' $Settings)) 'It offers to try again.'
       }
+      Step "${where}: the keys that cannot be changed look like it" {
+        [Desk]::SetCursorPos(5, 1000) | Out-Null
+        Start-Sleep -Milliseconds 400
+        $faults = foreach ($name in 'Space', 'Add', 'Reset') {
+          $button = Find-All $name 'Button' $Settings | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -First 1
+          $ratio = (Get-Contrast $button).Ratio
+          Write-Line ("  {0}: {1:0.0}, enabled: {2}" -f $name, $ratio, $button.Current.IsEnabled)
+          if ($ratio -gt 4) { "$name ({0:0.0})" -f $ratio }
+          if ($ratio -lt 1.5) { "$name cannot be seen" }
+        }
+        Assert (-not $faults) "These look as if they could be pressed: $($faults -join ', ')."
+      }
       Step "${where}: every other page says that changes are not saved" {
         foreach ($page in 'Appearance', 'Playback', 'Subtitles', 'Video', 'Audio', 'Integration', 'Advanced', 'About') {
           Select-Page $page $Settings
@@ -3919,6 +3931,126 @@ Scenario 'youtube-sign-in-text' {
       Stop-Player
     }
   } finally { [Desk]::Resolution(1920, 1080) | Out-Null; Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
+}
+
+# The player was closed in a YouTube video (#1313): the next start asks YouTube for nothing and says what waits.
+Scenario 'youtube-returns' {
+  if (-not $StandIn) { Skip 'the YouTube video of the last start' $NoStandIn; return }
+  $server = [FakeServer]::new()
+  $env:OKP_UI_CHECK_YOUTUBE = "http://127.0.0.1:$($server.Port)"
+  $film = [IO.File]::ReadAllBytes((Get-FilmPath $Films[0]))
+  $heading = 'You stopped in a YouTube video'
+  $name = 'The page of uicheck0001'
+  $said = { param([string]$Id) (Find-Id $Id $MainWindow).Current.Name }
+  $bar = {
+    $all = (Find-Id 'WaitingHeading' $MainWindow).Current.BoundingRectangle
+    foreach ($id in 'WaitingReason', 'WaitingUpNextButton', 'WaitingButtonText') { $all = [System.Windows.Rect]::Union($all, (Find-Id $id $MainWindow).Current.BoundingRectangle) }
+    $all
+  }
+  $home2 = { [Desk]::SetForegroundWindow($MainWindow) | Out-Null; [Desk]::Move(600, 400); Start-Sleep -Milliseconds 300; Press (Find 'Home' 'Button' $MainWindow) }
+  try {
+    foreach ($look in $Looks) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      New-Profile -Theme $look.Theme
+      Save-YouTubeSignIn
+      Set-YouTubeAnswers $server
+      $server.Bytes('^GET /film.mkv', 'video/x-matroska', $film)
+      Save-YtDlp $server.Port 300
+      Start-Player
+      $window = Open-Other 'YouTube'
+      Open-Feed 'Subscriptions' $window
+      Press (Find-Video 'Fog over the harbour' $window)
+      Wait-For 'the video' { (Find-All $name 'Text' $MainWindow) } 20 | Out-Null
+      $menu = Get-Inside (Find-Video 'Marram' $window) 'Video and channel options' 'Button'
+      Press $menu
+      Press (Find 'Add to Up Next' 'MenuItem')
+      Start-Sleep -Seconds 7
+      Stop-Player
+      Save-YtDlp $server.Port 5000 -Refuse
+      $calls = $server.Calls.Count
+      Start-Player
+      Set-Size $MainWindow $look.Width $look.Height
+      Step "${where}: Home says what waits, by its name" {
+        Find $heading 'Text' $MainWindow | Out-Null
+        Save-Picture "$where, a video waits" $MainWindow
+        Write-Line "  '$(& $said 'WaitingReason')', $(& $said 'WaitingTime'), '$(& $said 'WaitingButtonText')'"
+        Assert ((& $said 'WaitingReason') -eq $name) 'It has another name.'
+        Assert ((& $said 'WaitingTime') -match '^0:0[1-9]|^0:1\d') 'It has no place.'
+        Assert ((& $said 'WaitingButtonText') -eq 'Play') 'The button is not Play.'
+        Assert ($server.Calls.Count -eq $calls -and -not (Get-Process yt-dlp -ErrorAction Ignore)) 'The start has asked for something.'
+        $frame = [Desk]::FrameOf($MainWindow); $box = & $bar
+        Assert ($box.Left -ge $frame.Left + 8 -and $box.Right -le $frame.Right - 8) "It goes over the edge: $box."
+      }
+      Step "${where}: the bar does not cover the end of Home" {
+        Move-HomeToEnd
+        Save-Picture "$where, the end of Home" $MainWindow
+        $box = & $bar
+        foreach ($button in 'Open file', 'Open URL') { Assert-Apart $button (Get-Box $button 'Button' $MainWindow) $box }
+      }
+      Step "${where}: Play says what it looks for, and then why it does not play" {
+        Press (Find-All 'Play' 'Button' $MainWindow | Sort-Object { $_.Current.BoundingRectangle.Y } | Select-Object -Last 1)
+        $loading = Wait-For 'the loading screen' { Find-All '' 'Text' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'LoadingName' } } 4
+        $title = $loading.Current.Name
+        Save-Picture "$where, the video is looked up" $MainWindow
+        Write-Line "  it loads '$title'"
+        Assert ($title -eq $name) 'It is not called by its name.'
+        $close = Wait-For 'the reason' { Find-All 'Close' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'CloseButton' -and $_.Current.BoundingRectangle.Y -gt 150 } | Select-Object -First 1 } 20
+        Save-Picture "$where, the reason" $MainWindow
+        Press $close
+        Start-Sleep -Milliseconds 700
+        Save-Picture "$where, the bar after a refusal" $MainWindow
+        Write-Line "  '$(& $said 'WaitingReason')', $(& $said 'WaitingTime'), '$(& $said 'WaitingButtonText')'"
+        Assert ((& $said 'WaitingReason').Length -gt 10 -and (& $said 'WaitingReason') -ne $name) 'The bar does not say why.'
+        Assert ((& $said 'WaitingButtonText') -eq 'Retry') 'The button is not Retry.'
+      }
+      Step "${where}: its queue is in Up Next" {
+        Press (Find-Id 'WaitingUpNextButton' $MainWindow)
+        Start-Sleep -Milliseconds 700
+        $rows = Get-UpNext
+        Save-Picture "$where, Up Next of the video that waits" $MainWindow
+        Write-Line "  $($rows -join ' / ')"
+        Press (Find-Id 'WaitingUpNextButton' $MainWindow)
+        Assert ($rows.Count -eq 2) "It has $($rows.Count) rows."
+        Assert ($rows[0] -eq $name -and $rows[1] -eq 'YouTube video') "It has $($rows -join ' / ')." # History has only the first
+      }
+      Step "${where}: a song, and back to the video that waits" {
+        $time = & $said 'WaitingTime'
+        $why = & $said 'WaitingReason'
+        $music = Open-Other 'Music' # only a song from there leaves the video waiting
+        Find 'Evening Tide' 'Text' $music -Seconds 30 | Out-Null
+        (Find-All 'Evening Tide*' 'ListItem' $music | Select-Object -First 1).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Press (Find 'Play First Light' 'Button' $music)
+        Wait-For 'the song' { -not (Test-Shown $heading 'Text' $MainWindow) } 15 | Out-Null
+        Start-Sleep -Seconds 1
+        Save-Picture "$where, a song plays" $MainWindow
+        if (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ParkedButton' })) { & $home2 }
+        $back = Find-Id 'ParkedButton' $MainWindow
+        Save-Picture "$where, the video waits behind a song" $MainWindow
+        Write-Line "  '$($back.Current.Name)'"
+        Assert ($back.Current.Name -like "*$name") 'The way back does not name the video.'
+        Press $back
+        Find $heading 'Text' $MainWindow | Out-Null
+        Save-Picture "$where, back to the video" $MainWindow
+        Close-Window $music
+        Assert ((& $said 'WaitingTime') -eq $time) "Its place was $time and is $(& $said 'WaitingTime')."
+        Assert ((& $said 'WaitingReason') -eq $why) "It said '$why' and says '$(& $said 'WaitingReason')'."
+      }
+      Step "${where}: X closes it, and the next start has no bar" {
+        [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+        Find $heading 'Text' $MainWindow -Seconds 2 | Out-Null
+        Assert ((& $said 'WaitingButtonText') -eq 'Retry') 'It is not the video that was refused.'
+        Send-Key 'X'
+        Wait-Gone $heading 'Text' 5
+        Stop-Player
+        Start-Player
+        Start-Sleep -Seconds 3
+        Save-Picture "$where, the start after X" $MainWindow
+        Assert (-not (Test-Shown $heading 'Text' $MainWindow)) 'It is back.'
+      }
+      Stop-Player
+    }
+  } finally { $server.Dispose(); $env:OKP_UI_CHECK_YOUTUBE = $null; Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore }
 }
 
 Scenario 'save-video-chapters' {
