@@ -240,8 +240,9 @@ enum Effect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Follows {
     pub open: PlannedOpen,
-    /// Whether it plays. Otherwise it waits at its start: the viewer does not want one row to follow
-    /// another by itself, or everything after the withdrawn row was heard.
+    /// Whether it plays. Otherwise it waits, paused, where it would begin, which for a file with a
+    /// place in History is that place: the viewer does not want one row to follow another by itself,
+    /// or everything after the withdrawn row was heard.
     pub plays_on: bool,
 }
 

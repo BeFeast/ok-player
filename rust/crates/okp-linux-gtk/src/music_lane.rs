@@ -105,11 +105,17 @@ pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
             let mpv = state.mpv.as_ref();
             mpv.is_some_and(|mpv| mpv.observed_playback_state().paused)
         };
-        let plays_on = follows.as_ref().is_some_and(|next| next.plays_on);
+        let waits = paused || follows.as_ref().is_some_and(|next| !next.plays_on);
+        if waits {
+            set_paused(state, true); // ahead of the load, so that nothing of it is heard
+        }
         let row = follows.as_ref().map(|next| next.open.item().clone());
         // Nobody chose the next one, so a film that was asked for still opens.
         if follows.is_some_and(|next| crate::playlist_ops::play_planned(state, next.open)) {
-            set_paused(state, paused || !plays_on);
+            if waits {
+                // History changes once the viewer presses Play.
+                state.borrow_mut().history.restored_item_loads();
+            }
         } else if row.is_none_or(|row| !crate::queue_resume::video_failed(&state.borrow(), &row)) {
             if let Some(mpv) = state.borrow().mpv.as_ref() {
                 let _ = mpv.stop();
@@ -469,7 +475,10 @@ pub(crate) fn note_external_open(state: &mut PlayerState, source: &PlaylistItem)
         return;
     }
     let loaded = state.lanes.is_loaded();
-    if loaded && state.playlist.list().items().contains(source) {
+    // A row can name the time it starts at, and the open does not.
+    let source = crate::queue_resume::history_source(source);
+    let mut rows = state.playlist.list().items().iter();
+    if loaded && rows.any(|row| crate::queue_resume::history_source(row) == source) {
         return;
     }
     let outgoing = if loaded { snapshot_loaded(state) } else { None };

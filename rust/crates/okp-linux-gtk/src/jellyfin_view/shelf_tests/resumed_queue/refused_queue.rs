@@ -19,6 +19,11 @@ struct Queue {
 
 impl Queue {
     fn of(rows: [&str; 3]) -> Self {
+        Self::in_session(false, rows)
+    }
+
+    /// Played in a private session, which goes on, or not.
+    fn in_session(private: bool, rows: [&str; 3]) -> Self {
         let server = three_libraries();
         let song =
             |id: &str, name: &str| json!({"Id":id,"Name":name,"Type":"Audio","AlbumId":RECORD});
@@ -30,6 +35,7 @@ impl Queue {
         let player = Player::plain_start(folder.path());
         let (music, _given) = content_switch::music_page(&player);
         player.sign_in(&server);
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), private);
         music.play_remote_album(&player.album(ALBUM).unwrap(), 0, false, false);
         player.settle();
         player.is_on_screen(&player.stream());
@@ -50,10 +56,46 @@ impl Queue {
 
     fn titles(items: &[PlaylistItem]) -> Vec<String> {
         let title = |item: &PlaylistItem| match item {
-            PlaylistItem::Url(url) => okp_core::jellyfin::direct_play_title(url),
-            PlaylistItem::Local(path) => Some(path.display().to_string()),
+            PlaylistItem::Url(url) => {
+                okp_core::jellyfin::direct_play_title(url).unwrap_or_else(|| url.clone())
+            }
+            PlaylistItem::Local(path) => path.display().to_string(),
         };
-        items.iter().map(|item| title(item).unwrap()).collect()
+        items.iter().map(title).collect()
+    }
+
+    /// Put `item` after the song in front.
+    fn add_next(&self, item: PlaylistItem) {
+        let mut state = self.player.state.borrow_mut();
+        let current = state.playlist.list().current().cloned();
+        let mode = QueueInsertMode::PlayNext;
+        let outcome = state.playlist.queue(vec![item], mode, current.as_ref());
+        assert!(matches!(outcome, QueueOutcome::Queued(1)));
+    }
+
+    /// A sound on the web, not of the library.
+    fn clip(&self) -> String {
+        format!("{}/Audio/clip.wav", self.server.url)
+    }
+
+    /// What History has of `source`, in words.
+    fn in_history(&self, source: &PlaylistItem) -> Option<String> {
+        let state = self.player.state.borrow();
+        let rows = state.history.search_including_missing("");
+        let row = rows.iter().find(|row| row.path == source.history_key());
+        row.map(|row| format!("{row:?}"))
+    }
+
+    /// The engine has the row in front, and the window's poll tells History so.
+    fn is_loaded(&self, paused: bool) {
+        let state = &self.player.state;
+        self.player.until("the row is loaded", || {
+            let playback = self.player.playback();
+            playback.time_pos.is_some() && playback.duration.is_some() && playback.paused == paused
+        });
+        state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
+        crate::playlist_ops::history_media_loaded(state);
+        crate::playlist_ops::refresh_history(state);
     }
 
     fn rows(&self) -> Vec<String> {
@@ -290,5 +332,129 @@ fn the_notice_of_a_refusal_goes_with_the_next_click() {
         player.library.back();
         assert_eq!(player.path(), ["Music"]);
         assert!(!player.library.notice.is_visible());
+    });
+}
+
+/// Nobody chose what waits, so History learns of it when the viewer presses Play.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
+    on_gtk_thread(|| {
+        for what in ["removed", "private before", "watched"] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let state = &queue.player.state;
+            let item = if what == "watched" {
+                let path = queue.player.folder.join("watched.wav");
+                fs::write(&path, wav(LENGTH as u32)).unwrap();
+                PlaylistItem::Local(path)
+            } else {
+                PlaylistItem::Url(queue.clip())
+            };
+            {
+                let mut state = state.borrow_mut();
+                let title = okp_core::nfo_metadata::HistoryTitleUpdate::Preserve;
+                match what {
+                    "removed" => {
+                        let history = &mut state.history;
+                        history.record_source_with_title(&item, 9.0, LENGTH, false, false, title);
+                        history.remove_source_persisted(&item, false).unwrap();
+                    }
+                    "private before" => state.history.suppress_private(&item),
+                    _ => {
+                        let history = &mut state.history;
+                        history.record_source_with_title(&item, LENGTH, LENGTH, true, false, title);
+                    }
+                }
+                state.playlist.set_auto_advance(false);
+            }
+            queue.add_next(item.clone());
+            let before = queue.in_history(&item);
+            assert_eq!(before.is_none(), what != "watched");
+            queue.refuse();
+            queue.is_loaded(true);
+            assert!(state.borrow().history.awaiting_play(), "{what}");
+            assert_eq!(queue.in_history(&item), before, "{what}: nobody opened it");
+            if what == "private before" {
+                assert!(state.borrow().history.is_source_suppressed(&item));
+            }
+            // It is left as it is, and not played.
+            crate::playlist_ops::save_current_progress(state);
+            assert_eq!(queue.in_history(&item), before, "{what}");
+
+            crate::playback::toggle_play_pause(state);
+            queue.is_loaded(false);
+            assert!(!state.borrow().history.awaiting_play(), "{what}");
+            queue.player.until("it plays", || {
+                queue
+                    .player
+                    .playback()
+                    .time_pos
+                    .is_some_and(|time| time > 0.2)
+            });
+            crate::playlist_ops::refresh_history(state);
+            crate::playlist_ops::save_current_progress(state);
+            let after = queue.in_history(&item);
+            assert!(after.is_some() && after != before, "{what}: {after:?}");
+        }
+    });
+}
+
+/// The next row names the time it starts at. It is a step in the queue, and not something else that
+/// was opened.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_next_row_with_a_start_time_stays_in_its_queue() {
+    on_gtk_thread(|| {
+        for by in ["a refusal", "next", "the end"] {
+            let queue = Queue::of([REFUSED, SECOND, THIRD]);
+            let row = format!("{}#t=30", queue.clip());
+            queue.add_next(PlaylistItem::Url(row.clone()));
+            let state = &queue.player.state;
+            match by {
+                "a refusal" => queue.refuse(),
+                "next" => assert!(crate::playlist_ops::navigate_playlist(state, 1)),
+                _ => assert!(crate::playlist_ops::advance_playlist_on_eof(state)),
+            }
+            assert_eq!(queue.player.lanes(), (MediaLane::Music, None), "{by}");
+            let mut rows = vec![row.as_str(), SECOND, THIRD];
+            if by != "a refusal" {
+                rows.insert(0, REFUSED);
+            }
+            assert_eq!(queue.rows(), rows, "{by}");
+            assert_eq!(queue.current(), Some(row), "{by}");
+            queue.player.until("it starts there", || {
+                queue
+                    .player
+                    .playback()
+                    .time_pos
+                    .is_some_and(|time| time >= 30.0)
+            });
+        }
+    });
+}
+
+/// The same in the queue of a private session that is over: it stays private.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_next_row_with_a_start_time_stays_as_private_as_its_queue() {
+    on_gtk_thread(|| {
+        for by in ["a refusal", "next", "the end"] {
+            let queue = Queue::in_session(true, [REFUSED, SECOND, THIRD]);
+            queue.add_next(PlaylistItem::Url(format!("{}#t=30", queue.clip())));
+            let state = &queue.player.state;
+            crate::playback::set_private_session(&mut state.borrow_mut(), false);
+            assert!(state.borrow().playlist.is_private());
+            match by {
+                "a refusal" => queue.refuse(),
+                "next" => assert!(crate::playlist_ops::navigate_playlist(state, 1)),
+                _ => assert!(crate::playlist_ops::advance_playlist_on_eof(state)),
+            }
+            queue.is_loaded(false);
+            assert_eq!(queue.player.stream(), queue.clip(), "{by}");
+            assert!(crate::playlist_ops::names_nothing(&state.borrow()), "{by}");
+            crate::playlist_ops::save_current_progress(state);
+            let written = queue.in_history(&PlaylistItem::Url(queue.clip()));
+            assert_eq!(written, None, "{by}");
+        }
     });
 }
