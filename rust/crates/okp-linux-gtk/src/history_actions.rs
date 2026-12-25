@@ -78,6 +78,7 @@ fn forget_history_source(state: &mut PlayerState, source: &PlaylistItem) -> std:
         state.pending_resume = None;
         state.pending_preferences = None;
     }
+    crate::playlist_ops::keep_pictures_with_history(state);
     url_posters(state);
     if let Some(posters) = &state.url_posters {
         posters.source_removed(source, &state.history);
@@ -519,8 +520,14 @@ mod tests {
         assert!(!url_poster.exists() && other.is_file());
 
         fs::write(&url_poster, b"fixture").unwrap();
+        let chapters = root
+            .path()
+            .join("chapter-thumbnails/0123456789abcdef/hover");
+        fs::create_dir_all(&chapters).unwrap();
+        fs::write(chapters.join("hover-5000.jpg"), b"fixture").unwrap();
         clear_history_state(&mut state).unwrap();
         assert!(!url_poster.exists() && !other.exists());
+        assert!(!root.path().join("chapter-thumbnails").exists());
         assert!(foreign.is_file());
     }
 
