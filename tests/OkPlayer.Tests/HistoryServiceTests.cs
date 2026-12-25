@@ -72,6 +72,8 @@ public class HistoryServiceTests : IDisposable
         Assert.Equal("Winter tide", New().VideoTitle(Watch + "abcdefghijk")); // the next start
         h.Record(Movie, 700, 3600);
         Assert.Null(h.VideoTitle(Movie));
+        Assert.Equal(("Winter tide", "YouTube video", null),
+            (New().VideoLabel(Watch + "abcdefghijk"), New().VideoLabel(Watch + "neverSeen01"), New().VideoLabel(Movie)));
     }
 
     [Fact]

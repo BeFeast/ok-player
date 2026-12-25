@@ -146,11 +146,11 @@ public sealed partial class PlayerView : UserControl
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
-            (text, path) => _folderDrop.Matches(text, path, TitleOf(path)));
+            (text, path) => _folderDrop.Matches(text, path, UpNextName(path)));
         _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
         _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
             () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
-        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, TitleOf,
+        UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, UpNextName,
             path => _history.Get(path) is { Finished: true } or { Position: > 60 }); // to the end, or a minute in
         _posters = NewPosters();
         InitializeComponent();
