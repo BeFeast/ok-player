@@ -292,3 +292,50 @@ fn a_folder_that_is_refused_to_the_viewer_brings_the_policy_as_well() {
         assert_eq!(player.albums_listed(), 36);
     });
 }
+
+/// The viewer opens a library while the client has no policy, and an album was open before that.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn what_is_open_works_again_once_the_policy_gets_through() {
+    on_gtk_thread(|| {
+        for album in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            if album {
+                player.library.open_root(MUSIC);
+                player.settle();
+                let entry = player.library.model.borrow().path[0].entries[0].clone();
+                assert_eq!(entry["id"], ALBUM);
+                player.library.open_folder(&entry);
+                player.settle();
+            }
+            server.host.away.store(true, Ordering::SeqCst);
+            player.library.set_show_adult(true);
+            player.settle();
+            if !album {
+                player.library.open_root(MUSIC);
+                player.settle();
+                assert_eq!(player.albums_listed(), 0);
+            }
+            // Away for hours: the policy is still asked for, only seldom.
+            for _ in 0..10 {
+                player.later(3000);
+            }
+            server.host.away.store(false, Ordering::SeqCst);
+            player.later(3000);
+            assert!(!player.library.policy_owed.get());
+            assert!(!player.library.status.is_visible(), "{album}");
+            if album {
+                let song = player.library.model.borrow().path[1].entries[0].clone();
+                player.library.play_song(&song);
+                player.settle();
+                assert_eq!(player.told("Check the Jellyfin"), 0);
+                player.is_on_screen(&player.stream());
+            } else {
+                assert_eq!(player.albums_listed(), 2);
+            }
+        }
+    });
+}

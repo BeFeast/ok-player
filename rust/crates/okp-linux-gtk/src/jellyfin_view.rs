@@ -1263,6 +1263,18 @@ impl LibrarySurface {
                 return;
             }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+            // An album that is open in the Library plays only what was listed since the policy.
+            let open = {
+                let model = me.model.borrow();
+                let album = model.path.last().filter(|_| model.path.len() > 1);
+                let listed = album.is_some_and(|album| {
+                    album.root == root_id && entries.iter().any(|entry| entry["id"] == *album.id)
+                });
+                listed.then(|| model.path.len() - 1)
+            };
+            if let Some(depth) = open {
+                me.list_path_again(me.epoch.get(), depth, 0);
+            }
             let mut art_ids = Vec::new();
             let mut reached_limit = false;
             {
@@ -2477,13 +2489,26 @@ impl LibrarySurface {
             let Some(folder) = model.path.get(depth) else {
                 return;
             };
-            if folder.music || folder.entries.is_empty() {
-                return; // the Music page lists its albums, and a page that is on its way is new
+            if folder.music && depth == 0 {
+                return; // the Music page lists the albums, and calls this for the open one
             }
-            let request = json!({
+            let last = depth + 1 == model.path.len();
+            if folder.entries.is_empty() {
+                // Opened while the client had no policy: that has failed, unless it is on its way.
+                let failed = last && folder.next == Some(0) && self.pages_asked.get() == 0;
+                drop(model);
+                if failed {
+                    self.load_more();
+                }
+                return;
+            }
+            let mut request = json!({
                 "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
             });
-            (request, depth + 1 == model.path.len(), folder.next)
+            if folder.music {
+                request["music"] = true.into();
+            }
+            (request, last, folder.next)
         };
         self.pages_asked.set(self.pages_asked.get() + 1);
         self.send(request, move |me, reply| {
