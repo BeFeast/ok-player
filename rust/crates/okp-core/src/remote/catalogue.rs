@@ -443,11 +443,18 @@ impl RemoteCatalogue {
         let client = self.youtube.clone().collecting_rotated(rotated.clone());
         let rotated =
             || std::mem::take(&mut *rotated.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut renewed = Vec::new();
+        // They count at once, whatever becomes of the list.
+        let renew = |renewed: &[WebCookie]| {
+            let mut session = self.youtube_session();
+            if session.supplied == supplied {
+                crate::youtube_signing::apply_cookie_updates(&mut session.live, renewed, now);
+            }
+        };
         // A list begun without the channel goes on without it.
         if channel.is_none() && cursor.is_none() {
             let found = client.fetch_active_channel(BrowseIdentity::Account(&live));
-            renewed = rotated();
+            let renewed = rotated();
+            renew(&renewed);
             crate::youtube_signing::apply_cookie_updates(&mut live, &renewed, now);
             let mut session = self.youtube_session();
             if same_sign_in(&session.supplied, &supplied) {
@@ -465,14 +472,7 @@ impl RemoteCatalogue {
         let page = client
             .with_channel(channel.as_ref())
             .fetch_subscriptions(BrowseIdentity::Account(&live), cursor);
-        renewed.append(&mut rotated());
-        {
-            // They count also when the list did not come.
-            let mut session = self.youtube_session();
-            if session.supplied == supplied {
-                crate::youtube_signing::apply_cookie_updates(&mut session.live, &renewed, now);
-            }
-        }
+        renew(&rotated());
         let page = page.map_err(youtube_error)?;
         // Nor is a list shown that belongs to somebody else by now.
         same_account(host, &supplied)?;

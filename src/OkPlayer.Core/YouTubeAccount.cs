@@ -640,7 +640,15 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             plain = Encoding.UTF8.GetBytes(YouTubeCookies.NetscapeText(account)
                 + (feeds is null ? "" : ForFeeds + feeds + "\n") + (channel is null ? "" : OfChannel + channel + "\n"));
             Directory.CreateDirectory(_directory);
-            File.WriteAllBytes(staged, _protector.Protect(plain)); // never the clear text
+            byte[] kept = _protector.Protect(plain); // never the clear text
+            if (kept.Length > MaxBytes)
+                return false; // Load would refuse it, and the sign-in there is would be lost
+            File.WriteAllBytes(staged, kept);
+            if (_isPrivate())
+            {
+                Delete(staged); // the session became private meanwhile
+                return false;
+            }
             Replace(staged);
             return true;
         }

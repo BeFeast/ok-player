@@ -1811,13 +1811,15 @@ impl FeedCache {
     }
 
     /// Earlier versions did not write down whose the lists are, and read all of
-    /// them as the personal channel.
+    /// them as the personal channel. They read channel pages with the account
+    /// too, so those have its progress in the cards.
     fn drop_unowned(&mut self) {
         if self.owner.is_empty() {
             self.feeds.remove(&FeedKey::Subscriptions.as_key());
             self.channels.clear();
             self.channels_fetched_at_unix = None;
             self.incoming_channels.clear();
+            self.forget_progress();
         }
     }
 
@@ -2037,8 +2039,13 @@ impl YoutubeManagerStore {
             }
             Ok(())
         });
+        // Loading takes the progress out of an older file, and only out of memory.
+        let saved = read_optional(&self.feed_cache_path(), MAX_CACHE_BYTES)
+            .ok()
+            .flatten()
+            .is_some_and(|text| text.contains("\"yt_watched_percent\""));
         let mut cache = self.load_feed_cache();
-        if cache.forget_progress() {
+        if cache.forget_progress() || saved {
             self.save_feed_cache(&cache, false)?;
         }
         state

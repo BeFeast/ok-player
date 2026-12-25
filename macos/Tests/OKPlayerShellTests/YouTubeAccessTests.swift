@@ -83,6 +83,8 @@ final class YouTubeAccessTests: XCTestCase {
         XCTAssertEqual(web.channel, "first")
         controller.isPrivate = { true }
         controller.browseChannel { channel, _ in XCTAssertNil(channel) }
+        late?("second")
+        XCTAssertEqual(web.channel, "first", "a private session neither writes nor removes it")
         controller.isPrivate = { false }
 
         // The sign-in ran out and somebody else signs in.

@@ -30,12 +30,14 @@ fn the_page_says_which_channel_is_active() {
         Some((2, brand))
     );
     // The personal channel is an answer too.
-    for settings in [
-        json!({"LOGGED_IN": true, "SESSION_INDEX": "1"}),
-        json!({"LOGGED_IN": true, "SESSION_INDEX": "1", "DELEGATED_SESSION_ID": null,
-               "DATASYNC_ID": "200000000000000000002||"}),
-    ] {
-        assert_eq!(read(settings), Some((1, None)));
+    for named in [Value::Null, "".into()] {
+        assert_eq!(
+            read(
+                json!({"LOGGED_IN": true, "SESSION_INDEX": "1", "DELEGATED_SESSION_ID": named,
+                       "DATASYNC_ID": "200000000000000000002||"})
+            ),
+            Some((1, None))
+        );
     }
 }
 
@@ -45,7 +47,11 @@ fn a_page_that_does_not_say_is_not_the_personal_channel() {
         json!({}),
         json!({"DELEGATED_SESSION_ID": "100000000000000000001"}),
         json!({"LOGGED_IN": false, "DELEGATED_SESSION_ID": "100000000000000000001"}),
-        json!({"LOGGED_IN": true, "SESSION_INDEX": "first"}),
+        json!({"LOGGED_IN": true, "SESSION_INDEX": "1"}),
+        json!({"LOGGED_IN": true, "DATASYNC_ID": "200000000000000000002"}),
+        json!({"LOGGED_IN": true, "DATASYNC_ID": "||"}),
+        json!({"LOGGED_IN": true, "DATASYNC_ID": "||200000000000000000002"}),
+        json!({"LOGGED_IN": true, "SESSION_INDEX": "first", "DATASYNC_ID": "200000000000000000002||"}),
         json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": 7}),
         json!({"LOGGED_IN": true, "DELEGATED_SESSION_ID": "1\r\nX-Other: 1"}),
     ] {

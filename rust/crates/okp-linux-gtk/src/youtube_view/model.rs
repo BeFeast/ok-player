@@ -131,6 +131,13 @@ impl CacheWriter {
     }
 }
 
+/// The session or the account changed. The sign-in is withdrawn first: the writer waits
+/// for a file that is being written, and meanwhile nothing may go out with the cookies.
+pub(super) fn end_session(channel: &KnownChannel, writer: &CacheWriter) {
+    channel.forget();
+    writer.invalidate();
+}
+
 pub(super) struct Model {
     pub manager: YoutubeManager,
     pub cache: FeedCache,
@@ -253,6 +260,14 @@ impl Model {
     /// Whose the lists are that this account reads, by the name the cache keeps.
     pub fn owner_for(&self, account: &Account) -> String {
         lists_mark(self.cache.owner(), &account.kept, account.channel.as_ref())
+    }
+    /// Whether a list just read goes on with those there are. Those of another channel go;
+    /// `false` asks for the subscriptions to be read anew, and the rest after them.
+    pub fn accepts(&mut self, account: &Account, key: Option<&FeedKey>, first: bool) -> bool {
+        let owner = self.owner_for(account);
+        let another = self.cache.owner() != owner;
+        let dropped = self.cache.claim(&owner);
+        !((another && !first) || (dropped && key.is_none()))
     }
     pub fn page(&mut self, key: Option<&FeedKey>, page: &BrowsePage, first: bool) -> bool {
         if self.private && (page.signed || matches!(key, None | Some(FeedKey::Subscriptions))) {
@@ -483,7 +498,7 @@ impl Account {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use okp_core::youtube_channel::UNKNOWN_CHANNEL;
     #[test]
@@ -627,8 +642,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_sign_in_is_withdrawn_before_the_writer_is_waited_for() {
+        let (channel, writer) = (KnownChannel::default(), Arc::new(CacheWriter::default()));
+        let permit = channel.permit(YoutubeBrowseClient::default());
+        let writing = writer.serial.lock().unwrap();
+        let ending = std::thread::spawn({
+            let writer = writer.clone();
+            move || end_session(&channel, &writer)
+        });
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while permit.holds() && std::time::Instant::now() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!permit.holds());
+        assert!(!ending.is_finished());
+        drop(writing);
+        ending.join().unwrap();
+    }
+
     /// Answers one request after the other and reports the head of each.
-    fn site(
+    pub(in crate::youtube_view) fn site(
         replies: Vec<(String, Box<dyn FnOnce() + Send>)>,
     ) -> (YoutubeBrowseClient, std::thread::JoinHandle<Vec<String>>) {
         use std::io::Write;
@@ -669,7 +703,7 @@ mod tests {
         )
     }
 
-    const WEB_PAGE: &str = "<script>ytcfg.set({\"LOGGED_IN\":true,\"DELEGATED_SESSION_ID\":\"100000000000000000001\"});</script>";
+    pub(in crate::youtube_view) const WEB_PAGE: &str = "<script>ytcfg.set({\"LOGGED_IN\":true,\"DELEGATED_SESSION_ID\":\"100000000000000000001\"});</script>";
 
     fn read(account: &mut Account, permit: &Permit) -> Result<BrowsePage, BrowseError> {
         account.fetch(permit, true, Some(&FeedKey::Subscriptions), "", None, false)

@@ -231,8 +231,10 @@ impl YoutubeView {
                 box_.append(&b);
             }
             self.banner.append(&box_);
-        } else if matches!(m.feed, FeedKind::ForMe | FeedKind::AllSubscriptions)
-            && let Some(note) = m.cache.account_note()
+        } else if matches!(
+            m.feed,
+            FeedKind::ForMe | FeedKind::AllSubscriptions | FeedKind::Group(_)
+        ) && let Some(note) = m.cache.account_note()
         {
             let bar = row(6);
             bar.add_css_class("yt-banner");
