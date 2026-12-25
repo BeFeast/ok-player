@@ -240,6 +240,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
     private readonly Func<bool> _isPrivate;
     private readonly List<ActiveRun> _runs = new();
     private FileStream? _owner; // held for as long as this player runs; null while another player has it
+    private readonly CancellationTokenSource _ended = new();
     private bool _disposed;
     private bool _storageBroken; // the last try at taking the sign-in failed on the folder itself, not on another player
     private long _committed = -1; // the version the last sign-in made
@@ -268,8 +269,43 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
     {
         YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero);
         RemoveStaged();
-        RemoveFolder(ProfilesFolder, attempts: 1);
+        try
+        {
+            if (new DirectoryInfo(ProfilesFolder).LinkTarget is not null)
+            {
+                RemoveFolder(ProfilesFolder, attempts: 1); // the link alone: what is behind it is not the player's
+                return;
+            }
+        }
+        catch (Exception e) when (IsStorageFailure(e)) { return; } // nobody knows what it is, so nothing goes
+        string[] held = Remove(ListProfiles() ?? []);
+        RemoveProfilesFolder();
+        if (held.Length > 0)
+            Clearing = RemoveHeld(held);
     }
+
+    /// <summary>The browser of the player before this one may let go of its profile only seconds after that player has
+    /// ended. Neither the start nor the lock waits for it. Only these profiles go: a sign-in window that opens meanwhile
+    /// has one of its own.</summary>
+    private async Task RemoveHeld(string[] held)
+    {
+        int all = held.Length;
+        try
+        {
+            for (int attempt = 0; attempt < 120 && held.Length > 0; attempt++)
+            {
+                await Task.Delay(250, _ended.Token).ConfigureAwait(false);
+                held = Remove(held);
+            }
+        }
+        catch (OperationCanceledException) { return; } // the next start goes on with them
+        RemoveProfilesFolder();
+        if (held.Length < all)
+            Changed?.Invoke();
+    }
+
+    /// <summary>The removal of what the start could not remove at once.</summary>
+    internal Task Clearing { get; private set; } = Task.CompletedTask;
 
     /// <summary>Under the lock. A player that started while the one before it was still closing has no sign-in at
     /// first; it asks again each time, and once the other has let go it does what its start could not.</summary>
@@ -335,6 +371,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
         lock (_gate)
         {
             _disposed = true;
+            _ended.Cancel();
             _owner?.Dispose();
             _owner = null;
         }
@@ -872,14 +909,32 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
     {
         bool gone = true;
         foreach (string profile in profiles)
-            gone &= File.Exists(profile) ? Delete(profile) : RemoveFolder(profile, attempts: 40);
-        try
-        {
-            if (Directory.Exists(ProfilesFolder))
-                Directory.Delete(ProfilesFolder); // only when nothing is in it
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* a newer window's profile is there */ }
+            gone &= RemoveProfile(profile, attempts: 40);
+        RemoveProfilesFolder();
         return gone;
+    }
+
+    private static bool RemoveProfile(string profile, int attempts) =>
+        File.Exists(profile) ? Delete(profile) : RemoveFolder(profile, attempts);
+
+    /// <summary>One try at each.</summary>
+    /// <returns>Those that are still there.</returns>
+    private static string[] Remove(string[] profiles) =>
+        profiles.Where(profile => !RemoveProfile(profile, attempts: 1)).ToArray();
+
+    private void RemoveProfilesFolder()
+    {
+        lock (_gate)
+        {
+            if (_attempt is not null)
+                return; // a sign-in window is about to make its profile there, or has
+            try
+            {
+                if (Directory.Exists(ProfilesFolder))
+                    Directory.Delete(ProfilesFolder); // only when nothing is in it
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* a profile is there */ }
+        }
     }
 
     private static bool Wait(Task ended, TimeSpan limit)
