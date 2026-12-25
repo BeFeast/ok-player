@@ -297,6 +297,24 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal(played, _history.IsFromPrivate(New));
     }
 
+    /// <summary>A file under a song, chosen in the session. Its drive answered only after it.</summary>
+    [Fact]
+    public void What_comes_back_after_the_session_it_was_chosen_in_is_of_that_session()
+    {
+        var queue = new Playlist([Film, Next], Film, sort: false);
+        Private(true);
+        int switches = _queue.PrivateSwitches;
+        _queue.OpensAcross(switches);
+        Assert.False(FromPrivate(Film, queue, front: Song, returning: true));
+        Private(false);
+        _queue.OpensAcross(switches);
+        Assert.True(FromPrivate(Film, queue, front: Song, returning: true));
+        _queue.QueueReturned(withheld: false);
+        _queue.OpenedSince(switches);
+        Assert.True(_queue.Guest);
+        Assert.False(FromPrivate(Film, queue, front: Song, returning: true)); // the next return is none of it
+    }
+
     /// <summary>As after a YouTube sign-in, and when YouTube does not play the first video: the queue has gone on to the next
     /// one before that opens.</summary>
     [Fact]
