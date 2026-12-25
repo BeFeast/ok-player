@@ -4012,7 +4012,7 @@ Scenario 'youtube-returns' {
         Write-Line "  $($rows -join ' / ')"
         Press (Find-Id 'WaitingUpNextButton' $MainWindow)
         Assert ($rows.Count -eq 2) "It has $($rows.Count) rows."
-        Assert (-not ($rows -match '://')) 'An address is in the list.'
+        Assert ($rows[0] -eq $name -and $rows[1] -eq 'YouTube video') "It has $($rows -join ' / ')." # History has only the first
       }
       Step "${where}: a song, and back to the video that waits" {
         $time = & $said 'WaitingTime'
