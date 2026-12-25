@@ -139,6 +139,7 @@ pub(crate) fn append_album(
     items: Vec<PlaylistItem>,
 ) -> QueueOutcome {
     let mut state = state.borrow_mut();
+    let private = state.private_session;
     let queue = if state.lanes.is_loaded() && state.lanes.active() == MediaLane::Music {
         &mut state.playlist
     } else if let Some(parked) = state
@@ -151,11 +152,15 @@ pub(crate) fn append_album(
         return QueueOutcome::NothingLoaded;
     };
     let current = queue.list().current().cloned();
-    if matches!(items.first(), Some(PlaylistItem::Local(_))) {
+    let outcome = if matches!(items.first(), Some(PlaylistItem::Local(_))) {
         queue.queue(items, QueueInsertMode::Append, current.as_ref())
     } else {
         queue.queue_direct_play_items(items, current.as_ref())
+    };
+    if private && matches!(outcome, QueueOutcome::Queued(_)) {
+        queue.keep_private(); // also when it is set aside: it holds songs of the session now
     }
+    outcome
 }
 
 pub(crate) fn shuffle_album<T>(items: &mut [T]) {
@@ -353,7 +358,8 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         let mut state = state.borrow_mut();
         let asked = state.opening_from_private;
         // The film itself, and not what follows in its queue.
-        state.opening_from_private |= unnamed || kept_out.is_some() && incoming.queue.is_private();
+        let private_queue = incoming.queue.is_private() || state.private_session;
+        state.opening_from_private |= unnamed || kept_out.is_some() && private_queue;
         state.playlist = incoming.queue;
         asked
     };
@@ -366,6 +372,9 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if opened {
         {
             let mut state = state.borrow_mut();
+            if state.private_session {
+                state.playlist.keep_private(); // the session shows it from now on
+            }
             if let Some(mut opened) = opened_as {
                 if state.playlist.is_private() {
                     opened.in_private_queue();

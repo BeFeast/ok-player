@@ -1032,7 +1032,7 @@ pub(crate) fn set_private_session(state: &mut PlayerState, enabled: bool) {
     }
     state.playlist.private_session_changed(enabled);
     if let Some(parked) = state.lanes.parked_mut() {
-        parked.queue.private_session_changed(enabled);
+        parked.queue.private_session_changed_aside(enabled);
     }
     state.queue_resume.set_private(enabled);
     if !enabled {

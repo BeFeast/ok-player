@@ -649,6 +649,17 @@ impl SessionPlaylist {
         self.guest_open |= self.is_opening();
     }
 
+    /// [`Self::private_session_changed`] for a queue that is set aside under another one. The
+    /// session shows none of it, so it is as ordinary as it was once it is back. The shell calls
+    /// [`Self::keep_private`] when the session brings it in front or adds to it. The next start
+    /// does not bring it back.
+    pub fn private_session_changed_aside(&mut self, private: bool) {
+        if private {
+            self.keep_from_next_start();
+        }
+        self.guest_open |= self.is_opening();
+    }
+
     /// Whether the private session was switched while the open that is about to
     /// load was being read. The shell asks before it loads: the load can park
     /// this playlist, and the new queue then starts in another one.
