@@ -273,7 +273,7 @@ fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chose
 }
 
 /// The current row of the queue, when it is `source`.
-fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<PlaylistItem> {
+pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<PlaylistItem> {
     let row = state.playlist.list().current()?;
     same_row(row, source).then(|| row.clone())
 }
@@ -709,7 +709,9 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
     let front = title_waits(state);
     let now = waiting_lane(state);
     let looked_up = page_opening(state);
-    let same = now.as_ref().is_some_and(|now| is_as_it_was(now, before));
+    // Play of the session goes on, and is still private.
+    let played = looked_up && state.remote.is_unnamed(state.source_generation);
+    let same = !played && now.as_ref().is_some_and(|now| is_as_it_was(now, before));
     let under_a_song = !front
         && now.is_some_and(|now| match (now.queue.list().current(), before.row()) {
             (Some(now), Some(before)) => same_title(now, before),
@@ -988,7 +990,11 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
 /// one may hold more of a private session, or of what was forgotten.
 fn chosen_anew(state: &mut PlayerState) {
     // What is being read may be of a private session, and must keep its mark.
-    if !state.private_session && !state.playlist.is_opening() && state.playlist.list().len() == 1 {
+    if !state.private_session
+        && !state.opening_from_private
+        && !state.playlist.is_opening()
+        && state.playlist.list().len() == 1
+    {
         state.playlist.new_queue_opened(false);
     }
 }

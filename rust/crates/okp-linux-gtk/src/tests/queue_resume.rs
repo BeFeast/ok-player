@@ -2720,3 +2720,86 @@ fn a_companion_hears_nothing_of_a_private_queue_that_plays_on() {
         was("at its end");
     }
 }
+
+#[test]
+fn the_waiting_video_that_a_private_session_plays_stays_private_until_it_waits_again() {
+    for alone in [true, false] {
+        for late in [true, false] {
+            let folder = Folder::new();
+            let run = if alone {
+                folder.waiting_alone()
+            } else {
+                folder.waiting()
+            };
+            let public = run.items();
+            run.answer_with(&folder, NEVER);
+            run.private(true);
+            if late {
+                // Its address waited behind a link that was checked.
+                run.private(false);
+                let request = LaunchRequest::Open(PlaylistItem::Url(PAGE.to_owned()));
+                let request = LaunchRequest::Private(Box::new(request));
+                deliver_launch_request(&run.delivery, &run.state, request);
+            } else {
+                toggle_play_pause(&run.state);
+                run.private(false);
+            }
+            assert!(run.state.borrow().url_resolver.is_resolving());
+            for _ in 0..3 {
+                run.poll();
+                let state = run.state.borrow();
+                assert!(state.url_resolver.is_private(), "{alone} {late}");
+                assert!(names_nothing(&state), "{alone} {late}");
+                assert!(state.remote.is_unnamed(state.source_generation));
+            }
+            // Closed, it waits as it did, with its name.
+            clear_loaded_media_state(&run.state);
+            run.until_a_video_waits();
+            assert_eq!((run.items(), run.place()), (public.clone(), Some(77.0)));
+            assert!(!names_nothing(&run.state.borrow()));
+            run.stop();
+            folder.comes_back(&public);
+        }
+    }
+}
+
+#[test]
+fn a_late_private_page_that_is_refused_leaves_the_queue_of_the_viewer_public() {
+    let folder = Folder::new();
+    let run = folder.playing();
+    let missing = okp_core::url_resolver::UrlResolverMode::Missing;
+    let configured = run
+        .state
+        .borrow_mut()
+        .url_resolver
+        .configure(missing, None, None);
+    configured.unwrap();
+    let page = "https://x.com/someone/status/1234567890".to_owned();
+    let request = LaunchRequest::Open(PlaylistItem::Url(page.clone()));
+    let request = LaunchRequest::Private(Box::new(request));
+    deliver_launch_request(&run.delivery, &run.state, request);
+    {
+        let state = run.state.borrow();
+        assert_eq!(state.current_url, Some(page));
+        assert!(state.remote.is_unnamed(state.source_generation));
+        assert!(!state.playlist.is_private());
+    }
+    assert!(navigate_playlist(&run.state, 1));
+    run.until_loaded();
+    run.is_public();
+}
+
+#[test]
+fn a_private_video_that_is_tried_again_after_the_session_plays_no_saved_copy() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.save_a_copy(&folder);
+        run.session(private);
+        load_media_url(&run.state, PAGE.to_owned());
+        run.session(false);
+        run.until_refused();
+        retry_failed_media(&run.state);
+        assert_eq!(run.state.borrow().replay_engine_path.is_some(), !private);
+    }
+}

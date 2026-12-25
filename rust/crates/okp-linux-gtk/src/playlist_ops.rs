@@ -438,7 +438,7 @@ pub(crate) fn load_saved_copy(
             .ytdl_format()
             .map(str::to_owned);
         let enabled = state.settings.replay_cache_enabled();
-        let private_session = state.private_session;
+        let private_session = state.private_session || state.opening_from_private;
         state
             .replay_cache
             .history_replay(url, selector.as_deref(), enabled, private_session)
@@ -814,8 +814,17 @@ pub(crate) fn open_from_private<T>(
     let result = open();
     let mut state = state.borrow_mut();
     state.opening_from_private = false;
-    if state.source_generation != before {
-        chosen_in_private(&mut state);
+    if state.source_generation != before
+        && let Some(source) = current_history_source(&state)
+    {
+        if crate::queue_resume::current_row(&state, &source).is_some() {
+            chosen_in_private(&mut state);
+        } else {
+            // It was refused, and the queue is still the one before.
+            state.history.suppress_source(&source);
+            let source = state.source_generation;
+            state.remote.keep_unnamed(source);
+        }
     }
     result
 }
