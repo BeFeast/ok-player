@@ -79,6 +79,8 @@ pub(super) struct Relaunch {
     // The YouTube page of the last launch, current in Up Next, and where it starts. It opens
     // when the viewer presses Play or picks it, and its document stays until it plays.
     page: Option<(PlaylistItem, f64)>,
+    // Files that have left while the saved queue is read, which may hold them.
+    left_unread: Vec<PathBuf>,
     // The saved queue being read is one around such a page.
     reads_page: bool,
     // Up Next around the page as a private session found it. It comes back, and the page waits
@@ -134,6 +136,7 @@ impl Relaunch {
     pub(super) fn start_read(&mut self) -> mpsc::Sender<Read> {
         let (send, receive) = mpsc::channel();
         self.pending = Some(receive);
+        self.left_unread.clear();
         send
     }
 
@@ -200,6 +203,19 @@ impl Relaunch {
 
     pub(super) fn is_reading_page(&self) -> bool {
         self.reads_page && self.pending.is_some()
+    }
+
+    /// The file `gone` went to the Trash. Unlike what the viewer takes out of History it costs a
+    /// queue that waits, or is put away, only its own rows.
+    fn file_left(&mut self, gone: &Path) {
+        if self.pending.is_some() {
+            self.left_unread.push(gone.to_owned());
+        }
+        let waiting = self.waiting.take();
+        self.waiting = waiting.and_then(|queue| queue.without_file(gone));
+        if let Some(queue) = &mut self.public_queue {
+            queue.file_left(&PlaylistItem::Local(gone.to_owned()));
+        }
     }
 
     pub(super) fn discard(&mut self) {
@@ -274,7 +290,13 @@ impl State {
                     }
                 }
             }
-            HistoryAction::Remove { source } | HistoryAction::CommitTrashed { source } => {
+            HistoryAction::CommitTrashed { source } => {
+                if let PlaylistItem::Local(gone) = source.to_item() {
+                    self.relaunch.file_left(&gone);
+                }
+                return;
+            }
+            HistoryAction::Remove { source } => {
                 let item = source.to_item();
                 let open = queue_resume::contains_source(self.playlist.list(), &item);
                 if self.relaunch.public_queue.is_none() && (self.playlist.is_reading() || open) {
@@ -394,6 +416,11 @@ impl State {
                 if !self.can_restore() {
                     return;
                 }
+                let mut left = std::mem::take(&mut self.relaunch.left_unread).into_iter();
+                let Some(queue) = left.try_fold(queue, |queue, gone| queue.without_file(&gone))
+                else {
+                    return; // it stopped in a file that is gone
+                };
                 if queue.current_is_youtube() {
                     self.show_page(queue);
                 } else if !queue.has_jellyfin() {

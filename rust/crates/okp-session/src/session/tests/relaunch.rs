@@ -347,6 +347,44 @@ fn relaunch_forget_close_and_resume_off_cancel_both_pending_and_future_saves() {
     assert_eq!(session.snapshot().status, Status::Idle);
 }
 
+fn trash(session: &Session, source: MediaSource) {
+    session.dispatch(&Command::History {
+        action: HistoryAction::CommitTrashed { source },
+    });
+}
+
+/// #1652: one file in the Trash cost all of Up Next at the next launch.
+#[test]
+fn relaunch_a_file_in_the_trash_takes_only_its_own_rows_out_of_the_saved_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = fixture(dir.path());
+    // Twice in it, before and after what plays.
+    queue.entries[5] = queue.entries[0].clone();
+    let gone = MediaSource::local(queue.entries[0].local_path().unwrap());
+    let (session, engine) = session_at(dir.path());
+    open_queue(&session, &engine, &queue);
+    trash(&session, gone);
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    let saved = queue_resume::take(dir.path()).unwrap().expect("the rest");
+    assert_eq!(saved.entries, queue.entries[1..5]);
+    assert_eq!((saved.index, saved.position), (1, 77.0));
+
+    // Of a private session nothing is kept, as before.
+    let (session, engine) = session_at(dir.path());
+    session.dispatch(&private(true));
+    open_queue(&session, &engine, &queue);
+    trash(
+        &session,
+        MediaSource::local(queue.entries[4].local_path().unwrap()),
+    );
+    session.dispatch(&Command::CloseForQuit {
+        queue_incomplete: false,
+    });
+    assert_eq!(queue_resume::take(dir.path()).unwrap(), None);
+}
+
 #[test]
 fn relaunch_unsupported_urls_prevent_a_partial_save() {
     let dir = tempfile::tempdir().unwrap();

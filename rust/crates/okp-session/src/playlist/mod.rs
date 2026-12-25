@@ -490,6 +490,10 @@ impl KeptQueue {
         &self.list
     }
 
+    pub(crate) fn file_left(&mut self, gone: &PlaylistItem) {
+        self.list.remove_unavailable_source(gone);
+    }
+
     /// The addresses of the Jellyfin rows end with the client that gave them. The rows wait
     /// for the account again, as after a launch.
     pub(crate) fn wait_for_account(&mut self) {
