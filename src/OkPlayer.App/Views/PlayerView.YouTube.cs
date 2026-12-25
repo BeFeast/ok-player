@@ -174,7 +174,7 @@ public sealed partial class PlayerView
         _jellyfinQueue.TitleOf(path) ?? _playlistTitles.GetValueOrDefault(path) ?? _youTubePlaylists.TitleOf(path);
 
     /// <summary>The same for Up Next. After a start only History knows what a video is called.</summary>
-    private string? UpNextName(string path) => TitleOf(path) ?? _history.VideoLabel(path);
+    private string? UpNextTitle(string path) => TitleOf(path) ?? _history.VideoTitle(path);
 
     /// <summary>Read a playlist and open it as the queue. Until then, and when it cannot be read, what plays goes
     /// on.</summary>
