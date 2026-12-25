@@ -13,23 +13,27 @@ public sealed record YouTubeToolPaths(string? YtDlp, string? Deno, bool Updating
 /// means that there is no such copy. Safe to call from any thread.
 /// </summary>
 /// <param name="dataDirectory">The absolute directory that holds <c>tools</c>.</param>
+/// <param name="automatic">Asked at every call: whether the viewer lets the player look for updates by itself. While
+/// it says no, nothing is downloaded and only the programs from the installer are used, so that a copy that is no
+/// longer kept up to date never comes before the newer one of the next installer.</param>
 /// <param name="log">Told once why the core cannot be used.</param>
 /// <param name="source">A folder with release files instead of the official releases, for tests.</param>
-public sealed class YouTubeTools(string dataDirectory, Action<string> log, string? source = null)
+public sealed class YouTubeTools(
+    string dataDirectory, Func<bool> automatic, Action<string> log, string? source = null)
 {
     private int _unusable;
 
-    /// <summary>The copies as they are now.</summary>
+    /// <summary>The copies as they are now, or null when only the bundled programs may be used.</summary>
     public YouTubeToolPaths? Paths() => Ask(check: false, refused: false);
 
-    /// <summary>Look for releases in the background, if a look is due.</summary>
+    /// <summary>Look for releases in the background, if a look is due and the viewer allows it.</summary>
     /// <param name="refused">YouTube has just refused a lookup, which may mean that yt-dlp is out of date: a look is
     /// due sooner.</param>
     public void Check(bool refused = false) => Ask(check: true, refused);
 
     private unsafe YouTubeToolPaths? Ask(bool check, bool refused)
     {
-        if (Volatile.Read(ref _unusable) != 0)
+        if (!automatic() || Volatile.Read(ref _unusable) != 0)
             return null;
         try
         {

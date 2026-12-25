@@ -16,9 +16,10 @@ namespace OkPlayer.App.Views;
 // background, and only then is the engine given something to load.
 public sealed partial class PlayerView
 {
-    // yt-dlp and Deno change more often than the player; the shared core keeps newer copies of both.
+    // yt-dlp and Deno change more often than the player; the shared core keeps newer copies of both,
+    // unless Check automatically is off in Settings.
     private readonly YouTubeTools _youTubeTools =
-        new(AppFolder(Environment.SpecialFolder.LocalApplicationData), Log.Warn);
+        new(AppFolder(Environment.SpecialFolder.LocalApplicationData), () => App.Settings.Current.AutoCheckUpdates, Log.Warn);
     private readonly YouTubeResolver _youTubeResolver;
     private readonly YouTubePlaylistOpener _youTubePlaylists;
     private YouTubeVideo? _youTubeVideo; // the video the engine was last given, or null
