@@ -5,6 +5,8 @@ use crate::protocol::{ErrorKind, LinkOrigin, UrlResolverMode};
 use crate::session::relaunch::Read;
 use std::sync::Condvar;
 
+mod again;
+
 fn file(root: &Path, name: &str) -> MediaSource {
     let path = root.join(name);
     fs::write(&path, b"media").unwrap();

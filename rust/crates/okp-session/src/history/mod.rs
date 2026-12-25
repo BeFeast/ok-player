@@ -235,6 +235,11 @@ impl SessionHistory {
         self.resume_enabled && !self.private_session
     }
 
+    /// Whether what was open before a private session may come back.
+    pub(crate) fn resumes_public_media(&self) -> bool {
+        self.resume_enabled
+    }
+
     pub(crate) fn defer_restored_open(&mut self) {
         if let Some(current) = &mut self.current {
             current.awaiting_play = true;
@@ -460,7 +465,6 @@ impl SessionHistory {
     }
 
     /// The position History keeps for `source`.
-    #[cfg(test)]
     pub(crate) fn saved_position(&self, source: &PlaylistItem) -> Option<f64> {
         self.store.resume_position_for_source(source)
     }

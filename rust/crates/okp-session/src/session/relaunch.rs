@@ -218,7 +218,10 @@ impl State {
         self.relaunch.public_scan = public_scan;
         if matches!(result, DispatchResult::Accepted { .. }) {
             self.playlist.set_guest(private);
-            self.relaunch.forgotten = false;
+            // The queue of before a private session comes back, forgotten or not.
+            if !private {
+                self.relaunch.forgotten = false;
+            }
         } else if private && matches!(result, DispatchResult::Applied {}) {
             self.playlist.set_guest(true);
         }
@@ -235,7 +238,9 @@ impl State {
                 if *enabled {
                     // The page is from before this session and goes on waiting.
                     if self.relaunch.page.is_some() && self.relaunch.public_queue.is_none() {
-                        self.relaunch.public_queue = Some(self.playlist.keep_queue());
+                        let mut queue = self.playlist.keep_queue();
+                        queue.wait_for_account();
+                        self.relaunch.public_queue = Some(queue);
                     }
                     self.relaunch.cancel_but_page();
                     self.relaunch.rows = None;
@@ -458,7 +463,9 @@ impl State {
             self.relaunch.public_queue = None;
         }
         let private = self.history.is_private();
-        let shown = self.playlist.list().current() == self.relaunch.page.as_ref().map(|p| &p.0);
+        // Up Next may have stood on another row than the page, one that could not play.
+        let kept = self.relaunch.public_queue.as_ref();
+        let shown = kept.is_none_or(|kept| kept.list().current() == self.playlist.list().current());
         if self.machine.machine().snapshot().source.is_some()
             || self.playlist.is_opening()
             || private && shown
@@ -476,6 +483,9 @@ impl State {
             if !private {
                 self.authorize_rows();
             }
+        } else if !private && self.playlist.list().is_empty() {
+            // The saved queue was still being read. It shows now.
+            self.playlist.set_guest(false);
         }
     }
 
@@ -573,21 +583,51 @@ impl State {
             return DispatchResult::NoOp {};
         };
         self.user_open_serial = self.user_open_serial.wrapping_add(1);
-        self.open_planned(engine, open.starting_at(position), false)
+        let result = self.open_planned(engine, open.starting_at(position), false);
+        // A pause outlives the media it was asked for, and this is Play.
+        if matches!(result, DispatchResult::Accepted { .. }) && self.observed_paused == Some(true) {
+            let _ = engine.forward(&Command::SetPaused { paused: false }, 0);
+        }
+        result
+    }
+
+    pub(super) fn page_place(&self) -> Option<f64> {
+        self.relaunch.page.as_ref().map(|(_, place)| *place)
+    }
+
+    /// History forgot the place of the page, which was `before`. A lookup that is to open it
+    /// there starts again.
+    pub(super) fn page_starts_over(&mut self, engine: &dyn Engine, before: Option<f64>) {
+        let Some((row, place)) = self.relaunch.page.clone() else {
+            return;
+        };
+        let machine = self.machine.machine();
+        if before == Some(place)
+            || machine.status() != PlaybackStatus::Opening
+            || machine.snapshot().source.as_ref() != Some(&row)
+        {
+            return;
+        }
+        let kept_out = self.history.store().is_source_suppressed(&row);
+        self.play_page(engine, place);
+        if kept_out {
+            // The viewer did not choose the video again.
+            self.history.suppress_guest_item(&row);
+        }
     }
 
     /// The queue of a page that did not play in this run, for the next one.
     fn capture_page(&self) -> Option<(PathBuf, ResumeQueue)> {
         let (row, position) = self.relaunch.page.as_ref()?;
-        let (list, guest) = match &self.relaunch.public_queue {
-            Some(queue) => (queue.list(), false),
-            None => (self.playlist.list(), self.playlist.is_guest()),
+        // Nothing of a private session is in the queue kept from before it.
+        let (list, resumes) = match &self.relaunch.public_queue {
+            Some(queue) => (queue.list(), self.history.resumes_public_media()),
+            None => (
+                self.playlist.list(),
+                self.history.can_resume() && !self.playlist.is_guest(),
+            ),
         };
-        if !self.history.can_resume()
-            || self.relaunch.forgotten
-            || guest
-            || list.current() != Some(row)
-        {
+        if !resumes || self.relaunch.forgotten || list.current() != Some(row) {
             return None;
         }
         Some((
@@ -759,6 +799,42 @@ impl State {
             ResumeQueue { position, ..queue },
         ))
     }
+
+    /// The queue around a YouTube page that is looked up, connects again or failed. It waits
+    /// for Play in the next launch, at the place it was to open at.
+    fn capture_unopened_page(&self) -> Option<(PathBuf, ResumeQueue)> {
+        let player = self.machine.machine();
+        let current = player.snapshot();
+        let list = self.playlist.list();
+        let unopened = match player.status() {
+            PlaybackStatus::Opening => true,
+            PlaybackStatus::Ended => current.end_reason == Some(CoreEndReason::Error),
+            _ => false,
+        };
+        if !unopened
+            || !self.history.can_resume()
+            || self.relaunch.forgotten
+            || self.playlist.is_guest()
+            || self.playlist.is_opening()
+            || current.source.as_ref() != list.current()
+        {
+            return None;
+        }
+        let place = if self.resolved_is_live {
+            None
+        } else if self.end_failed {
+            self.failed_at
+        } else {
+            current
+                .time_pos
+                .or(self.last_vod_position)
+                .or(self.resolved_resume_from)
+                .or_else(|| self.history.saved_position(list.current()?))
+        };
+        let queue = ResumeQueue::capture_waiting(list, place.unwrap_or(0.0))
+            .filter(ResumeQueue::current_is_youtube)?;
+        Some((self.relaunch.profile.clone()?, queue))
+    }
 }
 
 /// Whether both are the same video or file, however its address is written.
@@ -836,7 +912,12 @@ impl Session {
                 .then(|| state.capture_queue())
                 .flatten()
                 .or_else(|| Some((state.relaunch.profile.clone()?, waiting?)))
-                .or(page);
+                .or(page)
+                .or_else(|| {
+                    (!queue_incomplete)
+                        .then(|| state.capture_unopened_page())
+                        .flatten()
+                });
             // A replacement owns the final rename. Leave any pending document
             // in place until commit, even if the worker fails or times out.
             let result = state.dispatch_player_with_resume(engine, &Command::Close {}, true);

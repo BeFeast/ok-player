@@ -475,6 +475,27 @@ impl KeptQueue {
     pub(crate) fn list(&self) -> &Playlist {
         &self.list
     }
+
+    /// The addresses of the Jellyfin rows end with the client that gave them. The rows wait
+    /// for the account again, as after a launch.
+    pub(crate) fn wait_for_account(&mut self) {
+        for row in self.list.items().to_vec() {
+            let PlaylistItem::Url(url) = &row else {
+                continue;
+            };
+            if !okp_core::jellyfin::is_resume_placeholder(url)
+                && let Some((profile, item, edition)) = okp_core::jellyfin::resume_pin(url)
+            {
+                let film = okp_core::queue_resume::JellyfinRef {
+                    profile,
+                    item,
+                    edition,
+                };
+                let waiting = PlaylistItem::Url(film.unavailable_row());
+                self.list.replace_item(&row, waiting);
+            }
+        }
+    }
 }
 
 impl SessionPlaylist {

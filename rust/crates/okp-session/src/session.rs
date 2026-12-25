@@ -214,6 +214,8 @@ struct State {
     resolved_youtube: Option<YoutubeVideo>,
     resolved_web_page: Option<WebPage>,
     resolved_resume_from: Option<f64>,
+    /// The place that what failed was at, or was to open at. The engine reports it no longer.
+    failed_at: Option<f64>,
     /// An already loaded guest stream failed. Only its racing extractor may
     /// replace the active stream, at the last position before libmpv unloaded it.
     pending_guest_resume: Option<f64>,
@@ -966,6 +968,7 @@ impl Session {
                 resolved_youtube: None,
                 resolved_web_page: None,
                 resolved_resume_from: None,
+                failed_at: None,
                 pending_guest_resume: None,
                 resolved_is_live: false,
                 link_dispatcher: SessionLinkDispatcher::new(Arc::new(move || link_signal.notify())),
@@ -1464,6 +1467,7 @@ impl Session {
                 {
                     state.public_chapter_replay = state.current_public_replay();
                 }
+                let place = state.page_place();
                 state.history_relaunch_boundary(action);
                 let result = match action {
                     HistoryAction::CommitTrashed { source } => {
@@ -1471,6 +1475,7 @@ impl Session {
                     }
                     _ => state.history_action(action),
                 };
+                state.page_starts_over(engine, place);
                 let private = state.history.is_private();
                 if was_private && !private {
                     state.page_waits_again();
@@ -4805,6 +4810,7 @@ impl State {
         self.resolved_youtube = None;
         self.resolved_web_page = None;
         self.resolved_resume_from = None;
+        self.failed_at = None;
         self.pending_guest_resume = None;
         self.resolved_is_live = false;
         self.stream_recovery_used = false;
@@ -5252,7 +5258,10 @@ impl State {
         request_id: u64,
         diagnostic: &okp_core::playback_failure::PlaybackFailureDiagnostic,
     ) {
+        let asked = self.machine.machine().snapshot().time_pos;
+        let asked = asked.filter(|_| !self.resolved_is_live);
         self.clear_resolved_url();
+        self.failed_at = asked;
         self.pending_subtitles = None;
         self.pending_tracks.clear();
         self.load = None;
@@ -8913,6 +8922,7 @@ impl State {
                     });
                     self.status.failed(&request.source, &diagnostic);
                     self.end_failed = true;
+                    self.failed_at = request.resume_from;
                 }
                 self.queue.push(Event::Error {
                     kind: if matches!(core, PlayerCommand::Open(_)) {
@@ -9054,7 +9064,9 @@ impl State {
                     // a Private or forget guard from a newer boundary.
                     let fresh = !open.is_automatic() && self.relaunch.public_scan;
                     if open.opens_new_queue() {
-                        self.relaunch.replaced(fresh && !self.history.is_private());
+                        // Whose open it is does not depend on what was forgotten since.
+                        let own = fresh || !self.playlist.is_guest();
+                        self.relaunch.replaced(own && !self.history.is_private());
                     }
                     let result = self.open_planned(engine, open, fresh);
                     if fresh {
@@ -9684,6 +9696,16 @@ impl State {
                 self.pending_subtitles = None;
                 self.pending_guest_resume = None;
                 self.end_failed = error.is_some();
+                self.failed_at = if self.end_failed {
+                    let snapshot = self.machine.machine().snapshot();
+                    snapshot
+                        .time_pos
+                        .filter(|position| *position > 1.0)
+                        .or(self.last_vod_position)
+                        .or(self.resolved_resume_from)
+                } else {
+                    None
+                };
                 if (reason == EndFileReason::Eof || skipped)
                     && error.is_none()
                     && !self.history.awaiting_play()

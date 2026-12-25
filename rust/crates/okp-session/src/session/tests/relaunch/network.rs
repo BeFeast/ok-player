@@ -4,12 +4,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
 
-const ITEM_A: &str = "00000000-0000-0000-0000-0000000000a1";
+pub(super) const ITEM_A: &str = "00000000-0000-0000-0000-0000000000a1";
 const ITEM_B: &str = "00000000-0000-0000-0000-0000000000b2";
-const USER_A: &str = "00000000-0000-0000-0000-000000000001";
+pub(super) const USER_A: &str = "00000000-0000-0000-0000-000000000001";
 const USER_B: &str = "00000000-0000-0000-0000-000000000099";
 const SERVER_ID: &str = "00000000-0000-0000-0000-000000000002";
-const EDITION_A: &str = "cut-a";
+pub(super) const EDITION_A: &str = "cut-a";
 const EDITION_B: &str = "cut-b";
 const YT_PAGE: &str = "https://www.youtube.com/watch?v=SameVideo01";
 
@@ -80,7 +80,7 @@ fn open_working_queue(
     }
 }
 
-fn jellyfin_item_row(id: &str, name: &str, edition: &str) -> Value {
+pub(super) fn jellyfin_item_row(id: &str, name: &str, edition: &str) -> Value {
     json!({
         "Id": id.replace('-', ""),
         "Name": name,
@@ -167,7 +167,7 @@ fn sign_in_jellyfin(
     (library, profile)
 }
 
-fn login_reply(user_id: &str, user_name: &str, token: &str) -> Value {
+pub(super) fn login_reply(user_id: &str, user_name: &str, token: &str) -> Value {
     json!({
         "User": { "Id": user_id.replace('-', ""), "Name": user_name },
         "ServerId": SERVER_ID.replace('-', ""),
@@ -1081,7 +1081,7 @@ fn a_new_open_during_jellyfin_authorization_leaves_no_stale_queue_behind() {
 }
 
 /// A queue saved with one Jellyfin row, current, and then one local row.
-struct SavedJellyfinQueue {
+pub(super) struct SavedJellyfinQueue {
     dir: tempfile::TempDir,
     local: PathBuf,
     /// Another file, outside the queue.
@@ -1091,7 +1091,7 @@ struct SavedJellyfinQueue {
 impl SavedJellyfinQueue {
     /// `replies` answer the relaunch, after the sign-in and the rows that
     /// built the queue.
-    fn new(replies: Vec<Value>) -> (Self, String, std::thread::JoinHandle<()>) {
+    pub(super) fn new(replies: Vec<Value>) -> (Self, String, std::thread::JoinHandle<()>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let viewing = root.join("jf-view");
@@ -1117,11 +1117,11 @@ impl SavedJellyfinQueue {
         (Self { dir, local, other }, address, server)
     }
 
-    fn root(&self) -> &Path {
+    pub(super) fn root(&self) -> &Path {
         self.dir.path()
     }
 
-    fn signed_in(&self, address: &str) -> JellyfinAuthorizer {
+    pub(super) fn signed_in(&self, address: &str) -> JellyfinAuthorizer {
         let viewing = self.root().join("jf-view");
         let (jf, _) = sign_in_jellyfin(address, &viewing, USER_A, "ViewerA", "pw");
         authorizer_for(Arc::new(Mutex::new(jf)))
