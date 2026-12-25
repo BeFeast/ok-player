@@ -118,14 +118,13 @@ fn audio_tracks(json: &str) -> Option<Vec<EngineTrack>> {
 /// The karaoke coordinator of one shell process.
 pub struct OkpKaraoke {
     karaoke: Mutex<SessionKaraoke>,
-    settings: PathBuf,
+    settings: Mutex<SettingsStore>,
     cache: KaraokeCache,
 }
 
 impl OkpKaraoke {
     fn open(directory: &Path, cache: PathBuf, ffmpeg: Option<PathBuf>) -> Self {
-        let settings = directory.join(SETTINGS);
-        let saved = SettingsStore::open_at(settings.clone());
+        let saved = SettingsStore::open_at(directory.join(SETTINGS));
         let stems = KaraokeCache::new(&cache);
         stems.remove_unfinished();
         let mut karaoke = SessionKaraoke::new(
@@ -139,13 +138,17 @@ impl OkpKaraoke {
         karaoke.set_ffmpeg(ffmpeg);
         Self {
             karaoke: Mutex::new(karaoke),
-            settings,
+            settings: Mutex::new(saved),
             cache: stems,
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, SessionKaraoke> {
         self.karaoke.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn settings(&self) -> MutexGuard<'_, SettingsStore> {
+        self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn perform(&self, request: Request, tracks: Option<&[EngineTrack]>) -> Reply {
@@ -203,8 +206,13 @@ impl OkpKaraoke {
                 done = act(&mut karaoke, &KaraokeAction::SetVocalLevel { level });
                 if done.is_ok() {
                     // It holds until the player closes even when it cannot be saved.
-                    let _ =
-                        SettingsStore::edit_karaoke_vocal_level_at(self.settings.clone(), level);
+                    let mut settings = self.settings();
+                    let path = settings.path_for_edit();
+                    if let Ok((updated, _)) =
+                        SettingsStore::edit_karaoke_vocal_level_at(path, level)
+                    {
+                        settings.adopt(updated);
+                    }
                 }
             }
             Request::EngineLog { line } => {
@@ -256,7 +264,14 @@ impl OkpKaraoke {
         service_url: String,
         token: KaraokeTokenEdit,
     ) -> Result<Option<String>, String> {
-        SettingsStore::edit_karaoke_service_at(self.settings.clone(), &service_url, &token)
+        let mut settings = self.settings();
+        settings
+            .ensure_karaoke_service_seen()
+            .and_then(|()| {
+                let path = settings.path_for_edit();
+                SettingsStore::edit_karaoke_service_at(path, &service_url, &token)
+            })
+            .map(|(updated, _)| settings.adopt(updated))
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidInput => error.to_string(),
                 _ => format!("Could not save the karaoke service: {error}"),

@@ -1,19 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media.Imaging;
 using OkPlayer.App.Services;
 using OkPlayer.App.ViewModels;
 using OkPlayer.Core.Jellyfin;
-using Windows.Storage.Streams;
 using Windows.System;
 
 namespace OkPlayer.App;
@@ -41,10 +37,16 @@ public sealed partial class JellyfinWindow : Window
     /// <summary>Something is ready to play.</summary>
     public event Action<JellyfinPlayback>? PlayRequested;
 
-    public JellyfinWindow(JellyfinService service, Func<bool> canPlay)
+    /// <summary>An album is ready to play, from the song that was clicked on.</summary>
+    public event Action<JellyfinMusic>? MusicRequested;
+
+    /// <summary>See <see cref="JellyfinBrowser.Choosing"/>.</summary>
+    public event Action? Choosing;
+
+    public JellyfinWindow(JellyfinService service, Func<bool> canPlay, Func<string> whyNot)
     {
         _service = service;
-        _browser = new JellyfinBrowser(service, canPlay);
+        _browser = new JellyfinBrowser(service, canPlay, whyNot);
         _posters = new JellyfinPosters(service);
         InitializeComponent();
         Title = "Jellyfin";
@@ -52,11 +54,12 @@ public sealed partial class JellyfinWindow : Window
         SetTitleBar(DragRegion);
         ResizeForDpi();
         Rows.ItemsSource = _rows;
-        PlaybackNote.Text = JellyfinBrowser.PlaybackUnavailable;
+        PlaybackNote.Text = whyNot();
         PlaybackNote.Visibility = Show(!canPlay());
         ApplyTheme();
         App.Settings.Changed += ApplyTheme;
         _browser.Changed += Sync;
+        _browser.Choosing += () => Choosing?.Invoke();
         _service.ViewingChanged += Sync;
         _posters.Loaded += OnPosterLoaded;
         Root.KeyDown += OnRootKeyDown;
@@ -326,6 +329,10 @@ public sealed partial class JellyfinWindow : Window
         {
             await PlayAsync(video);
         }
+        else if (entry.IsSong && await _browser.PlaySongAsync(entry) is { } music && !_closed)
+        {
+            MusicRequested?.Invoke(music);
+        }
     }
 
     private async Task PlayAsync(JellyfinVideo video)
@@ -410,19 +417,8 @@ public sealed partial class JellyfinWindow : Window
 
     private static async Task SetPosterAsync(JellyfinRow row, byte[] image)
     {
-        try
-        {
-            using var stream = new InMemoryRandomAccessStream();
-            await stream.WriteAsync(image.AsBuffer());
-            stream.Seek(0);
-            var bitmap = new BitmapImage { DecodePixelWidth = 96 };
-            await bitmap.SetSourceAsync(stream);
-            row.Poster = bitmap;
-        }
-        catch (Exception e) when (e is COMException or IOException or ArgumentException)
-        {
-            // Not an image Windows can read: the icon stays.
-        }
+        if (await PosterImage.DecodeAsync(image, 96) is { } poster)
+            row.Poster = poster; // else the icon stays
     }
 
     private void OnNoticeClosed(InfoBar sender, InfoBarClosedEventArgs args)

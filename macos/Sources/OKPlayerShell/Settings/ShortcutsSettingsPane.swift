@@ -2,7 +2,7 @@ import AppKit
 
 final class ShortcutsSettingsPane: NSView, NSSearchFieldDelegate {
     let searchField = NSSearchField()
-    let resetAllButton = NSButton(title: "Reset All", target: nil, action: nil)
+    let resetAllButton = NSButton(title: "Reset All…", target: nil, action: nil)
     let problemLabel = NSTextField(wrappingLabelWithString: "")
     private let emptyLabel = NSTextField(labelWithString: "No matching shortcuts")
     private let list = NSStackView()
@@ -12,6 +12,10 @@ final class ShortcutsSettingsPane: NSView, NSSearchFieldDelegate {
     var isRecording: Bool { recorder != nil }
     private var monitor: Any?
     var onEdit: ((ShortcutEdit) -> Void)?
+    /// The question of Reset All, while it is open.
+    private(set) var resetAlert: NSAlert?
+    /// A test can answer the question in place of the sheet.
+    var answerReset: ((NSAlert, @escaping (NSApplication.ModalResponse) -> Void) -> Void)?
 
     var visibleActions: [String] { rows.filter { !$0.isHidden }.map(\.binding.action) }
 
@@ -173,9 +177,28 @@ final class ShortcutsSettingsPane: NSView, NSSearchFieldDelegate {
         rows.forEach { $0.showProblem(nil) }
     }
 
+    /// It also changes the shortcuts a search hides, so the viewer is asked first.
     @objc private func resetAll() {
         cancelRecording()
-        onEdit?(.resetAll)
+        guard let window, resetAlert == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Reset all shortcuts?"
+        alert.informativeText = "Every shortcut goes back to its default."
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        let reset = alert.addButton(withTitle: "Reset All")
+        reset.hasDestructiveAction = true
+        reset.keyEquivalent = ""
+        resetAlert = alert
+        if let answerReset {
+            answerReset(alert) { [weak self] response in self?.finishReset(response) }
+        } else {
+            alert.beginSheetModal(for: window) { [weak self] response in self?.finishReset(response) }
+        }
+    }
+
+    private func finishReset(_ response: NSApplication.ModalResponse) {
+        resetAlert = nil
+        if response == .alertSecondButtonReturn { onEdit?(.resetAll) }
     }
 }
 

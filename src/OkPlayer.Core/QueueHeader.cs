@@ -71,4 +71,9 @@ public sealed record QueueHeader(string Title, string Count)
             _ => "IN THE QUEUE",
         },
         $" \u00B7 {queue.Count}");
+
+    /// <summary>Whether the panel has a card for what plays, above the queue. Not for a queue that only waits, such as one
+    /// whose title needs its account first.</summary>
+    /// <param name="title">Of what is loaded. It stays while the next entry is loading, and goes when nothing is.</param>
+    public static bool HasNowPlaying(bool hasMedia, string? title) => hasMedia || !string.IsNullOrWhiteSpace(title);
 }

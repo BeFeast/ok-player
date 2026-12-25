@@ -111,6 +111,7 @@ fn a_stop_that_fails_is_reported_and_ends_the_film() {
     let late = request(&mut client, observe(&stream, 3331.0, false));
     assert!(late["error"].is_string());
     assert!(late["watching"].is_null());
+    assert_eq!(late["unknown"], true, "it is nobody's by now");
 }
 
 #[test]

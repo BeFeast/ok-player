@@ -30,9 +30,8 @@ public sealed partial class PlayerView
             var playlists = _savedPlaylists = new SavedPlaylists(
                 new PlaylistLibrary(AppFolder(Environment.SpecialFolder.ApplicationData)), Jellyfin, // next to history.json
                 () => _history.Private, EngineOpensJellyfin,
-                (url, cancel) => PlaylistPreview.Read(AppFolder(Environment.SpecialFolder.LocalApplicationData), url, cancel));
-            Jellyfin.PlaylistInUse ??= () => new[] { _playlist, _lanes.Parked?.Queue }
-                .Any(queue => queue?.Items.Any(JellyfinPlayback.IsStream) == true);
+                (url, cancel) => PlaylistPreview.Read(AppFolder(Environment.SpecialFolder.LocalApplicationData), url, cancel),
+                whyNoJellyfin: JellyfinNotOpenedNotice);
             var window = new PlaylistsWindow(playlists, QueueToSave);
             window.PlayRequested += PlayPlaylist;
             window.Closed += (_, _) =>
@@ -68,7 +67,7 @@ public sealed partial class PlayerView
     {
         if (_savedPlaylists is not { } playlists)
             return;
-        _queueResume.Cancel();
+        _queueReturn.Choosing();
         int chosen = Choose(), switches = _queueResume.PrivateSwitches; // the latest choice wins
         PlaylistToPlay? play = await playlists.PrepareAsync(playlist, start);
         if (_viewUnloaded || chosen != _opens.Choice || switches != _queueResume.PrivateSwitches)
@@ -92,8 +91,11 @@ public sealed partial class PlayerView
         }
         if (play.Jellyfin is { } titles)
             _ = RunJellyfinAsync(jellyfin => jellyfin.ActivatePlaylistAsync(titles));
-        if (JellyfinPlayback.IsStream(first))
-            Vm.ApplyNfoTitle(play.First.Title);
+        if (_jellyfinQueue.Find(first) is { } title)
+        {
+            Vm.ApplyNfoTitle(title.Title);
+            _jellyfin?.Watch(title);
+        }
         _shuffle = false; // a playlist has an order
         _playlist = play.ToPlaylist();
         _playlist.Repeat = _repeat;

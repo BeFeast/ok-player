@@ -516,7 +516,26 @@ fn map_ureq(error: &ureq::Error, cancel: &AtomicBool) -> TransportError {
     } else if matches!(error, ureq::Error::Timeout(_)) {
         TransportError::Timeout
     } else {
-        TransportError::Network(error.to_string())
+        TransportError::Network(match error {
+            ureq::Error::Io(error) => connection_failure(error),
+            ureq::Error::HostNotFound => "There is no server with this name".to_owned(),
+            other => other.to_string(),
+        })
+    }
+}
+
+/// Why nothing came from the service, for the viewer. What the system says of it is for developers.
+fn connection_failure(error: &std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::ConnectionRefused => "Nothing answers at this address".to_owned(),
+        ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe
+        | ErrorKind::UnexpectedEof => "The service closed the connection".to_owned(),
+        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => {
+            "There is no connection to this address".to_owned()
+        }
+        _ => error.to_string(), // a certificate, for one, which only its own words explain
     }
 }
 
@@ -549,7 +568,7 @@ fn read_limited(
                 if cancel.load(Ordering::Acquire) {
                     return Err(TransportError::Cancelled);
                 }
-                return Err(TransportError::Network(error.to_string()));
+                return Err(TransportError::Network(connection_failure(&error)));
             }
         }
     }
@@ -2764,6 +2783,23 @@ mod tests {
             status,
             body: body.as_bytes().to_vec(),
         })
+    }
+
+    #[test]
+    fn a_service_that_is_not_running_is_explained_in_plain_words() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = KaraokeServiceConfig {
+            base_url: Some(format!("http://127.0.0.1:{port}")),
+            ..Default::default()
+        };
+        let connection = check_service(&config, &UreqKaraokeTransport, &AtomicBool::new(false));
+        assert_eq!(connection.message(), "Karaoke service is unreachable");
+        assert_eq!(
+            connection.detail(false).as_deref(),
+            Some("Nothing answers at this address")
+        );
     }
 
     #[test]

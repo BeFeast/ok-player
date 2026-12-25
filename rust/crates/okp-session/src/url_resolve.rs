@@ -2807,6 +2807,12 @@ impl SessionUrlResolver {
         self.guest_metadata.take()
     }
 
+    /// The page's full reply arrived while its direct stream plays.
+    #[cfg(test)]
+    pub(crate) fn set_guest_metadata(&mut self, page: ResolvedUrlStream) {
+        self.guest_metadata = Some(page);
+    }
+
     /// Current URL-open stage for shells that render loading progress directly
     /// (#1250). `None` when no URL open is in progress or after a terminal error.
     #[must_use]

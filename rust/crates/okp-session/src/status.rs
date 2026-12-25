@@ -453,10 +453,7 @@ impl StatusSurface {
             },
             (Status::Playing, Some(_)) if snapshot.buffering => Self::Buffering {
                 percent: buffering_percent,
-                label: buffering_percent.map_or_else(
-                    || "Buffering…".to_owned(),
-                    |percent| format!("Buffering {percent}%"),
-                ),
+                label: okp_core::network_wait::buffering_label(buffering_percent.map(i64::from)),
             },
             _ => Self::Clear {},
         }

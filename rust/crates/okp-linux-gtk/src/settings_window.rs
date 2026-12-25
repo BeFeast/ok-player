@@ -308,7 +308,9 @@ pub(crate) fn open_settings_window_at_page(
     }
     let cleanup_state = Rc::clone(&state);
     window.connect_destroy(move |_| {
-        cleanup_state.borrow_mut().settings_page_switcher = None;
+        let mut state = cleanup_state.borrow_mut();
+        state.settings_page_switcher = None;
+        state.mpv_conf_edit = None;
     });
     let (rail, search, nav_buttons) =
         settings_nav_rail(&stack, initial_page, Rc::clone(&page_builder));

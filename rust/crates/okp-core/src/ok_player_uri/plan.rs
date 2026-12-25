@@ -47,16 +47,31 @@ pub struct PlaybackSummary {
     /// its window still names it: nothing plays it, so a link must open rather than seek in it
     /// or queue behind it.
     pub current: Option<Target>,
+    /// `current` is still opening in a shell that refuses a seek until it has loaded. A shell
+    /// that keeps such a seek and carries it out on load leaves this `false`.
+    pub seek_refused: bool,
 }
 
 impl PlaybackSummary {
     pub const fn idle() -> Self {
-        Self { current: None }
+        Self {
+            current: None,
+            seek_refused: false,
+        }
     }
 
     pub fn playing(current: Target) -> Self {
         Self {
             current: Some(current),
+            seek_refused: false,
+        }
+    }
+
+    /// `current` is still opening and takes no seek yet.
+    pub fn opening(current: Target) -> Self {
+        Self {
+            current: Some(current),
+            seek_refused: true,
         }
     }
 }
@@ -98,7 +113,8 @@ impl Plan {
 /// and the player is ready, so a cold `open A` followed by `add B` yields `[A, B]`.
 ///
 /// - `add`/`next` with nothing loaded act as `open` (including its `t`).
-/// - `open` of the current item with `t` seeks; without `t` it reopens.
+/// - `open` of the current item with `t` seeks; without `t` it reopens. While the item takes no
+///   seek yet it is opened again at `t`, so that the time is not lost.
 pub fn plan(validated: &Validated, playback: &PlaybackSummary) -> Plan {
     let target = validated.target().clone();
     let start = validated.start();
@@ -108,7 +124,7 @@ pub fn plan(validated: &Validated, playback: &PlaybackSummary) -> Plan {
     let mode = match validated.action() {
         Action::Open => {
             return match start {
-                Some(start) if *current == target => Plan::Seek { start },
+                Some(start) if *current == target && !playback.seek_refused => Plan::Seek { start },
                 start => Plan::Open { target, start },
             };
         }

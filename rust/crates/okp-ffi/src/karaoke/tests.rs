@@ -320,6 +320,39 @@ fn the_second_time_a_song_comes_from_the_cache_even_in_a_private_session() {
 }
 
 #[test]
+fn a_damaged_settings_file_is_copied_before_the_service_is_saved() {
+    let mut player = Player::new();
+    let file = player.dir.path().join(SETTINGS);
+    fs::write(&file, "{ half").unwrap();
+    player.restart();
+    let reply = player.save_service("http://karaoke.example.test", TOKEN);
+    assert_eq!(reply["refused"], false, "{reply}");
+    let saved = SettingsStore::open_at(file);
+    assert_eq!(saved.karaoke_service_token().as_deref(), Some(TOKEN));
+    let copies = fs::read_dir(player.dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".unreadable-"))
+        .map(|entry| fs::read_to_string(entry.path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(copies, ["{ half"]);
+}
+
+#[test]
+fn a_service_that_could_not_be_read_is_not_replaced_by_an_empty_form() {
+    let mut player = Player::new();
+    let file = player.dir.path().join(SETTINGS);
+    fs::create_dir(&file).unwrap();
+    player.restart();
+    fs::remove_dir(&file).unwrap();
+    let saved = r#"{"version":2,"lyrics":{"karaoke_service_url":"http://karaoke.example.test"}}"#;
+    fs::write(&file, saved).unwrap();
+    let reply = player.save_service("", "");
+    assert_eq!(reply["refused"], true, "{reply}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+}
+
+#[test]
 fn without_a_service_the_viewer_is_told_where_to_name_one() {
     let player = Player::new();
     let reply = player.play("song.mp3");

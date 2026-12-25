@@ -7,6 +7,7 @@
 //!
 //! Every call but [`okp_remote_free`] may come from any thread.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -573,6 +574,21 @@ pub unsafe extern "C" fn okp_remote_drain_events(remote: *const OkpRemote) -> *m
     owned(json!(events).to_string())
 }
 
+/// The settings documents by path, as of the first look at each. Only so can a file that was
+/// damaged at the start be told from one that is damaged later, when the session still has
+/// what was in it: the first is copied and replaced, the second stays.
+static SETTINGS: Mutex<BTreeMap<PathBuf, SettingsStore>> = Mutex::new(BTreeMap::new());
+
+fn with_settings<T>(path: &str, act: impl FnOnce(&mut SettingsStore) -> T) -> T {
+    let mut documents = lock(&SETTINGS);
+    let store = documents
+        .entry(PathBuf::from(path))
+        .or_insert_with_key(|path| SettingsStore::open_at(path.clone()));
+    // Others write this file too. When it cannot be read, what was read last holds.
+    let _ = store.refresh();
+    act(store)
+}
+
 /// `enabled` and `name` (null for the computer's own) of the shared settings
 /// document at `settings_path`. Free it with `okp_string_free`. Null for a
 /// path that cannot be read as text.
@@ -584,14 +600,15 @@ pub unsafe extern "C" fn okp_remote_settings(settings_path: *const c_char) -> *m
     let Some(path) = (unsafe { utf8(settings_path) }) else {
         return ptr::null_mut();
     };
-    let store = SettingsStore::open_at(PathBuf::from(path));
-    owned(
-        json!({
-            "enabled": store.remote_control_enabled(),
-            "name": store.remote_control_name(),
-        })
-        .to_string(),
-    )
+    with_settings(path, |store| {
+        owned(
+            json!({
+                "enabled": store.remote_control_enabled(),
+                "name": store.remote_control_name(),
+            })
+            .to_string(),
+        )
+    })
 }
 
 /// Save `enabled`, `name` or both to the shared settings document and leave
@@ -612,15 +629,19 @@ pub unsafe extern "C" fn okp_remote_edit_settings(
     }) else {
         return owned("Could not save the remote control settings.".to_owned());
     };
-    SettingsStore::edit_remote_control_at(PathBuf::from(path), edit.enabled, edit.name.as_deref())
-        .map_or_else(
-            |error| {
-                owned(format!(
-                    "Could not save the remote control settings: {error}"
-                ))
-            },
-            |_| ptr::null_mut(),
-        )
+    let saved = with_settings(path, |store| {
+        let path = store.path_for_edit();
+        SettingsStore::edit_remote_control_at(path, edit.enabled, edit.name.as_deref())
+            .map(|(updated, _)| store.adopt(updated))
+    });
+    saved.map_or_else(
+        |error| {
+            owned(format!(
+                "Could not save the remote control settings: {error}"
+            ))
+        },
+        |()| ptr::null_mut(),
+    )
 }
 
 /// # Safety

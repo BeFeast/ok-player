@@ -114,6 +114,11 @@ jobs:
           - { name: library-remove-all, scenarios: "'library-remove-all'" }
           - { name: large-headers, scenarios: "'large-headers'" }
           - { name: music-header, scenarios: "'music-header'" }
+          - { name: waiting-title, scenarios: "'waiting-title'" }
+          - { name: jellyfin-shelf, scenarios: "'jellyfin-shelf'" }
+          - { name: jellyfin-server, scenarios: "'jellyfin-server'" }
+          - { name: play-next, scenarios: "'play-next'" }
+          - { name: karaoke, scenarios: "'karaoke'" }
           - { name: library-look, scenarios: "'library-look'" }
           - { name: youtube-sign-in, scenarios: "'youtube-sign-in'" }
           - { name: youtube-sign-in-look, scenarios: "'youtube-sign-in-look'" }

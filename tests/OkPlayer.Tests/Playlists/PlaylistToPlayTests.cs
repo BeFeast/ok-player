@@ -72,9 +72,10 @@ public sealed class PlaylistToPlayTests
     [Fact]
     public void A_title_the_server_no_longer_has_is_skipped_and_the_others_keep_their_streams()
     {
-        var play = Play([Title("gone"), Title("t"), File("a")],
+        var title = Title("t");
+        var play = Play([Title("gone"), title, File("a")],
             streams: ["okpjellyfin://1/Unavailable", "okpjellyfin://2/Jellyfin.mkv"]);
-        Assert.Equal([new("okpjellyfin://2/Jellyfin.mkv", "t"), new("/films/a.mkv", "a")], play.Items);
+        Assert.Equal([new("okpjellyfin://2/Jellyfin.mkv", "t", ((PlaylistSource.Jellyfin)title.Source).Item), new("/films/a.mkv", "a")], play.Items);
         Assert.Contains("1 title", play.Notice);
     }
 

@@ -183,8 +183,8 @@ impl AudioState {
                 format!("Could not apply audio setting: {message}"),
             );
         }
-        match SettingsStore::edit_audio_at(store.path().to_path_buf(), edit.clone()) {
-            Ok(updated) => *store = updated,
+        match SettingsStore::edit_audio_at(store.path_for_edit(), edit.clone()) {
+            Ok(updated) => store.adopt(updated),
             Err(error) => {
                 let _ = apply(&previous);
                 return rejected(

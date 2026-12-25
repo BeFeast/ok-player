@@ -102,6 +102,11 @@ impl HistoryStore {
         self.0.restored(playlist, queue, jellyfin_rows);
     }
 
+    /// The restored item loads only now; see [`ShellHistory::restored_item_loads`].
+    pub fn restored_item_loads(&mut self) {
+        self.0.restored_item_loads();
+    }
+
     /// Whether a restored item still waits for Play; see
     /// [`ShellHistory::awaiting_play`].
     pub fn awaiting_play(&self) -> bool {

@@ -50,10 +50,10 @@ use visibility::Visibility;
 pub use direct::saved::{is_saved_playlist_stream, is_unavailable_playlist_stream};
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, direct_play_title,
-    discard_music_stream, initial_tracks, is_direct_play, is_sidecar_choice, queued_music_album,
-    queued_music_track, resume_pin,
+    discard_music_stream, initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice,
+    queued_music_album, queued_music_track, resume_pin,
 };
-pub(crate) use direct::{is_resume_placeholder, resume_placeholder, valid_media_source_id};
+pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
 pub use focus::{focus, focus_portrait};
 use server::{Failure, Server};
@@ -385,6 +385,9 @@ impl Jellyfin {
                 let mut reply = json!({"error": error.message(), "expired": error.expired()});
                 if matches!(error, Failure::SavedServerChanged) {
                     reply["serverChanged"] = Value::Bool(true);
+                }
+                if matches!(error, Failure::OtherProfile) {
+                    reply["otherProfile"] = Value::Bool(true);
                 }
                 reply
             }
@@ -723,7 +726,48 @@ impl Jellyfin {
                         return Ok(result);
                     }
                     Action::Consent { enabled } => return self.viewing.configure_sync(enabled),
-                    Action::Observe(sample) => return self.viewing.observe(server, sample),
+                    Action::Observe(sample) => {
+                        // A shell cannot tell a song from a film that was unavailable before.
+                        if direct::saved::is_music(sample.stream()) {
+                            return Ok(json!({}));
+                        }
+                        let follows = self.viewing.may_follow(&sample);
+                        if self.viewing.was_cleared(sample.stream())
+                            || (follows && !direct::saved::can_follow(server, sample.stream()))
+                        {
+                            // The viewer cleared its place, or it is not this client's any more,
+                            // as after a new content policy. Not a failure of the history, and
+                            // no later sample will do better.
+                            return Ok(json!({"error":Failure::InvalidRequest.message(),
+                                "expired":false, "unknown":true}));
+                        }
+                        if follows {
+                            if !sample.plays() && !self.viewing.played_unseen(sample.stream()) {
+                                // Nothing to keep yet, and no mistake: a film may begin with
+                                // buffering. It is followed from the first sample that plays.
+                                return Ok(json!({"watching": !sample.stopped()}));
+                            }
+                            if let Err(error) =
+                                direct::saved::follow(server, &mut self.viewing, sample.stream())
+                            {
+                                // The next sample asks again. An expired sign-in ends it.
+                                let later = matches!(
+                                    error,
+                                    Failure::Unavailable | Failure::RateLimited | Failure::Redirect
+                                );
+                                if sample.stopped() || !later {
+                                    self.viewing.seen(sample.stream(), sample.stopped());
+                                    return Err(error);
+                                }
+                                self.viewing.plays_unseen(sample.stream());
+                                return Ok(
+                                    json!({"error":error.message(), "expired":false, "watching":true}),
+                                );
+                            }
+                            self.viewing.seen(sample.stream(), sample.stopped());
+                        }
+                        return self.viewing.observe(server, sample);
+                    }
                     Action::ClearViewing => {
                         self.comparison = None;
                         self.catalogue.forget_history();

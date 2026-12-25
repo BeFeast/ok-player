@@ -2539,7 +2539,12 @@ fn history_error_state(state: Rc<RefCell<PlayerState>>, status_toast: Rc<StatusT
     retry.set_halign(gtk::Align::Center);
     retry.connect_clicked(move |_| {
         state.borrow_mut().history.retry_read();
-        status_toast.show("History reloaded");
+        let failed = state.borrow().history.read_failed();
+        status_toast.show(if failed {
+            "Could not read History"
+        } else {
+            "History reloaded"
+        });
     });
     card.append(&retry);
     card
@@ -2843,6 +2848,32 @@ mod tests {
                 assert!(tile.width() >= 54);
                 assert_eq!(tile.width(), tile.height());
             }
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+    fn retry_says_history_reloaded_only_when_the_file_was_read() {
+        crate::tests::on_gtk_thread(|| {
+            let folder = tempfile::tempdir().expect("temporary history directory");
+            let path = folder.path().join("history.json");
+            fs::write(&path, b"not json").expect("a damaged history file");
+            let state = Rc::new(RefCell::new(PlayerState {
+                history: history::HistoryStore::open_test(path.clone()),
+                ..PlayerState::default()
+            }));
+            let toast = Rc::new(StatusToast::new());
+            let card = history_error_state(Rc::clone(&state), Rc::clone(&toast));
+            let retry = crate::tests::find_descendant::<gtk::Button>(card.upcast_ref())
+                .expect("the card offers Retry");
+
+            retry.emit_clicked();
+            assert_eq!(toast.label.text(), "Could not read History");
+
+            fs::write(&path, br#"{"version":1,"files":{}}"#).expect("a repaired history file");
+            retry.emit_clicked();
+            assert!(!state.borrow().history.read_failed());
+            assert_eq!(toast.label.text(), "History reloaded");
         });
     }
 

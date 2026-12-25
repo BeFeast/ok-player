@@ -483,7 +483,7 @@ public sealed class FolderLibraryTests : IDisposable
 
         string[] order = [.. found.Select(media => media.ShownPath)];
         Assert.Equal(order, Find(found));
-        Assert.Equal(order, Find(found.Reverse()));
+        Assert.Equal(order, Find(Enumerable.Reverse(found))); // found.Reverse() is another method with C# 14
     }
 
     [Fact]

@@ -58,6 +58,25 @@ public sealed class JellyfinPostersTests : IDisposable
     }
 
     [Fact]
+    public async Task Home_may_ask_again_for_those_that_did_not_come()
+    {
+        await _app.SignInAsync();
+        _posters.Get("a");
+        await _posters.Background;
+        _app.Core["artworks"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        _posters.Get("b");
+        await _posters.Background;
+
+        _app.Core["artworks"] = _ => """{"images":{"b":"AQID"}}""";
+        _posters.Retry();
+        Assert.NotNull(_posters.Get("a"));
+        Assert.Null(_posters.Get("b"));
+        await _posters.Background;
+        Assert.NotNull(_posters.Get("b"));
+        Assert.Equal(3, Batches.Count());
+    }
+
+    [Fact]
     public async Task Posters_do_not_outlive_the_account()
     {
         await _app.SignInAsync();

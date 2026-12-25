@@ -103,22 +103,27 @@ pub fn inspect_link(uri: &str, playback: &PlaybackSummary) -> LinkInspection {
 }
 
 /// Project the current core player machine state into the link planner's summary.
+/// The machine refuses a seek while the media is opening, so the planner has to know.
 #[must_use]
 pub(crate) fn playback_summary(machine: &PlayerMachine, end_failed: bool) -> PlaybackSummary {
+    let status = machine.status();
     if end_failed
         || !matches!(
-            machine.status(),
+            status,
             PlaybackStatus::Opening | PlaybackStatus::Playing | PlaybackStatus::Paused
         )
     {
         return PlaybackSummary::idle();
     }
-    match machine.snapshot().source.as_ref() {
-        Some(PlaylistItem::Local(path)) => {
-            PlaybackSummary::playing(Target::Path(path.clone().into_os_string()))
-        }
-        Some(PlaylistItem::Url(url)) => PlaybackSummary::playing(Target::Url(url.clone())),
-        None => PlaybackSummary::idle(),
+    let current = match machine.snapshot().source.as_ref() {
+        Some(PlaylistItem::Local(path)) => Target::Path(path.clone().into_os_string()),
+        Some(PlaylistItem::Url(url)) => Target::Url(url.clone()),
+        None => return PlaybackSummary::idle(),
+    };
+    if status == PlaybackStatus::Opening {
+        PlaybackSummary::opening(current)
+    } else {
+        PlaybackSummary::playing(current)
     }
 }
 

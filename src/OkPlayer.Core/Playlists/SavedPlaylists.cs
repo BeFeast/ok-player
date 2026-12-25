@@ -23,6 +23,7 @@ public sealed class SavedPlaylists : IDisposable
     private readonly IPlaylistLibrary _library;
     private readonly JellyfinService _jellyfin;
     private readonly Func<bool> _isPrivate;
+    private readonly Func<string>? _whyNoJellyfin; // while it cannot play from there
     private readonly Func<bool> _canPlayJellyfin;
     private readonly Func<string, CancellationToken, IReadOnlyList<PlaylistEntry>> _readPage;
     private readonly Func<IReadOnlyList<PlaylistEntry>, CancellationToken, Task<IReadOnlyList<EntryState>>> _look;
@@ -34,8 +35,10 @@ public sealed class SavedPlaylists : IDisposable
 
     public SavedPlaylists(IPlaylistLibrary library, JellyfinService jellyfin, Func<bool> isPrivate, Func<bool> canPlayJellyfin,
         Func<string, CancellationToken, IReadOnlyList<PlaylistEntry>> readPage,
-        Func<IReadOnlyList<PlaylistEntry>, CancellationToken, Task<IReadOnlyList<EntryState>>>? look = null)
+        Func<IReadOnlyList<PlaylistEntry>, CancellationToken, Task<IReadOnlyList<EntryState>>>? look = null,
+        Func<string>? whyNoJellyfin = null)
     {
+        _whyNoJellyfin = whyNoJellyfin;
         (_library, _jellyfin, _isPrivate, _canPlayJellyfin, _readPage) =
             (library, jellyfin, isPrivate, canPlayJellyfin, readPage);
         _look = look ?? PlaylistFiles.LookAsync;
@@ -432,7 +435,7 @@ public sealed class SavedPlaylists : IDisposable
                 if (_canPlayJellyfin())
                     jellyfin = await _jellyfin.PreparePlaylistAsync(sources);
                 else
-                    problem = JellyfinBrowser.PlaybackUnavailable;
+                    problem = _whyNoJellyfin?.Invoke() ?? JellyfinBrowser.PlaybackUnavailable;
             }
             catch (JellyfinException e)
             {

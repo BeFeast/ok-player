@@ -1,19 +1,23 @@
 using System;
 using System.Collections.Generic;
+using Microsoft.UI.Xaml;
 using OkPlayer.App.Services;
+using OkPlayer.Core;
 using OkPlayer.Core.Ffi;
+using OkPlayer.Core.Jellyfin;
 
 namespace OkPlayer.App.Views;
 
 /// <summary>Up Next across a restart of the player: the queue in front when the window closes comes back paused in
 /// the next start that opens nothing else.</summary>
-public sealed partial class PlayerView
+public sealed partial class PlayerView : IQueueReturnPlayer
 {
     /// <summary>How long closing the player may wait for the queue: its media may be on a drive that sleeps.</summary>
     private static readonly TimeSpan QueueSaveLimit = TimeSpan.FromSeconds(1.5);
 
     private readonly QueueResume _queueResume = new(AppFolder(Environment.SpecialFolder.ApplicationData), Log.Warn);
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _queueTimer;
+    private readonly JellyfinQueueReturn _queueReturn;
     private bool _awaitingPlay; // the queue came back, and nothing has played since
 
     /// <summary>The process started; <paramref name="named"/> when its command line named something to open.</summary>
@@ -45,6 +49,11 @@ public sealed partial class PlayerView
         if (queue.Playlist.Current is not { } current || MediaActive || _history.Private
             || !App.Settings.Current.ResumePlayback)
             return;
+        if (queue.Waits)
+        {
+            ShowWaitingQueue(queue, current);
+            return;
+        }
         Vm.Pause(); // the engine takes commands in order: before the file is there, so that it never starts
         OpenMedia(current, fromStart: true, queue.Lane); // from the place in the queue, not the one in History
         if (_currentPath != current)
@@ -58,8 +67,145 @@ public sealed partial class PlayerView
         // In place of the list of the file's folder that OpenMedia made.
         _playlist = queue.Playlist;
         (_repeat, _shuffle, _autoAdvance) = (_playlist.Repeat, _playlist.Shuffle, queue.AutoAdvance);
+        _queueReturn.CameBack(queue); // it may have Jellyfin titles further on
         RebuildUpNext();
     }
+
+    /// <summary>The player was closed in a Jellyfin title, which opens nothing before its account is there: Home says what
+    /// it waits for, and Up Next has the queue.</summary>
+    private void ShowWaitingQueue(ResumedQueue queue, string current)
+    {
+        _lanes.Open(queue.Lane, inQueue: false, front: null);
+        _playlist = queue.Playlist;
+        (_repeat, _shuffle, _autoAdvance) = (_playlist.Repeat, _playlist.Shuffle, queue.AutoAdvance);
+        _currentPath = current;
+        _queueReturn.CameBack(queue);
+        RebuildUpNext();
+        ApplyMediaPresence();
+    }
+
+    /// <summary>The queue in front as it is parked while its title has not opened.</summary>
+    private ParkedLane WaitingLane(WaitingTitle waiting) => new(_lanes.Active, waiting.Row, _playlist)
+    {
+        Position = waiting.Position,
+        Paused = true,
+        AwaitingPlay = true,
+        NotOpened = true,
+        Repeat = _repeat,
+        Shuffle = _shuffle,
+        Title = DisplayNameFor(waiting.Row),
+        Withheld = _queueResume.Withholds(_playlist),
+    };
+
+    /// <summary>Bring back a parked queue whose title still waits for its account. The song in front is parked.</summary>
+    private void BringBackWaiting(ParkedLane parked, string row)
+    {
+        ParkedLane? front = FrontLane();
+        Unload();
+        _lanes.Return(front);
+        _playlist = parked.Queue;
+        (_repeat, _shuffle) = (parked.Repeat, parked.Shuffle);
+        _currentPath = row;
+        _queueResume.QueueReturned(parked.Withheld, waiting: parked.Queue);
+        _queueReturn.Returned(row, parked.Position ?? 0);
+        RebuildUpNext();
+        ApplyMediaPresence();
+        Focus(FocusState.Programmatic); // the button that was pressed is gone
+    }
+
+    /// <summary>What the title in front waits for, on Home and in History.</summary>
+    /// <returns>Whether the bar is shown.</returns>
+    private bool ShowWaitingBar(bool onPage)
+    {
+        WaitingTitle? waiting = onPage ? _queueReturn.Front : null;
+        WaitingBar.Visibility = VisIf(waiting is not null);
+        if (waiting is null)
+            return false;
+        WaitingReason.Text = waiting.Reason;
+        WaitingTime.Text = FormatPreviewTime(waiting.Position);
+        WaitingUpNextButton.Visibility = VisIf(_playlist is { Count: > 1 });
+        return true;
+    }
+
+    private void OnWaitingRetryClick(object sender, RoutedEventArgs e) => RetryWaiting();
+
+    private void RetryWaiting()
+    {
+        if (_queueReturn.Front is not { } waiting)
+            return;
+        Choose();
+        _queueReturn.Open(waiting.Row);
+    }
+
+    /// <summary>The playhead moved. While the title is still to go to its place, that is where it is.</summary>
+    private void ObserveReturnedTitle()
+    {
+        if (_resume.Exact is null)
+            _queueReturn.Plays(Vm.Position, Vm.Duration);
+    }
+
+    Playlist? IQueueReturnPlayer.Queue => _playlist;
+    Playlist? IQueueReturnPlayer.ParkedQueue => _lanes.Parked?.Queue;
+    string? IQueueReturnPlayer.Shown => _currentPath;
+    bool IQueueReturnPlayer.Active => MediaActive;
+    double? IQueueReturnPlayer.Place => _resume.Left(Vm.HasMedia, Vm.Position, Vm.Duration);
+    int IQueueReturnPlayer.Choice => _opens.Choice;
+
+    bool IQueueReturnPlayer.Load(JellyfinPlayback playback, bool paused, bool keepPage)
+    {
+        if (!paused)
+        {
+            PlayJellyfin(playback, keepPage);
+            return _currentPath == playback.Stream && MediaActive;
+        }
+        bool stay = keepPage && _navigation.HistoryOpen; // somebody reads there, or types
+        if (stay)
+            _navigation.ShowHistory(active: true);
+        Vm.Pause(); // before the file is there, so that it never starts
+        _awaitingPlay = false; // OpenMedia would end that pause
+        _keepPage = stay;
+        try { OpenMedia(playback.Stream, fromStart: true); }
+        finally { _keepPage = false; }
+        if (_currentPath != playback.Stream || !MediaActive)
+        {
+            if (stay)
+                _navigation.Closed();
+            Vm.Play(); // it did not open, and the viewer has been told
+            return false;
+        }
+        Vm.ApplyNfoTitle(playback.Title);
+        _awaitingPlay = true;
+        if (playback.Start > 0)
+            _resume.Exact = playback.Start;
+        _jellyfin?.Watch(playback); // from the first Play
+        return true;
+    }
+
+    void IQueueReturnPlayer.ShowWaiting(string row)
+    {
+        Playlist? queue = _playlist;
+        Unload();
+        _playlist = queue;
+        _currentPath = row;
+        RebuildUpNext();
+        ApplyMediaPresence();
+    }
+
+    void IQueueReturnPlayer.Renamed(string row) => _currentPath = row;
+
+    void IQueueReturnPlayer.GoOn()
+    {
+        if (!Vm.HasMedia || Vm.Position >= Vm.Duration - 1.0) // else the viewer went back in it meanwhile
+            MoveOn();
+    }
+
+    void IQueueReturnPlayer.Refresh()
+    {
+        RebuildUpNext();
+        ApplyPage();
+    }
+
+    void IQueueReturnPlayer.Say(string message) => ShowToast(message, TimeSpan.FromSeconds(7)); // more to read than usual
 
     /// <summary>The entry that came back plays now, so from here on it counts as watched.</summary>
     private void NoticePlay()
@@ -70,7 +216,7 @@ public sealed partial class PlayerView
 
     private void OnHistoryRemoved(IReadOnlyCollection<string> paths)
     {
-        _queueResume.HistoryRemoved(paths, _playlist);
+        _queueReturn.HistoryRemoved(paths, _lanes.Parked);
         _lanes.HistoryRemoved(paths);
     }
 
@@ -81,12 +227,16 @@ public sealed partial class PlayerView
             // The place to start from holds until the file is there to be moved to it. libmpv can report a place a
             // little past the end.
             double? position = null;
-            if (_resume.Exact is > 0)
+            if (_history.KeptPlace is { } kept)
+                position = kept; // what comes back starts from the place in the queue, not the one in History
+            else if (_resume.Exact is > 0)
                 position = _resume.Exact;
             else if (Vm.HasMedia)
                 position = Vm.Duration > 0 ? Math.Min(Vm.Position, Vm.Duration) : Vm.Position;
+            FrontQueue? waiting = _queueReturn.Close(_lanes.Parked, _lanes.Active, _autoAdvance,
+                _lanes.Parked is { Position: null } parked ? _history.Get(parked.Source)?.Position : null);
             _queueResume.Quit(
-                new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active),
+                waiting ?? new FrontQueue(_playlist, MediaActive ? _currentPath : null, position, _autoAdvance, _lanes.Active),
                 _history.Private, App.Settings.Current.ResumePlayback, QueueSaveLimit);
         }
         catch (Exception ex) { Log.Exception("player shutdown: save the queue", ex); }

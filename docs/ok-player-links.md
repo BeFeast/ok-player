@@ -134,7 +134,8 @@ how to test a link that a browser would rewrite first, as the browser notes expl
 
 - `open` of a local file builds the folder-sibling Up Next exactly like opening the file
   from a file manager. `add` and `next` insert relative to it.
-- `open` of the file that is already current, with `t=`, seeks instead of reloading.
+- `open` of the file that is already current, with `t=`, seeks instead of reloading. While that
+  file is still opening, it starts at `t=`.
 - `t` on `add` or `next` is ignored with a notice in v1: queue items carry no start offset.
 - Whether the window comes forward depends **only on the action**, never on whether the
   link was accepted. Otherwise a page could learn whether a path exists by watching its
