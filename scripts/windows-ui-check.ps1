@@ -5152,8 +5152,8 @@ function Read-Panel([string]$Command = 'get') {
 function Get-PanelText($Read) { $Read.Error ? "($($Read.Error))" : "'$($Read.Title)', '$($Read.Subtitle)', '$($Read.Artist)', '$($Read.AlbumArtist)', '$($Read.Album)', a picture of $($Read.Picture) bytes, $($Read.Status)" }
 function Assert-Named([string]$Title, [string]$When) {
   $script:Read = $null
-  try { Wait-For "the panel to say '$Title'" { $script:Read = Read-Panel; -not $Read.Error -and $Read.Title -like "$Title*" } 15 | Out-Null }
-  finally { Write-Line "  ${When}: $(Get-PanelText $Read)" }
+  try { Wait-For "the panel to say '$Title'" { $script:Read = Read-Panel; -not $script:Read.Error -and $script:Read.Title -like "$Title*" } 15 | Out-Null }
+  finally { Write-Line "  ${When}: $(Get-PanelText $script:Read)" }
 }
 function Assert-Unnamed([string]$When, [double]$Seconds = 0) { # at once, and at every look for so long
   $until = [DateTime]::UtcNow.AddSeconds($Seconds); $looks = 0; $fresh = $false
@@ -5824,9 +5824,9 @@ Scenario 'jellyfin-refused-playlist' {
     Step 'the next song comes after the refusal of a library' {
       Assert $Chosen 'The step before has not come so far.'
       Open-Refused $JellyfinBrowser
-      $read = Read-Panel
-      Write-Line "  the panel: $(Get-PanelText $read)"
-      Assert ($read.Title -like 'Song 1*' -and $read.Status -eq 'Playing') 'The song does not play.'
+      $then = Read-Panel
+      Write-Line "  the panel: $(Get-PanelText $then)"
+      Assert ($then.Title -like 'Song 1*' -and $then.Status -eq 'Playing') 'The song does not play.'
       try { & $next } finally { Save-Picture 'the saved playlist after the refusal' $MainWindow }
     }
     Write-Calls $server
