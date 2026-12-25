@@ -1418,7 +1418,7 @@ public sealed class JellyfinQueueReturnTests : IDisposable
     [InlineData(2, false)]
     public void What_the_viewer_chooses_once_more_has_a_queue_like_any_other_when_it_is_alone(int entries, bool released)
     {
-        string[] films = [.. new[] { "/films/private.mkv", "/films/next.mkv" }.Take(entries)];
+        string[] films = [.. new[] { "/films/private.mkv", "/films/next.mkv" }.Take(entries).Select(Path.GetFullPath)]; // as a playlist has them
         Private(true);
         _player.Opens(films[0], new Playlist(films, films[0], sort: false));
         Resume.QueueOpened(privateSession: true);
