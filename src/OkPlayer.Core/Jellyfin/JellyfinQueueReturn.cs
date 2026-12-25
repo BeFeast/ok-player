@@ -108,6 +108,9 @@ public sealed class JellyfinQueueReturn(
     private int _refusedAt;  // the choice of then: once something else has opened, they are asked for again
     private bool _goesOn;    // the question is over, and the queue looks for the next entry
     private readonly Dictionary<string, double> _places = []; // of the titles that have been in front, but not at their end
+    private bool _signInWaits; // it is saved, and the server did not answer
+    private readonly HashSet<string> _cleared = []; // rows that were loaded or parked when the history was cleared
+    private ParkedLane? _startsOver; // it waited when the history was cleared
     private JellyfinService? _account;
     private Wish? _wish;
     private string _reason = SignIn;
@@ -143,7 +146,7 @@ public sealed class JellyfinQueueReturn(
     {
         if (!Waits(row))
             return NotOffered(row);
-        return isPrivate() || !canPlay() || _account?.User is null || Refused(row) || OfAnother(player.Queue, row);
+        return isPrivate() || !canPlay() || (_account?.User is null && !_signInWaits) || Refused(row) || OfAnother(player.Queue, row);
     }
 
     private bool Refused(string row) => _refusedAt == player.Choice && _refused.Contains(row);
@@ -263,6 +266,37 @@ public sealed class JellyfinQueueReturn(
     /// <summary>The core sees a title that is set aside in front again by the row it came back as.</summary>
     private void EndAside(string row, double position) => resume.Restoring(_opened.GetValueOrDefault(row, row), position);
 
+    /// <summary>The viewer cleared History, and with it the places in films. Up Next forgets them, and a title that waits
+    /// starts at its beginning. What is loaded stays where it is on screen.</summary>
+    /// <returns>The films that are loaded or parked: the player goes on with them where they are.</returns>
+    public string[] HistoryCleared(ParkedLane? parked)
+    {
+        var front = Front;
+        string? loaded = front is null && player.Active ? player.Shown : null;
+        double? at = loaded is null ? null : PlaceOf(loaded);
+        _places.Clear();
+        if (front is not null)
+        {
+            _places[front.Row] = 0;
+            resume.Restoring(front.Row, 0);
+        }
+        else if (at is { } place)
+        {
+            _places[loaded!] = place;
+        }
+        bool waits = Unplayed(parked);
+        if (waits)
+            _startsOver = parked;
+        string[] films = [.. new[] { loaded, waits ? null : parked?.Source }.OfType<string>().Where(JellyfinPlayback.IsStream)];
+        // The place they have on screen serves to bring them back, and not when they are opened anew.
+        _cleared.UnionWith(films.Where(_opened.ContainsKey).Select(film => _opened[film]));
+        player.Refresh();
+        return films;
+    }
+
+    /// <summary>Where a parked entry goes on.</summary>
+    public double? PlaceOf(ParkedLane parked) => ReferenceEquals(_startsOver, parked) ? 0 : parked.Position;
+
     /// <summary>The viewer removed files from History. A queue that holds one of them is not kept, also when it is
     /// parked.</summary>
     public void HistoryRemoved(IReadOnlyCollection<string> paths, ParkedLane? parked)
@@ -313,8 +347,10 @@ public sealed class JellyfinQueueReturn(
     /// after it.</summary>
     public void PrivateChanged(bool privateSession)
     {
-        if (privateSession && Front is not null)
-            WaitAgain(all: true); // the new policy ends every location, and nothing plays from one
+        // The new policy ends every location. A title that plays from one closes now, at the place it has now: the server
+        // may take its time, and what is watched meanwhile is private.
+        if (privateSession && (Front is not null || (player.Shown is { } open && _opened.ContainsKey(open))))
+            WaitAgain(all: true);
         resume.PrivateChanged(privateSession, Front is not null ? player.Queue : null);
         if (!AnyWaits())
             return; // when a title that is open loses its location, the account says so
@@ -378,6 +414,7 @@ public sealed class JellyfinQueueReturn(
         if (account.User is null)
             _profiles.Clear();
         _refused.Clear();
+        _signInWaits = false;
         WaitAgain();
         if (!AnyWaits())
             return;
@@ -473,10 +510,16 @@ public sealed class JellyfinQueueReturn(
         }
         catch (JellyfinException e) when (turn == _turn)
         {
-            bool goesOn = WantedWish() is { Automatic: true } wish && Refused(wish.Row);
+            _signInWaits = _account?.User is null && e.Kind == JellyfinFailureKind.Failed;
+            bool goesOn = WantedWish() is { Automatic: true } wish && (_signInWaits || Refused(wish.Row));
             Say(e.Kind == JellyfinFailureKind.Expired ? SignIn : $"{e.Message} Your place is kept. Retry later.");
             if (goesOn)
+            {
+                // The server is away for the others too. The next end of a file asks it again.
+                (bool waits, _signInWaits) = (_signInWaits, false);
                 GoOn();
+                _signInWaits = waits;
+            }
         }
         catch (JellyfinException)
         {
@@ -622,6 +665,8 @@ public sealed class JellyfinQueueReturn(
 
     private void Load(string stream, double start, bool paused, bool keepPage)
     {
+        if (!paused && _cleared.Remove(_opened.GetValueOrDefault(stream, stream)))
+            start = 0;
         var playback = (titles.Find(stream) ?? new JellyfinPlayback(stream, WaitingName, 0) { FromPlaylist = true })
             with { Start = start };
         bool loads = player.Load(playback, paused, keepPage);

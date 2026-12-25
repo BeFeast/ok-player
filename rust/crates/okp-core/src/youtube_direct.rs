@@ -377,7 +377,7 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
                 direct_url(image.get("url")?.as_str()?, "ytimg.com").map(str::to_owned)
             })
         });
-    Some(ResolvedUrlStream {
+    let resolved = ResolvedUrlStream {
         original_url: original.to_owned(),
         media_url: video.to_owned(),
         audio_url: Some(audio.to_owned()),
@@ -425,7 +425,10 @@ fn parse_player_reply(reply: &Value, id: &str, original: &str) -> Option<Resolve
             .get("height")
             .and_then(Value::as_u64)
             .filter(|height| *height > 0),
-    })
+    };
+    // This reply never names the chapters.
+    crate::page_facts::remember_stream(&resolved, false);
+    Some(resolved)
 }
 
 pub(crate) fn parse_content_length(format: &Value) -> Option<u64> {

@@ -719,7 +719,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
 }
 
 /// This item of Up Next begins, chosen or in its turn, at its place in the history.
-fn item_begins(state: &Rc<RefCell<PlayerState>>) {
+pub(crate) fn item_begins(state: &Rc<RefCell<PlayerState>>) {
     let (library, url) = {
         let state = state.borrow();
         (state.library.upgrade(), state.current_url.clone())
@@ -2233,7 +2233,8 @@ pub(crate) fn record_observed_progress(state: &Rc<RefCell<PlayerState>>) {
             duration,
             false,
         );
-        (!private_session)
+        // A history cleared while this plays stays cleared, on the YouTube page too.
+        (!private_session && !state.history.is_source_suppressed(&source))
             .then(|| state.youtube.upgrade().map(|view| (view, duration)))
             .flatten()
     } else {
@@ -2478,7 +2479,7 @@ pub(crate) fn finish_current_progress(
                 true,
             );
         }
-        let youtube = (!private_session)
+        let youtube = (!private_session && !state.history.is_source_suppressed(&source))
             .then(|| state.youtube.upgrade())
             .flatten();
         (youtube, duration.unwrap_or_default())
@@ -3056,6 +3057,12 @@ mod queue_tests {
                 Some((source.clone(), choices.clone()))
             );
         }
+
+        // Without the Resume playback setting only the position stays behind.
+        state.borrow_mut().settings.set_resume_enabled(false);
+        remember_loaded_media_source(&state, path.clone());
+        assert_eq!(state.borrow().pending_resume, None);
+        state.borrow_mut().settings.set_resume_enabled(true);
 
         crate::playback::set_private_session(&mut state.borrow_mut(), true);
         remember_loaded_media_source(&state, path.clone());

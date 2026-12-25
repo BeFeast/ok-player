@@ -24,6 +24,9 @@ public sealed partial class PlayerView
             YouTubeSignIn.PrivateBegan();
     }
 
+    /// <summary>The viewer signed out or in. An open YouTube window sees to itself.</summary>
+    private void OnYouTubeAccountReplaced() => DispatcherQueue.TryEnqueue(_youTubeWatch.AccountReplaced);
+
     private async Task OfferYouTubeSignInAsync(YouTubeResolveException refusal, YouTubeLink link)
     {
         _opens.CancelLookup(); // this lookup has answered; do not wait for the dialog to say so

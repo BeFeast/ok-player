@@ -162,6 +162,7 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
         state.lane_opening = true;
     }
     let loaded = load_playlist_item(state, current.clone(), false);
+    let shared = state;
     let mut state = state.borrow_mut();
     state.next_launch_directives = None;
     state.lane_start = None;
@@ -173,6 +174,10 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
     }
     // Also after a refusal: its place is not lost, and Retry opens it there.
     state.queue_resume.restoring(current.clone(), position);
+    drop(state);
+    if loaded && position <= 0.0 {
+        crate::playlist_ops::item_begins(shared); // nothing private or cleared is left in it
+    }
     loaded
 }
 
@@ -290,16 +295,39 @@ pub(crate) fn has_opened(state: &PlayerState) -> bool {
 /// The private session was switched. A queue that only waits was not played in it: it may come
 /// back in the next start, unless something was opened or queued meanwhile.
 pub(crate) fn private_session_switched(state: &mut PlayerState, private: bool) {
-    // The server may have answered that it does not offer the title now.
-    let waits = title_waits(state) && !state.playlist.is_opening();
-    let place = current_history_source(state).and_then(|row| state.queue_resume.place_of(&row));
-    let rows = (state.playlist.list().items().to_vec(), place);
+    let waiting = waiting_queue(state);
     if private {
-        let public = waits && !state.playlist.is_kept_from_next_start();
-        state.waiting_before_private = public.then_some(rows);
-    } else if state.waiting_before_private.take() == Some(rows) && waits {
-        state.playlist.new_queue_opened(false);
+        state.waiting_before_private = waiting.filter(|_| {
+            let queue = waiting_playlist(state);
+            queue.is_some_and(|queue| !queue.is_kept_from_next_start())
+        });
+    } else if let Some(before) = state.waiting_before_private.take()
+        && waiting == Some(before)
+        && let Some(queue) = waiting_playlist(state)
+    {
+        queue.new_queue_opened(false);
     }
+}
+
+/// The queue whose title has not opened: the one in front, or the one a song has parked.
+fn waiting_playlist(state: &mut PlayerState) -> Option<&mut SessionPlaylist> {
+    // The server may have answered that it does not offer the title now.
+    if title_waits(state) && !state.playlist.is_opening() {
+        Some(&mut state.playlist)
+    } else if parked_title_waits(state) {
+        state.lanes.parked_mut().map(|parked| &mut parked.queue)
+    } else {
+        None
+    }
+}
+
+fn waiting_queue(state: &mut PlayerState) -> Option<Waiting> {
+    let row = current_history_source(state);
+    let place = row.and_then(|row| state.queue_resume.place_of(&row));
+    let parked = state.lanes.parked().map(|parked| parked.position);
+    let front = title_waits(state);
+    let rows = waiting_playlist(state)?.list().items().to_vec();
+    Some((rows, if front { place } else { parked }))
 }
 
 /// Say on the card why the title in front waits. Nothing changes when none does.
@@ -478,6 +506,33 @@ pub(crate) fn forget_source(state: &mut PlayerState, source: &PlaylistItem) {
     });
 }
 
+/// The history was cleared. A title that only waits starts at its beginning: its place was part
+/// of the history. One that is loaded stays where it is on screen.
+pub(crate) fn forget_places(state: &mut PlayerState) {
+    if title_waits(state)
+        && let Some(row) = current_history_source(state)
+    {
+        state.queue_resume.restoring(row, 0.0);
+    }
+    if parked_title_waits(state)
+        && let Some(parked) = state.lanes.parked_mut()
+    {
+        parked.position = 0.0;
+    }
+}
+
+/// The addresses that are loaded, or set aside after they were. The player goes on with them
+/// where they are.
+pub(crate) fn open_films(state: &PlayerState) -> Vec<String> {
+    let front = state.current_url.clone().filter(|_| !title_waits(state));
+    let parked = state.lanes.parked().filter(|_| !parked_title_waits(state));
+    let parked = parked.and_then(|parked| match parked.queue.list().current()? {
+        PlaylistItem::Url(url) => Some(url.clone()),
+        PlaylistItem::Local(_) => None,
+    });
+    front.into_iter().chain(parked).collect()
+}
+
 /// Something was removed from History: keep the queues of both lanes that match away from the
 /// next start. What a queue that is still coming back holds is not known yet, so it is dropped.
 pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPlaylist) -> bool) {
@@ -485,6 +540,9 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
     if forgets(&state.playlist) {
         state.playlist.keep_from_next_start();
         state.queue_resume.discard_kept();
+        if title_waits(state) {
+            state.waiting_before_private = None;
+        }
     }
     let waits = parked_title_waits(state);
     if let Some(parked) = state.lanes.parked_mut()
@@ -492,6 +550,7 @@ pub(crate) fn forget_queues(state: &mut PlayerState, forgets: impl Fn(&SessionPl
     {
         parked.queue.keep_from_next_start();
         if waits {
+            state.waiting_before_private = None;
             state.queue_resume.discard_kept();
         }
     }

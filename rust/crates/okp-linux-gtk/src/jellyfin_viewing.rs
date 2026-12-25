@@ -12,7 +12,7 @@ use okp_core::jellyfin::Jellyfin;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -27,8 +27,6 @@ pub(crate) type Notice = Rc<dyn Fn(&str)>;
 const CHECKPOINT: Duration = Duration::from_secs(1);
 /// A film that stops this close to its end was watched to the end.
 const END_TOLERANCE: f64 = 1.0;
-/// The files the core keeps, as `okp_core::jellyfin` names them.
-const VIEWING_FILE_PREFIX: &str = "jellyfin-viewing-v1-";
 
 fn unavailable() -> Value {
     json!({"error":"Jellyfin is unavailable."})
@@ -157,28 +155,6 @@ pub(crate) fn retention_days(days: i64) -> u16 {
     u16::try_from(days.clamp(0, i64::from(u16::MAX))).unwrap_or(0)
 }
 
-/// Delete every account's places in `directory`. Without a signed-in account the core opens
-/// no file, so clearing the history does it here.
-pub(crate) fn delete_viewing_files(directory: &Path) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return; // nothing was ever kept
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(VIEWING_FILE_PREFIX)
-            && name.ends_with(".json")
-            && entry.file_type().is_ok_and(|kind| kind.is_file())
-            && let Err(error) = std::fs::remove_file(entry.path())
-        {
-            eprintln!(
-                "jellyfin: a viewing file was not deleted ({})",
-                error.kind()
-            );
-        }
-    }
-}
-
 /// Where a film starts. The core's `resumeAt` is the place it verified for this edition,
 /// kept here or on the server; the listed position counts only when the core gave none and
 /// says the item may resume. A private session starts at the beginning, unless the viewer
@@ -254,6 +230,7 @@ pub(crate) struct Viewing {
     tracking: RefCell<Option<Tracking>>,
     /// Bumps when what was observed but not yet sent must be dropped.
     epoch: Cell<u64>,
+    clearings: Cell<u64>,
     private: Cell<bool>,
     /// The core does not follow this one. Asking again would only fail again.
     refused: RefCell<Option<String>>,
@@ -268,6 +245,7 @@ impl Viewing {
             queue,
             tracking: RefCell::default(),
             epoch: Cell::new(0),
+            clearings: Cell::new(0),
             private: Cell::new(false),
             refused: RefCell::default(),
             notice: RefCell::default(),
@@ -286,12 +264,29 @@ impl Viewing {
         *self.on_stopped.borrow_mut() = Some(handler);
     }
 
+    /// Changes when the viewer clears the places. What was asked for before starts over.
+    pub(crate) fn clearings(&self) -> u64 {
+        self.clearings.get()
+    }
+
+    pub(crate) fn places_cleared(&self) {
+        self.clearings.set(self.clearings.get() + 1);
+        self.forget();
+    }
+
     pub(crate) fn follows(&self, stream: &str) -> bool {
         self.followed().as_deref() == Some(stream)
     }
 
     pub(crate) fn has_refused(&self, stream: &str) -> bool {
         self.refused.borrow().as_deref() == Some(stream)
+    }
+
+    /// `stream` begins anew: what the core said of it before is over.
+    pub(crate) fn ask_again(&self, stream: &str) {
+        self.refused
+            .borrow_mut()
+            .take_if(|refused| refused == stream);
     }
 
     /// The stream this follows, if any.
@@ -382,7 +377,9 @@ impl Viewing {
         self.send(tracking.client, &request, move |reply| {
             let Some(me) = me.upgrade() else { return };
             if let Some(error) = reply["error"].as_str() {
-                me.say(error);
+                if reply["unknown"] != true {
+                    me.say(error);
+                }
                 return;
             }
             let handler = me.on_stopped.borrow().clone();
@@ -461,8 +458,10 @@ impl Viewing {
                 *tracking = None;
             }
         }
+        // `unknown`: its place is not to be kept, which is no failure.
         if let Some(error) = error
             && !said
+            && reply["unknown"] != true
         {
             self.say(error); // once, not at every attempt
         }

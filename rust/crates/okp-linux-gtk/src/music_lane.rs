@@ -415,6 +415,9 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64) -> bool {
         state.playlist.jump(index)
     };
     let loaded = open.is_some_and(|open| crate::playlist_ops::play_planned(state, open));
+    if loaded && start <= 0.0 {
+        crate::playlist_ops::item_begins(state); // nothing private or cleared is left in it
+    }
     let mut state = state.borrow_mut();
     state.lane_opening = false;
     state.lane_start = None;
@@ -561,6 +564,23 @@ mod tests {
         assert_eq!(&songs[..2], &items);
         assert_eq!(songs[2], extra);
         assert_eq!(state.borrow().lanes.active(), MediaLane::Video);
+    }
+
+    #[test]
+    fn an_album_that_waited_through_a_private_session_does_not_come_back() {
+        let (dir, mut state, _items) = state_with_album(&["A.wav", "B.wav"]);
+        let film = PlaylistItem::Local(dir.path().join("Film.mp4"));
+        note_external_open(&mut state, &film);
+        let comes_back = |state: &PlayerState| {
+            let parked = state.lanes.parked().expect("the album is parked");
+            parked.queue.for_next_start().is_some()
+        };
+        assert!(comes_back(&state));
+
+        crate::playback::set_private_session(&mut state, true);
+        assert!(!comes_back(&state));
+        crate::playback::set_private_session(&mut state, false);
+        assert!(!comes_back(&state));
     }
 
     #[test]

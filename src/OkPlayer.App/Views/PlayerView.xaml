@@ -1420,9 +1420,10 @@
             </StackPanel>
         </Grid>
 
-        <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. -->
+        <!-- Save Video: the progress and the outcome. It stays while the viewer watches on. Of one width, or it would
+             follow every percent. -->
         <views:SaveVideoCard x:Name="SaveVideoHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top"
-                             MaxWidth="340" Margin="14,56,14,0" />
+                             Width="340" Margin="14,56,14,0" />
 
         <!-- A YouTube playlist is being read, below the toast. What plays goes on. -->
         <Border x:Name="PlaylistBar" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Top"

@@ -36,6 +36,18 @@ pub unsafe extern "C" fn okp_jellyfin_cancel_reports(client: *const OkpJellyfin)
     }
 }
 
+/// Tell what happens to a film whose place may have to stay out of the history: it begins, it is
+/// open in a private session, that session is over, or the viewer cleared the history. See
+/// `okp_core::jellyfin::film_event`. Needs no client and waits for no server.
+///
+/// # Safety
+/// `event_json` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_film_event(event_json: *const c_char) -> bool {
+    !event_json.is_null()
+        && okp_core::jellyfin::film_event(unsafe { CStr::from_ptr(event_json) }.to_bytes())
+}
+
 /// Blocking request. Release a non-null JSON response with `okp_string_free`.
 /// No request or response should be logged.
 ///

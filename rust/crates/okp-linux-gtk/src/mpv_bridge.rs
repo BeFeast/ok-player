@@ -1337,6 +1337,7 @@ fn connect_gtk_mpv(
         let shutdown_paint = Rc::clone(&after_paint);
         application.connect_shutdown(move |_| {
             finish_gtk_timing(&shutdown_state, &shutdown_timing, &shutdown_paint);
+            save_settings_now(&mut shutdown_state.borrow_mut());
             shutdown_state.borrow_mut().resolved_playback.clear();
             shutdown_state.borrow_mut().url_resolver.cancel();
             // The history writer thread has written everything before the process ends.
@@ -2052,6 +2053,9 @@ pub(crate) fn connect_state_poll(
             status_toast.show(&message);
         }
         poll_replay_cache(&state, &status_toast);
+        if !save_due_settings(&mut state.borrow_mut(), Instant::now()) {
+            status_toast.show("Could not save settings");
+        }
         if let Some(message) = take_startup_notice(&state) {
             status_toast.show(&message);
         }

@@ -131,6 +131,16 @@ public class HomeNavigationTests
     public void TheBarsThatLeadBack_HaveRoomBelowThePage(double height) =>
         Assert.InRange(HomeNavigation.InsetFor(height), height + 8, height + 24); // they float a little above the footer
 
+    [Theory]
+    [InlineData(48)]
+    [InlineData(250)]
+    [InlineData(320)]
+    public void ThePanelWithUpNext_EndsAboveTheBars(double height) =>
+        Assert.InRange(HomeNavigation.PanelInsetFor(height), 50 + height, 50 + height + 16); // they begin 50 above the edge
+
+    [Fact]
+    public void WithoutABar_ThePanelEndsAboveTheControlBar() => Assert.Equal(80, HomeNavigation.PanelInsetFor(0));
+
     [Fact]
     public void WithoutABar_ThePageGoesDownToTheFooter() => Assert.Equal(0, HomeNavigation.InsetFor(0));
 

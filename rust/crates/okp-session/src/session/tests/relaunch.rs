@@ -156,6 +156,10 @@ fn relaunch_private_never_consumes_or_overwrites_a_public_save() {
         session.dispatch(&Command::RestoreQueue {}),
         DispatchResult::NoOp {}
     );
+    assert_eq!(
+        session.dispatch(&Command::DiscardQueueResume {}),
+        DispatchResult::Applied {}
+    );
     let guest = dir.path().join("guest.wav");
     fs::write(&guest, b"media").unwrap();
     session.dispatch(&Command::Playlist {

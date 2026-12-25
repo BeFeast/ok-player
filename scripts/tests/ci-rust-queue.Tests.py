@@ -49,6 +49,10 @@ if plan.get("hang"):
     (fake / (task + ".hanging")).write_text("")
     time.sleep(60)
 print(plan.get("log", ""), flush=True)
+time.sleep(plan.get("pause", 0))
+for pause, words in plan.get("later", []):
+    print(words, flush=True)
+    time.sleep(pause)
 if plan.get("stuck"):
     time.sleep(60)
 if plan.get("receipt") is not None:
@@ -147,20 +151,25 @@ class Queue(Bench):
     PLACED = "build-slot: PLACED host=gamma slot=6 waited=1s\n"
     QUEUED = "build-slot: QUEUED queue=4 waited=0s\n"
 
-    def without_machine(self, seconds=0.5, last_chance=60, **plans):
-        """The exit code and the words of a run whose waits are cut to seconds."""
+    def placed(self, plan):
+        return {**plan, "log": self.PLACED + plan["log"]}
+
+    def without_machine(self, seconds=3, last_chance=60, deadline=20, **plans):
+        """The exit code and the words of a run whose waits are cut to seconds. They leave a
+        client of a busy computer the time to say that it has a machine."""
         self.program("build-slot", CLIENT)
-        (self.root / "plan.json").write_text(json.dumps({"clippy": GOOD_CLIPPY, "tests": GOOD_TESTS, **plans}))
+        good = {"clippy": self.placed(GOOD_CLIPPY), "tests": self.placed(GOOD_TESTS)}
+        (self.root / "plan.json").write_text(json.dumps({**good, **plans}))
         starter = self.root / "start.py"
         starter.write_text(
             "import importlib.util, sys\n"
             f"spec = importlib.util.spec_from_file_location('q', {str(SCRIPTS / 'ci-rust-queue.py')!r})\n"
             "queue = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(queue)\n"
             f"queue.NO_MACHINE_SECONDS = {seconds}\nqueue.LAST_CHANCE_SECONDS = {last_chance}\n"
-            "queue.DEADLINE_SECONDS = 4\nsys.exit(queue.main())\n")
+            f"queue.DEADLINE_SECONDS = {deadline}\nsys.exit(queue.main())\n")
         result = subprocess.run(
             [sys.executable, "-B", starter], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=30, env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE": str(self.root)})
+            timeout=60, env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE": str(self.root)})
         return result.returncode, result.stdout
 
     def withdrawn(self):
@@ -171,10 +180,18 @@ class Queue(Bench):
         self.assertEqual((code, self.withdrawn()), (rust_queue.NO_MACHINE, ["tests"]), output)
 
     def test_a_refused_task_leaves_the_work_to_the_container_and_the_other_one_is_withdrawn(self):
-        code, output = self.without_machine(
-            seconds=60, tests={"exit": 75, "log": "build-slot: STOP: no machine can run this"},
-            clippy={"stuck": True, "log": self.PLACED})
-        self.assertEqual((code, self.withdrawn()), (rust_queue.NO_MACHINE, ["clippy"]), output)
+        # No free machine, a wrong call, a wrong host, a broken client, a lost connection.
+        for refusal in (75, 64, 76, 1, 255):
+            with self.subTest(exit=refusal):
+                (self.root / "clippy.withdrawn").unlink(missing_ok=True)
+                code, output = self.without_machine(
+                    seconds=60, tests={"exit": refusal, "log": "build-slot: STOP: not here", "pause": 1},
+                    clippy={"stuck": True, "log": self.PLACED})
+                self.assertEqual((code, self.withdrawn()), (rust_queue.NO_MACHINE, ["clippy"]), output)
+
+    def test_a_task_that_ended_after_it_had_a_machine_is_not_sent_to_the_container(self):
+        code, output = self.without_machine(tests={"exit": 76, "log": self.PLACED})
+        self.assertEqual(code, 75, output)
 
     def test_a_task_that_lost_its_place_and_waits_again_is_without_a_machine(self):
         again = self.PLACED + "build-slot: REQUEUE: the machine is needed; back to the queue\n"
@@ -182,20 +199,27 @@ class Queue(Bench):
         self.assertEqual(code, rust_queue.NO_MACHINE, output)
 
     def test_a_task_that_works_longer_than_the_wait_is_left_alone(self):
-        slow = {**GOOD_TESTS, "pause": 2}
+        slow = {**self.placed(GOOD_TESTS), "pause": 5}
         code, output = self.without_machine(tests=slow)
+        self.assertEqual((code, self.withdrawn()), (0, []), output)
+
+    def test_a_task_that_lost_its_place_has_the_whole_wait_again(self):
+        requeued = "build-slot: REQUEUE: the machine is needed; back to the queue"
+        moved = {**GOOD_TESTS, "log": self.PLACED, "pause": 5,
+                 "later": [[1, requeued], [0, self.PLACED + GOOD_TESTS["log"]]]}
+        code, output = self.without_machine(tests=moved)
         self.assertEqual((code, self.withdrawn()), (0, []), output)
 
     def test_a_missing_machine_does_not_hide_a_failure(self):
         bad = self.PLACED + "test a::bad ... FAILED\n"
         for tests in ({"stuck": True, "log": bad}, played("tests", 101, bad)):
             code, output = self.without_machine(
-                seconds=1.5, tests=tests, clippy={"stuck": True, "log": self.QUEUED})
+                tests=tests, clippy={"stuck": True, "log": self.QUEUED})
             self.assertEqual(code, 1, output)
             self.assertIn("a::bad", output.rsplit("::endgroup::", 1)[1])
 
     def test_too_late_for_the_container_is_red_infrastructure(self):
-        code, output = self.without_machine(last_chance=0, tests={"stuck": True, "log": self.QUEUED})
+        code, output = self.without_machine(seconds=1, last_chance=0, deadline=3, tests={"stuck": True, "log": self.QUEUED})
         self.assertEqual(code, 75, output)
 
     def test_the_container_has_its_time_inside_the_shortest_runner(self):

@@ -59,6 +59,18 @@ internal sealed class FakeJellyfin
     public List<int> Cancelled { get; } = [];
     public OkpCoreException? CoreFailure { get; set; }
 
+    /// <summary>What the service told of films, as the core reads it.</summary>
+    public List<string> FilmEvents { get; } = [];
+
+    /// <summary>What the core answers to them.</summary>
+    public Func<JsonElement, bool> OnFilmEvent { get; set; } = _ => true;
+
+    public bool FilmEvent(string text)
+    {
+        FilmEvents.Add(text);
+        return OnFilmEvent(JsonDocument.Parse(text).RootElement);
+    }
+
     public Func<JsonElement, string> this[string action]
     {
         set => _answers[action] = value;
@@ -177,7 +189,7 @@ internal sealed class JellyfinFixture : IDisposable
         {
             lock (Log)
                 Log.Add(line);
-        }, history);
+        }, history, Core.FilmEvent);
 
     public FakeJellyfin Core { get; } = new();
     public MemoryStore Store { get; } = new();

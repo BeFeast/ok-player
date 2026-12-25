@@ -155,6 +155,13 @@ public sealed class Playlist
             selected.RemoveAll(new HashSet<string>(_items, _paths).Contains);
             if (selected.Count == 0)
                 return null;
+            if (_shuffle && hadCurrent)
+            {
+                // Behind the rest, so that what has played does not come again, and shuffled among themselves.
+                int[] added = [.. System.Linq.Enumerable.Range(_items.Count, selected.Count)];
+                _rng.Shuffle(added);
+                order = [.. _order, .. added];
+            }
             _items.AddRange(selected);
             Origin = Origin.With(selected, current);
         }
@@ -197,6 +204,34 @@ public sealed class Playlist
                 order.Add(places[i] + added);
         }
         return order;
+    }
+
+    /// <summary>Move an entry that has played to the end, so that it plays once more.</summary>
+    /// <returns>False, and nothing changed, when it is not here, plays now or is still to come.</returns>
+    public bool PlayAgainAtEnd(string path)
+    {
+        int now = _order.IndexOf(CurrentIndex), from = -1;
+        for (int place = 0; now >= 0 && place < _order.Count; place++)
+        {
+            if (!SamePath(_items[_order[place]], path))
+                continue;
+            if (place >= now)
+                return false;
+            from = _order[place];
+        }
+        if (from < 0)
+            return false;
+        _items.Add(_items[from]);
+        _items.RemoveAt(from);
+        _order.Remove(from);
+        for (int place = 0; place < _order.Count; place++)
+            if (_order[place] > from)
+                _order[place]--;
+        _order.Add(_items.Count - 1);
+        if (CurrentIndex > from)
+            CurrentIndex--;
+        _steppedTo = -1;
+        return true;
     }
 
     public bool Contains(string path) => IndexOf(path) >= 0;

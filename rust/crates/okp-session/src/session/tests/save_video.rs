@@ -7,9 +7,7 @@ use crate::protocol::{
     SaveVideoEvent, SaveVideoView, UrlResolverMode,
 };
 #[cfg(unix)]
-use crate::protocol::{
-    HistoryAction, HistoryQuery, HistoryQueryResult, ReplayCacheAction, SaveVideoPhase,
-};
+use crate::protocol::{HistoryAction, ReplayCacheAction, SaveVideoPhase};
 use okp_core::media_download::{DownloadJobId, DownloadedMedia};
 use okp_core::replay_cache::ReplayCache;
 #[cfg(unix)]
@@ -220,6 +218,45 @@ fn prepare_refuses_idle_local_missing_tooling_and_concurrent_jobs() {
             result: SaveVideoActionResult::Unavailable { message }
         } if message.contains("yt-dlp") && !message.contains("playlist")
     ));
+
+    // While one save waits for its destination, another one is refused and the first stays.
+    let fake_yt_dlp = write_fake_yt_dlp(root, &root.join("source.mkv"), &root.join("gate"));
+    let _ = session.dispatch(&Command::ConfigureUrlResolver {
+        mode: UrlResolverMode::Executable,
+        executable: Some(fake_yt_dlp.to_string_lossy().into_owned()),
+        timeout_ms: Some(UNHURRIED_RESOLVE_MS),
+    });
+    let prepare = |id: &str| {
+        session.dispatch(&Command::SaveVideo {
+            action: SaveVideoAction::Prepare {
+                source_url: Some(format!("https://www.youtube.com/watch?v={id}")),
+                title: Some(id.to_owned()),
+            },
+        })
+    };
+    let DispatchResult::SaveVideo {
+        result: SaveVideoActionResult::Prepared { job_id, .. },
+    } = prepare("oksave1")
+    else {
+        panic!("the first save was refused");
+    };
+    assert!(matches!(
+        prepare("oksave2"),
+        DispatchResult::SaveVideo {
+            result: SaveVideoActionResult::Unavailable { message }
+        } if message.contains("already open")
+    ));
+    assert_eq!(
+        session.dispatch(&Command::SaveVideo {
+            action: SaveVideoAction::DismissPicker {
+                job_id,
+                error: None,
+            },
+        }),
+        DispatchResult::SaveVideo {
+            result: SaveVideoActionResult::Done {}
+        }
+    );
 }
 
 #[test]
@@ -596,17 +633,14 @@ fn private_session_saves_file_without_writing_url_mapping_or_touching_cache() {
     assert!(!root.join("cache/replay-cache").exists());
     assert_eq!(save_view(&session).current_saved_path, None);
 
-    // Also verify watch history has no entry for the private URL.
-    if let QueryResult::History {
-        result: HistoryQueryResult::Page { sections, .. },
-    } = session.query(&Query::History {
-        query: HistoryQuery::Page {
-            search: String::new(),
-            utc_offset_seconds: 0,
-        },
-    }) {
-        assert!(sections.is_empty());
-    }
+    // A private session hides the history, so look at the file it would be in.
+    drop(session);
+    assert!(
+        !root
+            .join("data")
+            .join(crate::history::HISTORY_FILE_NAME)
+            .exists()
+    );
 }
 
 #[test]

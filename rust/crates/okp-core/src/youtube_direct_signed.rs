@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::page_facts::{self, PageFacts};
 use crate::url_resolver::{ResolveControl, ResolvedChapter, ResolvedUrlStream};
 use crate::youtube_access::{self, WebCookie, youtube_video_id};
 use crate::youtube_direct::{
@@ -1413,11 +1414,42 @@ fn fetch_next_metadata(origin: &str, video_id: &str, timeout: Duration) -> Optio
     let value = serde_json::from_slice::<Value>(&bytes).ok()?;
     let (title, chapters) = extract_next_metadata(&value);
     let page_url = format!("{ORIGIN}/watch?v={video_id}");
+    let page = crate::youtube_watch_page::from_next_reply(&page_url, video_id, &value);
+    if title.is_some() || page.is_some() {
+        let facts = PageFacts::from_watch_page(
+            title.clone(),
+            &watch_page_chapters(&chapters, page.as_ref()),
+            page.as_ref(),
+        );
+        page_facts::remember(&page_url, facts);
+    }
     Some(NextMetadata {
         title,
         chapters,
-        page: crate::youtube_watch_page::from_next_reply(&page_url, video_id, &value),
+        page,
     })
+}
+
+/// The chapters of a watch page: its own list, or else the one in the description, which YouTube
+/// makes chapters of when it begins at 0:00.
+fn watch_page_chapters(
+    listed: &[ResolvedChapter],
+    page: Option<&youtube_access::YoutubeVideo>,
+) -> Vec<ResolvedChapter> {
+    if !listed.is_empty() {
+        return listed.to_vec();
+    }
+    page.and_then(|page| page.description.as_deref())
+        .map(parse_description_chapters)
+        .filter(|chapters| chapters.first().is_some_and(|first| first.start == 0.0))
+        .unwrap_or_default()
+}
+
+/// Read the public page of the YouTube video `url` into [`crate::page_facts`], without cookies.
+/// Blocks for up to [`WATCH_PAGE_WAIT`].
+pub(crate) fn fetch_page_facts(url: &str) -> Option<()> {
+    let metadata = fetch_next_metadata(ORIGIN, &youtube_video_id(url)?, WATCH_PAGE_WAIT)?;
+    (metadata.title.is_some() || metadata.page.is_some()).then_some(())
 }
 
 /// The public description, channel, date and counts of a YouTube page, read
@@ -1529,7 +1561,7 @@ fn build_resolved_stream(
             Some(parsed.duration),
         )
         .map(std::sync::Arc::new);
-    ResolvedUrlStream {
+    let resolved = ResolvedUrlStream {
         original_url: original_url.to_owned(),
         media_url: video_url,
         audio_url: Some(audio_url),
@@ -1549,12 +1581,41 @@ fn build_resolved_stream(
         media_ext: parsed.video.ext,
         audio_ext: parsed.audio.ext,
         video_height: parsed.video.height,
-    }
+    };
+    // Often without the chapters, which the watch page then names.
+    crate::page_facts::remember_stream(&resolved, false);
+    resolved
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_page_without_a_list_names_its_chapters_in_the_description() {
+        let page = |text: &str| {
+            youtube_access::YoutubeVideo::from_page(
+                "https://youtu.be/aqz-KE-bpKQ",
+                None,
+                Some(text),
+            )
+        };
+        let starts = |listed: &[ResolvedChapter], text: &str| -> Vec<f64> {
+            watch_page_chapters(listed, page(text).as_ref())
+                .iter()
+                .map(|chapter| chapter.start)
+                .collect()
+        };
+        let listed = [ResolvedChapter {
+            start: 7.0,
+            title: None,
+        }];
+
+        assert_eq!(starts(&[], "0:00 Intro\n1:30 Song"), [0.0, 90.0]);
+        assert_eq!(starts(&listed, "0:00 Intro\n1:30 Song"), [7.0]);
+        assert_eq!(starts(&[], "1:30 the best part\n4:00 the end"), [0.0; 0]);
+        assert!(watch_page_chapters(&[], None).is_empty());
+    }
 
     #[test]
     fn parse_helpers_handle_escaped_iframe_api_and_sts_boundaries() {

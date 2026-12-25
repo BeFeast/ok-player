@@ -1,6 +1,15 @@
 import XCTest
 @testable import OKPlayerShell
 
+/// Answers a read of the saved sign-in only when the test says so.
+private final class WaitingSignIn: JellyfinSessionStore {
+    var answer: ((Result<JellyfinSavedSession?, Error>) -> Void)?
+
+    func read(_ completion: @escaping (Result<JellyfinSavedSession?, Error>) -> Void) { answer = completion }
+    func save(_: JellyfinSavedSession, completion: @escaping (Bool) -> Void) { completion(true) }
+    func forget(_ completion: @escaping (Bool) -> Void) { completion(true) }
+}
+
 final class JellyfinViewingTests: XCTestCase {
     private let profile = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         .appendingPathComponent(UUID().uuidString)
@@ -590,6 +599,7 @@ extension JellyfinViewingTests {
         let file = profile.appendingPathComponent("selected.mkv")
         var finish: ((JellyfinReply) -> Void)?
         var localSamples = 0
+        var begins: [String] = []
         let library = session { request, reply in
             switch request["action"] as? String {
             case "history": reply(JellyfinReply(items: [item]))
@@ -612,6 +622,10 @@ extension JellyfinViewingTests {
             default: break
             }
         }
+        library.filmEvent = { event in
+            if event["event"] as? String == "begins" { begins.append(event["stream"] as? String ?? "") }
+            return true
+        }
         library.selectViewing(item)
         library.loadDetails(item)
         var opened: MediaSource?
@@ -624,6 +638,7 @@ extension JellyfinViewingTests {
         library.observePlayback(SessionSnapshot(status: .playing, source: opened, timePos: 3130, duration: 7200),
                                 privateSession: false)
         XCTAssertEqual(localSamples, 1)
+        XCTAssertEqual(begins, ["okpverified://proof"])
         library.verifyLocal(file, for: item, report: false) { _, _ in XCTFail("Stale result") }
         library.observePlayback(SessionSnapshot(), privateSession: true)
         finish?(JellyfinReply(stream: "okpverified://late", resumeAt: 3120, identical: true))
@@ -805,6 +820,105 @@ extension JellyfinViewingTests {
         library.observePlayback(SessionSnapshot(), privateSession: false) // the player closed it
         show(60, isPrivate: false)
         XCTAssertEqual(samples, [60])
+    }
+
+    func testAFilmThatOpensWhileTheHistoryIsClearedStartsOver() throws {
+        let title = movie()
+        var opened: ((JellyfinReply) -> Void)?
+        let library = session { request, reply in
+            switch request["action"] as? String {
+            case "history", "clearviewing": reply(JellyfinReply(items: [title]))
+            case "play": opened = reply
+            default: break
+            }
+        }
+        var starts: [Double] = []
+        library.resumeViewing(title) { _, start in starts.append(start) }
+        library.clearViewingHistory()
+        try XCTUnwrap(opened)(JellyfinReply(stream: "okpjellyfin://key/Jellyfin.mkv", canResume: true, resumeAt: 3160))
+        XCTAssertEqual(starts, [0])
+    }
+
+    func testClearingTellsTheCoreOfTheOpenFilmAtOnceAndANewSourceBeginsAlsoPaused() {
+        let library = session { request, reply in
+            if ["history", "observe", "clearviewing"].contains(request["action"] as? String) { reply(JellyfinReply()) }
+        }
+        var told: [[String: Any]] = []
+        library.filmEvent = { told.append($0); return true }
+        func show(_ status: Status, _ stream: String) {
+            library.observePlayback(SessionSnapshot(status: status, source: MediaSource(kind: .url, location: stream),
+                                                    timePos: 60, duration: 7200), privateSession: false)
+        }
+        // The last launch's film is back, paused. The viewer clears the history and presses Play.
+        show(.opening, "okpjellyfin://back/Jellyfin.mkv")
+        show(.paused, "okpjellyfin://back/Jellyfin.mkv")
+        XCTAssertEqual(told.map { $0["event"] as? String }, ["begins"])
+        told = []
+        library.clearViewingHistory()
+        XCTAssertEqual(told.count, 1)
+        XCTAssertEqual(told.first?["event"] as? String, "cleared")
+        XCTAssertEqual(told.first?["directory"] as? String, profile.path)
+        XCTAssertEqual(told.first?["streams"] as? [String], ["okpjellyfin://back/Jellyfin.mkv"])
+        XCTAssertEqual(told.first?["signed_in"] as? Bool, true)
+        show(.playing, "okpjellyfin://back/Jellyfin.mkv")
+        XCTAssertEqual(told.count, 1)
+        // The next one of the queue, and the first one again while the player is paused.
+        for (stream, status) in [("okpjellyfin://next/Jellyfin.mkv", Status.playing),
+                                 ("okpjellyfin://back/Jellyfin.mkv", .paused)] {
+            show(.opening, stream)
+            show(status, stream)
+            XCTAssertEqual(told.last?["event"] as? String, "begins")
+            XCTAssertEqual(told.last?["stream"] as? String, stream)
+        }
+    }
+
+    func testClearingKeepsTheSavedSignInThatIsOnlyAway() throws {
+        let library = JellyfinLibrary { request, reply in
+            switch request["action"] as? String {
+            case "restore": reply(JellyfinReply(user: "Viewer"))
+            case "visibility": reply(JellyfinReply(viewing: true, writable: true, sync: false))
+            case "resume", "recent", "history", "clearviewing": reply(JellyfinReply(items: []))
+            default: break
+            }
+        }
+        library.configureHistory(directory: profile)
+        var signedIn: [Bool?] = []
+        library.filmEvent = { event in
+            if event["event"] as? String == "cleared" { signedIn.append(event["signed_in"] as? Bool) }
+            return true
+        }
+        let store = WaitingSignIn()
+        library.configureSignInStore(store)
+        XCTAssertTrue(library.restoring)
+        library.clearViewingHistory()
+        XCTAssertEqual(signedIn, [true], "the sign-in is still being read")
+
+        try XCTUnwrap(store.answer)(.failure(JellyfinStoreError.locked))
+        XCTAssertTrue(library.canRetryRestore)
+        library.clearViewingHistory()
+        XCTAssertEqual(signedIn, [true, true], "the sign-in could not be read yet")
+
+        library.retryRestore()
+        try XCTUnwrap(store.answer)(.success(JellyfinSavedSession(server: "https://jellyfin.example.invalid",
+                                                                  credential: "fixture")))
+        XCTAssertEqual(library.user, "Viewer")
+        library.observePlayback(SessionSnapshot(status: .idle), privateSession: true)
+        XCTAssertNil(library.user)
+        library.clearViewingHistory()
+        XCTAssertEqual(signedIn, [true, true, true], "a private session only detaches the sign-in")
+    }
+
+    func testClearingAfterASignOutSaysThatNobodyIsSignedIn() {
+        let library = session { request, reply in
+            if request["action"] as? String == "history" { reply(JellyfinReply(items: [])) }
+        }
+        var told: [[String: Any]] = []
+        library.filmEvent = { told.append($0); return true }
+        XCTAssertEqual(library.user, "Viewer")
+        library.signOut()
+        library.clearViewingHistory()
+        XCTAssertEqual(told.map { $0["event"] as? String }, ["cleared"])
+        XCTAssertEqual(told.first?["signed_in"] as? Bool, false)
     }
 
     func testAFilmTheCoreNoLongerKnowsIsNoProblemOfTheHistory() {

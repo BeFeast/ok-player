@@ -653,7 +653,7 @@ pub(crate) fn public_text(text: &str, limit: usize) -> Option<String> {
 
 /// One line of public text: whitespace runs (including line breaks and other
 /// control characters) collapse to a single space.
-fn label(text: &str, limit: usize) -> Option<String> {
+pub(crate) fn label(text: &str, limit: usize) -> Option<String> {
     let line = text
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|part| !part.is_empty())
@@ -679,7 +679,7 @@ fn labels(items: Vec<String>) -> Vec<String> {
 }
 
 /// `20261220` or `2026-12-20` → `2026-12-20`; anything else is not a date.
-fn published_date(raw: &str) -> Option<String> {
+pub(crate) fn published_date(raw: &str) -> Option<String> {
     let digits: String = raw.trim().chars().filter(|c| *c != '-').collect();
     if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;

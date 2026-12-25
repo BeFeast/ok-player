@@ -19,10 +19,10 @@ name: macOS PR check
 # tip when its newest commit changed nothing the Mac build reads.
 #
 # Credentials: the MAC_CI_GITHUB_TOKEN repository secret, a GitHub token that can push
-# to the mirror, including workflow files, and read and cancel its Actions runs. Until
-# it is configured the job builds nothing and passes with a warning in its log, so the
-# check gates nothing yet; once it exists every failed, cancelled or timed-out Mac run
-# is red. macos/README.md has the one-time setup.
+# to the mirror, including workflow files, and read and cancel its Actions runs. Without
+# it nothing is built and the check is red. That is also so for a pull request from a fork,
+# which gets no secrets: a maintainer pushes its commits to a branch of this repository
+# after a review. macos/README.md has the one-time setup.
 #
 # The manual "macOS player preview" workflow on the self-hosted Mac stays an on-demand
 # fallback and is not part of this check.
@@ -110,7 +110,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then ref="mac-ci/pr-$PR_NUMBER"; fi
           python3 scripts/mac-ci-bridge.py run --sha "$HEAD_SHA" --ref "$ref" \
             --timeout-minutes "$ACTIVE_MINUTES" --max-timeout-minutes "$MAX_WAIT_MINUTES" \
-            --download-dir mac-ci-artifact --without-token skip
+            --download-dir mac-ci-artifact
 
       - name: Publish the signed macOS Beta update
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.beta_source != ''

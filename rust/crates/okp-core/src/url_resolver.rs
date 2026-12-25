@@ -262,7 +262,7 @@ pub fn chapters_to_ffmetadata(
 }
 
 /// Escape the characters FFmpeg's metadata format treats as syntax.
-fn escape_ffmetadata(value: &str) -> String {
+pub(crate) fn escape_ffmetadata(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -1308,7 +1308,7 @@ pub fn parse_yt_dlp_json_with_format_policy(
     )
     .map(std::sync::Arc::new);
 
-    Ok(ResolvedUrlStream {
+    let resolved = ResolvedUrlStream {
         original_url: original_url.to_owned(),
         media_url: streams.media_url,
         audio_url: streams.audio_url,
@@ -1333,7 +1333,9 @@ pub fn parse_yt_dlp_json_with_format_policy(
         media_ext: streams.media_ext,
         audio_ext: streams.audio_ext,
         video_height: streams.video_height,
-    })
+    };
+    crate::page_facts::remember_stream(&resolved, true);
+    Ok(resolved)
 }
 
 /// The poster yt-dlp reports for a page: its `thumbnail`, or else the

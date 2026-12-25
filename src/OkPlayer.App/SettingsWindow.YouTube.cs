@@ -30,15 +30,16 @@ public sealed partial class SettingsWindow
     private async void ShowYouTubeAccount()
     {
         OkPlayer.Core.YouTubeAccountState state;
-        bool hasData;
+        bool hasData, feeds;
         try
         {
             // A private session reads and decrypts nothing for this; otherwise it reads a file.
-            (state, hasData) = await Task.Run(() => (YouTubeSignIn.Account.State(), YouTubeSignIn.Account.HasData));
+            (state, hasData, feeds) = await Task.Run(() => (YouTubeSignIn.Account.State(), YouTubeSignIn.Account.HasData,
+                YouTubeSignIn.Account.FeedAccess() == OkPlayer.Core.YouTubeFeedAccess.Ready));
         }
         catch (Exception)
         {
-            (state, hasData) = (OkPlayer.Core.YouTubeAccountState.LeftoverFiles, true);
+            (state, hasData, feeds) = (OkPlayer.Core.YouTubeAccountState.LeftoverFiles, true, false);
         }
         if (_closed)
             return;
@@ -48,6 +49,8 @@ public sealed partial class SettingsWindow
         bool isPrivate = YouTubeSignIn.IsPrivate;
         YouTubeAccountStatus.Text = state switch
         {
+            OkPlayer.Core.YouTubeAccountState.SignedIn when !feeds =>
+                "Signed in, only for videos that YouTube refuses otherwise. To see your subscriptions too, sign in again.",
             OkPlayer.Core.YouTubeAccountState.SignedIn => "Signed in.",
             OkPlayer.Core.YouTubeAccountState.LeftoverFiles =>
                 "Not signed in. Files of an earlier sign-in are still on this computer.",
@@ -115,7 +118,7 @@ public sealed partial class SettingsWindow
             _ when signedInAgain => "", // the line above says "Signed in."
             { Complete: true } => "Signed out. The cookies and the sign-in profile were removed from this computer.",
             { AccountGone: true } =>
-                "Signed out. A file of the sign-in is still in use and was not removed; choose Remove sign-in files in a moment.",
+                "Signed out. A file of the sign-in or the saved list of your subscriptions is still in use and was not removed; choose Remove sign-in files in a moment.",
             _ => "Could not remove the saved sign-in, so you are still signed in. Choose Sign out again.",
         };
         ShowYouTubeAccount();

@@ -9,7 +9,7 @@
     <!-- The video cannot be blurred, so an almost opaque fill keeps the text readable over bright scenes. -->
     <Border Background="#E6101116" CornerRadius="16" BorderThickness="1" Padding="16,12"
             BorderBrush="{StaticResource OkOverVideoHairlineBrush}">
-        <StackPanel Spacing="8" MinWidth="260">
+        <StackPanel Spacing="8">
             <TextBlock x:Name="FileText" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                        Foreground="{StaticResource OkOverVideoTextBrush}" />
             <TextBlock x:Name="StageText" FontSize="12" TextWrapping="Wrap"

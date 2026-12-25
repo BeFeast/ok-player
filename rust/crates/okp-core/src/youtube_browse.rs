@@ -20,6 +20,7 @@
 //! skipped, never fatal.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -260,6 +261,7 @@ pub struct YoutubeBrowseClient {
     auth_user: u32,
     page_id: Option<String>,
     fixed_now: Option<u64>,
+    rotated: Option<Arc<Mutex<Vec<WebCookie>>>>,
 }
 
 impl Default for YoutubeBrowseClient {
@@ -270,6 +272,7 @@ impl Default for YoutubeBrowseClient {
             auth_user: 0,
             page_id: None,
             fixed_now: None,
+            rotated: None,
         }
     }
 }
@@ -294,6 +297,14 @@ impl YoutubeBrowseClient {
         self.auth_user = auth_user;
         self.page_id =
             page_id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+        self
+    }
+
+    /// Collect the cookies YouTube rotates in every signed reply, also in one
+    /// that is an error ([`BrowsePage::rotated_cookies`] has those of a page).
+    #[must_use]
+    pub fn collecting_rotated(mut self, into: Arc<Mutex<Vec<WebCookie>>>) -> Self {
+        self.rotated = Some(into);
         self
     }
 
@@ -475,6 +486,12 @@ impl YoutubeBrowseClient {
         } else {
             Vec::new()
         };
+        if let Some(collected) = &self.rotated {
+            collected
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(rotated_cookies.iter().cloned());
+        }
         if status == 429 {
             return Err(BrowseError::RateLimited);
         }

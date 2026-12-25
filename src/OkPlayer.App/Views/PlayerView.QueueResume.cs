@@ -107,7 +107,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         (_repeat, _shuffle) = (parked.Repeat, parked.Shuffle);
         _currentPath = row;
         _queueResume.QueueReturned(parked.Withheld, waiting: parked.Queue);
-        _queueReturn.Returned(row, parked.Position ?? 0);
+        _queueReturn.Returned(row, _queueReturn.PlaceOf(parked) ?? 0);
         RebuildUpNext();
         ApplyMediaPresence();
         Focus(FocusState.Programmatic); // the button that was pressed is gone
@@ -177,7 +177,7 @@ public sealed partial class PlayerView : IQueueReturnPlayer
         _awaitingPlay = true;
         if (playback.Start > 0)
             _resume.Exact = playback.Start;
-        _jellyfin?.Watch(playback); // from the first Play
+        _jellyfin?.Watch(playback, begins: false); // from the first Play
         return true;
     }
 

@@ -223,6 +223,44 @@ public class PlaylistTests
     }
 
     [Fact]
+    public void AppendWhileShuffled_KeepsTheOrder_SoWhatHasPlayedDoesNotComeAgain()
+    {
+        for (int seed = 0; seed < 20; seed++)
+        {
+            var p = new Playlist(["1", "2", "3", "4", "5", "6"], "1", new System.Random(seed), sort: false) { Shuffle = true };
+            p.Next();
+            string second = p.Next()!;
+            int[] order = [.. p.ShuffledOrder];
+            Assert.Equal(1, p.QueueInsert(second, ["new"], QueueInsertMode.Append));
+            Assert.Equal([.. order, 6], p.ShuffledOrder);
+            Assert.Equal(second, p.Current);
+
+            // One that has played goes behind it, and the rest of the order stays.
+            Assert.False(p.PlayAgainAtEnd(p.PeekNext!));
+            Assert.True(p.PlayAgainAtEnd("1"));
+            string[] ahead = [.. order.Skip(3).Select(i => $"{i + 1}"), "new", "1"];
+            Assert.Equal(second, p.Current);
+            foreach (string next in ahead)
+                Assert.Equal(next, p.Next());
+            Assert.Null(p.Next());
+        }
+    }
+
+    [Fact]
+    public void AppendOfSeveralWhileShuffled_ShufflesThemBehindTheRest()
+    {
+        var p = new Playlist(["a", "b", "c"], "a", new System.Random(3), sort: false) { Shuffle = true };
+        int[] order = [.. p.ShuffledOrder];
+
+        Assert.Equal(30, p.QueueInsert("a", Enumerable.Range(0, 30).Select(track => $"{track}.flac"), QueueInsertMode.Append));
+
+        Assert.Equal(order, p.ShuffledOrder.Take(3));
+        int[] added = [.. p.ShuffledOrder.Skip(3)];
+        Assert.Equal(Enumerable.Range(3, 30), added.Order());
+        Assert.NotEqual(added.Order(), added);
+    }
+
+    [Fact]
     public void QueuePlayNext_MovesExistingItemsAndPreservesSelectionOrder()
     {
         var p = new Playlist(new[]

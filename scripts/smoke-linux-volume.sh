@@ -417,7 +417,8 @@ for tab_index in {1..24}; do
   xdotool key --clearmodifiers Tab
   xdotool key --clearmodifiers Right
   sleep 0.15
-  current="$(settings_volume)"
+  # The settings file follows only once the level rests.
+  current="$(mpris_volume)"
   if awk -v current="$current" -v expected="$arrow_expected" \
     'BEGIN { exit !((current - expected) < 0.051 && (expected - current) < 0.051) }'; then
     focused_tab="$tab_index"

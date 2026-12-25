@@ -142,6 +142,7 @@ public sealed partial class PlayerView : UserControl
     {
         _youTubeResolver = new OkPlayer.Core.YouTubeResolver(_youTubeTools, YouTubeSignIn.Account);
         _youTubePlaylists = new OkPlayer.Core.YouTubePlaylistOpener(_youTubeTools);
+        YouTubeSignIn.Account.Replaced += OnYouTubeAccountReplaced;
         System.Threading.Tasks.Task.Run(() => _youTubeTools.Check()); // off the UI thread: it touches the disk
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
@@ -210,7 +211,7 @@ public sealed partial class PlayerView : UserControl
         // Recolour the caption glyphs when the welcome shell flips light<->dark (no effect over video — white wins).
         ActualThemeChanged += (_, _) =>
         {
-            if (!OnVideo) ApplyCaptionPalette(false);
+            if (!OnDark(CurrentPage)) ApplyCaptionPalette(false);
             RefreshModeButtons(); // the side panel's code-set brushes belong to one theme: pick them again
             SetPanelTab(UpNextView.Visibility == Visibility.Visible);
         };
@@ -270,6 +271,7 @@ public sealed partial class PlayerView : UserControl
         Vm.LoadFailed -= OnLoadFailed;
         try { SaveProgress(); }
         catch (Exception ex) { Log.Exception("player shutdown: save progress", ex); }
+        YouTubeSignIn.Account.Replaced -= OnYouTubeAccountReplaced;
         _youTubeWatch.Finish(YouTubeWatchLimit);
         SaveQueueForNextStart(); // before Jellyfin closes: its rows are named by the account
         _jellyfin?.StopWatching(); // saved while the engine stops; CloseJellyfin waits for it
@@ -340,7 +342,7 @@ public sealed partial class PlayerView : UserControl
         var page = ApplyPage();
         bool onVideo = page == OkPlayer.Core.PlayerPage.Video;
         ApplyAudioSurface(onVideo); // owns Video plane visibility (hidden for audio so a stale video frame can't show)
-        ApplyCaptionPalette(onVideo); // white caption glyphs over video; theme-aware on the welcome shell
+        ApplyCaptionPalette(OnDark(page)); // white caption glyphs over video; theme-aware on the welcome shell
         MediaPresenceChanged?.Invoke(this, has);
         if (onVideo)
         {
@@ -833,6 +835,10 @@ public sealed partial class PlayerView : UserControl
         MaximizeButton.Content = maximized ? "" : ""; // ChromeRestore : ChromeMaximize
         Microsoft.UI.Xaml.Controls.ToolTipService.SetToolTip(MaximizeButton, maximized ? "Restore" : "Maximize");
     }
+
+    /// <summary>The picture, and what covers the window while one loads, are dark in both themes.</summary>
+    private static bool OnDark(OkPlayer.Core.PlayerPage page) =>
+        page is OkPlayer.Core.PlayerPage.Video or OkPlayer.Core.PlayerPage.Loading;
 
     /// <summary>Recolour the custom caption glyphs for the surface behind them: white over video, theme-aware on
     /// the light/dark welcome shell. Mutates the shared brushes referenced by the caption button templates.</summary>
@@ -2784,7 +2790,7 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>The label shown under the loading spinner: a stream URL in full (trimming handles overflow), a title
-    /// from Jellyfin,
+    /// from Jellyfin or of a video that was chosen by it,
     /// or just the file name for a local path.</summary>
     private string DisplayNameFor(string pathOrUrl)
     {

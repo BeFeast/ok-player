@@ -629,14 +629,10 @@ pub(crate) struct LibrarySurface {
     /// The last policy was sent and has not been answered, or did not get through, so the client
     /// opens nothing. Retry and opening the library send it again.
     policy_owed: Cell<bool>,
+    /// Bumps with every policy that is sent: the answer to an earlier one is void.
+    policy_turn: Cell<u64>,
     /// The client signed in and then got no policy: it takes no other sign-in.
     unusable_client: Cell<bool>,
-    /// The films that were followed when the viewer cleared the history, by their item: a film
-    /// gets another address. Until they are opened from the library.
-    cleared_films: RefCell<HashSet<String>>,
-    /// The films that played in a private session, until they are opened anew. The player brings
-    /// one back at the place it had there, from under a song or after a new policy.
-    private_films: RefCell<HashSet<String>>,
     /// The waiting title the viewer chose while signed out.
     chosen_title: RefCell<Option<crate::queue_resume::Chosen>>,
     /// Bumps when the queue is asked for again: an answer to an earlier request is void.
@@ -894,9 +890,8 @@ impl LibrarySurface {
             earlier_profiles: RefCell::default(),
             private_policy: Cell::new(false),
             policy_owed: Cell::new(false),
+            policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
-            cleared_films: RefCell::default(),
-            private_films: RefCell::default(),
             chosen_title: RefCell::new(None),
             resume_turn: Cell::new(0),
             parked_account: RefCell::new(None),
@@ -1586,8 +1581,13 @@ impl LibrarySurface {
         private: bool,
     ) {
         if private {
-            self.note_private(open, playhead);
+            if let (Some(open), Some(at)) = (open, playhead) {
+                okp_core::jellyfin::film_in_private(open, at.position, at.playing);
+            }
         } else {
+            if let Some(open) = open {
+                okp_core::jellyfin::film_in_public(open);
+            }
             self.leave_private_policy(open);
             self.follow_restored(open, playhead);
         }
@@ -1610,14 +1610,16 @@ impl LibrarySurface {
         self.viewing.finish()
     }
 
-    /// The viewer cleared the history: the places in films go too, on the server's account
-    /// here only, never on Jellyfin. Takes no borrow of the player state.
-    pub(crate) fn clear_viewing(&self) {
-        if let Some(film) = self.viewing.followed().and_then(|s| self.film_of(&s)) {
-            self.cleared_films.borrow_mut().insert(film);
-        }
-        self.viewing.forget();
-        if self.model.borrow().user.is_some() && self.viewing_writable.get() {
+    /// The viewer cleared the history: the places in films go too, here only and never on
+    /// Jellyfin. `films` are open or set aside. Returns whether the places could be removed.
+    /// Takes no borrow of the player state.
+    pub(crate) fn clear_viewing(&self, films: &[String]) -> bool {
+        self.viewing.places_cleared();
+        let signed_in = self.model.borrow().user.is_some();
+        let films: Vec<_> = films.iter().map(String::as_str).collect();
+        let directory = self.viewing_directory.borrow().clone();
+        let cleared = okp_core::jellyfin::places_cleared(directory, &films, signed_in);
+        if signed_in && self.viewing_writable.get() {
             // A shelf still on its way tells of places that are gone by then.
             let turn = self.new_shelf_turn();
             self.send(json!({"action":"clearviewing"}), move |me, reply| {
@@ -1627,12 +1629,8 @@ impl LibrarySurface {
                 }
                 me.take_shelf(turn, &reply);
             });
-        } else if let Some(directory) = self.viewing_directory.borrow().clone() {
-            // Signed out the core opens no file: delete every account's here.
-            gtk::gio::spawn_blocking(move || {
-                crate::jellyfin_viewing::delete_viewing_files(&directory)
-            });
         }
+        cleared
     }
 
     /// The setting for how long history is kept changed.
@@ -1805,8 +1803,13 @@ impl LibrarySurface {
             self.viewing_place().as_ref(),
         );
         let epoch = self.epoch.get();
+        let turn = self.policy_turn.get() + 1;
+        self.policy_turn.set(turn);
         self.send(request, move |me, reply| {
-            if me.epoch.get() != epoch {
+            // The client applies this policy, wherever the viewer went meanwhile. Only the page
+            // is theirs then. Before the first policy there is nowhere to go but back.
+            let stays = me.epoch.get() != epoch;
+            if me.policy_turn.get() != turn || (stays && me.model.borrow().user.is_none()) {
                 return;
             }
             me.policy_owed.set(false);
@@ -1831,13 +1834,20 @@ impl LibrarySurface {
                 return;
             }
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
+            // Not in a library that this policy hides.
+            let stays = stays
+                && me.model.borrow().path.first().is_none_or(|folder| {
+                    folder.root.is_empty() || roots.iter().any(|root| root["id"] == *folder.root)
+                });
             me.accept_account(reply["preferenceProfile"].as_str());
             me.policy_applied(reply["playlistProfile"].as_str(), private);
             {
                 let mut model = me.model.borrow_mut();
                 model.user = Some(user.clone());
                 model.roots = roots;
-                model.path.clear();
+                if !stays {
+                    model.path.clear();
+                }
                 // The old shelves may list what this policy hides.
                 model.shelves = Shelves::default();
                 model.overview.clear();
@@ -1846,7 +1856,9 @@ impl LibrarySurface {
             me.notify_home_movies();
             me.set_notice(None);
             me.toolbar.set_account(&user);
-            me.content.set_visible_child_name("browse");
+            if !stays {
+                me.content.set_visible_child_name("browse");
+            }
             me.render_collections();
             me.resume_queue(None);
             me.fetch_music_albums_for_shell();
@@ -1854,6 +1866,8 @@ impl LibrarySurface {
             let pending = me.pending_collection.borrow_mut().take();
             if let Some(pending) = pending {
                 me.open_collection(&pending);
+                me.load_shelves();
+            } else if stays {
                 me.load_shelves();
             } else {
                 me.show_overview();
@@ -3121,6 +3135,7 @@ impl LibrarySurface {
             request["edition"] = edition.into();
         }
         self.show_toast("Opening…");
+        let clearings = self.viewing.clearings();
         self.send(request, move |me, reply| {
             if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
                 return;
@@ -3144,6 +3159,13 @@ impl LibrarySurface {
                 return;
             }
             let private = me.state.borrow().private_session;
+            // A place that was cleared while the server answered is gone.
+            let start = match start {
+                VideoStart::Resume(_) if me.viewing.clearings() != clearings => {
+                    VideoStart::Beginning
+                }
+                start => start,
+            };
             let pos = crate::jellyfin_viewing::start_position(start, &reply, private);
             match reply["stream"].as_str() {
                 Some(stream) => {
@@ -3151,8 +3173,7 @@ impl LibrarySurface {
                         failed("OK Player could not start this Jellyfin stream.");
                         return;
                     }
-                    me.cleared_films.borrow_mut().remove(&film_key(&id));
-                    me.private_films.borrow_mut().remove(&film_key(&id));
+                    okp_core::jellyfin::film_begins(stream);
                     me.viewing
                         .watch(me.client(), stream, private, me.viewing_writable.get());
                     me.note_playing(stream, &id, version.clone());
@@ -3254,7 +3275,7 @@ impl LibrarySurface {
                 return;
             }
             let private = me.state.borrow().private_session;
-            if me.may_follow(fresh) {
+            if okp_core::jellyfin::keeps_place(fresh) {
                 me.viewing
                     .watch(me.client(), fresh, private, me.viewing_writable.get());
             }
@@ -4266,7 +4287,6 @@ pub(crate) fn visibility_request(
 }
 
 mod resumed_queue;
-use resumed_queue::film_key;
 #[cfg(test)]
 mod shelf_tests;
 

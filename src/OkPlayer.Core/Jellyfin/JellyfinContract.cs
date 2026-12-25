@@ -54,6 +54,35 @@ internal static class JellyfinRequests
             ["playing"] = playing, ["stopped"] = stopped, ["finished"] = finished,
         }.ToJsonString();
 
+    // ---- events of a film, for JellyfinClient.FilmEvent ----
+
+    /// <summary>The film begins anew: the viewer opened it, or its turn in the queue came.</summary>
+    public static string FilmBegins(string stream) => FilmEvent("begins", stream).ToJsonString();
+
+    /// <summary>It is open, and no private session is on.</summary>
+    public static string FilmInPublic(string stream) => FilmEvent("public", stream).ToJsonString();
+
+    /// <summary>It is open in a private session.</summary>
+    public static string FilmInPrivate(string stream, double position, bool playing)
+    {
+        JsonObject film = FilmEvent("private", stream);
+        (film["position"], film["playing"]) = (position, playing);
+        return film.ToJsonString();
+    }
+
+    /// <summary>The viewer cleared the history.</summary>
+    /// <param name="directory">Where the places are, or null when none are kept.</param>
+    /// <param name="films">The locations that are loaded or parked.</param>
+    /// <param name="signedIn">Whoever is signed in keeps the answer whether the server may be told.</param>
+    public static string PlacesCleared(string? directory, IEnumerable<string> films, bool signedIn) =>
+        new JsonObject
+        {
+            ["event"] = "cleared", ["directory"] = directory, ["signed_in"] = signedIn,
+            ["streams"] = new JsonArray([.. films.Select(film => (JsonNode)film)]),
+        }.ToJsonString();
+
+    private static JsonObject FilmEvent(string name, string stream) => new() { ["event"] = name, ["stream"] = stream };
+
     /// <summary>Whether the core may tell the server about viewing. The core keeps the answer for each account.</summary>
     public static string Consent(bool enabled) =>
         new JsonObject { ["action"] = "consent", ["enabled"] = enabled }.ToJsonString();

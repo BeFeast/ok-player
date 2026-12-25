@@ -15,7 +15,6 @@ public sealed partial class JellyfinService
 {
     private const long CheckpointMilliseconds = 1000; // the core itself writes less often
     private const double EndTolerance = 1.0;
-    private const string HistoryFiles = "jellyfin-viewing-v1-*.json"; // as okp_core::jellyfin names them
 
     /// <param name="PlaylistStreams">The locations of the saved playlist that plays. The core withdraws them with the
     /// policy they were given under.</param>
@@ -28,12 +27,16 @@ public sealed partial class JellyfinService
     private sealed record Sample(string Stream, double Position, double Duration, bool Playing);
 
     private Viewing? _viewing;      // what the core said with the policy it applies now
-    private string? _watching;      // the stream the player has open
+    private string? _open;          // the film the player has open, also when its place is not kept
+    private double? _openAt;        // where it was seen last
+    private bool _staysOut;         // the core knows by now that its place in this private session is not to be kept
+    private string? _watching;      // the stream whose place is kept
     private bool _onlyShown;        // it came back paused, or is about to play, and has not played yet
     private Sample? _last;
     private bool _checking;         // a checkpoint is on its way
     private long _checkedAt;
     private bool _unsaved;          // the last place of this film could not be saved, and that was said
+    private int _clearings;         // how often the viewer deleted the places
     private int _viewingEpoch;      // what was observed in an earlier one is not sent any more
     private bool _changingConsent;
     private bool _policyDue;
@@ -113,10 +116,18 @@ public sealed partial class JellyfinService
 
     /// <summary>The player opened this stream. Nothing is kept of it in a private session, nor of a title of a queue that
     /// is only shown paused.</summary>
-    public void Watch(JellyfinPlayback playback)
+    /// <param name="begins">The viewer opened it, or its turn in the queue came. False when the player brings back what
+    /// was there before: a place that the viewer cleared, or reached in a private session, stays out of the history then.
+    /// The core knows which one that is.</param>
+    public void Watch(JellyfinPlayback playback, bool begins = true)
     {
         StopWatching();
-        if (!playback.Audio && _viewing is { Writable: true } && !isPrivate())
+        if (playback.Audio)
+            return;
+        (_open, _openAt, _staysOut) = (playback.Stream, null, false);
+        if (begins)
+            Tell(JellyfinRequests.FilmBegins(playback.Stream));
+        if (_viewing is { Writable: true } && !isPrivate())
             (_watching, _checking, _checkedAt, _unsaved, _onlyShown) =
                 (playback.Stream, false, long.MinValue / 2, false, playback.FromPlaylist);
     }
@@ -124,6 +135,12 @@ public sealed partial class JellyfinService
     /// <summary>The playhead moved. Cheap enough to call for every frame.</summary>
     public void Observe(double position, double duration, bool playing)
     {
+        if (_open is { } open && double.IsFinite(position) && position >= 0 && duration > 0)
+        {
+            _openAt = position;
+            if (isPrivate() && !_staysOut)
+                _staysOut = Tell(JellyfinRequests.FilmInPrivate(open, position, playing));
+        }
         if (_watching is not { } stream || !double.IsFinite(position) || !double.IsFinite(duration)
             || position < 0 || duration <= 0 || (_onlyShown && !playing))
             return;
@@ -146,27 +163,34 @@ public sealed partial class JellyfinService
     public void ReachedEnd()
     {
         if (_last is { } last && last.Position >= last.Duration - EndTolerance)
-            StopWatching(finished: true);
+            EndWatching(finished: true);
     }
 
     /// <summary>The film was closed or replaced, or it failed. The last place is saved in the background.</summary>
-    public void StopWatching() => StopWatching(finished: false);
-
-    /// <summary>Delete the places in films, as the viewer asked. The consent stays with a signed-in account.</summary>
-    public async Task ClearViewingAsync()
+    public void StopWatching()
     {
+        EndWatching(finished: false);
+        _open = null;
+    }
+
+    /// <summary>Delete the places in films, as the viewer asked, on this computer and for every account. They are gone
+    /// when this returns to its caller for the first time: no request to a server comes before. The consent stays with a
+    /// signed-in account.</summary>
+    /// <param name="films">The locations that are loaded or parked. They go on, and are not kept.</param>
+    public async Task ClearViewingAsync(params string[] films)
+    {
+        _clearings++;
+        ForgetViewing();
+        if (!Tell(JellyfinRequests.PlacesCleared(history?.Directory, films, User is not null)))
+            log("jellyfin: not every place was deleted");
         if (_viewing is { Available: true } && !isPrivate())
         {
-            ForgetViewing();
-            await SendAsync(Current(), JellyfinRequests.ClearViewing);
+            await SendAsync(Current(), JellyfinRequests.ClearViewing); // what the core still has in memory
             ViewingSaved?.Invoke();
         }
-        else if (history is not null)
-        {
-            // Without an account the core opens no file. Deleting one also takes back the consent in it.
-            await Task.Run(() => DeleteHistory(history.Directory));
-        }
     }
+
+    private bool Tell(string film) => (filmEvent ?? JellyfinClient.FilmEvent)(film);
 
     /// <summary>The setting for how long history is kept may have changed.</summary>
     public async Task RetentionChangedAsync()
@@ -188,7 +212,9 @@ public sealed partial class JellyfinService
         Dispose();
     }
 
-    private void StopWatching(bool finished)
+    /// <summary>The place is not followed any more. The film may stay open: a new policy or the end of the account does not
+    /// close it.</summary>
+    private void EndWatching(bool finished)
     {
         Sample? last = _last;
         (_watching, _last) = (null, null);
@@ -310,23 +336,6 @@ public sealed partial class JellyfinService
         catch (JellyfinException)
         {
             return null;
-        }
-    }
-
-    private void DeleteHistory(string directory)
-    {
-        try
-        {
-            foreach (string file in Directory.EnumerateFiles(directory, HistoryFiles))
-                File.Delete(file);
-        }
-        catch (DirectoryNotFoundException)
-        {
-            // Nothing was ever kept.
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            log($"jellyfin: the places were not deleted ({e.GetType().Name})");
         }
     }
 }

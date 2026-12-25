@@ -630,13 +630,14 @@ EVIDENCE_PREFIX = "macos-verify-shard-"
 UNIT_CLAIM_PREFIX = "macos-unit-claim-"
 UNIT_EVIDENCE_PREFIX = "macos-unit-tests-"
 # The unit tests are parts too, claimed by number: (name, stages of scripts/macos-unit-tests.sh).
-# They are evidence about the commit, not about one archive, so a Mac can start with the
-# Rust ones before the app is built. The Swift ones need the library of the built app.
+# The Rust ones are evidence about the commit, so a Mac can start with them before the app is
+# built. The Swift ones run against the library of the built app and are about its archive.
 UNIT_PARTS = {
     1: ("Rust session and FFI", ("ffi", "session-build", "session")),
     2: ("Rust core", ("core",)),
     3: ("Swift", ("swift-inputs", "swift-build", "swift")),
 }
+ARCHIVE_UNIT_PARTS = {3}
 # The step of the build job after which the app is in GitHub's artifact storage.
 HANDOVER_STEP = "Hand the app over to the verification"
 PART_ARTIFACT = re.compile(
@@ -658,9 +659,15 @@ def archive_id(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
 
 
-def unit_id(source_sha):
-    """What stands in the names of the unit test parts instead of the archive."""
-    return source_sha[:12]
+def unit_id(source_sha, part, archive):
+    """What stands in the names of a unit test part instead of the archive.
+
+    Of a part that needs the app it depends on both, and None stands for an app not built yet.
+    It differs from the archive itself: a scenario part of the same number has that.
+    """
+    if part not in ARCHIVE_UNIT_PARTS:
+        return source_sha[:12]
+    return archive and hashlib.sha256(f"{source_sha} {archive}".encode()).hexdigest()[:12]
 
 
 def claim_name(part, archive, attempt, generation, suffix, units=False):
@@ -681,13 +688,14 @@ class PartBoard:
     """
 
     def __init__(self, names, total, archive, attempt):
+        """`archive` is the id in the names, or a function that gives the id of a part."""
         # Of this attempt: the generations in which a part was claimed, and those with a result.
         self.claims = {part: set() for part in range(1, total + 1)}
         self.results = {part: set() for part in self.claims}
         self.passed, self.failed = set(), set()
         for match in filter(None, map(PART_ARTIFACT.match, names)):
             part, generation = int(match["part"]), int(match["generation"])
-            if match["archive"] != archive or part not in self.claims:
+            if part not in self.claims or match["archive"] != (archive(part) if callable(archive) else archive):
                 continue
             if int(match["attempt"]) == attempt:
                 (self.claims if match["claim"] else self.results)[part].add(generation)
@@ -709,8 +717,9 @@ class PartBoard:
                 if claims and (part in self.unsettled() or len(claims) > 1 and claims - self.results[part])]
 
 
-def unit_board(names, source_sha, attempt):
-    return PartBoard(names, len(UNIT_PARTS), unit_id(source_sha), attempt)
+def unit_board(names, source_sha, attempt, archive):
+    """The board of the unit tests; `archive` is None before the app is built."""
+    return PartBoard(names, len(UNIT_PARTS), lambda part: unit_id(source_sha, part, archive), attempt)
 
 
 def part_order(total, worker):
@@ -788,7 +797,10 @@ def cmd_next_part(args):
     """Settle the claim this Mac just tried, if any, and choose the next one if it is not its own."""
     _, github = run_github(args)
     units = args.unit is not None
-    archive = unit_id(args.source_sha) if units else archive_id(args.zip)
+    needs_app = not units or args.unit in ARCHIVE_UNIT_PARTS
+    archive = archive_id(args.zip) if needs_app else None
+    if units:
+        archive = unit_id(args.source_sha, args.unit, archive)
     total = len(UNIT_PARTS) if units else args.total
     what, suffix = "unit test part" if units else "part", f"{args.source_sha}-{args.run_id}"
     state = json.loads(args.state.read_text()) if args.state.is_file() else {"tried": {}}
@@ -827,7 +839,8 @@ def cmd_next_part(args):
 def units_failed(github, args):
     """Whether a Mac of this attempt already reported a failed unit test."""
     try:
-        return bool(unit_board(artifact_names(github, args.run_id), args.source_sha, args.attempt).failed)
+        return bool(unit_board(artifact_names(github, args.run_id), args.source_sha, args.attempt,
+                               archive_id(args.zip)).failed)
     except Exception as error:  # noqa: BLE001 - unknown is not failed, and the aggregate decides
         print(f"::warning::could not read the unit test results of this run: {error}", flush=True)
         return False
@@ -842,7 +855,7 @@ def cmd_open_parts(args):
     built = args.zip.is_file()
     try:
         names = artifact_names(github, args.run_id)
-        units = unit_board(names, args.source_sha, args.attempt)
+        units = unit_board(names, args.source_sha, args.attempt, archive_id(args.zip) if built else None)
         left = [f"unit tests {part}" for part in units.open()]
         if units.failed:
             print("A unit test failed, so this run is red already.", flush=True)
@@ -912,7 +925,7 @@ def cmd_wait_for_evidence(args, sleep=time.sleep, clock=time.monotonic):
             jobs = github.jobs(args.run_id)
             names = artifact_names(github, args.run_id)
             board = PartBoard(names, args.total, args.archive, args.attempt)
-            units = unit_board(names, args.source_sha, args.attempt)
+            units = unit_board(names, args.source_sha, args.attempt, args.archive)
         except bridge.BridgeError as error:
             print(f"::warning::could not read this run: {error}", flush=True)
             if clock() - readable >= UNREADABLE_SECONDS:
@@ -938,8 +951,8 @@ def cmd_wait_for_evidence(args, sleep=time.sleep, clock=time.monotonic):
         sleep(EVIDENCE_POLL_SECONDS)
 
 
-def current_evidence(shard_dirs, archive, source=""):
-    """The result that counts for each part: of this app or, for unit tests, of this commit,
+def current_evidence(shard_dirs, archive, source_sha):
+    """The result that counts for each part: of this app or, for the Rust tests, of this commit,
     and of the last attempt that has one.
 
     A repeated upload leaves the same result twice, and a claim given up for lost can make two
@@ -951,8 +964,10 @@ def current_evidence(shard_dirs, archive, source=""):
         match = PART_ARTIFACT.match(shard_dir.name)
         if not match:
             kept.append(shard_dir)
-        elif match["archive"] in (archive, source):
-            attempts = latest.setdefault((match["archive"], int(match["part"])), {})
+            continue
+        part, units = int(match["part"]), shard_dir.name.startswith(UNIT_EVIDENCE_PREFIX)
+        if match["archive"] == (unit_id(source_sha, part, archive) if units else archive):
+            attempts = latest.setdefault((units, part), {})
             attempts.setdefault(int(match["attempt"]), {})[match["generation"]] = shard_dir
     for attempts in latest.values():
         results = list(attempts[max(attempts)].values())
@@ -1246,7 +1261,7 @@ def cmd_aggregate(args):
         found = archive_id(archive)
         if args.archive and args.build_result == "success" and found != args.archive:
             errors.append(f"The downloaded app archive is {found}, but this attempt built {args.archive}")
-        shard_dirs = current_evidence(shard_dirs, found, unit_id(args.source_sha))
+        shard_dirs = current_evidence(shard_dirs, found, args.source_sha)
     unit_records = {}
     if args.build_result == "success":
         # The unit tests are asked for in every mode, also when no scenario is.

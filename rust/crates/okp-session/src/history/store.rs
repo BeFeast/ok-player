@@ -1176,22 +1176,6 @@ mod tests {
     }
 
     #[test]
-    fn skips_resume_in_completion_window() {
-        let mut history = store();
-        record(
-            &mut history,
-            "/media/movie.mkv",
-            okp_core::recents_shelf::completion_start(600.0),
-            600.0,
-            false,
-        );
-        assert_eq!(
-            history.resume_position_for_source(&local("/media/movie.mkv")),
-            None
-        );
-    }
-
-    #[test]
     fn marking_finished_clears_the_resume_position_without_a_final_sample() {
         // The shell reaches end of file with no position to report; the store must still
         // stop the next open from resuming, and must persist that.

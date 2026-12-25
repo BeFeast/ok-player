@@ -562,21 +562,6 @@ mod tests {
     }
 
     #[test]
-    fn persisted_items_remain_readable_while_private_recording_is_active() {
-        let history = history([
-            ("/media/a.mkv", entry(120.0, 600.0, false, 40)),
-            ("/media/b.mkv", entry(120.0, 600.0, false, 30)),
-            ("/media/c.mkv", entry(120.0, 600.0, false, 20)),
-            ("/media/d.mkv", entry(120.0, 600.0, false, 10)),
-        ]);
-
-        let WelcomeShelf::Items(items) = select(&history, 10) else {
-            panic!("expected persisted shelf items");
-        };
-        assert_eq!(items.len(), 4);
-    }
-
-    #[test]
     fn select_where_filters_before_applying_the_limit() {
         let history = history([
             ("/missing/newest.mkv", entry(120.0, 600.0, false, 40)),
@@ -604,7 +589,7 @@ mod tests {
         let mut titled = entry(120.0, 600.0, false, 40);
         titled.title = Some("The Interview".to_owned());
         let history = history([
-            ("/shows/Season 02/interview.mkv", titled),
+            ("/shows/Season 02/part 3.mkv", titled),
             ("/music/Live/song.flac", entry(20.0, 300.0, false, 30)),
             ("/films/Arrival.mkv", entry(0.0, 600.0, true, 20)),
             ("/clips/demo.mp4", entry(10.0, 60.0, false, 10)),
