@@ -162,6 +162,23 @@ struct Current {
     intent: HistoryOpenIntent,
 }
 
+/// How a source came to be open, for a shell that sets it aside before it has come to anything
+/// and brings it back later. The return is no open of the viewer's, and no turn of a queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenedAs {
+    source: PlaylistItem,
+    intent: HistoryOpenIntent,
+    /// An ordinary queue came to it, and it has not loaded yet.
+    reached: bool,
+}
+
+impl OpenedAs {
+    /// Its queue is one of a private session by now: that it came to the source ends nothing.
+    pub fn in_private_queue(&mut self) {
+        self.reached = false;
+    }
+}
+
 impl Current {
     /// Nothing the history knew about it is applied or announced once it has loaded.
     fn forget_remembered(&mut self) {
@@ -478,11 +495,25 @@ impl SessionHistory {
         remembered
     }
 
-    /// The page of a playlist came back before it was read: its first video opens as the page did
-    /// at first, for the return was no choice of the viewer's.
-    pub(crate) fn returned_as(&mut self, intent: HistoryOpenIntent) {
-        if let Some(current) = self.current.as_mut() {
-            current.intent = intent;
+    /// How the media the history follows came to be open.
+    pub(crate) fn opened_as(&self) -> Option<OpenedAs> {
+        self.current.as_ref().map(|current| OpenedAs {
+            source: current.source.clone(),
+            intent: current.intent,
+            reached: current.reached,
+        })
+    }
+
+    /// What was set aside is open again: it goes on as it was `opened` at first. The first video
+    /// of a page that was not read yet opens as the page did, and a file that an ordinary queue
+    /// had come to loses the mark of a private session once it loads. Nothing changes when
+    /// another source is open.
+    pub(crate) fn returned_as(&mut self, opened: &OpenedAs) {
+        if let Some(current) = self.current.as_mut()
+            && current.source == opened.source
+        {
+            current.intent = opened.intent;
+            current.reached = opened.reached && !self.private_session;
         }
     }
 

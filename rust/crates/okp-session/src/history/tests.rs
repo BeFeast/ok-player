@@ -2548,7 +2548,70 @@ fn only_a_file_that_another_one_leads_to_and_that_loads_loses_the_mark_of_a_priv
         };
         let _ = history.observe(loaded, queue, Instant::now());
     }
-    let ways: [(&str, bool, Then); 9] = [
+    /// A song is played over the film, and the film comes back as the shell brings it back.
+    fn a_song_comes_and_goes(
+        history: &mut SessionHistory,
+        film: &PlaylistItem,
+        queue: &mut Coalescer,
+        change: impl FnOnce(&mut OpenedAs),
+    ) {
+        let mut opened = history.opened_as().expect("the film is followed");
+        history.open_dispatched(
+            PlaylistItem::Local("/media/song.flac".into()),
+            true,
+            Explicit,
+        );
+        loads(history, queue);
+        let marks = history.store().marks(film);
+        history.open_dispatched(film.clone(), true, Explicit);
+        history.store.restore_marks(film, marks);
+        change(&mut opened);
+        history.returned_as(&opened);
+    }
+    let ways: [(&str, bool, Then); 13] = [
+        (
+            "a song plays over it before it loads",
+            false,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, QueueAdvance);
+                a_song_comes_and_goes(history, film, queue, |_| {});
+                assert!(history.store().marks(film).private, "it has not loaded");
+                loads(history, queue);
+            },
+        ),
+        (
+            "its queue became private under the song",
+            true,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, QueueAdvance);
+                a_song_comes_and_goes(history, film, queue, OpenedAs::in_private_queue);
+                loads(history, queue);
+            },
+        ),
+        (
+            "it comes back in a private session",
+            true,
+            |history, film, queue| {
+                history.open_dispatched(film.clone(), true, QueueAdvance);
+                let opened = history.opened_as().unwrap();
+                history.act(&HistoryAction::SetPrivate { enabled: true }, queue);
+                history.open_dispatched(film.clone(), true, Explicit);
+                history.returned_as(&opened);
+                history.act(&HistoryAction::SetPrivate { enabled: false }, queue);
+                loads(history, queue);
+            },
+        ),
+        (
+            "another film comes back in its place",
+            true,
+            |history, film, queue| {
+                history.open_dispatched(PlaylistItem::Local("/a.mkv".into()), true, QueueAdvance);
+                let opened = history.opened_as().unwrap();
+                history.open_dispatched(film.clone(), true, Automatic);
+                history.returned_as(&opened);
+                loads(history, queue);
+            },
+        ),
         ("it follows", false, |history, film, queue| {
             history.open_dispatched(film.clone(), true, QueueAdvance);
             loads(history, queue);

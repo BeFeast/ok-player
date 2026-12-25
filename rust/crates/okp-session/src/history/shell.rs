@@ -33,7 +33,7 @@ use okp_mpv::Mpv;
 
 use super::{
     EngineReport, FileChoices, Followed, HistoryAction, HistoryEvent, HistoryRetention,
-    HistoryStore, SessionHistory, Writer,
+    HistoryStore, OpenedAs, SessionHistory, Writer,
 };
 use crate::coalesce::Coalescer;
 use crate::playlist::SessionPlaylist;
@@ -156,9 +156,17 @@ impl ShellHistory {
         let _ = self.history.open_dispatched(source, loaded, intent);
     }
 
-    /// A page that was parked before it was read is back, opened with `intent` at first.
-    pub fn returned_as(&mut self, intent: HistoryOpenIntent) {
-        self.history.returned_as(intent);
+    /// How the open media came to be open, for a shell that sets it aside; see
+    /// [`ShellHistory::returned_as`].
+    #[must_use]
+    pub fn opened_as(&self) -> Option<OpenedAs> {
+        self.history.opened_as()
+    }
+
+    /// What was set aside is open again, and goes on as it was `opened` at first. Nothing
+    /// changes when another source is open.
+    pub fn returned_as(&mut self, opened: &OpenedAs) {
+        self.history.returned_as(opened);
     }
 
     /// How the open media was opened, for the first video of a playlist page that opens in its

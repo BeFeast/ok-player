@@ -3187,6 +3187,50 @@ fn an_ordinary_queue_that_comes_to_a_track_seen_in_private_tells_of_it_again() {
     }
 }
 
+/// #1641: the song is chosen before the player has looked whether the track is there.
+#[test]
+fn a_track_that_a_queue_came_to_is_told_of_when_a_song_plays_over_it_first() {
+    for removed in [false, true] {
+        let folder = Folder::new();
+        let run = track_two_seen_in_private(&folder);
+        run.session(false);
+        let two = folder.item(2);
+        assert!(play_list(&run.state, vec![folder.item(1), two.clone()]));
+        run.until_loaded();
+        if removed {
+            let mut state = run.state.borrow_mut();
+            assert!(state.history.remove_source_persisted(&two, true).unwrap());
+        }
+        assert!(advance_playlist_on_eof(&run.state));
+        assert_eq!(marks(&run, &two), (removed, true), "it loads");
+        // Twice: it has not loaded when it comes back either.
+        for _ in 0..2 {
+            run.play_a_song(&folder);
+            assert_eq!(
+                crate::music_lane::swap_lanes(&run.state),
+                crate::music_lane::LaneReturn::Swapped
+            );
+            assert_eq!(
+                current_history_source(&run.state.borrow()),
+                Some(two.clone())
+            );
+            assert_eq!(marks(&run, &two), (removed, true), "it loads");
+        }
+        until_file_loaded(&run);
+        run.until("the history knows it", |run| {
+            run.poll();
+            marks(run, &two) == (removed, false)
+        });
+        run.until("it plays", |run| run.position() > 0.2);
+        if removed {
+            save_current_progress(&run.state);
+            assert!(!run.lists(&run.state.borrow(), &two));
+        } else {
+            run.is_public();
+        }
+    }
+}
+
 #[test]
 fn a_track_removed_from_history_stays_out_whatever_queue_comes_to_it() {
     let folder = Folder::new();
