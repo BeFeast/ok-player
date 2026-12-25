@@ -1,0 +1,148 @@
+{
+  "about": "Test data for every side that pairs or signs. All of it is computed from the protocol, not with the okp-pairing crate. session_key and key are hex; mac is base64url without padding; a code is complete at six letters.",
+  "signing_keys": [
+    {
+      "session_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "key": "75fcbcb4aad09e24c81b27a1cff80ec7ceeb24436ddddd2a90135f926ff1c009"
+    },
+    {
+      "session_key": "42afde6f5aca0cfa5c163763fbad55e73a41db6b41bc87b8e7b62214a8eedc6731fa3cb857d657ab9b3764b89a84e91ebcb4785166fbb02cedfcbdfda215b96f",
+      "key": "911a0eec629663639400e8763e213a1b84e41387780587038bb8183036626bf7"
+    },
+    {
+      "session_key": "ae7951123ab5befc27e62e63f52cf472d6236cb386c968cc47b7e34f866aa4bc7638356a73cfce92becf39d6a7d32a1861f12130e824241fe6cab34fbd471a57",
+      "key": "b107240a280586aa7dbc16b9d35904aab7cf62e0f01c87c77d1a896e5518fbd8"
+    }
+  ],
+  "requests": [
+    {
+      "key": "75fcbcb4aad09e24c81b27a1cff80ec7ceeb24436ddddd2a90135f926ff1c009",
+      "player_id": "5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11",
+      "certificate_utf8": "certificate one",
+      "fingerprint": "f5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841",
+      "session": "c2Vzc2lvbi1vbmU",
+      "at": 0,
+      "nonce": "bm9uY2Utbm9uY2UtMDAx",
+      "method": "GET",
+      "target": "/v1/info",
+      "body_utf8": "",
+      "text": "okplayer-2\n5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11\nf5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841\nc2Vzc2lvbi1vbmU\n0\nbm9uY2Utbm9uY2UtMDAx\nGET\n/v1/info\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "mac": "6RT9Ta3W_cmKqSBZtdGErOsqAhafTD-iCZp4cJ8Hkts"
+    },
+    {
+      "key": "911a0eec629663639400e8763e213a1b84e41387780587038bb8183036626bf7",
+      "player_id": "5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11",
+      "certificate_utf8": "certificate one",
+      "fingerprint": "f5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841",
+      "session": "c2Vzc2lvbi1vbmU",
+      "at": 86400,
+      "nonce": "bm9uY2Utbm9uY2UtMDAy",
+      "method": "POST",
+      "target": "/v1/command",
+      "body_utf8": "{\"command\":\"play_pause\"}",
+      "text": "okplayer-2\n5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11\nf5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841\nc2Vzc2lvbi1vbmU\n86400\nbm9uY2Utbm9uY2UtMDAy\nPOST\n/v1/command\n6a46f7745b5b9fc302624a986f12c6fa024dedbbe926c7d99a8f4778875654c0",
+      "mac": "_lZUYei1cZuGtXCk11QQUE8GKHyDv7if9EfhOtG0MRg"
+    },
+    {
+      "key": "911a0eec629663639400e8763e213a1b84e41387780587038bb8183036626bf7",
+      "player_id": "5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11",
+      "certificate_utf8": "certificate two",
+      "fingerprint": "0652be11ba539361667e3c6fe4bd2c2c9b8be30208cf55156f997f3a2733d77f",
+      "session": "c2Vzc2lvbi1vbmU",
+      "at": 86400,
+      "nonce": "bm9uY2Utbm9uY2UtMDAy",
+      "method": "POST",
+      "target": "/v1/command",
+      "body_utf8": "{\"command\":\"play_pause\"}",
+      "text": "okplayer-2\n5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11\n0652be11ba539361667e3c6fe4bd2c2c9b8be30208cf55156f997f3a2733d77f\nc2Vzc2lvbi1vbmU\n86400\nbm9uY2Utbm9uY2UtMDAy\nPOST\n/v1/command\n6a46f7745b5b9fc302624a986f12c6fa024dedbbe926c7d99a8f4778875654c0",
+      "mac": "I_tJAhJVxp4eGDpSD_RjxSRYkyPTqznmMqn12QrVSKw"
+    },
+    {
+      "key": "b107240a280586aa7dbc16b9d35904aab7cf62e0f01c87c77d1a896e5518fbd8",
+      "player_id": "5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11",
+      "certificate_utf8": "certificate one",
+      "fingerprint": "f5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841",
+      "session": "c2Vzc2lvbi10d28",
+      "at": 4294967296,
+      "nonce": "bm9uY2Utbm9uY2UtMDAz",
+      "method": "GET",
+      "target": "/v1/search?q=caf%C3%A9%20noir&limit=20",
+      "body_utf8": "",
+      "text": "okplayer-2\n5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11\nf5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841\nc2Vzc2lvbi10d28\n4294967296\nbm9uY2Utbm9uY2UtMDAz\nGET\n/v1/search?q=caf%C3%A9%20noir&limit=20\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "mac": "v75n7cat-JvF4Sf_JdV9l3I6AEVhKJjnf0_EtCWemPU"
+    },
+    {
+      "key": "b107240a280586aa7dbc16b9d35904aab7cf62e0f01c87c77d1a896e5518fbd8",
+      "player_id": "5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11",
+      "certificate_utf8": "certificate one",
+      "fingerprint": "f5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841",
+      "session": "c2Vzc2lvbi10d28",
+      "at": 4294967297,
+      "nonce": "bm9uY2Utbm9uY2UtMDA0",
+      "method": "POST",
+      "target": "/v1/play",
+      "body_utf8": "{\"title\":\"\u041a\u0430\u0444\u0435 \u2615\\n\"}",
+      "text": "okplayer-2\n5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11\nf5fff1c17bbff9c2938aaf89254c14ab8aeddd43de09b5bb9f2135eb19146841\nc2Vzc2lvbi10d28\n4294967297\nbm9uY2Utbm9uY2UtMDA0\nPOST\n/v1/play\n0ed4960958fcd3d16baefb15a70237b16f6eab05d79904c620134be3afb832b6",
+      "mac": "rnWaGHK3odrL3oiw66UcMr3DY7erW3sTUh1CCOORVdU"
+    }
+  ],
+  "code_alphabet": "BCDFGHJKLMNPQRSTVWXZ",
+  "codes": [
+    {
+      "typed": "BCDFGH",
+      "code": "BCDFGH"
+    },
+    {
+      "typed": "ktwzbx",
+      "code": "KTWZBX"
+    },
+    {
+      "typed": "ktw zbx",
+      "code": "KTWZBX"
+    },
+    {
+      "typed": " KTW-ZBX\n",
+      "code": "KTWZBX"
+    },
+    {
+      "typed": "k1t2w3z4b5x6",
+      "code": "KTWZBX"
+    },
+    {
+      "typed": "123456",
+      "code": ""
+    },
+    {
+      "typed": "aeiouy",
+      "code": ""
+    },
+    {
+      "typed": "KTWZBXQQ",
+      "code": "KTWZBX"
+    },
+    {
+      "typed": "KTW",
+      "code": "KTW"
+    },
+    {
+      "typed": "",
+      "code": ""
+    },
+    {
+      "typed": "\u0138\u0442wzbx",
+      "code": "WZBX"
+    },
+    {
+      "typed": "\uff2b\uff34\uff37\uff3a\uff22\uff38",
+      "code": ""
+    },
+    {
+      "typed": "ktwzb\u00df",
+      "code": "KTWZB"
+    },
+    {
+      "typed": "K\u0000TWZBX",
+      "code": "KTWZBX"
+    }
+  ]
+}

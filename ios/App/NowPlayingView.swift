@@ -17,6 +17,10 @@ struct NowPlayingView: View {
             } else {
                 MessageView(icon: "play.slash", title: "Nothing is playing", detail: "Pick a film, an episode or a video.") { EmptyView() }
             }
+            // A lost link is named above, with the film.
+            if link.phase == .connected, let advice = link.advice {
+                Label(advice.text, systemImage: "lock.open").font(.footnote).foregroundStyle(Color(.warning)).padding(.bottom, 8)
+            }
             Button { model.sheet = .players } label: {
                 PlayerLabel().padding(.horizontal, 14).frame(height: 44)
                     .background(Color(.surfaceRaised), in: Capsule()).contentShape(Capsule())

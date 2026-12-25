@@ -2072,6 +2072,7 @@ case "$(basename "$0") $*" in
   "swift build"*--target*) [ -z "$SHELL_FAILS" ] || { echo "error: broken shell"; exit 1; } ;;
   "swift build"*--show-bin-path*) echo "$BIN_PATH" ;;
   xcrun*) echo /sdk ;;
+  nm*) for end in start finish free; do [ "$end" = "$NO_SYMBOL" ] || echo "_okp_pairing_phone_$end"; done ;;
   "ditto -x"*) mkdir -p "$4/OK Player.app/Contents/Frameworks"; : > "$4/OK Player.app/Contents/Frameworks/libokp_ffi.dylib" ;;
 esac
 """
@@ -2091,7 +2092,7 @@ esac
                         "--allow-empty", "-m", "x"], check=True)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("cargo", "swift", "xcrun", "otool", "install_name_tool", "plutil", "ditto", "shasum"):
+        for name in ("cargo", "swift", "xcrun", "nm", "otool", "install_name_tool", "plutil", "ditto", "shasum"):
             (self.bin / name).write_text(self.TOOL)
             (self.bin / name).chmod(0o755)
         (self.bin / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.05\n")
@@ -2196,6 +2197,7 @@ esac
                 ({"LIBRARY": "no header"}, "library", "library ended with 101"),
                 ({"LIBRARY": "fails"}, "shell", "error: broken library"),
                 ({"LIBRARY": "killed"}, "shell", "library ended with killed"),
+                ({"NO_SYMBOL": "finish"}, "shell", "does not export okp_pairing_phone_finish"),
                 ({"SHELL_FAILS": "1"}, "package", "error: broken shell")):
             with self.subTest(**environment):
                 before = self.STAGES[:self.STAGES.index(stage)]

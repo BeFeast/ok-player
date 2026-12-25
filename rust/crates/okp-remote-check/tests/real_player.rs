@@ -1,0 +1,492 @@
+//! The test phone against the real player of `okp-core`, and the same steps
+//! against the test player: an app that is right for one is right for the other.
+mod common;
+
+use common::Player;
+use okp_core::jellyfin::Jellyfin;
+use okp_core::remote::{
+    Command, HostState, PairingPrompt, PlayRequest, PlayerInfo, RemoteHost, RemoteOptions,
+    RemoteProfile, RemoteServer, YoutubeAccount,
+};
+use okp_remote_check::phone::{Answer, Ask, Channel, Failure, Phone, Signature};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Shell {
+    code: Mutex<String>,
+}
+
+impl RemoteHost for Shell {
+    fn player(&self) -> PlayerInfo {
+        PlayerInfo {
+            name: "Desk".into(),
+            platform: "linux".into(),
+            version: "1".into(),
+        }
+    }
+    fn addresses(&self) -> Vec<Ipv4Addr> {
+        vec![Ipv4Addr::new(192, 168, 7, 9)]
+    }
+    fn private_session(&self) -> bool {
+        false
+    }
+    fn state(&self) -> HostState {
+        HostState::default()
+    }
+    fn command(&self, _: Command) {}
+    fn play(&self, _: PlayRequest) {}
+    fn show_pairing(&self, prompt: PairingPrompt) {
+        *self.code.lock().unwrap() = prompt.code;
+    }
+    fn hide_pairing(&self, _: &str) {}
+    fn jellyfin(&self) -> Option<Arc<Mutex<Jellyfin>>> {
+        None
+    }
+    fn youtube_account(&self) -> YoutubeAccount {
+        YoutubeAccount::SignedOut
+    }
+}
+
+/// A new real player. The code on its screen comes from the shell.
+struct Real {
+    shell: Arc<Shell>,
+    server: RemoteServer,
+    _directory: tempfile::TempDir,
+}
+
+impl Real {
+    fn start() -> Self {
+        Self::with(tempfile::tempdir().unwrap())
+    }
+
+    /// Over the files that are already in the directory.
+    fn with(directory: tempfile::TempDir) -> Self {
+        let profile = Arc::new(RemoteProfile::open(directory.path()).unwrap());
+        let shell = Arc::new(Shell::default());
+        let options = RemoteOptions {
+            address: Ipv4Addr::LOCALHOST,
+            port: 0,
+            ..RemoteOptions::default()
+        };
+        let host = Arc::clone(&shell) as Arc<dyn RemoteHost>;
+        let server = RemoteServer::start(host, profile, options).unwrap();
+        Self {
+            shell,
+            server,
+            _directory: directory,
+        }
+    }
+
+    fn address(&self) -> SocketAddr {
+        (Ipv4Addr::LOCALHOST, self.server.port()).into()
+    }
+
+    fn code(&self) -> String {
+        self.shell.code.lock().unwrap().clone()
+    }
+}
+
+/// The names of the fields, also inside objects, and the values a player may not
+/// choose for itself.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let shaped = fields.iter().map(|(name, value)| {
+                let fixed = [
+                    "protocol",
+                    "auth",
+                    "secure",
+                    "paired",
+                    "code",
+                    "attempts_left",
+                ];
+                let value = if fixed.contains(&name.as_str()) || name == "expires_in" {
+                    value.clone()
+                } else {
+                    shape(value)
+                };
+                (name.clone(), value)
+            });
+            Value::Object(shaped.collect())
+        }
+        Value::Array(items) => items.first().map_or(json!([]), |item| json!([shape(item)])),
+        Value::Null => "null".into(),
+        Value::Bool(_) => "bool".into(),
+        Value::Number(_) => "number".into(),
+        Value::String(_) => "text".into(),
+    }
+}
+
+/// Everything two phones see of a player, right and wrong, step by step.
+fn visit(
+    address: SocketAddr,
+    mut code: impl FnMut(&Answer) -> String,
+) -> Vec<(String, u16, Value)> {
+    let mut seen = Vec::new();
+    let mut note = |what: &str, answer: Answer| {
+        seen.push((what.to_owned(), answer.status, shape(&answer.json)));
+    };
+    let refused = |result: Result<Answer, Failure>| match result {
+        Err(Failure::Refused(answer)) => answer,
+        other => panic!("{other:?}"),
+    };
+    let mut phone = Phone::new(address);
+    phone.insist = true;
+    let (tls, plain) = (Some(Channel::Tls), Some(Channel::Plain));
+    for (what, channel) in [("open info", plain), ("info over TLS", tls)] {
+        let ask = Ask {
+            channel,
+            ..Ask::get("/v1/info")
+        };
+        note(what, phone.ask(&ask).unwrap());
+    }
+    let empty = json!({});
+    for channel in [tls, plain] {
+        for target in [
+            "/v1/pair",
+            "/v1/pair/confirm",
+            "/v1/pair/cancel",
+            "/v2/pair",
+            "/v2/pair/login",
+            "/v2/pair/finish",
+            "/v2/pair/cancel",
+            "/v2/else",
+            "/v1/else",
+            "/v1/state",
+            "/v1/info",
+            "/else",
+        ] {
+            for body in [None, Some(&empty)] {
+                let answer = phone.ask(&Ask {
+                    target,
+                    body,
+                    channel,
+                    ..Ask::default()
+                });
+                note(&format!("{channel:?} {target} {body:?}"), answer.unwrap());
+            }
+        }
+    }
+    let bad = json!({"client_id":"nobody","client_name":"Phone"});
+    note("no uuid", phone.post("/v2/pair", &bad).unwrap());
+
+    // Two pairings fail, the third holds.
+    let first = phone.pair("Phone").unwrap();
+    note("pair", first.clone());
+    note("busy", refused(Phone::new(address).pair("Phone")));
+    let id = first.json["pairing_id"].as_str().unwrap().to_owned();
+    let right = code(&first);
+    let wrong = if right == "BBBBBB" {
+        "CCCCCC"
+    } else {
+        "BBBBBB"
+    };
+    assert!(matches!(phone.login(wrong), Err(Failure::WrongCode { .. })));
+    let broken = json!({"pairing_id":id,"ke1":"AAAA"});
+    note(
+        "a broken KE1",
+        phone.post("/v2/pair/login", &broken).unwrap(),
+    );
+    note(
+        "KE3 without KE2",
+        phone.send_ke3(&id, "AAAA", None).unwrap(),
+    );
+    note("KE2", phone.login(&right).unwrap());
+    let old = phone.ke3().unwrap();
+    note("a broken KE3", phone.send_ke3(&id, "AAAA", None).unwrap());
+    note("its KE2 is spent", phone.send_ke3(&id, &old, None).unwrap());
+    note("KE2 again", phone.login(&right).unwrap());
+    note("the last KE2", phone.login(&right).unwrap());
+    note("a sixth", refused(phone.login(&right)));
+
+    let second = phone.pair("Phone").unwrap();
+    phone.login(&code(&second)).unwrap();
+    let id = second.json["pairing_id"].as_str().unwrap().to_owned();
+    note(
+        "KE3 of another pairing",
+        phone.send_ke3(&id, &old, None).unwrap(),
+    );
+    note("cancel", phone.cancel().unwrap());
+    note("cancelled", phone.send_ke3(&id, &old, None).unwrap());
+
+    let third = phone.pair("Phone").unwrap();
+    phone.login(&code(&third)).unwrap();
+    let ke3 = phone.ke3().unwrap();
+    note("finish", phone.finish().unwrap());
+    let id = third.json["pairing_id"].as_str().unwrap();
+    note("KE3 again", phone.send_ke3(id, &ke3, None).unwrap());
+
+    note("paired info", phone.get("/v1/info").unwrap());
+    note("state", phone.get("/v1/state").unwrap());
+    note(
+        "command",
+        phone
+            .post(
+                "/v1/command",
+                &json!({"id":"a","action":"mute","value":true}),
+            )
+            .unwrap(),
+    );
+    note(
+        "no command",
+        phone
+            .post("/v1/command", &json!({"id":"b","action":"dance"}))
+            .unwrap(),
+    );
+    note(
+        "no item",
+        phone
+            .post("/v1/play", &json!({"id":"c","item":"x"}))
+            .unwrap(),
+    );
+    for target in [
+        "/v1/browse?node=x",
+        "/v1/artwork?id=x",
+        "/v1/artwork",
+        "/v1/search?source=x&q=x",
+        "/v1/search?source=jellyfin",
+        "/v1/play",
+        "/v1/unpair",
+        "/v1/else",
+    ] {
+        note(target, phone.get(target).unwrap());
+    }
+    note("a POST to state", phone.post("/v1/state", &empty).unwrap());
+    let state = || Ask::get("/v1/state");
+    let foreign = Some(okp_pairing::Fingerprint::from_bytes(&[7; 32]));
+    let (old, new) = (Some(Signature::Version1), Some(Signature::Version2));
+    for (what, ask) in [
+        (
+            "version 1 over TLS",
+            Ask {
+                signature: old,
+                ..state()
+            },
+        ),
+        (
+            "version 1 in the clear",
+            Ask {
+                channel: plain,
+                signature: old,
+                ..state()
+            },
+        ),
+        (
+            "version 2 in the clear",
+            Ask {
+                channel: plain,
+                signature: new,
+                ..state()
+            },
+        ),
+        (
+            "foreign certificate",
+            Ask {
+                fingerprint: foreign,
+                ..state()
+            },
+        ),
+        (
+            "unknown phone",
+            Ask {
+                client_id: Some("x"),
+                ..state()
+            },
+        ),
+        (
+            "wrong key",
+            Ask {
+                wrong_key: true,
+                ..state()
+            },
+        ),
+        (
+            "wrong key for info",
+            Ask {
+                wrong_key: true,
+                ..Ask::get("/v1/info")
+            },
+        ),
+        (
+            "bare key",
+            Ask {
+                signature: Some(Signature::Bearer),
+                ..state()
+            },
+        ),
+        (
+            "too late",
+            Ask {
+                ahead: -100,
+                ..state()
+            },
+        ),
+        (
+            "too early",
+            Ask {
+                ahead: 100,
+                ..state()
+            },
+        ),
+        (
+            "too early for info",
+            Ask {
+                ahead: 100,
+                ..Ask::get("/v1/info")
+            },
+        ),
+        (
+            "once",
+            Ask {
+                ahead: 1,
+                ..state()
+            },
+        ),
+        (
+            "twice",
+            Ask {
+                repeat: true,
+                ..state()
+            },
+        ),
+    ] {
+        note(what, phone.ask(&ask).unwrap());
+    }
+    note("unpair", phone.post("/v1/unpair", &empty).unwrap());
+    note("unpaired", phone.get("/v1/state").unwrap());
+    seen
+}
+
+#[test]
+fn the_test_player_answers_like_the_real_one() {
+    let real = Real::start();
+    let real = visit(real.address(), |_| real.code());
+    let mut player = Player::start(json!({"youtube":"signed_out"}));
+    let test = visit(player.address(), |asked| player.code(asked));
+    assert_eq!(real.len(), test.len());
+    let differ: Vec<_> = real
+        .iter()
+        .zip(&test)
+        .filter(|(real, test)| real != test)
+        .collect();
+    assert!(differ.is_empty(), "(real, test): {differ:#?}");
+}
+
+#[test]
+fn both_refuse_the_same_requests_before_they_look_at_a_route() {
+    let real = Real::start();
+    let player = Player::start(json!({}));
+    let ask = |address: SocketAddr, request: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        let _ = stream.write_all(request.as_bytes());
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        let (head, body) = reply.split_once("\r\n\r\n").expect("a reply");
+        let body: Value = serde_json::from_str(body).unwrap();
+        (
+            head.split(' ').nth(1).unwrap().to_owned(),
+            body["error"]["code"].clone(),
+        )
+    };
+    let long = format!(
+        "GET /v1/info HTTP/1.1\r\nHost: localhost\r\nX: {}\r\n\r\n",
+        "a".repeat(70_000)
+    );
+    for (request, code) in [
+        (
+            "GET /v1/info HTTP/1.1\r\nHost: localhost\r\nOrigin: null\r\n\r\n",
+            "origin",
+        ),
+        (
+            "GET /v1/info HTTP/1.1\r\nHost: player.example.com\r\n\r\n",
+            "host",
+        ),
+        ("GET /v1/info HTTP/1.1\r\n\r\n", "host"),
+        (
+            "POST /v1/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+            "content_type",
+        ),
+        (
+            "POST /v1/pair HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "length_required",
+        ),
+        (
+            "POST /v1/pair HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "length_required",
+        ),
+        (
+            "POST /v1/pair HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\n",
+            "too_large",
+        ),
+        ("nonsense\r\n\r\n", "bad_request"),
+        (&long, "too_large"),
+    ] {
+        let answer = ask(real.address(), request);
+        assert_eq!(answer.1, code, "{}", &request[..40.min(request.len())]);
+        assert_eq!(ask(player.address(), request), answer);
+    }
+}
+
+/// Check 20 of the design, with a phone from before the update.
+#[test]
+fn a_phone_with_a_token_needs_one_pairing_and_the_token_is_over() {
+    // As the player before the update has written it.
+    let client = "6a3c0a53-5d0f-4c53-a3a3-1f0d8a2f7a01";
+    let phones = json!({
+        "version": 1, "id": "5f0c1f6e-3f55-4c1b-9d0e-2a7a4f0b9c11",
+        "phones": [{
+            "id": client, "name": "Phone", "created": 1, "last_seen": 1,
+            "token_sha256": okp_core::sha256sums::sha256_hex(b"secret"),
+        }],
+    });
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("phones.json"), phones.to_string()).unwrap();
+    let real = Real::with(directory);
+    let mut phone = Phone::new(real.address());
+    phone.set_client_id(client);
+    phone.use_token("secret").unwrap();
+    assert_eq!(
+        (phone.version(), phone.get("/v1/state").unwrap().status),
+        (Some(1), 200)
+    );
+    let mut old = Phone::new(real.address());
+    old.set_client_id(phone.client_id());
+    old.use_token("secret").unwrap();
+    phone.pair_with("Phone", |_| real.code()).unwrap();
+    assert_eq!(
+        (phone.version(), phone.get("/v1/state").unwrap().status),
+        (Some(2), 200)
+    );
+    assert_eq!(old.get("/v1/state").unwrap().code(), "unpaired");
+}
+
+/// Check 3, against the real player, and 21.
+#[test]
+fn neither_a_relay_nor_silent_connections_get_in_the_way_of_the_real_player() {
+    let real = Real::start();
+    let relay = Player::start(json!({"relay":real.address().to_string()}));
+    let mut phone = Phone::new(relay.address());
+    phone.pair("Phone").unwrap();
+    assert!(matches!(
+        phone.login(&real.code()),
+        Err(Failure::WrongCode { .. })
+    ));
+    phone.cancel().unwrap();
+    phone.move_to(real.address());
+    phone.pair_with("Phone", |_| real.code()).unwrap();
+    phone.trust_any = true;
+    phone.move_to(relay.address());
+    assert_eq!(phone.get("/v1/state").unwrap().code(), "unpaired");
+    phone.move_to(real.address());
+    // An address where no paired phone has signed yet gets four connections in all,
+    // so the phone has to be a known one before the silent ones come.
+    assert_eq!(phone.get("/v1/state").unwrap().status, 200);
+    let mut silent = Phone::new(real.address());
+    silent.hold(6, Channel::Tls, false).unwrap();
+    for _ in 0..5 {
+        assert_eq!(phone.get("/v1/state").unwrap().status, 200);
+    }
+}

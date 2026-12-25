@@ -68,7 +68,9 @@ extension RemoteProblem {
         case .privateSession: return "eye.slash"
         case .pairAgain: return "lock.open"
         case .unavailable: return "person.crop.circle.badge.exclamationmark"
-        case .updateNeeded: return "arrow.down.app"
+        case .updateNeeded, .updatePlayer: return "arrow.down.app"
+        case .anotherDevice: return "exclamationmark.shield"
+        case .busy: return "hourglass"
         case .wrongPlayer, .other: return "exclamationmark.triangle"
         }
     }
@@ -86,9 +88,11 @@ struct ProblemView: View {
                 Button("Open Settings", action: AppModel.openSettings).buttonStyle(FilledButton())
             case .noPlayers:
                 Button("Add by address") { model.sheet = .addAddress }.buttonStyle(FilledButton())
-            case .pairAgain:
+            case .pairAgain, .anotherDevice:
                 Button("Pair again") { model.sheet = .pairAgain }.buttonStyle(FilledButton())
-            case .updateNeeded:
+            case .wrongPlayer:
+                Button("Show players") { model.sheet = .players }.buttonStyle(FilledButton())
+            case .updateNeeded, .updatePlayer:
                 EmptyView()
             default:
                 Button("Try again", action: retry).buttonStyle(FilledButton())

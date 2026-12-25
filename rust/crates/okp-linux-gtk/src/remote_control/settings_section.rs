@@ -155,7 +155,7 @@ fn detail_label() -> gtk::Label {
 pub(super) fn status_text(status: &Status) -> String {
     match status {
         Status::Off => "Browse and control this player from a paired phone on your network. \
-                        Traffic is not encrypted, so turn it on only in a network you trust."
+                        Turn it on only in a network you trust."
             .to_owned(),
         Status::Private => "Off during a Private Session.".to_owned(),
         Status::Problem(problem) => problem.clone(),

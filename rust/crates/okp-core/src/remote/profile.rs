@@ -1,5 +1,8 @@
 //! The player's identity and its paired phones, kept in the shell's config
-//! directory. Tokens are stored only as SHA-256 digests.
+//! directory. Tokens are stored only as SHA-256 digests. The key of the player's
+//! certificate lies beside the list in its own file, see [`Identity`].
+use super::tls::Identity;
+use okp_pairing::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
@@ -11,6 +14,10 @@ use uuid::Uuid;
 const FILE: &str = "phones.json";
 const LOCK: &str = "lock";
 const VERSION: u32 = 1;
+/// In front of the key of a phone that paired by version 2. A player from before
+/// it does not take the text for a key and writes it back as it is, so going
+/// back to such a player and forward again costs no phone its pairing.
+const SECURE_KEY: &str = "okplayer-2:";
 const MAX_PHONES: usize = 64;
 /// `last_seen` is a hint for people. A phone asks every second, and the file
 /// must not be written that often.
@@ -30,7 +37,20 @@ pub struct PairedPhone {
 struct StoredPhone {
     #[serde(flatten)]
     phone: PairedPhone,
+    /// What the phone signs with, in hex: the SHA-256 of its token, or after
+    /// [`SECURE_KEY`] the key itself.
     token_sha256: String,
+}
+
+impl StoredPhone {
+    /// `None` for a phone of the other version, and for a damaged entry.
+    fn key(&self, secure: bool) -> Option<[u8; 32]> {
+        match self.token_sha256.strip_prefix(SECURE_KEY) {
+            Some(key) if secure => unhex(key),
+            None if !secure => unhex(&self.token_sha256),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -46,6 +66,9 @@ struct Document {
 pub struct RemoteProfile {
     path: PathBuf,
     document: Mutex<Document>,
+    identity: Identity,
+    /// The key of a phone that is not in the list, which nobody knows.
+    nobody: SigningKey,
     _lock: ProfileLock,
 }
 
@@ -76,7 +99,7 @@ impl std::fmt::Display for ProfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InUse => f.write_str("Another OK Player with the same settings is running."),
-            Self::Io(error) => write!(f, "Could not open the list of paired phones: {error}"),
+            Self::Io(error) => write!(f, "Could not open the files of Remote control: {error}"),
         }
     }
 }
@@ -123,9 +146,13 @@ impl RemoteProfile {
         if fresh {
             save(&path, &document)?;
         }
+        // Now, so that the key is on the disk before any port opens.
+        let identity = Identity::open(directory)?;
         Ok(Self {
             path,
             document: Mutex::new(document),
+            identity,
+            nobody: SigningKey::random(),
             _lock: lock,
         })
     }
@@ -133,6 +160,10 @@ impl RemoteProfile {
     /// Random, made once.
     pub fn player_id(&self) -> String {
         self.lock().id.clone()
+    }
+
+    pub(super) fn identity(&self) -> &Identity {
+        &self.identity
     }
 
     /// In the order they were paired.
@@ -152,12 +183,27 @@ impl RemoteProfile {
         if document.phones.len() == before {
             return Ok(false);
         }
-        save(&self.path, &document)?;
+        save(&self.path, &*document)?;
         Ok(true)
     }
 
-    /// Pairing again replaces the phone's earlier token.
+    /// What a version 1 pairing left behind. No player makes such a phone any more.
+    #[cfg(test)]
     pub(super) fn add(&self, id: &str, name: &str, token: &str) -> io::Result<()> {
+        self.store(id, name, digest(token))
+    }
+
+    pub(super) fn add_secure(&self, id: &str, name: &str, key: &SigningKey) -> io::Result<()> {
+        let hex: String = key
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.store(id, name, format!("{SECURE_KEY}{hex}"))
+    }
+
+    /// Pairing again replaces what the phone signed with before, in either version.
+    fn store(&self, id: &str, name: &str, token_sha256: String) -> io::Result<()> {
         let now = unix_now();
         let mut document = self.lock();
         let mut next = document.clone();
@@ -179,37 +225,44 @@ impl RemoteProfile {
                 created: now,
                 last_seen: now,
             },
-            token_sha256: digest(token),
+            token_sha256,
         });
-        // A token that would not survive a restart is not handed out.
+        // A pairing that would not survive a restart does not count.
         save(&self.path, &next)?;
         *document = next;
         Ok(())
     }
 
-    /// The phone `id`, if `signed` accepts its key: the token's SHA-256.
-    pub(super) fn verify(&self, id: &str, signed: impl Fn(&[u8]) -> bool) -> Option<String> {
-        self.find(|stored| {
-            stored.phone.id == id && unhex(&stored.token_sha256).is_some_and(|key| signed(&key))
-        })
-    }
-
-    fn find(&self, matches: impl Fn(&StoredPhone) -> bool) -> Option<String> {
+    /// The phone `id`, if it paired by the version of this channel and `signed`
+    /// accepts its key. For any other phone `signed` runs all the same, or the time
+    /// of the refusal would tell who is paired. What it says then counts for nothing.
+    pub(super) fn verify(
+        &self,
+        id: &str,
+        secure: bool,
+        signed: impl FnOnce(&[u8; 32]) -> bool,
+    ) -> Option<String> {
         let now = unix_now();
         let mut document = self.lock();
         // Look at every entry, whichever one matches.
         let mut found = None;
         for (index, stored) in document.phones.iter().enumerate() {
-            if matches(stored) {
-                found = Some(index);
+            if stored.phone.id == id {
+                found = stored.key(secure).map(|key| (index, key));
             }
         }
-        let phone = &mut document.phones[found?].phone;
+        let accepted = signed(
+            found
+                .as_ref()
+                .map_or(self.nobody.as_bytes(), |(_, key)| key),
+        );
+        let (index, _) = found.filter(|_| accepted)?;
+        let phone = &mut document.phones[index].phone;
         let id = phone.id.clone();
         if now.abs_diff(phone.last_seen) >= SEEN_STEP {
             phone.last_seen = now;
             // Only a hint: a full disk must not lock the phone out.
-            let _ = save(&self.path, &document);
+            let _ = save(&self.path, &*document);
         }
         Some(id)
     }
@@ -219,19 +272,17 @@ impl RemoteProfile {
     }
 }
 
+#[cfg(test)]
 fn digest(token: &str) -> String {
     crate::sha256sums::sha256_hex(token.as_bytes())
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+fn unhex(text: &str) -> Option<[u8; 32]> {
     let digits: Option<Vec<_>> = text.chars().map(|digit| digit.to_digit(16)).collect();
     let digits = digits.filter(|digits| digits.len() == 64)?;
-    Some(
-        digits
-            .chunks(2)
-            .map(|pair| (pair[0] * 16 + pair[1]) as u8)
-            .collect(),
-    )
+    Some(std::array::from_fn(|at| {
+        (digits[at * 2] * 16 + digits[at * 2 + 1]) as u8
+    }))
 }
 
 fn unix_now() -> u64 {
@@ -264,7 +315,7 @@ fn private_file(path: &Path) -> io::Result<File> {
 }
 
 /// `NamedTempFile` is readable by its owner only, and the rename keeps that.
-fn save(path: &Path, document: &Document) -> io::Result<()> {
+pub(super) fn save(path: &Path, document: &impl Serialize) -> io::Result<()> {
     let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(&serde_json::to_vec_pretty(document)?)?;
@@ -280,7 +331,7 @@ mod tests {
     /// Whether `token` is the one kept for the phone `id`.
     fn takes(profile: &RemoteProfile, id: &str, token: &str) -> bool {
         let key = unhex(&digest(token)).unwrap();
-        profile.verify(id, |kept| kept == &key[..]).as_deref() == Some(id)
+        profile.verify(id, false, |kept| *kept == key).as_deref() == Some(id)
     }
 
     #[test]
@@ -317,6 +368,51 @@ mod tests {
         assert!(!profile.remove("one").unwrap());
         assert!(!takes(&profile, "one", "new-token"));
         assert_eq!(profile.phones()[0].name, "Tablet");
+    }
+
+    #[test]
+    fn a_phone_that_is_not_in_the_list_costs_the_same_work_and_never_gets_in() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = RemoteProfile::open(root.path()).unwrap();
+        profile.add("one", "Phone", "token").unwrap();
+        profile
+            .add_secure("two", "Phone", &SigningKey::from_bytes(&[7; 32]))
+            .unwrap();
+        profile.lock().phones.push(StoredPhone {
+            phone: PairedPhone {
+                id: "damaged".to_owned(),
+                name: "Phone".to_owned(),
+                created: 0,
+                last_seen: 0,
+            },
+            token_sha256: "okplayer-2:7f".to_owned(),
+        });
+        let asked = |id: &str, secure: bool| {
+            let mut keys = Vec::new();
+            let phone = profile.verify(id, secure, |key| {
+                keys.push(*key);
+                true
+            });
+            (phone.is_some(), keys)
+        };
+        let known = asked("two", true);
+        assert_eq!(known, (true, vec![[7; 32]]));
+        for (id, secure) in [
+            ("nobody", true),
+            ("nobody", false),
+            ("one", true),
+            ("two", false),
+            ("damaged", true),
+            ("damaged", false),
+        ] {
+            let (accepted, keys) = asked(id, secure);
+            assert!(!accepted, "{id} {secure}");
+            let [key] = &keys[..] else {
+                panic!("one signature is checked for {id}");
+            };
+            // Nobody can guess it.
+            assert!(key.iter().any(|byte| *byte != key[0]), "{id}");
+        }
     }
 
     #[test]

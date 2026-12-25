@@ -89,7 +89,7 @@ final class TVRemoteModel {
         switch status {
         case .off:
             return "Choose films and episodes in OK Player Remote on your iPhone and play them here. "
-                + "Traffic is not encrypted, so turn it on only in a network you trust."
+                + "Turn it on only in a network you trust."
         case .privateSession: return "Off."
         case .problem(let problem): return problem
         case .on(let announcement, let addresses):

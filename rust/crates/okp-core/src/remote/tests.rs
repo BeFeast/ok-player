@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const CLIENT: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01";
-const OTHER: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c02";
+pub(super) mod secure;
+
+pub(super) const CLIENT: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c01";
+pub(super) const OTHER: &str = "6f0c2b52-7a4f-4b86-9f7a-0e6f3a1f1c02";
 
 #[derive(Default)]
 pub(super) struct Shell {
@@ -21,6 +23,8 @@ pub(super) struct Shell {
     prompts: Mutex<Vec<PairingPrompt>>,
     hidden: Mutex<Vec<String>>,
     private: AtomicBool,
+    /// Showing a code panics.
+    broken: AtomicBool,
     /// Offered to phones besides the usual ones.
     offered: Mutex<Vec<Ipv4Addr>>,
     jellyfin: Mutex<Option<Arc<Mutex<Jellyfin>>>>,
@@ -65,6 +69,7 @@ impl RemoteHost for Shell {
         self.plays.lock().unwrap().push(request);
     }
     fn show_pairing(&self, prompt: PairingPrompt) {
+        assert!(!self.broken.load(Ordering::Acquire), "the shell is broken");
         self.prompts.lock().unwrap().push(prompt);
     }
     fn hide_pairing(&self, pairing_id: &str) {
@@ -81,18 +86,21 @@ impl RemoteHost for Shell {
     }
 }
 
-struct Player {
+pub(super) struct Player {
     shell: Arc<Shell>,
     profile: Arc<RemoteProfile>,
-    server: RemoteServer,
+    pub(super) server: RemoteServer,
     seconds: Arc<AtomicU64>,
     /// Who got which token.
     phones: Mutex<Vec<(String, String)>>,
-    _directory: tempfile::TempDir,
+    /// The last request to pair.
+    asked: Mutex<Option<secure::Asked>>,
+    directory: tempfile::TempDir,
 }
 
-struct Answer {
-    status: u16,
+#[derive(Debug, PartialEq)]
+pub(super) struct Answer {
+    pub(super) status: u16,
     head: String,
     body: Vec<u8>,
 }
@@ -118,6 +126,10 @@ fn exchange_at(address: Ipv4Addr, port: u16, request: &[u8]) -> Option<Answer> {
     let _ = stream.write_all(request);
     let mut bytes = Vec::new();
     let _ = stream.read_to_end(&mut bytes);
+    parse(&bytes)
+}
+
+fn parse(bytes: &[u8]) -> Option<Answer> {
     let end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8(bytes[..end].to_vec()).unwrap();
     Some(Answer {
@@ -128,7 +140,7 @@ fn exchange_at(address: Ipv4Addr, port: u16, request: &[u8]) -> Option<Answer> {
 }
 
 impl Player {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         Self::with(YoutubeBrowseClient::default())
     }
 
@@ -159,7 +171,8 @@ impl Player {
             server,
             seconds,
             phones: Mutex::default(),
-            _directory: directory,
+            asked: Mutex::default(),
+            directory,
         }
     }
 
@@ -212,52 +225,18 @@ impl Player {
         self.send(&request)
     }
 
-    fn ask(&self, client: &str) -> Answer {
-        self.post(
-            "/v1/pair",
-            "",
-            &json!({"client_id":client,"client_name":" My\u{202e}\n phone ","method":"code"}),
-        )
+    pub(super) fn prompt(&self) -> PairingPrompt {
+        self.shell.prompts.lock().unwrap().last().unwrap().clone()
     }
 
-    fn confirm(&self, code: &str) -> Answer {
-        let id = self
-            .shell
-            .prompts
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .pairing_id
-            .clone();
-        self.post(
-            "/v1/pair/confirm",
-            "",
-            &json!({"pairing_id":id,"code":code}),
-        )
+    pub(super) fn hidden(&self) -> Vec<String> {
+        self.shell.hidden.lock().unwrap().clone()
     }
 
-    fn code(&self) -> String {
-        self.shell
-            .prompts
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .code
-            .clone()
-    }
-
-    fn wrong_code(&self) -> String {
-        let code: u32 = self.code().parse().unwrap();
-        format!("{:06}", (code + 1) % 1_000_000)
-    }
-
+    /// The token of a phone that paired by version 1, when players still did that.
     fn pair(&self, client: &str) -> String {
-        assert_eq!(self.ask(client).status, 202);
-        let reply = self.confirm(&self.code());
-        assert_eq!(reply.status, 200);
-        let token = reply.json()["token"].as_str().unwrap().to_owned();
+        let token = format!("the-token-of-{client}");
+        self.profile.add(client, "Phone", &token).unwrap();
         let known = (token.clone(), client.to_owned());
         self.phones.lock().unwrap().push(known);
         token
@@ -385,44 +364,6 @@ fn every_check_of_the_contract_refuses_with_its_own_code() {
 }
 
 #[test]
-fn pairing_gives_one_phone_a_token_that_removal_takes_back() {
-    let player = Player::start();
-    let public = player.get("/v1/info", "").json();
-    assert_eq!(public["paired"], false);
-    assert!(public.get("addresses").is_none());
-
-    let asked = player.ask(CLIENT);
-    assert_eq!(
-        (asked.status, asked.json()["expires_in"].clone()),
-        (202, json!(60))
-    );
-    let prompt = player.shell.prompts.lock().unwrap()[0].clone();
-    assert_eq!(prompt.client_name, "My phone");
-    assert!(!asked.json().to_string().contains(&prompt.code));
-
-    let wrong = player.confirm(&player.wrong_code());
-    assert_eq!((wrong.status, wrong.code()), (403, "wrong_code".into()));
-    assert_eq!(wrong.json()["error"]["attempts_left"], 4);
-    let confirmed = player.confirm(&prompt.code).json();
-    let token = confirmed["token"].as_str().unwrap();
-    assert_eq!(confirmed["player"]["paired"], true);
-    assert_eq!(*player.shell.hidden.lock().unwrap(), [prompt.pairing_id]);
-    assert_eq!(player.confirm(&prompt.code).status, 410);
-
-    let info = player.get("/v1/info", token).json();
-    let port = player.server.port();
-    assert_eq!(
-        info["addresses"],
-        json!([{"host":"192.168.7.9","port":port,"kind":"lan"},
-               {"host":"100.64.0.10","port":port,"kind":"overlay"}])
-    );
-    assert_eq!(info["id"], player.profile.player_id());
-    assert_eq!(player.get("/v1/state", token).status, 200);
-    assert!(player.profile.remove(CLIENT).unwrap());
-    assert_eq!(player.get("/v1/state", token).code(), "unpaired");
-}
-
-#[test]
 fn a_signed_request_proves_the_phone_without_its_token() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use sha2::Digest;
@@ -502,69 +443,6 @@ fn a_signed_request_proves_the_phone_without_its_token() {
     assert!(player.profile.remove(CLIENT).unwrap());
     let late = sign(&token, "nonce-nonce-0005", 500, "GET", "/v1/state", "");
     assert_eq!(send(&late, "GET", "/v1/state", ""), refused("unpaired"));
-}
-
-#[test]
-fn pairing_expires_runs_out_of_attempts_and_locks() {
-    let player = Player::start();
-    // Expired.
-    player.ask(CLIENT);
-    assert_eq!(player.ask(OTHER).code(), "pairing_busy");
-    player.at(60);
-    assert_eq!(player.confirm(&player.code()).code(), "pairing_expired");
-    // Five wrong codes, and then the right one is too late.
-    assert_eq!(player.ask(OTHER).status, 202);
-    for left in (0..5).rev() {
-        let reply = player.confirm(&player.wrong_code());
-        assert_eq!(reply.json()["error"]["attempts_left"], left);
-    }
-    assert_eq!(player.confirm(&player.code()).code(), "pairing_expired");
-    // Cancelled on the player: the third that nobody confirmed.
-    assert_eq!(player.ask(CLIENT).status, 202);
-    let id = player.shell.prompts.lock().unwrap()[2].pairing_id.clone();
-    player.server.cancel_pairing(&id);
-    let locked = player.ask(CLIENT);
-    assert_eq!(
-        (locked.status, locked.code()),
-        (429, "pairing_locked".into())
-    );
-    assert_eq!(locked.json()["error"]["retry_after"], 60);
-    player.at(120);
-    player.pair(CLIENT);
-}
-
-#[test]
-fn a_phone_can_take_back_its_request_and_its_pairing() {
-    let player = Player::start();
-    let first = player.ask(CLIENT).json();
-    let cancel = json!({"pairing_id":first["pairing_id"]});
-    let cancelled = player.post("/v1/pair/cancel", "", &cancel);
-    assert_eq!((cancelled.status, cancelled.json()), (200, json!({})));
-    assert_eq!(player.shell.hidden.lock().unwrap().len(), 1);
-    assert_eq!(player.confirm(&player.code()).code(), "pairing_expired");
-    // Another phone does not wait, and repeating the request changes nothing.
-    let other = player.ask(OTHER).json();
-    assert_eq!(player.post("/v1/pair/cancel", "", &cancel).status, 200);
-    player.post(
-        "/v1/pair/cancel",
-        "",
-        &json!({"pairing_id":other["pairing_id"]}),
-    );
-    // Two cancelled ones count: the third locks.
-    player.ask(CLIENT);
-    player.at(60);
-    assert_eq!(player.ask(CLIENT).code(), "pairing_locked");
-
-    player.at(120);
-    let token = player.pair(CLIENT);
-    let kept = player.pair(OTHER);
-    assert_eq!(player.post("/v1/unpair", "", &json!({})).status, 401);
-    assert_eq!(player.post("/v1/unpair", &token, &json!({})).status, 200);
-    assert_eq!(player.get("/v1/state", &token).status, 401);
-    let info = player.get("/v1/info", &token);
-    assert_eq!((info.status, &info.json()["paired"]), (200, &json!(false)));
-    assert!(info.json().get("addresses").is_none());
-    assert_eq!(player.get("/v1/state", &kept).status, 200);
 }
 
 #[test]

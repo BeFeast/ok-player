@@ -3,7 +3,7 @@ import SwiftUI
 
 struct PlayersSheet: View {
     enum Route: Hashable {
-        case pair(id: String, name: String)
+        case pair(id: String)
         case pairAddress(PlayerAddress)
         case addAddress
     }
@@ -32,7 +32,7 @@ struct PlayersSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .navigationDestination(for: Route.self) { route in
                 switch route {
-                case .pair(let id, let name): PairingView(pairing: model.pairing(id: id, name: name))
+                case .pair(let id): PairingView(pairing: model.pairing(id: id))
                 case .pairAddress(let address): PairingView(pairing: model.pairing(address: address))
                 case .addAddress: AddressView { path.append(.pairAddress($0)) }
                 }
@@ -100,7 +100,7 @@ struct PlayersSheet: View {
         if entry.isPaired, let player = model.remembered.first(where: { $0.id == entry.id }) {
             model.use(player)
         } else {
-            path.append(.pair(id: entry.id, name: entry.name))
+            path.append(.pair(id: entry.id))
         }
     }
 }

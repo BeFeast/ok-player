@@ -6,7 +6,7 @@ final class LinkTests: XCTestCase {
     private let desk = RememberedPlayer(id: "p1", name: "Desk", addresses: [PlayerAddress(host: "192.0.2.10")])
 
     private func link(_ transport: Transport, token: String? = "secret", pace: Double = 0.01) -> PlayerLink {
-        PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), tokens: MemoryTokens(token.map { ["p1": $0] } ?? [:]),
+        PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), secrets: PlayerSecrets(MemoryItems(tokens: token.map { ["p1": $0] } ?? [:])),
                    transport: transport, sleep: { _ in try await Task.sleep(for: .seconds(pace)) })
     }
 
@@ -116,7 +116,7 @@ final class LinkTests: XCTestCase {
         }
         // The second poll must not come, so only the overlapping one could overwrite the reply.
         let sleeps = Counter()
-        let link = PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), tokens: MemoryTokens(["p1": "secret"]), transport: transport,
+        let link = PlayerLink(memory: PlayerMemory(defaults: freshDefaults()), secrets: PlayerSecrets(MemoryItems(tokens: ["p1": "secret"])), transport: transport,
                               sleep: { _ in try await Task.sleep(for: .seconds(sleeps.next() == 1 ? 0.01 : 60)) })
         link.choose(desk)
         _ = await eventually { states.value == 2 }

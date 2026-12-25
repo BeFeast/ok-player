@@ -1,5 +1,6 @@
 .build/
 .build-xcode/
+.build-rust/
 Generated/
 *.xcodeproj/
 *.ipa

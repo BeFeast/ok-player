@@ -1,0 +1,22 @@
+[package]
+name = "okp-pairing"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+# The generation of the hash crates that opaque-ke 4 is built on.
+hkdf = "0.12.4"
+hmac = "0.12.1"
+sha2 = "0.10.9"
+# Exact: both sides of a pairing depend on what this crate puts on the wire.
+opaque-ke = { version = "=4.0.1", default-features = false, features = ["ristretto255"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+zeroize = "1.9.0"
+
+[dev-dependencies]
+cbindgen = "0.29"
+serde_json.workspace = true

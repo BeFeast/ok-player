@@ -4,6 +4,8 @@ members = [
     "crates/okp-ffi",
     "crates/okp-linux-gtk",
     "crates/okp-mpv",
+    "crates/okp-pairing",
+    "crates/okp-remote-check",
     "crates/okp-session",
     "crates/okp-test-fixtures",
 ]
@@ -57,6 +59,8 @@ libc = "0.2.186"
 pkg-config = "0.3.33"
 relm4 = "0.11.0"
 roxmltree = "0.21.0"
+# Below 0.23.46: RUSTSEC-2026-0285 and RUSTSEC-2026-0349.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.11.0"
