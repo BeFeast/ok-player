@@ -2737,7 +2737,7 @@ public sealed partial class PlayerView : UserControl
         if (youTube is not null && !_openingPage && _returning is null && lane is null && startAt is null
             && StartOf(pathOrUrl) is null && _queueReturn.PlaysPage(youTube.WatchUrl, fromStart, _queueStep))
             return;
-        if (!_keepPage)
+        if (!_opens.KeepsPage)
             Choose();
         RememberYouTubeAddress(youTube, pathOrUrl);
         double? linkStart = youTube is null ? null : StartOf(pathOrUrl);
@@ -2765,7 +2765,7 @@ public sealed partial class PlayerView : UserControl
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _opens.Accept(engineIsWaiting: youTube is not null);
-            if (_keepPage)
+            if (_opens.KeepsPage)
                 _jellyfinQueue.MovesOn(_lanes.Parked?.Source);
             else
                 _jellyfinQueue.Cancel();
@@ -2785,7 +2785,7 @@ public sealed partial class PlayerView : UserControl
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
             _loading = true;
-            _navigation.Opening(_keepPage);
+            _navigation.Opening(_opens.KeepsPage);
             LoadingName.Text = DisplayNameFor(pathOrUrl);
             _loadWatchdog.Stop();
             _loadWatchdog.Start(); // (re)arm the never-hang backstop for this open
@@ -3057,13 +3057,13 @@ public sealed partial class PlayerView : UserControl
     {
         // Feedback during the off-thread read/validate gap (can be seconds on a slow mount). OpenMedia re-arms
         // its own spinner + watchdog once we hand it the first entry.
-        bool movesOn = _opens.BeginList(_loading);
+        // OpenMedia has just counted the choice; whatever is chosen meanwhile wins over it.
+        OkPlayer.Core.ListOpen list = _opens.BeginList(_loading);
         _loading = true;
         LoadingName.Text = DisplayNameFor(m3uPath);
         _loadWatchdog.Stop();
         _loadWatchdog.Start();
         ApplyMediaPresence();
-        int chosen = _opens.Choice; // OpenMedia has just counted this one; whatever is chosen meanwhile wins over it
         int switches = _queueResume.ReadsList(_queueStep);
 
         System.Collections.Generic.List<string> valid;
@@ -3085,22 +3085,22 @@ public sealed partial class PlayerView : UserControl
         }
         catch
         {
-            if (!_viewUnloaded && chosen == _opens.Choice) FailPlaylistOpen("Couldn't open this playlist");
+            if (!_viewUnloaded && _opens.IsWanted(list)) FailPlaylistOpen(list, "Couldn't open this playlist");
             return;
         }
 
-        if (_viewUnloaded || chosen != _opens.Choice)
-            return; // something else was chosen while we were validating, and Choose has given the spinner back
+        if (_viewUnloaded || !_opens.IsWanted(list))
+            return; // something else was chosen or opened while we were validating, and the spinner is not ours any more
 
         if (valid.Count == 0)
         {
-            FailPlaylistOpen("Empty playlist");
+            FailPlaylistOpen(list, "Empty playlist");
             return;
         }
 
         // Before the list is replaced: a song in front is parked with its own, also when that one has this entry.
         _queueReturn.OpensAcross(switches);
-        _opens.Open(movesOn, () => OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks));
+        _opens.OpenFrom(list, () => OpenMedia(valid[0], lane: MediaLane.Video, startAt: startAt, tracks: tracks));
         if (_currentPath != valid[0])
             return; // it did not open, and the user has been told
         _shuffle = false; // an .m3u defines its own order — honor it rather than shuffle it away
@@ -3112,18 +3112,19 @@ public sealed partial class PlayerView : UserControl
     }
 
     /// <summary>Tear down the loading spinner and surface a toast when a playlist open can't proceed.</summary>
-    private void FailPlaylistOpen(string message)
+    private void FailPlaylistOpen(OkPlayer.Core.ListOpen list, string message)
     {
-        EndPlaylistFile();
+        EndPlaylistFile(list);
         _queueReturn.Settle();
         ShowToast(message);
     }
 
     /// <summary>The .m3u that is being read gives the loading spinner back, unless something was opened since. A file that
     /// was loading before it goes on, and so does its spinner.</summary>
-    private void EndPlaylistFile()
+    /// <param name="list">Null for every one that is being read.</param>
+    private void EndPlaylistFile(OkPlayer.Core.ListOpen? list = null)
     {
-        if (_opens.EndList() is not { } fileLoads)
+        if (_opens.EndList(list) is not { } fileLoads)
             return;
         if (fileLoads && _currentPath is { } path)
         {
