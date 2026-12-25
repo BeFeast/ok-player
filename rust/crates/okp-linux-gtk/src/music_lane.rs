@@ -304,6 +304,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
         state.playlist = incoming.queue;
         asked
     };
+    let before = state.borrow().source_generation;
     let opened = open_current(state, position, private);
     state.borrow_mut().opening_from_private = asked;
     if let Some(row) = kept_out {
@@ -328,6 +329,11 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     // Nothing changed hands: what was loaded is loaded, and the other lane is parked again.
     let mut state = state.borrow_mut();
     state.remote.parked_again(unnamed);
+    if state.source_generation != before {
+        // Its failure card is in front, and names it.
+        let source = state.source_generation;
+        state.remote.same_media(unnamed, source);
+    }
     let refused = ParkedLane {
         lane,
         queue: std::mem::take(&mut state.playlist),

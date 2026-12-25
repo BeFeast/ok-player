@@ -271,6 +271,7 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     state.history.close();
     if let Some(mpv) = state.mpv.as_ref() {
         mpv.set_media_source(None);
+        mpv.forget_audio_metadata(); // also of a song that played to its end
     }
     state.current_file = None;
     state.current_url = None;
