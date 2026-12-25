@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using OkPlayer.Core;
 using Windows.Foundation;
 
 namespace OkPlayer.App.Controls;
@@ -13,29 +15,30 @@ namespace OkPlayer.App.Controls;
 /// <param name="styled">In the look of the player's own menus.</param>
 internal sealed class ReusedMenu(bool styled = false)
 {
+    private readonly MenuTurns _turns = new();
     private MenuFlyout? _menu;
-    private Action? _closed;
-    private Action? _next; // asked for while the last one was still closing
+    private DispatcherQueueTimer? _lost;
 
     /// <param name="at">In <paramref name="target"/>, or null for a place next to it.</param>
     /// <param name="closed">Runs once, when this menu is gone and the focus is back.</param>
     public void Show(IReadOnlyList<MenuFlyoutItemBase> items, FrameworkElement target, Point? at, Action? closed = null)
     {
         MenuFlyout menu = _menu ??= Make();
-        if (menu.IsOpen)
+        if (!_turns.Begin(() => Show(items, target, at, closed), closed))
         {
-            _next = () => Show(items, target, at, closed);
             menu.Hide();
+            _lost!.Start();
             return;
         }
         menu.Items.Clear();
         foreach (MenuFlyoutItemBase item in items)
             menu.Items.Add(item);
-        _closed = closed;
         var options = new FlyoutShowOptions { ShowMode = FlyoutShowMode.Standard };
         if (at is { } point)
             options.Position = point;
         menu.ShowAt(target, options);
+        if (menu.IsOpen)
+            _turns.Shown();
     }
 
     private MenuFlyout Make()
@@ -43,13 +46,16 @@ internal sealed class ReusedMenu(bool styled = false)
         var menu = new MenuFlyout();
         if (styled && Application.Current.Resources.TryGetValue("OkMenuFlyoutPresenterStyle", out var found) && found is Style style)
             menu.MenuFlyoutPresenterStyle = style;
-        menu.Closed += (_, _) =>
+        menu.Opened += (_, _) => _turns.Shown();
+        menu.Closed += (_, _) => _turns.Closed(menu.Items.Clear);
+        // One that is hidden before it was drawn may never say that it closed, and must not keep the next one away.
+        _lost = menu.DispatcherQueue.CreateTimer();
+        _lost.Interval = TimeSpan.FromSeconds(1);
+        _lost.IsRepeating = false;
+        _lost.Tick += (_, _) =>
         {
-            menu.Items.Clear(); // they hold what they act on
-            Action? closed = _closed, next = _next;
-            _closed = _next = null;
-            closed?.Invoke();
-            next?.Invoke();
+            if (_turns.Waiting && !menu.IsOpen)
+                _turns.Closed(menu.Items.Clear);
         };
         return menu;
     }
