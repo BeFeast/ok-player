@@ -797,9 +797,9 @@ public sealed class FakeServer : IDisposable
                 lock (Rules) rule = Rules.Find(r => Regex.IsMatch(asked, r.Pattern) && (r.Inside == null || Regex.IsMatch(sent.ToString(), r.Inside))) ?? new Rule { Status = 404, Type = "application/json", Body = Encoding.UTF8.GetBytes("{\"detail\":\"Not Found\"}") };
                 while (Silent || Hold) Thread.Sleep(100);
                 var part = Regex.Match(head.ToString(), @"(?im)^range:\s*bytes=(\d+)-(\d*)\s*\r"); // a player that seeks
-                int from = rule.Type.StartsWith("video/") && part.Success ? Math.Min(int.Parse(part.Groups[1].Value), rule.Body.Length) : 0;
-                int past = rule.Type.StartsWith("video/") && part.Success && part.Groups[2].Value != "" ? (int)Math.Min(long.Parse(part.Groups[2].Value) + 1, rule.Body.Length) : rule.Body.Length;
-                string range = part.Success && rule.Type.StartsWith("video/") ? "Accept-Ranges: bytes\r\nContent-Range: bytes " + from + "-" + (past - 1) + "/" + rule.Body.Length + "\r\n" : "";
+                int from = Regex.IsMatch(rule.Type, "^(video|audio)/") && part.Success ? Math.Min(int.Parse(part.Groups[1].Value), rule.Body.Length) : 0;
+                int past = Regex.IsMatch(rule.Type, "^(video|audio)/") && part.Success && part.Groups[2].Value != "" ? (int)Math.Min(long.Parse(part.Groups[2].Value) + 1, rule.Body.Length) : rule.Body.Length;
+                string range = part.Success && Regex.IsMatch(rule.Type, "^(video|audio)/") ? "Accept-Ranges: bytes\r\nContent-Range: bytes " + from + "-" + (past - 1) + "/" + rule.Body.Length + "\r\n" : "";
                 var answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + (range == "" ? rule.Status : 206) + " X\r\nContent-Type: " + rule.Type + "\r\n" + range + "Content-Length: " + (past - from) + "\r\nConnection: close\r\n\r\n");
                 stream.Write(answer, 0, answer.Length);
                 stream.Write(rule.Body, from, past - from);
@@ -815,7 +815,9 @@ public sealed class FakeServer : IDisposable
 function Get-Item32([int]$Number) { '{0:d32}' -f $Number }
 
 # A Jellyfin server with one library of films and two of music, one of them empty.
-function New-JellyfinServer([switch]$Playable) { # -Playable: with a film first that can be played
+# -Playable: with a film first that can be played. -Refusing: with songs that can be played, a film marked for adults, and a
+# library that the server lists and does not open.
+function New-JellyfinServer([switch]$Playable, [switch]$Refusing) {
   $server = [FakeServer]::new()
   $id = { param($n) Get-Item32 $n }
   $json = { param($value) ConvertTo-Json $value -Depth 8 -Compress }
@@ -848,10 +850,26 @@ function New-JellyfinServer([switch]$Playable) { # -Playable: with a film first 
     $server.Json("^GET /UserItems/$(& $id 110)/UserData", (& $json @{ ItemId = (& $id 110); PlaybackPositionTicks = 1200000000L; PlayCount = 1; Played = $false }))
     $server.Bytes("^GET /Items/$(& $id 110)/Images/", 'image/jpeg', [IO.File]::ReadAllBytes((Join-Path $Media 'poster-2.jpg')))
   }
+  if ($Refusing) { $films = @(& $film 111 'Midnight Cabaret' 95 10 @{ OfficialRating = 'XXX' }) + $films }
   $view = { param($n, $name, $kind) @{ Id = (& $id $n); Name = $name; Type = 'CollectionFolder'; CollectionType = $kind; IsFolder = $true } }
   $album = { param($n, $name, $artist, $year) @{ Id = (& $id $n); Name = $name; Type = 'MusicAlbum'; IsFolder = $true; ParentId = (& $id 2); AlbumArtists = @(@{ Name = $artist }); AlbumArtist = $artist; ProductionYear = $year; ImageTags = @{ Primary = "t$n" } } }
   $song = { param($n, $in, $number, $name, $artist, $seconds) @{ Id = (& $id $n); Name = $name; Type = 'Audio'; MediaType = 'Audio'; ParentId = (& $id $in); IndexNumber = $number; Artists = @($artist); RunTimeTicks = $seconds * 10000000L } }
   $views = @((& $view 1 'Films' 'movies'), (& $view 2 'Records' 'music'), (& $view 3 'Empty shelf' 'music'))
+  if ($Refusing) {
+    $views += & $view 4 'Closed shelf' 'movies'
+    $server.Json("^GET /Items\?.*parentId=$(& $id 4)\b", '{}', 403)
+    $saved = @()
+    foreach ($n in 301..303) {
+      $file = Get-ChildItem (Join-Path $Media 'Music\Evening Tide') -Filter "0$($n - 300) *.mp3"
+      $server.Json("^GET /Items/$(& $id $n)/PlaybackInfo", (& $json @{ PlaySessionId = 'song'; MediaSources = @(@{ Id = (& $id $n); Protocol = 'File'; Type = 'Default'; Container = 'mp3'
+              SupportsDirectPlay = $true; IsRemote = $false; RunTimeTicks = 1200000000L; Size = $file.Length; Name = 'song'; MediaStreams = @(@{ Type = 'Audio'; Index = 0; Codec = 'mp3'; IsExternal = $false }) }) }))
+      $server.Bytes("^GET /Audio/$(& $id $n)/stream", 'audio/mpeg', [IO.File]::ReadAllBytes($file.FullName))
+      $saved += @{ Id = (& $id $n); Name = @('First Light', 'Slow Water', 'The Last Song')[$n - 301]; Type = 'Audio'; MediaType = 'Audio'; ParentId = (& $id 201)
+        MediaSources = @(@{ Id = (& $id $n); Protocol = 'File'; Type = 'Default'; Container = 'mp3'; SupportsDirectPlay = $true; IsRemote = $false }) }
+      $server.Json("^GET /Items\?ids=$(& $id $n)&", (& $page @($saved[-1])))
+    }
+    $server.Json('^GET /Items\?ids=[^&]+(%2C|,)', (& $page $saved))
+  }
   $albums = @(
     & $album 201 'Evening Tide' 'The Harbor Trio' 2019
     & $album 202 'A Collection of Songs Recorded at the Old Lighthouse, Complete Edition' 'The Municipal Chamber Orchestra and Friends' 2021
@@ -5506,6 +5524,240 @@ Scenario 'chosen-jellyfin' {
         Assert ($time -gt 30 -and $now -ge $time - 2 -and $now -le $time + 25) "It was at $time s and is at $now s."
         Assert (($later -gt $now) -eq (-not $paused)) ($paused ? 'It plays.' : 'It is paused.')
       }
+    }
+    Write-Calls $server
+  } finally { $server.Dispose(); if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+# A saved playlist of the three songs, as the account that signs in here would keep it.
+function Save-SongPlaylist($Server) {
+  $hash = { param([string]$Text) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant() }
+  $account = & $hash "http://127.0.0.1:$($Server.Port)`0$([guid](Get-Item32 8))`0$([guid](Get-Item32 9))"
+  $entries = foreach ($n in 301..303) {
+    @{ label = "Song $($n - 300)"; source = @{ kind = 'jellyfin'; profile = (& $hash "$account`0"); item = "$([guid](Get-Item32 $n))"; edition = (Get-Item32 $n) } }
+  }
+  @{ version = 1; playlists = @(@{ id = [guid]::NewGuid().ToString(); label = 'Evening songs'; content = @{ kind = 'snapshot'; entries = @($entries) } }) } |
+    ConvertTo-Json -Depth 8 | Set-Content (Join-Path $Profiles 'playlists.json')
+}
+
+# A library that the server lists and does not open. What was open through the others stays.
+$Refused = 'This Jellyfin account cannot access that resource.'
+function Open-Row([string]$Name, [IntPtr]$Window) {
+  [Desk]::SetForegroundWindow($Window) | Out-Null
+  (Find "$Name*" 'ListItem' $Window -Seconds 15).SetFocus()
+  Send-Key 'Enter'
+}
+function Write-Page([string]$When, [IntPtr]$Window) {
+  $said = @(Find-All '' 'Text' $Window | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match 'cannot|not available|not in your|again|nothing' })
+  $rows = @(Find-All '' 'ListItem' $Window | ForEach-Object { $_.Current.Name })
+  Write-Line "  ${When}: the page '$((Find-Id 'PageTitle' $Window).Current.Name)', $($rows.Count) rows: $(($rows | Select-Object -First 5) -join ' / '); it says '$($said -join ' / ')'"
+}
+function Open-Refused([IntPtr]$Window) {
+  Open-Row 'Closed shelf' $Window
+  Find $Refused 'Text' $Window | Out-Null
+  Start-Sleep -Seconds 1
+  Write-Page 'refused' $Window
+}
+function Open-FilmsAfter([IntPtr]$Window) {
+  if (Find-All 'Back' 'Button' $Window) { Press (Find 'Back' 'Button' $Window); Start-Sleep -Milliseconds 500 }
+  Open-Row 'Films' $Window
+  Start-Sleep -Seconds 2
+  Write-Page 'the other library' $Window
+  Save-Picture 'the other library' $Window
+  Assert ((Find-Id 'PageTitle' $Window).Current.Name -eq 'Films') 'The other library is not the page.'
+  Find 'Cold Front*' 'ListItem' $Window -Seconds 3 | Out-Null
+}
+
+Scenario 'jellyfin-refused' {
+  $server = New-JellyfinServer -Refusing
+  try {
+    foreach ($look in $Looks[0], $Looks[2]) {
+      $where = Get-LookName $look
+      Set-TextSize $look.Size
+      New-Profile -Theme $look.Theme
+      Start-Player
+      $script:JellyfinBrowser = [IntPtr]::Zero
+      Step "${where}: a film marked for adults is in no list" {
+        $script:JellyfinBrowser = Open-JellyfinSignedIn $server
+        Set-Size $JellyfinBrowser ($look.Width -eq 760 ? 760 : 980) 700
+        Find 'Northern Harbour*' 'ListItem' $JellyfinBrowser -Seconds 15 | Out-Null
+        Assert (-not (Test-Shown 'Midnight Cabaret*' '' $JellyfinBrowser)) 'It is on the first page.'
+        Open-Row 'Films' $JellyfinBrowser
+        Find 'Northern Harbour*' 'ListItem' $JellyfinBrowser | Out-Null # the row that comes after it
+        Assert (-not (Test-Shown 'Midnight Cabaret*' '' $JellyfinBrowser)) 'It is in its library.'
+        Assert (-not (Test-Shown 'Midnight Cabaret*' '' $MainWindow)) 'It is on Home.'
+        Press (Find 'Back' 'Button' $JellyfinBrowser); Start-Sleep -Milliseconds 500
+      }
+      Step "${where}: a library that is refused while nothing plays says so" {
+        try { Open-Refused $JellyfinBrowser } finally { Save-Picture "$where, refused" $JellyfinBrowser }
+      }
+      Step "${where}: the other library opens after it" { Open-FilmsAfter $JellyfinBrowser }
+      Stop-Player
+    }
+    Write-Calls $server
+  } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; $server.Dispose() }
+}
+
+Scenario 'jellyfin-refused-film' {
+  if (-not $StandIn) { Skip 'a library that is refused while a film plays' $NoStandIn; return }
+  $server = New-JellyfinServer -Playable -Refusing
+  try {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    $script:JellyfinBrowser = [IntPtr]::Zero
+    Step 'a library is refused while a film of another one plays' {
+      $script:JellyfinBrowser = Open-JellyfinSignedIn $server
+      Open-Row 'Harbour Bell' $JellyfinBrowser
+      Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Start-Sleep -Seconds 3
+      try { Open-Refused $JellyfinBrowser } finally { Save-Picture 'refused while a film plays' $JellyfinBrowser }
+    }
+    Step 'the library of the film still opens' { Open-FilmsAfter $JellyfinBrowser }
+    Step 'the film plays on' {
+      $time = Get-PlayingTime; Step-Forward 1; $later = Get-PlayingTime
+      Save-Picture 'the film after the refusal' $MainWindow
+      Write-Line "  it was at $time s and is at $later s"
+      Assert ($later -gt $time) 'It does not play.'
+    }
+    Step 'the libraries open when the film is closed' {
+      Close-Media
+      Start-Sleep -Seconds 2
+      Write-Page 'the film is closed' $JellyfinBrowser
+      Save-Picture 'the film is closed' $JellyfinBrowser
+      Open-FilmsAfter $JellyfinBrowser
+    }
+    Write-Calls $server
+  } finally { $server.Dispose() }
+}
+
+function Skip-Song { # between two songs the player has no panel for a moment
+  $said = Wait-For 'the panel' { $read = Read-Panel 'next'; if ($read.Error -notlike 'no session*') { $read } } 5
+  Assert $said.Taken "Next was not taken. $($said.Error)"
+}
+
+Scenario 'jellyfin-refused-song' {
+  if (-not $StandIn) { Skip 'a library that is refused while a song plays' $NoStandIn; return }
+  Start-PanelReader
+  $server = New-JellyfinServer -Refusing
+  try {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    $script:JellyfinBrowser = [IntPtr]::Zero; $script:Chosen = $false
+    Step 'the songs of an album play one after another' {
+      $script:JellyfinBrowser = Open-JellyfinSignedIn $server
+      Open-Row 'Records' $JellyfinBrowser
+      Open-Row 'Evening Tide' $JellyfinBrowser
+      Open-Row 'First Light' $JellyfinBrowser
+      Assert-Named 'First Light' 'chosen'
+      Skip-Song
+      Assert-Named 'Slow Water' 'the next one'
+      Skip-Song
+      Assert-Named 'A Very Long Name' 'the last one'
+      Open-Row 'First Light' $JellyfinBrowser
+      Assert-Named 'First Light' 'chosen again'
+      $script:Chosen = $true
+    }
+    Step 'the song plays on when another library is refused' {
+      foreach ($press in 1..2) { Press (Find 'Back' 'Button' $JellyfinBrowser); Start-Sleep -Milliseconds 500 }
+      try { Open-Refused $JellyfinBrowser } finally { Save-Picture 'refused while a song plays' $JellyfinBrowser }
+      Save-Picture 'the player after the refusal' $MainWindow
+      $read = Read-Panel
+      Write-Line "  the panel: $(Get-PanelText $read)"
+      Assert ($read.Title -like 'First Light*' -and $read.Status -eq 'Playing') 'The song does not play.'
+    }
+    Step 'the song plays on after what was loaded before the refusal' { # the first piece of it is some 16 s long
+      Assert $Chosen 'The first step has not come so far.'
+      $time = Get-PlayingTime; Start-Sleep -Seconds 24; $later = Get-PlayingTime; $read = Read-Panel
+      Save-Picture 'the song half a minute after the refusal' $MainWindow
+      Write-Line "  it was at $time s and is at $later s; the panel: $(Get-PanelText $read)"
+      Assert ($later -ge $time + 20 -and $read.Status -eq 'Playing') "It has stopped at $later s."
+    }
+    Step 'the next song of the album comes after the refusal' {
+      Assert $Chosen 'The first step has not come so far.'
+      try {
+        Skip-Song
+        Assert-Named 'Slow Water' 'the next one'
+      } finally { Save-Picture 'the next song after the refusal' $MainWindow }
+    }
+    Write-Calls $server
+  } finally { $server.Dispose(); if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+Scenario 'jellyfin-refused-song-end' {
+  if (-not $StandIn) { Skip 'the end of a song after a refusal' $NoStandIn; return }
+  Start-PanelReader
+  $server = New-JellyfinServer -Refusing
+  try {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    $script:JellyfinBrowser = [IntPtr]::Zero; $script:Chosen = $false
+    Step 'at the end of a song the next one begins' {
+      $script:JellyfinBrowser = Open-JellyfinSignedIn $server
+      Open-Row 'Records' $JellyfinBrowser
+      Open-Row 'Evening Tide' $JellyfinBrowser
+      Open-Row 'First Light' $JellyfinBrowser
+      Assert-Named 'First Light' 'chosen'
+      Assert (Read-Panel 'seek 108').Taken 'The place was not taken.'
+      Assert-Named 'Slow Water' 'after its end'
+      Open-Row 'First Light' $JellyfinBrowser
+      Assert-Named 'First Light' 'chosen again'
+      $script:Chosen = $true
+    }
+    Step 'it begins after the refusal of another library too' {
+      Assert $Chosen 'The step before has not come so far.'
+      foreach ($press in 1..2) { Press (Find 'Back' 'Button' $JellyfinBrowser); Start-Sleep -Milliseconds 500 }
+      Assert (Read-Panel 'seek 108').Taken 'The place was not taken.'
+      Start-Sleep -Seconds 1
+      Open-Refused $JellyfinBrowser
+      [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+      try { Assert-Named 'Slow Water' 'after its end' } finally {
+        Write-Line "  the song stands at $(Get-PlayingTime) s"
+        Save-Picture 'the end of the song after the refusal' $MainWindow
+      }
+    }
+    Write-Calls $server
+  } finally { $server.Dispose(); if (-not $Panel.HasExited) { $Panel.Kill() } }
+}
+
+Scenario 'jellyfin-refused-playlist' {
+  if (-not $StandIn) { Skip 'a saved playlist after a refusal' $NoStandIn; return }
+  Start-PanelReader
+  $server = New-JellyfinServer -Refusing
+  try {
+    New-Profile
+    Save-SongPlaylist $server
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    $script:JellyfinBrowser = $script:Lists = [IntPtr]::Zero; $script:Chosen = $false
+    $play = {
+      [Desk]::SetForegroundWindow($Lists) | Out-Null
+      Press (Find 'Play this playlist' 'Button' $Lists)
+      Assert-Named 'Song 1' 'the playlist is played'
+    }
+    Step 'the songs of a saved playlist play one after another' {
+      $script:JellyfinBrowser = Open-JellyfinSignedIn $server
+      $script:Lists = Open-Playlists
+      Select-Playlist 'Evening songs' $Lists
+      Save-Picture 'the saved playlist' $Lists
+      & $play
+      Skip-Song
+      Assert-Named 'Song 2' 'the next one'
+      Skip-Song
+      Assert-Named 'Song 3' 'the last one'
+      & $play
+      $script:Chosen = $true
+    }
+    Step 'the next song comes after the refusal of a library' {
+      Assert $Chosen 'The step before has not come so far.'
+      Open-Refused $JellyfinBrowser
+      $read = Read-Panel
+      Write-Line "  the panel: $(Get-PanelText $read)"
+      Assert ($read.Title -like 'Song 1*' -and $read.Status -eq 'Playing') 'The song does not play.'
+      Skip-Song
+      try { Assert-Named 'Song 2' 'the next one' } finally { Save-Picture 'the saved playlist after the refusal' $MainWindow }
     }
     Write-Calls $server
   } finally { $server.Dispose(); if (-not $Panel.HasExited) { $Panel.Kill() } }

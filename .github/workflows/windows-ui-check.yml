@@ -123,6 +123,7 @@ jobs:
           - { name: waiting-title, scenarios: "'waiting-title'" }
           - { name: jellyfin-shelf, scenarios: "'jellyfin-shelf'" }
           - { name: jellyfin-server, scenarios: "'jellyfin-server'" }
+          - { name: jellyfin-refused, scenarios: "'jellyfin-refused', 'jellyfin-refused-film', 'jellyfin-refused-song', 'jellyfin-refused-song-end', 'jellyfin-refused-playlist'" }
           - { name: play-next, scenarios: "'play-next'" }
           - { name: karaoke, scenarios: "'karaoke'" }
           - { name: newer-settings, scenarios: "'newer-settings'" }
