@@ -1908,6 +1908,7 @@ fn a_folder_chosen_in_a_private_session_stays_private_also_when_play_is_pressed_
             run.until("it was read", |run| {
                 !run.state.borrow().playlist.is_opening()
             });
+            run.poll();
             run.until_the_video_waits();
             assert!(!run.state.borrow().playlist.is_kept_from_next_start());
         }

@@ -663,7 +663,11 @@ fn settle_put_away(state: &mut PlayerState) -> bool {
             queue.take_open_across_private();
             queue.new_queue_opened(false);
         }
-        state.queue_resume.give_back(row, position, !front);
+        // The row as it is on screen: a Jellyfin title has another address in the copy.
+        let shown = waiting_playlist(state).and_then(|queue| queue.list().current().cloned());
+        state
+            .queue_resume
+            .give_back(shown.unwrap_or(row), position, !front);
         return false;
     }
     if under_a_song {
