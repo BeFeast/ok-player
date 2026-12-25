@@ -39,6 +39,8 @@ public sealed partial class PlayerView
             Withheld = _queueResume.Withheld,
             Guest = _queueResume.Guest,
             Private = _history.IsFromPrivate(path),
+            Reached = _history.IsReached(path),
+            Look = LookNow(),
         };
     }
 

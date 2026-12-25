@@ -501,6 +501,51 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.True(_queue.OpensFromPrivate(inQueue: true)); // the song after it, either way
     }
 
+    /// <summary>The viewer turns to a song before the file has loaded that an ordinary queue has come to, and goes back.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)] // twice
+    [InlineData(true, false)] // a private session began and ended under the song
+    public void A_file_that_was_on_its_way_when_a_song_parked_it_is_ordinary_once_it_loads(bool session, bool twice)
+    {
+        Private(true);
+        Open(Film);
+        Private(false);
+        Open(Next);
+        Assert.False(_history.IsReached(Next));
+        _history.Opened(Film, byViewer: false, fromPrivate: _queue.OpensFromPrivate(inQueue: true));
+        _open = null;
+        for (int i = 0; i < (twice ? 2 : 1); i++)
+        {
+            Assert.True(_history.IsReached(Film));
+            Assert.False(_history.IsReached(Next));
+            var lanes = new MediaLanes();
+            lanes.Open(MediaLane.Music, inQueue: false, new ParkedLane(MediaLane.Video, Film, null)
+            {
+                Guest = _queue.Guest, Private = _history.IsFromPrivate(Film), Reached = _history.IsReached(Film),
+            }.Copy(0));
+            Open(Song);
+            Assert.False(_history.IsReached(Film));
+            _open = null;
+            if (session)
+            {
+                Private(true);
+                lanes.Withhold(privateSession: true);
+                Private(false);
+            }
+            var parked = lanes.Parked!;
+            bool fromPrivate = _queue.OpensFromPrivate(
+                Film, inQueue: false, parked.Queue, front: Song, returning: true, parked.ReturnsPrivate);
+            _history.Opened(Film, byViewer: true, again: true, fromPrivate, parked.Arrives);
+            _queue.QueueReturned(parked.Withheld, parked.Guest);
+            Assert.True(_history.IsPrivate(Film)); // nothing of it is written down before it is there
+        }
+        _history.Loaded();
+        _history.Record(Film, 600, 6000);
+        Assert.Equal(session, _history.IsPrivate(Film));
+        Assert.Equal(session ? null : 600, Saved().Get(Film)?.Position);
+    }
+
     [Fact]
     public void A_parked_queue_takes_along_whose_it_is()
     {

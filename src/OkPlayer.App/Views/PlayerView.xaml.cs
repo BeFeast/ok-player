@@ -1478,6 +1478,7 @@ public sealed partial class PlayerView : UserControl
         _reachedEnd = false;
         _resume.Clear();
         _filmTracks.Opened();
+        _openedLook = null;
         _opens.NextGeneration(); // invalidate any in-flight chapter/thumbnail warm for the closed file
         _thumbReady = _thumbs.CloseAsync(); // the previews hold the file too: one in the Recycle Bin could not be freed
         CloseLyrics();
@@ -2056,6 +2057,11 @@ public sealed partial class PlayerView : UserControl
 
     private readonly OkPlayer.Core.FilmTracks _filmTracks = new();
     private OkPlayer.Core.FilmLook? _lookAgain; // while the same film is opened once more
+    private OkPlayer.Core.FilmLook? _openedLook; // what the film in front had before, until it is all there again
+
+    /// <summary>What the viewer has changed for the film in front, for when it is loaded once more. Call it before something else
+    /// is opened.</summary>
+    private OkPlayer.Core.FilmLook? LookNow() => Vm.HasMedia && !_filmTracks.Returns ? Vm.Look(_filmTracks.Files) : _openedLook;
 
     /// <summary>Load an external subtitle file into the running engine and select it. mpv's sub-add with
     /// "select" flips <c>sid</c>, which re-reads the track list, so the new track appears in the switcher.
@@ -2078,6 +2084,8 @@ public sealed partial class PlayerView : UserControl
     private void OnFileLoaded()
     {
         Vm.SetTracks(_filmTracks.Choice);
+        if (_openedLook is { } look)
+            Vm.RestoreLoaded(look);
         if (_filmTracks.Returns)
             AddSubtitlesAgain();
     }
@@ -2761,7 +2769,7 @@ public sealed partial class PlayerView : UserControl
         {
             SaveProgress();        // persist the outgoing file's position before we replace it
             // The tracks a launch names, then those of the previous viewing. Nothing recorded: the engine chooses.
-            OkPlayer.Core.FilmLook? look = _lookAgain;
+            OkPlayer.Core.FilmLook? look = _lookAgain ?? _returning?.Look;
             var before = _history.Get(pathOrUrl);
             OkPlayer.Core.TrackChoice choice = look?.OfFilm
                 ?? new OkPlayer.Core.TrackChoice(tracks.Audio, tracks.Subtitle).Or(new(before?.AudioId, before?.SubtitleId));
@@ -2776,6 +2784,7 @@ public sealed partial class PlayerView : UserControl
             _jellyfin?.StopWatching(); // before the playhead is reset
             _youTubeVideo = null;
             _filmTracks.Opened(choice, look);
+            _openedLook = look;
             _opens.Accept(engineIsWaiting: youTube is not null);
             if (_opens.KeepsPage)
                 _jellyfinQueue.MovesOn(_lanes.Parked?.Source);
@@ -2788,11 +2797,11 @@ public sealed partial class PlayerView : UserControl
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
             bool fromPrivate = _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, front: _currentPath,
-                returning: _returning is not null, _returning?.Private ?? _history.IsFromPrivate(pathOrUrl));
+                returning: _returning is not null, _returning?.ReturnsPrivate ?? _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;
             // After the outgoing file, maybe this very one, was saved.
             _history.Opened(pathOrUrl, byViewer: !_opens.MovesOn, again: _returning is not null,
-                fromPrivate: fromPrivate);
+                fromPrivate: fromPrivate, reached: _returning?.Arrives == true);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.
@@ -2819,6 +2828,8 @@ public sealed partial class PlayerView : UserControl
             ApplySubtitleDefaults(OkPlayer.Core.SubtitleChanges.All); // default sub size/position (Settings -> Subtitles)
             ApplyAudioDefaults();    // loudness normalization (Settings -> Audio)
             ForgetKaraokeTrack();
+            if (look is not null)
+                Vm.Restore(look);
             LoadBookmarks();       // refresh the panel's bookmarks for the new file (panel may be open)
             LoadUserChapters();    // feed the file's user-added chapters in (merge with the file's own)
             RevealChrome();        // show the controls when a file opens (drag-drop / picker)

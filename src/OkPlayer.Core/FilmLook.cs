@@ -53,6 +53,13 @@ public sealed record FilmLook
     /// <summary>The video fills the window.</summary>
     public bool Fill { get; init; }
 
+    /// <summary>Seconds.</summary>
+    public double SubtitleDelay { get; init; }
+
+    // Of the A-B loop, in seconds, or null.
+    public double? LoopFrom { get; init; }
+    public double? LoopTo { get; init; }
+
     // The numbers of the chosen tracks, -1 for none, or null when that is not known.
     public int? Audio { get; init; }
     public int? Subtitle { get; init; }
@@ -78,6 +85,14 @@ public sealed record FilmLook
             return all;
         }
     }
+
+    /// <summary>The same once the film has loaded. libmpv drops these with the file before, which may still be there until
+    /// then.</summary>
+    public IReadOnlyList<(string Name, string Value)> OnceLoaded =>
+    [
+        ("sub-delay", Text(SubtitleDelay)),
+        ("ab-loop-a", LoopFrom is { } from ? Text(from) : "no"), ("ab-loop-b", LoopTo is { } to ? Text(to) : "no"),
+    ];
 
     /// <summary>The tracks that are of the film itself.</summary>
     public TrackChoice OfFilm => new(

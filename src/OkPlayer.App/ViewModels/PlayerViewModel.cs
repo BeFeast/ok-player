@@ -278,6 +278,9 @@ public partial class PlayerViewModel : ObservableObject
         // false->true and re-fires the ready-time chrome reveal / idle countdown.
         HasMedia = false;
         _awaitingSeek = false;
+        (_abA, _abB, _abWasActive, _abReturns) = (null, null, false, false); // the loop goes with its file, without a word
+        OnPropertyChanged(nameof(AbLoopAFraction));
+        OnPropertyChanged(nameof(AbLoopBFraction));
         ResetVideoAdjustments(force: false); // a rotation/aspect/fill tweak shouldn't carry into the next file
     }
 
@@ -678,6 +681,7 @@ public partial class PlayerViewModel : ObservableObject
         {
             Speed = Speed, SubtitleScale = SubScale,
             Rotation = _videoRotate, Aspect = _aspectOverride, Fill = _fillScreen,
+            SubtitleDelay = SubDelayMs / 1000.0, LoopFrom = _abA, LoopTo = _abB,
             Audio = CurrentAudioId, Subtitle = CurrentSubtitleId, SecondSubtitle = (int?)second?.Id ?? -1,
             SubtitleFile = Added(SubtitleTracks.FirstOrDefault(track => track.Selected)), SecondSubtitleFile = Added(second),
             SubtitleFiles = [.. subtitleFiles],
@@ -691,6 +695,14 @@ public partial class PlayerViewModel : ObservableObject
     {
         (_videoRotate, _aspectOverride, _fillScreen) = (look.Rotation, look.Aspect, look.Fill);
         foreach (var (name, value) in look.Properties)
+            Set(name, value);
+    }
+
+    /// <summary>The rest of it, once the film has loaded.</summary>
+    public void RestoreLoaded(FilmLook look)
+    {
+        _abReturns = look.LoopFrom is not null || look.LoopTo is not null;
+        foreach (var (name, value) in look.OnceLoaded)
             Set(name, value);
     }
 
@@ -885,10 +897,15 @@ public partial class PlayerViewModel : ObservableObject
     // ab-loop has no toast here: the ab-loop-a/b observes are authoritative (mpv sets each point at its real
     // playback position), so the toast + seek-bar region are driven from them. That avoids both a stale predicted
     // state on rapid re-toggles and a drifted time when a seek is still pending.
-    public void ToggleAbLoop() => CmdOk("ab-loop");
+    public void ToggleAbLoop()
+    {
+        _abReturns = false;
+        CmdOk("ab-loop");
+    }
 
     private int _abAnnounceVersion;  // coalesces the a/b observes of one toggle into a single toast
     private bool _abWasActive;       // suppresses a spurious "cleared" toast on load (both points start unset)
+    private bool _abReturns;         // the loop is one the film had before, which is no news until the viewer changes it
 
     private void ScheduleAbAnnounce()
     {
@@ -908,7 +925,7 @@ public partial class PlayerViewModel : ObservableObject
             _                    => _abWasActive ? "A–B loop cleared" : null, // no toast on the initial unset state
         };
         _abWasActive = active;
-        if (msg is not null)
+        if (msg is not null && !_abReturns)
             ToastRequested?.Invoke(msg);
     }
 
