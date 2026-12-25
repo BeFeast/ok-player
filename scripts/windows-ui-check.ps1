@@ -276,6 +276,7 @@ function Save-Crash {
     $size = $file ? $file.Length : -1
     Start-Sleep -Seconds 1
   }
+  if (-not $file) { Write-Line "NOTE the service that makes dumps is $((Get-Service WerSvc -ErrorAction Ignore).Status)" }
   Write-Line ('CRASH the player {0} ended with 0x{1:X8}; {2}' -f $Player.Id, $Player.ExitCode, ($file ? "a dump of $([int]($size / 1MB)) MB" : 'there is no dump'))
   Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $Player.StartTime } -ErrorAction Ignore |
     Where-Object { $_.Message -match [regex]::Escape((Split-Path $App -Leaf)) } |
@@ -295,6 +296,7 @@ function Start-Player([string[]]$Arguments = @(), [string]$Folder = $Media) {
   foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
   $start.WorkingDirectory = $Folder
   $start.UseShellExecute = $false
+  Start-Service WerSvc -ErrorAction Ignore # it stops when idle, and two of four crashes came before it was back
   $script:Player = [Diagnostics.Process]::Start($start)
   $script:MainWindow = Wait-For 'the window of the player' {
     if ($Player.HasExited) { Save-Crash | Out-Null; throw "The player ended with code $($Player.ExitCode)." }
