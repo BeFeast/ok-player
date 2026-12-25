@@ -1061,10 +1061,10 @@ fn a_refused_library_does_not_stop_a_search_of_the_others() {
             page(vec![], 0),
             page(vec![], 0),
             page(vec![], 0),
-            // The films are refused.
+            // The server fails on the films.
             page(vec![], 0),
             page(vec![row(3, 30, "Space", "Series")], 1),
-            denied(),
+            (500, Vec::new(), ""),
         ],
     );
     let (player, token) = Player::with_library(&client);
@@ -1084,46 +1084,53 @@ fn a_refused_library_does_not_stop_a_search_of_the_others() {
 
 #[test]
 fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
+    let film = || page(vec![row(1, 11, "Film", "Movie")], 1);
+    let arrival = || page(vec![row(2, 22, "Arrival", "Episode")], 1);
     let (client, calls) = library(
         &[],
         vec![root(1, "Films", "movies"), root(2, "Series", "tvshows")],
         vec![
-            page(vec![row(1, 11, "Film", "Movie")], 1),
-            page(vec![row(2, 22, "Arrival", "Episode")], 1),
+            film(),
+            arrival(),
+            denied(), // the list of the films
+            // What is to be continued in a closed library a server tells all the same. So that one is
+            // asked first whether it is open again.
             denied(),
-            page(vec![row(2, 22, "Arrival", "Episode")], 1),
-            // The first one is asked whether it is open again, and only that.
+            arrival(),
+            denied(), // the shows
             denied(),
             denied(),
-            // It is, and the other one is too.
+            // Both are open again.
             page(vec![], 0),
-            page(vec![row(1, 11, "Film", "Movie")], 1),
+            film(),
             page(vec![], 0),
-            page(vec![row(2, 22, "Arrival", "Episode")], 1),
+            arrival(),
         ],
     );
     let (player, token) = Player::with_library(&client);
     let list = || player.get("/v1/browse?node=jellyfin.continue", &token);
     assert_eq!(titles(&list().json()), ["Film", "Arrival"]);
+    let films = player.get("/v1/browse?node=jellyfin.movies", &token);
+    assert_eq!(films.json()["error"]["message"], DENIED);
     assert_eq!(titles(&list().json()), ["Arrival"]);
     // The phone still shows the film of the first answer.
     assert_eq!(player.taps(&token, 11), 404);
     assert_eq!(player.taps(&token, 22), 202);
+    assert_eq!(player.get(&folder_node(2, 2), &token).status, 503);
     let nothing = list();
     assert_eq!(nothing.status, 503);
     assert_eq!(nothing.json()["error"]["message"], DENIED);
     assert_eq!(player.taps(&token, 22), 404);
     assert_eq!(titles(&list().json()), ["Film", "Arrival"]);
     let calls = calls.join().unwrap();
-    let resumes = |line: &str| line.contains("/UserItems/Resume");
-    // Two at first, then the refused one and the other, which is refused in its turn.
-    let asked: Vec<_> = calls[2..].iter().map(|call| resumes(&call.line)).collect();
-    assert_eq!(
-        asked,
-        [
-            true, true, true, true, false, true, false, true, false, true
-        ]
-    );
+    let resumes = calls[2..]
+        .iter()
+        .map(|call| call.line.contains("/UserItems/Resume"));
+    let resumes: Vec<_> = resumes.collect();
+    let expected = [
+        true, true, false, false, true, false, false, false, false, true, false, true,
+    ];
+    assert_eq!(resumes, expected);
 }
 
 /// The phone meets the refusal, and the window still shows what it has closed.

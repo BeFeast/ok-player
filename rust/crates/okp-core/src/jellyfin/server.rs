@@ -123,6 +123,8 @@ pub(super) struct Server {
     agent: ureq::Agent,
     auth: HeaderValue,
     device_id: Uuid,
+    /// Who signed in, when the server said it.
+    pub(super) user: Option<Uuid>,
     stopped: AtomicBool,
     visibility: RwLock<Arc<Visibility>>,
 }
@@ -190,6 +192,7 @@ impl Server {
             lan,
             auth: Self::client_header(device_id)?,
             device_id,
+            user: None,
             stopped: AtomicBool::new(false),
             visibility: RwLock::default(),
         })
@@ -285,7 +288,35 @@ impl Server {
     }
 
     pub(super) fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, Failure> {
-        serde_json::from_slice(&self.get_bytes(path, params)?).map_err(|_| Failure::InvalidReply)
+        let bytes = match self.get_bytes(path, params) {
+            Err(refusal @ (Failure::Expired | Failure::Denied))
+                if params.iter().any(|(name, _)| *name == "parentId") && !self.stopped() =>
+            {
+                self.refused_folder(&refusal, || self.get_bytes(path, params))?
+            }
+            // Nothing but the hours of the account, or a gateway, answers so here.
+            Err(Failure::Denied) => return Err(Failure::AccountClosed),
+            answer => answer?,
+        };
+        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
+    }
+
+    /// The server did not list a folder. It closes a library to the account with the same 401 that ends
+    /// a sign-in, so the account is asked for first. For one library it never says 403. That comes
+    /// from the hours of the account, or from a gateway, and may be over by now.
+    fn refused_folder(
+        &self,
+        refusal: &Failure,
+        again: impl FnOnce() -> Result<Vec<u8>, Failure>,
+    ) -> Result<Vec<u8>, Failure> {
+        self.account()?;
+        if matches!(refusal, Failure::Expired) {
+            return Err(Failure::Denied);
+        }
+        again().map_err(|error| match error {
+            Failure::Expired => Failure::Denied,
+            other => other,
+        })
     }
 
     /// The title `item`, when the account may open it now. A list by ids does not tell: the server
@@ -309,7 +340,10 @@ impl Server {
         if reply.as_ref().is_ok_and(|reply| reply.status() == 404) {
             return Err(Failure::NotListed);
         }
-        let bytes = Self::read_body(self.accepted(path, reply)?, MAX_BODY)?;
+        let bytes = Self::read(path, reply).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed, // for one title it is 404
+            other => other,
+        })?;
         serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
     }
 
@@ -324,7 +358,7 @@ impl Server {
             .header("Authorization", self.auth.clone())
             .query_pairs(params.iter().copied())
             .call();
-        let response = self.accepted(path, reply)?;
+        let response = Self::checked(path, reply)?;
         if response.status() != 200 {
             return Err(Failure::InvalidReply);
         }
@@ -343,15 +377,13 @@ impl Server {
         } else {
             request.send_empty()
         };
-        let bytes = self
-            .read(path, response)
-            .map_err(|error| match (path, error) {
-                (
-                    "/QuickConnect/Initiate" | "/Users/AuthenticateWithQuickConnect",
-                    Failure::Unavailable,
-                ) => Failure::PairingUnavailable,
-                (_, error) => error,
-            })?;
+        let bytes = Self::read(path, response).map_err(|error| match (path, error) {
+            (
+                "/QuickConnect/Initiate" | "/Users/AuthenticateWithQuickConnect",
+                Failure::Unavailable,
+            ) => Failure::PairingUnavailable,
+            (_, error) => error,
+        })?;
         if matches!(path, "/Sessions/Logout" | "/Sessions/Playing/Stopped") {
             return Ok(Value::Null);
         }
@@ -373,7 +405,7 @@ impl Server {
             .query("maxWidth", width)
             .query("maxHeight", height)
             .call();
-        self.read(path, response)
+        Self::read(path, response)
     }
 
     pub(super) fn stop_streams(&self) {
@@ -417,7 +449,7 @@ impl Server {
             .timeout_global(Some(Duration::from_secs(2)))
             .build()
             .call();
-        let bytes = Self::read_body(self.accepted(path, response)?, MAX_PREVIEW_BODY)?;
+        let bytes = Self::read_bounded(path, response, MAX_PREVIEW_BODY)?;
         if self.stopped() {
             return Err(Failure::Expired);
         }
@@ -437,7 +469,7 @@ impl Server {
             .header("Authorization", self.auth.clone())
             .header("Accept-Encoding", "identity")
             .header("Range", "bytes=0-0");
-        let response = self.accepted(&path, request.call())?;
+        let response = Self::checked(&path, request.call())?;
         if response.status() != 206
             || response
                 .headers()
@@ -484,7 +516,7 @@ impl Server {
             .timeout_global(Some(Duration::from_secs(900)))
             .build()
             .call();
-        let response = self.accepted(&path, response)?;
+        let response = Self::checked(&path, response)?;
         if response.status() != 200
             || response
                 .headers()
@@ -574,7 +606,7 @@ impl Server {
             .timeout_global(Some(Duration::from_secs(42)))
             .build()
             .call();
-        self.accepted(path, response)
+        Self::checked(path, response)
     }
 
     /// Fetch only one closed range of the original file from the signed-in origin.
@@ -659,7 +691,7 @@ impl Server {
                 .timeout_global(None)
                 .build();
         }
-        let response = self.accepted(&path, request.call())?;
+        let response = Self::checked(&path, request.call())?;
         if matches!(route, MediaRoute::Sidecar(_))
             && (response
                 .headers()
@@ -710,25 +742,6 @@ impl Server {
         Ok(response)
     }
 
-    /// The answer to a request that carried the sign-in. A server closes one folder to the account
-    /// with the same 401 that ends a sign-in, and an account outside its hours gets the same 403 as
-    /// for one title. So neither is believed before the account itself was asked for.
-    fn accepted(
-        &self,
-        path: &str,
-        response: Result<Response<ureq::Body>, ureq::Error>,
-    ) -> Result<Response<ureq::Body>, Failure> {
-        match Self::checked(path, response) {
-            Err(Failure::Denied) if path == ACCOUNT => Err(Failure::AccountClosed),
-            Err(Failure::Expired | Failure::Denied)
-                if path != ACCOUNT && path != "/Sessions/Logout" && !self.stopped() =>
-            {
-                Err(self.account().err().unwrap_or(Failure::Denied))
-            }
-            other => other,
-        }
-    }
-
     /// Ask for the account, which needs the sign-in and nothing else.
     pub(super) fn account(&self) -> Result<(), Failure> {
         let response = self
@@ -739,21 +752,24 @@ impl Server {
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
             .call();
-        let body = Self::read_body(self.accepted(ACCOUNT, response)?, MAX_BODY)?;
+        let body = Self::read(ACCOUNT, response).map_err(|error| match error {
+            Failure::Denied => Failure::AccountClosed,
+            other => other,
+        })?;
         // A gateway can answer anything with a page of its own.
         serde_json::from_slice::<Value>(&body)
             .ok()
             .and_then(|user| Uuid::parse_str(user["Id"].as_str()?).ok())
+            .filter(|user| self.user.is_none_or(|signed_in| signed_in == *user))
             .map(drop)
             .ok_or(Failure::InvalidReply)
     }
 
     fn read(
-        &self,
         path: &str,
         response: Result<Response<ureq::Body>, ureq::Error>,
     ) -> Result<Vec<u8>, Failure> {
-        Self::read_body(self.accepted(path, response)?, MAX_BODY)
+        Self::read_bounded(path, response, MAX_BODY)
     }
 
     fn read_bounded(

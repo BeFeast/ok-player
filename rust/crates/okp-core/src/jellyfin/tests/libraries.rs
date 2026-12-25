@@ -1371,42 +1371,55 @@ fn a_film_whose_page_was_opened_is_not_lost_to_another_library() {
 }
 
 /// A server closes one library with the status that also ends a sign-in, and an account outside its
-/// hours gets the one that also refuses a title. The account itself tells them apart.
+/// hours gets 403 for everything. The account itself tells them apart.
 #[test]
 fn a_refusal_is_of_the_library_only_when_the_account_is_let_in() {
+    enum Then {
+        Denied,
+        Expired,
+        Open,
+        Kept(Failure),
+    }
+    const USER: u128 = 21;
+    let login_reply = json!({"User":{"Name":"Ada","Id":Uuid::from_u128(USER)},
+        "ServerId":Uuid::from_u128(22),"AccessToken":"private-token"});
     let film = || page(vec![child(3, 7, "Feature", "Movie")]);
-    for (answer, denied, expired, message) in [
-        (refusal(), true, false, Failure::Denied),
-        ((403, vec![]), true, false, Failure::Denied),
-        ((401, vec![]), false, true, Failure::Expired),
+    let passing = || (403, vec![]);
+    for (answers, then) in [
+        (vec![refusal()], Then::Denied),
+        // One that is over at the next question was not about the library.
+        (vec![passing(), passing()], Then::Denied),
+        (vec![passing(), refusal()], Then::Denied),
+        (vec![passing(), film()], Then::Open),
+        (vec![(401, vec![])], Then::Expired),
         (
-            (403, OUT_OF_HOURS.to_vec()),
-            false,
-            false,
-            Failure::AccountClosed,
+            vec![(403, OUT_OF_HOURS.to_vec())],
+            Then::Kept(Failure::AccountClosed),
         ),
         (
-            (401, THEN_AWAY.to_vec()),
-            false,
-            false,
-            Failure::Unavailable,
+            vec![(401, THEN_AWAY.to_vec())],
+            Then::Kept(Failure::Unavailable),
         ),
         (
-            (403, THEN_AWAY.to_vec()),
-            false,
-            false,
-            Failure::Unavailable,
+            vec![(403, THEN_AWAY.to_vec())],
+            Then::Kept(Failure::Unavailable),
+        ),
+        (
+            vec![(401, THEN_ANOTHER.to_vec())],
+            Then::Kept(Failure::InvalidReply),
         ),
     ] {
+        let expired = matches!(then, Then::Expired);
         let mut replies = vec![
-            body(LOGIN),
+            body(&login_reply.to_string()),
             page(vec![
                 root(2, "Screen", "movies"),
                 root(3, "Trips", "movies"),
             ]),
             film(),
-            answer,
         ];
+        // The second one is asked again by itself, and that needs no question about the account.
+        replies.extend(answers);
         if !expired {
             replies.push(film());
         }
@@ -1421,7 +1434,14 @@ fn a_refusal_is_of_the_library_only_when_the_account_is_let_in() {
             json!({"action":"enqueue","id":id,"version":"first","selection":{"revision":"pin"}}),
         );
         let reply = children(&mut client, 3, 3, 0);
-        assert_eq!(reply["error"], message.message());
+        let message = match &then {
+            Then::Denied => Some(Failure::Denied.message()),
+            Then::Expired => Some(Failure::Expired.message()),
+            Then::Open => None,
+            Then::Kept(why) => Some(why.message()),
+        };
+        assert_eq!(reply["error"].as_str(), message, "{reply}");
+        let denied = matches!(then, Then::Denied);
         assert_eq!(reply["accessDenied"] == true, denied, "{reply}");
         assert_eq!(reply["expired"] == true, expired, "{reply}");
         let kept = !denied && !expired;

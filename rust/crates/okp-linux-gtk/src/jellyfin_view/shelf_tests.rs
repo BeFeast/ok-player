@@ -23,7 +23,7 @@ const OTHER_SONG: &str = "00000000000000000000000000000914";
 /// An album that the server labels for adults.
 const HIDDEN: &str = "00000000000000000000000000000905";
 /// The answer of a server, with 401, for a folder that it closes to the account.
-const NOT_PERMITTED: &[u8] = b"Viewer is not permitted to access Library Music.";
+const NOT_PERMITTED: &[u8] = br#""Viewer is not permitted to access Library Music.""#;
 const LENGTH: f64 = 120.0;
 const TICKS: f64 = 10_000_000.0;
 const WAIT: Duration = Duration::from_secs(60);
@@ -265,7 +265,8 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
     let rows: Vec<Value> = if route.ends_with("/Users/Me") {
-        return json!({"Id":"00000000-0000-0000-0000-000000000001","Name":"Viewer"});
+        let user = host.account.load(Ordering::SeqCst);
+        return json!({"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),"Name":"Viewer"});
     } else if route.ends_with("/Users/AuthenticateByName") {
         let user = host.account.load(Ordering::SeqCst);
         return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),

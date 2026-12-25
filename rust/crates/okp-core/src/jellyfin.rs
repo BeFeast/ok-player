@@ -1080,7 +1080,7 @@ impl Jellyfin {
 
     fn activate(
         &mut self,
-        server: Server,
+        mut server: Server,
         login: &Value,
         credential: Option<credential::Credential>,
         scope: Scope,
@@ -1093,6 +1093,8 @@ impl Jellyfin {
             reply["hint"] = hint.into();
         }
         self.viewing.authenticate(server.origin(), login);
+        let user = login["User"]["Id"].as_str();
+        server.user = user.and_then(|id| Uuid::parse_str(id).ok());
         self.credential = credential;
         self.scope = scope;
         self.session = Session::Ready(Arc::new(server));

@@ -136,8 +136,10 @@ fn serve_with_writer(
         // After a refusal the client asks for the account, once for each. That is answered here, and
         // is not among the replies or the requests.
         let mut questions = 0;
-        let mut account = (200, "");
-        let answer = |mut stream: TcpStream, (status, body): (u16, &str)| {
+        let mut asked_again = None;
+        let mut account = (200, String::new());
+        let mut user = json!({"Id":Uuid::from_u128(33),"Name":"Ada"});
+        let answer = |mut stream: TcpStream, (status, body): &(u16, String)| {
             let length = body.len();
             write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
         };
@@ -147,22 +149,26 @@ fn serve_with_writer(
                 if questions == 0 || !request.line.contains("/Users/Me ") {
                     break (stream, request);
                 }
-                answer(stream, account);
+                answer(stream, &account);
                 questions -= 1;
             };
-            let asks = matches!(status, 401 | 403)
-                && request.auth.contains("Token=")
-                && !["/Users/Me ", "/Sessions/Logout "]
-                    .iter()
-                    .any(|path| request.line.contains(path));
-            if asks {
+            if request.line.contains("/Users/AuthenticateByName")
+                && let Ok(login) = serde_json::from_slice::<Value>(&body)
+                && login["User"]["Id"].is_string()
+            {
+                user = login["User"].clone();
+            }
+            // A folder that was refused with 403 is asked for once more, and then nothing else is.
+            let repeats = asked_again.take() == Some(request.line.clone());
+            if matches!(status, 401 | 403) && request.line.contains("parentId=") && !repeats {
+                asked_again = (status == 403).then(|| request.line.clone());
                 questions += 1;
                 account = match (status, body.as_slice()) {
-                    (401, NOT_PERMITTED) => (200, SIGNED_IN),
-                    (_, OUT_OF_HOURS) => (403, ""),
-                    (_, THEN_AWAY) => (503, ""),
-                    (401, _) => (401, ""),
-                    _ => (200, SIGNED_IN),
+                    (_, OUT_OF_HOURS) => (403, String::new()),
+                    (_, THEN_AWAY) => (503, String::new()),
+                    (_, THEN_ANOTHER) => (200, json!({"Id":Uuid::from_u128(99)}).to_string()),
+                    (401, NOT_PERMITTED) | (403, _) => (200, user.to_string()),
+                    _ => (401, String::new()),
                 };
             }
             before_response(&request);
@@ -178,7 +184,7 @@ fn serve_with_writer(
         for _ in 0..questions {
             let (stream, request) = accept();
             assert!(request.line.contains("/Users/Me "), "{}", request.line);
-            answer(stream, account);
+            answer(stream, &account);
         }
         requests
     });
@@ -186,12 +192,13 @@ fn serve_with_writer(
 }
 
 /// What a server answers for a folder that it closes to the account, with 401.
-pub(crate) const NOT_PERMITTED: &[u8] = b"Ada is not permitted to access Library Screen.";
+pub(crate) const NOT_PERMITTED: &[u8] = br#""Ada is not permitted to access Library Screen.""#;
 /// The body of a 403 that the account gets for everything. A real one has none.
 pub(crate) const OUT_OF_HOURS: &[u8] = b"outside the access schedule";
 /// The body of a refusal after which the server fails.
 const THEN_AWAY: &[u8] = b"and then it is away";
-const SIGNED_IN: &str = r#"{"Id":"00000000000000000000000000000021","Name":"Ada"}"#;
+/// The body of a refusal after which the sign-in is that of somebody else.
+const THEN_ANOTHER: &[u8] = b"and then it is somebody else";
 
 fn refusal() -> (u16, Vec<u8>) {
     (401, NOT_PERMITTED.to_vec())
