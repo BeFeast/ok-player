@@ -1216,3 +1216,24 @@ fn the_switch_asks_for_no_choice_that_was_already_replaced() {
         assert_eq!(player.told(CHOOSE_FILM_AGAIN), 0);
     });
 }
+
+/// The viewer waits for a film, and presses Play on an album that has no songs.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_without_songs_replaces_no_film() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        let (root, album) = (MUSIC.to_owned(), ALBUM.to_owned());
+        player
+            .library
+            .play_remote_music_album(root, album, Vec::new(), 0, false, false);
+        assert_eq!(player.told("No playable tracks"), 1);
+        player.settle();
+        let film = player.library.playing_item(&player.stream());
+        assert_eq!(film.as_deref(), Some(FILM));
+    });
+}

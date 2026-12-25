@@ -1361,7 +1361,8 @@ impl LibrarySurface {
         enqueue_only: bool,
     ) {
         let private = self.state.borrow().private_session;
-        if !enqueue_only {
+        // An album without songs replaces nothing.
+        if !enqueue_only && start_index < tracks.len() {
             self.choice.set(self.choice.get() + 1);
         }
         self.play_chosen_album(
@@ -1426,6 +1427,7 @@ impl LibrarySurface {
         private: bool,
     ) {
         if start_index >= tracks.len() {
+            self.show_toast("No playable tracks in this album.");
             return;
         }
         let mut ordered: Vec<_> = tracks.into_iter().map(|t| t.id).collect();
