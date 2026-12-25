@@ -153,9 +153,10 @@ line_count() {
 }
 
 # Assert the latest `phase` line after `marker` keeps the thumb and fill under the pointer.
+# A busy CI machine answers a click more than a second late, so wait up to ten.
 check() {
   local label="$1" phase="$2" marker="$3" line=""
-  for _ in {1..20}; do
+  for _ in {1..200}; do
     line="$(last_line "$phase" "$marker")"
     [[ -n "$line" ]] && break
     sleep 0.05
