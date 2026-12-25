@@ -120,13 +120,14 @@ final class UprightPictureTests: XCTestCase {
         let still = await shownWidth(posters)
         XCTAssertEqual(still, 16)
 
-        // Private while the header is read, and private while the new one is made.
-        for duringDecode in [false, true] {
+        // Private while the header is read, or while the new one is made, or only for a moment of that.
+        for (duringDecode, isOver) in [(false, false), (true, false), (true, true)] {
             let asked = Asked()
             let running = Running()
             let interrupted = HistoryPosters(directory: history, decoder: { _, _ in
                 asked.decode()
                 running.posters?.setPrivate(true)
+                if isOver { running.posters?.setPrivate(false) }
                 return Self.picture(width: 32)
             }, isTurned: { _ in
                 asked.header()
