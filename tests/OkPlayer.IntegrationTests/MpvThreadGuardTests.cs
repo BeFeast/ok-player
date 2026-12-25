@@ -166,6 +166,24 @@ public class MpvThreadGuardTests
     }
 
     [Fact]
+    public void Title_NamesThePlayer_AlsoAfterTheUsersConfig()
+    {
+        // The audio output hands the title to the system, whose mixer shows it. mpv's own default names the media.
+        using (var plain = new MpvContext())
+        {
+            plain.Initialize();
+            Assert.Contains("media-title", plain.GetPropertyString("title"));
+        }
+        using var ctx = new MpvContext();
+        ctx.SetOption("title", "${media-title}"); // mpv.conf
+        ctx.SetOption("title", "OK Player");
+        ctx.Initialize();
+        Assert.Equal("OK Player", ctx.GetPropertyString("title"));
+        ctx.Command("set", "force-media-title", "A film"); // as for a YouTube video
+        Assert.Equal("OK Player", ctx.GetPropertyString("title"));
+    }
+
+    [Fact]
     public void ACommand_DoesNotWaitForACallOnAnotherThread_AndDisposeDoes()
     {
         var ctx = new MpvContext();
