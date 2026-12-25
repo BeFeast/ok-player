@@ -2,6 +2,10 @@
 # Launch the packaged AppImage in its own compositor and D-Bus session and prove that the video
 # surface follows playback.
 #
+# Playback has OKP_SMOKE_START_DEADLINE_S seconds (default 60) to begin. That is no measure of the
+# player: every launch unpacks the AppImage, and on an overheated builder 11 s went by before its
+# first line and 21 s more before the first position.
+#
 # Proof, after MPRIS reports Playing at a position > 0:
 #   1. warm-up: within OKP_SMOKE_SURFACE_DEADLINE_S seconds (default 30) the GtkGLArea renders
 #      three frames, each at a different playback position (the time_pos the render saw);
@@ -130,13 +134,21 @@ keep_presentation_log() {
 }
 
 first=
-for (( attempt=1; attempt<=60; attempt++ )); do
-  kill -0 "$app_pid"
+start_deadline_s=${OKP_SMOKE_START_DEADLINE_S:-60}
+start_wait=$SECONDS
+while (( SECONDS - start_wait < start_deadline_s )); do
+  if ! kill -0 "$app_pid" 2>/dev/null; then
+    echo "The player ended before playback began, after $(( SECONDS - start_wait )) s"
+    exit 1
+  fi
   first="$(position 2>/dev/null || true)"
   if [[ -n "$first" && "$first" -gt 0 ]]; then break; fi
   sleep 0.5
 done
-[[ -n "$first" && "$first" -gt 0 ]]
+if [[ -z "$first" || "$first" -le 0 ]]; then
+  echo "Expected playback to begin within $start_deadline_s s, the position is ${first:-not known}"
+  exit 1
+fi
 [[ "$(property PlaybackStatus)" == "(<'Playing'>,)" ]]
 if [[ "${OKP_SMOKE_CONTROL:-}" == paused ]]; then
   gdbus call --session --timeout 2 --dest org.mpris.MediaPlayer2.okplayer \
