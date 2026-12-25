@@ -106,6 +106,8 @@ final class JellyfinMusicSession {
     @ObservationIgnored private var pending: (JellyfinDirectory, JellyfinDirectory, JellyfinNode?)?
     /// The list that was chosen last, until its song opens.
     @ObservationIgnored private var starting: (root: JellyfinDirectory, page: JellyfinDirectory)?
+    /// Why the list that plays is closed. It plays on only until the start of another one ends.
+    @ObservationIgnored private var closedMessage: String?
     @ObservationIgnored private var awaitingPlayback = false
     private(set) var recentAlbums: [JellyfinLibrary.HomeItem] = []
 
@@ -115,6 +117,11 @@ final class JellyfinMusicSession {
     }
 
     func cancelStart() {
+        resetStart()
+        endClosed()
+    }
+
+    private func resetStart() {
         request &+= 1
         awaitingPause = nil
         pending = nil
@@ -122,18 +129,27 @@ final class JellyfinMusicSession {
         loading = false
     }
 
+    /// The start that was to replace a closed list came to nothing, so that list ends now.
+    private func endClosed() {
+        guard let closedMessage else { return }
+        let reason = error ?? closedMessage
+        stop(keepingReturn: true)
+        error = reason
+    }
+
     /// End what needs a folder that the server refuses. Returns whether something was playing or
     /// starting from it.
-    func withdraw(_ closed: (_ root: JellyfinNode, _ folder: JellyfinNode) -> Bool) -> Bool {
+    func withdraw(_ closed: (_ root: JellyfinNode, _ folder: JellyfinNode) -> Bool, message: String) -> Bool {
         recentAlbums.removeAll { closed($0.root, $0.node) }
+        if let root, let playing, closed(root.node, playing.node) { closedMessage = message }
         var ended = false
         if loading, let starting {
             // A start from another folder replaces the closed list by itself.
             guard closed(starting.root.node, starting.page.node) else { return false }
-            cancelStart()
+            resetStart()
             ended = true
         }
-        if let root, let playing, closed(root.node, playing.node) {
+        if closedMessage != nil {
             stop(keepingReturn: true)
             ended = true
         }
@@ -141,7 +157,8 @@ final class JellyfinMusicSession {
     }
 
     func stop(keepingReturn: Bool = false, then completion: (() -> Void)? = nil) {
-        cancelStart()
+        resetStart()
+        closedMessage = nil
         awaitingPlayback = false
         resumingSource = nil
         generation &+= 1
@@ -170,7 +187,7 @@ final class JellyfinMusicSession {
                library: JellyfinLibrary) {
         guard !parking else { return }
         if let song, !page.entries.contains(where: { $0 === song }) { return }
-        cancelStart()
+        resetStart()
         error = nil
         loading = true
         pending = (grid, page, song)
@@ -200,6 +217,7 @@ final class JellyfinMusicSession {
               let index = queue.entries.firstIndex(where: { $0 === first }) else {
             loading = false
             error = page.error ?? "This album has no available songs."
+            endClosed()
             return
         }
         library.requestSong(root: grid, album: queue.node, track: first) {
@@ -208,6 +226,7 @@ final class JellyfinMusicSession {
             loading = false
             guard let stream = reply.stream, stream.hasPrefix("okpjellyfin://") else {
                 error = reply.error ?? "Could not open the original recording."
+                endClosed()
                 return
             }
             afterPrimaryPause { [weak self, weak library] in
@@ -223,6 +242,7 @@ final class JellyfinMusicSession {
                 root = grid
                 playing = queue
                 starting = nil
+                closedMessage = nil
                 awaitingPlayback = !library.privateSession
                 level = volume()
                 track = first
@@ -253,6 +273,7 @@ final class JellyfinMusicSession {
             start()
         case .unavailable:
             error = "Could not pause the current video. Try again."
+            endClosed()
         case .waiting(let source):
             loading = true
             awaitingPause = (source, start)
@@ -330,6 +351,7 @@ final class JellyfinMusicSession {
     func resume(in library: JellyfinLibrary, whenReady: @escaping () -> Void) {
         guard let song = parkedTrack, track == nil, playing != nil, root != nil, awaitingPause == nil else { return }
         cancelStart()
+        guard playing != nil else { return }
         error = nil
         afterPrimaryPause { [weak self, weak library] in
             guard let self, let library else { return }
@@ -435,6 +457,7 @@ extension JellyfinLibrary {
     func finishAlbumPage(_ page: JellyfinDirectory) { musicSession.ready(page, library: self) }
 
     func playMusic(_ album: JellyfinNode, from song: JellyfinNode?) {
+        clearRefusal()
         if let page = albumPage(album), let grid = musicGrid {
             musicSession.start(page, from: song, in: grid, library: self)
         } else if let page = directory, page.node === album, musicGrid == nil {
