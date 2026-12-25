@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml.Media;
+using OkPlayer.Mpv;
 using OkPlayer.Render;
 
 namespace OkPlayer.Tests.Render;
@@ -81,6 +82,86 @@ public sealed class MpvVideoPanelTests : IDisposable
         _panel.RaiseLoaded();
         Assert.Equal(1, _ready);
         Assert.Null(_panel.Engine);
+    }
+
+    /// <summary>Music, or a video behind Home: the panel has had no size yet, so there is no swap chain.</summary>
+    private MpvRenderContext LoadOutOfSight()
+    {
+        _panel.Resize(0, 0);
+        _panel.RaiseLoaded();
+        Assert.Equal(1, _ready);
+        return MpvRenderContext.Last!;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_engine_gets_its_answer_without_a_picture_and_without_a_tick(bool shown)
+    {
+        var engine = LoadOutOfSight();
+        if (shown)
+            _panel.Resize(100, 100);
+        var thread = new Thread(() =>
+        {
+            engine.Asks(frame: false); // the decoder wants memory
+            engine.Asks(frame: false);
+        });
+        thread.Start();
+        thread.Join();
+        Assert.Empty(engine.Calls); // never on the thread that asks
+        Assert.Equal(1, _panel.DispatcherQueue.Waiting); // one answer does for both
+        engine.During = () => engine.Asks(frame: false);
+        _panel.DispatcherQueue.RunNext();
+        Assert.Equal(1, _panel.DispatcherQueue.Waiting); // what it asks meanwhile is answered too
+        _panel.DispatcherQueue.RunNext();
+        Assert.Equal(["update", "update"], engine.Calls);
+        Assert.Equal(0, _panel.DispatcherQueue.Waiting);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the answer comes with a composition tick
+    public void A_frame_that_cannot_be_drawn_is_taken_and_the_last_one_is_drawn_when_the_video_is_shown(bool queued)
+    {
+        var engine = LoadOutOfSight();
+        engine.Asks(frame: true);
+        if (queued)
+            _panel.DispatcherQueue.RunNext();
+        else
+            CompositionTarget.Tick();
+        Assert.Equal(["update", "skip", "swap"], engine.Calls);
+        CompositionTarget.Tick();
+        Assert.Equal("update", engine.Calls[^1]);
+
+        engine.Calls.Clear();
+        _panel.Resize(100, 100);
+        CompositionTarget.Tick();
+        Assert.Equal(["update", "render", "swap"], engine.Calls);
+    }
+
+    [Fact]
+    public void A_frame_that_can_be_drawn_waits_for_its_tick()
+    {
+        _panel.RaiseLoaded();
+        var engine = MpvRenderContext.Last!;
+        CompositionTarget.Tick(); // the first one always draws
+        engine.Calls.Clear();
+        engine.Asks(frame: true);
+        _panel.DispatcherQueue.RunNext();
+        Assert.Equal(["update"], engine.Calls);
+        CompositionTarget.Tick();
+        Assert.Equal(["update", "update", "render", "swap"], engine.Calls);
+    }
+
+    [Fact]
+    public void An_answer_that_comes_after_the_close_does_nothing()
+    {
+        var engine = LoadOutOfSight();
+        engine.Asks(frame: true);
+        _panel.Dispose();
+        _panel.DispatcherQueue.RunNext();
+        CompositionTarget.Tick();
+        Assert.Empty(engine.Calls);
     }
 
     public void Dispose()
