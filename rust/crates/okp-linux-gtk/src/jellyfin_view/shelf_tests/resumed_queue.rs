@@ -1995,6 +1995,9 @@ fn a_film_that_the_player_opens_again_is_as_private_as_it_was() {
             let first = player.stream();
             crate::playback::seek_absolute(&player.state, 0.0);
             player.until("it is at its start", || player.paused_at(0.0));
+            // A place is followed only once it moves.
+            let row = PlaylistItem::Url(first.clone());
+            player.state.borrow_mut().queue_resume.restoring(row, 0.0);
             if chosen_in_it {
                 // As a private session left it.
                 okp_core::jellyfin::film_in_private(&first, 0.0, true);
