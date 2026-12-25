@@ -77,15 +77,71 @@ fn packets(path: &Path) -> String {
     String::from_utf8(ffmpeg(&args)).unwrap()
 }
 
-fn probe(path: &Path) -> Value {
-    let output = Command::new("ffprobe")
-        .args(["-v", "error", "-of", "json", "-show_chapters"])
-        .args(["-show_format", "-show_streams"])
+/// What ffmpeg reads in a file. The macOS checks have no ffprobe.
+struct Facts {
+    tags: Vec<(String, String)>,
+    /// Where each chapter starts, in seconds, and its title.
+    chapters: Vec<(f64, String)>,
+    /// The line ffmpeg prints for each stream; its flags are at the end, in brackets.
+    streams: Vec<String>,
+}
+
+fn probe(path: &Path) -> Facts {
+    let output = Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-i"])
         .arg(path)
+        .args(["-f", "ffmetadata", "-"])
         .output()
-        .expect("these tests need ffprobe");
+        .expect("these tests need ffmpeg");
     assert!(output.status.success(), "{output:?}");
-    serde_json::from_slice(&output.stdout).unwrap()
+    let report = String::from_utf8(output.stderr).unwrap();
+    let streams = report
+        .lines()
+        .take_while(|line| !line.starts_with("Output #"))
+        .map(str::trim)
+        .filter(|line| line.starts_with("Stream #"))
+        .map(str::to_owned)
+        .collect();
+
+    let mut lines = vec![String::new()];
+    let metadata = String::from_utf8(output.stdout).unwrap();
+    let mut characters = metadata.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\n' => lines.push(String::new()),
+            '\\' => lines.last_mut().unwrap().extend(characters.next()),
+            _ => lines.last_mut().unwrap().push(character),
+        }
+    }
+    let mut sections: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    for line in lines {
+        if line == "[CHAPTER]" {
+            sections.push(Vec::new());
+        } else if let Some((key, value)) = line.split_once('=') {
+            let fact = (key.to_ascii_lowercase(), value.to_owned());
+            sections.last_mut().unwrap().push(fact);
+        }
+    }
+    let mut sections = sections.into_iter();
+    let tags = sections.next().unwrap();
+    let chapters = sections
+        .map(|chapter| {
+            let (ticks, second) = value(&chapter, "timebase").split_once('/').unwrap();
+            let [start, ticks, second] = [value(&chapter, "start"), ticks, second]
+                .map(|number| number.parse::<f64>().unwrap());
+            (start * ticks / second, value(&chapter, "title").to_owned())
+        })
+        .collect();
+    Facts {
+        tags,
+        chapters,
+        streams,
+    }
+}
+
+fn value<'a>(facts: &'a [(String, String)], name: &str) -> &'a str {
+    let found = facts.iter().find(|(key, _)| key == name);
+    &found.unwrap_or_else(|| panic!("no {name} in {facts:?}")).1
 }
 
 fn page(url: &str) {
@@ -298,38 +354,20 @@ fn a_saved_video_carries_the_page_and_its_streams_are_untouched() {
             "{extension}"
         );
         let saved = probe(&bench.target);
-        let chapters: Vec<(f64, &str)> = saved["chapters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|chapter| {
-                let start = chapter["start_time"].as_str().unwrap().parse().unwrap();
-                (start, chapter["tags"]["title"].as_str().unwrap())
-            })
-            .collect();
+        let chapters = [(0.0, "Beginning"), (2.5, "End \\ конец")];
         assert_eq!(
-            chapters,
-            [(0.0, "Beginning"), (2.5, "End \\ конец")],
+            saved.chapters,
+            chapters.map(|(start, title)| (start, title.to_owned())),
             "{extension}"
         );
-        let tag = |name: &str| {
-            let tags = saved["format"]["tags"].as_object().unwrap();
-            tags.iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str().unwrap().to_owned())
-        };
-        assert_eq!(tag("title").as_deref(), Some("The = film; #1"));
-        assert_eq!(tag("artist").as_deref(), Some("A channel"));
-        assert_eq!(tag("date").as_deref(), Some("2024-03-02"));
-        assert_eq!(
-            tag("description").as_deref(),
-            Some("First line\nSecond line")
-        );
-        let pictures = saved["streams"]
-            .as_array()
-            .unwrap()
+        assert_eq!(value(&saved.tags, "title"), "The = film; #1");
+        assert_eq!(value(&saved.tags, "artist"), "A channel");
+        assert_eq!(value(&saved.tags, "date"), "2024-03-02");
+        assert_eq!(value(&saved.tags, "description"), "First line\nSecond line");
+        let pictures = saved
+            .streams
             .iter()
-            .filter(|stream| stream["disposition"]["attached_pic"] == 1)
+            .filter(|stream| stream.ends_with("(attached pic)"))
             .count();
         assert_eq!(pictures, usize::from(extension != "webm"), "{extension}");
         // Nothing in the file says where the video came from.
@@ -369,10 +407,7 @@ fn a_page_that_was_not_opened_is_read_once() {
         matches!(events.last(), Some(SaveVideoEvent::Saved { .. })),
         "{events:?}"
     );
-    assert_eq!(
-        probe(&bench.target)["chapters"].as_array().unwrap().len(),
-        2
-    );
+    assert_eq!(probe(&bench.target).chapters.len(), 2);
     assert_eq!(ASKED.load(Ordering::SeqCst), 1);
 }
 
@@ -469,7 +504,7 @@ fn a_picture_that_cannot_be_used_does_not_cost_the_chapters() {
             bench.save_as_saved();
 
             let saved = probe(&bench.target);
-            assert_eq!(saved["chapters"].as_array().unwrap().len(), 2, "{name}");
+            assert_eq!(saved.chapters.len(), 2, "{name}");
             assert_eq!(packets(&bench.source), packets(&bench.target), "{name}");
         }
     }
@@ -533,15 +568,14 @@ fn subtitles_that_were_off_stay_off() {
     bench.save_as_saved();
 
     let saved = probe(&bench.target);
-    let subtitles: Vec<&Value> = saved["streams"]
-        .as_array()
-        .unwrap()
+    let subtitles: Vec<bool> = saved
+        .streams
         .iter()
-        .filter(|stream| stream["codec_type"] == "subtitle")
-        .map(|stream| &stream["disposition"]["default"])
+        .filter(|stream| stream.contains(": Subtitle: "))
+        .map(|stream| stream.contains("(default)"))
         .collect();
-    assert_eq!(subtitles, [&Value::from(0), &Value::from(0)]);
-    assert_eq!(saved["chapters"].as_array().unwrap().len(), 2);
+    assert_eq!(subtitles, [false, false]);
+    assert_eq!(saved.chapters.len(), 2);
 }
 
 #[test]
