@@ -85,21 +85,20 @@ pub(crate) fn drop_withdrawn_album(state: &mut PlayerState) {
 /// none of them any more. The song that plays gives way to the next one that is still open.
 pub(crate) fn withdraw_songs(state: &Rc<RefCell<PlayerState>>) {
     let gone = |item: &PlaylistItem| matches!(item, PlaylistItem::Url(url) if okp_core::jellyfin::is_withdrawn_song(url));
-    if current_history_source(&state.borrow()).is_some_and(|item| gone(&item)) {
-        let (next, paused) = {
-            let state = state.borrow();
-            let list = state.playlist.list();
-            let after = list.current_index().map_or(0, |index| index + 1);
-            let next = (after..list.items().len()).find(|index| !gone(&list.items()[*index]));
+    let current = current_history_source(&state.borrow()).filter(gone);
+    if let Some(current) = current {
+        let (repeats, paused) = {
+            let mut state = state.borrow_mut();
+            let others = |item: &PlaylistItem| gone(item) && *item != current;
+            state.playlist.remove_unavailable_matching(others);
             let mpv = state.mpv.as_ref();
             (
-                next,
+                state.playlist.list().repeat() == RepeatMode::One,
                 mpv.is_some_and(|mpv| mpv.observed_playback_state().paused),
             )
         };
-        // Nobody chose it, so a film that was asked for still opens.
-        let open = next.and_then(|index| state.borrow().playlist.jump(index));
-        if open.is_some_and(|open| crate::playlist_ops::play_planned(state, open)) {
+        // As at its end: nobody chose the next one, so a film that was asked for still opens.
+        if !repeats && crate::playlist_ops::advance_playlist_on_eof(state) {
             set_paused(state, paused);
         } else {
             if let Some(mpv) = state.borrow().mpv.as_ref() {

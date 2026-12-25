@@ -332,6 +332,11 @@ fn a_refused_library_is_named_nowhere_until_it_is_read_again() {
             player.settle();
             assert!(player.lists_on_home().is_empty());
             assert!(named("A Song"), "that is another library");
+            server.host.away.store(true, Ordering::SeqCst);
+            player.library.shown();
+            player.settle();
+            assert!(player.lists_on_home().is_empty());
+            server.host.away.store(false, Ordering::SeqCst);
             refuse(&server, &[]);
             if by_library {
                 player.library.open_root(MOVIES);
@@ -341,6 +346,55 @@ fn a_refused_library_is_named_nowhere_until_it_is_read_again() {
             player.settle();
             assert_eq!(player.lists_on_home(), [FILM, OTHER], "{by_library}");
         }
+    });
+}
+
+/// The next song plays by itself, so what the viewer has asked for meanwhile still opens.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_was_asked_for_opens_after_a_refusal_ended_the_song() {
+    on_gtk_thread(|| {
+        let server = three_libraries();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        let (music, _given) = content_switch::music_page(&player);
+        player.sign_in(&server);
+        music.play_remote_album(&player.album(ALBUM).unwrap(), 0, false, false);
+        player.settle();
+        player.is_on_screen(&player.stream());
+        music.play_remote_album(&player.album(RECORD).unwrap(), 0, false, true);
+        player.settle();
+        refuse(&server, &[MUSIC]);
+        player.library.open_root(MUSIC);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        player.settle();
+        assert_eq!(player.lanes(), (MediaLane::Video, Some(MediaLane::Music)));
+        player.is_on_screen(&player.stream());
+        let state = player.state.borrow();
+        let songs = &state.lanes.parked().unwrap().queue;
+        assert_eq!(songs.list().items().len(), 1, "the song that is still open");
+    });
+}
+
+/// "Movies" on Home is clicked while the policy of a private session, which is over, is on its way.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_chosen_right_after_a_private_session_opens() {
+    on_gtk_thread(|| {
+        let server = three_libraries();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), true);
+        player.library.set_show_adult(true);
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+        assert_eq!(player.library.policy_sent.get(), Some(true));
+        player.library.open_collection("Movies");
+        player.library.shown();
+        player.settle();
+        assert_eq!(player.path(), ["Movies"]);
+        assert_eq!(player.listed(), 2);
+        assert!(!player.library.private_policy.get());
     });
 }
 
@@ -510,12 +564,14 @@ fn a_click_that_waits_for_the_policy_gives_way_to_a_later_one() {
                 _ => {}
             }
             player.settle();
-            let listed = match by {
-                "nothing" => 36, // the library opened anew
-                "back" => 0,
-                _ => 72,
-            };
+            // The library is read anew, wherever the viewer is.
+            let listed = if by == "back" { 0 } else { 36 };
             assert_eq!(player.listed(), listed, "{by}");
+            if listed > 0 {
+                player.library.load_more();
+                player.settle();
+                assert_eq!(player.listed(), 72, "{by}: its rows are not dead");
+            }
             let page = player.library.browse_stack.visible_child_name();
             let expected = if by == "a page" { "details" } else { "grid" };
             assert_eq!(page.as_deref(), Some(expected), "{by}");

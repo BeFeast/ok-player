@@ -2078,7 +2078,7 @@ impl LibrarySurface {
             me.policy_error.take();
             let roots = reply["libraries"].as_array().cloned().unwrap_or_default();
             // Not in a library that this policy hides.
-            let stays = stays
+            let stays = (stays || me.library_waits())
                 && me.model.borrow().path.first().is_none_or(|folder| {
                     folder.root.is_empty() || roots.iter().any(|root| root["id"] == *folder.root)
                 });
@@ -2111,7 +2111,7 @@ impl LibrarySurface {
                 me.load_shelves();
             } else if stays {
                 me.load_shelves();
-                me.open_waiting_library();
+                me.read_library_anew();
             } else {
                 me.show_overview();
             }
@@ -2234,7 +2234,8 @@ impl LibrarySurface {
     /// The client opens nothing until the policy that is due gets through. The viewer does not wait
     /// for its next turn: it goes now, and what is asked for after it is answered under it.
     fn send_owed_policy(&self) -> bool {
-        let sends = self.policy_sent.get().is_none() && self.sends_owed_policy();
+        // One of a private session that is over does not count.
+        let sends = self.policy_sent.get() != Some(false) && self.sends_owed_policy();
         if sends {
             self.resume_queue(None);
         }
@@ -2274,15 +2275,31 @@ impl LibrarySurface {
         self.load_more();
     }
 
-    /// The library on screen could not be read without a policy, and there is one now.
-    fn open_waiting_library(&self) {
-        let waits = {
-            let model = self.model.borrow();
-            matches!(&model.path[..], [library] if library.next == Some(0) && !library.loading)
-        };
-        if waits {
-            self.load_more();
+    /// The library on screen could not be read.
+    fn library_waits(&self) -> bool {
+        let model = self.model.borrow();
+        matches!(&model.path[..], [library] if library.next == Some(0) && !library.loading)
+    }
+
+    /// The client opens only what it has listed since the policy that it applies now, so the library
+    /// on screen is read anew.
+    fn read_library_anew(&self) {
+        {
+            let mut model = self.model.borrow_mut();
+            let deep = model.path.len() > 1;
+            let Some(library) = model.path.first_mut() else {
+                return;
+            };
+            if !deep && library.next == Some(0) && library.loading {
+                return; // it was asked for after the policy
+            }
+            library.entries.clear();
+            library.next = Some(0);
+            library.loading = false;
+            model.path.truncate(1);
         }
+        self.sync_toolbar();
+        self.load_more();
     }
 
     /// Open a collection by id: "" is the overview, [`COMPUTER_ID`] is this computer.
@@ -2443,8 +2460,9 @@ impl LibrarySurface {
                     return; // some of these may be hidden now
                 }
                 me.withdraw(&reply);
-                if let Some(entries) = reply["entries"].as_array() {
-                    me.take_home_films(entries);
+                match reply["entries"].as_array() {
+                    Some(entries) => me.take_home_films(entries),
+                    None => me.films_left.set(true),
                 }
             },
         );
