@@ -1,0 +1,286 @@
+//! A new content policy over a film that plays (#1606), and a film that the viewer chose before
+//! the policy that opens it (#1605).
+use super::*;
+use crate::jellyfin::{film_event, outlives_policy};
+use std::fs;
+use std::path::Path;
+
+const NOT_KEPT: &str = "Your place in this film is not kept from here on.";
+const NOT_LISTED: &str = "This title is not in your Jellyfin library now.";
+
+type Answers = Vec<(u16, Vec<u8>, &'static str)>;
+
+fn rows(items: &Value) -> (u16, Vec<u8>, &'static str) {
+    (200, json!({"Items":items}).to_string().into_bytes(), "")
+}
+
+fn for_adults() -> Value {
+    let mut row = movie();
+    row["Tags"] = json!(["Adult"]);
+    row
+}
+
+/// The answers to a sign-in, a shelf and the opening of the film there.
+fn opened() -> Answers {
+    vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+    ]
+}
+
+/// The film plays from the library, and its place at 1200 is kept.
+fn plays(dir: &Path, url: &str) -> (Jellyfin, Value) {
+    let mut client = Jellyfin::default();
+    login(&mut client, url);
+    request(&mut client, policy(dir, true, false));
+    request(&mut client, json!({"action":"resume","browse":true}));
+    let play = request(&mut client, json!({"action":"play","id":ID}));
+    let stream = play["stream"].clone();
+    let kept = request(&mut client, observe(&stream, 1200.0, false));
+    assert_eq!(kept["saved"], true, "{kept}");
+    (client, stream)
+}
+
+fn policy(dir: &Path, show_adult: bool, private: bool) -> Value {
+    json!({"action":"visibility","show_adult":show_adult,"private_libraries":[],
+        "viewing":{"directory":dir},"private_session":private})
+}
+
+/// Every place kept in `dir`, whoever it belongs to.
+fn kept(dir: &Path) -> Vec<f64> {
+    let files = fs::read_dir(dir).unwrap();
+    let books = files.map(|file| fs::read(file.unwrap().path()).unwrap());
+    books
+        .map(|book| serde_json::from_slice::<Value>(&book).unwrap())
+        .flat_map(|book| book["marks"].as_array().unwrap().clone())
+        .map(|mark| mark["position"].as_f64().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_film_the_new_policy_allows_keeps_its_place_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = opened();
+    answers.push(rows(&json!([]))); // the libraries, for the policy
+    answers.push(rows(&json!([movie()])));
+    let (url, calls) = serve_with_headers(answers);
+    let (mut client, stream) = plays(dir.path(), &url);
+    let reply = request(&mut client, policy(dir.path(), false, false));
+    assert!(reply["error"].is_null(), "{reply}");
+    // The policy is asked about it once.
+    request(&mut client, observe(&stream, 2400.0, false));
+    let stopped = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(stopped["saved"], true, "{stopped}");
+    assert_eq!(kept(dir.path()), [4800.0]);
+    let calls = calls.join().unwrap();
+    assert!(calls[5].line.contains(&format!("ids={ID}")));
+    assert!(calls.iter().all(|call| !call.line.contains("/Sessions/")));
+}
+
+#[test]
+fn a_film_the_new_policy_hides_is_not_followed_and_that_is_said_without_its_name() {
+    for answer in [json!([for_adults()]), json!([])] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut answers = opened();
+        answers.extend([rows(&json!([])), rows(&answer)]);
+        let (url, _) = serve_with_headers(answers);
+        let (mut client, stream) = plays(dir.path(), &url);
+        request(&mut client, policy(dir.path(), false, false));
+        let said = request(&mut client, observe(&stream, 2400.0, false));
+        assert_eq!(said, json!({"error":NOT_KEPT,"expired":false}));
+        // Later samples are refused without a word, and ask the server nothing.
+        let later = request(&mut client, observe(&stream, 4800.0, true));
+        assert_eq!(later["unknown"], true, "{later}");
+        assert_eq!(kept(dir.path()), [1200.0]);
+    }
+}
+
+#[test]
+fn a_private_policy_ends_the_following_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = serve_with_headers(opened());
+    let (mut client, stream) = plays(dir.path(), &url);
+    request(&mut client, policy(dir.path(), true, true));
+    let private = request(&mut client, observe(&stream, 2400.0, false));
+    assert!(private["error"].is_string(), "{private}");
+    request(&mut client, policy(dir.path(), true, false));
+    let after = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(after["unknown"], true, "{after}");
+    assert_eq!(kept(dir.path()), [1200.0]);
+}
+
+#[test]
+fn a_place_cleared_while_the_policy_is_on_its_way_is_not_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = opened();
+    answers.push(rows(&json!([])));
+    let folder = dir.path().to_owned();
+    let (url, _) = serve_with_hook(answers, move |call| {
+        if call.line.contains("/UserViews") {
+            // The event names no film, so only the client can know that this one was open.
+            let event = json!({"event":"cleared","directory":folder,"streams":[],"signed_in":true});
+            assert!(film_event(event.to_string().as_bytes()));
+        }
+    });
+    let (mut client, stream) = plays(dir.path(), &url);
+    request(&mut client, policy(dir.path(), false, false));
+    let after = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(after["unknown"], true, "{after}");
+    assert!(kept(dir.path()).is_empty());
+}
+
+#[test]
+fn a_server_that_is_away_for_a_moment_costs_no_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = opened();
+    answers.extend([
+        (503, vec![], ""), // the policy does not get through
+        rows(&json!([])),
+        (503, vec![], ""), // nor the question about the film
+        rows(&json!([movie()])),
+    ]);
+    let (url, _) = serve_with_headers(answers);
+    let (mut client, stream) = plays(dir.path(), &url);
+    let refused = request(&mut client, policy(dir.path(), false, false));
+    assert!(refused["error"].is_string(), "{refused}");
+    for at in [2400.0, 2401.0] {
+        let waits = request(&mut client, observe(&stream, at, false));
+        assert_eq!(waits["watching"], true, "{waits}");
+        assert!(waits["error"].is_string(), "{waits}");
+        assert_eq!(kept(dir.path()), [1200.0]);
+        request(&mut client, policy(dir.path(), false, false));
+    }
+    let saved = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(saved["saved"], true, "{saved}");
+    assert_eq!(kept(dir.path()), [4800.0]);
+}
+
+#[test]
+fn another_account_does_not_take_the_film_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = opened();
+    answers.extend([(204, vec![], ""), (200, account(2), "")]);
+    let (url, _) = serve_with_headers(answers);
+    let (mut client, stream) = plays(dir.path(), &url);
+    request(&mut client, json!({"action":"logout"}));
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    let after = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(after["unknown"], true, "{after}");
+    assert_eq!(kept(dir.path()), [1200.0]);
+}
+
+#[test]
+fn a_saved_row_ends_with_its_policy_and_a_library_film_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = movie();
+    let info: Value = serde_json::from_slice(&original(&["edit"])).unwrap();
+    row["MediaSources"] = info["MediaSources"].clone();
+    let (url, _) = serve_with_headers(vec![
+        (200, account(1), ""),
+        rows(&json!([row])),
+        (200, original(&["edit"]), ""),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    let public = policy(dir.path(), true, false);
+    let profile = request(&mut client, public.clone())["playlistProfile"].clone();
+    let stream = saved_film(&mut client, &profile);
+    assert!(!outlives_policy(stream.as_str().unwrap()));
+    request(&mut client, observe(&stream, 1200.0, false));
+    request(&mut client, public);
+    let after = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(after["unknown"], true, "{after}");
+    assert_eq!(kept(dir.path()), [1200.0]);
+
+    assert!(outlives_policy("okpjellyfin://one/Jellyfin.mkv"));
+    assert!(!outlives_policy("okpjellyfin://one/Music.audio"));
+    assert!(!outlives_policy("https://example.com/film.mkv"));
+}
+
+#[test]
+fn a_film_chosen_before_the_public_policy_opens_after_it_at_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = || (200, original(&["edit", "cut"]), "");
+    let mut listed = movie();
+    listed["MediaSourceCount"] = json!(2);
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        rows(&json!([listed])),
+        two(),
+        (206, vec![0], PROBE),
+        // The next start of the player, signed in during a private session.
+        (200, account(1), ""),
+        rows(&json!([listed])),
+        rows(&json!([listed])),
+        two(),
+        (206, vec![0], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    request(&mut client, json!({"action":"resume","browse":true}));
+    let play = request(
+        &mut client,
+        json!({"action":"play","id":ID,"version":"cut"}),
+    );
+    request(&mut client, observe(&play["stream"], 1200.0, true));
+
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, true));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    request(&mut client, policy(dir.path(), true, false));
+    // Without the question the client opens only what it listed, as before.
+    let refused = request(&mut client, json!({"action":"play","id":ID}));
+    assert!(refused["error"].is_string(), "{refused}");
+    let play = request(&mut client, json!({"action":"play","id":ID,"lookup":true}));
+    assert_eq!(play["resumeAt"], 1200.0, "{play}");
+    assert_eq!(play["version"], "cut", "the edition its place is in");
+    let saved = request(&mut client, observe(&play["stream"], 2400.0, true));
+    assert_eq!(saved["saved"], true, "{saved}");
+    assert_eq!(kept(dir.path()), [2400.0]);
+    calls.join().unwrap();
+}
+
+#[test]
+fn a_film_the_policy_hides_is_not_opened_by_its_id() {
+    for answer in [json!([for_adults()]), json!([])] {
+        let dir = tempfile::tempdir().unwrap();
+        // The server has no answer for the opening itself.
+        let (url, calls) =
+            serve_with_headers(vec![(200, account(1), ""), rows(&json!([])), rows(&answer)]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &url);
+        let ask = json!({"action":"play","id":ID,"lookup":true});
+        let early = request(&mut client, ask.clone());
+        assert!(early["error"].is_string(), "no policy yet: {early}");
+        request(&mut client, policy(dir.path(), false, false));
+        let reply = request(&mut client, ask);
+        assert_eq!(reply, json!({"error":NOT_LISTED,"expired":false}));
+        assert_eq!(calls.join().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn a_film_opened_by_its_id_in_a_private_session_starts_at_zero_and_leaves_no_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = serve_with_headers(vec![
+        (200, account(1), ""),
+        (200, page(), ""),
+        (200, original(&["edit"]), ""),
+        (206, vec![0], PROBE),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, true));
+    let play = request(&mut client, json!({"action":"play","id":ID,"lookup":true}));
+    assert!(play["stream"].is_string(), "{play}");
+    assert!(play["resumeAt"].is_null(), "{play}");
+    assert!(request(&mut client, observe(&play["stream"], 60.0, true))["error"].is_string());
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+    let asked = &calls.join().unwrap()[1].line;
+    assert!(asked.contains("enableUserData=false"), "{asked}");
+}

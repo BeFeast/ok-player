@@ -1129,3 +1129,115 @@ fn a_private_film_that_starts_over_after_a_clearing_is_kept() {
         assert!(player.library.viewing.followed().is_some());
     });
 }
+
+/// #1606: "Show adult content" is switched on over a film of the library.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_library_film_keeps_its_place_when_the_content_policy_changes_over_it() {
+    on_gtk_thread(|| {
+        let server = Server::start(vec![film(FILM, "A Night at Sea")]);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::start(&server, folder.path());
+        let stream = player.open(FILM);
+        player.poll_at(20.0);
+        player.library.set_show_adult(true);
+        player.settle();
+        assert_eq!(player.stream(), stream, "the film plays on");
+        player.poll_at(80.0);
+        player.open_local("other.mkv");
+        player.poll();
+        player.continues(&[(FILM, 80)]);
+        assert_eq!(player.told("Your place in this film"), 0);
+
+        // The account does not see it under the next one.
+        player.open(FILM);
+        player.poll_at(90.0);
+        let hidden = server.host.items.lock().unwrap().remove(0);
+        player.library.set_show_adult(false);
+        player.settle();
+        assert_eq!(player.told("Your place in this film"), 0, "it was closed");
+        server.host.items.lock().unwrap().push(hidden);
+        player.library.show_overview();
+        player.settle();
+        player.continues(&[(FILM, 90)]);
+        let stream = player.open(FILM);
+        player.poll_at(95.0);
+        let hidden = server.host.items.lock().unwrap().remove(0);
+        player.library.set_show_adult(true);
+        player.settle();
+        player.poll_at(100.0);
+        player.poll_at(110.0);
+        assert_eq!(player.stream(), stream);
+        assert_eq!(player.told("Your place in this film"), 1);
+        assert_eq!(player.library.viewing.followed(), None);
+        server.host.items.lock().unwrap().push(hidden);
+        player.open_local("other.mkv");
+        player.poll();
+        player.library.show_overview();
+        player.settle();
+        player.continues(&[(FILM, 95)]);
+        server.never_heard_of_playback();
+    });
+}
+
+/// #1605: signed in during a private session, then one film of the library over another.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_opened_over_a_private_one_has_its_place_after_the_session() {
+    on_gtk_thread(|| {
+        // The viewer chooses before the player noticed that the session is over, or after it.
+        for noticed in [false, true] {
+            let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Harbour")];
+            let server = Server::start(films);
+            let folder = tempfile::tempdir().unwrap();
+            Player::start(&server, folder.path()).leave_at(OTHER, 50.0);
+
+            let player = Player::plain_start(folder.path());
+            player.set_private(true);
+            player.sign_in(&server);
+            let private = player.open(FILM);
+            player.poll_at(70.0);
+            crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+            if noticed {
+                player.poll_at(75.0);
+                player.poll_at(80.0);
+                assert_eq!(player.stream(), private, "it plays on");
+                assert_eq!(player.library.viewing.followed(), None);
+            }
+            player.open(OTHER);
+            player.until("it starts at its place", || {
+                player.playback().time_pos.is_some_and(|time| time >= 50.0)
+            });
+            player.poll_at(60.0);
+            player.open_local("other.mkv");
+            player.poll();
+            // Nothing of the film of the private session.
+            player.continues(&[(OTHER, 60)]);
+            server.never_heard_of_playback();
+        }
+    });
+}
+
+/// #1605: what the public policy does not allow is neither opened nor named.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_the_public_policy_hides_is_not_opened_over_a_private_one() {
+    on_gtk_thread(|| {
+        let films = vec![film(FILM, "A Night at Sea"), film(OTHER, "Harbour")];
+        let server = Server::start(films);
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.set_private(true);
+        player.sign_in(&server);
+        let private = player.open(FILM);
+        player.poll_at(70.0);
+        server.change(OTHER, |item| item["Tags"] = json!(["Adult"]));
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+        player.open(OTHER);
+        assert_eq!(player.stream(), private, "the open film stays");
+        assert_eq!(player.told("This title is not in"), 1);
+        let toasts = player.toasts.borrow();
+        assert!(toasts.iter().all(|toast| !toast.contains("Harbour")));
+        player.keeps_no_place();
+    });
+}

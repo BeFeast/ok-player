@@ -629,6 +629,8 @@ pub(crate) struct LibrarySurface {
     /// The last policy was sent and has not been answered, or did not get through, so the client
     /// opens nothing. Retry and opening the library send it again.
     policy_owed: Cell<bool>,
+    /// It was sent, and its answer is on its way.
+    policy_sent: Cell<bool>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
     policy_turn: Cell<u64>,
     /// The client signed in and then got no policy: it takes no other sign-in.
@@ -890,6 +892,7 @@ impl LibrarySurface {
             earlier_profiles: RefCell::default(),
             private_policy: Cell::new(false),
             policy_owed: Cell::new(false),
+            policy_sent: Cell::new(false),
             policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
             chosen_title: RefCell::new(None),
@@ -1588,7 +1591,7 @@ impl LibrarySurface {
             if let Some(open) = open {
                 okp_core::jellyfin::film_in_public(open);
             }
-            self.leave_private_policy(open);
+            self.leave_private_policy();
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);
@@ -1792,8 +1795,9 @@ impl LibrarySurface {
     fn apply_visibility_mode(&self, user: String, remember: bool, quiet: bool) {
         let private = self.state.borrow().private_session;
         self.resume_turn.set(self.resume_turn.get() + 1);
-        // A new policy drops every playback grant: save the place first, it is queued ahead.
-        self.viewing.stop(false);
+        let open = self.state.borrow().current_url.clone();
+        self.viewing.hold(open.as_deref()); // its last place is queued ahead
+        self.policy_sent.set(true);
         self.viewing_writable.set(false);
         self.policy_owed.set(true); // also when the viewer goes elsewhere and the answer is void
         self.new_shelf_turn();
@@ -1813,8 +1817,10 @@ impl LibrarySurface {
                 return;
             }
             me.policy_owed.set(false);
+            me.policy_sent.set(false);
             me.viewing_writable
                 .set(crate::jellyfin_viewing::keeps_places(&reply, private));
+            me.viewing.go_on();
             crate::queue_resume::wait_again(&me.state, false);
             if reply["error"].is_string() || reply["expired"] == true {
                 me.restored.set(false);
@@ -1908,6 +1914,7 @@ impl LibrarySurface {
         // sign-out, which is queued after it.
         self.viewing.stop(false);
         self.viewing_writable.set(false);
+        self.policy_sent.set(false);
         self.returning.take();
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
@@ -3124,7 +3131,9 @@ impl LibrarySurface {
     ) {
         // The later choice wins over a film that is still coming back.
         self.returning.take();
-        let mut request = json!({"action":"play","id":id});
+        self.send_due_policy();
+        // A new policy drops what was listed before it, and the choice was made from that.
+        let mut request = json!({"action":"play","id":id,"lookup":true});
         if let Some(version) = &version {
             request["version"] = Value::String(version.clone());
         // Started over here, a film stays in the edition its place was kept in.

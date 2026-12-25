@@ -47,15 +47,28 @@ impl LibrarySurface {
         self.ask_for(asked, chosen);
     }
 
-    /// Whether a new policy would end nothing that plays. A song that began in the private
-    /// session would end with that policy, which is applied when the song is over.
+    /// The viewer opens a film of the library. The policy that is due goes ahead of it, also when
+    /// it ends a song: the film takes its place.
+    pub(super) fn send_due_policy(&self) {
+        let user = self.model.borrow().user.clone();
+        let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
+            return;
+        };
+        if self.private_policy.take() || (self.policy_owed.get() && !self.policy_sent.get()) {
+            self.epoch.set(self.epoch.get() + 1);
+            self.apply_visibility_mode(user, false, true);
+        }
+    }
+
+    /// Whether a new policy would end nothing that plays. A film of the library goes on. A song
+    /// that began in the private session would end with that policy, which is applied when the
+    /// song is over.
     fn takes_a_policy(&self) -> bool {
         let state = self.state.borrow();
-        let plays = state
-            .current_url
-            .as_deref()
-            .is_some_and(okp_core::jellyfin::is_direct_play);
-        !plays || queue_resume::title_waits(&state)
+        let ends = state.current_url.as_deref().is_some_and(|open| {
+            okp_core::jellyfin::is_direct_play(open) && !okp_core::jellyfin::outlives_policy(open)
+        });
+        !ends || queue_resume::title_waits(&state)
     }
 
     /// Whether [`Self::resume_queue`] would send a policy that did not get through.
@@ -148,10 +161,9 @@ impl LibrarySurface {
         }
     }
 
-    /// The private session is over, and so is what played from the account in it.
-    pub(super) fn leave_private_policy(&self, open: Option<&str>) {
-        let plays = open.is_some_and(okp_core::jellyfin::is_direct_play);
-        if self.private_policy.get() && !plays && self.is_signed_in() {
+    /// The private session is over, and so is what the policy asked for in it would end.
+    pub(super) fn leave_private_policy(&self) {
+        if self.private_policy.get() && self.is_signed_in() && self.takes_a_policy() {
             self.resume_queue(None);
         }
     }

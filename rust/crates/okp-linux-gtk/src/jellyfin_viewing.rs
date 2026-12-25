@@ -222,6 +222,8 @@ struct Tracking {
     checked_at: Option<Instant>,
     /// The last checkpoint could not be saved, and the viewer was told.
     unsaved: bool,
+    /// A new content policy is on its way: nothing is said until it is answered.
+    held: bool,
 }
 
 /// Follows the one Jellyfin film or episode that is open, and tells the core where it is.
@@ -309,6 +311,7 @@ impl Viewing {
             checking: false,
             checked_at: None,
             unsaved: false,
+            held: false,
         });
     }
 
@@ -338,7 +341,7 @@ impl Viewing {
                     || tracking
                         .checked_at
                         .is_none_or(|at| at.elapsed() >= CHECKPOINT);
-                if !due || tracking.checking {
+                if !due || tracking.checking || tracking.held {
                     return;
                 }
                 Some(playhead)
@@ -387,6 +390,40 @@ impl Viewing {
                 handler();
             }
         });
+    }
+
+    /// The client gets a new content policy next, while `open` is on screen. The place is saved
+    /// first, as at a pause. The core asks the new policy about a film that goes on, so it is
+    /// followed further, from [`Self::go_on`]. Any other one stops here.
+    pub(crate) fn hold(&self, open: Option<&str>) {
+        let goes_on = |stream: &String| {
+            open == Some(stream.as_str()) && okp_core::jellyfin::outlives_policy(stream)
+        };
+        if !self.followed().as_ref().is_some_and(goes_on) {
+            self.stop(false);
+            return;
+        }
+        let last = {
+            let mut tracking = self.tracking.borrow_mut();
+            tracking.as_mut().and_then(|tracking| {
+                tracking.held = true;
+                tracking.last
+            })
+        };
+        if let Some(last) = last {
+            self.checkpoint(Playhead {
+                playing: false,
+                ..last
+            });
+        }
+    }
+
+    /// The policy was answered. The next poll says where the film is.
+    pub(crate) fn go_on(&self) {
+        if let Some(tracking) = self.tracking.borrow_mut().as_mut() {
+            tracking.held = false;
+            tracking.checked_at = None;
+        }
     }
 
     /// Drop the film and everything observed but not yet sent: the history was cleared or
@@ -476,7 +513,7 @@ impl Viewing {
             .tracking
             .borrow()
             .as_ref()
-            .filter(|t| t.stream == stream && !t.checking)
+            .filter(|t| t.stream == stream && !t.checking && !t.held)
             .and_then(|t| t.last)
             .filter(|last| last.playing != sample.playing);
         if let Some(last) = last {

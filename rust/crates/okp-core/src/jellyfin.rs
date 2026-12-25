@@ -52,7 +52,7 @@ pub use direct::saved::{is_saved_playlist_stream, is_unavailable_playlist_stream
 pub use direct::{
     AudioChoice, ClipSource, DirectStream, StagedClip, audio_choices, direct_play_title,
     discard_music_stream, initial_tracks, is_direct_play, is_resume_placeholder, is_sidecar_choice,
-    queued_music_album, queued_music_track, resume_pin,
+    outlives_policy, queued_music_album, queued_music_track, resume_pin,
 };
 pub(crate) use direct::{resume_placeholder, valid_media_source_id};
 use discover::{Catalogue, Shelf};
@@ -242,6 +242,10 @@ enum Action {
         version: Option<String>,
         /// The `edition` of the listed row, to go on where its place was kept.
         edition: Option<String>,
+        /// Ask the server for a title that is not listed, as after a new content policy. The
+        /// policy decides about it as about every listed one.
+        #[serde(default)]
+        lookup: bool,
     },
     Logout,
 }
@@ -525,7 +529,7 @@ impl Jellyfin {
                         viewing,
                         libraries,
                     } => {
-                        self.viewing.configure(None, private_session);
+                        self.viewing.hold(private_session);
                         self.queue = queue::Queue::default();
                         self.saved = direct::saved::Playlists::default();
                         self.comparison = None;
@@ -748,6 +752,32 @@ impl Jellyfin {
                             return Ok(json!({"error":Failure::InvalidRequest.message(),
                                 "expired":false, "unknown":true}));
                         }
+                        if let Some(item) = self.viewing.unproven(sample.stream()) {
+                            // The policy changed over the film. Nothing is written before the new
+                            // one is known to allow it.
+                            let answer = if self.viewing.settled() {
+                                direct::saved::allows(server, item)
+                            } else {
+                                Err(Failure::Unavailable) // it did not get through yet
+                            };
+                            match answer {
+                                Ok(allowed) => {
+                                    self.viewing.prove(sample.stream(), allowed);
+                                    if !allowed {
+                                        return Err(Failure::NotKept);
+                                    }
+                                }
+                                Err(error) if later(&error) && !sample.stopped() => {
+                                    return Ok(
+                                        json!({"error":error.message(), "expired":false, "watching":true}),
+                                    );
+                                }
+                                Err(error) => {
+                                    self.viewing.prove(sample.stream(), false);
+                                    return Err(error);
+                                }
+                            }
+                        }
                         if follows {
                             if !sample.plays() && !self.viewing.played_unseen(sample.stream()) {
                                 // Nothing to keep yet, and no mistake: a film may begin with
@@ -758,11 +788,7 @@ impl Jellyfin {
                                 direct::saved::follow(server, &mut self.viewing, sample.stream())
                             {
                                 // The next sample asks again. An expired sign-in ends it.
-                                let later = matches!(
-                                    error,
-                                    Failure::Unavailable | Failure::RateLimited | Failure::Redirect
-                                );
-                                if sample.stopped() || !later {
+                                if sample.stopped() || !later(&error) {
                                     self.viewing.seen(sample.stream(), sample.stopped());
                                     return Err(error);
                                 }
@@ -950,8 +976,28 @@ impl Jellyfin {
                         edition,
                         selection,
                         allow_copy,
+                        lookup,
                     } => {
-                        let row = self.catalogue.row(&id)?;
+                        let found;
+                        let mut edition = edition;
+                        let row = match self.catalogue.row(&id) {
+                            Err(_) if lookup => {
+                                match self.scope {
+                                    Scope::Configured => {}
+                                    // The policy did not get through.
+                                    Scope::Closed => return Err(Failure::Unavailable),
+                                    _ => return Err(Failure::InvalidRequest),
+                                }
+                                let item =
+                                    Uuid::parse_str(&id).map_err(|_| Failure::InvalidRequest)?;
+                                found = title(server, visibility, item, self.viewing.private)?;
+                                if found["multiple"] == true && version.is_none() {
+                                    edition = edition.or_else(|| self.viewing.kept_edition(item));
+                                }
+                                &found
+                            }
+                            listed => listed?,
+                        };
                         let wanted = match (&version, &edition) {
                             (Some(version), _) => direct::Wanted::Version(version),
                             (None, Some(edition)) => direct::Wanted::Kept(edition),
@@ -1063,6 +1109,48 @@ fn fields(browse: bool) -> &'static str {
     } else {
         "Overview,Genres,Tags,CustomRating"
     }
+}
+
+/// The next request may do better.
+fn later(error: &Failure) -> bool {
+    matches!(
+        error,
+        Failure::Unavailable | Failure::RateLimited | Failure::Redirect
+    )
+}
+
+/// The row of one title, as a shelf would list it, when the content policy allows it.
+fn title(
+    server: &Server,
+    visibility: &Visibility,
+    item: Uuid,
+    private: bool,
+) -> Result<Value, Failure> {
+    let reply = server.get(
+        "/Items",
+        &[
+            ("ids", &item.simple().to_string()),
+            ("enableUserData", if private { "false" } else { "true" }),
+            ("fields", fields(true)),
+            ("collapseBoxSetItems", "false"),
+            ("limit", "1"),
+        ],
+    )?;
+    let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
+    let row = rows.first().ok_or(Failure::NotListed)?;
+    let same = row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) == Some(item);
+    if !same || rows.len() > 1 {
+        return Err(Failure::InvalidReply);
+    }
+    visibility.prepare(server, rows)?;
+    let film = matches!(
+        row["Type"].as_str(),
+        Some("Movie" | "Episode" | "Video" | "MusicVideo")
+    );
+    if !film || row["IsFolder"] == true || !visibility.permits(row) {
+        return Err(Failure::NotListed);
+    }
+    discover::project(row, true, visibility).ok_or(Failure::NotListed)
 }
 
 /// `within` limits the search to the contents of one library.

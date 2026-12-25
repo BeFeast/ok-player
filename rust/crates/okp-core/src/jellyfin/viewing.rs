@@ -38,6 +38,8 @@ pub(super) struct Viewing {
     pub(super) posters: Option<super::posters::Cache>,
     data_directory: Option<PathBuf>,
     active: Vec<progress::Playback>,
+    /// The document the films in `active` have their places in, while a new policy is on its way.
+    held_for: Option<PathBuf>,
     /// How often the places had been cleared when the sample in hand arrived.
     sampled: u64,
     /// What played while the server could not say anything about it, and since when. It was
@@ -102,7 +104,42 @@ impl Viewing {
     /// What was watched is not followed any more. A film that is only being opened is: it
     /// begins, without the place that was cleared.
     fn start_over(&mut self) {
-        self.active.retain_mut(progress::Playback::starts_over);
+        let read_at = self.profile.as_ref().map(store::Profile::read_at);
+        self.active.retain_mut(|open| open.starts_over(read_at));
+    }
+
+    /// A new content policy is on its way, and nothing is known under it yet. A film that the
+    /// decoder goes on reading is still followed, but no place of it is written before the new
+    /// policy is known to allow it ([`Self::is_unproven`]). A private session follows nothing. The
+    /// address of a saved row ends with the old policy, and its film with it.
+    pub(super) fn hold(&mut self, private: bool) {
+        if let Some(profile) = self.profile.take() {
+            self.held_for = Some(profile.document_path().to_owned());
+        }
+        if private {
+            self.active.clear();
+        }
+        self.active.retain_mut(|open| {
+            open.unproven = true;
+            !super::is_saved_playlist_stream(open.stream())
+        });
+        self.private = private;
+        self.posters = None;
+        self.data_directory = None;
+        self.unseen.clear();
+        self.copies.clear();
+    }
+
+    /// `profile` has the places from now on. What is still followed belongs to this account in
+    /// this folder, and begins anew when the places were cleared meanwhile.
+    fn go_on(&mut self, profile: store::Profile) {
+        if self.held_for.take().as_deref() != Some(profile.document_path()) {
+            self.active.clear();
+        }
+        let read_at = profile.read_at();
+        self.active
+            .retain_mut(|open| open.read_at == read_at || open.starts_over(Some(read_at)));
+        self.profile = Some(profile);
     }
 
     pub(super) fn playlist_profile(&self, visibility: &Visibility) -> Option<String> {
@@ -135,13 +172,7 @@ impl Viewing {
     }
 
     pub(super) fn configure(&mut self, config: Option<Config>, private: bool) -> Value {
-        self.private = private;
-        self.profile = None;
-        self.posters = None;
-        self.data_directory = None;
-        self.active.clear();
-        self.unseen.clear();
-        self.copies.clear();
+        self.hold(private);
         if !private && let (Some(identity), Some(config)) = (&self.identity, config) {
             let mut profile =
                 store::Profile::load(identity, config.directory, config.retention_days);
@@ -164,9 +195,10 @@ impl Viewing {
             self.posters = config
                 .cache_directory
                 .and_then(|dir| super::posters::Cache::new(dir, identity));
-            self.profile = Some(profile);
+            self.go_on(profile);
             return result;
         }
+        self.active.clear();
         json!({})
     }
 
@@ -310,6 +342,11 @@ impl Viewing {
             }
         }
         Ok(json!({"items":result}))
+    }
+
+    /// Whether the content policy got through and named where the places are.
+    pub(super) fn settled(&self) -> bool {
+        self.profile.is_some()
     }
 
     pub(super) fn writable(&self) -> bool {

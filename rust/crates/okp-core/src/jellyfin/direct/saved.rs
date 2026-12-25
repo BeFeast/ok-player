@@ -108,6 +108,15 @@ fn visible_rows(server: &Server, ids: &[Uuid]) -> Result<HashMap<Uuid, Value>, F
     Ok(result)
 }
 
+/// Whether the content policy in force lets the account see `item`.
+pub(in crate::jellyfin) fn allows(server: &Server, item: Uuid) -> Result<bool, Failure> {
+    match visible_rows(server, &[item]) {
+        Ok(rows) => Ok(rows.contains_key(&item)),
+        Err(Failure::Denied) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn versions(row: &Value) -> Result<&[Value], Failure> {
     row["MediaSources"]
         .as_array()
