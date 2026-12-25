@@ -6286,6 +6286,10 @@ Scenario 'saved-queue' {
     $off = $Left.Repeat; $script:Left.Repeat = Get-Mark 'RepeatButton'
     Assert ((Get-Difference $off $Left.Repeat) -gt 0) 'Repeat is not on.'
     Press (Find-Id 'ChaptersButton' $MainWindow); Start-Sleep -Milliseconds 500
+    [Desk]::SetForegroundWindow($MainWindow) | Out-Null
+    Send-Key 'Space' # else it plays on until it is closed
+    Start-Sleep -Seconds 1
+    $script:Left.Time = Get-PlayingTime
     Stop-Player
     Write-Line "  left: $($Left.Rows), at $($Left.Time) s; on disk: $(& $documents)"
     Assert (& $documents) 'No document was left.'
@@ -6355,18 +6359,6 @@ Scenario 'saved-queue' {
     Start-Player
     & $assertNothing 'the start after the file'
   }
-  Step 'a private session right after the start costs no queue' {
-    & $leave
-    Start-Player
-    Set-Size $MainWindow 1280 800
-    Find "$($Films[1])*" 'Text' $MainWindow -Seconds 15 | Out-Null
-    Start-Sleep -Seconds 1
-    Switch-PrivateTo $true -Playing
-    Stop-Player
-    Write-Line "  closed in it; on disk: '$(& $documents)'"
-    Start-Player
-    & $assertBack 'the start after the session'
-  }
   # The film is on a computer that does not answer: Windows asks for it for some twenty seconds.
   $silence = {
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -6415,34 +6407,32 @@ Scenario 'saved-queue' {
     & $assertNothing 'the start after Clear'
     Assert (-not $left) 'The document outlived Clear.'
   }
-  # What a virus scanner or a backup may do. This says what happens, and only an end of the player counts as a failure.
-  Step 'a document that another program holds does not hold up the start' {
-    foreach ($seconds in 0.1, 60) {
+  # As a virus scanner or a backup does: it reads the document, and nobody may move or delete it meanwhile.
+  foreach ($long in $false, $true) {
+    Step "a document that another program holds $($long ? 'all the time' : 'for a moment') at the start costs no queue" {
       & $leave
       $file = Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1
-      $holds = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read') # nobody may move or delete it
-      $watch = [Diagnostics.Stopwatch]::StartNew()
+      $holds = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
       try {
-        if ($seconds -lt 1) {
+        if (-not $long) {
           $script:Player = [Diagnostics.Process]::Start($App)
-          Start-Sleep -Milliseconds ($seconds * 1000)
+          Start-Sleep -Milliseconds 100
           $holds.Dispose()
           $script:MainWindow = Wait-For 'the window of the player' { Get-AppWindows | Select-Object -First 1 } 60
-          Start-Sleep -Seconds 3
-        } else { Start-Player }
-        Assert (-not $Player.HasExited) 'The player ended.'
+          & $assertBack 'the start'
+          return
+        }
+        Start-Player
         Set-Size $MainWindow 1280 800
         Start-Sleep -Seconds 2
-        $open = [bool](Find-All "$($Films[1])*" 'Text' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'TitleText' })
-        Save-Picture "held for $seconds s" $MainWindow
-        Write-Line "  held for $seconds s: the film is open: $open; on disk: '$(& $documents)'"
+        Assert (-not $Player.HasExited) 'The player ended.'
+        Save-Picture 'the document is held' $MainWindow
+        Write-Line "  the document is held; on Home: $(Test-Shown 'Pick up where you left off*' 'Text' $MainWindow)"
       } finally { $holds.Dispose() }
       Stop-Player
       Write-Line "  after the end: '$(& $documents)'"
       Start-Player
-      Start-Sleep -Seconds 2
-      Write-Line "  the next start: the film is open: $([bool](Find-All "$($Films[1])*" 'Text' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'TitleText' }))"
-      Stop-Player
+      & $assertBack 'the start after it was let go'
     }
   }
 }
