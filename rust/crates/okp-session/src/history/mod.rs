@@ -267,11 +267,21 @@ impl SessionHistory {
         {
             current.awaiting_play = false;
             current.last_saved = now;
-            if std::mem::take(&mut current.reached) {
+            let reached = std::mem::take(&mut current.reached);
+            if reached {
                 self.store.queue_reached(&current.source);
             }
             self.store
                 .confirmed_open(&current.source, self.private_session);
+            if reached && matches!(current.source, PlaylistItem::Url(_)) {
+                // As when a queue comes to it and it plays at once.
+                self.store.record_source_opened(
+                    &current.source,
+                    None,
+                    self.private_session,
+                    current.title.clone(),
+                );
+            }
         }
     }
 
