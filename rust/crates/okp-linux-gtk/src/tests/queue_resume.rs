@@ -73,8 +73,12 @@ impl Run {
     /// The part of the window's poll that needs no widgets.
     fn poll(&self) {
         poll_queue_resume(&self.state);
-        let loading =
-            self.state.borrow().media_load_state == network_media::MediaLoadState::Loading;
+        let loading = {
+            let state = self.state.borrow();
+            // As the window: until a video is looked up, the engine tells of the source before it.
+            state.media_load_state == network_media::MediaLoadState::Loading
+                && !state.url_resolver.is_resolving()
+        };
         if loading && self.playback().duration.is_some() && self.playback().time_pos.is_some() {
             self.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
             history_media_loaded(&self.state);
