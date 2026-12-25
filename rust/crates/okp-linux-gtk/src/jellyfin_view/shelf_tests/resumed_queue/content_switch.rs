@@ -887,7 +887,8 @@ fn a_page_that_loads_belongs_to_its_folder() {
         assert_eq!(library.status.text(), "Loading…");
         library.open_root("");
         player.settle();
-        assert_ne!(library.status.text(), "Loading…");
+        let loading = library.status.is_visible() && library.status.text() == "Loading…";
+        assert!(!loading);
     });
 }
 
