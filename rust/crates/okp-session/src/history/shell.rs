@@ -156,6 +156,11 @@ impl ShellHistory {
         let _ = self.history.open_dispatched(source, loaded, intent);
     }
 
+    /// A page that was parked before it was read is back, opened with `intent` at first.
+    pub fn returned_as(&mut self, intent: HistoryOpenIntent) {
+        self.history.returned_as(intent);
+    }
+
     /// How the open media was opened, for the first video of a playlist page that opens in its
     /// place.
     #[must_use]

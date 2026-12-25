@@ -122,6 +122,7 @@ public sealed partial class PlayerView
     {
         _loadWatchdog.Stop(); // the lookup has its own deadline; the watchdog covers the engine's part
         using CancellationTokenSource open = _opens.BeginLookup();
+        Func<bool> isPrivate = _queueResume.PrivateLookup(_history, link.WatchUrl, _returning);
         try
         {
             // Off the UI thread: looking for yt-dlp touches the disk, and PATH may name a dead network share.
@@ -129,8 +130,8 @@ public sealed partial class PlayerView
             {
                 _youTubeTools.Check(); // for a player that stays open for days; this lookup does not wait for it
                 // Asked again at every step: a private session that begins meanwhile never uses the YouTube sign-in, nor does
-                // what was chosen in one that is over.
-                return _youTubeResolver.ResolveAsync(link, _history, open.Token);
+                // a queue of one that is over.
+                return _youTubeResolver.ResolveAsync(link, isPrivate, open.Token);
             }, open.Token);
             if (!IsCurrentOpen(open) || Video.Engine is not { } engine)
                 return;

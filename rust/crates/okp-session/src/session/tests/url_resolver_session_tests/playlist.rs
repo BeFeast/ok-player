@@ -638,3 +638,63 @@ fn a_removed_video_stays_out_when_a_queue_comes_to_the_page_that_begins_with_it(
         || kept_in_history(&session).contains(&video.to_owned())
     ));
 }
+
+/// #1641: the first row is refused at once, and the queue is there all the same.
+#[test]
+fn the_rest_of_a_queue_whose_first_row_is_refused_is_as_private_as_its_session() {
+    for private in [true, false] {
+        let (session, engine) = fake_session();
+        session.dispatch(&Command::ConfigureUrlResolver {
+            mode: UrlResolverMode::Missing,
+            executable: None,
+            timeout_ms: None,
+        });
+        let set_private = |enabled| {
+            session.dispatch(&Command::History {
+                action: HistoryAction::SetPrivate { enabled },
+            })
+        };
+        let film = "https://example.com/film.mp4";
+        let next = "https://example.com/next.mp4";
+        // What was in front left the flag of the other kind.
+        set_private(true);
+        session.dispatch(&open_url_cmd("https://example.com/before.mp4"));
+        if private {
+            session.dispatch(&Command::Close {});
+        } else {
+            set_private(false);
+        }
+        let refused = "https://www.youtube.com/watch?v=fixture0001";
+        let sources = [refused, film, next];
+        let result = session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Open {
+                sources: sources
+                    .map(|url| MediaSource::from_item(&PlaylistItem::Url(url.to_owned())))
+                    .to_vec(),
+                subtitles: Vec::new(),
+            },
+        });
+        assert!(
+            matches!(result, DispatchResult::Failed { .. }),
+            "{result:?}"
+        );
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+        loaded(&engine, 180.0);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        set_private(false);
+        engine.publish(|_| {}, vec![ended(EndFileReason::Eof)]);
+        assert!(wait_for(|| {
+            session
+                .snapshot()
+                .source
+                .is_some_and(|source| source.location == next)
+        }));
+        loaded(&engine, 180.0);
+        assert!(wait_for(|| session.snapshot().status == Status::Playing));
+        let kept = kept_in_history(&session);
+        assert_eq!(kept.contains(&next.to_owned()), !private, "{kept:?}");
+        assert_eq!(kept.contains(&film.to_owned()), !private, "{kept:?}");
+    }
+}

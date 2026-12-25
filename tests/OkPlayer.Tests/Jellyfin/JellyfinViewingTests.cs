@@ -57,6 +57,18 @@ public sealed class JellyfinViewingTests : IDisposable
         await Until(() => Observed.Count == 1);
     }
 
+    /// <summary>The playhead is there, and the player is done with the answer of the core, which refuses it. Without a window
+    /// that takes place on another thread, also after the request was seen, and step by step.</summary>
+    private async Task RefusedAsync(double position, bool playing)
+    {
+        int done = 0;
+        void Done() => Interlocked.Increment(ref done);
+        Service.ViewingChanged += Done; // the last step
+        Service.Observe(position, Length, playing);
+        await Until(() => Volatile.Read(ref done) > 0);
+        Service.ViewingChanged -= Done;
+    }
+
     [Fact]
     public async Task A_title_of_a_queue_that_came_back_is_followed_from_its_first_play()
     {
@@ -603,8 +615,7 @@ public sealed class JellyfinViewingTests : IDisposable
         await _app.SignInAsync();
         Core["observe"] = _ => FakeJellyfin.Error("Could not save this profile’s Jellyfin history or preference.");
         Service.Watch(Film);
-        Service.Observe(600, Length, playing: true);
-        await Until(() => Service.Notice is not null);
+        await RefusedAsync(600, playing: true);
         Service.Observe(601, Length, playing: false); // the core has let go of the stream
         await Service.RecentAsync();
 
@@ -618,14 +629,31 @@ public sealed class JellyfinViewingTests : IDisposable
         await _app.SignInAsync();
         Core["observe"] = _ => FakeJellyfin.Error("Check the Jellyfin request and try again.", more: ""","unknown":true""");
         Service.Watch(Film);
-        Service.Observe(600, Length, playing: true);
-        await Until(() => Observed.Count == 1);
-        await Service.RecentAsync();
+        await RefusedAsync(600, playing: true);
         Service.Observe(601, Length, playing: false);
         await Service.RecentAsync();
         Assert.Null(Service.Notice);
         Assert.Single(Observed); // it is not asked again
     }
+
+    /// <summary>As in the window, where the answer and the playhead come to the same thread.</summary>
+    [Fact]
+    public Task A_pause_before_the_core_has_answered_does_not_ask_it_again_about_a_film_it_let_go() => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        using var core = new Stuck(Core, "observe",
+            FakeJellyfin.Error("Check the Jellyfin request and try again.", more: ""","unknown":true"""));
+        Service.Watch(Film);
+        Task refused = RefusedAsync(600, playing: true);
+        await core.Arrived;
+        Service.Observe(601, Length, playing: false);
+        core.Release();
+        await refused;
+        Service.Observe(602, Length, playing: true);
+        await Service.RecentAsync();
+        Assert.Null(Service.Notice);
+        Assert.Single(Observed);
+    });
 
     [Fact]
     public async Task A_place_that_could_not_be_written_does_not_end_the_film()

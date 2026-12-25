@@ -222,6 +222,9 @@ impl State {
             if !private {
                 self.relaunch.forgotten = false;
             }
+        } else if matches!(result, DispatchResult::Failed { .. }) {
+            // The queue is the new one all the same, and its next rows can be played.
+            self.playlist.set_guest(private);
         } else if private && matches!(result, DispatchResult::Applied {}) {
             self.playlist.set_guest(true);
         }
