@@ -126,8 +126,9 @@ public sealed partial class PlayerView
             YouTubeVideo video = await Task.Run(() =>
             {
                 _youTubeTools.Check(); // for a player that stays open for days; this lookup does not wait for it
-                // Asked again at every step: a private session that begins meanwhile never uses the YouTube sign-in.
-                return _youTubeResolver.ResolveAsync(link, () => _history.Private, open.Token);
+                // Asked again at every step: a private session that begins meanwhile never uses the YouTube sign-in, nor does
+                // what was chosen in one that is over.
+                return _youTubeResolver.ResolveAsync(link, _history, open.Token);
             }, open.Token);
             if (!IsCurrentOpen(open) || Video.Engine is not { } engine)
                 return;
@@ -155,7 +156,7 @@ public sealed partial class PlayerView
             else if (ex.Offer == YouTubeSignInOffer.Offered)
                 await OfferYouTubeSignInAsync(ex, link);
             else
-                await FailYouTubeOpenAsync(ex.Title, ex.Message);
+                await FailYouTubeOpenAsync(ex.Title, YouTubeErrors.Message(ex, _history.Private));
         }
         catch (Exception ex)
         {

@@ -113,6 +113,7 @@ public sealed partial class PlayerView
         {
             Choose(); // a playlist that is still being read does not replace it
             _history.ChosenAgain(path); // also when it was removed from History meanwhile
+            MediaControlMetadataChanged?.Invoke(this, EventArgs.Empty); // it may have a name again
             ReturnToVideo();
         }
         else if (!fromStart && _lanes.Parked is { } parked && HomeLead.IsSameMedia(path, parked.Source))

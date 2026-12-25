@@ -266,6 +266,28 @@ public sealed class PrivateOpensTests : IDisposable
         Assert.Equal(100, Saved().Get(Film)!.Position);
     }
 
+    /// <summary>The policy after the session gives a Jellyfin title a new location, which is not known to be private.</summary>
+    [Fact]
+    public void A_title_of_a_private_queue_is_private_under_its_new_location_too()
+    {
+        const string Again = "okpjellyfin://new/Jellyfin.mkv", Other = "okpjellyfin://other/Jellyfin.mkv";
+        var queue = new Playlist([Again, Film], Again, sort: false);
+        Private(true);
+        Open("okpjellyfin://old/Jellyfin.mkv");
+        Private(false);
+        Assert.True(_queue.OpensFromPrivate(Again, inQueue: false, queue, returning: null));
+        Assert.False(_queue.OpensFromPrivate(Other, inQueue: false, queue, returning: null)); // chosen now
+        Assert.False(_queue.OpensFromPrivate(Film, inQueue: false, queue, returning: null));
+        Assert.True(_queue.OpensFromPrivate(Film, inQueue: true, queue, returning: null));
+
+        _queue.QueueOpened(privateSession: false); // a song, and the film waits under it
+        Assert.False(_queue.OpensFromPrivate(Again, inQueue: false, queue, returning: null));
+        ParkedLane Waits(string path, bool guest) => new(MediaLane.Video, path, queue) { Guest = guest };
+        Assert.True(_queue.OpensFromPrivate(Again, inQueue: false, queue, Waits(Again, guest: true)));
+        Assert.False(_queue.OpensFromPrivate(Again, inQueue: false, queue, Waits(Again, guest: false)));
+        Assert.False(_queue.OpensFromPrivate(Film, inQueue: false, queue, Waits(Film, guest: true))); // History knows it
+    }
+
     [Fact]
     public void A_parked_queue_takes_along_whose_it_is()
     {

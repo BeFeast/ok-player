@@ -368,9 +368,13 @@ public sealed class HistoryService
             return _openedInPrivate.Contains(Key(path));
     }
 
+    /// <summary>This is private now: everything during a private session, and what was open in one also after it. It is not
+    /// named outside the player, and YouTube is not asked for it with the viewer's sign-in.</summary>
+    public bool IsPrivate(string path) => Private || IsFromPrivate(path);
+
     /// <summary>Whether what is watched of this may be written down: here, and in the YouTube lists. Not in a private
     /// session, not for what was open in one, and not after it was removed while it played.</summary>
-    public bool Records(string path) => !Private && IsTrackable(path) && !IsRemoved(path) && !IsFromPrivate(path);
+    public bool Records(string path) => !IsPrivate(path) && IsTrackable(path) && !IsRemoved(path);
 
     public FileRecord? Get(string path)
     {

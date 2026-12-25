@@ -16,13 +16,12 @@ namespace OkPlayer.App.Services;
 /// Thin WinUI/SMTC projection over the existing player command and observed-state surfaces. Native callbacks
 /// are marshalled to the XAML dispatcher; metadata and artwork reads stay asynchronous.
 /// </summary>
-internal sealed class SystemMediaControlsService : IDisposable
+internal sealed class SystemMediaControlsService : IDisposable, IMediaControlSurface<RandomAccessStreamReference>
 {
     private readonly PlayerView _player;
     private readonly SystemMediaTransportControls _controls;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
-    private CancellationTokenSource? _metadataCancellation;
-    private int _metadataGeneration;
+    private readonly MediaControlDisplay<RandomAccessStreamReference> _display;
     private bool _disposed;
 
     private SystemMediaControlsService(PlayerView player, SystemMediaTransportControls controls)
@@ -30,6 +29,7 @@ internal sealed class SystemMediaControlsService : IDisposable
         _player = player;
         _controls = controls;
         _dispatcher = player.DispatcherQueue;
+        _display = new MediaControlDisplay<RandomAccessStreamReference>(this);
 
         _controls.IsEnabled = false;
         _controls.ButtonPressed += OnButtonPressed;
@@ -165,94 +165,66 @@ internal sealed class SystemMediaControlsService : IDisposable
         }
     }
 
-    private void RefreshMetadataAndArtwork()
+    private async void RefreshMetadataAndArtwork()
     {
-        _metadataCancellation?.Cancel();
-        _metadataCancellation?.Dispose();
-        _metadataCancellation = null;
-        int generation = ++_metadataGeneration;
-        string? path = _player.CurrentMediaPath;
-
-        if (!_player.Vm.HasMedia || string.IsNullOrEmpty(path))
-        {
-            ClearMetadata();
+        if (_disposed)
             return;
-        }
-
-        var cancellation = new CancellationTokenSource();
-        _metadataCancellation = cancellation;
-        _ = RefreshMetadataAndArtworkAsync(path, generation, cancellation.Token);
-    }
-
-    private async Task RefreshMetadataAndArtworkAsync(string path, int generation, CancellationToken cancellationToken)
-    {
         try
         {
-            // Publish text with the app-icon fallback first. Embedded covers and decoded video frames can take
-            // seconds; they must not hold title/artist/album hostage while extraction catches up.
-            MediaControlMetadata metadata = await _player.ReadMediaControlMetadataAsync(path, cancellationToken);
-            RandomAccessStreamReference? fallback = await CreateThumbnailAsync(null, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            bool isAudio = MediaFormats.IsAudio(path);
-            _dispatcher.TryEnqueue(() =>
-            {
-                if (_disposed || generation != _metadataGeneration || _player.CurrentMediaPath != path || !_player.Vm.HasMedia)
-                    return;
-                try
-                {
-                    var updater = _controls.DisplayUpdater;
-                    updater.ClearAll();
-                    updater.Type = isAudio ? MediaPlaybackType.Music : MediaPlaybackType.Video;
-                    if (isAudio)
-                    {
-                        updater.MusicProperties.Title = metadata.Title;
-                        updater.MusicProperties.Artist = metadata.Artist ?? string.Empty;
-                        updater.MusicProperties.AlbumArtist = metadata.Artist ?? string.Empty;
-                        updater.MusicProperties.AlbumTitle = metadata.Album ?? string.Empty;
-                    }
-                    else
-                    {
-                        updater.VideoProperties.Title = metadata.Title;
-                        updater.VideoProperties.Subtitle = metadata.SecondaryText;
-                    }
-                    updater.Thumbnail = fallback;
-                    updater.Update();
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn("SMTC metadata update failed: " + ex.Message);
-                }
-            });
-
-            string? artworkPath = await _player.ResolveMediaControlArtworkAsync(path, cancellationToken);
-            if (artworkPath is null)
-                return;
-            RandomAccessStreamReference? artwork = await CreateThumbnailAsync(artworkPath, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            _dispatcher.TryEnqueue(() =>
-            {
-                if (_disposed || generation != _metadataGeneration || _player.CurrentMediaPath != path || !_player.Vm.HasMedia)
-                    return;
-                try
-                {
-                    _controls.DisplayUpdater.Thumbnail = artwork;
-                    _controls.DisplayUpdater.Update();
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn("SMTC artwork update failed: " + ex.Message);
-                }
-            });
-        }
-        catch (OperationCanceledException)
-        {
-            // A newer file/title/tag update superseded this async projection.
+            await _display.Refresh();
         }
         catch (Exception ex)
         {
-            Log.Warn("SMTC metadata resolution failed: " + ex.Message);
+            Log.Warn("SMTC metadata update failed: " + ex.GetType().Name); // the message may name the file
         }
     }
+
+    // What is shown, and when, is decided by MediaControlDisplay.
+
+    string? IMediaControlSurface<RandomAccessStreamReference>.Loaded => _player.Vm.HasMedia ? _player.CurrentMediaPath : null;
+
+    bool IMediaControlSurface<RandomAccessStreamReference>.IsPrivate(string path) => App.History.IsPrivate(path);
+
+    Task<MediaControlMetadata> IMediaControlSurface<RandomAccessStreamReference>.ReadAsync(
+        string path, CancellationToken cancellation) => _player.ReadMediaControlMetadataAsync(path, cancellation);
+
+    async Task<RandomAccessStreamReference?> IMediaControlSurface<RandomAccessStreamReference>.PictureAsync(
+        string path, CancellationToken cancellation) =>
+        await _player.ResolveMediaControlArtworkAsync(path, cancellation) is { } artwork
+            ? await CreateThumbnailAsync(artwork, cancellation) : null;
+
+    Task<RandomAccessStreamReference?> IMediaControlSurface<RandomAccessStreamReference>.IconAsync(
+        CancellationToken cancellation) => CreateThumbnailAsync(null, cancellation);
+
+    void IMediaControlSurface<RandomAccessStreamReference>.Show(
+        MediaControlMetadata metadata, bool isAudio, RandomAccessStreamReference? picture)
+    {
+        var updater = _controls.DisplayUpdater;
+        updater.ClearAll();
+        updater.Type = isAudio ? MediaPlaybackType.Music : MediaPlaybackType.Video;
+        if (isAudio)
+        {
+            updater.MusicProperties.Title = metadata.Title;
+            updater.MusicProperties.Artist = metadata.Artist ?? string.Empty;
+            updater.MusicProperties.AlbumArtist = metadata.Artist ?? string.Empty;
+            updater.MusicProperties.AlbumTitle = metadata.Album ?? string.Empty;
+        }
+        else
+        {
+            updater.VideoProperties.Title = metadata.Title;
+            updater.VideoProperties.Subtitle = metadata.SecondaryText;
+        }
+        updater.Thumbnail = picture;
+        updater.Update();
+    }
+
+    void IMediaControlSurface<RandomAccessStreamReference>.ShowPicture(RandomAccessStreamReference picture)
+    {
+        _controls.DisplayUpdater.Thumbnail = picture;
+        _controls.DisplayUpdater.Update();
+    }
+
+    void IMediaControlSurface<RandomAccessStreamReference>.Clear() => ClearMetadata();
 
     private static async Task<RandomAccessStreamReference?> CreateThumbnailAsync(
         string? artworkPath,
@@ -292,9 +264,7 @@ internal sealed class SystemMediaControlsService : IDisposable
         if (_disposed)
             return;
         _disposed = true;
-        _metadataCancellation?.Cancel();
-        _metadataCancellation?.Dispose();
-        _metadataCancellation = null;
+        _display.Dispose();
 
         _controls.ButtonPressed -= OnButtonPressed;
         _controls.PlaybackPositionChangeRequested -= OnPlaybackPositionChangeRequested;
