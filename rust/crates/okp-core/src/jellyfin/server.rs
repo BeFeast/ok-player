@@ -287,6 +287,22 @@ impl Server {
         serde_json::from_slice(&self.get_bytes(path, params)?).map_err(|_| Failure::InvalidReply)
     }
 
+    /// The title or folder `item`, when the account may open it now. A list by ids does not tell: a
+    /// server does not look at the libraries of the account then.
+    pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
+        let path = format!("/Items/{}", item.simple());
+        let reply = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth.clone())
+            .call();
+        if reply.as_ref().is_ok_and(|reply| reply.status() == 404) {
+            return Err(Failure::NotListed);
+        }
+        let bytes = Self::read_body(self.accepted(&path, reply)?, MAX_BODY)?;
+        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
+    }
+
     pub(super) fn get_bytes(
         &self,
         path: &str,

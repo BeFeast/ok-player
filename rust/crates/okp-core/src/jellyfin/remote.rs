@@ -7,8 +7,8 @@ use super::discover::Source;
 use super::libraries::{self, Libraries};
 use super::visibility::Visibility;
 use super::{
-    Catalogue, Failure, Jellyfin, Scope, Server, Session, Shelf, catalogue, discover, movies,
-    posters, title,
+    Catalogue, Failure, Jellyfin, Scope, Server, Session, Shelf, allowed, catalogue, discover,
+    movies, posters,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -71,7 +71,10 @@ impl Jellyfin {
             let mut rows = Vec::new();
             let mut missing = None;
             for &root in &within {
-                let page = catalogue(server, policy, Some(root), true, None, true, &me.viewing);
+                let open = me.libraries.try_shut(server, root);
+                let page = open.and_then(|()| {
+                    catalogue(server, policy, Some(root), true, None, true, &me.viewing)
+                });
                 let page = match me.of_library(server, root, page)? {
                     Ok((page, _)) => page,
                     Err(why) => {
@@ -322,14 +325,22 @@ impl Jellyfin {
             return Ok(());
         }
         let shelves = [&self.remote.catalogue, &self.catalogue];
-        let mut rows = shelves
-            .into_iter()
-            .filter_map(|shelf| shelf.artwork_row(id));
-        if rows.any(|row| row["folder"] == true) {
+        let folder = shelves.into_iter().any(|shelf| {
+            let row = shelf.artwork_row(id);
+            row.is_some_and(|row| row["folder"] == true)
+        });
+        if folder {
             let open = self.libraries.is_open_somewhere(item);
             return open.then_some(()).ok_or(Failure::InvalidRequest);
         }
-        match title(server, policy, item, self.viewing.private) {
+        let private = self.viewing.private;
+        let row = server.item(item).and_then(|mut row| {
+            if private {
+                row["UserData"] = Value::Null; // no trace of what was watched
+            }
+            allowed(server, policy, item, &row)
+        });
+        match row {
             Ok(row) => self.offer(vec![(row, None)], None).map(drop),
             Err(Failure::Denied | Failure::NotListed) => {
                 self.remote.catalogue.forget_copy(id);

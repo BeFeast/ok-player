@@ -126,6 +126,8 @@ pub(super) struct Libraries {
     folders: HashMap<(Uuid, Uuid), Folder>,
     /// The folders that each folder lists, all under the library that comes first.
     inside: HashMap<(Uuid, Uuid), HashMap<Listing, Listed>>,
+    /// The libraries that the server has refused, and not opened again since.
+    shut: HashSet<Uuid>,
     /// What refusals have closed for the window and for phones since [`Libraries::take_refused`].
     refused: HashSet<(Uuid, Uuid)>,
 }
@@ -336,6 +338,9 @@ impl Libraries {
     /// and the server is asked again when it is opened. The caller closes the rest: see
     /// [`super::Jellyfin::close_refused`].
     pub(super) fn refuse(&mut self, parent: Uuid) {
+        if self.folders.contains_key(&(parent, parent)) {
+            self.shut.insert(parent);
+        }
         let keys = self.folders.keys().filter(|(_, folder)| *folder == parent);
         let roots: Vec<_> = keys.map(|(root, _)| *root).collect();
         for root in roots {
@@ -351,6 +356,18 @@ impl Libraries {
             && listings
                 .flat_map(|(_, listed)| listed.folders())
                 .any(|listed| listed == child.1)
+    }
+
+    /// Ask for a library that was refused before. What is to be continued in it the server tells
+    /// also when it is closed.
+    pub(super) fn try_shut(&mut self, server: &Server, root: Uuid) -> Result<(), Failure> {
+        if self.shut.contains(&root) {
+            let parent = root.simple().to_string();
+            let one = [("parentId", parent.as_str()), ("limit", "1")];
+            server.get("/Items", &one)?;
+            self.shut.remove(&root);
+        }
+        Ok(())
     }
 
     /// Whether some library lists `folder` and the server has not refused it.
@@ -454,6 +471,7 @@ impl Libraries {
                 ("fields", "Tags,CustomRating,ParentId"),
             ],
         )?;
+        self.shut.remove(&root);
         let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
         let rows = &rows[..rows.len().min(MAX_SERIES)];
         visibility.prepare(server, rows)?;
@@ -578,6 +596,9 @@ impl Libraries {
             }
             other => other?,
         };
+        if root == parent {
+            self.shut.remove(&root);
+        }
         let rows = page["Items"]
             .as_array()
             .filter(|rows| rows.len() <= PAGE_SIZE)

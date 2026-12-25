@@ -1224,12 +1224,25 @@ fn title(
         ],
     )?;
     let rows = reply["Items"].as_array().ok_or(Failure::InvalidReply)?;
-    let row = rows.first().ok_or(Failure::NotListed)?;
-    let same = row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) == Some(item);
-    if !same || rows.len() > 1 {
+    match rows.as_slice() {
+        [] => Err(Failure::NotListed),
+        [row] => allowed(server, visibility, item, row),
+        _ => Err(Failure::InvalidReply),
+    }
+}
+
+/// `row`, which the server gave for `item`, as a shelf would list it, when the content policy allows
+/// it.
+fn allowed(
+    server: &Server,
+    visibility: &Visibility,
+    item: Uuid,
+    row: &Value,
+) -> Result<Value, Failure> {
+    if row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) != Some(item) {
         return Err(Failure::InvalidReply);
     }
-    visibility.prepare(server, rows)?;
+    visibility.prepare(server, std::slice::from_ref(row))?;
     let film = matches!(
         row["Type"].as_str(),
         Some("Movie" | "Episode" | "Video" | "MusicVideo")

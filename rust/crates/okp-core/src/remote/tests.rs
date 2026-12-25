@@ -1000,6 +1000,15 @@ fn denied() -> (u16, Vec<u8>, &'static str) {
     (401, crate::jellyfin::tests::NOT_PERMITTED.to_vec(), "")
 }
 
+/// The server gives this title to the account, or does not.
+fn item(row: Value) -> (u16, Vec<u8>, &'static str) {
+    (200, row.to_string().into_bytes(), "")
+}
+
+fn not_there() -> (u16, Vec<u8>, &'static str) {
+    (404, Vec::new(), "")
+}
+
 fn folder_node(root: u128, folder: u128) -> String {
     format!(
         "/v1/browse?node=jellyfin.folder.{}.{}",
@@ -1083,8 +1092,14 @@ fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
             page(vec![row(2, 22, "Arrival", "Episode")], 1),
             denied(),
             page(vec![row(2, 22, "Arrival", "Episode")], 1),
+            // The first one is asked whether it is open again, and only that.
             denied(),
             denied(),
+            // It is, and the other one is too.
+            page(vec![], 0),
+            page(vec![row(1, 11, "Film", "Movie")], 1),
+            page(vec![], 0),
+            page(vec![row(2, 22, "Arrival", "Episode")], 1),
         ],
     );
     let (player, token) = Player::with_library(&client);
@@ -1098,7 +1113,17 @@ fn a_refused_library_leaves_the_others_in_the_row_to_continue() {
     assert_eq!(nothing.status, 503);
     assert_eq!(nothing.json()["error"]["message"], DENIED);
     assert_eq!(player.taps(&token, 22), 404);
-    calls.join().unwrap();
+    assert_eq!(titles(&list().json()), ["Film", "Arrival"]);
+    let calls = calls.join().unwrap();
+    let resumes = |line: &str| line.contains("/UserItems/Resume");
+    // Two at first, then the refused one and the other, which is refused in its turn.
+    let asked: Vec<_> = calls[2..].iter().map(|call| resumes(&call.line)).collect();
+    assert_eq!(
+        asked,
+        [
+            true, true, true, true, false, true, false, true, false, true
+        ]
+    );
 }
 
 /// The phone meets the refusal, and the window still shows what it has closed.
@@ -1114,7 +1139,7 @@ fn what_is_refused_to_a_phone_is_closed_for_the_window() {
             page(vec![row(20, 22, "Arrival", "Episode")], 1),
             page(vec![row(20, 22, "Arrival", "Episode")], 1),
             denied(),
-            page(vec![row(1, 11, "Film", "Movie")], 1), // the phone has no list with it
+            item(row(1, 11, "Film", "Movie")), // the phone has no list with it
             series(),
             page(vec![row(20, 22, "Arrival", "Episode")], 1),
         ],
@@ -1316,8 +1341,8 @@ fn a_film_from_a_search_is_asked_for_again_after_a_refusal() {
         vec![
             page(vec![film(11), film(41)], 2),
             denied(),
-            page(vec![], 0),
-            page(vec![film(41)], 1),
+            not_there(),
+            item(film(41)),
         ],
     );
     let (player, token) = Player::with_library(&client);
@@ -1401,8 +1426,8 @@ fn a_film_of_a_refused_library_is_asked_for_when_only_the_window_lists_it() {
             page(vec![film(11), film(12)], 2),
             page(vec![film(11), film(12)], 2),
             denied(),
-            page(vec![], 0),
-            page(vec![film(12)], 1),
+            not_there(),
+            item(film(12)),
         ],
     );
     let recent = json!({"action":"recent","browse":true});
@@ -1456,8 +1481,8 @@ fn a_film_that_the_server_denied_stays_closed_though_a_shelf_of_the_window_has_i
             page(vec![film()], 1),
             page(vec![film()], 1),
             denied(),
-            page(vec![], 0),
-            page(vec![], 0),
+            not_there(),
+            not_there(),
         ],
     );
     let recent = json!({"action":"recent","browse":true});
@@ -1492,8 +1517,7 @@ fn an_episode_to_continue_is_asked_for_after_its_show_was_refused() {
             page(vec![row(41, 42, "Landing", "Episode")], 1),
             page(vec![show, other], 2),
             denied(),
-            page(vec![], 0),
-            page(vec![], 0),
+            not_there(),
             (200, jpeg, ""),
         ],
     );
@@ -1505,7 +1529,7 @@ fn an_episode_to_continue_is_asked_for_after_its_show_was_refused() {
     player.get("/v1/browse?node=jellyfin.continue", &token);
     player.get(&folder_node(2, 2), &token);
     assert_eq!(player.get(&folder_node(2, 20), &token).status, 503);
-    // Its picture is a trace as well. Once is enough to know.
+    // Its picture is a trace as well. The answer to that holds for the title too.
     assert_eq!(artwork(22), 404);
     assert_eq!(player.taps(&token, 22), 404);
     assert_eq!(player.taps(&token, 42), 202, "that is another library");
@@ -1513,7 +1537,11 @@ fn an_episode_to_continue_is_asked_for_after_its_show_was_refused() {
     // The server is asked for a picture, and not whether the show is there.
     assert_eq!(artwork(30), 200);
     let calls = calls.join().unwrap();
-    assert!(calls[7].line.contains("ids="), "{}", calls[7].line);
+    assert!(
+        calls[6].line.contains(&format!("/Items/{} ", hex(22))),
+        "{}",
+        calls[6].line
+    );
     drop(client);
 }
 
