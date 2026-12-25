@@ -649,8 +649,8 @@ fn what_was_watched_in_a_private_session_is_no_place_after_it() {
         library.follow_playback(Some(&stream), playing(left + 50.0), false);
         assert_eq!(library.viewing.followed(), None);
 
-        // The viewer goes to the next one, and the queue comes round to it: a film like any other,
-        // which starts at no private place.
+        // The viewer goes to the next one, and the queue comes round to it. It starts at no private
+        // place, and the queue is still the one of that session (#1621).
         assert!(crate::playlist_ops::jump_playlist_index(&player.state, 1));
         let repeat = okp_core::playlist::RepeatMode::All;
         player.state.borrow_mut().playlist.set_repeat(repeat);
@@ -659,7 +659,7 @@ fn what_was_watched_in_a_private_session_is_no_place_after_it() {
         let start = player.state.borrow().pending_resume;
         assert!(start.is_none_or(|start| start.target.seconds < left + 1.0));
         library.follow_playback(Some(&stream), playing(left), false);
-        assert_eq!(library.viewing.followed(), Some(stream));
+        assert_eq!(library.viewing.followed(), None);
         player.settle();
     });
 }
@@ -1919,28 +1919,31 @@ fn the_next_film_of_a_private_queue_keeps_no_place_after_the_session() {
             let folder = tempfile::tempdir().unwrap();
             let player = Player::plain_start(folder.path());
             player.sign_in(&server);
-            let streams = Rc::new(RefCell::new(Vec::new()));
-            for id in [FILM, OTHER] {
-                let streams = Rc::clone(&streams);
-                let play = json!({"action":"play","id":id,"lookup":true,"edition":""});
-                player.library.send(play, move |_, reply| {
-                    let stream = reply["stream"].as_str().expect("an address").to_owned();
-                    streams.borrow_mut().push(PlaylistItem::Url(stream));
-                });
-            }
-            player.settle();
-            let films = streams.borrow().clone();
-            let start = crate::music_lane::start_lane;
-            assert!(start(&player.state, MediaLane::Video, films, 0, 0.0));
-            let first = player.stream();
+            let first = player.open(FILM);
             player.is_on_screen(&first);
+            let next = Rc::new(RefCell::new(String::new()));
+            let play = json!({"action":"play","id":OTHER,"lookup":true,"edition":""});
+            let answered = Rc::clone(&next);
+            player.library.send(play, move |_, reply| {
+                *answered.borrow_mut() = reply["stream"].as_str().expect("an address").to_owned();
+            });
+            player.settle();
+            let next = next.borrow().clone();
+            {
+                let mut state = player.state.borrow_mut();
+                let current = state.playlist.list().current().cloned();
+                let film = vec![PlaylistItem::Url(next.clone())];
+                let queued = state
+                    .playlist
+                    .queue_direct_play_items(film, current.as_ref());
+                assert!(matches!(queued, QueueOutcome::Queued(1)));
+            }
             if private {
                 player.set_private(true);
                 player.set_private(false);
             }
             assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
-            let next = player.stream();
-            assert_ne!(next, first);
+            assert_eq!(player.stream(), next);
             assert_eq!(okp_core::jellyfin::keeps_place(&next), !private);
         }
     });
