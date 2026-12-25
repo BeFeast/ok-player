@@ -460,8 +460,10 @@ struct PlayerState {
     progress_reporter: progress_report::ProgressReporter,
     scribe_subtitles: scribe_subtitles::ScribeSubtitleState,
     history: history::HistoryStore,
-    /// Files on their way to the Trash whose volume has not answered yet.
-    trashing: HashSet<PathBuf>,
+    /// Files on their way to the Trash whose volume has not answered yet. Each receiver is
+    /// disconnected once History has the answer.
+    /// The player that closes takes the receivers and leaves the files.
+    trashing: HashMap<PathBuf, Option<mpsc::Receiver<()>>>,
     karaoke: karaoke::ShellKaraoke,
     save_video: SaveVideoSession,
     settings: settings::SettingsStore,
@@ -1401,6 +1403,8 @@ struct EmptySurface {
     history_scrolled: Rc<Cell<bool>>,
     model: Rc<RefCell<Option<okp_core::recents_shelf::WelcomeShelf>>>,
     history_model: Rc<RefCell<Option<HistorySurfaceModel>>>,
+    /// What the disk last told of the listed media, and whether it was there.
+    known: Rc<RefCell<HashMap<String, (okp_core::recents_shelf::HistoryItem, bool)>>>,
     /// Shows a newer list on the History page as it is, with its filter, search and scroll.
     history_update: Rc<RefCell<Option<HistoryUpdate>>>,
     /// Builds the next rows of a page that is prepared ahead; true once it has them all.
@@ -3090,6 +3094,7 @@ struct LinuxIntegrationSnapshot {
 }
 
 impl LinuxIntegrationSnapshot {
+    /// Asks other programs, one after another: never on the window's thread.
     fn capture() -> Self {
         let desktop_entry_path = linux_desktop_entry_path();
         let desktop_entry = desktop_entry_path
@@ -3100,7 +3105,10 @@ impl LinuxIntegrationSnapshot {
             .map(count_registered_key_media_mimes)
             .unwrap_or_default();
         let xdg_mime = XdgMime::find();
-        let default_key_mimes = xdg_mime.as_ref().map(count_default_key_media_mimes);
+        let default_key_mimes = xdg_mime.as_ref().and_then(|xdg_mime| {
+            let count = count_default_key_media_mimes(xdg_mime);
+            xdg_mime.unless_silent(count)
+        });
         let uri_scheme = UriSchemeState::read(
             desktop_entry.as_deref(),
             mimeapps::user_config_home().as_deref(),
@@ -3115,6 +3123,11 @@ impl LinuxIntegrationSnapshot {
             xdg_mime_available: xdg_mime.is_some(),
             update_desktop_database_available: find_executable("update-desktop-database").is_some(),
         }
+    }
+
+    /// `xdg-mime` is installed, and did not answer in time.
+    fn xdg_mime_is_silent(&self) -> bool {
+        self.xdg_mime_available && self.default_key_mimes.is_none()
     }
 }
 

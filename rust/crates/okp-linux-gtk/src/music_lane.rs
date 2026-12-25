@@ -52,7 +52,7 @@ fn retire(state: &Rc<RefCell<PlayerState>>, keep_parked_film: bool) {
 }
 
 /// Take the rows that `gone` names out of the parked queue, and the queue with its last one.
-fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
+pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> bool) {
     if let Some(parked) = state.lanes.parked_mut()
         && parked.queue.remove_unavailable_matching(gone)
         && parked.queue.list().current().is_none()

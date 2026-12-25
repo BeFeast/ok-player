@@ -3934,6 +3934,7 @@ pub(crate) fn build_empty_surface(
         history_scrolled: Rc::new(Cell::new(false)),
         model: Rc::new(RefCell::new(None)),
         history_model: Rc::new(RefCell::new(None)),
+        known: Rc::default(),
         history_update: Rc::new(RefCell::new(None)),
         history_fill: Rc::new(RefCell::new(None)),
         preparing: Rc::new(Cell::new(false)),

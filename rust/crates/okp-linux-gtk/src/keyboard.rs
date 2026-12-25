@@ -613,14 +613,23 @@ pub(crate) fn connect_progress_persistence(
         shutdown_replay_cache(&close_state);
         let save_worker = shutdown_save_video(&close_state);
         let scribe_worker = shutdown_scribe_send(&close_state);
+        let trash_worker = crate::history_actions::finish_trash(&close_state);
+        let default_worker = crate::integration::finish_making_default();
         // The place in a Jellyfin film is saved within the same grace period (#1584).
         let library = close_state.borrow().library.upgrade();
         let viewing_worker = library.and_then(|library| library.finish_viewing());
         // All of them finish within the one grace period below.
-        let workers: Vec<_> = [queue_worker, save_worker, scribe_worker, viewing_worker]
-            .into_iter()
-            .flatten()
-            .collect();
+        let workers: Vec<_> = [
+            queue_worker,
+            save_worker,
+            scribe_worker,
+            trash_worker,
+            default_worker,
+            viewing_worker,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let cleanup = match workers.len() {
             0 | 1 => workers.into_iter().next(),
             _ => Some(std::thread::spawn(move || {
