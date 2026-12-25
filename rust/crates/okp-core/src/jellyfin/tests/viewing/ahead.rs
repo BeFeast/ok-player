@@ -503,7 +503,6 @@ fn other_requests_go_on_unchanged() {
     let places = Jellyfin::default().places();
     for request in [
         r#"{"action":"history"}"#,
-        r#"{"action":"consent","enabled":false}"#,
         r#"{"action":"observe"}"#,
         r#"{"action":"visibility"}"#, // not one the client can read, so it would never be over
         "no request",
@@ -663,4 +662,154 @@ fn a_sample_that_was_asked_about_at_the_clearing_ends_without_an_error() {
     let stop = queued(&places, observe(&stream, 4800.0, true));
     assert_eq!(request(&mut client, stop), json!({}));
     assert!(dir.path().read_dir().unwrap().next().is_none());
+}
+
+/// The answer whether the server may be told, as the next start reads it.
+fn shares(dir: &Path) -> bool {
+    let mut files = fs::read_dir(dir).unwrap();
+    let book: Value =
+        serde_json::from_slice(&fs::read(files.next().unwrap().unwrap().path()).unwrap()).unwrap();
+    book["sync"].as_bool().unwrap()
+}
+
+fn consent(enabled: bool) -> Value {
+    json!({"action":"consent","enabled":enabled})
+}
+
+/// Sharing is on, and nothing plays.
+fn shared_account(dir: &Path, more: Answers) -> (Jellyfin, Places) {
+    let mut answers = vec![(200, account(1), "")];
+    answers.extend(more);
+    let (url, _) = serve_with_headers(answers);
+    let mut client = Jellyfin::default();
+    let places = client.places();
+    login(&mut client, &url);
+    request(&mut client, policy(dir, true, false));
+    let yes = queued(&places, consent(true));
+    assert_eq!(request(&mut client, yes)["sync"], true);
+    assert!(shares(dir));
+    (client, places)
+}
+
+#[test]
+fn a_consent_that_is_taken_back_is_on_disk_at_once_whatever_the_session_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (asked, is_asked) = mpsc::channel();
+    let (answer, may_answer) = mpsc::channel::<()>();
+    let mut calls = 0;
+    let answers = vec![(200, account(1), ""), (200, page(), ""), (204, vec![], "")];
+    let (url, _) = serve_with_hook(answers, move |_| {
+        calls += 1;
+        if calls == 2 {
+            asked.send(()).unwrap();
+            may_answer.recv_timeout(SERVER_WAIT).unwrap();
+        }
+    });
+    let mut client = Jellyfin::default();
+    let places = client.places();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    request(&mut client, consent(true));
+    let hangs = thread::spawn(move || {
+        request(&mut client, json!({"action":"history"}));
+        client
+    });
+    is_asked.recv_timeout(SERVER_WAIT).unwrap();
+    // Nothing is left to send, so neither closing nor signing out can lose it.
+    assert_eq!(
+        ahead(&places, &consent(false)).unwrap(),
+        json!({"sync":false})
+    );
+    assert!(!shares(dir.path()));
+    let leaves = queued(&places, json!({"action":"logout"}));
+    answer.send(()).unwrap();
+    let mut client = hangs.join().unwrap();
+    request(&mut client, leaves);
+    assert!(!shares(dir.path()));
+}
+
+#[test]
+fn the_last_decision_about_sharing_counts_in_whatever_order_they_are_carried_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut client, places) = shared_account(dir.path(), vec![]);
+    // On, and off at once: the first one still waits.
+    let yes = queued(&places, consent(true));
+    assert_eq!(ahead(&places, &consent(false)).unwrap()["sync"], false);
+    assert_eq!(request(&mut client, yes), json!({"sync":false}));
+    assert!(!shares(dir.path()));
+
+    // Off, and on again.
+    assert_eq!(ahead(&places, &consent(false)).unwrap()["sync"], false);
+    let yes = queued(&places, consent(true));
+    assert_eq!(request(&mut client, yes), json!({"sync":true}));
+    assert!(shares(dir.path()));
+
+    // On, off and on.
+    let first = queued(&places, consent(true));
+    ahead(&places, &consent(false)).unwrap();
+    let last = queued(&places, consent(true));
+    assert_eq!(request(&mut client, first)["sync"], false);
+    assert_eq!(request(&mut client, last)["sync"], true);
+    assert!(shares(dir.path()));
+}
+
+/// The document is read for the new policy at about this moment.
+#[test]
+fn a_consent_that_is_taken_back_while_the_policy_is_away_stays_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Jellyfin::default();
+    let (places, folder) = (client.places(), dir.path().to_owned());
+    let answers = vec![(200, account(1), ""), rows(&json!([]))];
+    let (url, _) = serve_with_hook(answers, move |call| {
+        if call.line.contains("/UserViews") {
+            assert_eq!(
+                ahead(&places, &consent(false)).unwrap(),
+                json!({"sync":false})
+            );
+            assert!(!shares(&folder));
+        }
+    });
+    let places = client.places();
+    login(&mut client, &url);
+    request(&mut client, policy(dir.path(), true, false));
+    request(&mut client, consent(true));
+    let change = queued(&places, policy(dir.path(), false, false));
+    let reply = request(&mut client, change);
+    assert_eq!(reply["sync"], false, "{reply}");
+    assert!(reply["revokePending"].is_null(), "{reply}");
+    assert!(!shares(dir.path()));
+}
+
+#[test]
+fn a_consent_that_cannot_be_taken_back_on_disk_is_not_used_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (dir, away) = (root.path().join("viewing"), root.path().join("away"));
+    fs::create_dir(&dir).unwrap();
+    let (mut client, places) = shared_account(&dir, vec![]);
+    fs::rename(&dir, &away).unwrap(); // like a network drive
+    let failed = ahead(&places, &consent(false)).unwrap();
+    assert!(
+        failed["error"].is_string() && failed["ask"].is_null(),
+        "{failed}"
+    );
+    assert_eq!(failed["revokePending"], true);
+    fs::rename(&away, &dir).unwrap();
+    let yes = queued(&places, consent(true));
+    assert_eq!(request(&mut client, yes)["revokePending"], true);
+    let policy = queued(&places, policy(&dir, true, false));
+    assert_eq!(request(&mut client, policy)["sync"], false);
+    assert!(!shares(&dir));
+}
+
+/// The next account is on its way. What is decided now is not about the one that is left.
+#[test]
+fn a_decision_behind_another_sign_in_is_about_that_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut client, places) = shared_account(dir.path(), vec![(204, vec![], "")]);
+    let leaves = queued(&places, json!({"action":"logout"}));
+    let no = queued(&places, consent(false));
+    assert!(shares(dir.path()));
+    request(&mut client, leaves);
+    request(&mut client, no);
+    assert!(shares(dir.path()));
 }

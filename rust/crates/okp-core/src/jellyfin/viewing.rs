@@ -34,14 +34,11 @@ pub(super) struct Config {
 #[derive(Default)]
 pub(super) struct Viewing {
     pub(super) places: Places,
-    pending_revocations: HashSet<PathBuf>,
     identity: Option<String>,
     import_account: Option<(Uuid, Uuid)>,
     pub(super) private: bool,
     pub(super) posters: Option<super::posters::Cache>,
     data_directory: Option<PathBuf>,
-    /// The document the films that are followed have their places in, while a new policy is on its way.
-    held_for: Option<PathBuf>,
 }
 
 fn digest(text: &str) -> String {
@@ -98,7 +95,7 @@ impl Viewing {
         // report again under the new one. Only here, before the server is asked: what the viewer
         // cancels while the policy is on its way stays cancelled.
         let reports = self.places.reports.generation();
-        let held_for = self.places.with(|kept| {
+        self.places.with(|kept| {
             if private {
                 kept.active.clear();
             }
@@ -109,29 +106,40 @@ impl Viewing {
             });
             kept.unseen.clear();
             kept.copies.clear();
-            let profile = kept.profile.take()?;
-            Some(profile.document_path().to_owned())
+            if let Some(profile) = kept.profile.take() {
+                kept.held_for = Some(profile.document_path().to_owned());
+            }
         });
-        self.held_for = held_for.or(self.held_for.take());
         self.private = private;
         self.posters = None;
         self.data_directory = None;
     }
 
     /// `profile` has the places from now on. What is still followed belongs to this account in
-    /// this folder, and begins anew when the places were cleared meanwhile.
-    fn go_on(&mut self, profile: store::Profile) {
-        let same = self.held_for.take().as_deref() == Some(profile.document_path());
-        let read_at = profile.read_at();
+    /// this folder, and begins anew when the places were cleared meanwhile. Returns what the
+    /// shell is told of it.
+    fn go_on(&self, mut profile: store::Profile) -> Value {
         self.places.with(|kept| {
-            if !same {
+            let file = profile.document_path().to_owned();
+            // Never rearm a failed opt-out by reloading the old preference.
+            // Retry only for this same authenticated account.
+            if kept.revocations.contains(&file) && profile.consent(false).is_ok() {
+                kept.revocations.remove(&file);
+            }
+            let mut result = json!({"viewing":true, "sync":profile.sync_enabled(), "writable":profile.writable()});
+            if kept.revocations.contains(&file) {
+                result["revokePending"] = true.into();
+            }
+            if kept.held_for.take() != Some(file) {
                 kept.active.clear();
             }
+            let read_at = profile.read_at();
             kept.active
                 .retain_mut(|open| open.read_at == read_at || open.starts_over(Some(read_at)));
             kept.folder = Some(profile.folder().to_owned());
             kept.profile = Some(profile);
-        });
+            result
+        })
     }
 
     pub(super) fn playlist_profile(&self, visibility: &Visibility) -> Option<String> {
@@ -154,7 +162,6 @@ impl Viewing {
         self.places.with(Kept::leave);
         *self = Self {
             places: self.places.clone(),
-            pending_revocations: std::mem::take(&mut self.pending_revocations),
             ..Self::default()
         };
     }
@@ -176,22 +183,10 @@ impl Viewing {
                 profile
                     .import_previous(server, user, || self.home_dismissals().unwrap_or_default());
             }
-            // Never rearm a failed opt-out by reloading the old preference.
-            // Retry only for this same authenticated account.
-            if self.pending_revocations.contains(profile.document_path())
-                && profile.consent(false).is_ok()
-            {
-                self.pending_revocations.remove(profile.document_path());
-            }
-            let mut result = json!({"viewing":true, "sync":profile.sync_enabled(), "writable":profile.writable()});
-            if self.pending_revocations.contains(profile.document_path()) {
-                result["revokePending"] = true.into();
-            }
             self.posters = config
                 .cache_directory
                 .and_then(|dir| super::posters::Cache::new(dir, identity));
-            self.go_on(profile);
-            return result;
+            return self.go_on(profile);
         }
         self.places.with(|kept| kept.active.clear());
         json!({})
@@ -361,34 +356,12 @@ impl Viewing {
                 .with(|kept| kept.profile.as_ref().is_some_and(store::Profile::writable))
     }
 
-    pub(super) fn configure_sync(&mut self, enabled: bool) -> Result<Value, Failure> {
-        let revocations = &mut self.pending_revocations;
-        self.places.with(|kept| {
-            // Consent is prospective. Revoking it also disarms all live reports.
-            if !enabled && kept.profile.is_some() {
-                for playback in &mut kept.active {
-                    playback.sync = false;
-                }
-                kept.stop_sharing_owed();
-            }
-            let profile = kept.profile.as_mut().ok_or(Failure::InvalidRequest)?;
-            let result = if enabled && revocations.contains(profile.document_path()) {
-                Err(Failure::HistoryStore)
-            } else {
-                profile.consent(enabled)
-            };
-            if let Err(error) = result {
-                if !enabled {
-                    revocations.insert(profile.document_path().to_owned());
-                }
-                return Ok(json!({
-                    "error":error.message(), "expired":false, "sync":false,
-                    "revokePending":revocations.contains(profile.document_path())
-                }));
-            }
-            revocations.remove(profile.document_path());
-            Ok(json!({"sync":enabled}))
-        })
+    pub(super) fn configure_sync(
+        &mut self,
+        enabled: bool,
+        ask: Option<u64>,
+    ) -> Result<Value, Failure> {
+        self.places.with(|kept| kept.configure_sync(enabled, ask))
     }
 
     pub(super) fn clear(&mut self) -> Result<Value, Failure> {
