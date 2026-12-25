@@ -635,6 +635,7 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             return false;
         byte[]? plain = null;
         string staged = $"{FilePath}.{Guid.NewGuid():N}.tmp";
+        bool done = false;
         try
         {
             plain = Encoding.UTF8.GetBytes(YouTubeCookies.NetscapeText(account)
@@ -643,36 +644,49 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             byte[] kept = _protector.Protect(plain); // never the clear text
             if (kept.Length > MaxBytes)
                 return false; // Load would refuse it, and the sign-in there is would be lost
-            File.WriteAllBytes(staged, kept);
             if (_isPrivate())
-            {
-                Delete(staged); // the session became private meanwhile
-                return false;
-            }
-            Replace(staged);
-            return true;
+                return false; // the session became private meanwhile
+            File.WriteAllBytes(staged, kept);
+            return done = Replace(staged);
         }
         catch (Exception e) when (IsStorageFailure(e))
         {
-            Delete(staged);
             return false;
         }
         finally
         {
+            if (!done)
+                Discard(staged);
             if (plain is not null)
                 CryptographicOperations.ZeroMemory(plain);
         }
     }
 
     // A virus scanner may hold the file that was written a moment ago.
-    private void Replace(string staged)
+    internal static bool Discard(string staged)
     {
         for (int attempt = 0; ; attempt++)
         {
+            if (Delete(staged))
+                return true;
+            if (attempt >= ViewerFile.Retries)
+                return false; // the next start removes it
+            Thread.Sleep(30);
+        }
+    }
+
+    // The same, for the file that is replaced. The session may become private while this waits.
+    /// <returns>False in a private session, which leaves the file as it is.</returns>
+    private bool Replace(string staged)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            if (_isPrivate())
+                return false;
             try
             {
                 File.Move(staged, FilePath, overwrite: true);
-                return;
+                return true;
             }
             catch (Exception e) when (attempt < ViewerFile.Retries && (e is IOException or UnauthorizedAccessException))
             {

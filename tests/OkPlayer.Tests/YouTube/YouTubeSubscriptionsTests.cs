@@ -552,6 +552,42 @@ public sealed class YouTubeSubscriptionsTests : IDisposable
         Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
     }
 
+    /// <summary>A folder in the place of the file stands for a file that something holds.</summary>
+    [Fact]
+    public async Task A_private_session_that_begins_while_the_file_is_held_ends_the_save()
+    {
+        var account = Account();
+        string file = Path.Combine(_folder, YouTubeAccount.FileName);
+        Directory.CreateDirectory(Path.Combine(file, "held"));
+        Task freed = Task.CompletedTask;
+        _protector.Protecting = () => freed = Task.Run(async () =>
+        {
+            await Task.Delay(70);
+            _private = true;
+            await Task.Delay(70);
+            Directory.Delete(file, recursive: true); // the next try would succeed
+        });
+        Assert.False(account.Save(SignInSamples.SignedIn()));
+        await freed.WaitAsync(Limit);
+        Assert.False(File.Exists(file));
+        Assert.Empty(Directory.GetFiles(_folder, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task What_a_save_left_is_removed_also_when_it_is_held_for_a_moment()
+    {
+        string staged = Path.Combine(_folder, "left.tmp");
+        Directory.CreateDirectory(Path.Combine(staged, "held"));
+        var freed = Task.Run(async () =>
+        {
+            await Task.Delay(70);
+            Directory.Delete(staged, recursive: true);
+        });
+        Assert.True(YouTubeAccount.Discard(staged));
+        await freed.WaitAsync(Limit);
+        Assert.True(YouTubeAccount.Discard(staged)); // nothing there
+    }
+
     [Fact]
     public void A_sign_in_too_large_to_be_read_again_does_not_replace_the_one_there_is()
     {

@@ -214,17 +214,21 @@ impl Model {
         }
         self.store.clear_watched(now()).is_ok()
     }
-    /// Take note of who is signed in now. Lists that another sign-in read go, and the saved
-    /// ones of this sign-in come up. The first value says whether something to draw changed,
-    /// the second whether lists had to go, also from the disk.
-    pub fn identify(&mut self, account: &Account) -> (bool, bool) {
+    /// Take note of who is signed in now, and as which channel when that is known. Lists of
+    /// another go, and the saved ones of this one come up. The first value says whether
+    /// something to draw changed, the second is there when lists had to go: whether they are
+    /// off the disk too. That is not left to the queue, which a private session empties.
+    pub fn identify(&mut self, account: &Account, writer: &CacheWriter) -> (bool, Option<bool>) {
         if self.private {
-            return (false, false);
+            return (false, None);
         }
         let mut changed = self.signed != account.signed();
         self.signed = account.signed();
         let ours = |cache: &FeedCache| {
-            cache.owner().is_empty() || is_mark_of(cache.owner(), &account.kept)
+            let owner = cache.owner();
+            let of = |channel| lists_mark(owner, &account.kept, Some(channel)) == owner;
+            owner.is_empty()
+                || (is_mark_of(owner, &account.kept) && account.channel.as_ref().is_none_or(of))
         };
         let mut dropped = false;
         if !ours(&self.cache) {
@@ -234,6 +238,10 @@ impl Model {
         if let Some(mut saved) = self.saved.take() {
             if !ours(&saved) {
                 (changed, dropped) = (true, true);
+                saved.drop_account_lists();
+                for (key, feed) in saved.feeds {
+                    self.cache.feeds.entry(key).or_insert(feed);
+                }
             } else if self.cache.owner().is_empty() {
                 // What was read since then without an account is newer.
                 saved.feeds.append(&mut self.cache.feeds);
@@ -241,7 +249,8 @@ impl Model {
                 changed = true;
             }
         }
-        (changed, dropped)
+        let written = dropped.then(|| writer.write(writer.ticket(), &self.store, &self.cache));
+        (changed, written)
     }
     /// Another sign-in may be there: nothing of the account is shown until
     /// [`Self::identify`] has seen it.
@@ -252,22 +261,22 @@ impl Model {
     }
     /// The whole cache as it was. What was read without an account stays in it.
     fn take_account_lists(&mut self) -> FeedCache {
-        let whole = std::mem::take(&mut self.cache);
-        self.cache.feeds.clone_from(&whole.feeds);
-        self.cache.feeds.remove(&FeedKey::Subscriptions.as_key());
+        let whole = self.cache.clone();
+        self.cache.drop_account_lists();
         whole
     }
     /// Whose the lists are that this account reads, by the name the cache keeps.
     pub fn owner_for(&self, account: &Account) -> String {
         lists_mark(self.cache.owner(), &account.kept, account.channel.as_ref())
     }
-    /// Whether a list just read goes on with those there are. Those of another channel go;
-    /// `false` asks for the subscriptions to be read anew, and the rest after them.
-    pub fn accepts(&mut self, account: &Account, key: Option<&FeedKey>, first: bool) -> bool {
-        let owner = self.owner_for(account);
-        let another = self.cache.owner() != owner;
-        let dropped = self.cache.claim(&owner);
-        !((another && !first) || (dropped && key.is_none()))
+    /// Whether a list of this account goes on with those there are. Otherwise the
+    /// subscriptions are read anew first, and the channels after them.
+    pub fn fits(&self, account: &Account, key: Option<&FeedKey>, first: bool) -> bool {
+        let same = self.cache.owner() == self.owner_for(account);
+        match key {
+            Some(_) => same || first,
+            None => same && self.cache.feed(&FeedKey::Subscriptions).is_some(),
+        }
     }
     pub fn page(&mut self, key: Option<&FeedKey>, page: &BrowsePage, first: bool) -> bool {
         if self.private && (page.signed || matches!(key, None | Some(FeedKey::Subscriptions))) {
@@ -387,7 +396,7 @@ impl Permit {
     pub fn holds(&self) -> bool {
         self.known.lock().session == self.session
     }
-    fn channel_of(&self, cookies: &[WebCookie]) -> Option<AccountChannel> {
+    pub fn channel_of(&self, cookies: &[WebCookie]) -> Option<AccountChannel> {
         let known = self.known.lock();
         let (mark, channel) = known.channel.as_ref()?;
         (known.session == self.session && is_mark_of(mark, cookies)).then(|| channel.clone())
@@ -446,41 +455,52 @@ impl Account {
         // Rotations belong only to this in-memory browse session.
         okp_core::youtube_signing::apply_cookie_updates(&mut self.jar, rotated, now() as u64);
     }
-    /// `ask` lets YouTube be asked which channel is active when nobody knows yet.
+    /// The sign-in at `path`, as the channel this run of the player already knows. Nothing is
+    /// read once the session has ended.
+    pub fn known(path: Option<PathBuf>, permit: &Permit) -> Self {
+        if !permit.holds() {
+            return Self::default();
+        }
+        let mut account = Self::load(path);
+        account.channel = permit.channel_of(&account.kept);
+        account
+    }
+    /// Find out which channel the lists are of. `ask` lets YouTube be asked when nobody
+    /// knows yet. The page drops the lists of another one before it reads on.
+    pub fn name_channel(&mut self, permit: &Permit, ask: bool) {
+        if !self.signed() || self.channel.is_some() {
+            return;
+        }
+        self.channel = permit.channel_of(&self.kept);
+        if self.channel.is_some() || !ask || !permit.holds() {
+            return;
+        }
+        let rotated = Arc::new(Mutex::new(Vec::new()));
+        self.channel = permit
+            .client
+            .clone()
+            .collecting_rotated(rotated.clone())
+            .fetch_active_channel(BrowseIdentity::Account(&self.jar))
+            .ok();
+        let rotated = std::mem::take(&mut *rotated.lock().unwrap_or_else(PoisonError::into_inner));
+        self.renew(&rotated);
+        if let Some(channel) = &self.channel {
+            permit.keep(&self.kept, channel);
+        }
+    }
     pub fn fetch(
         &mut self,
         permit: &Permit,
-        ask: bool,
         key: Option<&FeedKey>,
         name: &str,
         token: Option<&str>,
         private: bool,
     ) -> Result<BrowsePage, BrowseError> {
-        let client = permit.client.clone();
-        if matches!(self.identity(key, private), BrowseIdentity::Account(_)) {
-            if self.channel.is_none() {
-                self.channel = permit.channel_of(&self.kept);
-            }
-            if self.channel.is_none() && ask && permit.holds() {
-                let rotated = Arc::new(Mutex::new(Vec::new()));
-                self.channel = client
-                    .clone()
-                    .collecting_rotated(rotated.clone())
-                    .fetch_active_channel(self.identity(key, private))
-                    .ok();
-                let rotated =
-                    std::mem::take(&mut *rotated.lock().unwrap_or_else(PoisonError::into_inner));
-                self.renew(&rotated);
-                if let Some(channel) = &self.channel {
-                    permit.keep(&self.kept, channel);
-                }
-            }
-            // The session may have become private while this waited.
-            if !permit.holds() {
-                return Err(BrowseError::PrivateSession);
-            }
+        // The session may have become private while the channel was asked for.
+        if matches!(self.identity(key, private), BrowseIdentity::Account(_)) && !permit.holds() {
+            return Err(BrowseError::PrivateSession);
         }
-        let client = client.with_channel(self.channel.as_ref());
+        let client = permit.client.clone().with_channel(self.channel.as_ref());
         let identity = self.identity(key, private);
         let page = match key {
             None => client.fetch_channels(identity, token),
@@ -548,6 +568,7 @@ pub(super) mod tests {
     fn saved_lists_come_up_for_their_own_sign_in_only() {
         let dir = tempfile::tempdir().unwrap();
         let store = YoutubeManagerStore::new(dir.path());
+        let writer = CacheWriter::default();
         let mut m = Model::open(store.clone(), false);
         let one = signed_in("one");
         let owner = m.owner_for(&one);
@@ -569,24 +590,26 @@ pub(super) mod tests {
         assert!(!listed(&again));
         let search = FeedKey::search("jazz");
         again.page(Some(&search), &subscriptions("vidSearch01"), true);
-        assert_eq!(again.identify(&signed_in("one")), (true, false));
+        assert_eq!(again.identify(&signed_in("one"), &writer), (true, None));
         assert!(listed(&again) && again.cache.feed(&search).is_some());
-        assert_eq!(again.identify(&signed_in("one")), (false, false));
+        assert_eq!(again.identify(&signed_in("one"), &writer), (false, None));
         assert_eq!(again.owner_for(&signed_in("one")), owner);
 
         // Another channel of the same account, somebody else, and nobody.
         for other in [signed_in("two"), Account::default()] {
+            store.save_feed_cache(&m.cache, false).unwrap();
             let mut fresh = Model::open(store.clone(), false);
-            assert!(fresh.identify(&other).1);
+            assert_eq!(fresh.identify(&other, &writer).1, Some(true));
+            store.save_feed_cache(&m.cache, false).unwrap();
             assert!(!listed(&fresh));
             let mut shown = Model::open(store.clone(), false);
-            shown.identify(&signed_in("one"));
-            assert_eq!(shown.identify(&other), (true, true));
+            shown.identify(&signed_in("one"), &writer);
+            assert_eq!(shown.identify(&other, &writer), (true, Some(true)));
             assert!(!listed(&shown));
         }
         // A private session leaves the saved lists alone.
         let mut private = Model::open(store.clone(), true);
-        assert_eq!(private.identify(&Account::default()), (false, false));
+        assert_eq!(private.identify(&Account::default(), &writer), (false, None));
     }
 
     #[test]
@@ -619,8 +642,54 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_named_channel_takes_the_lists_of_another_off_the_disk_at_once() {
+        let search = FeedKey::search("jazz");
+        let as_channel = |id: &str| {
+            let mut account = signed_in("one");
+            account.channel = (!id.is_empty())
+                .then(|| AccountChannel::parse(&format!("1.0.{id}.lists")).unwrap());
+            account
+        };
+        let (one, two) = ("100000000000000000001", "100000000000000000002");
+        for (before, after, stays) in [
+            ("", one, false),
+            (one, two, false),
+            (one, one, true),
+            (one, "", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = YoutubeManagerStore::new(dir.path());
+            let writer = CacheWriter::default();
+            let mut m = Model::open(store.clone(), false);
+            m.signed = true;
+            m.page(Some(&search), &subscriptions("vidSearch01"), true);
+            let owner = m.owner_for(&as_channel(before));
+            m.cache.claim(&owner);
+            m.page(Some(&FeedKey::Subscriptions), &subscriptions("vidOne00001"), true);
+            store.save_feed_cache(&m.cache, false).unwrap();
+            // The queue has a copy with the lists, and it comes too late.
+            let (queued, ticket) = (m.cache.clone(), writer.ticket());
+
+            let gone = (!stays).then_some(true);
+            assert_eq!(m.identify(&as_channel(after), &writer), (!stays, gone));
+            assert!(writer.write(ticket, &store, &queued));
+            for cache in [&m.cache, &store.load_feed_cache()] {
+                assert_eq!(cache.find_video("vidOne00001").is_some(), stays);
+                assert!(cache.feed(&search).is_some());
+            }
+            // The rest of a list that went is not asked for, nor its channels.
+            let account = as_channel(after);
+            let same = before == after;
+            assert_eq!(m.fits(&account, Some(&FeedKey::Subscriptions), false), same);
+            assert!(m.fits(&account, Some(&FeedKey::Subscriptions), true));
+            assert_eq!(m.fits(&account, None, true), same);
+        }
+    }
+
+    #[test]
     fn hidden_lists_come_back_for_the_same_sign_in_only() {
         for (login, stays) in [("one", true), ("two", false)] {
+            let writer = CacheWriter::default();
             let dir = tempfile::tempdir().unwrap();
             let mut m = Model::open(YoutubeManagerStore::new(dir.path()), false);
             let owner = m.owner_for(&signed_in("one"));
@@ -636,7 +705,7 @@ pub(super) mod tests {
             m.hide_account_lists();
             assert!(m.cache.feed(&search).is_some());
             assert!(m.cache.find_video("vidOne00001").is_none());
-            assert_eq!(m.identify(&signed_in(login)), (true, !stays));
+            assert_eq!(m.identify(&signed_in(login), &writer), (true, (!stays).then_some(true)));
             assert!(m.cache.feed(&search).is_some());
             assert_eq!(m.cache.find_video("vidOne00001").is_some(), stays);
         }
@@ -706,7 +775,8 @@ pub(super) mod tests {
     pub(in crate::youtube_view) const WEB_PAGE: &str = "<script>ytcfg.set({\"LOGGED_IN\":true,\"DELEGATED_SESSION_ID\":\"100000000000000000001\"});</script>";
 
     fn read(account: &mut Account, permit: &Permit) -> Result<BrowsePage, BrowseError> {
-        account.fetch(permit, true, Some(&FeedKey::Subscriptions), "", None, false)
+        account.name_channel(permit, true);
+        account.fetch(permit, Some(&FeedKey::Subscriptions), "", None, false)
     }
 
     #[test]

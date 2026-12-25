@@ -1779,6 +1779,12 @@ impl Default for FeedCache {
 }
 
 impl FeedCache {
+    fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(text)
+            .ok()
+            .filter(|cache| cache.version == FEED_CACHE_VERSION)
+    }
+
     /// Everything of the account from now on is of `owner`: the name of its
     /// channel's lists ([`crate::youtube_channel::AccountChannel::lists`]), or
     /// [`UNKNOWN_CHANNEL`]. What another one read goes first. Call it before a
@@ -1788,11 +1794,7 @@ impl FeedCache {
             return false;
         }
         let another = !self.owner.is_empty();
-        if another {
-            *self = Self::default();
-        } else {
-            self.drop_unowned();
-        }
+        self.drop_account_lists();
         owner.clone_into(&mut self.owner);
         another
     }
@@ -1815,12 +1817,19 @@ impl FeedCache {
     /// too, so those have its progress in the cards.
     fn drop_unowned(&mut self) {
         if self.owner.is_empty() {
-            self.feeds.remove(&FeedKey::Subscriptions.as_key());
-            self.channels.clear();
-            self.channels_fetched_at_unix = None;
-            self.incoming_channels.clear();
-            self.forget_progress();
+            self.drop_account_lists();
         }
+    }
+
+    /// Everything that was read as the account goes. Searches and the pages of
+    /// channels are read without it and stay.
+    pub fn drop_account_lists(&mut self) {
+        self.feeds.remove(&FeedKey::Subscriptions.as_key());
+        self.channels.clear();
+        self.channels_fetched_at_unix = None;
+        self.incoming_channels.clear();
+        self.forget_progress();
+        self.owner.clear();
     }
 
     /// Store a fetched page. A first page replaces the feed; a continuation
@@ -2031,7 +2040,9 @@ impl YoutubeManagerStore {
 
     /// Forget what was watched in both files: the user state
     /// ([`YoutubeUserState::clear_watched`]) and the progress in the cached cards.
-    /// A state file that cannot be read is an error and stays as it is.
+    /// A state file that cannot be read is an error and stays as it is. A cache
+    /// that cannot be read may hold progress all the same, and an empty one takes
+    /// its place: it is only a cache.
     pub fn clear_watched(&self, now: i64) -> io::Result<()> {
         let state = self.load_user_state().and_then(|mut state| {
             if state.clear_watched(now) {
@@ -2039,13 +2050,18 @@ impl YoutubeManagerStore {
             }
             Ok(())
         });
-        // Loading takes the progress out of an older file, and only out of memory.
-        let saved = read_optional(&self.feed_cache_path(), MAX_CACHE_BYTES)
-            .ok()
-            .flatten()
-            .is_some_and(|text| text.contains("\"yt_watched_percent\""));
-        let mut cache = self.load_feed_cache();
-        if cache.forget_progress() || saved {
+        let cleared = match read_optional(&self.feed_cache_path(), MAX_CACHE_BYTES) {
+            Ok(None) => None,
+            Ok(Some(text)) => match FeedCache::parse(&text) {
+                Some(mut cache) => cache.forget_progress().then(|| {
+                    cache.drop_unowned();
+                    cache
+                }),
+                None => Some(FeedCache::default()),
+            },
+            Err(_) => Some(FeedCache::default()),
+        };
+        if let Some(cache) = cleared {
             self.save_feed_cache(&cache, false)?;
         }
         state
@@ -2058,8 +2074,7 @@ impl YoutubeManagerStore {
         read_optional(&self.feed_cache_path(), MAX_CACHE_BYTES)
             .ok()
             .flatten()
-            .and_then(|text| serde_json::from_str::<FeedCache>(&text).ok())
-            .filter(|cache| cache.version == FEED_CACHE_VERSION)
+            .and_then(|text| FeedCache::parse(&text))
             .map(|mut cache| {
                 cache.drop_unowned();
                 cache
