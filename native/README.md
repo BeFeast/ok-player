@@ -24,8 +24,10 @@ native/
 
 ## Provenance
 
-- **libmpv** — `mpv-dev-x86_64-*.7z` from <https://github.com/zhongfly/mpv-winbuild> (or shinchiro).
-  GPL build (full features), matching OK Player's GPL-3.0-or-later license.
+- **libmpv** — `mpv-dev-x86_64-*.7z` from <https://github.com/zhongfly/mpv-winbuild>.
+  GPL build (full features), matching OK Player's GPL-3.0-or-later license. The build and the SHA-256 of the archive
+  and of `libmpv-2.dll` are pinned in `scripts/fetch-libmpv.ps1`, which refuses any other file. Upstream keeps a build
+  for 30 days, so the pin has to be renewed within that time.
 - **ffmpeg** — `ffmpeg-n*-win64-gpl-*.zip` (static) from <https://github.com/FFmpeg-Builds/FFmpeg-Builds>. GPL build,
   matching OK Player's license. The build and the SHA-256 of the zip and of `ffmpeg.exe` are pinned in
   `scripts/fetch-ffmpeg.ps1`, which refuses any other file. Bundled by `OkPlayer.App` next to the exe; used for

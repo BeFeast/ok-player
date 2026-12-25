@@ -29,7 +29,7 @@ foreach ($folder in $Install, $Data) { if (Test-Path $folder) { throw "This mach
 $Work = (New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'upgrade')).FullName
 $OldSetup = (Get-Item (Join-Path $Old 'OkPlayer-win-Setup.exe')).FullName
 $OldFull = @(Get-ChildItem $Old -Filter '*-full.nupkg')[0]
-$NewFull = @(Get-ChildItem $New -Recurse -Filter '*-full.nupkg')[0]
+$NewFull = @(Get-ChildItem $New -Recurse -Filter '*-full.nupkg' | Where-Object Name -NE $OldFull.Name)[0]
 $OldVersion = $OldFull.Name -replace '^OkPlayer-|-full\.nupkg$', ''
 $NewVersion = $NewFull.Name -replace '^OkPlayer-|-full\.nupkg$', ''
 foreach ($side in @{ Name = 'old'; File = $OldFull }, @{ Name = 'new'; File = $NewFull }) {
@@ -48,10 +48,14 @@ $OldAssets = @(Get-Asset $OldFull $OldVersion 'Full')
 $NewAssets = @(Get-Asset $NewFull $NewVersion 'Full')
 Copy-Item $OldFull, $NewFull $Feed
 if ($Package -eq 'delta') {
-  $vpk = Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'
   $delta = Join-Path $Feed "OkPlayer-$NewVersion-delta.nupkg"
-  & $vpk delta generate --base $OldFull.FullName --new $NewFull.FullName --output $delta
-  if ($LASTEXITCODE -ne 0) { & $vpk delta generate --help; throw "vpk delta ended with $LASTEXITCODE." }
+  $made = @(Get-ChildItem $New -Recurse -Filter "OkPlayer-$NewVersion-delta.nupkg")
+  if ($made) { Copy-Item $made[0] $delta }
+  else { # a run from before the release lane made one
+    & (Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe') delta generate --base $OldFull.FullName --new $NewFull.FullName --output $delta
+    if ($LASTEXITCODE -ne 0) { throw "vpk delta ended with $LASTEXITCODE." }
+  }
+  $DeltaFrom = $made ? 'the one of the run' : 'made here'
   $NewAssets += Get-Asset (Get-Item $delta) $NewVersion 'Delta'
 }
 function Set-Feed([switch]$WithNew) {
@@ -92,7 +96,7 @@ $OutHere = $Out
 $Only = @('*')
 $App = $Installed
 New-NetFirewallRule -DisplayName 'OK Player upgrade check' -Direction Outbound -Program $Installed -Action Block | Out-Null
-Write-Line "From $OldVersion to $NewVersion by the $Package package"
+Write-Line "From $OldVersion to $NewVersion by the $Package package$($Package -eq 'delta' ? ", $DeltaFrom" : '')"
 $One = Get-FilmPath $Films[0]
 $Two = Get-FilmPath $Films[1]
 $State = @{}

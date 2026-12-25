@@ -42,6 +42,7 @@ on:
       - 'Directory.Build.props'
       - 'Directory.Packages.props'
       - 'scripts/fetch-natives.ps1'
+      - 'scripts/fetch-libmpv.ps1'
       - 'scripts/fetch-ffmpeg.ps1'
       - 'scripts/fetch-yt-dlp.ps1'
       - 'scripts/fetch-deno.ps1'
@@ -81,7 +82,7 @@ jobs:
         shell: pwsh
         run: ./scripts/build-windows-ffi.ps1
 
-      - name: Fetch libmpv
+      - name: Fetch libmpv, ffmpeg, yt-dlp and Deno
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -131,13 +132,18 @@ jobs:
           ./scripts/assert-windows-installed-tree.ps1 `
             -InstallRoot (Join-Path $env:LOCALAPPDATA 'OkPlayer\current')
 
+      # The launch below passes on a runner without OpenGL before the player has
+      # made an engine at all, so it does not tell one libmpv from another.
+      - name: Assert the bundled libmpv is the pinned build
+        shell: pwsh
+        run: ./scripts/fetch-libmpv.ps1 -Verify (Join-Path $env:LOCALAPPDATA 'OkPlayer\current\libmpv-2.dll')
+
       # A size floor separates "present" from "empty or obviously truncated"; it
       # cannot separate a complete ffmpeg from a partial one that is still over
       # 1 MB, and nothing else in this lane ever runs ffmpeg - the app only
       # reaches it for Save Video, Export Clip and subtitle auto-sync, which the
       # idle-window launch below does not exercise. So run it and require it to
-      # identify itself. libmpv-2.dll needs no equivalent step: the launch below
-      # fails without a working engine.
+      # identify itself.
       - name: Assert the bundled ffmpeg is the pinned build and runs
         shell: pwsh
         run: |

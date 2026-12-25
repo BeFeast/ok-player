@@ -1,10 +1,11 @@
 #!/usr/bin/env pwsh
 # Fetch the native binaries OK Player ships but does not commit (the public repo stays lean):
-#   * libmpv-2.dll  -> native/libmpv/   (the playback engine; OkPlayer.Render / OkPlayer.App + integration tests)
+#   * libmpv-2.dll  -> native/libmpv/   (the playback engine; OkPlayer.Render / OkPlayer.App + integration tests;
+#                                       pinned, see scripts/fetch-libmpv.ps1)
 #   * ffmpeg.exe     -> native/ffmpeg/    (Save Video, Export Clip, subtitle sync; pinned, see scripts/fetch-ffmpeg.ps1)
 #   * yt-dlp.exe     -> native/yt-dlp/    (YouTube links; pinned version and SHA-256, see scripts/fetch-yt-dlp.ps1)
 #   * deno.exe       -> native/deno/      (JavaScript runtime for yt-dlp; pinned the same way, see scripts/fetch-deno.ps1)
-# All are GPL builds, matching OK Player's GPL-3.0-or-later licence, except Deno (MIT). Idempotent: each is skipped when present.
+# All are GPL builds, matching OK Player's GPL-3.0-or-later licence, except Deno (MIT). Idempotent: each is skipped when the pinned one is present.
 #
 #   pwsh ./scripts/fetch-natives.ps1
 #
@@ -17,51 +18,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$headers = @{ 'User-Agent' = 'okplayer-fetch-natives' }
-# Authenticate ONLY the api.github.com lookups when a token is available (CI sets GITHUB_TOKEN). The
-# unauthenticated API limit (60/hr per IP) is easily exhausted on shared Actions-runner IPs and fails with HTTP
-# 403 "rate limit exceeded". Asset downloads are CDN redirects that reject a second auth mechanism, so they keep
-# the token-free $headers.
-$apiHeaders = $headers.Clone()
-if ($env:GITHUB_TOKEN) { $apiHeaders['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
-
-function Get-SevenZip {
-    $sz = (Get-Command 7z -ErrorAction SilentlyContinue)?.Source
-    if (-not $sz) { $sz = (Get-Command 7za -ErrorAction SilentlyContinue)?.Source }
-    if (-not $sz) { $sz = 'C:\Program Files\7-Zip\7z.exe' }
-    return $sz
-}
-
-# --- libmpv (GPL, x86_64) -> native/libmpv/libmpv-2.dll  (REQUIRED — failure is fatal) ---
-$dll = Join-Path $Dest 'libmpv-2.dll'
-if (Test-Path $dll) {
-    Write-Host "libmpv already present: $dll"
-}
-else {
-    New-Item -ItemType Directory -Force $Dest | Out-Null
-    Write-Host 'Resolving a recent mpv-dev (GPL, x86_64) build from zhongfly/mpv-winbuild...'
-    # Scan RECENT releases, not just `latest`: zhongfly occasionally ships a release with only LGPL dev builds
-    # (e.g. 2026-06-30 had no GPL mpv-dev asset), which would break a `releases/latest`-only lookup. Take the
-    # first release that carries a GPL (non-lgpl) x86_64 dev .7z. Prefer the baseline build for max CPU
-    # compatibility, falling back to x86-64-v3 (AVX2 — within Win11's 8th-gen Intel / Zen+ hardware floor).
-    $releases = Invoke-RestMethod 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases?per_page=15' -Headers $apiHeaders
-    $asset = $null
-    foreach ($r in $releases) {
-        $candidates = $r.assets |
-            Where-Object { $_.name -like 'mpv-dev-x86_64-*' -and $_.name -notlike '*lgpl*' -and $_.name -like '*.7z' }
-        $pick = ($candidates | Where-Object { $_.name -notlike '*-v3-*' } | Select-Object -First 1)
-        if (-not $pick) { $pick = $candidates | Select-Object -First 1 }
-        if ($pick) { $asset = $pick; break }
-    }
-    if (-not $asset) { throw 'No mpv-dev-x86_64 (GPL) .7z asset in the latest 15 releases' }
-
-    $archive = Join-Path $env:TEMP $asset.name
-    Write-Host "Downloading $($asset.name) ($([int]($asset.size / 1MB)) MB)..."
-    Invoke-WebRequest $asset.browser_download_url -OutFile $archive -Headers $headers
-    & (Get-SevenZip) e $archive "-o$Dest" 'libmpv-2.dll' -y | Out-Null
-    if (-not (Test-Path $dll)) { throw "Extraction did not produce $dll" }
-    Write-Host "Done: $dll"
-}
+# --- libmpv (GPL, x86_64) -> native/libmpv/libmpv-2.dll  (REQUIRED — a failed download or a wrong SHA-256 is fatal) ---
+& (Join-Path $PSScriptRoot 'fetch-libmpv.ps1') -Dest $Dest
 
 # --- ffmpeg (GPL, win64) -> native/ffmpeg/ffmpeg.exe  (REQUIRED — a failed download or a wrong SHA-256 is fatal) ---
 & (Join-Path $PSScriptRoot 'fetch-ffmpeg.ps1') -Dest (Join-Path (Split-Path -Parent $Dest) 'ffmpeg')

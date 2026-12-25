@@ -583,8 +583,9 @@ the distributions include the LGPLv3 text. <https://gitlab.com/sequoia-pgp/sequo
 OK Player's source is at <https://github.com/BeFeast/ok-player>. The corresponding source for the
 bundled GPL components (mpv, FFmpeg) is available from the upstream projects linked above; mpv's
 Windows builds and their build scripts are published at <https://github.com/zhongfly/mpv-winbuild>
-and <https://sourceforge.net/projects/mpv-player-windows/>, and the standalone `ffmpeg.exe` build
-and its build scripts at <https://github.com/FFmpeg-Builds/FFmpeg-Builds>. The bundled one is the build
+and <https://sourceforge.net/projects/mpv-player-windows/>. The bundled `libmpv-2.dll` is the build pinned in
+`scripts/fetch-libmpv.ps1`, of mpv at <https://github.com/mpv-player/mpv/tree/af4a2cd74959d5f734f3d772dae7362c661cf740>. The standalone `ffmpeg.exe` build
+and its build scripts are at <https://github.com/FFmpeg-Builds/FFmpeg-Builds>. The bundled one is the build
 `ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1`: FFmpeg at
 <https://github.com/FFmpeg/FFmpeg/tree/b19b76de5528db185d0887a931957afbb16d3194>, with the build scripts, which
 name the source of every library in it, at
