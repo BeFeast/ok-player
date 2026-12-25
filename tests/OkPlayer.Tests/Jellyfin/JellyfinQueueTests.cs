@@ -1,3 +1,4 @@
+using OkPlayer.App.Services;
 using OkPlayer.Core;
 using OkPlayer.Core.Jellyfin;
 
@@ -9,6 +10,7 @@ public sealed class JellyfinQueueTests : IDisposable
     private const string Song = "/music/song.flac";
 
     private readonly JellyfinFixture _app = new();
+    private readonly HistoryService _history = new(null);
     private readonly JellyfinQueue _titles;
     private Playlist? _queue;
     private bool _canPlay = true;
@@ -18,7 +20,7 @@ public sealed class JellyfinQueueTests : IDisposable
 
     public JellyfinQueueTests()
     {
-        _titles = new JellyfinQueue(() => _app.Service, () => _canPlay);
+        _titles = new JellyfinQueue(() => _app.Service, () => _canPlay) { History = _history };
         Core["play"] = _ => Stream(resumeAt: 0);
     }
 
@@ -39,6 +41,37 @@ public sealed class JellyfinQueueTests : IDisposable
     }
 
     private Task<JellyfinReopened> ReopenAsync(string location) => _titles.ReopenAsync(location, () => _queue);
+
+    /// <summary>A film under a song comes back from a new location.</summary>
+    [Theory]
+    [InlineData(false)] // it waited there before the session began
+    [InlineData(true)]
+    public async Task A_film_is_as_private_as_it_was_when_it_opens_again(bool inTheSession)
+    {
+        string film = await PlayedAsync();
+        _history.Private = inTheSession;
+        _history.Opened(film, byViewer: true);
+        _history.Opened(Song, byViewer: true);
+        (_history.Private, _history.Private) = (true, false);
+        string again = (await ReopenAsync(film)).Playback!.Stream;
+        Assert.NotEqual(film, again);
+        _history.Opened(again, byViewer: true, again: true);
+        Assert.Equal(inTheSession, _history.IsFromPrivate(again));
+    }
+
+    /// <summary>The viewer chose it on Home while it is open.</summary>
+    [Fact]
+    public async Task A_title_of_a_saved_playlist_gets_a_new_location_when_the_account_lists_it()
+    {
+        await _app.SignInAsync();
+        const string Saved = "okpjellyfin://saved/Jellyfin.mkv";
+        _titles.Remember(new JellyfinPlayback(Saved, "Night", 0) { FromPlaylist = true });
+        _queue = new Playlist([Saved, Song], Saved, sort: false);
+        Assert.Null((await ReopenAsync(Saved)).Playback);
+        var again = (await _titles.ReopenAsync(Saved, () => _queue, new JellyfinVideo("a1", "Night", "Movie"))).Playback!;
+        Assert.Equal([again.Stream, Song], _queue.Items);
+        Assert.Equal(again.Stream, _queue.Current);
+    }
 
     [Fact]
     public async Task Up_next_and_its_search_know_a_title_by_its_name_and_never_show_the_address()

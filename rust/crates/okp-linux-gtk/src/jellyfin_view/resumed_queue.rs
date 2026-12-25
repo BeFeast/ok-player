@@ -9,6 +9,9 @@ use okp_session::queue_handoff::JellyfinRows;
 /// How long a content policy that did not get through waits, while a film needs it.
 const POLICY_RETRY: Duration = Duration::from_secs(30);
 
+/// How often in a row the albums of the Music page are asked for in vain.
+const ALBUM_TRIES: u32 = 6;
+
 impl LibrarySurface {
     /// Ask the signed-in account for the titles that wait for it. `chosen` is the one the
     /// viewer asked for.
@@ -193,40 +196,74 @@ impl LibrarySurface {
         let film = open.is_some_and(|open| {
             self.playing_item(open).is_some() && okp_core::jellyfin::keeps_place(open)
         });
-        let failed = self.policy_failed.get();
+        let film = film || self.viewing.followed().is_some();
+        let due = |at: Instant| {
+            if film {
+                at.elapsed() >= POLICY_RETRY
+            } else {
+                self.albums_failed.get().is_some() && self.albums_are_due(at)
+            }
+        };
         if self.policy_sent.get().is_none()
-            && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
-            && (film || self.viewing.followed().is_some() || self.albums_failed.get().is_some())
-            && self.sends_owed_policy()
-        {
-            self.resume_queue(None);
-        }
-    }
-
-    /// Nothing is listed in a private session either while the policy that was asked for in it has
-    /// not got through.
-    pub(super) fn retry_private_policy(&self) {
-        let failed = self.policy_failed.get();
-        let user = self.model.borrow().user.clone();
-        if let Some(user) = user
+            && self.policy_failed.get().is_some_and(due)
+            // Also in a private session, which lists nothing without its own policy either.
             && self.policy_owed.get()
-            && self.policy_sent.get().is_none()
-            && failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
+            && self.is_signed_in()
             && self.takes_a_policy()
+            && (film || self.pages_asked.get() == 0)
         {
-            self.epoch.set(self.epoch.get() + 1);
-            self.apply_visibility_mode(user, false, true);
+            self.renew_policy();
         }
     }
 
     /// The Music page has no albums, or not all of them, because the server did not answer.
     pub(super) fn retry_albums(&self) {
-        let failed = self.albums_failed.get();
-        if failed.is_some_and(|at| at.elapsed() >= POLICY_RETRY)
-            && self.is_signed_in()
-            && !self.policy_owed.get()
+        if self.albums_failed.get().is_none_or(|at| !self.albums_are_due(at))
+            || !self.is_signed_in()
+            || self.policy_owed.get()
+            // It would take the place of the page that the viewer waits for.
+            || self.pages_asked.get() > 0
         {
+            return;
+        }
+        if self.albums_denied.get() {
+            // The client gives no folder away until it has a policy again.
+            if self.takes_a_policy() {
+                self.renew_policy();
+            }
+            return;
+        }
+        let missing = self.albums_missing.take();
+        if missing.is_empty() {
             self.fetch_music_albums_for_shell();
+            return;
+        }
+        self.albums_failed.set(None);
+        for root in missing {
+            self.fetch_music_album_page(root, 0);
+        }
+    }
+
+    /// Each try waits twice as long as the one before it, and after a few of them nobody asks until
+    /// the viewer opens the Library. A policy for a folder that was refused goes at once at first:
+    /// nothing opens without it.
+    fn albums_are_due(&self, failed: Instant) -> bool {
+        let tries = self.albums_tries.get();
+        let pause = match tries {
+            0 | 1 if self.albums_denied.get() => Duration::ZERO,
+            0 => POLICY_RETRY,
+            _ => POLICY_RETRY * 2_u32.pow(tries.min(ALBUM_TRIES) - 1),
+        };
+        tries < ALBUM_TRIES && failed.elapsed() >= pause
+    }
+
+    /// The same content policy once more. The folder that is open stays open.
+    fn renew_policy(&self) {
+        let user = self.model.borrow().user.clone();
+        if let Some(user) = user {
+            self.private_policy.set(false);
+            self.apply_visibility_mode(user, false, true);
+            self.epoch.set(self.epoch.get() + 1);
         }
     }
 

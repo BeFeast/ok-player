@@ -12,6 +12,7 @@ mod queue_resume;
 mod resting_pointer;
 mod seek_hover_storyboard;
 mod stream_refusal;
+mod wrapping_rows;
 mod youtube_media_info;
 mod youtube_playlist;
 mod youtube_ttff;

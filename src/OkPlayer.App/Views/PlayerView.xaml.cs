@@ -148,7 +148,10 @@ public sealed partial class PlayerView : UserControl
         _folderDrop = new OkPlayer.Core.FolderDrop();
         _upNextSearch = new OkPlayer.Core.QueueSearch(
             (text, path) => _folderDrop.Matches(text, path, UpNextTitle(path) ?? (IsYouTube(path) ? path : null)));
-        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice);
+        _jellyfinQueue = new OkPlayer.Core.Jellyfin.JellyfinQueue(() => _jellyfin, EngineOpensJellyfin, JellyfinNotOpenedNotice)
+        {
+            History = _history,
+        };
         _queueReturn = new OkPlayer.Core.Jellyfin.JellyfinQueueReturn(
             () => Jellyfin, _queueResume, _jellyfinQueue, EngineOpensJellyfin, () => _history.Private, this);
         UpNext = new OkPlayer.Core.UpNextRows(_upNextSearch, UpNextTitle,
@@ -2749,10 +2752,12 @@ public sealed partial class PlayerView : UserControl
                 Vm.Play();         // the pause was for the entry that came back, not for this file
             }
             Vm.OnOpening();        // load accepted: clear the prior file's playhead/duration/chapter/HasMedia
+            bool fromPrivate = _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, front: _currentPath,
+                returning: _returning is not null, _history.IsFromPrivate(pathOrUrl));
             _currentPath = pathOrUrl;
             // After the outgoing file, maybe this very one, was saved.
             _history.Opened(pathOrUrl, byViewer: !_queueMovesOn, again: _returning is not null,
-                fromPrivate: _queueResume.OpensFromPrivate(pathOrUrl, _queueStep, _playlist, _returning));
+                fromPrivate: fromPrivate);
             // Show the loading spinner until the first frame (or a load error) arrives — vital for slow network
             // sources, which would otherwise sit on the welcome screen with no feedback. HasMedia was already
             // false, so OnOpening's reset doesn't re-fire ApplyMediaPresence; call it here to reveal the overlay.

@@ -665,6 +665,15 @@ pub(crate) struct LibrarySurface {
     plays_asked: Cell<u32>,
     /// When the albums of the Music page could not be read. They are asked for again.
     albums_failed: Cell<Option<Instant>>,
+    /// The libraries they are missing from. None of them after a policy that failed.
+    albums_missing: RefCell<HashSet<String>>,
+    /// The server refused one of them, which has cost the client every folder.
+    albums_denied: Cell<bool>,
+    /// How often that went wrong, and when it did last. After an hour without it all is forgotten.
+    albums_tries: Cell<u32>,
+    albums_went_wrong: Cell<Option<Instant>>,
+    /// How many pages of the open folder are on their way.
+    pages_asked: Cell<u32>,
     /// When the last one did not get through.
     policy_failed: Cell<Option<Instant>>,
     /// Bumps with every policy that is sent: the answer to an earlier one is void.
@@ -781,24 +790,13 @@ impl LibrarySurface {
         sign_in.append(&quick_connect_code);
 
         // Side by side while both fit, one under the other in a narrow window.
-        let sources = gtk::FlowBox::new();
-        sources.add_css_class("okp-library-sources");
-        sources.set_selection_mode(gtk::SelectionMode::None);
-        sources.set_homogeneous(false);
-        sources.set_min_children_per_line(1);
-        sources.set_max_children_per_line(2);
-        sources.set_column_spacing(20);
-        sources.set_row_spacing(16);
-        sources.set_halign(gtk::Align::Center);
+        let sources = crate::wrap_row::WrapRow::new(
+            "okp-library-sources",
+            20,
+            16,
+            &[local.upcast_ref(), sign_in.upcast_ref()],
+        );
         sources.set_valign(gtk::Align::Start);
-        sources.append(&local);
-        sources.append(&sign_in);
-        let mut child = sources.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            widget.set_focusable(false);
-            widget.set_valign(gtk::Align::Start);
-        }
         let sources_scroller = gtk::ScrolledWindow::new();
         sources_scroller.add_css_class("okp-music-scroller");
         sources_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -936,6 +934,11 @@ impl LibrarySurface {
             photo_window: glib::WeakRef::new(),
             plays_asked: Cell::new(0),
             albums_failed: Cell::new(None),
+            albums_missing: RefCell::default(),
+            albums_denied: Cell::new(false),
+            albums_tries: Cell::new(0),
+            albums_went_wrong: Cell::new(None),
+            pages_asked: Cell::new(0),
             policy_failed: Cell::new(None),
             policy_turn: Cell::new(0),
             unusable_client: Cell::new(false),
@@ -1210,6 +1213,8 @@ impl LibrarySurface {
 
     fn fetch_music_albums_for_shell(&self) {
         self.albums_failed.set(None);
+        self.albums_missing.take();
+        self.albums_denied.set(false);
         let roots: Vec<String> = self
             .model
             .borrow()
@@ -1223,6 +1228,29 @@ impl LibrarySurface {
         }
     }
 
+    /// The albums of `root` did not come.
+    fn albums_missed(&self, root: String) {
+        self.albums_missing.borrow_mut().insert(root);
+        self.count_miss();
+    }
+
+    /// Several libraries that fail together are one try. That one of them answers says nothing of
+    /// the others, so it does not start the count anew.
+    fn count_miss(&self) {
+        if self.albums_failed.replace(Some(Instant::now())).is_some() {
+            return;
+        }
+        let last = self.albums_went_wrong.replace(Some(Instant::now()));
+        let before = last.filter(|at| at.elapsed() < Duration::from_secs(3600));
+        self.albums_tries
+            .set(before.map_or(0, |_| self.albums_tries.get()) + 1);
+    }
+
+    /// The viewer looks at what may be missing: it is worth asking for again.
+    pub(crate) fn look_again(&self) {
+        self.albums_tries.set(0);
+    }
+
     fn fetch_music_album_page(&self, root_id: String, offset: u64) {
         let request = json!({"action":"children","root":root_id,"parent":root_id,"offset":offset,"music":true});
         let turn = self.policy_turn.get();
@@ -1230,8 +1258,8 @@ impl LibrarySurface {
             if me.policy_turn.get() != turn {
                 return; // a newer policy may hide some of these, and its answer lists the rest
             }
-            if reply["error"].is_string() && reply["accessDenied"] != true {
-                me.albums_failed.set(Some(Instant::now()));
+            if reply["error"].is_string() {
+                me.albums_missed(root_id);
                 return;
             }
             let entries = reply["entries"].as_array().cloned().unwrap_or_default();
@@ -1302,11 +1330,12 @@ impl LibrarySurface {
         });
     }
 
+    /// The songs of an album, or none when the server did not tell them.
     pub(crate) fn load_music_album_tracks(
         &self,
         root_id: String,
         album_id: String,
-        done: impl FnOnce(Vec<RemoteMusicTrack>) + 'static,
+        done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
     ) {
         self.track_page(root_id, album_id, 0, Vec::new(), done);
     }
@@ -1317,20 +1346,20 @@ impl LibrarySurface {
         album_id: String,
         offset: u64,
         mut tracks: Vec<RemoteMusicTrack>,
-        done: impl FnOnce(Vec<RemoteMusicTrack>) + 'static,
+        done: impl FnOnce(Option<Vec<RemoteMusicTrack>>) + 'static,
     ) {
         let request = json!({"action":"children","root":root_id,"parent":album_id,"offset":offset,"music":true});
         let hidings = self.hidings.get();
         self.send(request, move |me, reply| {
             if me.hidings.get() != hidings {
                 me.songs_hidden.set(true);
-                done(Vec::new());
+                done(None);
                 me.songs_hidden.set(false);
                 return;
             }
             if let Some(error) = reply["error"].as_str() {
                 me.show_toast(error);
-                done(Vec::new());
+                done(None);
                 return;
             }
             tracks.extend(
@@ -1354,7 +1383,7 @@ impl LibrarySurface {
                 me.track_page(root_id, album_id, next, tracks, done);
             } else {
                 tracks.sort_by_key(|t| (t.disc, t.number.unwrap_or(u32::MAX)));
-                done(tracks);
+                done(Some(tracks));
             }
         });
     }
@@ -1368,9 +1397,64 @@ impl LibrarySurface {
         shuffle: bool,
         enqueue_only: bool,
     ) {
-        if self.songs_hidden.get() {
-            self.show_toast(CHOOSE_ALBUM_AGAIN);
-        }
+        let private = self.state.borrow().private_session;
+        self.play_chosen_album(
+            root_id,
+            album_id,
+            tracks,
+            start_index,
+            shuffle,
+            enqueue_only,
+            private,
+        );
+    }
+
+    /// The same for an album whose songs are not known yet: read them, tell `read`, and play. It
+    /// is chosen now, in the session that is on now.
+    pub(crate) fn read_and_play_album(
+        &self,
+        root_id: String,
+        album_id: String,
+        start_index: usize,
+        shuffle: bool,
+        enqueue_only: bool,
+        read: impl FnOnce(Option<&Vec<RemoteMusicTrack>>) + 'static,
+    ) {
+        let Some(me) = self.me() else { return };
+        let private = self.state.borrow().private_session;
+        self.plays_asked.set(self.plays_asked.get() + 1);
+        self.load_music_album_tracks(root_id.clone(), album_id.clone(), move |tracks| {
+            read(tracks.as_ref());
+            if me.songs_hidden.get() {
+                me.show_toast(CHOOSE_ALBUM_AGAIN);
+            }
+            if let Some(tracks) = tracks {
+                me.play_chosen_album(
+                    root_id,
+                    album_id,
+                    tracks,
+                    start_index,
+                    shuffle,
+                    enqueue_only,
+                    private,
+                );
+            }
+            // Not before the album itself is asked for: a policy waits for that too.
+            me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
+        });
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn play_chosen_album(
+        &self,
+        root_id: String,
+        album_id: String,
+        tracks: Vec<RemoteMusicTrack>,
+        start_index: usize,
+        shuffle: bool,
+        enqueue_only: bool,
+        private: bool,
+    ) {
         if start_index >= tracks.len() {
             return;
         }
@@ -1378,7 +1462,14 @@ impl LibrarySurface {
         if shuffle {
             crate::music_lane::shuffle_album(&mut ordered);
         }
-        self.queue_songs(root_id, album_id, ordered, start_index, enqueue_only);
+        self.queue_chosen_songs(
+            root_id,
+            album_id,
+            ordered,
+            start_index,
+            enqueue_only,
+            private,
+        );
     }
 
     pub(crate) fn set_status_toast(&self, toast: Rc<crate::StatusToast>) {
@@ -1531,6 +1622,7 @@ impl LibrarySurface {
     pub(crate) fn shown(&self) {
         if self.model.borrow().user.is_some() {
             self.content.set_visible_child_name("browse");
+            self.look_again();
             if self.sends_owed_policy() {
                 self.resume_queue(None); // and then the collection
                 return;
@@ -1619,6 +1711,11 @@ impl LibrarySurface {
                     }
                     return;
                 }
+                if reply["accessDenied"] == true {
+                    // Whoever asked: the client has let go of every folder.
+                    me.albums_denied.set(true);
+                    me.count_miss();
+                }
                 done(&me, reply);
             },
         );
@@ -1650,14 +1747,15 @@ impl LibrarySurface {
             if let (Some(open), Some(at)) = (open, playhead) {
                 okp_core::jellyfin::film_in_private(open, at.position, at.playing);
             }
-            self.retry_private_policy();
         } else {
             if let Some(open) = open {
                 okp_core::jellyfin::film_in_public(open);
             }
             self.leave_private_policy();
-            self.retry_policy(open);
-            self.retry_albums();
+        }
+        self.retry_policy(open);
+        self.retry_albums();
+        if !private {
             self.follow_restored(open, playhead);
         }
         self.viewing.follow(open, playhead, private);
@@ -1842,6 +1940,7 @@ impl LibrarySurface {
         if was == enabled {
             return;
         }
+        self.look_again();
         if was && !enabled {
             crate::queue_resume::wait_again(&self.state, true);
             crate::music_lane::retire_jellyfin(&self.state);
@@ -1930,7 +2029,13 @@ impl LibrarySurface {
                 me.policy_owed.set(me.model.borrow().user.is_some());
                 me.policy_failed.set(Some(Instant::now()));
                 if me.model.borrow().user.is_some() {
-                    me.albums_failed.set(Some(Instant::now())); // they come with the policy
+                    // The albums come with the policy. A film that waits for it asks on its own.
+                    if me.viewing.followed().is_some() {
+                        me.albums_failed.set(Some(Instant::now()));
+                    } else {
+                        me.albums_failed.set(None);
+                        me.count_miss();
+                    }
                 }
                 me.queue_still_waits(&reply);
                 if !quiet || me.content.visible_child_name().as_deref() == Some("connecting") {
@@ -1984,6 +2089,7 @@ impl LibrarySurface {
                 me.load_shelves();
             } else if stays {
                 me.load_shelves();
+                me.list_path_again(me.epoch.get(), 0, 0);
             } else {
                 me.show_overview();
             }
@@ -2027,6 +2133,10 @@ impl LibrarySurface {
         self.plays_asked.set(0);
         self.albums_failed.set(None);
         self.plain_roots.take();
+        self.albums_missing.take();
+        self.albums_denied.set(false);
+        self.albums_tries.set(0);
+        self.pages_asked.set(0);
         self.returning.take();
         self.new_shelf_turn();
         crate::queue_resume::wait_again(&self.state, true);
@@ -2302,19 +2412,20 @@ impl LibrarySurface {
         self.more_button.set_sensitive(false);
         let epoch = self.epoch.get();
         self.render_grid();
-        self.send(request, move |me, reply| {
+        let offset = request["offset"].as_u64().unwrap_or(0);
+        self.pages_asked.set(self.pages_asked.get() + 1);
+        self.send(request.clone(), move |me, reply| {
+            me.pages_asked.set(me.pages_asked.get().saturating_sub(1));
             if me.epoch.get() != epoch {
                 return;
             }
+            if offset > 0 && reply["error"].is_string() && reply["accessDenied"] != true {
+                // The client keeps one place in a folder, and the Music page reads the same one.
+                me.read_again(request, epoch, 0, Vec::new());
+                return;
+            }
             me.more_button.set_sensitive(true);
-            if reply["accessDenied"] == true || reply["expired"] == true {
-                me.model.borrow_mut().path.clear();
-                me.set_notice(Some(
-                    reply["error"]
-                        .as_str()
-                        .unwrap_or("This library is no longer available."),
-                ));
-                me.render_grid();
+            if me.folder_refused(&reply) {
                 return;
             }
             if let Some(error) = reply["error"].as_str() {
@@ -2332,6 +2443,103 @@ impl LibrarySurface {
                 folder.entries.extend(entries);
                 let offset = folder.next.unwrap_or(0);
                 folder.next = reply["nextOffset"].as_u64().filter(|n| *n > offset);
+                child && folder.music && folder.next.is_some()
+            };
+            if more_songs {
+                me.load_more();
+                return;
+            }
+            me.status.set_visible(false);
+            me.render_grid();
+        });
+    }
+
+    /// The account may not open the folder any more.
+    fn folder_refused(&self, reply: &Value) -> bool {
+        let refused = reply["accessDenied"] == true || reply["expired"] == true;
+        if refused {
+            self.model.borrow_mut().path.clear();
+            let error = reply["error"].as_str();
+            self.set_notice(Some(
+                error.unwrap_or("This library is no longer available."),
+            ));
+            self.status.set_visible(false);
+            self.render_grid();
+        }
+        refused
+    }
+
+    /// The open folder outlives a new policy, and the client opens only what it has listed since:
+    /// list the way there, down to where the viewer has read.
+    fn list_path_again(&self, epoch: u64, depth: usize, offset: u64) {
+        let (request, last, listed) = {
+            let model = self.model.borrow();
+            let Some(folder) = model.path.get(depth) else {
+                return;
+            };
+            if folder.music || folder.entries.is_empty() {
+                return; // the Music page lists its albums, and a page that is on its way is new
+            }
+            let request = json!({
+                "action":"children","root":folder.root,"parent":folder.id,"offset":offset,
+            });
+            (request, depth + 1 == model.path.len(), folder.next)
+        };
+        self.pages_asked.set(self.pages_asked.get() + 1);
+        self.send(request, move |me, reply| {
+            me.pages_asked.set(me.pages_asked.get().saturating_sub(1));
+            if me.epoch.get() != epoch || reply["error"].is_string() {
+                return;
+            }
+            let next = reply["nextOffset"].as_u64().filter(|n| *n > offset);
+            match next {
+                Some(next) if !last || listed.is_none_or(|listed| next < listed) => {
+                    me.list_path_again(epoch, depth, next);
+                }
+                _ => me.list_path_again(epoch, depth + 1, 0),
+            }
+        });
+    }
+
+    /// Read the open folder again from its start, up to and with the page that `wanted` asked for.
+    /// What is listed stays on screen until then.
+    fn read_again(&self, wanted: Value, epoch: u64, offset: u64, mut entries: Vec<Value>) {
+        let mut request = wanted.clone();
+        request["offset"] = offset.into();
+        self.pages_asked.set(self.pages_asked.get() + 1);
+        self.send(request, move |me, reply| {
+            me.pages_asked.set(me.pages_asked.get().saturating_sub(1));
+            if me.epoch.get() != epoch {
+                return;
+            }
+            if reply["error"].is_string() {
+                me.more_button.set_sensitive(true);
+            }
+            if me.folder_refused(&reply) {
+                return;
+            }
+            if let Some(error) = reply["error"].as_str() {
+                me.status.set_text(error);
+                me.status.set_visible(true);
+                return;
+            }
+            entries.extend(reply["entries"].as_array().cloned().unwrap_or_default());
+            let next = reply["nextOffset"].as_u64().filter(|n| *n > offset);
+            if let Some(next) = next
+                && offset < wanted["offset"].as_u64().unwrap_or(0)
+            {
+                me.read_again(wanted, epoch, next, entries);
+                return;
+            }
+            me.more_button.set_sensitive(true);
+            let more_songs = {
+                let mut model = me.model.borrow_mut();
+                let child = model.path.len() > 1;
+                let Some(folder) = model.path.last_mut() else {
+                    return;
+                };
+                folder.entries = entries;
+                folder.next = next;
                 child && folder.music && folder.next.is_some()
             };
             if more_songs {
@@ -3592,11 +3800,24 @@ impl LibrarySurface {
         index: usize,
         append: bool,
     ) {
+        let private = self.state.borrow().private_session;
+        self.queue_chosen_songs(root, parent, ids, index, append, private);
+    }
+
+    /// `private`: they were chosen in a private session, which may be over by now.
+    fn queue_chosen_songs(
+        &self,
+        root: String,
+        parent: String,
+        ids: Vec<String>,
+        index: usize,
+        append: bool,
+        private: bool,
+    ) {
         if !append {
             self.choice.set(self.choice.get() + 1);
             self.returning.take();
         }
-        let private = self.state.borrow().private_session;
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
@@ -3625,11 +3846,16 @@ impl LibrarySurface {
                     .iter()
                     .map(|url| PlaylistItem::Url((*url).to_owned()))
                     .collect();
+                let late = private && !me.state.borrow().private_session;
+                if append && late {
+                    // The queue in front may be public, and it would name them.
+                    me.show_toast("The private session is over. Add the album again.");
+                    return;
+                }
                 if append {
                     me.append_album(items);
                     return;
                 }
-                let late = private && !me.state.borrow().private_session;
                 if late {
                     crate::queue_resume::opens_late_from_private(&mut me.state.borrow_mut());
                 }
@@ -4330,8 +4556,7 @@ pub(crate) const LIBRARY_CSS: &str = "
         /* OK Player III Library and Jellyfin (jellyfin_view.rs). */
         .okp-library-page { padding: 0; }
         /* Not connected: the two sources as two quiet cards under the bar. */
-        flowbox.okp-library-sources { padding: 72px 20px 32px 20px; background: transparent; }
-        flowbox.okp-library-sources > flowboxchild { padding: 0; background: transparent; border: none; outline: none; }
+        .okp-library-sources { padding: 72px 20px 32px 20px; background: transparent; }
         .okp-library-source { padding: 24px 24px 22px 24px; border-radius: 16px; }
         .okp-idle-canvas.is-light .okp-library-source { background: @okp_light_surface_raised; border: 1px solid @okp_light_border_subtle; }
         .okp-idle-canvas.is-dark .okp-library-source { background: alpha(@okp_dark_text, 0.045); border: 1px solid alpha(@okp_dark_text, 0.09); }

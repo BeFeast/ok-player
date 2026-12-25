@@ -159,6 +159,8 @@ public partial class PlayerViewModel : ObservableObject
         Detach(); // idempotent: never double-subscribe or strand a prior engine
         _engine = engine;
         _dispatcher = dispatcher;
+        // First: the thread of the events runs already, and mpv tells each value once, as soon as it is asked for.
+        engine.PropertyChanged += OnEngineProperty;
         foreach (var (name, fmt) in new (string, MpvFormat)[]
         {
             ("time-pos", MpvFormat.Double), ("duration", MpvFormat.Double), ("pause", MpvFormat.Flag),
@@ -173,7 +175,6 @@ public partial class PlayerViewModel : ObservableObject
         {
             engine.ObserveProperty(name, fmt);
         }
-        engine.PropertyChanged += OnEngineProperty;
         engine.FileLoaded += OnFileLoaded;
         engine.EndFile += OnEndFile;
         engine.PlaybackRestart += OnPlaybackRestart;

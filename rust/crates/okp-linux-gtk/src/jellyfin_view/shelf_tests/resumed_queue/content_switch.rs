@@ -229,6 +229,17 @@ fn library_songs_behind_a_local_one_play_after_the_private_session() {
     });
 }
 
+/// A library for anyone, and one that the server labels for adults.
+fn two_libraries(server: &Server) {
+    let view = |id: &str, name: &str| {
+        json!({"Id":id,"Name":name,"Type":"CollectionFolder","CollectionType":"movies",
+            "IsFolder":true})
+    };
+    let mut adult = view("00000000000000000000000000000906", "Late Night");
+    adult["Tags"] = json!(["Adult"]);
+    *server.host.more_views.lock().unwrap() = vec![view(MOVIES, "Movies"), adult];
+}
+
 /// A film anyone may see, one for adults, and a library of each kind. Adult content is shown.
 fn shown_all(server: &Server, folder: &Path) -> Player {
     server.change(OTHER, |item| item["Tags"] = json!(["Adult"]));
@@ -352,14 +363,10 @@ fn an_album_that_was_chosen_before_the_switch_does_not_play() {
             player.toasts.borrow_mut().clear();
             if from_the_page {
                 // Its songs are not read yet: the page asks for them first, and then plays.
-                let library = Rc::clone(&player.library);
                 let (root, id) = (MUSIC.to_owned(), ALBUM.to_owned());
                 player
                     .library
-                    .load_music_album_tracks(root, id, move |tracks| {
-                        let (root, id) = (MUSIC.to_owned(), ALBUM.to_owned());
-                        library.play_remote_music_album(root, id, tracks, 0, false, false);
-                    });
+                    .read_and_play_album(root, id, 0, false, false, |_| {});
             } else {
                 let ids = vec![SONG.to_owned()];
                 player
@@ -381,7 +388,7 @@ fn an_album_that_was_chosen_before_the_switch_does_not_play() {
 fn hidden_films_leave_every_list_at_once_also_without_the_server() {
     on_gtk_thread(|| {
         let server = two_films_and_an_album();
-        server.host.adult_library.store(true, Ordering::SeqCst);
+        two_libraries(&server);
         let folder = tempfile::tempdir().unwrap();
         let player = shown_all(&server, folder.path());
         assert_eq!(player.lists_on_home(), [FILM, OTHER]);
@@ -437,7 +444,7 @@ fn the_lists_agree_with_a_switch_that_was_used_during_the_sign_in() {
     on_gtk_thread(|| {
         for on in [true, false] {
             let server = two_films_and_an_album();
-            server.host.adult_library.store(true, Ordering::SeqCst);
+            two_libraries(&server);
             server.change(OTHER, |item| item["Tags"] = json!(["Adult"]));
             let folder = tempfile::tempdir().unwrap();
             let player = Player::plain_start(folder.path());
@@ -609,7 +616,7 @@ fn a_cleared_place_stays_cleared_when_the_film_is_asked_for_again() {
 fn the_switch_says_what_it_ended_and_leaves_no_loading_page() {
     on_gtk_thread(|| {
         let server = two_films_and_an_album();
-        server.host.library.store(true, Ordering::SeqCst);
+        two_libraries(&server);
         let folder = tempfile::tempdir().unwrap();
         let player = shown_all(&server, folder.path());
         let film = player.open(FILM);
@@ -641,5 +648,110 @@ fn the_switch_says_what_it_ended_and_leaves_no_loading_page() {
         assert!(window.is_visible());
         player.library.set_show_adult(false);
         assert!(!window.is_visible());
+    });
+}
+
+/// An album of the Music page is chosen in a private session, which ends as its songs are read.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_of_the_music_page_that_was_chosen_in_private_stays_private() {
+    on_gtk_thread(|| {
+        // The account signed in before the session, or in it.
+        for before in [true, false] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = if before {
+                let player = Player::plain_start(folder.path());
+                player.sign_in(&server);
+                player.set_private(true);
+                player
+            } else {
+                Player::signed_in_private(&server, folder.path())
+            };
+            let (music, _given) = music_page(&player);
+            let album = player.library.model.borrow().music_albums[0].clone();
+            player.settle();
+            music.forget_tracks();
+            music.play_remote_album(&album, 0, false, false);
+            crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+            player.library.resume_queue(None);
+            player.settle();
+            let song = player.stream();
+            assert!(song.ends_with("/Music.audio"), "{before}: {song}");
+            player.is_on_screen(&song);
+            assert!(
+                crate::playlist_ops::names_nothing(&player.state.borrow()),
+                "{before}: the desktop would name it"
+            );
+            assert_eq!(player.told("Check the Jellyfin"), 0, "{before}");
+            let next_start = player.state.borrow().playlist.for_next_start().is_some();
+            assert!(!next_start, "{before}");
+        }
+    });
+}
+
+/// Up Next is not given what was chosen for it in a private session that is over.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_for_up_next_from_a_private_session_does_not_arrive_after_it() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.play_album();
+        player.play_song("song.wav");
+        player.set_private(true);
+        let ids = vec![SONG.to_owned()];
+        player
+            .library
+            .queue_songs(MUSIC.to_owned(), ALBUM.to_owned(), ids, 0, true);
+        crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+        player.settle();
+        assert_eq!(player.state.borrow().playlist.list().len(), 1);
+        assert_eq!(player.told("The private session is over"), 1);
+    });
+}
+
+/// The server was away as the album was opened. It is no album without songs.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_that_was_opened_during_an_outage_has_its_songs_later() {
+    on_gtk_thread(|| {
+        for by_play in [false, true] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            let (music, _given) = music_page(&player);
+            player.settle();
+            music.forget_tracks();
+            server.host.away.store(true, Ordering::SeqCst);
+            let album = player.library.model.borrow().music_albums[0].clone();
+            music.play_remote_album(&album, 0, false, false);
+            player.settle();
+            let failed = "Jellyfin did not answer. Press Play to try again.".to_owned();
+            let shown = music.detail_text();
+            assert!(shown.contains(&failed), "{shown:?}");
+            let asked = || server.host.lines.lock().unwrap().len();
+            let before = asked();
+            music.update();
+            player.settle();
+            assert_eq!(asked(), before, "one question");
+
+            server.host.away.store(false, Ordering::SeqCst);
+            if by_play {
+                music.play_remote_album(&album, 0, false, false);
+                player.settle();
+                player.is_on_screen(&player.stream());
+            } else {
+                music.set_page_shown(false);
+                music.set_page_shown(true);
+                music.update();
+                player.settle();
+            }
+            let shown = music.detail_text();
+            assert!(shown.contains(&"A Song".to_owned()), "{by_play}: {shown:?}");
+        }
     });
 }

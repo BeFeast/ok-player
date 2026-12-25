@@ -9,7 +9,7 @@ use super::*;
 use crate::tests::{on_gtk_thread, settle_main_loop};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const FILM: &str = "51d0a6ed629f4ef78fbe19b4c451952b";
@@ -72,8 +72,16 @@ struct Host {
     slow: AtomicBool,
     /// It has a library of films, which the viewer can open.
     library: AtomicBool,
-    /// It has another library, which it labels for adults.
-    adult_library: AtomicBool,
+    /// So many more albums are in its library of music.
+    more_albums: AtomicUsize,
+    /// The page of albums that starts there is answered with this status, unless it is 0.
+    bad_page: AtomicUsize,
+    bad_status: AtomicUsize,
+    /// The folder it belongs to.
+    bad_parent: Mutex<String>,
+    /// More libraries, and what is in these folders.
+    more_views: Mutex<Vec<Value>>,
+    folders: Mutex<HashMap<String, Vec<Value>>>,
     /// It has a library of music with one album and one song.
     music: AtomicBool,
     stop: AtomicBool,
@@ -99,7 +107,12 @@ impl Server {
             expired: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             library: AtomicBool::new(false),
-            adult_library: AtomicBool::new(false),
+            more_albums: AtomicUsize::new(0),
+            bad_page: AtomicUsize::new(0),
+            bad_status: AtomicUsize::new(0),
+            bad_parent: Mutex::new(MUSIC.to_owned()),
+            more_views: Mutex::default(),
+            folders: Mutex::default(),
             music: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
@@ -175,7 +188,13 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     host.lines.lock().unwrap().push(line.trim_end().to_owned());
     let address = line.split(' ').nth(1).unwrap_or("");
     let (route, query) = address.split_once('?').unwrap_or((address, ""));
-    let (status, headers, body) = if host.away.load(Ordering::SeqCst) {
+    let bad = host.bad_status.load(Ordering::SeqCst);
+    let (status, headers, body) = if bad != 0
+        && query.contains(&format!("parentId={}", host.bad_parent.lock().unwrap()))
+        && first_row(query) == host.bad_page.load(Ordering::SeqCst)
+    {
+        (bad as u16, String::new(), Vec::new())
+    } else if host.away.load(Ordering::SeqCst) {
         (503, String::new(), Vec::new())
     } else if host.expired.load(Ordering::SeqCst) && !route.contains("/AuthenticateByName") {
         (401, String::new(), Vec::new())
@@ -202,9 +221,28 @@ fn answer(mut stream: &TcpStream, host: &Host) -> std::io::Result<()> {
     stream.write_all(&body)
 }
 
+fn first_row(query: &str) -> usize {
+    let mut fields = query.split('&').filter_map(|field| field.split_once('='));
+    let start = fields.find(|(name, _)| *name == "startIndex");
+    start.map_or(0, |(_, value)| value.parse().unwrap())
+}
+
 fn reply(host: &Host, route: &str, query: &str) -> Value {
     if route.ends_with("/Ancestors") {
         return json!([{"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder"}]);
+    }
+    let more = host.more_views.lock().unwrap();
+    if route.ends_with("/UserViews") && !more.is_empty() {
+        return json!({"TotalRecordCount":more.len(),"Items":*more});
+    }
+    let folders = host.folders.lock().unwrap();
+    let inside = folders
+        .iter()
+        .find(|(id, _)| query.contains(&format!("parentId={id}")));
+    if let Some((_, rows)) = inside {
+        let start = first_row(query);
+        let page: Vec<_> = rows.iter().skip(start).take(36).collect();
+        return json!({"TotalRecordCount":rows.len(),"StartIndex":start,"Items":page});
     }
     let items = host.items.lock().unwrap().clone();
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
@@ -219,6 +257,13 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     } else if route.ends_with("/UserViews") && host.music.load(Ordering::SeqCst) {
         vec![json!({"Id":MUSIC,"Name":"Music","Type":"CollectionFolder",
             "CollectionType":"music","IsFolder":true})]
+    } else if query.contains(&format!("parentId={MUSIC}"))
+        && host.more_albums.load(Ordering::SeqCst) > 0
+    {
+        let (total, start) = (host.more_albums.load(Ordering::SeqCst), first_row(query));
+        let album = |n| json!({"Id":format!("000000000000000000000000000a{n:04}"),"Name":format!("Album {n:04}"),"Type":"MusicAlbum","IsFolder":true});
+        let rows: Vec<_> = (start..total.min(start + 36)).map(album).collect();
+        return json!({"TotalRecordCount":total,"StartIndex":start,"Items":rows});
     } else if query.contains(&format!("parentId={MUSIC}")) {
         vec![
             json!({"Id":ALBUM,"Name":"An Album","Type":"MusicAlbum","IsFolder":true,
@@ -247,14 +292,6 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
             sources.reverse();
         }
         return json!({"MediaSources":sources});
-    } else if route.ends_with("/UserViews") && host.adult_library.load(Ordering::SeqCst) {
-        vec![
-            json!({"Id":MOVIES,"Name":"Movies","Type":"CollectionFolder",
-                "CollectionType":"movies","IsFolder":true}),
-            json!({"Id":"00000000000000000000000000000906","Name":"Late Night",
-                "Type":"CollectionFolder","CollectionType":"movies","IsFolder":true,
-                "Tags":["Adult"]}),
-        ]
     } else if query.contains(&format!("parentId={MOVIES}")) {
         items
     } else if route.ends_with("/UserViews") && host.library.load(Ordering::SeqCst) {
