@@ -92,6 +92,15 @@ pub(crate) fn holds_library_songs(state: &PlayerState) -> bool {
     })
 }
 
+/// Whether [`append_album`] would add to a queue that is not of a private session.
+pub(crate) fn appends_in_public(state: &PlayerState) -> bool {
+    if state.lanes.is_loaded() && state.lanes.active() == MediaLane::Music {
+        return !state.playlist.is_private();
+    }
+    let parked = state.lanes.parked();
+    parked.is_some_and(|parked| parked.lane == MediaLane::Music && !parked.queue.is_private())
+}
+
 /// Append to Music even while the video lane is in front.
 pub(crate) fn append_album(
     state: &Rc<RefCell<PlayerState>>,

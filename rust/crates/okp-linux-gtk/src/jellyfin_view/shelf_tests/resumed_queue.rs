@@ -2030,3 +2030,74 @@ fn a_film_that_the_player_opens_again_is_as_private_as_it_was() {
         }
     });
 }
+
+/// #1633: the answer comes after the private session, and another album plays by then.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_added_in_a_private_session_does_not_land_in_a_public_queue_after_it() {
+    on_gtk_thread(|| {
+        for (private, another) in [(true, true), (true, false), (false, true)] {
+            let server = two_films_and_an_album();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::plain_start(folder.path());
+            player.sign_in(&server);
+            player.play_album();
+            player.play_song("first.wav");
+            player.set_private(private);
+            let ids = vec![SONG.to_owned()];
+            player
+                .library
+                .queue_songs(MUSIC.to_owned(), ALBUM.to_owned(), ids, 0, true);
+            // The answer is taken by the main loop, which has not run since.
+            crate::playback::set_private_session(&mut player.state.borrow_mut(), false);
+            if another {
+                player.play_song("second.wav");
+            }
+            player.settle();
+            let lands = !(private && another);
+            let state = player.state.borrow();
+            assert_eq!(state.playlist.list().len(), 1 + usize::from(lands));
+            // In the queue of the session itself it is as private as the rest of that.
+            assert_eq!(state.playlist.is_private(), private && !another);
+            assert_eq!(
+                player.told("The private session is over"),
+                usize::from(!lands)
+            );
+        }
+    });
+}
+
+/// #1633: the task bar and the window switcher show the title of a window.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn the_window_of_a_photo_does_not_carry_its_name() {
+    on_gtk_thread(|| {
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        let name = "A private photo";
+        let entry = json!({"id":FILM,"title":name,"kind":"Photo"});
+        player.library.open_photo(&entry);
+        settle_main_loop(1);
+        let windows: Vec<gtk::Window> = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast().ok())
+            .filter(|window: &gtk::Window| {
+                let mut named = false;
+                let mut left = vec![window.clone().upcast::<gtk::Widget>()];
+                while let Some(widget) = left.pop() {
+                    let label = widget.downcast_ref::<gtk::Label>();
+                    named |= label.is_some_and(|label| label.text() == name);
+                    let mut child = widget.first_child();
+                    while let Some(next) = child {
+                        child = next.next_sibling();
+                        left.push(next);
+                    }
+                }
+                named
+            })
+            .collect();
+        assert_eq!(windows.len(), 1, "its name is in the header");
+        assert_eq!(windows[0].title().as_deref(), Some("Photo"));
+        windows[0].destroy();
+    });
+}
