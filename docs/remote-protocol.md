@@ -70,7 +70,8 @@ The TLS channel:
   phone closes it and sends nothing.
 - A connection has 8 seconds for the handshake and the whole request together.
 - The phone turns Nagle's algorithm off (`TCP_NODELAY`). Otherwise its request waits
-  until the player has confirmed the end of the handshake, about 40 ms every time.
+  until the player has confirmed the end of the handshake: every time about 40 ms
+  with a player on Linux, a few on macOS.
 - A player with too many connections answers 503 `busy` in plain HTTP, also to a
   phone that started TLS. To that phone the handshake just fails.
 

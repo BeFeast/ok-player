@@ -148,7 +148,7 @@ public struct NetworkTransport: Transport {
         let parameters = tls.map { NWParameters(tls: $0) } ?? .tcp
         // The player listens on IPv4 only.
         (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
-        // Or the request waits about 40 ms, until the player has confirmed the end of the handshake.
+        // Or the request waits until the player has confirmed the end of the handshake: about 40 ms on Linux.
         (parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.noDelay = true
         return parameters
     }
