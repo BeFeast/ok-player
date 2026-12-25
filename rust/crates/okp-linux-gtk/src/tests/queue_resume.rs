@@ -2388,21 +2388,24 @@ fn a_video_that_waits_again_after_a_private_session_is_named_to_the_phone() {
         let state = run.state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    for song in [false, true] {
+    for (song, closed_in_it) in [(false, false), (false, true), (true, false)] {
         let folder = Folder::new();
         let run = folder.waiting();
         run.private(true);
         assert!(play_list(&run.state, vec![folder.item(4)]));
         run.until_loaded();
+        if closed_in_it {
+            clear_loaded_media_state(&run.state);
+        }
         run.private(false);
-        assert!(unnamed(&run));
+        assert!(closed_in_it || unnamed(&run));
         if song {
             run.play_a_song(&folder);
             run.until("the queue is back under the song", |run| {
                 run.state.borrow().put_away.is_none()
             });
             let _ = crate::music_lane::swap_lanes(&run.state);
-        } else {
+        } else if !closed_in_it {
             clear_loaded_media_state(&run.state);
         }
         run.until_the_video_waits();
