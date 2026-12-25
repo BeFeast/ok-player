@@ -675,7 +675,7 @@ pub(crate) fn sync_queue_prefetch(state: &Rc<RefCell<PlayerState>>) {
     let current = current_history_source(state);
     // A queue that came back, or a file that needed no lookup, says what the next one is like.
     if !state.url_resolver.is_resolving() {
-        let private = queue_is_private(state);
+        let private = names_nothing(state);
         look_up_in_private(state, private);
     }
     // Only once the engine took the current source: a URL becomes the source as its resolve
@@ -732,7 +732,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
         // EOF already finished it.
         let private = {
             let state = state.borrow();
-            if new_media {
+            if new_media || state.lane_opening {
                 state.private_session || across_private || state.opening_from_private
             } else {
                 queue_is_private(&state)
@@ -855,17 +855,22 @@ pub(crate) fn retry_failed_media(state: &Rc<RefCell<PlayerState>>) {
 
 /// Whether what plays is kept from the desktop, which shows it on the lock screen too: the private
 /// session is on, or its queue plays on after it.
+///
+/// A film from before the session that comes back from under a song is none of these, although
+/// what follows in its queue is private.
 pub(crate) fn names_nothing(state: &PlayerState) -> bool {
     state.private_session
-        || state.playlist.is_private()
         || state.remote.is_unnamed(state.source_generation)
+        || state.playlist.is_private()
+            && current_history_source(state)
+                .is_none_or(|source| state.history.is_source_suppressed(&source))
 }
 
 /// The library keeps places of its own, and to it this film has just begun. One in the queue of a
 /// private session has none, also when the session ends before it is on screen.
 pub(crate) fn keep_private_place(state: &Rc<RefCell<PlayerState>>) {
     let state = state.borrow();
-    if state.playlist.is_private()
+    if (state.playlist.is_private() || state.opening_from_private)
         && let Some(url) = &state.current_url
     {
         okp_core::jellyfin::film_in_private(url, 0.0, true);
@@ -1643,7 +1648,7 @@ pub(crate) fn arm_replay_cache_candidate(state: &Rc<RefCell<PlayerState>>, url: 
         .ytdl_format()
         .map(str::to_owned);
     // Nothing of a private queue is left on the disk.
-    let private_session = queue_is_private(&state) || state.opening_from_private;
+    let private_session = names_nothing(&state) || state.opening_from_private;
     state
         .replay_cache
         .offer_stream(url, generation, enabled, private_session, format_selector);
@@ -1656,12 +1661,15 @@ pub(crate) fn load_playlist_item(
     item: PlaylistItem,
     save_previous: bool,
 ) -> bool {
-    let private = queue_is_private(&state.borrow());
+    let private = {
+        let state = state.borrow();
+        names_nothing(&state) || state.opening_from_private
+    };
     load_chosen_item(state, item, save_previous, private)
 }
 
 /// `private`: it is looked up without the viewer's sign-in. The queue it opens is not there yet.
-fn load_chosen_item(
+pub(crate) fn load_chosen_item(
     state: &Rc<RefCell<PlayerState>>,
     item: PlaylistItem,
     save_previous: bool,
@@ -2897,7 +2905,7 @@ pub(crate) fn fallback_cached_replay_to_url(
     }
     // A video of the last start keeps its queue and its place.
     if !crate::queue_resume::goes_on_without_copy(state, &url) {
-        let looked_up_in_private = queue_is_private(&state.borrow());
+        let looked_up_in_private = names_nothing(&state.borrow());
         open_url_with_intent(
             state,
             split_start_time(&url),

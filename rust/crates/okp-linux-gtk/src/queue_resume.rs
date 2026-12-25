@@ -307,7 +307,15 @@ fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, ch
     if copy {
         note_window_open(state);
     }
-    let loads = copy || load_playlist_item(state, row.clone(), chosen);
+    let private = {
+        let state = state.borrow();
+        // A public video that the viewer tries again is public, whatever follows it.
+        state.private_session
+            || state.opening_from_private
+            || state.remote.is_unnamed(state.source_generation)
+            || !chosen && names_nothing(&state)
+    };
+    let loads = copy || load_chosen_item(state, row.clone(), chosen, private);
     // It is saved while it plays, as any page the viewer opens.
     if loads
         && !copy
@@ -511,6 +519,10 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
         state.lane_start = Some(position);
         state.lane_opening = true;
     }
+    let unnamed = {
+        let state = state.borrow();
+        state.remote.is_unnamed(state.source_generation)
+    };
     let loaded = load_playlist_item(state, current.clone(), false);
     let shared = state;
     let mut state = state.borrow_mut();
@@ -524,9 +536,18 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
     }
     // Also after a refusal: its place is not lost, and Retry opens it there.
     state.queue_resume.restoring(current.clone(), position);
+    // The player opens it again, and it is as private as it was.
+    let source = state.source_generation;
+    state.remote.same_media(unnamed, source);
+    if unnamed {
+        chosen_in_private(&mut state);
+    }
     drop(state);
     if loaded && position <= 0.0 {
-        crate::playlist_ops::item_begins(shared); // nothing private or cleared is left in it
+        crate::playlist_ops::item_begins(shared); // nothing cleared is left in it
+        if unnamed {
+            keep_private_place(shared);
+        }
     }
     loaded
 }
@@ -591,7 +612,17 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
     if let Some(mpv) = state.borrow().mpv.as_ref() {
         let _ = mpv.stop();
     }
+    let unnamed = {
+        let state = state.borrow();
+        state.remote.is_unnamed(state.source_generation)
+    };
     crate::playlist_ops::retire_loaded_media(state);
+    {
+        // The phone hears of the card too, before anything loads.
+        let mut state = state.borrow_mut();
+        let source = state.source_generation;
+        state.remote.same_media(unnamed, source);
+    }
     wait_for_account(state, front, position);
 }
 

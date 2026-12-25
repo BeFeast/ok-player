@@ -1280,7 +1280,12 @@ fn retry_after_a_private_session_goes_on_at_its_own_place_and_stays_private() {
         run.answer_with(&folder, NEVER);
         retry_failed_media(&run.state);
         assert_eq!(run.place(), Some(reached.unwrap_or(0.0)));
-        run.is_told_to_nobody();
+        {
+            let state = run.state.borrow();
+            let page = PlaylistItem::Url(PAGE.to_owned());
+            assert!(state.history.is_source_suppressed(&page));
+            assert!(names_nothing(&state) && state.url_resolver.is_private());
+        }
         assert_eq!(run.in_history(), Some(1200.0));
         run.stop();
         assert!(!folder.page_document().exists());
@@ -2299,6 +2304,7 @@ fn a_private_film_that_comes_back_from_under_a_song_is_told_to_nobody() {
         } else {
             // It was open and named before the session, which has shown nothing of it.
             run.is_public();
+            assert!(!names_nothing(&run.state.borrow()));
         }
     }
 }
@@ -2591,13 +2597,17 @@ fn retry_repeats_the_choice_of_the_viewer_as_private_as_it_was() {
     let site = "https://example.com/episode";
     for what in ["a file", "a page", "a video", "a video in a queue"] {
         for (private, session_after) in [(true, false), (false, false), (false, true)] {
-            if session_after && what == "a video in a queue" {
-                continue; // the rest of that queue is private by then
-            }
             let case = format!("{what}, private: {private}, a session after it: {session_after}");
             let folder = Folder::new();
             let run = folder.start();
             run.answer_with(&folder, NEVER);
+            {
+                let mut state = run.state.borrow_mut();
+                state.settings.set_replay_cache_enabled(true);
+                state.replay_cache = crate::replay_cache::ReplayCacheRuntime::with_tool_for_tests(
+                    folder.root.path().join("replay"),
+                );
+            }
             run.session(private);
             match what {
                 "a file" => load_media_path(&run.state, folder.files[0].clone()),
@@ -2621,7 +2631,13 @@ fn retry_repeats_the_choice_of_the_viewer_as_private_as_it_was() {
                 private,
                 "{case}"
             );
-            assert_eq!(state.playlist.is_kept_from_next_start(), private, "{case}");
+            // The rest of a queue that a session went through is private.
+            let rest = session_after && what == "a video in a queue";
+            assert_eq!(
+                state.playlist.is_kept_from_next_start(),
+                private || rest,
+                "{case}"
+            );
             assert_eq!(names_nothing(&state), private, "{case}");
             assert_eq!(
                 state.remote.is_unnamed(state.source_generation),
@@ -2629,6 +2645,7 @@ fn retry_repeats_the_choice_of_the_viewer_as_private_as_it_was() {
                 "{case}"
             );
             if what != "a file" {
+                assert_eq!(state.replay_cache.armed_url().is_some(), !private, "{case}");
                 assert_eq!(state.url_resolver.is_private(), private, "{case}");
             }
         }
@@ -2796,10 +2813,37 @@ fn a_private_video_that_is_tried_again_after_the_session_plays_no_saved_copy() {
         let run = folder.start();
         run.save_a_copy(&folder);
         run.session(private);
-        load_media_url(&run.state, PAGE.to_owned());
+        let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
+        let _ = play_list(&run.state, rows);
         run.session(false);
         run.until_refused();
         retry_failed_media(&run.state);
         assert_eq!(run.state.borrow().replay_engine_path.is_some(), !private);
     }
+}
+
+#[test]
+fn a_public_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up_as_usual() {
+    let folder = Folder::new();
+    let run = folder.start();
+    run.answer_with(&folder, NEVER);
+    let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
+    assert!(play_list(&run.state, rows));
+    run.play_a_song(&folder);
+    run.private(true);
+    run.private(false);
+    let _ = crate::music_lane::swap_lanes(&run.state);
+    for _ in 0..2 {
+        let state = run.state.borrow();
+        assert_eq!(state.current_url.as_deref(), Some(PAGE));
+        assert!(!state.url_resolver.is_private() && !names_nothing(&state));
+        assert_ne!(mpris_snapshot_from_state(&state, None).title, "OK Player");
+        drop(state);
+        sync_queue_prefetch(&run.state);
+    }
+    // What follows in its queue is private, as on macOS.
+    assert!(navigate_playlist(&run.state, 1));
+    run.until_loaded();
+    run.is_told_to_nobody();
+    assert!(names_nothing(&run.state.borrow()));
 }

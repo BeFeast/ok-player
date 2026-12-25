@@ -288,16 +288,22 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     let (arrived, private) = (incoming.arrived, incoming.private);
     let title = incoming.title;
     let kept_out = crate::queue_resume::kept_out_row(&state.borrow(), &incoming.queue);
-    state.borrow_mut().playlist = incoming.queue;
+    {
+        let mut state = state.borrow_mut();
+        // The film itself, and not what follows in its queue.
+        state.opening_from_private = unnamed || kept_out.is_some() && incoming.queue.is_private();
+        state.playlist = incoming.queue;
+    }
     let opened = open_current(state, position, private);
+    state.borrow_mut().opening_from_private = false;
     if let Some(row) = kept_out {
         state.borrow_mut().history.suppress_source(&row);
     }
     if opened {
-        if unnamed {
+        {
             let mut state = state.borrow_mut();
             let source = state.source_generation;
-            state.remote.keep_unnamed(source);
+            state.remote.same_media(unnamed, source);
         }
         drop_withdrawn_album(&mut state.borrow_mut());
         set_paused(state, paused);
@@ -481,7 +487,9 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64, private: bool) -> 
     });
     if loaded && start <= 0.0 {
         crate::playlist_ops::item_begins(state); // nothing cleared is left in it
-        crate::playlist_ops::keep_private_place(state);
+        if state.borrow().opening_from_private {
+            crate::playlist_ops::keep_private_place(state);
+        }
     }
     let mut state = state.borrow_mut();
     state.lane_opening = false;

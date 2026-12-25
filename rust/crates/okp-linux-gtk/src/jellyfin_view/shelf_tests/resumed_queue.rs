@@ -1982,3 +1982,43 @@ fn a_private_film_that_still_loads_when_the_session_ends_keeps_no_place() {
         assert_eq!(player.library.viewing.followed(), Some(film));
     });
 }
+
+/// #1627: the player itself opens a film again after another content policy or sign-in.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_film_that_the_player_opens_again_is_as_private_as_it_was() {
+    on_gtk_thread(|| {
+        for (chosen_in_it, in_session) in [(true, false), (false, false), (false, true)] {
+            let server = server();
+            let folder = tempfile::tempdir().unwrap();
+            let (player, _) = Player::returned(&server, folder.path());
+            let first = player.stream();
+            crate::playback::seek_absolute(&player.state, 0.0);
+            player.until("it is at its start", || player.paused_at(0.0));
+            if chosen_in_it {
+                // As a private session left it.
+                okp_core::jellyfin::film_in_private(&first, 0.0, true);
+                crate::playlist_ops::chosen_in_private(&mut player.state.borrow_mut());
+            }
+            if in_session {
+                player.set_private(true);
+            }
+            player.library.set_show_adult(true);
+            player.settle();
+            if in_session {
+                player.set_private(false);
+            }
+            assert_ne!(player.stream(), first, "the core withdrew that address");
+            player.until("the film is back", || player.paused_at(0.0));
+            assert_eq!(player.is_unnamed(), chosen_in_it);
+            let keeps = okp_core::jellyfin::keeps_place(&player.stream());
+            assert_eq!(keeps, !chosen_in_it);
+
+            // Nor does the phone hear of it while it waits for a sign-in.
+            player.library.sign_out();
+            player.settle();
+            assert!(player.card().starts_with("Sign in to Jellyfin"));
+            assert_eq!(player.is_unnamed(), chosen_in_it);
+        }
+    });
+}

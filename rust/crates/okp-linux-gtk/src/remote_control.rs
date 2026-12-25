@@ -233,13 +233,26 @@ impl RemoteControl {
     }
 
     /// The private session is switched while `source` is open. The next tick may see another one.
-    pub(crate) fn private_switched(&mut self, source: u64) {
-        self.private_source.follow(true, source);
+    pub(crate) fn private_switched(&mut self, enabled: bool, source: u64) {
+        if !enabled {
+            self.private_source.follow(true, source);
+        }
+        self.private_source.before = enabled.then_some(source);
     }
 
     /// `source` is one of a private session that is over.
     pub(crate) fn keep_unnamed(&mut self, source: u64) {
         self.private_source.opened = Some(source);
+    }
+
+    /// The player itself brings the media back as `source`: it is what it was before, also when
+    /// that happens in a private session.
+    pub(crate) fn same_media(&mut self, unnamed: bool, source: u64) {
+        if unnamed {
+            self.private_source.opened = Some(source);
+        } else if self.private_source.before.is_some() {
+            self.private_source.before = Some(source);
+        }
     }
 
     /// What waited before the session is in front again.
