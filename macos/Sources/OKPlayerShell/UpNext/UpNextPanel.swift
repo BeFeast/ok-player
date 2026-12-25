@@ -136,9 +136,9 @@ final class UpNextPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         tableView.scrollRowToVisible(row)
     }
 
-    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, thumbnails: BookmarkThumbnails? = nil,
-                      previews: ChapterPreviews = ChapterPreviews()) {
-        chaptersPane.show(view, source: source, thumbnails: thumbnails, previews: previews)
+    func showChapters(_ view: ChaptersView, source: MediaSource? = nil, guestQueue: Bool = false,
+                      thumbnails: BookmarkThumbnails? = nil, previews: ChapterPreviews = ChapterPreviews()) {
+        chaptersPane.show(view, source: source, guestQueue: guestQueue, thumbnails: thumbnails, previews: previews)
     }
 
     func showBookmarkError(_ message: String?) {

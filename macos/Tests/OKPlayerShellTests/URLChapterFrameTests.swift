@@ -103,6 +103,52 @@ final class URLChapterFrameTests: XCTestCase {
         XCTAssertTrue(panel.chaptersPane.chapterRows.allSatisfy { !$0.hasDecodedThumbnail })
     }
 
+    func testFramesOfAQueueThatAPrivateSessionLeftStayOffTheDisk() throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var bytes = Data("YUV4MPEG2 W64 H36 F10:1 Ip A1:1 C420jpeg\n".utf8)
+        for _ in 0..<40 {
+            bytes.append(Data("FRAME\n".utf8))
+            bytes.append(Data(repeating: 100, count: 64 * 36))
+            bytes.append(Data(repeating: 128, count: 64 * 36 / 2))
+        }
+        let files = ["private.y4m", "public.y4m"].map { root.appendingPathComponent($0) }
+        for file in files { try bytes.write(to: file) }
+        let cache = root.appendingPathComponent("frames")
+        let controller = UpNextController()
+        controller.bookmarkThumbnails.setCacheDirectory(cache)
+        let panel = controller.panel
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 316, height: 450),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = panel
+        controller.query = { [chapters] in
+            if case .chapters = $0 { return .chapters(view: chapters) }
+            return nil
+        }
+        /// The session is over; only the mark of the queue tells what was opened in it.
+        func framesOnDisk(_ file: URL, guest: Bool?) throws -> Int {
+            let source = MediaSource(kind: .local, location: file.path)
+            controller.sessionChanged(playlist: PlaylistState(guest: guest),
+                                      snapshot: SessionSnapshot(status: .playing, source: source, duration: 4))
+            if !controller.isShown { controller.registryCommandRan() }
+            panel.select(.chapters)
+            window.layoutIfNeeded()
+            let deadline = Date().addingTimeInterval(14)
+            while Date() < deadline && panel.chaptersPane.chapterRows.contains(where: { !$0.hasDecodedThumbnail }) {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertEqual(panel.chaptersPane.chapterRows.count, 2)
+            XCTAssertTrue(panel.chaptersPane.chapterRows.allSatisfy(\.hasDecodedThumbnail), "the frames show")
+            return (try? FileManager.default.contentsOfDirectory(atPath: cache.path).count) ?? 0
+        }
+        XCTAssertEqual(try framesOnDisk(files[0], guest: true), 0)
+        XCTAssertGreaterThan(try framesOnDisk(files[1], guest: nil), 0, "what is opened anew is kept as usual")
+    }
+
     func testOpeningSampleStaysInsideShortChaptersAndSingleSceneClips() {
         var replay = ChapterPreviews(replayPath: "/movie.y4m")
         var view = chapters

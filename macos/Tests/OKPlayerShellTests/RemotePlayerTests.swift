@@ -146,6 +146,15 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         func signOut(completion: @escaping () -> Void) { completion() }
     }
 
+    /// The YouTube page's own list of what was watched.
+    private final class WatchedPage: YouTubePageServing {
+        var operations: [String] = []
+        func send(_ request: [String: Any], reply: @escaping (Data?) -> Void) {
+            operations.append(request["op"] as? String ?? "")
+            reply(nil)
+        }
+    }
+
     private var root: URL!
     private var client: SessionClient!
     private var app: PlayerApp!
@@ -319,6 +328,52 @@ final class RemotePlayerEndToEndTests: XCTestCase {
         XCTAssertNil(silent)
         client.dispatch(.history(action: .setPrivate(enabled: false)))
         XCTAssertTrue(app.remote.running)
+    }
+
+    /// One pass of the player over the event, with whatever the store was given to play.
+    private func turnPrivateSession(_ enabled: Bool) {
+        let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: enabled))])
+        client.store.apply(batch)
+        app.sessionChanged(batch)
+    }
+
+    func testTheAlbumOfAPrivateSessionStopsBeforeThePhonesComeBack() throws {
+        turnPrivateSession(true)
+        XCTAssertFalse(app.remote.running)
+        let song = try JSONDecoder().decode(JellyfinNode.self, from: Data(
+            #"{"id":"song","title":"Private Song","kind":"Audio","folder":false}"#.utf8))
+        let music = app.jellyfinLibrary.musicSession
+        music.track = song
+        client.store.replace(with: SessionSnapshot(status: .paused, source: MediaSource(kind: .local, location: "/m/film.mkv")))
+        var reachable: Bool?
+        let presence = music.onPresenceChange
+        music.onPresenceChange = { [unowned self] playing in
+            if !playing { reachable = app.remote.running }
+            presence(playing)
+        }
+        turnPrivateSession(false)
+        XCTAssertNil(app.jellyfinLibrary.musicTrack)
+        XCTAssertEqual(reachable, false, "a phone could have read the song")
+        XCTAssertTrue(app.remote.running)
+    }
+
+    func testAVideoThatPlaysWhenItsPrivateSessionEndsIsNotNotedAsWatched() {
+        let page = WatchedPage()
+        app.browser.chrome.youTube = YouTubePageModel(service: page, account: nil, isPrivate: false)
+        turnPrivateSession(true)
+        let video = MediaSource(kind: .url, location: "https://www.youtube.com/watch?v=vidLegacy01")
+        let playing = SessionSnapshot(status: .playing, source: video, timePos: 50, duration: 100)
+        var queue = PlaylistState(guest: true, items: [PlaylistEntry(source: video, title: "Video")], currentIndex: 0)
+        client.store.replace(with: playing)
+        client.store.replace(playlist: queue)
+        turnPrivateSession(false)
+        XCTAssertFalse(page.operations.contains("progress"), "\(page.operations)")
+        // The same video, opened anew.
+        queue.guest = nil
+        client.store.replace(with: playing)
+        client.store.replace(playlist: queue)
+        app.sessionChanged(EventBatch(schemaVersion: 1, events: []))
+        XCTAssertEqual(page.operations.filter { $0 == "progress" }.count, 1)
     }
 
     func testAnAddressTheSessionRefusesIsAFailureForThePhone() {

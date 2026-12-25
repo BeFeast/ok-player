@@ -49,6 +49,8 @@ final class UpNextController: NSObject {
     private var shownTitle: String?
     private var shownSource: MediaSource?
     private var awaitingChapters = false
+    /// A private session left the queue of `shownSource`.
+    private var shownGuestQueue = false
     private var shownDuration: Double?
     private var previews = ChapterPreviews()
     private var canRequestFrames = false
@@ -208,6 +210,7 @@ final class UpNextController: NSObject {
         let changed = shownSource != snapshot.source || canRequestFrames != eligible
         if changed { previews = ChapterPreviews() }
         shownSource = snapshot.source
+        shownGuestQueue = playlist.guest == true
         shownDuration = snapshot.duration
         canRequestFrames = eligible
         refreshChapters(source: snapshot.source, framesChanged: changed || framesChanged)
@@ -251,7 +254,7 @@ final class UpNextController: NSObject {
             previews = ChapterPreviews(replayPath: path, frames: frames)
         }
         if previews.replayPath != nil { previews.duration = shownDuration }
-        panel.showChapters(view, source: resolvedSource, thumbnails: bookmarkThumbnails, previews: previews)
+        panel.showChapters(view, source: resolvedSource, guestQueue: shownGuestQueue, thumbnails: bookmarkThumbnails, previews: previews)
         onChaptersChange?(view)
     }
 

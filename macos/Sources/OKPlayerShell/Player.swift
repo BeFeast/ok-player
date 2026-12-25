@@ -917,9 +917,11 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The session reported a batch; the store already holds the new state.
     func sessionChanged(_ batch: EventBatch) {
         guard !shuttingDown, let client else { return }
-        remote.setPrivateSession(client.store.privateSession)
+        // Phones are shut out at once and let in last: an album of the private session stops only on the way.
+        if client.store.privateSession { remote.setPrivateSession(true) }
         defer {
             startPhoneChoice()
+            remote.setPrivateSession(client.store.privateSession)
             remote.sessionChanged(batch)
         }
         // The queue is back also when its YouTube video waits for Play. The session drops it when something else
@@ -1048,7 +1050,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if batch.events.contains(.shutdown) { fail("The playback engine stopped"); return }
         statusLayer.sessionChanged(shown)
         let snapshot = client.store.snapshot
-        browser.chrome.youTube?.observe(snapshot)
+        browser.chrome.youTube?.observe(snapshot, guestQueue: client.store.playlist.guest == true)
         if HistoryIntegration.shouldCloseAtEOF(snapshot, scanning: playlist.state.scanning, errorShown: errorShown) {
             if advanceServerQueue(snapshot) { return }
             jellyfinLibrary.offerNextEpisode(for: snapshot)

@@ -92,7 +92,8 @@ final class ChaptersPane: NSView {
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
 
-    func show(_ next: ChaptersView, source: MediaSource?, thumbnails: BookmarkThumbnails?,
+    /// `guestQueue`: a private session left this queue. Its frames show, and none is kept on disk.
+    func show(_ next: ChaptersView, source: MediaSource?, guestQueue: Bool = false, thumbnails: BookmarkThumbnails?,
               previews nextPreviews: ChapterPreviews = ChapterPreviews()) {
         let available = source?.kind == .url && !next.privateSession ? nextPreviews : ChapterPreviews()
         let previewsChanged = previews != available
@@ -102,7 +103,7 @@ final class ChaptersPane: NSView {
         activeSource = source
         activeSourcePath = sourcePath
         self.thumbnails = thumbnails
-        thumbnails?.setPrivate(next.privateSession)
+        thumbnails?.setPrivate(next.privateSession || guestQueue)
         thumbnails?.setActiveSource(sourcePath, persist: source?.kind == .local)
 
         if sourceChanged {
