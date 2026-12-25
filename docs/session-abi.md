@@ -1338,6 +1338,29 @@ keep sending samples, a later one saves the place. An `error` without
 The stop endpoint and its preceding reads are separate requests. Jellyfin
 does not guarantee an atomic conditional update.
 
+A request that waits for a server must not hold up a place. Pass every
+request, not only `observe`, to `okp_jellyfin_ahead(client, request)` first,
+one after another in the order they are made, and send them on in the same
+order. It waits for the disk and never for a server, may overlap
+`okp_jellyfin_request`, and does not belong on the UI thread:
+
+- Null: send the request unchanged.
+- A reply without `ask`: that is the final reply, and nothing is sent. An
+  `observe` is answered like this once its place is on disk, or with the
+  `error` of a write that failed.
+- `ask`: add the number to the same request as `ask` and send it. The reply to
+  that request counts. With `saved: true` beside it, the place is on disk and
+  only the server is still to hear of it.
+
+An `observe` has to ask while an earlier one of its film does, for a film the
+server has not answered for yet or whose content policy has changed, for an
+`okpverified://` copy, and behind a `visibility`, `connect`, `login`,
+`disconnect`, `logout`, `clearviewing` or `retainviewing` that is still on its
+way. Those always get a number. The numbers go up. When a request with a
+number is over, all earlier numbers are over too, so a request that is dropped
+after its turn here needs no message. A shell that never calls
+`okp_jellyfin_ahead` sends every request as it is.
+
 Call `okp_jellyfin_cancel_reports` immediately on sign-out, revocation or
 a privacy boundary. It can overlap a blocking client request. The core
 checks the reader's grant again after server validation, before sending

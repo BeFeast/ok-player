@@ -11,7 +11,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Mark {
     pub(super) item: Uuid,
@@ -23,7 +23,7 @@ pub(super) struct Mark {
     pub(super) preview: Option<f64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Book {
     identity: String,
@@ -31,12 +31,19 @@ struct Book {
     marks: Vec<Mark>,
 }
 
-pub(super) struct Profile {
+/// The places as they can be shown. A copy of them has no document, so it can never be written
+/// over newer ones.
+#[derive(Clone)]
+pub(super) struct Pages {
     book: Book,
     previous_keys: Option<(String, RemoteDismissals)>,
+    days: u16,
+}
+
+pub(super) struct Profile {
+    pages: Pages,
     file: PathBuf,
     writable: bool,
-    days: u16,
     /// How often the folder had been cleared when `book` was read.
     clearings: u64,
 }
@@ -104,19 +111,73 @@ pub(super) fn now() -> u64 {
         .as_secs()
 }
 
+impl Pages {
+    pub(super) fn key(&self, id: Uuid) -> String {
+        let current = digest(&format!("{}:{id}", self.book.identity));
+        if let Some((prior, edits)) = &self.previous_keys {
+            let old = digest(&format!("{prior}:{id}"));
+            let edited = |key: &str| edits.history_hidden(key, 0) || edits.shelf_hidden(key, 0);
+            if edited(&old) && !edited(&current) {
+                return old;
+            }
+        }
+        current
+    }
+
+    pub(super) fn kept(&self, when: u64) -> bool {
+        self.days == 0 || now().saturating_sub(when) <= u64::from(self.days) * 86_400
+    }
+
+    pub(super) fn missing(&self, seen: &HashSet<Uuid>) -> Vec<Uuid> {
+        let mut ids = seen.clone();
+        self.book
+            .marks
+            .iter()
+            .map(|m| m.item)
+            .filter(|id| ids.insert(*id))
+            .collect()
+    }
+
+    pub(super) fn latest(&self, id: Uuid) -> Option<&Mark> {
+        self.book.marks.iter().find(|mark| mark.item == id)
+    }
+
+    pub(super) fn edition(&self, id: Uuid, revision: &str) -> Option<&Mark> {
+        self.book
+            .marks
+            .iter()
+            .find(|mark| mark.item == id && mark.revision == revision)
+    }
+}
+
+impl std::ops::Deref for Profile {
+    type Target = Pages;
+
+    fn deref(&self) -> &Pages {
+        &self.pages
+    }
+}
+
 impl Profile {
+    /// For a request that shows the places while others are written.
+    pub(super) fn pages(&self) -> Pages {
+        self.pages.clone()
+    }
+
     pub(super) fn load(identity: &str, directory: PathBuf, days: u16) -> Self {
         let mut profile = Self {
-            book: Book {
-                identity: identity.to_owned(),
-                sync: false,
-                marks: Vec::new(),
+            pages: Pages {
+                book: Book {
+                    identity: identity.to_owned(),
+                    sync: false,
+                    marks: Vec::new(),
+                },
+                previous_keys: None,
+                days,
             },
             file: directory.join(format!("{PREFIX}{identity}.json")),
             clearings: folders().get(&directory).copied().unwrap_or(0),
-            previous_keys: None,
             writable: false,
-            days,
         };
         // An unreadable or unknown document is never replaced with defaults.
         if !directory.is_absolute()
@@ -131,7 +192,7 @@ impl Profile {
                 let Some(book) = Self::read(&profile.file, identity) else {
                     return profile;
                 };
-                profile.book = book;
+                profile.pages.book = book;
             }
             _ => return profile,
         }
@@ -174,9 +235,10 @@ impl Profile {
         if !self.writable {
             return;
         }
-        let request = self
-            .file
-            .with_file_name(format!("jellyfin-import-v1-{}.json", self.book.identity));
+        let request = self.file.with_file_name(format!(
+            "jellyfin-import-v1-{}.json",
+            self.pages.book.identity
+        ));
         let receipt = request.with_extension("applied");
         let done = receipt.try_exists().unwrap_or(true);
         let input = if done { &receipt } else { &request };
@@ -194,7 +256,7 @@ impl Profile {
         };
         let base = transfer.previous_origin.trim().trim_end_matches('/');
         let prior = digest(&format!("{base}\0{server}\0{user}"));
-        if prior == self.book.identity || base.contains('\0') {
+        if prior == self.pages.book.identity || base.contains('\0') {
             return;
         }
         if !done {
@@ -210,39 +272,32 @@ impl Profile {
             let Some(previous) = Self::read(&source, &prior) else {
                 return;
             };
-            self.book
+            self.pages
+                .book
                 .marks
                 .extend(previous.marks.into_iter().filter(|mark| {
-                    self.days == 0
-                        || now().saturating_sub(mark.when) <= u64::from(self.days) * 86_400
+                    self.pages.days == 0
+                        || now().saturating_sub(mark.when) <= u64::from(self.pages.days) * 86_400
                 }));
             // Stable ordering keeps the destination mark on a tie. Alternate
             // cuts of a title retain their own playback positions.
-            self.book.marks.sort_by_key(|m| std::cmp::Reverse(m.when));
+            self.pages
+                .book
+                .marks
+                .sort_by_key(|m| std::cmp::Reverse(m.when));
             let mut seen = HashSet::new();
-            self.book
+            self.pages
+                .book
                 .marks
                 .retain(|m| seen.insert((m.item, m.revision.clone())));
-            self.book.marks.truncate(LIMIT);
+            self.pages.book.marks.truncate(LIMIT);
             if self.save().is_err() || fs::rename(&request, &receipt).is_err() {
                 self.writable = false;
             }
         }
         // Native History owns these edits. Keep its existing keys usable
         // across relaunches, including Undo, without rewriting history.json.
-        self.previous_keys = Some((prior, dismissals()));
-    }
-
-    pub(super) fn key(&self, id: Uuid) -> String {
-        let current = digest(&format!("{}:{id}", self.book.identity));
-        if let Some((prior, edits)) = &self.previous_keys {
-            let old = digest(&format!("{prior}:{id}"));
-            let edited = |key: &str| edits.history_hidden(key, 0) || edits.shelf_hidden(key, 0);
-            if edited(&old) && !edited(&current) {
-                return old;
-            }
-        }
-        current
+        self.pages.previous_keys = Some((prior, dismissals()));
     }
 
     pub(super) fn clearings(&self) -> u64 {
@@ -265,13 +320,13 @@ impl Profile {
         let cleared = clearings != self.clearings;
         if cleared {
             self.clearings = clearings;
-            self.book.marks.clear();
+            self.pages.book.marks.clear();
         }
         cleared
     }
 
     pub(super) fn sync_enabled(&self) -> bool {
-        self.book.sync && self.writable()
+        self.pages.book.sync && self.writable()
     }
     pub(super) fn writable(&self) -> bool {
         self.writable
@@ -284,10 +339,10 @@ impl Profile {
     }
 
     pub(super) fn consent(&mut self, enabled: bool) -> Result<(), Failure> {
-        self.book.sync = enabled;
+        self.pages.book.sync = enabled;
         loop {
             if self.save().is_err() {
-                self.book.sync = false;
+                self.pages.book.sync = false;
                 return Err(Failure::HistoryStore);
             }
             // A clearing at this moment kept the answer from before.
@@ -298,54 +353,30 @@ impl Profile {
     }
 
     pub(super) fn clear(&mut self) -> Result<(), Failure> {
-        self.book.marks.clear();
+        self.pages.book.marks.clear();
         self.save()
     }
 
-    pub(super) fn kept(&self, when: u64) -> bool {
-        self.days == 0 || now().saturating_sub(when) <= u64::from(self.days) * 86_400
-    }
-
     pub(super) fn retain(&mut self, days: u16) -> Result<(), Failure> {
-        self.days = days;
-        let len = self.book.marks.len();
+        self.pages.days = days;
+        let len = self.pages.book.marks.len();
         if days != 0 {
             let cutoff = now().saturating_sub(u64::from(days) * 86_400);
-            self.book.marks.retain(|mark| mark.when >= cutoff);
+            self.pages.book.marks.retain(|mark| mark.when >= cutoff);
         }
-        if len != self.book.marks.len() {
+        if len != self.pages.book.marks.len() {
             self.save()?;
         }
         Ok(())
     }
 
-    pub(super) fn missing(&self, seen: &HashSet<Uuid>) -> Vec<Uuid> {
-        let mut ids = seen.clone();
-        self.book
-            .marks
-            .iter()
-            .map(|m| m.item)
-            .filter(|id| ids.insert(*id))
-            .collect()
-    }
-
-    pub(super) fn latest(&self, id: Uuid) -> Option<&Mark> {
-        self.book.marks.iter().find(|mark| mark.item == id)
-    }
-
-    pub(super) fn edition(&self, id: Uuid, revision: &str) -> Option<&Mark> {
-        self.book
-            .marks
-            .iter()
-            .find(|mark| mark.item == id && mark.revision == revision)
-    }
-
     pub(super) fn record(&mut self, mark: Mark) -> Result<(), Failure> {
-        self.book
+        self.pages
+            .book
             .marks
             .retain(|m| m.item != mark.item || m.revision != mark.revision);
-        self.book.marks.insert(0, mark);
-        self.book.marks.truncate(LIMIT);
+        self.pages.book.marks.insert(0, mark);
+        self.pages.book.marks.truncate(LIMIT);
         self.save()
     }
 
@@ -358,6 +389,6 @@ impl Profile {
         if folders.get(folder).copied().unwrap_or(0) != self.clearings {
             return Ok(()); // cleared this moment: the next request reads that
         }
-        write(&self.file, &self.book)
+        write(&self.file, &self.pages.book)
     }
 }
