@@ -2305,8 +2305,8 @@ impl LibrarySurface {
     /// Open a collection by id: "" is the overview, [`COMPUTER_ID`] is this computer.
     fn open_root(&self, id: &str) {
         self.pending_collection.take(); // this choice is the later one
-        self.set_notice(None);
         if id == COMPUTER_ID {
+            self.set_notice(None);
             self.epoch.set(self.epoch.get() + 1);
             self.showing_computer.set(true);
             self.model.borrow_mut().path.clear();
@@ -2315,6 +2315,7 @@ impl LibrarySurface {
             return;
         }
         if id.is_empty() {
+            self.set_notice(None);
             self.showing_computer.set(false);
             self.browse_stack.set_visible_child_name("grid");
             self.show_overview();
@@ -2702,7 +2703,6 @@ impl LibrarySurface {
     }
 
     fn back(&self) {
-        self.pending_collection.take();
         self.epoch.set(self.epoch.get() + 1);
         let empty = {
             let mut model = self.model.borrow_mut();

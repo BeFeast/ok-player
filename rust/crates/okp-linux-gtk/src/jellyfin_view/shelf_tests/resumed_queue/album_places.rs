@@ -137,6 +137,14 @@ fn a_refused_library_does_not_close_the_others() {
         assert!(!player.library.notice.is_visible(), "this one is open");
         assert_eq!(player.listed(), 2);
         assert_eq!(asked(&server, "/UserViews"), 1);
+        for elsewhere in ["", COMPUTER_ID] {
+            player.library.open_root(MUSIC);
+            player.settle();
+            assert!(player.library.notice.is_visible());
+            player.library.open_root(elsewhere);
+            assert!(!player.library.notice.is_visible(), "{elsewhere}");
+            player.settle();
+        }
     });
 }
 
@@ -332,12 +340,12 @@ fn a_refused_library_is_named_nowhere_until_it_is_read_again() {
             player.settle();
             assert!(player.lists_on_home().is_empty());
             assert!(named("A Song"), "that is another library");
+            refuse(&server, &[]);
             server.host.away.store(true, Ordering::SeqCst);
             player.library.shown();
             player.settle();
             assert!(player.lists_on_home().is_empty());
             server.host.away.store(false, Ordering::SeqCst);
-            refuse(&server, &[]);
             if by_library {
                 player.library.open_root(MOVIES);
             } else {

@@ -1340,3 +1340,32 @@ fn a_film_whose_page_was_opened_ends_with_its_folder() {
         assert_eq!(calls.join().unwrap().len(), 8);
     }
 }
+
+/// The folder has let the film go by the time another library is refused. Its page is still open.
+#[test]
+fn a_film_whose_page_was_opened_is_not_lost_to_another_library() {
+    let (address, calls) = serve(vec![
+        body(LOGIN),
+        page(vec![
+            root(2, "Screen", "movies"),
+            root(3, "Trips", "movies"),
+        ]),
+        page(vec![child(2, 7, "Feature", "Movie")]),
+        page(vec![]),
+        page(vec![]),
+        (403, vec![]),
+        (403, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    everything(&mut client);
+    let page = children(&mut client, 2, 2, 0);
+    let id = page["entries"][0]["video"]["id"].as_str().unwrap();
+    request(&mut client, json!({"action":"similar","id":id}));
+    children(&mut client, 2, 2, 0);
+    assert_eq!(children(&mut client, 3, 3, 0)["accessDenied"], true);
+    assert!(client.catalogue.title(id).is_ok());
+    assert_eq!(children(&mut client, 2, 2, 0)["accessDenied"], true);
+    assert!(client.catalogue.title(id).is_err());
+    assert_eq!(calls.join().unwrap().len(), 7);
+}
