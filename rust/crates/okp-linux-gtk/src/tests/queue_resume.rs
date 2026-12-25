@@ -3223,3 +3223,38 @@ fn a_track_removed_from_history_stays_out_whatever_queue_comes_to_it() {
     run.until_loaded();
     run.is_public();
 }
+
+#[test]
+fn pictures_stay_on_the_disk_only_for_a_file_that_history_may_name() {
+    let folder = Folder::new();
+    let run = folder.start();
+    let kept = || {
+        run.poll();
+        thumbnails::keeps_pictures(&folder.files[0])
+    };
+    assert!(!kept());
+    run.session(true);
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    assert!(!kept());
+    run.until_loaded();
+    run.session(false);
+    assert!(!kept(), "it was chosen in the session");
+
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    assert!(kept());
+    // At once, and not at the next look: a picture may be under way.
+    run.session(true);
+    assert!(!thumbnails::keeps_pictures(&folder.files[0]));
+    run.session(false);
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    run.until_loaded();
+    save_current_progress(&run.state);
+    assert!(kept());
+    clear_history_state(&mut run.state.borrow_mut()).unwrap();
+    assert!(!thumbnails::keeps_pictures(&folder.files[0]));
+
+    assert!(play_list(&run.state, vec![folder.item(0)]));
+    assert!(kept());
+    assert!(play_list(&run.state, vec![folder.item(1)]));
+    assert!(!kept(), "it has closed");
+}
