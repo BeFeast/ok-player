@@ -17,7 +17,7 @@ fn original(
     version: &str,
     revision: &str,
 ) -> Result<(Value, bool), Failure> {
-    let reply = server.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+    let reply = server.playback_info(item)?;
     let sources = reply["MediaSources"]
         .as_array()
         .ok_or(Failure::InvalidReply)?;

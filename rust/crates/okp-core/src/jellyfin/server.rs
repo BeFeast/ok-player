@@ -44,7 +44,8 @@ pub(super) enum Failure {
     HistoryStore,
     /// The content policy in force does not allow the film that plays, or the server has it no more.
     NotKept,
-    /// A title asked for by its id is not there, or the content policy hides it. Which one is not said.
+    /// A title asked for by its id is not there, or it is in a library that is closed to the account, or
+    /// the content policy hides it. Which one is not said.
     NotListed,
 }
 
@@ -287,10 +288,19 @@ impl Server {
         serde_json::from_slice(&self.get_bytes(path, params)?).map_err(|_| Failure::InvalidReply)
     }
 
-    /// The title or folder `item`, when the account may open it now. A list by ids does not tell: a
-    /// server does not look at the libraries of the account then.
+    /// The title `item`, when the account may open it now. A list by ids does not tell: the server
+    /// does not look at the libraries of the account then.
     pub(super) fn item(&self, item: Uuid) -> Result<Value, Failure> {
-        let path = format!("/Items/{}", item.simple());
+        self.of_title(&format!("/Items/{}", item.simple()))
+    }
+
+    /// The files of `item`. Every way to a stream begins here, and must: a server gives the bytes of
+    /// any title to anybody, also of a library that is closed to the account. Only this answer tells.
+    pub(super) fn playback_info(&self, item: Uuid) -> Result<Value, Failure> {
+        self.of_title(&format!("/Items/{}/PlaybackInfo", item.simple()))
+    }
+
+    fn of_title(&self, path: &str) -> Result<Value, Failure> {
         let reply = self
             .agent
             .get(format!("{}{path}", self.base))
@@ -299,7 +309,7 @@ impl Server {
         if reply.as_ref().is_ok_and(|reply| reply.status() == 404) {
             return Err(Failure::NotListed);
         }
-        let bytes = Self::read_body(self.accepted(&path, reply)?, MAX_BODY)?;
+        let bytes = Self::read_body(self.accepted(path, reply)?, MAX_BODY)?;
         serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidReply)
     }
 
@@ -503,7 +513,7 @@ impl Server {
         tv: Option<super::tv_format::Tv>,
         safe: bool,
     ) -> Result<(super::tv_proxy::Proxy, bool), Failure> {
-        let info = self.get(&format!("/Items/{}/PlaybackInfo", item.simple()), &[])?;
+        let info = self.playback_info(item)?;
         let (source, id) = info["MediaSources"]
             .as_array()
             .ok_or(Failure::InvalidReply)?

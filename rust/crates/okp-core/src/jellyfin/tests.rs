@@ -990,3 +990,39 @@ fn ffmpeg_container_aliases_play_only_finite_supported_originals() {
         4
     );
 }
+
+/// A real server gives the bytes of a film to anybody who knows its id, also when the library is
+/// closed to the account. What it says of its files comes first, whatever is to be opened.
+#[test]
+fn no_stream_is_asked_for_before_the_server_says_that_the_title_is_there() {
+    for ask in [
+        json!({"action":"play","id":ID}),
+        json!({"action":"play","id":ID,"version":"edition1"}),
+        json!({"action":"details","id":ID}),
+        json!({"action":"enqueue","id":ID}),
+        json!({"action":"tvplay","id":ID}),
+    ] {
+        for (status, message) in [
+            (404, Failure::NotListed.message()),
+            (500, Failure::Unavailable.message()),
+        ] {
+            let (address, calls) = serve_with_headers(vec![
+                (200, LOGIN.as_bytes().to_vec(), ""),
+                (200, item_page(), ""),
+                (status, vec![], ""),
+            ]);
+            let mut client = signed_in(&address);
+            // Anything more would find nobody there, and say so.
+            let reply = request(&mut client, ask.clone());
+            assert_eq!(reply["error"], message, "{ask}");
+            assert_eq!(reply["expired"], false, "{ask}");
+            assert!(
+                client.catalogue.title(ID).is_ok(),
+                "{ask}: only that is closed"
+            );
+            let calls = calls.join().unwrap();
+            let info = format!("/Items/{ID}/PlaybackInfo ");
+            assert!(calls[2].line.contains(&info), "{}", calls[2].line);
+        }
+    }
+}
