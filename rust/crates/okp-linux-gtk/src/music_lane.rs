@@ -61,6 +61,11 @@ fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistItem) -> boo
             let first = parked.queue.list().current().expect("selected item");
             parked.title = display_title(&first.display_name());
             parked.position = 0.0;
+            // Another row than the one that was set aside. In a private queue it has not been
+            // open in public.
+            if parked.queue.is_private() {
+                state.remote.parked_again(true);
+            }
         } else {
             state.lanes.drop_parked();
         }
@@ -307,8 +312,12 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     if opened {
         {
             let mut state = state.borrow_mut();
-            let source = state.source_generation;
-            state.remote.same_media(unnamed, source);
+            if unnamed {
+                crate::playlist_ops::chosen_in_private(&mut state);
+            } else {
+                let source = state.source_generation;
+                state.remote.same_media(false, source);
+            }
         }
         drop_withdrawn_album(&mut state.borrow_mut());
         set_paused(state, paused);

@@ -416,7 +416,8 @@ fn brings_put_away(
     let asked = {
         let state = state.borrow();
         let row = state.put_away.as_ref().and_then(PutAway::row).cloned();
-        !state.private_session && row.is_some_and(is_asked)
+        // A late request of the session opens it for itself, and leaves the viewer's queue alone.
+        !state.private_session && !state.opening_from_private && row.is_some_and(is_asked)
     };
     if !asked {
         return false;
