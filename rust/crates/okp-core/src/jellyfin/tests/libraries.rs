@@ -966,7 +966,8 @@ fn two_readers_of_a_library_keep_their_own_places() {
     // That place is only for music.
     let stray = json!({"action":"children","root":format!("{:032x}", 1),
         "parent":format!("{:032x}", 1),"reader":"albums"});
-    assert!(request(&mut client, stray)["error"].is_string());
+    let refused = Failure::InvalidRequest.message();
+    assert_eq!(request(&mut client, stray)["error"], refused);
     assert_eq!(calls.join().unwrap().len(), 9);
 }
 
