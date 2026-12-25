@@ -1430,6 +1430,15 @@ impl SessionPlaylist {
         self.advance_due = false;
     }
 
+    /// An open that is still being read is not wanted any more. What was in front stays, and when
+    /// it has ended meanwhile, the next item follows.
+    pub fn stop_opening(&mut self) {
+        if self.is_opening() {
+            self.supersede();
+            self.touch();
+        }
+    }
+
     /// Record how the session's open of `open` went.
     pub(crate) fn opened_with(&mut self, open: PlannedOpen, result: &DispatchResult) {
         if let Some(outcome) = Self::outcome_of(result) {
