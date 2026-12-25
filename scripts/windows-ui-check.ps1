@@ -6266,9 +6266,8 @@ Scenario 'jellyfin-refused-loading' {
   } finally { $server.Dispose() }
 }
 
-# The document of the queue is there until the disk of its film has answered, and gone before the film opens (#1650).
-Scenario 'saved-queue' {
-  if (-not $StandIn) { Skip 'the queue of the last start' $NoStandIn; return }
+# What the scenarios of the saved queue share. Dot-source it.
+function Use-SavedQueue {
   $documents = { @(Get-ChildItem $Profiles -Filter 'queue-resume*.json' | ForEach-Object Name) -join ', ' }
   $list = Join-Path $Media 'saved-queue.m3u'
   '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[3]) | Set-Content $list
@@ -6321,6 +6320,12 @@ Scenario 'saved-queue' {
     Assert (Test-Shown 'Pick up where you left off*' 'Text' $MainWindow) 'It is not on Home.'
     Assert (-not (Find-All '' 'Button' $MainWindow | Where-Object { $_.Current.AutomationId -eq 'ChaptersButton' })) 'A film is open.'
   }
+}
+
+# The document of the queue is there until the disk of its film has answered, and gone before the film opens (#1650).
+Scenario 'saved-queue' {
+  if (-not $StandIn) { Skip 'the queue of the last start' $NoStandIn; return }
+  . Use-SavedQueue
   Step 'the queue is back at the next start, and once the viewer has closed it, at none after that' {
     & $leave
     Start-Player
@@ -6370,54 +6375,6 @@ Scenario 'saved-queue' {
     Start-Player
     & $assertNothing 'the start after the session'
   }
-  # The film is on a computer that does not answer: Windows asks for it for some twenty seconds.
-  $silence = {
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    [IO.File]::Exists('\\10.255.255.2\films\film.mkv') | Out-Null
-    Write-Line "  a silent computer says no after $([Math]::Round($watch.Elapsed.TotalSeconds, 1)) s"
-    if ($watch.Elapsed.TotalSeconds -lt 18) { return $false }
-    & $leave
-    $file = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
-    $script:Kept = Get-Content $file -Raw
-    $document = $Kept | ConvertFrom-Json -AsHashtable
-    $document.paths[$document.index] = '\\10.255.255.1\films\film.mkv'
-    $document | ConvertTo-Json -Depth 8 -Compress | Set-Content $file -NoNewline
-    $script:Document = $file
-    Start-Player
-    $script:Asked = [Diagnostics.Stopwatch]::StartNew()
-    $true
-  }
-  $notYet = { Write-Line "  $([Math]::Round($Asked.Elapsed.TotalSeconds, 1)) s after the start"; Assert ($Asked.Elapsed.TotalSeconds -lt 18) 'The computer has answered by now.' }
-  Step 'a queue whose disk is silent is there again once the disk answers' {
-    if (-not (& $silence)) { Write-Line '  not checked: this machine is told at once'; return }
-    Stop-Player
-    & $notYet
-    Write-Line "  on disk: '$(& $documents)'"
-    Assert (Test-Path $Document) 'The document is gone.'
-    $Kept | Set-Content $Document -NoNewline # the disk is back
-    Start-Player
-    & $assertBack 'the start with the disk'
-  }
-  Step 'while the disk is silent, a private session is switched on and off and History is cleared: no queue comes back' {
-    if (-not (& $silence)) { Write-Line '  not checked: this machine is told at once'; return }
-    $settings = Open-YouTubeSettings
-    $button = Find 'Clear watch history…' 'Button' $settings
-    Show-Element $button
-    foreach ($turn in 1..2) { Switch-Private }
-    [Desk]::SetForegroundWindow($settings) | Out-Null
-    Press $button
-    Press (Find 'Clear' 'Button' $settings)
-    Find 'Cleared * items' 'Text' $settings | Out-Null
-    & $notYet
-    Close-Window $settings
-    Stop-Player
-    $left = & $documents
-    Write-Line "  on disk: '$left'"
-    if ($left) { $Kept | Set-Content $Document -NoNewline } # as it would come with the disk back
-    Start-Player
-    & $assertNothing 'the start after Clear'
-    Assert (-not $left) 'The document outlived Clear.'
-  }
   # As a virus scanner or a backup does: it reads the document, and nobody may move or delete it meanwhile.
   foreach ($long in $false, $true) {
     Step "a document that another program holds $($long ? 'all the time' : 'for a moment') at the start costs no queue" {
@@ -6445,6 +6402,62 @@ Scenario 'saved-queue' {
       Start-Player
       & $assertBack 'the start after it was let go'
     }
+  }
+}
+
+# The film is on a computer that does not answer: Windows asks for it for some twenty seconds, once. After that it says no
+# at once for a while, so each of these has a machine of its own.
+function Start-OnSilentDisk {
+  & $leave
+  $script:Document = (Get-ChildItem $Profiles -Filter 'queue-resume*.json' | Select-Object -First 1).FullName
+  $script:Kept = Get-Content $Document -Raw
+  $document = $Kept | ConvertFrom-Json -AsHashtable
+  $document.paths[$document.index] = '\\10.255.255.1\films\film.mkv'
+  $document | ConvertTo-Json -Depth 8 -Compress | Set-Content $Document -NoNewline
+  $script:Asked = [Diagnostics.Stopwatch]::StartNew()
+  Start-Player
+}
+function Assert-StillSilent([double]$Then) { # it has to be silent until then, or the step says nothing
+  [IO.File]::Exists('\\10.255.255.1\films\film.mkv') | Out-Null
+  Write-Line "  it was needed for $([Math]::Round($Then, 1)) s, and was silent for $([Math]::Round($Asked.Elapsed.TotalSeconds, 1)) s"
+  Assert ($Asked.Elapsed.TotalSeconds -gt $Then + 1) 'The computer answered too soon.'
+}
+Scenario 'silent-disk' {
+  if (-not $StandIn) { Skip 'a queue whose disk is silent' $NoStandIn; return }
+  . Use-SavedQueue
+  Step 'a queue whose disk is silent is there again once the disk answers' {
+    Start-OnSilentDisk
+    Stop-Player
+    $then = $Asked.Elapsed.TotalSeconds; $left = & $documents
+    Write-Line "  on disk: '$left'"
+    Assert-StillSilent $then
+    Assert $left 'The document is gone.'
+    $Kept | Set-Content $Document -NoNewline # the disk is back
+    Start-Player
+    & $assertBack 'the start with the disk'
+  }
+}
+Scenario 'silent-disk-clear' {
+  if (-not $StandIn) { Skip 'a queue whose disk is silent, and Clear history' $NoStandIn; return }
+  . Use-SavedQueue
+  Step 'while the disk is silent, a private session is switched on and off and History is cleared: no queue comes back' {
+    Start-OnSilentDisk
+    $settings = Open-YouTubeSettings
+    $button = Find 'Clear watch history…' 'Button' $settings
+    Show-Element $button
+    foreach ($turn in 1..2) { Switch-Private }
+    [Desk]::SetForegroundWindow($settings) | Out-Null
+    Press $button
+    Press (Find 'Clear' 'Button' $settings)
+    Find 'Cleared * items' 'Text' $settings | Out-Null
+    Stop-Player
+    $then = $Asked.Elapsed.TotalSeconds; $left = & $documents
+    Write-Line "  on disk: '$left'"
+    Assert-StillSilent $then
+    if ($left) { $Kept | Set-Content $Document -NoNewline } # as it would come with the disk back
+    Start-Player
+    & $assertNothing 'the start after Clear'
+    Assert (-not $left) 'The document outlived Clear.'
   }
 }
 
