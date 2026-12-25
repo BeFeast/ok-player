@@ -118,6 +118,17 @@ fn note_public_place(state: &mut PlayerState, row: &PlaylistItem, position: f64)
     }
 }
 
+/// [`poll_queue_resume`] in the window. A disk that wakes up slowly answers late: the page that
+/// the viewer has gone to stays, and the bar shows what waits behind it.
+pub(crate) fn poll_queue_resume_beside(state: &Rc<RefCell<PlayerState>>, surface: &EmptySurface) {
+    let reading = state.borrow().queue_resume.is_reading();
+    poll_queue_resume(state);
+    let shown = reading && !state.borrow().queue_resume.is_reading();
+    if shown && crate::playback::has_loaded_media_state(&state.borrow()) && surface.is_in_use() {
+        surface.browsing_overlay.set(true);
+    }
+}
+
 /// Show the queue of the last start once it has been read, unless something else was opened
 /// meanwhile. Returns whether its current item is loading.
 pub(crate) fn poll_queue_resume(state: &Rc<RefCell<PlayerState>>) -> bool {

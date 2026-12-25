@@ -2073,7 +2073,7 @@ pub(crate) fn connect_state_poll(
         }
         drain_wayland_presentation_feedback(&state);
         apply_pending_nfo_titles(&state);
-        crate::queue_resume::poll_queue_resume(&state);
+        crate::queue_resume::poll_queue_resume_beside(&state, &empty_surface);
         if let Some(message) = poll_playlist(&state).toast {
             status_toast.show(message);
         }

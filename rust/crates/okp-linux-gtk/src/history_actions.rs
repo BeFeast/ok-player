@@ -1257,7 +1257,7 @@ mod tests {
         let opened = state
             .borrow_mut()
             .playlist
-            .open(&[film.clone()], Vec::new());
+            .open(std::slice::from_ref(&film), Vec::new());
         let okp_session::playlist::Opening::Play(open) = opened else {
             panic!("one film plays at once");
         };

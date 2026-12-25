@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 use crate::jellyfin;
 use crate::media_lanes::MediaLane;
 use crate::playlist::{Playlist, PlaylistItem};
-use crate::queue_resume::{self, JellyfinRef, ResumeQueue, Slot};
+use crate::queue_resume::{self, Claim, JellyfinRef, ResumeQueue, Slot};
 use crate::url_start::url_identity;
 
 /// The queue in front when the shell closes.
@@ -130,7 +130,7 @@ pub struct Answered {
 #[derive(Debug, Default)]
 pub struct ShellQueueResume {
     profile: Option<PathBuf>,
-    pending: Option<Receiver<ResumeQueue>>,
+    pending: Option<Reading>,
     ready: bool,
     private_session: bool,
     /// For a quit before the restored item has loaded: a Jellyfin title that waits for
@@ -162,6 +162,14 @@ pub struct ShellQueueResume {
     /// [`Self::quit`] has decided what the next start finds. From then on only
     /// [`Self::forget_saved`] changes it, whatever is still open or played meanwhile.
     has_quit: bool,
+}
+
+/// The saved queue while it is read. Dropped, it does not come back.
+#[derive(Debug)]
+struct Reading {
+    queue: Receiver<ResumeQueue>,
+    /// The document that goes with the answer of the disk. One that waits stays anyway.
+    claim: Option<Claim>,
 }
 
 /// The queue that is written, or was, for the next start.
@@ -214,11 +222,13 @@ impl ShellQueueResume {
             return;
         };
         drop_all(queue_resume::clear_others(&profile, slot));
+        let mut claim = None;
         let read: Read = if slot == Slot::Shared {
-            let Ok(Some(claim)) = queue_resume::claim(&profile) else {
+            let Ok(Some(document)) = queue_resume::claim(&profile) else {
                 return;
             };
-            Box::new(move || claim.read())
+            claim = Some(document.claim());
+            Box::new(move || document.read())
         } else {
             let Ok(Some(stored)) = queue_resume::waiting(&profile, slot) else {
                 return;
@@ -226,7 +236,7 @@ impl ShellQueueResume {
             Box::new(move || stored.read())
         };
         let waits = slot != Slot::Shared;
-        let (send, receive) = mpsc::channel();
+        let (send, queue) = mpsc::channel();
         let reader = thread::Builder::new()
             .name("queue-resume".into())
             .spawn(move || {
@@ -235,7 +245,7 @@ impl ShellQueueResume {
                 }
             });
         self.kept = waits;
-        self.pending = reader.is_ok().then_some(receive);
+        self.pending = reader.is_ok().then_some(Reading { queue, claim });
     }
 
     /// The player can take media now.
@@ -247,8 +257,9 @@ impl ShellQueueResume {
     /// changes. A title that waits for its account still waits after it.
     pub fn set_private(&mut self, private_session: bool) {
         self.private_session = private_session;
-        if private_session {
-            self.pending = None;
+        if private_session && let Some(reading) = self.pending.take() {
+            // Nobody has seen it, as after a start in a private session.
+            self.unseen |= reading.claim.is_some_and(Claim::leave);
         }
     }
 
@@ -345,7 +356,7 @@ impl ShellQueueResume {
         if !self.ready {
             return None;
         }
-        match self.pending.as_ref()?.try_recv() {
+        match self.pending.as_ref()?.queue.try_recv() {
             Err(TryRecvError::Empty) => None,
             result => {
                 self.pending = None;
@@ -601,6 +612,21 @@ impl ShellQueueResume {
         let queue = self.capture(front);
         // Closed before the queue of the last start was on screen: keep it.
         let unread = pending.filter(|_| front.source.is_none() && front.resume_enabled);
+        let mut unread = if queue.is_none() { unread } else { None };
+        if let Some(claim) = unread.as_mut().and_then(|unread| unread.claim.take())
+            && claim.leave()
+        {
+            // Its disk has not answered. The document is where the last quit left it.
+            self.saved = Some(Saved {
+                list: None,
+                queue: None,
+                stays: true,
+                gone: Vec::new(),
+                deadline,
+                taken_back: Arc::default(),
+            });
+            return None;
+        }
         if queue.is_none() && unread.is_none() {
             // What waits for its account is on disk already, unless something was opened
             // or forgotten since.
@@ -634,7 +660,7 @@ impl ShellQueueResume {
             .name("queue-quit".into())
             .spawn(move || {
                 let Some(queue) =
-                    queue.or_else(|| unread.and_then(|read| read.recv_timeout(grace).ok()))
+                    queue.or_else(|| unread.and_then(|read| read.queue.recv_timeout(grace).ok()))
                 else {
                     return;
                 };
@@ -987,6 +1013,80 @@ mod tests {
             side.kept_rows(&list);
             side.forget_saved(&url(gone));
             assert_eq!(start(dir.path()).1.is_some(), comes_back, "{gone}");
+        }
+    }
+
+    /// #1650: the disk of the last film is silent at the start.
+    #[test]
+    fn a_queue_whose_disk_has_not_answered_stays_for_the_next_start() {
+        type Meanwhile = fn(&mut ShellQueueResume) -> bool;
+        let cases: [(&str, Meanwhile, bool); 5] = [
+            ("nothing", |_| true, true),
+            (
+                "a private session",
+                |side| {
+                    side.set_private(true);
+                    side.set_private(false);
+                    true
+                },
+                true,
+            ),
+            (
+                "something opens",
+                |side| {
+                    side.cancel();
+                    true
+                },
+                false,
+            ),
+            (
+                "the history is cleared",
+                |side| {
+                    side.discard_unread();
+                    true
+                },
+                false,
+            ),
+            ("resume is switched off", |_| false, false),
+        ];
+        for (what, meanwhile, stays) in cases {
+            let films = tempfile::tempdir().unwrap();
+            let film = films.path().join("film.mkv");
+            std::fs::write(&film, b"fixture").unwrap();
+            let film = PlaylistItem::Local(film);
+            let list = Playlist::from_items(vec![film.clone()], Some(&film), false);
+            let dir = tempfile::tempdir().unwrap();
+            let queue = ResumeQueue::capture(&list, 30.0).unwrap();
+            queue_resume::save(dir.path(), &queue).unwrap();
+
+            let mut side = ShellQueueResume {
+                profile: Some(dir.path().to_owned()),
+                ..ShellQueueResume::default()
+            };
+            side.player_ready();
+            // The thread that asks the disk, which hangs there.
+            let asks = queue_resume::claim(dir.path()).unwrap().unwrap();
+            let (send, receive) = mpsc::channel();
+            side.pending = Some(Reading {
+                queue: receive,
+                claim: Some(asks.claim()),
+            });
+            let resume_enabled = meanwhile(&mut side);
+            let empty = Playlist::default();
+            let idle = FrontQueue {
+                playlist: Some(&empty),
+                lane: MediaLane::Video,
+                source: None,
+                position: None,
+                private_session: false,
+                resume_enabled,
+            };
+            assert!(side.quit(&idle, WAIT).is_none(), "{what}: it waits");
+            // The answer comes after all.
+            assert_eq!(asks.read().unwrap(), None);
+            drop(send);
+            let saved = queue_resume::take(dir.path()).unwrap();
+            assert_eq!(saved.is_some(), stays, "{what}");
         }
     }
 

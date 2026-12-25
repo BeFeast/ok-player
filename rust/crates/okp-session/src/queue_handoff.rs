@@ -159,11 +159,10 @@ mod tests {
             resume_enabled: true,
         };
         let mut shell = profile.started(false, false, true);
-        shell
-            .quit(&idle, crate::WAIT_LIMIT)
-            .expect("the queue is written again")
-            .join()
-            .unwrap();
+        // It was not read yet and stays, or was read and is written again.
+        if let Some(writer) = shell.quit(&idle, crate::WAIT_LIMIT) {
+            writer.join().unwrap();
+        }
         assert!(profile.saved());
 
         for forget in [ShellQueueResume::cancel, ShellQueueResume::discard_unread] {
