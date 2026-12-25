@@ -749,14 +749,7 @@ pub(crate) fn play_planned(state: &Rc<RefCell<PlayerState>>, open: PlannedOpen) 
     // A lane that comes back goes on where it was.
     if loaded && !state.borrow().lane_opening {
         item_begins(state);
-        let state = state.borrow();
-        // The library keeps places of its own, and to it this film has just begun.
-        if state.playlist.is_private()
-            && !state.private_session
-            && let Some(url) = &state.current_url
-        {
-            okp_core::jellyfin::film_in_private(url, 0.0, true);
-        }
+        keep_private_place(state);
     }
     loaded
 }
@@ -771,6 +764,18 @@ pub(crate) fn chosen_in_private(state: &mut PlayerState) {
         state.history.suppress_source(&source);
     }
     state.remote.keep_unnamed(state.source_generation);
+}
+
+/// The library keeps places of its own, and to it this film has just begun. One in a queue of a
+/// private session that is over has none.
+pub(crate) fn keep_private_place(state: &Rc<RefCell<PlayerState>>) {
+    let state = state.borrow();
+    if state.playlist.is_private()
+        && !state.private_session
+        && let Some(url) = &state.current_url
+    {
+        okp_core::jellyfin::film_in_private(url, 0.0, true);
+    }
 }
 
 /// This item of Up Next begins, chosen or in its turn, at its place in the history.

@@ -1811,7 +1811,7 @@ fn a_film_chosen_in_a_private_session_stays_private_when_it_opens_after_it() {
 
                 // Closed, it leaves the video waiting as it was, now and at the next start.
                 player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
-                crate::playback::clear_loaded_media_state(&player.state);
+                crate::playlist_ops::clear_loaded_media_state(&player.state);
                 player.the_video_waits(&rows);
                 player.close();
                 let player = Player::plain_start(folder.path());
@@ -1853,6 +1853,33 @@ fn a_late_private_film_is_not_what_the_next_start_brings_back() {
         player.close();
         assert!(!folder.path().join(DOCUMENT).exists());
         Player::plain_start(folder.path()).the_video_waits(&rows);
+    });
+}
+
+/// #1610: the late film is set aside for a song before it has come anywhere.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_late_private_film_that_was_set_aside_at_its_start_keeps_no_place() {
+    on_gtk_thread(|| {
+        let server = two_films_and_an_album();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        player.set_private(true);
+        player.library.play_home_movie(FILM.to_owned(), 0.0);
+        player.set_private(false);
+        player.stream();
+        player.play_song("song.wav");
+        let parked = |state: &mut PlayerState| state.lanes.parked_mut().unwrap().position = 0.0;
+        parked(&mut player.state.borrow_mut()); // however far the engine was
+        player.return_to_film();
+        player.settle();
+        let back = player.stream();
+        assert!(!okp_core::jellyfin::keeps_place(&back));
+        player.is_on_screen(&back);
+        player.poll_at(30.0);
+        player.poll_at(40.0);
+        assert_eq!(player.library.viewing.followed(), None);
     });
 }
 

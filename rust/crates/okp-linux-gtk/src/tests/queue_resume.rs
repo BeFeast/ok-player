@@ -2407,8 +2407,18 @@ fn what_a_private_session_chose_opens_after_it_without_costing_the_waiting_queue
             run.until_loaded();
             run.is_told_to_nobody();
             clear_loaded_media_state(&run.state);
+            run.until_the_video_waits();
+        } else {
+            // An address of the library that is gone is refused at once.
+            let gone = "okpjellyfin://later/film.mkv".to_owned();
+            assert!(!crate::music_lane::start_lane(
+                &run.state,
+                MediaLane::Video,
+                vec![PlaylistItem::Url(gone)],
+                0,
+                0.0
+            ));
         }
-        run.until_the_video_waits();
         run.poll();
         assert_eq!((run.items(), run.place()), (public.clone(), Some(77.0)));
         assert!(!run.state.borrow().playlist.is_kept_from_next_start());

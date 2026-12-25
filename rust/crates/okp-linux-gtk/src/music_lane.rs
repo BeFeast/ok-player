@@ -480,7 +480,8 @@ fn open_current(state: &Rc<RefCell<PlayerState>>, start: f64, private: bool) -> 
             || crate::queue_resume::video_failed(&state.borrow(), &row)
     });
     if loaded && start <= 0.0 {
-        crate::playlist_ops::item_begins(state); // nothing private or cleared is left in it
+        crate::playlist_ops::item_begins(state); // nothing cleared is left in it
+        crate::playlist_ops::keep_private_place(state);
     }
     let mut state = state.borrow_mut();
     state.lane_opening = false;
