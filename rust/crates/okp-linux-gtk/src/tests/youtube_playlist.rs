@@ -467,6 +467,8 @@ fn a_private_page_whose_copy_is_refused_after_the_session_is_looked_up_without_t
         let mut state = state.borrow_mut();
         state.current_url = Some(page.to_owned());
         state.playlist = test_playlist(vec![item.clone()], Some(&item), false);
+        let explicit = okp_core::history::HistoryOpenIntent::Explicit;
+        state.history.dispatched(item.clone(), true, explicit);
         state.replay_engine_path = Some(copy.clone());
         state.replay_cache = crate::replay_cache::ReplayCacheRuntime::without_tool_for_tests(
             root.path().join("cache"),

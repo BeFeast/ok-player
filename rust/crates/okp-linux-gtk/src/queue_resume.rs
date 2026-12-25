@@ -539,9 +539,6 @@ fn load_restored(state: &Rc<RefCell<PlayerState>>, current: &PlaylistItem, posit
     // The player opens it again, and it is as private as it was.
     let source = state.source_generation;
     state.remote.same_media(unnamed, source);
-    if unnamed {
-        chosen_in_private(&mut state);
-    }
     drop(state);
     if loaded && position <= 0.0 {
         crate::playlist_ops::item_begins(shared); // nothing cleared is left in it
@@ -1021,11 +1018,7 @@ fn open_again(state: &Rc<RefCell<PlayerState>>, url: &str, chosen: bool) -> bool
 /// one may hold more of a private session, or of what was forgotten.
 fn chosen_anew(state: &mut PlayerState) {
     // What is being read may be of a private session, and must keep its mark.
-    if !state.private_session
-        && !state.opening_from_private
-        && !state.playlist.is_opening()
-        && state.playlist.list().len() == 1
-    {
+    if !state.private_session && !state.playlist.is_opening() && state.playlist.list().len() == 1 {
         state.playlist.new_queue_opened(false);
     }
 }

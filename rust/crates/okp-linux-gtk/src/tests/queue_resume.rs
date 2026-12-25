@@ -2823,30 +2823,35 @@ fn a_private_video_that_is_tried_again_after_the_session_plays_no_saved_copy() {
 }
 
 #[test]
-fn a_public_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up_as_usual() {
-    let folder = Folder::new();
-    let run = folder.start();
-    run.answer_with(&folder, NEVER);
-    let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
-    assert!(play_list(&run.state, rows));
-    run.poll(); // only what is open is set aside
-    run.play_a_song(&folder);
-    run.private(true);
-    run.private(false);
-    let _ = crate::music_lane::swap_lanes(&run.state);
-    for _ in 0..2 {
-        let state = run.state.borrow();
-        assert_eq!(state.current_url.as_deref(), Some(PAGE));
-        assert!(!state.url_resolver.is_private() && !names_nothing(&state));
-        assert_ne!(mpris_snapshot_from_state(&state, None).title, "OK Player");
-        drop(state);
-        sync_queue_prefetch(&run.state);
+fn a_video_that_comes_back_from_under_a_song_after_a_session_is_looked_up_as_it_was() {
+    for private in [true, false] {
+        let folder = Folder::new();
+        let run = folder.start();
+        run.answer_with(&folder, NEVER);
+        run.session(private);
+        let rows = vec![PlaylistItem::Url(PAGE.to_owned()), folder.item(1)];
+        assert!(play_list(&run.state, rows));
+        run.poll(); // only what is open is set aside
+        run.play_a_song(&folder);
+        run.session(!private);
+        run.session(false);
+        let _ = crate::music_lane::swap_lanes(&run.state);
+        for _ in 0..2 {
+            let state = run.state.borrow();
+            assert_eq!(state.current_url.as_deref(), Some(PAGE));
+            assert_eq!(state.url_resolver.is_private(), private);
+            assert_eq!(names_nothing(&state), private);
+            let title = mpris_snapshot_from_state(&state, None).title;
+            assert_eq!(title == "OK Player", private, "{title}");
+            drop(state);
+            sync_queue_prefetch(&run.state);
+        }
+        // What follows in its queue is private either way, as on macOS.
+        assert!(navigate_playlist(&run.state, 1));
+        run.until_loaded();
+        run.is_told_to_nobody();
+        assert!(names_nothing(&run.state.borrow()));
     }
-    // What follows in its queue is private, as on macOS.
-    assert!(navigate_playlist(&run.state, 1));
-    run.until_loaded();
-    run.is_told_to_nobody();
-    assert!(names_nothing(&run.state.borrow()));
 }
 
 #[test]
