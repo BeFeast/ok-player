@@ -241,9 +241,19 @@ public sealed partial class JellyfinService
     public void Shutdown(TimeSpan limit)
     {
         StopWatching();
-        if (!Task.WhenAll(_saving, Retiring).Wait(limit))
-            log("jellyfin: closed without waiting for the server");
+        Saved(limit);
         Dispose();
+    }
+
+    /// <summary>Wait for the last place, which <see cref="StopWatching"/> sends on its way, and for a sign-out. Any thread may
+    /// do so.</summary>
+    /// <returns>False when they took longer.</returns>
+    public bool Saved(TimeSpan limit)
+    {
+        if (Task.WhenAll(_saving, Retiring).Wait(limit))
+            return true;
+        log("jellyfin: closed without waiting for the server");
+        return false;
     }
 
     /// <summary>The place is not followed any more. The film may stay open: a new policy or the end of the account does not

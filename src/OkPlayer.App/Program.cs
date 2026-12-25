@@ -75,6 +75,14 @@ public static class Program
         Environment.Exit(0);
     }
 
+    /// <summary>The UI thread is stuck and everything is saved. Not <see cref="Environment.Exit"/>: that lets every library
+    /// say goodbye, and one whose threads were stopped in the middle of something may wait there for ever.</summary>
+    internal static void EndStuckProcess()
+    {
+        Log.Step("the player could not close by itself; this process is ended");
+        System.Diagnostics.Process.GetCurrentProcess().Kill();
+    }
+
     /// <summary>Claim (or find) the single-instance key. If another instance already owns it, forward this
     /// launch's activation to it (so our file opens there) and report <c>true</c> so we exit. Otherwise we are
     /// the primary: wire the handler that later redirects land on, and report <c>false</c> so we start normally.</summary>

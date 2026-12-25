@@ -780,6 +780,21 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.Contains("jellyfin: closed without waiting for the server", _app.Log);
     }
 
+    /// <summary>The window is stuck in the engine, and the process is about to end.</summary>
+    [Fact]
+    public async Task Another_thread_can_wait_for_the_last_place_and_not_for_ever()
+    {
+        await WatchAsync(600);
+        using (var stuck = new Stuck(Core, "observe", """{"saved":true}"""))
+        {
+            Service.StopWatching();
+            Assert.False(await Task.Run(() => Service.Saved(TimeSpan.FromMilliseconds(200))).WaitAsync(Soon));
+            stuck.Release();
+            Assert.True(await Task.Run(() => Service.Saved(Soon)).WaitAsync(Soon));
+        }
+        Assert.True(Observed[^1].Stopped);
+    }
+
     // ---- 5. only the end is the end ----
 
     [Fact]

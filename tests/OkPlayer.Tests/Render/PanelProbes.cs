@@ -139,10 +139,13 @@ namespace OkPlayer.Mpv
     {
         public event Action<ulong, bool> CommandReply { add { } remove { } }
         public event Action<MpvLogLevel, string, string> LogMessageReceived { add { } remove { } }
-        public void SetOption(string key, string value) { }
+        /// <summary>The options of the one that was made last, as they stood when it was initialized.</summary>
+        public static Dictionary<string, string> Options { get; private set; } = [];
+        private readonly Dictionary<string, string> _options = [];
+        public void SetOption(string key, string value) => _options[key] = value;
         public void SetProperty(string key, bool value) { }
         public void CommandAsync(ulong token, params string[] args) { }
-        public void Initialize() { }
+        public void Initialize() => Options = new(_options);
         public void MarkRenderThread() { }
         public void RequestLogMessages(MpvLogLevel level) { }
         public void Loadfile(string path) { }
