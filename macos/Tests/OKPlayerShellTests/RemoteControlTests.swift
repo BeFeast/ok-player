@@ -291,6 +291,28 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertEqual(player.cookieRequests, 1)
     }
 
+    func testAReplacedAccountIsAskedForAtOnce() async throws {
+        remote.clock = { 0 }
+        XCTAssertNil(remote.setEnabled(true))
+        player.remoteAccountConnected = true
+        remote.tick()
+        XCTAssertEqual(player.cookieRequests, 1)
+        // Somebody signs in again in place of a sign-in that ran out: it was connected all the time.
+        remote.accountReplaced()
+        XCTAssertEqual(player.cookieRequests, 2)
+        // A sign-out and a new sign-in between two looks.
+        player.remoteAccountConnected = false
+        remote.accountReplaced()
+        XCTAssertEqual(player.cookieRequests, 2, "nothing is read without an account")
+        player.remoteAccountConnected = true
+        remote.tick()
+        XCTAssertEqual(player.cookieRequests, 3)
+
+        remote.setPrivateSession(true)
+        remote.accountReplaced()
+        XCTAssertEqual(player.cookieRequests, 3, "no cookies are read while the remote is off")
+    }
+
     func testTheSettingsCardTurnsItOnNamesItAndTakesAPhoneAway() async throws {
         let pane = RemoteSettingsPane(remote: remote)
         XCTAssertEqual(pane.enabledSwitch.state, .off)
