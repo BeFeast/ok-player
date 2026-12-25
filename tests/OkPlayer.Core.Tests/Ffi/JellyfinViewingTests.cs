@@ -19,7 +19,8 @@ public sealed class JellyfinViewingTests : IDisposable
     private static readonly TimeSpan CloseLimit = TimeSpan.FromSeconds(6);
 
     private readonly string _directory = Directory.CreateTempSubdirectory("okp-place").FullName;
-    private readonly ManualResetEventSlim _alive = new(initialState: true); // reset: the server does not answer
+    private readonly List<ManualResetEventSlim> _held = []; // what an earlier _alive still holds up
+    private volatile ManualResetEventSlim _alive = new(initialState: true); // reset: the server does not answer
     private readonly List<JellyfinService> _players = [];
     private readonly LoopbackServer _server;
     private bool _private;
@@ -33,6 +34,8 @@ public sealed class JellyfinViewingTests : IDisposable
     public void Dispose()
     {
         _alive.Set();
+        foreach (var held in _held)
+            held.Set();
         foreach (var player in _players)
             player.Shutdown(Limit);
         _server.Dispose();
@@ -225,6 +228,33 @@ public sealed class JellyfinViewingTests : IDisposable
         Assert.True(clock.Elapsed < CloseLimit * 2, $"Closing took {clock.Elapsed}.");
 
         _alive.Set();
+        Assert.Equal(1900, (await OpenAsync(await StartAsync())).Start);
+    }
+
+    /// <summary>The server goes away while a shelf is loading, and the viewer closes the player. The next start is there
+    /// before that request has given up.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the film has only begun, and nothing was kept of it yet
+    public async Task A_request_that_hangs_does_not_cost_the_place(bool keptBefore)
+    {
+        var player = await StartAsync();
+        await OpenAsync(player);
+        if (keptBefore)
+        {
+            player.Observe(1800, Length, playing: true);
+            await player.RecentAsync(); // that place is on disk
+        }
+        int answered = _server.Calls.Count;
+        _held.Add(_alive = new ManualResetEventSlim(initialState: false));
+        var shelf = player.RecentAsync();
+        for (var clock = Stopwatch.StartNew(); _server.Calls.Count == answered; await Task.Delay(5))
+            Assert.True(clock.Elapsed < Limit, "The server was not asked for the shelf.");
+        player.Observe(1900, Length, playing: true);
+        player.Shutdown(CloseLimit);
+        Assert.False(shelf.IsCompleted, "The request did not hang.");
+
+        _alive = new ManualResetEventSlim(initialState: true); // for new requests only
         Assert.Equal(1900, (await OpenAsync(await StartAsync())).Start);
     }
 
