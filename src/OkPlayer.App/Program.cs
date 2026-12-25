@@ -69,6 +69,7 @@ public static class Program
     /// everything in it anyway, as it does when an update restarts the player.</summary>
     private static void EndProcess()
     {
+        YouTubeSignInWindow.ProfileRemoval.Wait(TimeSpan.FromSeconds(2)); // else the next start removes it
         Log.Step("the last window has closed; this process exits");
         Environment.Exit(0);
     }

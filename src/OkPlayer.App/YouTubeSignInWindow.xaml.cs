@@ -282,6 +282,10 @@ public sealed partial class YouTubeSignInWindow : Window
     private void OnAboutSizeChanged(object sender, SizeChangedEventArgs e) =>
         About.IsTabStop = e.NewSize.Height > About.MaxHeight;
 
+    /// <summary>The removal of the profile of the window that closed last. The browser needs a moment to let go of it, so
+    /// a player that closes with this window open waits for it a little.</summary>
+    internal static Task ProfileRemoval { get; private set; } = Task.CompletedTask;
+
     private void OnClosed(object sender, WindowEventArgs e)
     {
         _closed = true;
@@ -308,7 +312,7 @@ public sealed partial class YouTubeSignInWindow : Window
             return; // WebView2 never ran in this attempt's folder, or runs in one that is not the player's
         YouTubeSignInAttempt attempt = _attempt;
         // The sign-in is in the player's own encrypted file by now, or was not made. Either way the profile goes.
-        _ = Task.Run(() =>
+        ProfileRemoval = Task.Run(() =>
         {
             if (!attempt.RemoveProfile())
                 Log.Warn("youtube sign-in profile: still in use, removed at the next start or sign-out");
