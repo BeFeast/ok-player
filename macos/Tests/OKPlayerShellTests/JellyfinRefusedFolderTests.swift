@@ -252,6 +252,8 @@ final class JellyfinRefusedFolderTests: XCTestCase {
         try list(node("fresh", "Audio"))
         try XCTUnwrap(grants.last)(JellyfinReply(stream: "okpjellyfin://fresh"))
         XCTAssertEqual(library.musicTrack?.id, "fresh")
+        library.dismiss()
+        XCTAssertEqual(library.musicTrack?.id, "fresh", "only the old one was closed")
     }
 
     func testAFilmThatPlaysIsStillTheFilmOfItsLibrary() throws {
