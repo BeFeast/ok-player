@@ -545,7 +545,10 @@ fn publish(state: &PlayerState, name: &str, mpris: &Mutex<MprisSnapshot>) {
             == okp_core::settings::YoutubeCookiesSource::File)
         .then(|| state.settings.youtube_cookies_file())
         .flatten();
-    let jellyfin = state.library.upgrade().map(|library| library.client());
+    let jellyfin = state
+        .library
+        .upgrade()
+        .map(|library| Arc::clone(&library.client().core));
     let mut snapshot = state.remote.host.snapshot();
     let failed_play = snapshot.state.failed_play.take();
     snapshot.state = HostState {

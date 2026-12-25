@@ -7,8 +7,7 @@
 //! Where the viewer is in a film is kept by [`crate::jellyfin_viewing`].
 
 use super::*;
-use crate::jellyfin_viewing::{Playhead, RequestQueue, Viewing, ViewingPlace};
-use okp_core::jellyfin::Jellyfin;
+use crate::jellyfin_viewing::{Client, Playhead, RequestQueue, Viewing, ViewingPlace};
 use okp_core::media_lanes::MediaLane;
 use serde_json::{Value, json};
 use std::rc::Weak;
@@ -623,7 +622,7 @@ fn video_credit(video: &Value) -> Option<String> {
 pub(crate) struct LibrarySurface {
     pub(crate) page: gtk::Box,
     state: Rc<RefCell<PlayerState>>,
-    client: RefCell<Arc<Mutex<Jellyfin>>>,
+    client: RefCell<Client>,
     content: gtk::Stack,
     notice: gtk::Label,
     server_entry: gtk::Entry,
@@ -1569,7 +1568,7 @@ impl LibrarySurface {
     }
 
     /// The session client, which the server for phones browses as well.
-    pub(crate) fn client(&self) -> Arc<Mutex<Jellyfin>> {
+    pub(crate) fn client(&self) -> Client {
         Arc::clone(&self.client.borrow())
     }
 

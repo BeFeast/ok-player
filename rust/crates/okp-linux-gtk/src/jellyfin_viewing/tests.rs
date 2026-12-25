@@ -464,7 +464,7 @@ fn a_new_sign_in_does_not_wait_for_the_server_of_the_account_that_was_left() {
     let queue = Rc::new(RequestQueue::default());
     let answered = Rc::new(Cell::new(false));
     let old = Client::default();
-    let hangs = old.lock().unwrap();
+    let hangs = old.core.lock().unwrap();
     context
         .with_thread_default(|| {
             queue.sign_out(Arc::clone(&old));
@@ -642,4 +642,209 @@ fn the_viewer_is_told_that_a_film_is_let_go_also_after_an_outage() {
         notices[1],
         "Your place in this film is not kept from here on."
     );
+}
+
+/// #1661: a request that gets no answer holds the client, and the places come to the disk
+/// beside it.
+impl Player {
+    /// Another request asks a server that says nothing, until the returned lock is gone.
+    fn hangs<'a>(&self, core: &'a Mutex<Jellyfin>) -> MutexGuard<'a, Jellyfin> {
+        let hangs = core.lock().unwrap();
+        self.on_loop(|| self.asks("resume", |_| ()));
+        self.until("the request is sent", || self.queue.running.get());
+        hangs
+    }
+
+    fn asks(&self, shelf: &str, done: impl FnOnce(Value) + 'static) {
+        let client = Arc::clone(&self.client);
+        self.queue
+            .push(client, &overview_request(shelf), || true, done);
+    }
+
+    /// The film plays at `at`, and the main loop does nothing more.
+    fn plays(&self, stream: &str, at: f64) {
+        self.viewing.follow(
+            Some(stream),
+            Playhead::new(Some(at), Some(7200.0), true),
+            false,
+        );
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        self.on_loop(|| {
+            while !done() {
+                assert!(Instant::now() < deadline, "never happened: {what}");
+                self.context.iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
+}
+
+fn ends(what: &str, thread: &JoinHandle<()>) {
+    let deadline = Instant::now() + WAIT;
+    while !thread.is_finished() {
+        assert!(Instant::now() < deadline, "waits for the server: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Where the film starts in a player that is started anew.
+fn starts_at(server: &Server, folder: &Path) -> f64 {
+    Player::start(server, folder, false).play(false).1
+}
+
+#[test]
+fn closing_beside_a_request_that_hangs_saves_the_last_place() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 400.0, true, false);
+    let core = Arc::clone(&player.client.core);
+    let hangs = player.hangs(&core);
+    player.on_loop(|| player.plays(&stream, 1834.5));
+    let last = player.on_loop(|| player.viewing.finish()).unwrap();
+    ends("the last place", &last);
+    assert_eq!(starts_at(&server, folder.path()), 1834.5);
+    drop(hangs);
+}
+
+/// The main loop had no time for the first sample, and only that one says that the film played.
+#[test]
+fn closing_takes_the_samples_along_that_have_not_been_looked_at() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    let core = Arc::clone(&player.client.core);
+    let hangs = player.hangs(&core);
+    let last = player.on_loop(|| {
+        player.plays(&stream, 1834.5);
+        player.viewing.finish()
+    });
+    ends("the last place", &last.unwrap());
+    assert_eq!(starts_at(&server, folder.path()), 1834.5);
+    drop(hangs);
+}
+
+#[test]
+fn a_film_that_stopped_just_before_the_player_closes_keeps_its_place() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 400.0, true, false);
+    player.poll(Some(&stream), 401.25, true, false);
+    let last = player.on_loop(|| {
+        player.viewing.stop(false);
+        player.viewing.finish()
+    });
+    ends(
+        "the stop",
+        &last.expect("the stop is taken along by the close"),
+    );
+    assert_eq!(starts_at(&server, folder.path()), 401.25);
+}
+
+#[test]
+fn leaving_an_account_behind_a_request_that_hangs_saves_the_place() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 400.0, true, false);
+    player.poll(Some(&stream), 401.25, true, false);
+    let core = Arc::clone(&player.client.core);
+    let hangs = player.hangs(&core);
+    let saved = Rc::new(Cell::new(false));
+    let read = Rc::new(Cell::new(false));
+    player.viewing.set_on_stopped({
+        let saved = Rc::clone(&saved);
+        Rc::new(move || saved.set(true))
+    });
+    player.on_loop(|| {
+        let read = Rc::clone(&read);
+        player.asks("history", move |_| read.set(true));
+        player.viewing.stop(false);
+        player.queue.sign_out(Arc::clone(&player.client));
+    });
+    player.until("the place is saved", || saved.get());
+    assert_eq!(starts_at(&server, folder.path()), 401.25);
+    assert!(!player.queue.is_idle(), "the other request did not hang");
+    drop(hangs);
+    player.settle();
+    assert!(!read.get(), "nobody is left to see that reply");
+    no_report_reached_the_server(&server);
+}
+
+/// What the viewer does with a place that is on its way: before the lane has looked at it, or
+/// when it is past the lane and waits for the server.
+#[test]
+fn a_place_on_its_way_is_dropped_by_a_private_session_and_by_a_clearing() {
+    let drops: [fn(&Player); 2] = [
+        |player| player.viewing.follow(None, None, true),
+        |player| player.viewing.places_cleared(),
+    ];
+    for past_the_lane in [false, true] {
+        for (which, drops) in drops.iter().enumerate() {
+            let server = Server::start();
+            let folder = tempfile::tempdir().unwrap();
+            let player = Player::start(&server, folder.path(), false);
+            let stream = if past_the_lane {
+                player.saved_film() // the server is asked about it before its first place
+            } else {
+                player.play(false).0
+            };
+            let client = Arc::clone(&player.client);
+            player.viewing.watch(client, &stream, false, player.keeps);
+            let core = Arc::clone(&player.client.core);
+            let hangs = player.hangs(&core);
+            player.on_loop(|| player.plays(&stream, 1834.5));
+            if past_the_lane {
+                player.until("the sample has passed", || {
+                    player.queue.jobs.borrow().len() == 2
+                });
+            }
+            let last = player.on_loop(|| {
+                drops(&player);
+                player.viewing.finish()
+            });
+            assert!(last.is_none(), "{which}, past the lane: {past_the_lane}");
+            drop(hangs);
+            player.settle();
+            let mut kept = folder.path().read_dir().unwrap();
+            assert!(kept.next().is_none(), "{which}: {past_the_lane}");
+        }
+    }
+}
+
+/// The new policy hides the film, and nobody has answered yet. The last place goes behind it.
+#[test]
+fn closing_behind_a_policy_that_hides_the_film_keeps_no_later_place() {
+    let server = Server::start();
+    let folder = tempfile::tempdir().unwrap();
+    let player = Player::start(&server, folder.path(), false);
+    let (stream, _) = player.play(false);
+    player.poll(Some(&stream), 1200.0, true, false);
+    server.gone.store(true, Ordering::SeqCst);
+    let last = player.on_loop(|| {
+        player.viewing.hold(Some(&stream));
+        player.queue.push(
+            Arc::clone(&player.client),
+            &visibility_request(false, false, Some(&player.place)),
+            || true,
+            |_| (),
+        );
+        player.viewing.follow(
+            Some(&stream),
+            Playhead::new(Some(4800.0), Some(7200.0), true),
+            false,
+        );
+        player.viewing.finish()
+    });
+    ends("the last place", &last.unwrap());
+    server.gone.store(false, Ordering::SeqCst);
+    assert_eq!(starts_at(&server, folder.path()), 1200.0);
 }
