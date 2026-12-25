@@ -14,7 +14,7 @@ public sealed class YouTubePlaylistPageTests : IDisposable
 
     private readonly string _folder = Directory.CreateTempSubdirectory("okp-playlist-").FullName;
 
-    public void Dispose() => Directory.Delete(_folder, recursive: true);
+    public void Dispose() => TestFolder.Delete(_folder);
 
     private string File_(string name) => Path.Combine(_folder, name);
 

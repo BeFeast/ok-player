@@ -124,5 +124,5 @@ internal sealed class MediaScratch : IDisposable
     public static void AssertBlue((int Blue, int Green, int Red) pixel) =>
         Assert.True(pixel is { Blue: > 200, Green: < 60, Red: < 60 }, $"Not blue: {pixel}.");
 
-    public void Dispose() => Directory.Delete(Path, recursive: true);
+    public void Dispose() => TestFolder.Delete(Path);
 }
