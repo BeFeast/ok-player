@@ -83,7 +83,7 @@ public sealed partial class PlayerView
         string source = parked.Source;
         if (_jellyfinQueue.Opening == source)
             return; // on its way
-        int choice = Choose();
+        int choice = Choose(), switches = _queueResume.PrivateSwitches;
         if (_queueReturn.Waits(source) || _queueReturn.IsPage(source))
         {
             BringBackWaiting(parked, source, chosen);
@@ -119,11 +119,15 @@ public sealed partial class PlayerView
                 return;
             }
         }
-        BringBack(parked, source, playback, chosen);
+        BringBack(parked, source, playback, chosen, switches);
     }
 
-    private void BringBack(ParkedLane parked, string source, JellyfinPlayback? playback, bool chosen)
+    /// <param name="switches"><see cref="OkPlayer.Core.Ffi.QueueResume.PrivateSwitches"/> when it was chosen.</param>
+    private void BringBack(ParkedLane parked, string source, JellyfinPlayback? playback, bool chosen, int switches)
     {
+        bool across = switches != _queueResume.PrivateSwitches; // then it is of the session it was chosen in
+        if (across)
+            _queueReturn.OpensAcross(switches);
         bool paused = Vm.IsPaused;
         if (parked.Paused)
             Vm.Pause(); // the engine takes commands in order: before the file is there, so that it never starts
@@ -140,7 +144,9 @@ public sealed partial class PlayerView
         _queueResume.QueueReturned(parked.Withheld, parked.Guest);
         if (parked.Queue is null && parked.Withheld)
             _privateQueues.Keep(_playlist); // its folder is listed again
-        bool released = chosen && ChosenAgain(source);
+        if (across)
+            OpenedSince(switches);
+        bool released = chosen && !across && ChosenAgain(source);
         double? place = _queueReturn.PlaceOf(parked) ?? playback?.Start;
         if (place > 0)
             _resume.Exact = place;

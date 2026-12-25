@@ -90,7 +90,8 @@ public sealed partial class PlayerView
         {
             case JellyfinCardClick.Show:
                 Choose(); // a playlist that is still being read does not replace it
-                if (_currentPath is { } open && ChosenAgain(open))
+                // Also when an earlier click has not got its new location.
+                if (_currentPath is { } open && (ChosenAgain(open) || _jellyfin?.NeedsNewLocation(open) == true))
                     _ = KeepPlaceFromNowAsync(open, card.Film);
                 ReturnToVideo();
                 break;
@@ -114,12 +115,8 @@ public sealed partial class PlayerView
     {
         if (_jellyfin is not { } jellyfin)
             return;
-        if (!jellyfin.NeedsNewLocation(stream))
-        {
-            if (_jellyfinQueue.Find(stream) is { } title)
-                jellyfin.Watch(title);
+        if (_jellyfinQueue.Find(stream) is not { } title || !jellyfin.KeepFromNow(title))
             return;
-        }
         int choice = _opens.Choice, open = _openGeneration;
         var (playback, problem) = await _jellyfinQueue.ReopenAsync(stream, () => _playlist, film);
         if (_viewUnloaded || choice != _opens.Choice || open != _openGeneration)

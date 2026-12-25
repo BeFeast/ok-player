@@ -129,6 +129,7 @@ public sealed class JellyfinQueueReturn(
     private JellyfinService? _account;
     private string? _page;            // the YouTube video that came back and has not played
     private bool _pageOpens;
+    private bool _pageOfSession;      // it was started in a private session, which may be over
     private string _pageReason = "";  // why it did not, once it was tried
     private (string Row, double Position)? _lastPlayed; // where what is open was last
     private Wish? _wish;
@@ -151,11 +152,13 @@ public sealed class JellyfinQueueReturn(
 
     /// <summary>The viewer opens this address. When it is the video that waits in front, its queue comes back with it.</summary>
     /// <param name="fromStart">They asked for its beginning.</param>
+    /// <param name="inQueue">It is opened from Up Next, or because the entry before has ended. In a queue of a private session
+    /// that is over, it is the next entry of that one.</param>
     /// <returns>Whether it is that one, and is opening.</returns>
-    public bool PlaysPage(string address, bool fromStart = false)
+    public bool PlaysPage(string address, bool fromStart = false, bool inQueue = false)
     {
         // While something of a private session that is over is still open, its queue is put away.
-        if (!resume.InPrivate && resume.PutAway is { } away && away.Source == address && Front is null && !LooksUpPage)
+        if (!(inQueue && resume.Guest) && !resume.InPrivate && resume.PutAway is { } away && away.Source == address && Front is null && !LooksUpPage)
             PutInFront(away);
         if (Front is not { IsPage: true } page || page.Row != address)
             return false;
@@ -175,6 +178,7 @@ public sealed class JellyfinQueueReturn(
     private void PlayPage(string row, double position)
     {
         _choice = player.Choice;
+        _pageOfSession = resume.InPrivate;
         resume.PageOpening(true);
         _pageOpens = true;
         try
@@ -528,12 +532,14 @@ public sealed class JellyfinQueueReturn(
     {
         if (resume.InPrivate || resume.PutAway is not { } away)
             return false;
+        if (LooksUpPage && _pageOfSession)
+            return false; // it goes on as what it is, something of the session
         bool waits = Front is not null || LooksUpPage;
         double place = away.Position ?? 0;
         if (waits && player.Queue is { } now && away.Queue is { } before && now.Items.SequenceEqual(before.Items)
             && now.CurrentIndex == before.CurrentIndex && (PlaceOf(player.Shown!) ?? 0) == place)
         {
-            GiveBack(away); // nothing of it was played or changed
+            GiveBack(away, parked: false); // nothing of it was played or changed
             if (_pageReason.Length > 0 && !LooksUpPage)
             {
                 _pageReason = ""; // it may be about the private session
@@ -555,7 +561,7 @@ public sealed class JellyfinQueueReturn(
     private void PutUnderASong(ParkedLane away)
     {
         WaitsAgain(away);
-        resume.GiveBack(away, parked: true);
+        GiveBack(away, parked: true);
         player.PutBack(away, parked: true);
         player.Refresh();
     }
@@ -565,13 +571,13 @@ public sealed class JellyfinQueueReturn(
         WaitsAgain(away);
         _places[away.Source] = away.Position ?? 0;
         (_choice, _wish) = (player.Choice, null);
-        GiveBack(away);
+        GiveBack(away, parked: false);
         player.PutBack(away, parked: false);
     }
 
-    private void GiveBack(ParkedLane away)
+    private void GiveBack(ParkedLane away, bool parked)
     {
-        resume.GiveBack(away, parked: false);
+        resume.GiveBack(away, parked);
         if (!away.Guest) // else it is of an earlier session
             titles.History?.OnlyWaited(away.Source);
     }
