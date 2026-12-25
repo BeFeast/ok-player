@@ -188,7 +188,7 @@ impl RequestQueue {
             passage: Passage::new(client, request.clone()),
             saves: matches!(
                 request["action"].as_str(),
-                Some("observe" | "clearviewing" | "retainviewing")
+                Some("observe" | "consent" | "clearviewing" | "retainviewing")
             ),
             numbered: false,
             wanted: Box::new(wanted),
@@ -291,14 +291,15 @@ impl RequestQueue {
     }
 }
 
-/// The player closes: write the places that are still on their way. The client is waited for only
+/// The player closes: write the places that are still on their way, and a consent that the viewer
+/// has just taken back. The client is waited for only
 /// when a place needs it, and then what comes before that place goes before it here as well.
 fn keep_last_places(passed: Vec<Arc<Passage>>, waiting: Vec<Arc<Passage>>) {
     let say = |reply: &Value| {
         if let Some(error) = reply["error"].as_str()
             && reply["unknown"] != true
         {
-            eprintln!("jellyfin: the last place was not saved: {error}");
+            eprintln!("jellyfin: not saved before the player closed: {error}");
         }
     };
     let mut asks = passed;
@@ -655,10 +656,8 @@ impl Viewing {
         let [passed, mut waiting] = self.queue.unsaved();
         self.epoch.set(self.epoch.get() + 1);
         waiting.extend(last);
-        passed
-            .iter()
-            .chain(&waiting)
-            .any(|passage| passage.sample)
+        // What still waits for the lane may be written there, whatever it is.
+        (!waiting.is_empty() || passed.iter().any(|passage| passage.sample))
             .then(|| std::thread::spawn(move || keep_last_places(passed, waiting)))
     }
 

@@ -848,3 +848,37 @@ fn closing_behind_a_policy_that_hides_the_film_keeps_no_later_place() {
     server.gone.store(false, Ordering::SeqCst);
     assert_eq!(starts_at(&server, folder.path()), 1200.0);
 }
+
+/// Nothing in this shell asks for a consent so far. The queue has to be ready for one.
+#[test]
+fn a_consent_that_is_taken_back_just_before_the_end_is_not_lost() {
+    for signs_out in [false, true] {
+        let server = Server::start();
+        let folder = tempfile::tempdir().unwrap();
+        let shares = |player: &Player| {
+            player.ask(visibility_request(true, false, Some(&player.place)))["sync"].clone()
+        };
+        let player = Player::start(&server, folder.path(), false);
+        let agreed = player.ask(json!({"action":"consent","enabled":true}));
+        assert_eq!(agreed["sync"], true, "{agreed}");
+        assert_eq!(shares(&player), true);
+        let core = Arc::clone(&player.client.core);
+        let hangs = player.hangs(&core);
+        let last = player.on_loop(|| {
+            player.queue.push(
+                Arc::clone(&player.client),
+                &json!({"action":"consent","enabled":false}),
+                || true,
+                |_| (),
+            );
+            if signs_out {
+                player.queue.sign_out(Arc::clone(&player.client));
+            }
+            player.viewing.finish()
+        });
+        ends("the consent", &last.expect("it is taken along"));
+        let again = Player::start(&server, folder.path(), false);
+        assert_eq!(shares(&again), false, "signs out: {signs_out}");
+        drop(hangs);
+    }
+}
