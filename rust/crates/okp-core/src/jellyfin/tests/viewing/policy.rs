@@ -132,6 +132,26 @@ fn a_private_policy_ends_the_following_for_good() {
 }
 
 #[test]
+fn a_private_policy_that_did_not_get_through_ends_the_following_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = opened();
+    answers.extend([
+        (503, vec![], ""),
+        rows(&json!([])),
+        rows(&json!([unseen()])),
+    ]);
+    let (url, _) = serve_with_headers(answers);
+    let (mut client, stream) = plays(dir.path(), &url);
+    let failed = request(&mut client, policy(dir.path(), false, true));
+    assert!(failed["error"].is_string(), "{failed}");
+    let reply = request(&mut client, policy(dir.path(), false, false));
+    assert!(reply["error"].is_null(), "{reply}");
+    let after = request(&mut client, observe(&stream, 4800.0, true));
+    assert_eq!(after["unknown"], true, "{after}");
+    assert_eq!(kept(dir.path()), [1200.0]);
+}
+
+#[test]
 fn a_place_cleared_while_the_policy_is_on_its_way_is_not_written_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut answers = opened();
