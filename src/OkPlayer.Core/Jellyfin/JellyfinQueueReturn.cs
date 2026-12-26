@@ -562,10 +562,11 @@ public sealed class JellyfinQueueReturn(
         _since = new QueueChanges(waited, RowOf);
     }
 
-    /// <summary>A file is gone, also from the queue that is put away.</summary>
+    /// <summary>A file is gone, also from the queue that is put away or was not shown yet.</summary>
     public void RemoveMedia(string path)
     {
         BringOver(); // else it would come there afterwards, as something new
+        resume.FileLeft(path);
         resume.PutAway?.Queue?.RemoveMedia(path);
         Settle();
     }

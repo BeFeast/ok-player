@@ -859,7 +859,12 @@ one JSON request at a time to `okp_queue_resume_request(handle, request)`:
   `{"op":"discardUnread"}` when History is cleared or loses an entry, or
   `{"op":"discardKept"}` when the queue that waits holds that entry.
 - `{"op":"leaveUnread"}` when something was chosen that may open nothing: a queue
-  still being read does not come back, and one that waits stays on disk.
+  still being read does not come back in this process, and stays on disk until
+  something opens, as one that waits does.
+- `{"op":"fileLeft","path":"..."}` when a file went to the Recycle Bin: a queue on
+  disk that was not shown, or that waits, loses only its rows. No `discardUnread`
+  or `discardKept` follows for the entry that leaves History with it. A shell
+  that does not know this request sends those, and the whole queue goes, as before.
 - `{"op":"openedFilm","stream":"..."}` when a film opened from the library, so that a
   quit can name it also when its address was withdrawn while it played on.
 - `{"op":"setPrivate","private":true}` when the private session is switched.
@@ -872,6 +877,13 @@ one JSON request at a time to `okp_queue_resume_request(handle, request)`:
 Both shells keep Jellyfin rows as unavailable rows until the account is there. A
 queue whose current item is from Jellyfin has a document of its own,
 `queue-resume-jellyfin.json`, and stays there until it starts or something else opens.
+
+A document whose queue was not shown yet follows one rule on every platform. It is
+taken away when its queue is shown, before anything of it opens. Until then it stays
+through a quit, a crash, a private session, a choice that opened nothing, a disk that
+is silent or fails, and another program that holds the document. It goes when something
+else opens outside of a private session, when History is cleared or loses an entry of
+it, and when Resume is switched off.
 
 The bounded `queue-resume.json` document lives in the configuration directory.
 Local files are stored without `..`: the save names each one by the folder it

@@ -3586,9 +3586,57 @@ fn a_queue_that_comes_late_leaves_the_viewer_on_the_page_they_went_to() {
                 crate::queue_resume::poll_queue_resume_beside(&run.state, &surface);
                 thread::sleep(Duration::from_millis(5));
             }
+            assert_eq!(surface.is_browsing_overlay(), stays, "already in this poll");
             surface.set_has_media(true);
             assert_eq!(surface.is_browsing_overlay(), stays);
             assert_eq!(surface.widget().reveals_child(), stays);
+            window.destroy();
+            run.stop();
+        }
+    });
+}
+
+/// The same for an album. Its own page comes when the viewer chooses it.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn an_album_that_comes_late_leaves_the_viewer_on_the_page_they_went_to() {
+    on_gtk_thread(|| {
+        for stays in [false, true] {
+            let folder = Folder::new();
+            let run = folder.start();
+            let songs = vec![folder.item(0), folder.item(1)];
+            let music = MediaLane::Music;
+            assert!(crate::music_lane::start_lane(
+                &run.state, music, songs, 1, 0.0
+            ));
+            run.until_loaded();
+            run.stop();
+
+            let run = folder.start();
+            let toast = Rc::new(StatusToast::new());
+            let window = gtk::ApplicationWindow::builder().build();
+            let surface = build_empty_surface(&window, Rc::clone(&run.state), Rc::clone(&toast));
+            window.set_child(Some(surface.widget()));
+            window.present();
+            settle_main_loop(20);
+            if stays {
+                surface.show_history(&window, Rc::clone(&run.state), toast);
+            }
+            let deadline = Instant::now() + LIMIT;
+            while !has_loaded_media(&run.state) {
+                assert!(Instant::now() < deadline, "the queue never came");
+                crate::queue_resume::poll_queue_resume_beside(&run.state, &surface);
+                thread::sleep(Duration::from_millis(5));
+            }
+            // The rest of the poll.
+            surface.sync_music_lanes(true, false, None);
+            let page = if stays {
+                IdlePage::History
+            } else {
+                IdlePage::Music
+            };
+            assert!(surface.page.get() == page, "{stays}");
+            assert!(surface.music_owns.get());
             window.destroy();
             run.stop();
         }

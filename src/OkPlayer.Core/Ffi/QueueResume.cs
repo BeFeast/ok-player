@@ -56,6 +56,7 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     private bool _private;
     private bool _withheld; // the queue in front stays away from the next start
     private bool _guest;    // see Guest
+    private readonly HashSet<string> _left = new(StringComparer.OrdinalIgnoreCase); // see FileLeft
     private bool _holds;    // the core holds the document of what was put away, if there is one
     private bool _across;   // see OpensAcross
 
@@ -323,6 +324,14 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
         ForgetPutAway(fromStart: true);
     }
 
+    /// <summary>The file is in the Recycle Bin. A queue that is still being read, or that waits on disk, loses only its rows.
+    /// The entry leaves History after this, and <see cref="HistoryRemoved"/> forgets no queue for it.</summary>
+    public void FileLeft(string path)
+    {
+        _left.Add(path);
+        Ask(new FileLeftQueue(path));
+    }
+
     private void ForgetPutAway(bool fromStart)
     {
         if (!_holds)
@@ -339,6 +348,10 @@ public sealed class QueueResume(string configDirectory, Action<string> log) : ID
     /// <param name="queue">The queue in front, or null when it is not known yet.</param>
     public void HistoryRemoved(IReadOnlyCollection<string> paths, Playlist? queue)
     {
+        bool trashed = paths.Count > 0 && paths.All(_left.Contains);
+        _left.Clear();
+        if (trashed)
+            return; // FileLeft has done what a file in the Recycle Bin costs
         bool held = MayHold(queue, paths);
         _withheld |= held;
         Ask(held ? new DiscardKeptQueue() : new DiscardUnreadQueue());
@@ -441,6 +454,7 @@ internal sealed record QueueDocument(
 [JsonDerivedType(typeof(CancelQueueResume), "cancel")]
 [JsonDerivedType(typeof(DiscardUnreadQueue), "discardUnread")]
 [JsonDerivedType(typeof(LeaveUnreadQueue), "leaveUnread")]
+[JsonDerivedType(typeof(FileLeftQueue), "fileLeft")]
 [JsonDerivedType(typeof(FilmOpened), "openedFilm")]
 [JsonDerivedType(typeof(DiscardKeptQueue), "discardKept")]
 [JsonDerivedType(typeof(SetQueueAside), "setAside")]
@@ -469,6 +483,8 @@ internal sealed record CancelQueueResume : QueueResumeRequest;
 internal sealed record DiscardUnreadQueue : QueueResumeRequest;
 
 internal sealed record LeaveUnreadQueue : QueueResumeRequest;
+
+internal sealed record FileLeftQueue(string Path) : QueueResumeRequest;
 
 internal sealed record FilmOpened(string Stream) : QueueResumeRequest;
 

@@ -237,7 +237,7 @@ fn a_queue_nobody_signed_in_for_is_there_the_next_time_with_its_place() {
     // Closed before it was on screen.
     let empty = Playlist::default();
     let writer = begin(shell.dir.path()).quit(&front(&empty), SERVER_WAIT);
-    writer.expect("a writer").join().unwrap();
+    assert!(writer.is_none(), "its document stays as it is");
     assert!(show(shell.dir.path()).is_some());
 }
 
