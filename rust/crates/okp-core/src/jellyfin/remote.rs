@@ -377,8 +377,11 @@ impl Jellyfin {
             return Err(RemoteFailure::SignedOut);
         };
         // Before the player's own policy check nothing may be listed.
-        if !matches!(self.scope, Scope::Configured) {
-            return Err(RemoteFailure::SignedOut);
+        match self.scope {
+            Scope::Configured => {}
+            // The policy did not get through. The account is still signed in.
+            Scope::Closed => return Err(Failure::Unavailable.into()),
+            _ => return Err(RemoteFailure::SignedOut),
         }
         let server = Arc::clone(server);
         let policy = server.visibility().map_err(RemoteFailure::from)?;

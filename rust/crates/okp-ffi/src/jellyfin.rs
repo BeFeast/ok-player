@@ -66,6 +66,22 @@ pub unsafe extern "C" fn okp_jellyfin_song_withdrawn(location: *const c_char) ->
         .is_ok_and(okp_core::jellyfin::is_withdrawn_song)
 }
 
+/// Whether what plays from `location` goes on when a new content policy is applied. Needs no client
+/// and waits for no server.
+///
+/// # Safety
+/// `location` must be null or a valid nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn okp_jellyfin_outlives_policy(location: *const c_char) -> bool {
+    if location.is_null() {
+        return false;
+    }
+    let location = unsafe { CStr::from_ptr(location) };
+    location
+        .to_str()
+        .is_ok_and(okp_core::jellyfin::outlives_policy)
+}
+
 /// Blocking request. Release a non-null JSON response with `okp_string_free`.
 /// No request or response should be logged.
 ///

@@ -60,6 +60,86 @@ final class SavedPlaylistScopeTests: XCTestCase {
         XCTAssertTrue(fixture.live.items.isEmpty)
         fixture.assertCachesFollowQueue()
     }
+
+    /// #1673: what plays goes on, whether the server answers the new policy or not.
+    @MainActor
+    func testAFilmGoesOnWhenAdultContentIsSwitchedOnAndEndsWhenItIsSwitchedOff() throws {
+        for answers in [true, false] {
+            let fixture = try Fixture(current: 2)
+            defer { fixture.close() }
+            let library = fixture.app.jellyfinLibrary
+            library.stopDirectPlay = { _ = fixture.app.upNext.dispatch?(.close) }
+            library.later = { _, _ in }
+            fixture.answers = answers
+            library.setShowAdult(true)
+            XCTAssertEqual(library.policyOwed, !answers)
+            XCTAssertEqual(fixture.commands, [.playlist(action: .remove(index: 0))], "the album goes, the film stays")
+            XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Film", "Clip", "Song"])
+            XCTAssertEqual(fixture.live.currentIndex, 1)
+            fixture.assertCachesFollowQueue()
+            fixture.answers = true
+            library.refresh()
+            XCTAssertFalse(fixture.commands.contains(.close))
+            guard answers else { continue }
+            library.setShowAdult(false)
+            XCTAssertTrue(fixture.commands.contains(.close))
+        }
+    }
+
+    @MainActor
+    func testAFilmThatWentOnStillEndsWithTheAccountAndInAPrivateSession() throws {
+        for signsOut in [true, false] {
+            let fixture = try Fixture(current: 2)
+            defer { fixture.close() }
+            let library = fixture.app.jellyfinLibrary
+            library.later = { _, _ in }
+            fixture.answers = false
+            library.setShowAdult(true)
+            XCTAssertEqual(fixture.live.items.count, 4)
+            if signsOut {
+                library.signOut()
+            } else {
+                let batch = EventBatch(schemaVersion: 1, events: [.history(event: .privateSession(enabled: true))])
+                fixture.app.client?.store.apply(batch)
+                fixture.app.browser.playlists.syncScope()
+            }
+            XCTAssertEqual(fixture.commands.last, .close, "signs out: \(signsOut)")
+            XCTAssertTrue(fixture.live.items.isEmpty)
+        }
+    }
+
+    /// A song is withdrawn by the core with the policy it was given under.
+    @MainActor
+    func testASongOfTheLibraryEndsWithItsPolicy() throws {
+        let fixture = try Fixture(current: 0)
+        defer { fixture.close() }
+        fixture.app.jellyfinLibrary.setShowAdult(true)
+        XCTAssertEqual(fixture.commands, [.close])
+    }
+
+    @MainActor
+    func testPlaylistsSaysWhyJellyfinTitlesAreMissingAndAsksTheServer() async throws {
+        let fixture = try Fixture(current: 3)
+        defer { fixture.close() }
+        let library = fixture.app.jellyfinLibrary, model = fixture.app.browser.chrome.saved
+        library.later = { _, _ in }
+        let film = SavedPlaylistEntry(label: "Film", source: .jellyfin(profile: Fixture.adult, item: UUID(), edition: "cut"))
+        _ = try await SavedPlaylistStore(configDirectory: fixture.root).saveSnapshot(label: "Evening", entries: [film])
+        fixture.answers = false
+        library.setShowAdult(true)
+        let asked = fixture.visibilityRequests
+        fixture.app.browser.playlists.present()
+        XCTAssertEqual(fixture.visibilityRequests, asked + 1)
+        for _ in 0..<500 where model.problem == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.problem, library.policyProblem)
+        XCTAssertNotNil(model.problem)
+        XCTAssertTrue(model.playlists.isEmpty)
+        fixture.answers = true
+        model.reload()
+        for _ in 0..<500 where model.playlists.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.playlists.map(\.label), ["Evening"])
+        XCTAssertNil(model.problem)
+    }
 }
 
 /// A real controller and hidden AppKit panel. Only server replies and the
@@ -71,6 +151,8 @@ private final class Fixture {
     var live: PlaylistState
     var commands: [Command] = []
     var visibilityRequests = 0
+    var answers = true
+    static let adult = String(repeating: "ab", count: 32)
 
     init(current: Int = 1) throws {
         _ = NSApplication.shared
@@ -92,7 +174,8 @@ private final class Fixture {
             case "login": reply(JellyfinReply(user: "Viewer"))
             case "visibility":
                 self?.visibilityRequests += 1
-                let profile = request["show_adult"] as? Bool == true ? "all" : "filtered"
+                if self?.answers == false { reply(JellyfinReply(error: "Could not reach Jellyfin.")); return }
+                let profile = request["show_adult"] as? Bool == true ? Fixture.adult : "filtered"
                 reply(JellyfinReply(viewing: true, playlistProfile: profile))
             default: reply(JellyfinReply(items: []))
             }

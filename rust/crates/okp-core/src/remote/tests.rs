@@ -757,6 +757,36 @@ fn without_a_sign_in_every_library_folder_is_there_and_says_what_to_do() {
     assert_eq!(unknown.code(), "not_found");
 }
 
+/// #1673: the player stays signed in while its server does not answer a new content policy.
+#[test]
+fn a_player_whose_policy_did_not_get_through_does_not_ask_for_a_sign_in() {
+    let roots = || vec![root(1, "Films", "movies")];
+    let (client, calls) = library(
+        &[],
+        roots(),
+        vec![
+            (503, Vec::new(), ""),
+            page(roots(), 1),
+            page(vec![row(1, 11, "Tide", "Movie")], 1),
+        ],
+    );
+    let (player, token) = Player::with_library(&client);
+    let policy = json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]});
+    let failed = window(&mut client.lock().unwrap(), policy.clone());
+    assert!(failed["error"].is_string() && failed["expired"] == false);
+    let answer = player.get("/v1/browse?node=jellyfin.movies", &token);
+    assert_eq!((answer.status, answer.code()), (503, "unavailable".into()));
+    let message = answer.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(message, failed["error"].as_str().unwrap());
+    window(&mut client.lock().unwrap(), policy);
+    let listed = player.get("/v1/browse?node=jellyfin.movies", &token);
+    assert_eq!(titles(&listed.json()), ["Tide"]);
+    calls.join().unwrap();
+}
+
 #[test]
 fn shows_lead_through_seasons_to_an_episode_that_plays_once() {
     let mut jpeg = Vec::new();

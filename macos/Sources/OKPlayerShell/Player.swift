@@ -710,7 +710,7 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         play(MediaSource(kind: .local, location: path))
     }
 
-    private func retryPlayback(_ source: MediaSource) {
+    func retryPlayback(_ source: MediaSource) {
         // Sign-in can outlive the failure card and the queue it belonged to.
         guard let client, case .failed(let card)? = statusLayer.query?(), card.source == source else { return }
         // An open would replace all of Up Next with this one.

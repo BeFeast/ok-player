@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import OKPlayerShell
 
@@ -20,7 +21,8 @@ final class JellyfinPolicyTests: XCTestCase {
     private var holds = false
     private var held: [() -> Void] = []
     private var stops = 0
-    private var time: TimeInterval = 1000
+    /// What the library put off, and for how long.
+    private var later: [(after: TimeInterval, work: () -> Void)] = []
     private var folder: JellyfinNode!
     private lazy var there = JellyfinReply(libraries: [folder], viewing: true, writable: true, sync: false)
     private lazy var library = JellyfinLibrary(send: server)
@@ -51,10 +53,11 @@ final class JellyfinPolicyTests: XCTestCase {
     private func signIn(saved: Bool = false) {
         library.configureHistory(directory: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true))
         library.stopDirectPlay = { [unowned self] in stops += 1 }
-        library.clock = { [unowned self] in time }
+        library.later = { [unowned self] in later.append(($0, $1)) }
         if saved { library.configureSignInStore(SavedSignIn()) } else { library.connect(password: "fixture") }
         actions = []
         policies = []
+        later = []
         stops = 0
     }
 
@@ -146,7 +149,6 @@ final class JellyfinPolicyTests: XCTestCase {
         library.searchCatalogue("tide") { found = $0.map(\.title) }
         library.query = "sea"
         library.search()
-        library.refresh()
         library.revisitHome()
         XCTAssertEqual(actions, ["visibility"])
         XCTAssertTrue(library.payingPolicy)
@@ -184,7 +186,6 @@ final class JellyfinPolicyTests: XCTestCase {
         play(at: 100, isPrivate: true)
         XCTAssertEqual(policies.map { $0["private_session"] as? Bool }, [true], "as before, without a saved sign-in")
         XCTAssertTrue(library.policyOwed)
-        time += 1000
         actions = []
         var found: [JellyfinTitle]?
         library.searchCatalogue("tide") { found = $0 }
@@ -195,6 +196,7 @@ final class JellyfinPolicyTests: XCTestCase {
         library.revisitHome()
         library.refreshViewingHistory()
         play(at: 200, isPrivate: true)
+        later.forEach { $0.work() }
         XCTAssertEqual(actions, [])
         policy = there
         play(at: 300)
@@ -210,19 +212,101 @@ final class JellyfinPolicyTests: XCTestCase {
         XCTAssertFalse(library.policyOwed)
     }
 
-    func testAFilmThatPlaysAsksNowAndThenAndIsFollowedAgain() {
+    func testTheServerIsAskedAgainNowAndThenAndTheFilmIsFollowedAgain() throws {
         owe()
-        for position in [100.0, 101, 102] { play(at: position) }
-        XCTAssertEqual(actions, [], "the server has just failed")
-        time += JellyfinLibrary.policyRetry
-        for position in [103.0, 104] { play(at: position) }
+        for position in [100.0, 101] { play(at: position) }
+        library.refreshViewingHistory()
+        library.prepareScenes(ahead: true)
+        XCTAssertEqual(actions, [], "nobody asked for anything")
+        XCTAssertEqual(later.map(\.after), [JellyfinLibrary.policyRetry])
+        later.removeFirst().work()
         XCTAssertEqual(actions, ["visibility"])
-        time += JellyfinLibrary.policyRetry
-        policy = there
-        play(at: 105)
+        XCTAssertEqual(later.count, 1)
+        // The viewer was faster. What was put off before that is void.
+        library.refresh()
         XCTAssertEqual(policies.count, 2)
+        later.removeFirst().work()
+        XCTAssertEqual(policies.count, 2)
+        policy = there
+        later.removeFirst().work()
+        XCTAssertEqual(policies.count, 3)
+        XCTAssertFalse(library.policyOwed)
+        play(at: 105)
         XCTAssertEqual(actions.last, "observe")
+        library.prepareScenes(ahead: true)
+        library.prepareScenes(ahead: true)
+        XCTAssertEqual(actions.filter { $0 == "scout" }.count, 1)
         XCTAssertEqual(stops, 0)
+        XCTAssertTrue(later.isEmpty)
+    }
+
+    func testOpeningTheLibraryAsksTheServer() {
+        owe()
+        policy = there
+        library.revisitHome()
+        XCTAssertEqual(actions.first, "visibility")
+        XCTAssertFalse(library.policyOwed)
+    }
+
+    /// Only that answer may be shown: a library was hidden while the one before was on its way.
+    func testARefreshWhileThePolicyIsOnItsWaySendsItOnceMoreBeforeAnythingIsListed() {
+        owe()
+        holds = true
+        library.query = "sea"
+        library.search()
+        library.privateLibraries = { ["films"] }
+        library.refresh()
+        library.refresh()
+        XCTAssertEqual(policies.count, 1)
+        policy = there
+        held.removeFirst()()
+        XCTAssertEqual(policies.count, 2)
+        XCTAssertTrue(library.libraries.isEmpty && library.items.isEmpty && library.policyOwed)
+        XCTAssertEqual(policies.last?["private_libraries"] as? [String], ["films"])
+        policy.libraries = []
+        held.removeFirst()()
+        XCTAssertEqual(policies.count, 2)
+        XCTAssertFalse(library.policyOwed)
+        XCTAssertEqual(library.items.map(\.title), ["sea"])
+    }
+
+    func testTryAgainInAPrivateSessionAsksAlsoWhileAFilmIsOpen() {
+        signIn()
+        play(at: 100, isPrivate: true)
+        library.hasPlaylistStreams = { true }
+        policy = away
+        library.setShowAdult(true)
+        XCTAssertTrue(library.policyOwed)
+        actions = []
+        policy = there
+        library.refresh()
+        XCTAssertEqual(actions.first, "visibility")
+        XCTAssertFalse(library.policyOwed)
+        XCTAssertEqual(stops, 0)
+        // Under a policy that holds a refresh still waits for the end of the film.
+        actions = []
+        library.refresh()
+        XCTAssertEqual(actions, [])
+        XCTAssertNotNil(library.problem)
+    }
+
+    func testAFolderHiddenBetweenTwoSwitchesStopsTheFilm() {
+        owe()
+        library.privateLibraries = { ["films"] }
+        policy = there
+        library.setShowAdult(false)
+        XCTAssertEqual(stops, 1)
+    }
+
+    @MainActor func testSettingsSaysWhy() {
+        signIn()
+        let pane = JellyfinSettingsPane(library: library)
+        func texts(_ view: NSView) -> [String] {
+            view.subviews.flatMap { texts($0) } + [(view as? NSTextField)?.stringValue].compactMap { $0 }
+        }
+        policy = away
+        library.setShowAdult(true)
+        XCTAssertTrue(texts(pane).contains("Could not reach Jellyfin. You are still signed in to Jellyfin."), "\(texts(pane))")
     }
 
     func testOnlyAPolicyThatShowedAdultContentStopsTheFilmWhenItIsSwitchedOff() {
