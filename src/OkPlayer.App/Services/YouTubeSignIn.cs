@@ -72,7 +72,7 @@ internal static class YouTubeSignIn
     {
         CloseWindow();
         Log.Step("close: the YouTube account");
-        Account.Shutdown();
+        Account.Shutdown(endTools: PlayerTools.EndAll);
     }
 
     /// <summary>Remove the sign-in from this computer.</summary>

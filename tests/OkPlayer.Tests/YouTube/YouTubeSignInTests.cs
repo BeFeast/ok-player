@@ -912,6 +912,27 @@ public class YouTubeAccountTests
         Assert.True(account.SignedIn); // closing is not signing out
     }
 
+    /// <summary>#1688: their own end needs a thread of the pool, which may come too late.</summary>
+    [Fact]
+    public void Closing_the_player_ends_the_programs_of_those_runs_itself_once_they_are_called_off()
+    {
+        YouTubeAccount account = Open();
+        Assert.True(account.Save(SignInSamples.SignedIn()));
+        int ended = 0;
+        Assert.True(account.Shutdown(Briefly, () => ended++));
+        Assert.Equal(0, ended); // no run has the sign-in, and the others are not this one's
+        YouTubeSignInRun run = account.Begin()!;
+
+        Assert.True(account.Shutdown(Briefly, () =>
+        {
+            ended++;
+            Assert.True(run.Stopped.IsCancellationRequested); // or it would start the next program
+            run.Dispose();
+        }));
+
+        Assert.Equal(1, ended);
+    }
+
     [Fact]
     public void Starting_removes_what_a_player_that_ended_too_early_left()
     {
