@@ -286,6 +286,7 @@ pub(crate) fn retire_but_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
 /// opens.
 pub(crate) fn retire_all_but_a_read(state: &Rc<RefCell<PlayerState>>) {
     let mut state = state.borrow_mut();
+    end_hold(&mut state); // else nobody knows any more that the pause was the player's own
     // The history saves where it was and follows nothing.
     state.history.close();
     if let Some(mpv) = state.mpv.as_ref() {

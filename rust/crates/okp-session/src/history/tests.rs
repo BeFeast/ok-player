@@ -3288,3 +3288,49 @@ fn a_file_that_a_private_session_caught_as_it_opened_passes_no_tracks_on() {
         assert_eq!(given, !private);
     }
 }
+
+/// The viewer clicked the page that waited, its lookup failed, and they press Retry.
+#[test]
+fn what_was_chosen_for_a_waiting_page_outlives_an_open_that_was_refused() {
+    use okp_core::history::HistoryOpenIntent::{Explicit, QueueAdvance};
+    let page = PlaylistItem::Url("https://media.example/clip.mp4".to_owned());
+    let other = PlaylistItem::Url("https://media.example/other.mp4".to_owned());
+    let speed = Preferences {
+        speed: Some(1.25),
+        ..Preferences::default()
+    };
+    // Whether a private session was on when it was chosen, or is on at Retry.
+    for (chosen_in_private, retry_in_private) in [(false, false), (true, false), (false, true)] {
+        let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+        let mut queue = Coalescer::new();
+        let now = Instant::now();
+        let mut private = |history: &mut SessionHistory, enabled| {
+            history.act(&HistoryAction::SetPrivate { enabled }, &mut queue);
+        };
+        history.open_dispatched(page.clone(), true, QueueAdvance);
+        history.defer_restored_open();
+        if chosen_in_private {
+            private(&mut history, true);
+        }
+        history.record_choice(speed.clone(), now);
+        if chosen_in_private {
+            private(&mut history, false);
+        }
+        history.open_dispatched(page.clone(), true, Explicit);
+        history.open_dispatched(page.clone(), false, Explicit);
+        if retry_in_private {
+            private(&mut history, true);
+        }
+        let applied = history.open_dispatched(page.clone(), true, Explicit);
+        let expected = (!chosen_in_private && !retry_in_private).then(|| speed.clone());
+        assert_eq!(applied, expected, "{chosen_in_private} {retry_in_private}");
+    }
+
+    // It is not given to another one.
+    let mut history = SessionHistory::with_store(HistoryStore::in_memory());
+    history.open_dispatched(page, true, QueueAdvance);
+    history.defer_restored_open();
+    history.record_choice(speed, Instant::now());
+    history.open_dispatched(other.clone(), false, Explicit);
+    assert_eq!(history.open_dispatched(other, true, Explicit), None);
+}

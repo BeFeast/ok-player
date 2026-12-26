@@ -428,9 +428,14 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
 
         // On to the second one, up to 40 seconds.
         assert!(crate::playlist_ops::navigate_playlist(&player.state, 1));
-        player.until("the second one loads", || {
-            player.playback().time_pos.is_some_and(|time| time < 10.0)
+        player.until("the second one plays: nobody has paused", || {
+            let playback = player.playback();
+            !playback.paused
+                && playback
+                    .time_pos
+                    .is_some_and(|time| time > 0.1 && time < 10.0)
         });
+        crate::playback::toggle_play_pause(&player.state); // the viewer does
         crate::playback::seek_absolute(&player.state, 40.0);
         player.until("it is at 40 seconds", || player.paused_at(40.0));
         player.state.borrow_mut().media_load_state = network_media::MediaLoadState::Playing;
@@ -458,6 +463,34 @@ fn a_later_title_and_a_parked_one_keep_their_places_at_a_sign_out() {
             player.library.playing_item(&player.stream()).as_deref(),
             Some(OTHER)
         );
+    });
+}
+
+/// #1660: the film was played, and breaks off. Retry is no return of the last start.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_of_a_restored_film_plays_when_it_has_played() {
+    on_gtk_thread(|| {
+        for played in [true, false] {
+            let server = server();
+            let folder = tempfile::tempdir().unwrap();
+            let (player, left) = Player::returned(&server, folder.path());
+            if played {
+                crate::playback::toggle_play_pause(&player.state);
+                player.until("it plays", || !player.playback().paused);
+                player.poll();
+                assert!(!player.state.borrow().history.awaiting_play());
+            }
+            let (path, entry) = (player.stream(), player.state.borrow().current_engine_entry);
+            crate::playlist_ops::apply_endfile_error(&player.state, -13, entry, Some(&path), &[]);
+            crate::playlist_ops::retry_failed_media(&player.state);
+            player.until("it is back", || {
+                let playback = player.playback();
+                let at = |time: f64| (time - left).abs() < 5.0;
+                playback.paused != played && playback.time_pos.is_some_and(at)
+            });
+            assert_eq!(player.state.borrow().history.is_held(), !played);
+        }
     });
 }
 
