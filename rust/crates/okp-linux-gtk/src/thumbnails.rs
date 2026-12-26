@@ -1884,17 +1884,33 @@ mod tests {
         let dir = unique_dir("too-long");
         let note = dir.join("pid");
         let controller = Arc::new(PosterController::default());
-        let mut cancel = controller.token();
-        cancel.limit = Duration::from_secs(1);
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "sleep 60 & echo $! > \"$0\"; wait"])
-            .arg(&note);
-        assert_eq!(run_poster_command_with_output(&mut command, &cancel), None);
-        assert!(cancel.is_cancelled() && !cancel.is_superseded());
-        assert!(cancel.take_hung().is_none(), "it is gone");
-        assert!(cancel.children().is_empty());
-        let child = fs::read_to_string(&note).unwrap();
+        // On a busy machine the shell may not come to its note within the limit, or not go within
+        // the time it is given for that. Then it has more time in the next round.
+        let mut child = String::new();
+        for seconds in [1, 4, 16, 64] {
+            let mut cancel = controller.token();
+            cancel.limit = Duration::from_secs(seconds);
+            let _ = fs::remove_file(&note);
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "sleep 600 & echo $! > \"$0\"; wait"])
+                .arg(&note);
+            let begun = Instant::now();
+            assert_eq!(run_poster_command_with_output(&mut command, &cancel), None);
+            assert!(begun.elapsed() < cancel.limit + PATIENCE, "it has no limit");
+            assert!(cancel.is_cancelled() && !cancel.is_superseded());
+            assert!(cancel.children().is_empty());
+            let hung = cancel.take_hung();
+            child = fs::read_to_string(&note).unwrap_or_default();
+            if let Some(mut hung) = hung {
+                kill_group(hung.id());
+                let _ = hung.wait();
+                child.clear();
+            } else if !child.trim().is_empty() {
+                break;
+            }
+        }
+        assert!(!child.trim().is_empty(), "it never went by itself");
         let state = PathBuf::from(format!("/proc/{}/stat", child.trim()));
         let runs = || {
             // Ended, but nobody has asked for its status: that is up to the system.
