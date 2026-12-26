@@ -2581,7 +2581,7 @@ fn persist(inner: &Inner) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replay_handoff::{TrackDescriptor, compute_content_fingerprint, read_file_revision};
+    use crate::replay_handoff::{TrackDescriptor, compute_content_fingerprint};
 
     fn test_audio_track() -> Vec<TrackDescriptor> {
         vec![TrackDescriptor {
@@ -3425,7 +3425,7 @@ mod tests {
         #[cfg(unix)]
         {
             fs::rename(&replacement, &committed.path).unwrap();
-            let live_rev = read_file_revision(&committed.path).unwrap();
+            let live_rev = crate::replay_handoff::read_file_revision(&committed.path).unwrap();
             assert_ne!(live_rev, candidate.file_revision);
             assert!(matches!(
                 verify_pinned_candidate(&candidate, &AtomicBool::new(false)),
