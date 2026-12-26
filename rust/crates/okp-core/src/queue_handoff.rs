@@ -225,16 +225,26 @@ impl ShellQueueResume {
         };
         drop_all(queue_resume::clear_others(&profile, slot));
         let read: Read = if slot == Slot::Shared {
-            let Ok(Some((document, stored))) = queue_resume::claim(&profile) else {
-                return;
-            };
-            self.unshown = vec![document];
-            Box::new(move || stored.read())
+            match queue_resume::claim(&profile) {
+                Ok(Some((document, stored))) => {
+                    self.unshown = vec![document];
+                    Box::new(move || stored.read())
+                }
+                Ok(None) => return,
+                Err(_) => {
+                    self.unshown = queue_resume::all_unshown(&profile);
+                    return;
+                }
+            }
         } else {
-            let Ok(Some(stored)) = queue_resume::waiting(&profile, slot) else {
-                return;
-            };
-            Box::new(move || stored.read())
+            match queue_resume::waiting(&profile, slot) {
+                Ok(Some(stored)) => Box::new(move || stored.read()),
+                Ok(None) => return,
+                Err(_) => {
+                    self.unshown = queue_resume::all_unshown(&profile);
+                    return;
+                }
+            }
         };
         let (send, queue) = mpsc::channel();
         let reader = thread::Builder::new()
@@ -1312,11 +1322,19 @@ mod tests {
             ),
         ];
         for (what, acts, stays) in cases {
-            for released_late in [false, true] {
+            for (released_late, opened) in [(false, true), (true, true), (false, false)] {
                 let shelf = shelf();
-                let (mut side, answer) = shelf.silent();
-                answer.send(Some(shelf.queue.clone())).unwrap();
-                HELD.set(true);
+                let mut side = ShellQueueResume::default();
+                if opened {
+                    let (silent, answer) = shelf.silent();
+                    side = silent;
+                    answer.send(Some(shelf.queue.clone())).unwrap();
+                    HELD.set(true);
+                } else {
+                    HELD.set(true);
+                    side.launch(Some(shelf.profile.path()), false, false, true);
+                    side.player_ready();
+                }
                 assert_eq!(side.take(), None, "{what}: it would come twice");
                 assert!(!side.is_reading() && shelf.on_disk());
                 HELD.set(released_late);

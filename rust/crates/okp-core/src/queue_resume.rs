@@ -1327,10 +1327,23 @@ fn unshown(config_dir: &Path, slot: Slot) -> io::Result<Option<(Unshown, Waiting
     Ok(Some((document, stored)))
 }
 
+/// The document at its place, for a launch that does not show it: another program may not even let it
+/// be opened now.
+#[must_use]
+pub fn at_its_place(config_dir: &Path, slot: Slot) -> Option<Unshown> {
+    let path = state_path(config_dir, slot).ok()?;
+    let meta = path.symlink_metadata().ok().filter(fs::Metadata::is_file)?;
+    Some(Unshown {
+        path,
+        slot,
+        generation: Generation::of(&meta),
+    })
+}
+
 /// Every document, for a launch that shows none of them.
 #[must_use]
 pub fn all_unshown(config_dir: &Path) -> Vec<Unshown> {
-    let found = |slot| Some(unshown(config_dir, slot).ok()??.0);
+    let found = |slot| at_its_place(config_dir, slot);
     Slot::ALL.into_iter().filter_map(found).collect()
 }
 
@@ -1446,6 +1459,10 @@ impl Unshown {
 pub struct WaitingQueue(File, fs::Metadata, Slot);
 
 pub fn waiting(config_dir: &Path, slot: Slot) -> io::Result<Option<WaitingQueue>> {
+    #[cfg(test)]
+    if tests::HELD.get() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     let (path, mut tries) = (state_path(config_dir, slot)?, 0);
     loop {
         match open_regular(&path) {

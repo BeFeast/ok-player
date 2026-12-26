@@ -391,8 +391,13 @@ impl State {
             self.relaunch.reads_page = true;
             Box::new(move || stored.read())
         } else {
-            let Ok(Some((document, stored))) = queue_resume::claim(profile) else {
-                return DispatchResult::NoOp {};
+            let (document, stored) = match queue_resume::claim(profile) {
+                Ok(Some(found)) => found,
+                Ok(None) => return DispatchResult::NoOp {},
+                Err(_) => {
+                    self.relaunch.unshown = queue_resume::at_its_place(profile, Slot::Shared);
+                    return DispatchResult::NoOp {};
+                }
             };
             let _ = queue_resume::clear_in(profile, Slot::YouTube);
             unshown = Some(document);
