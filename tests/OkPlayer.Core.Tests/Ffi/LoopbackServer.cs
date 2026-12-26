@@ -22,7 +22,8 @@ internal sealed record HttpAnswer(int Status, byte[] Body, string Headers = "")
 }
 
 /// <summary>A plain HTTP server on this computer, for what the core sends over the network. One request per
-/// connection. An answer that throws closes the connection, which the core reports as unavailable.</summary>
+/// connection. An answer that throws closes the connection, which the core reports as unavailable. It has threads of its
+/// own, as another program would: with those of the pool it is silent for as long as the tests have taken them all.</summary>
 internal sealed class LoopbackServer : IDisposable
 {
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -32,7 +33,7 @@ internal sealed class LoopbackServer : IDisposable
     {
         _answer = answer;
         _listener.Start();
-        _ = AcceptAsync();
+        OnItsOwnThread(Accept);
     }
 
     public ConcurrentQueue<HttpCall> Calls { get; } = new();
@@ -43,17 +44,20 @@ internal sealed class LoopbackServer : IDisposable
 
     public void Dispose() => _listener.Stop();
 
-    private async Task AcceptAsync()
+    private static void OnItsOwnThread(Action work) =>
+        Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+    private void Accept()
     {
         try
         {
             while (true)
             {
-                var client = await _listener.AcceptTcpClientAsync();
-                _ = Task.Run(() => Serve(client));
+                var client = _listener.AcceptTcpClient();
+                OnItsOwnThread(() => Serve(client));
             }
         }
-        catch (Exception e) when (e is SocketException or ObjectDisposedException)
+        catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
         {
             // Stopped.
         }
