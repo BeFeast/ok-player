@@ -293,8 +293,9 @@ fn open_page_in_front(state: &Rc<RefCell<PlayerState>>, from: Option<f64>, chose
         (row, from.or(place).unwrap_or(0.0))
     };
     if chosen {
-        let mut state = state.borrow_mut();
-        chosen_anew(&mut state);
+        // First: a folder that is still being read keeps the mark of the queue as it is.
+        crate::playlist_ops::choose(state);
+        chosen_anew(&mut state.borrow_mut());
     }
     open_page(state, row, place, chosen);
     true
@@ -666,7 +667,7 @@ pub(crate) fn wait_again(state: &Rc<RefCell<PlayerState>>, all: bool) {
         let state = state.borrow();
         state.remote.is_unnamed(state.source_generation)
     };
-    crate::playlist_ops::retire_but_the_file_looked_for(state);
+    crate::playlist_ops::retire_but_the_last_choice(state);
     {
         // The phone hears of the card too, before anything loads.
         let mut state = state.borrow_mut();
@@ -1055,10 +1056,20 @@ pub(crate) fn opens_later(state: &Rc<RefCell<PlayerState>>, url: &str) -> bool {
         };
         (state.library.upgrade(), chosen)
     };
+    state.borrow_mut().title_asked = Some(chosen.clone());
     if let Some(library) = library {
         library.retry_queue(chosen);
     }
     true
+}
+
+/// Whether the last choice is a title of this queue that still waits. Its row gets another address
+/// when the server answers.
+pub(crate) fn title_on_its_way(state: &PlayerState) -> bool {
+    let asked = state.title_asked.as_ref();
+    asked.is_some_and(|chosen| {
+        chosen.is_last(state) && state.playlist.list().items().contains(&chosen.row)
+    })
 }
 
 /// Retry for a restored title that did not load. An ordinary open would replace the queue and

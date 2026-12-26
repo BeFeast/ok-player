@@ -1411,6 +1411,61 @@ mod tests {
         }
     }
 
+    /// #1664: a film of the library, whose server has not answered, or a folder that is being read.
+    #[test]
+    fn a_launch_that_opens_nothing_gives_up_nothing_that_was_chosen() {
+        main_context!(context);
+        let names = [
+            "empty.m3u",
+            "broken.m3u",
+            "notes.txt",
+            "film.srt",
+            "gone.m3u",
+        ];
+        for (name, from_mpris) in names
+            .into_iter()
+            .flat_map(|name| [(name, false), (name, true)])
+            .chain([("a folder", true)])
+        {
+            let player = Player::running(GatedProbe::new(true));
+            let folder = player.clip("films", "film.mkv");
+            let target = player.root.path().join(name);
+            match name {
+                "a folder" => fs::create_dir(&target).unwrap(),
+                "gone.m3u" => {}
+                "broken.m3u" => fs::write(&target, b"\xcf\xf0\xe8.mkv\n").unwrap(),
+                _ => fs::write(&target, b"").unwrap(),
+            }
+            assert!(load_selected_local_paths(
+                &player.state,
+                vec![folder.parent().unwrap().to_owned()]
+            ));
+            let chosen = player.state.borrow().last_choice.last();
+            if from_mpris {
+                route_mpris_open_uri(&player.state, file_uri(&target));
+            } else {
+                player.forward(&[target.to_str().unwrap()]);
+            }
+            settle(&context, &player.delivery);
+            assert!(
+                player.state.borrow().last_choice.is_last(chosen),
+                "{name}, MPRIS: {from_mpris}"
+            );
+            settle_playlist(&player.state);
+            assert_eq!(player.current_file(), Some(folder), "{name}");
+        }
+        // One that names a film is the later choice.
+        let player = Player::running(GatedProbe::new(true));
+        let film = player.clip("films", "film.mkv");
+        let list = player.root.path().join("list.m3u");
+        fs::write(&list, film.to_str().unwrap()).unwrap();
+        let chosen = crate::playlist_ops::choose(&player.state);
+        player.forward(&[list.to_str().unwrap()]);
+        settle(&context, &player.delivery);
+        assert!(player.state.borrow().last_choice.has_later_than(chosen));
+        assert_eq!(player.current_file(), Some(film));
+    }
+
     #[test]
     fn a_link_from_a_private_session_does_nothing_once_the_session_is_over() {
         main_context!(context);

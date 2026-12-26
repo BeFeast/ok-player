@@ -428,9 +428,11 @@ struct PlayerState {
     /// Counts the opens that replace what plays, wherever they came from. The engine poll
     /// brings the player forward over the browse pages when it changes.
     player_open_serial: u64,
-    /// Set while something opens that was chosen earlier and is there only now: that is no choice
-    /// of this moment.
-    carries_out: bool,
+    /// The number of what was chosen earlier and opens only now, while it does: that is no choice of
+    /// this moment.
+    carries_out: Option<Choice>,
+    /// The waiting title that the viewer asked for last: see `queue_resume::title_on_its_way`.
+    title_asked: Option<queue_resume::Chosen>,
     /// Set while something is loaded that a private session chose before it ended: see
     /// `open_from_private`.
     opening_from_private: bool,

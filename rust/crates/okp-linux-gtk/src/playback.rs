@@ -1250,18 +1250,37 @@ pub(crate) fn clear_history_state(state: &mut PlayerState) -> std::io::Result<us
     Ok(removed)
 }
 
+/// Who has to answer before the last choice of the viewer opens.
+fn what_is_waited_for(state: &PlayerState) -> Option<&'static str> {
+    let library = state.library.upgrade();
+    if state.playlist.is_opening() {
+        Some("the disk")
+    } else if crate::queue_resume::title_on_its_way(state)
+        || library.is_some_and(|library| library.has_a_choice_on_its_way())
+    {
+        Some("Jellyfin")
+    } else if state.launch_deadline.is_some() {
+        Some("the link")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn close_current_media(
     state: &Rc<RefCell<PlayerState>>,
     status_toast: &StatusToast,
 ) -> bool {
+    // What is still on its way would begin by itself, maybe minutes later. Close is the later choice.
+    let waits_for = what_is_waited_for(&state.borrow());
     if !has_loaded_media(state) {
-        // A film whose disk has not answered would begin by itself, maybe minutes later.
-        let waits = state.borrow().playlist.looks_for().is_some();
-        if waits {
+        if let Some(waits_for) = waits_for {
+            if crate::queue_resume::title_on_its_way(&state.borrow()) {
+                state.borrow_mut().playlist.closed(); // it had stayed for that title
+            }
             crate::playlist_ops::choose(state);
-            status_toast.show("No longer waiting for the disk");
+            status_toast.show(&format!("No longer waiting for {waits_for}"));
         }
-        return waits;
+        return waits_for.is_some();
     }
 
     save_current_progress(state);
@@ -1273,11 +1292,17 @@ pub(crate) fn close_current_media(
 
     match result {
         Some(Ok(())) | None => {
+            crate::playlist_ops::choose(state);
             clear_loaded_media_state(state);
             if env::var_os("OKP_DEBUG_IDLE_RETURN_SMOKE").is_some() {
                 eprintln!("idle-return-smoke: close-idle");
             }
-            status_toast.show("Media closed");
+            match waits_for {
+                Some(waits_for) => {
+                    status_toast.show(&format!("Media closed. No longer waiting for {waits_for}"));
+                }
+                None => status_toast.show("Media closed"),
+            }
             true
         }
         Some(Err(error)) => {

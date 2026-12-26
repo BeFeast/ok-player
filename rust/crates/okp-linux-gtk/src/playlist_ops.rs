@@ -271,11 +271,11 @@ pub(crate) fn retire_loaded_media(state: &Rc<RefCell<PlayerState>>) {
     retire_all_but_a_read(state);
 }
 
-/// [`retire_loaded_media`] when a server or its account took the media away: a film that the viewer
-/// has chosen since, and whose disk has not answered, still opens.
-pub(crate) fn retire_but_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
-    let looks = state.borrow().playlist.looks_for().is_some();
-    if looks {
+/// [`retire_loaded_media`] when a server or its account took the media away: a film or a folder that
+/// the viewer has chosen since, and whose disk has not answered, still opens.
+pub(crate) fn retire_but_the_last_choice(state: &Rc<RefCell<PlayerState>>) {
+    let opening = state.borrow().playlist.is_opening();
+    if opening {
         retire_all_but_a_read(state);
     } else {
         retire_loaded_media(state);
@@ -699,6 +699,9 @@ pub(crate) fn poll_playlist(state: &Rc<RefCell<PlayerState>>) -> PlaylistPoll {
                 // Repeat One without a cursor (its item left Up Next) still replays the file.
                 if state.borrow().playlist.list().repeat() == RepeatMode::One {
                     outcome.played |= restart_current_file(state);
+                } else if crate::queue_resume::title_on_its_way(&state.borrow()) {
+                    // It opens from this queue once its server answers.
+                    retire_loaded_media(state);
                 } else {
                     // okp-core has resolved this end to no follow-up item (auto-advance is
                     // disabled, or the queue ended without Repeat=All). Retire the ended source
@@ -1824,28 +1827,31 @@ fn remember_url_source(
 /// itself is no choice.
 ///
 /// Returns the number for what is there only later: it opens within [`opens_late`], while that is
-/// [`is_last_choice`]. Within that, and for a launch, this is no new choice.
+/// [`is_last_choice`]. Within that this is no new choice, and within [`opens_as`] it is the one that
+/// is carried out.
 pub(crate) fn choose(state: &Rc<RefCell<PlayerState>>) -> Choice {
     let mut state = state.borrow_mut();
-    if !state.carries_out {
+    let before = state.last_choice.last();
+    let choice = chooses_a_read(&mut state);
+    if choice != before {
         state.playlist.stop_opening();
     }
-    chooses_a_read(&mut state)
+    choice
 }
 
 /// [`choose`], for a file or a folder that the playlist reads first. The playlist itself lets go of
 /// the read before it, or keeps that one when it is asked for the same again: a thread that hangs on
 /// a silent disk cannot be stopped.
 pub(crate) fn chooses_a_read(state: &mut PlayerState) -> Choice {
-    if state.carries_out {
-        state.last_choice.last()
-    } else {
-        state.last_choice.make()
-    }
+    let Some(carried_out) = state.carries_out else {
+        return state.last_choice.make();
+    };
+    state.last_choice.counts(carried_out);
+    state.last_choice.last()
 }
 
-/// A link or a launch that arrived with this number is accepted, and opens something. Returns
-/// whether nothing was chosen since.
+/// A link that arrived with this number is accepted, and opens something. Returns whether nothing
+/// was chosen since.
 pub(crate) fn counts_as_choice(state: &Rc<RefCell<PlayerState>>, choice: Choice) -> bool {
     let mut state = state.borrow_mut();
     let last = state.last_choice.counts(choice);
@@ -1859,10 +1865,23 @@ pub(crate) fn is_last_choice(state: &Rc<RefCell<PlayerState>>, choice: Choice) -
     state.borrow().last_choice.is_last(choice)
 }
 
-/// Run `open` for what was chosen earlier and is there only now, or what a launch asked for: it is
-/// no choice of this moment.
+/// Run `open` for what was chosen earlier and is there only now: it is no choice of this moment.
 pub(crate) fn opens_late<T>(state: &Rc<RefCell<PlayerState>>, open: impl FnOnce() -> T) -> T {
-    let before = std::mem::replace(&mut state.borrow_mut().carries_out, true);
+    let choice = {
+        let state = state.borrow();
+        state.carries_out.unwrap_or(state.last_choice.last())
+    };
+    opens_as(state, choice, open)
+}
+
+/// Run `open` for what arrived with the number `choice`. That becomes a choice once something
+/// opens, and changes nothing when nothing does.
+pub(crate) fn opens_as<T>(
+    state: &Rc<RefCell<PlayerState>>,
+    choice: Choice,
+    open: impl FnOnce() -> T,
+) -> T {
+    let before = state.borrow_mut().carries_out.replace(choice);
     let result = open();
     state.borrow_mut().carries_out = before;
     result

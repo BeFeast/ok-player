@@ -608,15 +608,12 @@ struct Returning {
     choice: Choice,
 }
 
-/// See [`LibrarySurface::album_asked`].
-struct AlbumOnItsWay(Weak<LibrarySurface>);
-
-impl Drop for AlbumOnItsWay {
-    fn drop(&mut self) {
-        if let Some(library) = self.0.upgrade() {
-            library.album_settled();
-        }
-    }
+/// The album that was chosen last, until it opens or fails.
+struct AlbumOnItsWay {
+    choice: Choice,
+    /// What the viewer adds to Up Next meanwhile, and whether a private session was on then. It is
+    /// in the queue in front already. The album brings a queue of its own, so it goes behind it too.
+    added: Vec<(Vec<PlaylistItem>, bool)>,
 }
 
 /// Who a film or episode belongs to: "Series · S1 E3", or a film's year.
@@ -689,11 +686,9 @@ pub(crate) struct LibrarySurface {
     photo_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     /// How many films and albums were asked for to play and not answered yet.
     plays_asked: Cell<u32>,
-    /// How many albums were asked for to play and have neither opened nor given way yet.
-    albums_asked: Cell<u32>,
-    /// What the viewer adds to Up Next meanwhile, and whether in a private session. An album that
-    /// opens brings a queue of its own, so these go behind it then.
-    added_albums: RefCell<Vec<(Vec<PlaylistItem>, bool)>>,
+    album_on_its_way: RefCell<Option<AlbumOnItsWay>>,
+    /// The number of the film that was asked for last, until the server has answered.
+    film_on_its_way: Cell<Option<Choice>>,
     /// When the policy failed that brings the albums of the Music page. It is asked for again.
     albums_failed: Cell<Option<Instant>>,
     /// Libraries whose albums did not all come. They are read again when the viewer
@@ -964,8 +959,8 @@ impl LibrarySurface {
             songs_hidden: Cell::new(false),
             photo_windows: RefCell::default(),
             plays_asked: Cell::new(0),
-            albums_asked: Cell::new(0),
-            added_albums: RefCell::default(),
+            album_on_its_way: RefCell::default(),
+            film_on_its_way: Cell::default(),
             albums_failed: Cell::new(None),
             albums_left: RefCell::default(),
             films_from: RefCell::default(),
@@ -1465,33 +1460,37 @@ impl LibrarySurface {
     /// The viewer chose an album: it counts from now on, and not once its songs are there.
     fn choose_album(&self) -> Choice {
         self.returning.take();
-        crate::playlist_ops::choose(&self.state)
+        let choice = crate::playlist_ops::choose(&self.state);
+        *self.album_on_its_way.borrow_mut() = Some(AlbumOnItsWay {
+            choice,
+            added: Vec::new(),
+        });
+        choice
     }
 
     fn is_last(&self, choice: Choice) -> bool {
         crate::playlist_ops::is_last_choice(&self.state, choice)
     }
 
-    /// An album is on its way until the returned one is dropped.
-    fn album_asked(&self) -> AlbumOnItsWay {
-        self.albums_asked.set(self.albums_asked.get() + 1);
-        AlbumOnItsWay(self.me.borrow().clone())
+    /// The album chosen with this number opens now, or will not. Returns what goes behind it.
+    fn album_settled(&self, choice: Choice) -> Vec<(Vec<PlaylistItem>, bool)> {
+        let mut album = self.album_on_its_way.borrow_mut();
+        let settled = album.take_if(|album| album.choice == choice);
+        settled.map_or_else(Vec::new, |album| album.added)
     }
 
-    fn album_settled(&self) {
-        let asked = self.albums_asked.get().saturating_sub(1);
-        self.albums_asked.set(asked);
-        if asked > 0 {
-            return;
-        }
-        for (items, private) in self.added_albums.take() {
-            let over = private && !self.state.borrow().private_session;
-            if over && crate::music_lane::appends_in_public(&self.state.borrow()) {
-                self.show_toast("The private session is over. Add the album again.");
-            } else {
-                self.append_album(items);
-            }
-        }
+    /// Whether the last choice is a film or an album that the server has not answered yet.
+    pub(crate) fn has_a_choice_on_its_way(&self) -> bool {
+        let album = self.album_on_its_way.borrow();
+        let returning = self.returning.borrow();
+        [
+            album.as_ref().map(|album| album.choice),
+            returning.as_ref().map(|film| film.choice),
+            self.film_on_its_way.get(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|choice| self.is_last(choice))
     }
 
     /// The same for an album whose songs are not known yet: read them, tell `read`, and play. It
@@ -1512,10 +1511,8 @@ impl LibrarySurface {
         } else {
             self.choose_album()
         };
-        let on_its_way = (!enqueue_only).then(|| self.album_asked());
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.load_music_album_tracks(root_id.clone(), album_id.clone(), move |tracks| {
-            let _on_its_way = on_its_way;
             read(tracks.as_ref());
             // Whatever was chosen while they were read is the later choice.
             let chosen = enqueue_only || me.is_last(choice);
@@ -1533,6 +1530,8 @@ impl LibrarySurface {
                     private,
                     choice,
                 );
+            } else {
+                me.album_settled(choice);
             }
             // Not before the album itself is asked for: a policy waits for that too.
             me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
@@ -1552,6 +1551,7 @@ impl LibrarySurface {
         choice: Choice,
     ) {
         if start_index >= tracks.len() {
+            self.album_settled(choice);
             self.show_toast("No playable tracks in this album.");
             return;
         }
@@ -2024,6 +2024,7 @@ impl LibrarySurface {
             crate::music_lane::retire_jellyfin(&self.state);
             self.hidings.set(self.hidings.get() + 1);
             self.hide_catalogue();
+            self.album_on_its_way.take(); // it does not open, and what was added may be dead now
             self.returning.take();
             if returns {
                 self.tell(CHOOSE_FILM_AGAIN);
@@ -2216,9 +2217,8 @@ impl LibrarySurface {
         self.viewing_writable.set(false);
         self.policy_sent.set(None);
         self.plays_asked.set(0);
-        let mut added = self.added_albums.take();
-        added.retain(|(items, _)| matches!(items.first(), Some(PlaylistItem::Local(_))));
-        self.added_albums.replace(added);
+        self.album_on_its_way.take();
+        self.film_on_its_way.set(None);
         self.albums_failed.set(None);
         self.albums_left.take();
         self.films_from.take();
@@ -3701,11 +3701,15 @@ impl LibrarySurface {
             request["edition"] = "".into();
         }
         self.show_toast("Opening…");
+        self.film_on_its_way.set(Some(choice));
         let clearings = self.viewing.clearings();
         let hidings = self.hidings.get();
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(request, move |me, reply| {
             me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
+            if me.film_on_its_way.get() == Some(choice) {
+                me.film_on_its_way.set(None);
+            }
             if phone.as_ref().is_some_and(|phone| !(phone.wanted)()) {
                 return;
             }
@@ -4029,13 +4033,12 @@ impl LibrarySurface {
         choice: Choice,
     ) {
         let hidings = self.hidings.get();
-        let on_its_way = (!append).then(|| self.album_asked());
         self.plays_asked.set(self.plays_asked.get() + 1);
         self.send(
             json!({"action":"queuemusic","root":root,"parent":parent,"ids":ids}),
             move |me, reply| {
-                let _on_its_way = on_its_way;
                 me.plays_asked.set(me.plays_asked.get().saturating_sub(1));
+                let added = me.album_settled(choice);
                 // Whatever was chosen since is the later choice.
                 if !append && !me.is_last(choice) {
                     return;
@@ -4069,7 +4072,7 @@ impl LibrarySurface {
                     return;
                 }
                 if append {
-                    me.append_album(items);
+                    me.add_album(items, private);
                     return;
                 }
                 let starts = crate::playlist_ops::opens_late_after(&me.state, late, || {
@@ -4092,18 +4095,44 @@ impl LibrarySurface {
                         state.playlist.set_url_title(url.to_owned(), title);
                     }
                 }
+                drop(state);
+                for (items, private) in added {
+                    let state = me.state.borrow();
+                    let over = private && !state.private_session;
+                    // A public queue names nothing that a private session added.
+                    let names = over && crate::music_lane::appends_in_public(&state);
+                    drop(state);
+                    if !names {
+                        crate::music_lane::append_album(&me.state, items);
+                    }
+                }
             },
         );
     }
 
     pub(crate) fn append_album(&self, items: Vec<PlaylistItem>) {
-        if self.albums_asked.get() > 0 {
-            let private = self.state.borrow().private_session;
-            self.added_albums.borrow_mut().push((items, private));
-            return;
+        let private = self.state.borrow().private_session;
+        self.add_album(items, private);
+    }
+
+    /// `private`: it was chosen in a private session, which may be over by now.
+    fn add_album(&self, items: Vec<PlaylistItem>, private: bool) {
+        let outcome = crate::music_lane::append_album(&self.state, items.clone());
+        let nothing_plays = matches!(outcome, QueueOutcome::NothingLoaded);
+        let over = private && !self.state.borrow().private_session;
+        let goes_behind_an_album = {
+            let mut album = self.album_on_its_way.borrow_mut();
+            let album = album.as_mut().filter(|album| {
+                self.is_last(album.choice)
+                    && !matches!(outcome, QueueOutcome::NothingQueueable)
+                    && !(nothing_plays && over)
+            });
+            album.map(|album| album.added.push((items, private)))
         }
-        let message = match crate::music_lane::append_album(&self.state, items) {
+        .is_some();
+        let message = match outcome {
             QueueOutcome::Queued(_) => "Added album to Up Next",
+            QueueOutcome::NothingLoaded if goes_behind_an_album => "Added album to Up Next",
             QueueOutcome::AlreadyQueued => "Already in Up Next",
             QueueOutcome::NothingLoaded => "Play a song before adding an album to Up Next",
             QueueOutcome::NothingQueueable => "Could not add this album.",

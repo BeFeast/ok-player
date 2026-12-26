@@ -2030,32 +2030,38 @@ fn apply_launch_request(
     let launch_args::ReleasedLaunch { ticket, request } = released;
     match request {
         LaunchRequest::Args(launch_args) => {
-            opens_late(state, || apply_launch_args(state, &launch_args));
+            apply_launch_args(state, &launch_args);
             if !launch_args.explicit {
                 state.borrow_mut().queue_resume.player_ready();
             }
             LaunchApply::Applied
         }
         LaunchRequest::Open(PlaylistItem::Local(path)) => {
-            opens_late(state, || load_media_path(state, path));
+            load_media_path(state, path);
             LaunchApply::Applied
         }
         LaunchRequest::Open(PlaylistItem::Url(url)) => {
-            opens_late(state, || load_media_url(state, url));
+            load_media_url(state, url);
             LaunchApply::Applied
         }
         LaunchRequest::Link(link) => start_link_request(delivery, state, ticket, link),
         LaunchRequest::Arrived(choice, request) => {
-            // One that brings only subtitles, or nothing, is no choice. Any other gives way, as a
-            // link does, to what the viewer chose in the window while it waited for its turn.
-            if opens_something(&request) && !crate::playlist_ops::counts_as_choice(state, choice) {
+            // It gives way, as a link does, to what the viewer chose in the window while it waited for
+            // its turn, unless it brings only subtitles, or nothing.
+            if asks_for_media(&request) && state.borrow().last_choice.has_later_than(choice) {
+                eprintln!(
+                    "Launch request dropped: something was opened in the window after it arrived"
+                );
                 return LaunchApply::Applied;
             }
             let released = launch_args::ReleasedLaunch {
                 ticket,
                 request: *request,
             };
-            apply_launch_request(delivery, state, released)
+            // Only once it opens something: a list may be empty, and a path no media.
+            opens_as(state, choice, || {
+                apply_launch_request(delivery, state, released)
+            })
         }
         LaunchRequest::Private(request) => {
             let released = launch_args::ReleasedLaunch {
@@ -2071,12 +2077,12 @@ fn apply_launch_request(
     }
 }
 
-fn opens_something(request: &LaunchRequest) -> bool {
+fn asks_for_media(request: &LaunchRequest) -> bool {
     match request {
         LaunchRequest::Args(launch_args) => launch_args.has_media_payload(),
         LaunchRequest::Open(_) | LaunchRequest::Link(_) => true,
         LaunchRequest::Private(request) | LaunchRequest::Arrived(_, request) => {
-            opens_something(request)
+            asks_for_media(request)
         }
     }
 }

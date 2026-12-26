@@ -1976,6 +1976,31 @@ fn play_of_the_video_that_waits_wins_over_a_folder_that_a_private_session_chose(
     }
 }
 
+/// #1664: Play makes a queue of one video ordinary again, also when a folder gives way to it.
+#[test]
+fn play_of_a_removed_video_brings_it_back_at_the_next_start_also_over_a_folder() {
+    for reads in [false, true] {
+        let folder = Folder::new();
+        let films = folder.root.path().join("films");
+        fs::create_dir(&films).unwrap();
+        tone(&films.join("film.wav"), 120);
+        let run = folder.waiting_alone();
+        run.answer_with(&folder, NEVER);
+        forget_source(
+            &mut run.state.borrow_mut(),
+            &PlaylistItem::Url(PAGE.to_owned()),
+        );
+        assert!(run.state.borrow().playlist.is_kept_from_next_start());
+        if reads {
+            assert!(open_selected_local_paths(&run.state, vec![films], ""));
+            assert!(run.state.borrow().playlist.is_opening());
+        }
+        toggle_play_pause(&run.state);
+        let kept = run.state.borrow().playlist.is_kept_from_next_start();
+        assert!(!kept, "a folder is read: {reads}");
+    }
+}
+
 #[test]
 fn a_video_started_in_a_private_session_and_watched_on_after_it_waits_where_it_was_left() {
     for (seconds, closed) in [(100.0, true), (100.0, false), (119.5, true)] {
