@@ -17,7 +17,7 @@ namespace OkPlayer.App.Services;
 /// Returns null when the file has neither.</summary>
 public static class CoverArtService
 {
-    private static readonly string CacheDir = Path.Combine(Path.GetTempPath(), "OkPlayer", "coverart");
+    private static readonly CoverFiles Embedded = new(Path.Combine(Path.GetTempPath(), "OkPlayer", "coverart"), Extract);
 
     // Sidecar art conventions. Extensions BitmapImage can decode; folder-cover stems in descending preference.
     private static readonly string[] ArtExtensions = { ".jpg", ".jpeg", ".png", ".webp" };
@@ -29,7 +29,7 @@ public static class CoverArtService
     {
         if (string.IsNullOrEmpty(mediaPath) || mediaPath.Contains("://", StringComparison.Ordinal))
             return Task.FromResult<string?>(null); // local files only — a remote fetch could stall the extractor
-        return Task.Run(async () => await ResolveSidecarAsync(mediaPath) ?? Extract(mediaPath, out _), ct);
+        return Task.Run(async () => await ResolveSidecarAsync(mediaPath) ?? await GetEmbeddedAsync(mediaPath).WaitAsync(ct), ct);
     }
 
     /// <summary>Only the image beside a file. One that is not on this computer counts as missing: opening it would
@@ -38,12 +38,17 @@ public static class CoverArtService
         Task.Run(() => ResolveSidecarAsync(mediaPath, localOnly: true));
 
     /// <summary>Only the picture inside a local file, cached on disk. Reads the file.</summary>
-    public static Task<string?> GetEmbeddedAsync(string mediaPath) => Task.Run(() => Extract(mediaPath, out _));
+    public static async Task<string?> GetEmbeddedAsync(string mediaPath) =>
+        (await Embedded.GetAsync(mediaPath).ConfigureAwait(false)).Path;
+
+    /// <summary>Take the picture inside a local file out once more, because the one that was found could not be read.</summary>
+    public static async Task<string?> RenewAsync(string mediaPath) =>
+        (await Embedded.RenewAsync(mediaPath).ConfigureAwait(false)).Path;
 
     /// <summary>Like <see cref="GetEmbeddedAsync"/>, and whether the file certainly has none. Only that may be
     /// remembered: a file that was locked or slow may give its picture later.</summary>
     public static Task<(string? Path, bool DefinitelyNoArt)> GetEmbeddedWithStatusAsync(string mediaPath) =>
-        Task.Run<(string?, bool)>(() => (Extract(mediaPath, out bool none), none));
+        Embedded.GetAsync(mediaPath);
 
     /// <summary>A cover image sitting next to the media file: a same-named image first (<c>track.flac</c> →
     /// <c>track.jpg</c>), else a well-known folder cover (<c>cover</c>/<c>folder</c>/<c>front</c>/<c>poster</c>/…).
@@ -163,24 +168,8 @@ public static class CoverArtService
         catch { return false; }
     }
 
-    private static string? Extract(string mediaPath, out bool definitelyNoArt)
+    private static CoverTaken Extract(string mediaPath, string outPng)
     {
-        definitelyNoArt = false; // only the "no attached picture" branch flips this; every failure leaves it false
-
-        string outPng;
-        try
-        {
-            var fi = new FileInfo(mediaPath);
-            string raw = $"{mediaPath}|{fi.LastWriteTimeUtc.Ticks}|{fi.Length}";
-            string hash = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(
-                System.Text.Encoding.UTF8.GetBytes(raw)))[..16].ToLowerInvariant();
-            outPng = Path.Combine(CacheDir, hash + ".png");
-            if (File.Exists(outPng) && new FileInfo(outPng).Length > 0)
-                return outPng; // cached from a previous open
-            Directory.CreateDirectory(CacheDir);
-        }
-        catch { return null; }
-
         MpvContext? mpv = null;
         try
         {
@@ -202,7 +191,7 @@ public static class CoverArtService
             mpv.Command("loadfile", mediaPath, "replace"); // sync is fine off the UI thread
 
             if (!loaded.Wait(TimeSpan.FromSeconds(10)) || failed)
-                return null;
+                return CoverTaken.Failed;
 
             // Decide "has embedded art" from the TRACK LIST, not from dwidth: the track list is final at
             // file-loaded, whereas a cover-art video track's dwidth may still read 0 until its single frame
@@ -210,22 +199,19 @@ public static class CoverArtService
             // all" is the only safe, cacheable "no art" verdict. (Treating a transient dwidth==0 as no-art would
             // permanently strand a track that actually has art — the bug this guards against.)
             if (!HasVideoTrack(mpv))
-            {
-                definitelyNoArt = true; // genuinely no picture stream — a real, cacheable verdict
-                return null;
-            }
+                return CoverTaken.None; // genuinely no picture stream — a real, cacheable verdict
             // There is a picture track; wait briefly for its frame to decode so dwidth (and the screenshot) are
             // ready. If it never decodes, that's a transient failure — retry later, don't cache "no art".
             for (int waited = 0; (mpv.GetPropertyLong("dwidth") ?? 0) <= 0; waited += 50)
             {
                 if (waited >= 3000)
-                    return null;
+                    return CoverTaken.Failed;
                 System.Threading.Thread.Sleep(50);
             }
             mpv.Command("screenshot-to-file", outPng, "video"); // blocks until written
-            return File.Exists(outPng) && new FileInfo(outPng).Length > 0 ? outPng : null;
+            return CoverTaken.Written;
         }
-        catch { return null; }
+        catch { return CoverTaken.Failed; }
         finally { mpv?.Dispose(); }
     }
 
