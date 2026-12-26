@@ -842,6 +842,38 @@ fn relaunch_a_quit_after_retry_of_the_restored_film_keeps_the_queue_and_its_plac
     }
 }
 
+/// Retry on the failure card. An open of the same file replaces all of Up Next, so a shell jumps.
+#[test]
+fn retry_of_a_local_file_keeps_up_next_only_as_a_jump() {
+    for jumps in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = fixture(dir.path());
+        let (session, engine) = session_at(dir.path());
+        open_queue(&session, &engine, &queue);
+        session.dispatch(&Command::Playlist {
+            action: PlaylistAction::Next {},
+        });
+        engine.publish(|_| {}, vec![ended(EndFileReason::Error(-13))]);
+        assert!(wait_for(|| session.snapshot().status == Status::Ended));
+        let result = session.dispatch(&if jumps {
+            Command::Playlist {
+                action: PlaylistAction::Jump { index: 3 },
+            }
+        } else {
+            Command::Open {
+                source: MediaSource::local(queue.entries[3].local_path().unwrap()),
+                resume_from: None,
+                audio_track: None,
+                subtitle_track: None,
+            }
+        });
+        assert!(matches!(result, DispatchResult::Accepted { .. }));
+        let left = playlist(&session);
+        let expected = if jumps { (6, Some(3)) } else { (1, Some(0)) };
+        assert_eq!((left.items.len(), left.current_index), expected);
+    }
+}
+
 /// #1673: the address of a Jellyfin title ends with the content policy it was given under. Up Next
 /// stops at that title and says so. It does not go on to the one behind it.
 #[test]
