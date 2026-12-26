@@ -1,6 +1,6 @@
 //! A visibility policy is scoped to a single authenticated catalogue. It is
 //! a convenience for browsing, never a substitute for Jellyfin parental controls.
-use super::{Failure, Server, field, in_turn, turn_left};
+use super::{Failure, Server, end_turn, field, in_turn, turn_is_over, turn_left};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
@@ -287,10 +287,11 @@ impl Visibility {
         }
         let failed = AtomicBool::new(false);
         let left = turn_left();
+        let late = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             for chunk in pending.chunks(pending.len().div_ceil(WORKERS)) {
-                let failed = &failed;
+                let (failed, late) = (&failed, &late);
                 workers.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || -> Result<(), Failure> {
@@ -307,7 +308,11 @@ impl Visibility {
                                 Ok(())
                             };
                             match left {
-                                Some(left) => in_turn(left, work),
+                                Some(left) => in_turn(left, || {
+                                    let result = work();
+                                    late.fetch_or(turn_is_over(), Ordering::AcqRel);
+                                    result
+                                }),
                                 None => work(),
                             }
                         })
@@ -321,6 +326,9 @@ impl Visibility {
                 if outcome.is_ok() || matches!(result, Err(Failure::Expired)) {
                     outcome = result;
                 }
+            }
+            if late.load(Ordering::Acquire) {
+                end_turn();
             }
             outcome
         })

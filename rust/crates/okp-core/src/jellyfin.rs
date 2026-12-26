@@ -64,6 +64,7 @@ pub use films::{
 };
 pub use focus::{focus, focus_portrait};
 use server::{Failure, Server};
+use server::{end_turn, turn_is_over};
 pub(crate) use server::{in_turn, turn_left};
 pub use viewing::Places;
 
@@ -858,6 +859,9 @@ impl Jellyfin {
                             stream == sample.stream() && at.elapsed() < ASK_FOR_HOURS
                         });
                         if closed && !sample.stopped() && (unproven.is_some() || unseen) {
+                            if unseen {
+                                self.viewing.plays_unseen(sample.stream(), arrival);
+                            }
                             return Ok(json!({"error":Failure::AccountClosed.message(),
                                 "expired":false, "watching":true}));
                         }

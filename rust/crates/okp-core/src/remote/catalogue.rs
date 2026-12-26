@@ -216,14 +216,18 @@ impl RemoteCatalogue {
         }
         match source {
             "jellyfin" => {
-                let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
-                let mut missing = shows.missing;
-                let films = self.jellyfin(host, |client| match client.remote_search(query) {
-                    Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => {
-                        Ok(Err(why))
-                    }
-                    answer => answer.map(|page| Ok(page.rows)),
+                let (shows, films) = in_turn(TURN, || {
+                    let shows = self.jellyfin(host, |client| client.remote_search_shows(query))?;
+                    let films =
+                        self.jellyfin(host, |client| match client.remote_search(query) {
+                            Err(RemoteFailure::Refused(why) | RemoteFailure::Unavailable(why)) => {
+                                Ok(Err(why))
+                            }
+                            answer => answer.map(|page| Ok(page.rows)),
+                        })?;
+                    Ok::<_, ApiError>((shows, films))
                 })?;
+                let mut missing = shows.missing;
                 let films = films.unwrap_or_else(|why| {
                     missing = Some(why);
                     Vec::new()

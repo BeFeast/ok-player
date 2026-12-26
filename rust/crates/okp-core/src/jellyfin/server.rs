@@ -35,8 +35,9 @@ pub(crate) fn in_turn<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
             TURN.set(self.0);
         }
     }
-    let _outer = Restore(TURN.get());
-    TURN.set(Some(Instant::now() + limit));
+    let outer = Restore(TURN.get());
+    let end = Instant::now() + limit;
+    TURN.set(Some(outer.0.map_or(end, |outer| outer.min(end))));
     work()
 }
 
@@ -46,7 +47,12 @@ pub(crate) fn turn_left() -> Option<Duration> {
         .map(|end| end.saturating_duration_since(Instant::now()))
 }
 
-fn end_turn() {
+/// Whether a turn has used up its time, or something in it has.
+pub(super) fn turn_is_over() -> bool {
+    turn_left().is_some_and(|left| left.is_zero())
+}
+
+pub(super) fn end_turn() {
     if TURN.get().is_some() {
         TURN.set(Some(Instant::now()));
     }
@@ -375,7 +381,7 @@ impl Server {
 
     fn of_title(&self, path: &str) -> Result<Value, Failure> {
         let reply = self
-            .agent
+            .agent()
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth.clone());
         let reply = self.ask(reply, self.patience);
@@ -444,9 +450,8 @@ impl Server {
             .header("Authorization", self.auth.clone())
             .query("format", "Jpg")
             .query("maxWidth", width)
-            .query("maxHeight", height)
-            .call();
-        Self::read(path, response)
+            .query("maxHeight", height);
+        Self::read(path, self.ask(response, self.patience))
     }
 
     pub(super) fn stop_streams(&self) {
@@ -794,8 +799,11 @@ impl Server {
             return Err(ureq::Error::Timeout(ureq::Timeout::Global));
         }
         let config = request.config().timeout_global(Some(left));
+        let asked = Instant::now();
         let reply = config.build().call();
-        if matches!(reply, Err(ureq::Error::Timeout(_))) {
+        // A host that is switched off can end as a refused connection, and only after a while.
+        let waited = asked.elapsed() > Duration::from_secs(2);
+        if reply.is_err() && waited || matches!(reply, Err(ureq::Error::Timeout(_))) {
             end_turn();
         }
         reply
@@ -804,7 +812,7 @@ impl Server {
     /// Ask for the account, which needs the sign-in and nothing else.
     pub(super) fn account(&self) -> Result<(), Failure> {
         let response = self
-            .agent
+            .agent()
             .get(format!("{}{ACCOUNT}", self.base))
             .header("Authorization", self.auth.clone());
         let response = self.ask(response, self.patience.min(Duration::from_secs(5)));
@@ -844,8 +852,11 @@ impl Server {
             .into_reader()
             .take(limit + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| {
-                end_turn();
+            .map_err(|error| {
+                let cause = error.get_ref().and_then(|it| it.downcast_ref());
+                if matches!(cause, Some(ureq::Error::Timeout(_))) {
+                    end_turn();
+                }
                 Failure::Unavailable
             })?;
         if bytes.len() as u64 > limit {
@@ -859,6 +870,27 @@ impl Server {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// The connection breaks in the middle of an answer. That is quick, and the next one may do.
+    #[test]
+    fn an_answer_that_breaks_off_does_not_end_the_turn() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let answers = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .unwrap();
+        });
+        let server = Server::new(&address).unwrap();
+        in_turn(Duration::from_secs(3600), || {
+            assert!(server.get("/Items", &[]).is_err());
+            assert!(!turn_is_over());
+        });
+        answers.join().unwrap();
+    }
 
     /// The server accepts every connection and answers none.
     #[test]
@@ -877,6 +909,13 @@ mod tests {
             assert_eq!(asked(), 1);
             assert!(matches!(server.account(), Err(Failure::Unavailable)));
             assert!(server.item(Uuid::from_u128(1)).is_err());
+            assert!(server.image("/Items/1/Images/Primary", false).is_err());
+            in_turn(Duration::from_secs(3600), || {
+                assert!(
+                    server.account().is_err(),
+                    "a part of it has no time of its own"
+                );
+            });
             assert_eq!(asked(), 0, "it would hang again");
         });
         // Whoever asks alone has the usual time.
