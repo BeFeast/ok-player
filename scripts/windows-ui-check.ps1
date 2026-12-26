@@ -5703,6 +5703,50 @@ Scenario 'jellyfin-refused' {
   } finally { Remove-ItemProperty $Access TextScaleFactor -ErrorAction Ignore; $server.Dispose() }
 }
 
+# The server is away when the private session is switched: the account and the film stay (#1673).
+Scenario 'jellyfin-away' {
+  if (-not $StandIn) { Skip 'a server that is away when the private session is switched' $NoStandIn; return }
+  $server = New-JellyfinServer -Playable
+  $away = $false
+  try {
+    New-Profile
+    Start-Player
+    Set-Size $MainWindow 1280 800
+    $script:JellyfinBrowser = [IntPtr]::Zero
+    $playsOn = {
+      $time = Get-PlayingTime; Start-Sleep -Seconds 3; $later = Get-PlayingTime
+      Write-Line "  the film was at $time s and is at $later s"
+      Assert ($later -gt $time) 'The film does not play.'
+    }
+    Step 'the private session begins while the server is away: the film plays on' {
+      $script:JellyfinBrowser = Open-JellyfinSignedIn $server # not to be remembered
+      Open-Row 'Harbour Bell' $JellyfinBrowser
+      Find 'Harbour Bell*' 'Text' $MainWindow -Seconds 20 | Out-Null
+      Start-Sleep -Seconds 3
+      $server.Refuse('^GET /UserViews', 503); $away = $true
+      Switch-PrivateTo $true
+      Start-Sleep -Seconds 3
+      Save-Picture 'the film while the server is away' $MainWindow
+      & $playsOn
+    }
+    Step 'the window says so, lists nothing, and the viewer is still signed in' {
+      Write-Page 'the server is away' $JellyfinBrowser
+      Save-Picture 'the server is away' $JellyfinBrowser
+      Assert (-not (Test-Shown 'Password*' '' $JellyfinBrowser)) 'It asks for a sign-in.'
+      Find 'Try again' 'Button' $JellyfinBrowser | Out-Null
+      Assert (-not (Find-All 'Films' 'ListItem' $JellyfinBrowser)) 'It still lists a library.'
+    }
+    Step 'Try again lists all once the server is back, and the film plays on' {
+      Assert $away 'The server was not away.'
+      $server.Allow()
+      Press (Find 'Try again' 'Button' $JellyfinBrowser)
+      Find 'Films' 'ListItem' $JellyfinBrowser -Seconds 15 | Out-Null
+      Save-Picture 'the server is back' $JellyfinBrowser
+      & $playsOn
+    }
+    Write-Calls $server
+  } finally { $server.Dispose() }
+}
 Scenario 'jellyfin-refused-film' {
   if (-not $StandIn) { Skip 'a library that is refused while a film plays' $NoStandIn; return }
   $server = New-JellyfinServer -Playable -Refusing

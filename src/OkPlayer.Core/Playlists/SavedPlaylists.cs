@@ -112,7 +112,9 @@ public sealed class SavedPlaylists : IDisposable
             if (hidden == 0 || IsPrivate)
                 return null;
             string which = hidden == 1 ? "1 playlist with Jellyfin titles is hidden." : $"{hidden} playlists with Jellyfin titles are hidden.";
-            string why = _jellyfin.User is null ? "Sign in to Jellyfin to see " : "Sign in with the account that saved ";
+            string why = _jellyfin.User is null ? "Sign in to Jellyfin to see "
+                : _jellyfin.AwaitsServer ? "Your Jellyfin server has to answer to see "
+                : "Sign in with the account that saved ";
             return $"{which} {why}{(hidden == 1 ? "it" : "them")}.";
         }
     }

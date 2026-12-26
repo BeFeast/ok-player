@@ -24,6 +24,7 @@ public sealed partial class JellyfinService(
 {
     internal const string SignInFirst = "Sign in to Jellyfin first.";
     internal const string StillSaved = " Your sign-in is still saved.";
+    internal const string StillSignedIn = " You are still signed in.";
 
     private sealed class Session(IJellyfinTransport transport)
     {
@@ -40,6 +41,9 @@ public sealed partial class JellyfinService(
 
     private volatile Session? _session;
     private bool _ready;
+    private JellyfinException? _owed; // why the core has no policy, and shows nothing: the server did not answer (#1673)
+    private Task? _paying;            // the policy is sent once more
+    private bool _telling;            // Changed is on its way: no policy is sent again by those who hear it
     private Task<bool>? _restoring;
 
     /// <summary>The account or its libraries changed: everything listed before is void.</summary>
@@ -54,6 +58,10 @@ public sealed partial class JellyfinService(
     public string? User => _ready ? _session?.User : null;
 
     public IReadOnlyList<JellyfinEntry> Libraries { get; private set; } = [];
+
+    /// <summary>The account is there, and nothing of it is listed: the server has not answered for the private session as it
+    /// is now. The next request asks it first.</summary>
+    public bool AwaitsServer => _ready && _owed is not null;
 
     /// <summary>Something the viewer should know: why the account is gone, or what a sign-in left undone.</summary>
     public string? Notice { get; private set; }
@@ -251,7 +259,7 @@ public sealed partial class JellyfinService(
     public void Dispose()
     {
         Session? session = _session;
-        (_session, _ready, Libraries, _viewing, _watching, _last) = (null, false, [], null, null, null);
+        (_session, _ready, _owed, Libraries, _viewing, _watching, _last) = (null, false, null, [], null, null, null);
         session?.Transport.Dispose();
     }
 
@@ -311,12 +319,68 @@ public sealed partial class JellyfinService(
         }
         catch (JellyfinException e) when (_session == session && _ready)
         {
-            // Without a policy the core shows nothing. The sign-in itself is still good.
-            Notice = session.Saved ? e.Message + StillSaved : e.Message;
-            Close(logout: !session.Saved);
+            if (e.Kind == JellyfinFailureKind.CoreUnavailable)
+            {
+                Notice = session.Saved ? e.Message + StillSaved : e.Message;
+                Close(logout: !session.Saved);
+                throw;
+            }
+            // Without a policy the core shows nothing, and what was listed may be what the new one hides. The sign-in is still
+            // good, and a film that is open goes on. An expired sign-in does not get here.
+            bool told = _owed is not null;
+            _owed = e;
+            Libraries = [];
+            Notice = e.Message + StillSignedIn;
+            if (!told)
+                TellChanged();
             throw;
         }
-        Changed?.Invoke();
+        if (_owed is not null)
+            (_owed, Notice) = (null, null);
+        TellChanged();
+    }
+
+    /// <summary>Whoever hears it may ask for lists at once. When the server has just failed, they are told so.</summary>
+    private void TellChanged()
+    {
+        _telling = true;
+        try
+        {
+            Changed?.Invoke();
+        }
+        finally
+        {
+            _telling = false;
+        }
+    }
+
+    /// <summary>With <see cref="AwaitsServer"/>: ask it once more, once for all who want that meanwhile. When it answers,
+    /// <see cref="Changed"/> says so.</summary>
+    public Task AskServerAsync()
+    {
+        Session session = Current();
+        if (_owed is not { } why)
+            return Task.CompletedTask;
+        if (_telling) // it has failed just now
+            return Task.FromException(new JellyfinException(why.Kind, why.Message));
+        if (_paying is { } running)
+            return running;
+        Task paying = PayAsync(session);
+        if (!paying.IsCompleted)
+            _paying = paying;
+        return paying;
+    }
+
+    private async Task PayAsync(Session session)
+    {
+        try
+        {
+            await ApplyPolicyAsync(session);
+        }
+        finally
+        {
+            _paying = null;
+        }
     }
 
     private async Task RememberAsync(Session session, bool remember)
@@ -358,6 +422,11 @@ public sealed partial class JellyfinService(
     private async Task<T> AskAsync<T>(string request, JsonTypeInfo<T> type)
     {
         Session session = Current();
+        if (_owed is not null && session.Private == isPrivate())
+        {
+            await AskServerAsync();
+            throw new OperationCanceledException(); // everything is listed anew
+        }
         if (session.Private != isPrivate())
         {
             await ApplyPolicyAsync(session);
@@ -482,7 +551,7 @@ public sealed partial class JellyfinService(
             return;
         EndWatching(finished: false); // goes out before the logout
         bool listed = _ready;
-        (_session, _ready, Libraries, _viewing) = (null, false, [], null);
+        (_session, _ready, _owed, Libraries, _viewing) = (null, false, null, [], null);
         var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Retiring = retired.Task;
         session.Places.Post(() =>

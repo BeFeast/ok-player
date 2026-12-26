@@ -338,18 +338,102 @@ public sealed class JellyfinServiceTests : IDisposable
         Assert.Null(_app.Store.Saved);
     }
 
-    [Fact]
-    public async Task A_policy_that_cannot_be_applied_closes_the_account_but_keeps_the_sign_in()
+    /// <summary>The server is away, or the account is outside of the hours it is allowed (#1673).</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public Task A_server_that_does_not_answer_for_the_policy_ends_no_account(bool goPrivate, bool saved) => Ui.RunAsync(async () =>
     {
-        await _app.SignInAsync();
-        _app.Private = true;
+        await _app.SignInAsync(remember: saved);
+        Assert.NotNull((await Service.PlayAsync(new JellyfinVideo("a1", "Half seen", "Movie"))).Playback); // it plays
+        var works = Core["visibility"];
+        int changes = 0;
+        Service.Changed += () => changes++;
+        _app.Private = goPrivate;
         Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
 
-        await Fails(Service.PrivateChangedAsync);
+        var error = await Fails(goPrivate ? Service.PrivateChangedAsync : Service.RefreshAsync);
+        await Service.Retiring;
+
+        Assert.Equal((JellyfinFailureKind.Failed, "Unreachable."), (error.Kind, error.Message));
+        Assert.Equal(("Ada", true, 1), (Service.User, Service.AwaitsServer, changes));
+        Assert.Empty(Service.Libraries); // some of them may be what the new policy hides
+        Assert.Equal("Unreachable. You are still signed in.", Service.Notice);
+        Assert.Equal(saved ? Saved : null, _app.Store.Saved);
+        Assert.Empty(Core.Requests("logout")); // which would end the film
+        Assert.Equal(0, Core.Closed);
+
+        // The next request asks the server first, and nothing is listed under no policy.
+        Assert.Equal("Unreachable.", (await Fails(Service.RecentAsync)).Message);
+        Assert.Empty(Core.Requests("recent"));
+        Assert.Equal(1, changes);
+
+        Core["visibility"] = works;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(Service.RecentAsync);
+        Assert.Equal((2, false, null), (changes, Service.AwaitsServer, Service.Notice));
+        Assert.Equal(["Movies", "Shows"], Service.Libraries.Select(library => library.Title));
+        Assert.Equal(goPrivate, Core.Requests("visibility")[^1].GetProperty("private_session").GetBoolean());
+        await Service.RecentAsync();
+        Assert.Single(Core.Requests("recent"));
+    });
+
+    [Fact]
+    public Task Whoever_hears_that_the_server_does_not_answer_asks_it_nothing_and_later_all_ask_once() => Ui.RunAsync(async () =>
+    {
+        await _app.SignInAsync();
+        List<string> heard = [];
+        Task? asking = null;
+        Service.Changed += () =>
+        {
+            if (Service.AwaitsServer)
+                asking = Fails(Service.ContinueWatchingAsync).ContinueWith(fails => heard.Add(fails.Result.Message));
+        };
+        var works = Core["visibility"];
+        Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        int before = Core.Requests("visibility").Count;
+
+        await Fails(Service.RefreshAsync);
+        await asking!;
+
+        Assert.Equal(["Unreachable."], heard);
+        Assert.Equal(before + 1, Core.Requests("visibility").Count);
+
+        Core["visibility"] = works;
+        Task[] three = [Service.RecentAsync(), Service.ContinueWatchingAsync(), Service.SearchAsync("Fog")];
+        foreach (Task one in three)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => one);
+        Assert.Equal(before + 2, Core.Requests("visibility").Count);
+    });
+
+    [Fact]
+    public async Task A_sign_in_that_is_over_ends_the_account_also_when_the_policy_finds_that_out()
+    {
+        await _app.SignInAsync();
+        Core["visibility"] = _ => FakeJellyfin.Error("Sign in to Jellyfin again.", expired: true);
+
+        Assert.Equal(JellyfinFailureKind.Expired, (await Fails(Service.RefreshAsync)).Kind);
 
         Assert.Null(Service.User);
-        Assert.Equal("Unreachable. Your sign-in is still saved.", Service.Notice);
-        Assert.Equal(Saved, _app.Store.Saved);
+        Assert.False(Service.AwaitsServer);
+        Assert.Null(_app.Store.Saved);
+    }
+
+    [Fact]
+    public async Task Another_account_does_not_wait_for_the_server_of_the_one_before()
+    {
+        await _app.SignInAsync();
+        var works = Core["visibility"];
+        Core["visibility"] = _ => FakeJellyfin.Error("Unreachable.");
+        await Fails(Service.RefreshAsync);
+        Core["visibility"] = works;
+
+        await Service.SignOutAsync();
+        Assert.False(Service.AwaitsServer);
+        await _app.SignInAsync();
+
+        Assert.False(Service.AwaitsServer);
+        await Service.RecentAsync();
     }
 
     [Fact]

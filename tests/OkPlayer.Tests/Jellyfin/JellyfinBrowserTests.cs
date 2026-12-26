@@ -51,6 +51,28 @@ public sealed class JellyfinBrowserTests : IDisposable
     }
 
     [Fact]
+    public async Task A_server_that_does_not_answer_for_the_policy_leaves_an_empty_page_that_can_try_again()
+    {
+        await SignInAsync();
+        var works = Core["visibility"];
+        Core["visibility"] = _ => Error("Unreachable.");
+
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        await _browser.Background;
+        Assert.Empty(Titles);
+        Assert.Equal(("Unreachable.", false), (_browser.Current.Error, _browser.Current.Loading));
+
+        await _browser.RetryAsync();
+        Assert.Equal("Unreachable.", _browser.Current.Error);
+
+        Core["visibility"] = works;
+        await _browser.RetryAsync();
+        await _browser.Background;
+        Assert.Equal(["Movies", "Shows", "Half seen", "Fresh"], Titles);
+        Assert.Null(_browser.Current.Error);
+    }
+
+    [Fact]
     public async Task An_empty_shelf_is_left_out()
     {
         Core["resume"] = _ => Items();

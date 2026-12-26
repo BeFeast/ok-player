@@ -199,6 +199,31 @@ public sealed class JellyfinQueueReturnTests : IDisposable
             secret => Assert.DoesNotContain(secret, string.Join(' ', _player.Said.Concat(_app.Log))));
     });
 
+    /// <summary>The account is there, but it has no policy yet (#1673).</summary>
+    [Fact]
+    public Task A_title_waits_for_a_server_that_does_not_answer_for_the_policy() => Ui.RunAsync(async () =>
+    {
+        SaveSignIn();
+        _canPlay = false; // so that it still waits when the account is there
+        Start();
+        await SettledAsync();
+        Assert.Equal("Ada", _app.Service.User);
+        _canPlay = true;
+        var works = Server["visibility"];
+        Server["visibility"] = _ => FakeJellyfin.Error("Could not reach Jellyfin.");
+        await Assert.ThrowsAsync<JellyfinException>(_app.Service.RefreshAsync);
+        await SettledAsync();
+        Assert.StartsWith("Could not reach Jellyfin.", _return.Front!.Reason);
+        Assert.Contains("Your place is kept", _return.Front.Reason);
+        Assert.Empty(Server.Requests("prepareplaylist"));
+
+        Server["visibility"] = works;
+        _player.Choice++;
+        _return.Open(_film);
+        await SettledAsync();
+        Assert.Equal((Left, true), (_player.Loads.Single().Start, _player.Loads.Single().Paused));
+    });
+
     [Fact]
     public Task Nothing_is_asked_for_when_the_player_cannot_play_it() => Ui.RunAsync(async () =>
     {

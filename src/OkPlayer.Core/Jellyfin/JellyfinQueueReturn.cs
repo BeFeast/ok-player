@@ -852,6 +852,11 @@ public sealed class JellyfinQueueReturn(
                 Say(JellyfinBrowser.PlaybackUnavailable);
                 return;
             }
+            if (account.AwaitsServer)
+            {
+                await account.AskServerAsync(); // its event asks again
+                return;
+            }
             if (account.PlaylistProfile is { } profile)
                 _profiles.Add(profile);
             Identify(account, player.ParkedQueue);
@@ -869,7 +874,7 @@ public sealed class JellyfinQueueReturn(
         }
         catch (JellyfinException e) when (turn == _turn)
         {
-            _signInWaits = _account?.User is null && e.Kind == JellyfinFailureKind.Failed;
+            _signInWaits = (_account?.User is null || _account.AwaitsServer) && e.Kind == JellyfinFailureKind.Failed;
             bool goesOn = WantedWish() is { Automatic: true } wish && (_signInWaits || Refused(wish.Row));
             Say(e.Kind == JellyfinFailureKind.Expired ? SignIn : $"{e.Message} Your place is kept. Retry later.");
             if (goesOn)
