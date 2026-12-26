@@ -159,7 +159,11 @@ public sealed class QueueResumeTests : IDisposable
     {
         Action<QueueResume>[] ways =
         [
-            player => player.Cancel(),
+            player =>
+            {
+                player.Cancel();
+                player.QueueOpened(privateSession: false);
+            },
             player => player.HistoryCleared(),
             player => player.HistoryRemoved([_files[0]], null),
         ];
@@ -236,6 +240,43 @@ public sealed class QueueResumeTests : IDisposable
         public TrashFacts Look(string path) => Film;
 
         public RecycleResult Recycle(string path, FileIdentity? expected) => RecycleResult.InBin;
+    }
+
+    /// <summary>Only what the viewer opens outside of a private session replaces a queue that nobody has seen.</summary>
+    [Theory]
+    [InlineData("an empty window is closed", true)]
+    [InlineData("a film of a private session is closed after it", true)]
+    [InlineData("the queue of a private session moves on after it", true)]
+    [InlineData("a film chosen in a private session opens after it", true)]
+    [InlineData("a film opens after a private session", false)]
+    public void What_a_private_session_opened_goes_without_the_queue_that_was_not_shown(string what, bool stays)
+    {
+        Leave();
+        var player = Start();
+        int before = player.PrivateSwitches;
+        if (!what.StartsWith("an empty", StringComparison.Ordinal))
+        {
+            player.PrivateChanged(true);
+            before = player.PrivateSwitches;
+            player.Cancel();
+            player.QueueOpened(privateSession: true);
+            player.PrivateChanged(false);
+        }
+        if (what.StartsWith("a film chosen", StringComparison.Ordinal))
+            player.OpensAcross(before);
+        player.Cancel(); // it is closed, or its next entry opens, or something else
+        // As the player does it: a step within the queue in front opens no new one.
+        bool steps = what.Contains(" moves on ", StringComparison.Ordinal);
+        if (what.Contains(" opens ", StringComparison.Ordinal) || (steps && !player.GoesOn(Queue(), _files[2], inQueue: true)))
+            player.QueueOpened(privateSession: false);
+        if (what.StartsWith("a film chosen", StringComparison.Ordinal))
+            player.OpenedSince(before);
+        Assert.Equal(stays, Saved); // as when the player crashes now
+        Quit(player, stays ? Playing(Queue()) with { Source = null } : new FrontQueue(null, null, null, AutoAdvance: true));
+        Assert.Equal(stays, Saved);
+
+        using var next = Start();
+        Assert.Equal(stays ? _files : null, Taken(next)?.Playlist.Items);
     }
 
     [Fact]
@@ -361,6 +402,56 @@ public sealed class QueueResumeTests : IDisposable
         Assert.False(File.Exists(Waiting));
         Quit(player, new FrontQueue(back.Playlist, null, null, AutoAdvance: true));
         Assert.False(File.Exists(Waiting));
+    }
+
+    /// <summary>A virus scanner or a backup: on Windows nobody can remove or replace what it reads.</summary>
+    private static FileStream Hold(string path) => new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+    [Theory]
+    [InlineData("a start with a file")]
+    [InlineData("something opens")]
+    [InlineData("History is cleared")]
+    [InlineData("a newer queue")]
+    public void A_document_that_another_program_holds_is_removed_later(string way)
+    {
+        string page = "https://www.youtube.com/watch?v=SameVideo01";
+        string shared = Path.Combine(_profile, "queue-resume.json");
+        string waiting = Path.Combine(_profile, "queue-resume-youtube.json");
+        Leave();
+        byte[] old = File.ReadAllBytes(shared);
+        Quit(Start(named: true), Playing(new Playlist([page], page, sort: false)));
+        Assert.True(File.Exists(waiting));
+        bool newer = way == "a newer queue";
+        if (newer)
+        {
+            File.WriteAllBytes(shared, old);
+            File.SetLastWriteTimeUtc(shared, DateTime.UtcNow.AddHours(-1));
+        }
+
+        string held = newer ? shared : waiting;
+        bool atStart = newer || way == "a start with a file";
+        QueueResume? player = null;
+        if (!atStart)
+        {
+            player = Start();
+            Assert.True(Taken(player)!.WaitsForPlay);
+        }
+        using (Hold(held))
+        {
+            if (player is null)
+                player = Start(named: !newer);
+            else if (way == "something opens")
+            {
+                player.Cancel();
+                player.QueueOpened(privateSession: false);
+            }
+            else
+                player.HistoryCleared();
+            Assert.True(!OperatingSystem.IsWindows() || File.Exists(held)); // it was refused
+        }
+        player.PrivateChanged(true); // its quit writes nothing in place of the document
+        Quit(player, new FrontQueue(null, null, null, AutoAdvance: true), privateSession: true);
+        Assert.False(File.Exists(held));
     }
 
     [Fact]

@@ -83,6 +83,7 @@ pub(crate) fn drop_parked_rows(state: &mut PlayerState, gone: impl Fn(&PlaylistI
             if parked.queue.is_private() {
                 state.remote.parked_again(true);
             }
+            state.parked_row_was_out = state.history.marks(row).removed;
             state.parked_row_is_new = true;
         } else {
             state.lanes.drop_parked();
@@ -434,6 +435,20 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
     state.borrow_mut().choices = of_queue;
     let opened = open_current(state, position, private);
     state.borrow_mut().opening_from_private = asked;
+    // The row that was set aside is gone since. Nobody has chosen the one in its place, which comes
+    // back paused, and that pause is the viewer's or the player's as before.
+    let new_row_waits = |state: &mut PlayerState| {
+        if opened && row_is_new && was_held {
+            state.history.holds_for_play();
+        } else if opened && row_is_new && paused {
+            state.history.restored_item_loads();
+        }
+    };
+    // History was cleared after the row had come there. It has never played, so that is no reason to
+    // leave it out once it does.
+    if !state.borrow().parked_row_was_out {
+        new_row_waits(&mut state.borrow_mut());
+    }
     if let Some((row, marks)) = kept_out {
         state.borrow_mut().history.restore_marks(&row, marks);
     }
@@ -452,13 +467,7 @@ fn swap_loaded(state: &Rc<RefCell<PlayerState>>) -> bool {
                 }
                 state.history.returned_as(&opened);
             }
-            // The row that was set aside is gone since. Nobody has chosen the one in its place, which
-            // comes back paused, and that pause is the viewer's or the player's as before.
-            if row_is_new && was_held {
-                state.history.holds_for_play();
-            } else if row_is_new && paused {
-                state.history.restored_item_loads();
-            }
+            new_row_waits(&mut state);
             // The film is unnamed, but the viewer's own queue stays theirs.
             if unnamed && state.playlist.is_private() {
                 crate::playlist_ops::chosen_in_private(&mut state);

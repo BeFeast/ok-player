@@ -846,11 +846,15 @@ mod tests {
 
     #[test]
     fn resolve_screenshot_dir_accepts_absolute_and_ignores_relative() {
-        let default = PathBuf::from("/Users/example/Pictures/OK Player");
-        assert_eq!(
-            resolve_screenshot_dir(Some(Path::new("/Users/example/Captures")), &default),
-            PathBuf::from("/Users/example/Captures")
-        );
+        // Windows calls no path absolute without its drive.
+        let home = Path::new(if cfg!(windows) {
+            r"C:\Users\example"
+        } else {
+            "/Users/example"
+        });
+        let default = home.join("Pictures").join("OK Player");
+        let captures = home.join("Captures");
+        assert_eq!(resolve_screenshot_dir(Some(&captures), &default), captures);
         assert_eq!(
             resolve_screenshot_dir(Some(Path::new("relative/folder")), &default),
             default

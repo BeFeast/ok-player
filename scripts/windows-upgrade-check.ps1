@@ -580,4 +580,6 @@ if ($env:GITHUB_STEP_SUMMARY) {
   $rows = $Journal | ForEach-Object { "| $($_.Scenario) | $($_.Step) | $($_.Result) | $($_.Why -replace '\|', '/') | $($_.Picture) |" }
   @("Update from $OldVersion to $NewVersion, $Package package", '', '| Scenario | Step | Result | Why | Picture |', '|---|---|---|---|---|') + $rows | Add-Content $env:GITHUB_STEP_SUMMARY
 }
+if (-not $Journal.Count) { Write-Line "FAIL no scenario fits '$Scenarios'."; exit 1 }
 if ($Journal | Where-Object Result -eq 'failed') { exit 1 }
+exit 0 # else the code of the last program, which is not ours

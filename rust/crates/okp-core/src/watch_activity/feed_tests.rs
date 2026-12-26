@@ -2,6 +2,12 @@ use super::*;
 use crate::history::{FileEntry, History};
 
 const NOW: i64 = 1_800_000_000;
+/// Copies are matched by absolute paths alone, and Windows has none without a drive.
+const FEATURE: &str = if cfg!(windows) {
+    r"C:\media\Feature.mkv"
+} else {
+    "/media/Feature.mkv"
+};
 
 fn watch(history: &mut History, path: &str, position: f64, ago: i64) {
     history.files.insert(
@@ -236,7 +242,7 @@ fn the_title_is_not_a_timeline_identity() {
 #[test]
 fn verified_copies_expand_at_the_latest_date_without_moving_positions_between_views() {
     let mut history = History::default();
-    let path = "/media/Feature.mkv";
+    let path = FEATURE;
     watch(&mut history, path, 1560.0, 10);
     watch(&mut history, "/media/Another.mkv", 720.0, 20);
     let mut movie = remote("b", 86_400);
@@ -304,7 +310,7 @@ fn finished_short_clips_can_be_grouped_but_completed_features_stay_separate() {
 #[test]
 fn ambiguous_and_nonlocal_copy_claims_never_merge() {
     let mut history = History::default();
-    let path = "/media/Feature.mkv";
+    let path = FEATURE;
     let url = "https://example.org/Feature.mkv";
     watch(&mut history, path, 1560.0, 10);
     watch(&mut history, url, 1320.0, 20);

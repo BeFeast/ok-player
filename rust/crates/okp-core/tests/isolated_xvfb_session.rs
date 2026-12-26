@@ -344,9 +344,17 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
     // smoke has to come back from Home; 4 is the top bar of Home.
     for (fault, complaint) in [
         ("", ""),
+        // The window manager takes the pointer late, and the button is still down.
+        ("late-1", ""),
+        ("late-3", ""),
         ("stays-1", "video-surface-drag did not move the window"),
+        (
+            "stays-2",
+            "the drag to be cancelled did not move the window",
+        ),
+        ("stays-3", "post-cancel-drag did not move the window"),
         ("stays-4", "dragging the top bar of Home did not move"),
-        ("no-way-back", "post-cancel-drag sequence 3 did not"),
+        ("no-way-back", "Home is still shown after"),
         ("lost-1", "video-surface-drag sequence 1 did not"),
         ("lost-2", "Escape-cancelled drag sequence 2 did not"),
         ("lost-3", "post-cancel-drag sequence 3 did not"),
@@ -367,8 +375,31 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
         assert_eq!(results.exists(), passed, "{fault}");
         if passed {
             let results = run.read("results.txt");
+            let (measured, verdicts): (Vec<_>, Vec<_>) = results
+                .lines()
+                .partition(|line| line.contains("_ms=") || line.contains("_clicks="));
+            let measured: Vec<_> = measured
+                .iter()
+                .map(|line| line.split_once('=').unwrap())
+                .collect();
             assert_eq!(
-                results.split_whitespace().collect::<Vec<_>>().join(" "),
+                measured.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+                [
+                    "video_surface_drag_moved_after_ms",
+                    "cancelled_drag_moved_after_ms",
+                    "return_to_video_clicks",
+                    "post_cancel_drag_moved_after_ms",
+                    "home_top_bar_moved_after_ms",
+                ],
+                "{fault}"
+            );
+            assert!(
+                measured.iter().all(|(_, number)| {
+                    number.parse::<u64>().is_ok_and(|number| number <= 10_000)
+                })
+            );
+            assert_eq!(
+                verdicts.join(" "),
                 "video_surface_handoff_survival=pass video_surface_drag_handoff=observed \
                  compositor_cancel_survival=pass compositor_cancel_drag_handoff=observed \
                  post_cancel_drag=pass post_cancel_drag_handoff=observed \
@@ -919,7 +950,7 @@ const FAKE_COMMANDS: &str = "bin/xfwm4 bin/xprop bin/xdotool bin/xwininfo bin/im
     bin/xvfb-run bin/dbus-run-session bin/cc bin/pkg-config bin/player
     scripts/run-linux-isolated-xvfb-session.sh scripts/run-linux-isolated-dbus-session.sh
     scripts/wait-for-x11-app-clear.sh scripts/wait-for-dbus-names-clear.sh
-    scripts/generate-linux-acceptance-media.sh";
+    scripts/generate-linux-acceptance-media.sh scripts/make-linux-long-video-fixture.sh";
 
 const FAKE_DESKTOP: &str = r#"#!/usr/bin/env bash
 set -euo pipefail
@@ -944,6 +975,7 @@ case "$name" in
       "$*" == '-root _NET_SUPPORTING_WM_CHECK' ]] && echo 'WM_CHECK: window id # 0x2000' ;;
   pkg-config) [[ "$*" != *--libs* ]] || echo -lX11 ;;
   cc) log "cc $*" ;;
+  make-linux-long-video-fixture.sh) mkdir -p "$(dirname "$1")"; : >"$1" ;;
   import|ffmpeg) log "$name $*"; : >"${!#}" ;;
   magick) [[ "$*" == *playing* ]] && echo 0 || echo 1 ;;
   xwininfo)
@@ -964,13 +996,17 @@ case "$name" in
     echo 'Software renderer: backend=libmpv-software format=bgr0 scene-renderer=cairo'
     echo 'interaction: geometry part=idle-footer-0 local-x=0.0 local-y=0.0 w=1280.0 h=56.0'
     echo 'interaction: geometry part=idle-footer-button-0 local-x=900.0 local-y=8.0 w=40.0 h=40.0'
+    if [[ -n "${OKP_DEBUG_PLAYLIST_SMOKE:-}" ]]; then
+      echo 'interaction: geometry part=welcome interactive=0'
+      echo 'playlist-smoke: file-loaded'
+    fi
     readlink "/proc/$$/fd/1" >"$WORLD/app-log"
     echo "$PPID" >"$WORLD/app-pid"
     log "player flatpak=${FLATPAK_ID:-} dri=${OKP_TEST_DRI_DEVICE_ROOT:-} $*"
     [[ "$FAULT" == player-exits ]] && { rm "$WORLD/app-log"; exit 1; }
     exec >/dev/null 2>&1
     trap 'rm -f "$WORLD/app-log"; exit 0' TERM
-    for _ in {1..1500}; do /bin/sleep 0.02; done ;;
+    for _ in {1..3000}; do /bin/sleep 0.02; done ;;
   xdotool)
     [[ -s "$WORLD/app-log" ]] || { [[ "$1" != search ]]; exit; }
     die() {
@@ -989,13 +1025,17 @@ case "$name" in
       mousemove_relative*)
         [[ "$FAULT" == "lost-$drag" || -e "$WORLD/on-home" || -e "$WORLD/moving-$drag" ]] ||
           event " sequence=$drag"
-        : >"$WORLD/moving-$drag" ;;
+        echo step >>"$WORLD/moving-$drag"
+        # The window follows what the player has handed over, and only while the button is down.
+        [[ "$FAULT" == "lost-$drag" || "$FAULT" == "stays-$drag" || -e "$WORLD/on-home" ]] && exit 0
+        [[ "$FAULT" == "late-$drag" && "$(wc -l <"$WORLD/moving-$drag")" -lt 6 ]] && exit 0
+        echo "$((drag * 90))" >"$WORLD/left" ;;
       mouseup*)
-        [[ "$FAULT" == "stays-$drag" ]] || echo "$((drag * 90))" >"$WORLD/left"
         [[ "$FAULT" == no-end ]] || event "-end sequence=$drag"
         [[ "$FAULT" != "dies-in-$drag" ]] || die ;;
       *Escape*)
         [[ "$FAULT" != crash ]] || { die; exit; }
+        echo "$(((drag - 1) * 90))" >"$WORLD/left"
         : >"$WORLD/on-home"
         actions='geometry part=idle-actions-0 local-x=150.0 local-y=300.0 w=300.0 h=40.0'
         echo "interaction: $actions" >>"$(<"$WORLD/app-log")"

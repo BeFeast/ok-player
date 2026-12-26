@@ -427,6 +427,26 @@ impl State {
         restoring.filter(|(row, _)| self.playlist.list().current() == Some(row))
     }
 
+    /// The file of a Retry that stays alone in Up Next: an open of the source whose failure is shown,
+    /// which was opened without its folder. Opened as anything else it would bring that along, which
+    /// the viewer has not asked for.
+    pub(super) fn retry_alone(&self, command: &Command) -> Option<PlaylistItem> {
+        let Command::Open {
+            source,
+            resume_from: None,
+            audio_track: None,
+            subtitle_track: None,
+        } = command
+        else {
+            return None;
+        };
+        let file = source.to_item();
+        let again = self.end_failed
+            && self.playlist.is_alone(&file)
+            && self.machine.machine().snapshot().source.as_ref() == Some(&file);
+        again.then_some(file)
+    }
+
     /// Retry of the film that came back alone in Up Next, which opens it as anything else.
     pub(super) fn retries_restored(&self, command: &Command) -> Option<(PlaylistItem, f64)> {
         let Command::Open {

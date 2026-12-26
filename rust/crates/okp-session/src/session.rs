@@ -3258,8 +3258,12 @@ impl State {
                 self.relaunch.discard();
             }
         }
+        let alone = self.retry_alone(command);
         let result = self.forward(engine, command);
-        self.playlist.follow(command, &result);
+        match alone {
+            Some(file) => self.playlist.reopened_alone(file, &result),
+            None => self.playlist.follow(command, &result),
+        }
         if matches!(command, Command::Open { .. }) {
             self.new_queue_open(&result);
         } else if matches!(command, Command::Close {}) {

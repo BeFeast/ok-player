@@ -1123,32 +1123,46 @@ mod tests {
             view.save_cache();
             view.render();
             window.present();
-            settle_main_loop(25);
             let saved = view.data.borrow().store.feed_cache_path();
-            let on_disk = || {
-                std::fs::read_to_string(&saved)
-                    .unwrap()
-                    .contains("vidOne00001")
-            };
+            let on_disk = || holds(&saved, "vidOne00001");
+            until("the lists are saved", || on_disk() == Some(true));
             assert_eq!(view.cards.borrow().len(), 1);
-            assert!(on_disk());
 
             // The same sign-in once more.
             view.account_changed();
             assert_eq!(view.cards.borrow().len(), 0);
-            settle_main_loop(25);
-            assert_eq!(view.cards.borrow().len(), 1);
+            until("the sign-in is known", || view.cards.borrow().len() == 1);
+            assert_eq!(on_disk(), Some(true));
 
             choose(file("two"));
             view.account_changed();
             assert_eq!(view.cards.borrow().len(), 0);
             // What the viewer opens meanwhile does not call the look off.
             view.generation.set(view.generation.get() + 1);
+            // They were there until now, so only a write that has gone through ends this.
+            until("the lists leave the disk", || on_disk() == Some(false));
             settle_main_loop(25);
             assert_eq!(view.cards.borrow().len(), 0);
-            assert!(!on_disk());
             window.close();
         });
+    }
+
+    /// Let the main loop turn until `done`. A thread reads and writes the files, and a busy machine
+    /// lets it wait.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never happened: {what}"
+            );
+            settle_main_loop(1);
+        }
+    }
+
+    /// Whether the saved lists hold `video`. `None` while there is no such file.
+    fn holds(saved: &Path, video: &str) -> Option<bool> {
+        Some(std::fs::read_to_string(saved).ok()?.contains(video))
     }
 
     #[test]
@@ -1204,30 +1218,23 @@ mod tests {
                 }
                 view.save_cache();
                 view.render();
-                settle_main_loop(25);
                 let saved = view.data.borrow().store.feed_cache_path();
-                let on_disk = || {
-                    std::fs::read_to_string(&saved)
-                        .unwrap()
-                        .contains("vidOther001")
-                };
-                assert!(on_disk() && view.cards.borrow().len() == 1);
+                let on_disk = || holds(&saved, "vidOther001");
+                until("the lists are saved", || on_disk() == Some(true));
+                assert_eq!(view.cards.borrow().len(), 1);
 
                 view.fetch(None, None);
                 if !stays {
                     view.generation.set(view.generation.get() + 1);
                     view.busy.set(false);
                 }
-                for _ in 0..200 {
-                    settle_main_loop(1);
-                    if served.is_finished() && !view.busy.get() {
-                        break;
-                    }
-                }
-                settle_main_loop(25);
-                assert!(served.is_finished());
+                until("YouTube has answered", || {
+                    served.is_finished() && !view.busy.get()
+                });
                 assert_eq!(served.join().unwrap().len(), requests);
-                assert!(!on_disk());
+                // They were there until now, so only a write that has gone through ends this.
+                until("the lists leave the disk", || on_disk() == Some(false));
+                settle_main_loop(25);
                 assert_eq!(view.cards.borrow().len(), 0);
             }
 

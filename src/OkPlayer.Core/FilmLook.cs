@@ -80,6 +80,10 @@ public sealed record FilmLook
     /// <summary>The files the viewer has added, in that order.</summary>
     public IReadOnlyList<string> SubtitleFiles { get; init; } = [];
 
+    /// <summary>The film was left like this in a private session, or was open in one. It does not serve to open the film anew
+    /// after that.</summary>
+    public bool OfSession { get; init; }
+
     /// <summary>For libmpv, once the film is being loaded and the defaults are set. What the viewer has not changed is left
     /// out: it may come from their mpv.conf.</summary>
     public IReadOnlyList<(string Name, string Value)> Properties
@@ -131,7 +135,8 @@ public sealed record MediaTrack(long Number, string? Language = null, bool Defau
 /// <summary>A track the viewer has chosen by hand, or -1 for none.</summary>
 /// <param name="Among">All that the file had to choose from.</param>
 /// <param name="Recorded">It is from History: the viewer goes on with a series where they have left it.</param>
-public sealed record HandTrack(int Number, IReadOnlyList<MediaTrack> Among, bool Recorded = false)
+/// <param name="OfSession">It was chosen in a private session. It goes on in the queue of that, and nowhere else.</param>
+public sealed record HandTrack(int Number, IReadOnlyList<MediaTrack> Among, bool Recorded = false, bool OfSession = false)
 {
     /// <summary>The number for a file with these tracks. "None" fits every file, as in libmpv.</summary>
     internal int? For(IReadOnlyList<MediaTrack> tracks) => Number < 0 || Among.SequenceEqual(tracks) ? Number : null;
@@ -142,6 +147,13 @@ public sealed record HandTracks(HandTrack? Audio = null, HandTrack? Subtitle = n
 {
     internal TrackChoice For(IReadOnlyList<MediaTrack> sounds, IReadOnlyList<MediaTrack> texts) =>
         new(Audio?.For(sounds), Subtitle?.For(texts), SecondSubtitle?.For(texts));
+
+    /// <summary>Without what was chosen in a private session.</summary>
+    /// <param name="before">What there was before that. It serves where nothing else was chosen since.</param>
+    public HandTracks Outside(HandTracks? before = null) =>
+        new(Of(Audio, before?.Audio), Of(Subtitle, before?.Subtitle), Of(SecondSubtitle, before?.SecondSubtitle));
+
+    private static HandTrack? Of(HandTrack? now, HandTrack? before) => now is null or { OfSession: true } ? before : now;
 }
 
 /// <summary>How the viewer has left a film whose title waits, for when it opens again.</summary>
@@ -180,6 +192,9 @@ public sealed class FilmTracks
     /// <summary>The film's own, to be set once it has loaded.</summary>
     public TrackChoice Choice { get; private set; } = new();
 
+    /// <summary>A private session is on.</summary>
+    public bool Private { get; set; }
+
     /// <summary>What the viewer has chosen by hand in this queue. Where they have not, what History had for the last entry that
     /// was watched before: they chose it then.</summary>
     public HandTracks ByHand { get; private set; } = new();
@@ -191,12 +206,18 @@ public sealed class FilmTracks
     /// <param name="look">What the same one had, when it is loaded once more.</param>
     /// <param name="back">What was parked and comes back, or null.</param>
     /// <param name="same">It is what was opened last. When that did not load, this one has what that one was to have.</param>
-    public FilmOpen Next(TrackChoice own, bool recorded, bool inQueue, FilmLook? look = null, ParkedLane? back = null, bool same = false)
+    /// <param name="anew">The viewer chooses it outside of a private session, so nothing of one goes along.</param>
+    public FilmOpen Next(TrackChoice own, bool recorded, bool inQueue, FilmLook? look = null, ParkedLane? back = null, bool same = false,
+        bool anew = false)
     {
         if (same && !_loaded)
             look ??= _with;
+        if (anew && look is { OfSession: true })
+            look = null;
         TrackChoice choice = look?.OfFilm ?? own;
         HandTracks byHand = back is not null ? back.ByHand ?? new() : look is not null || inQueue ? ByHand : new();
+        if (anew)
+            byHand = byHand.Outside();
         bool follows = inQueue && look is null && back is null;
         // A number that may be wrong is not given along. Loaded takes back one that was.
         return new(choice, look, byHand, follows, follows ? Following(choice, byHand, recorded) : choice, recorded && look is null);
@@ -211,6 +232,10 @@ public sealed class FilmTracks
             before = new(SecondSubtitle: own.Subtitle < 0 || before.SecondSubtitle == own.Subtitle ? null : before.SecondSubtitle);
         return own.Or(before);
     }
+
+    /// <summary>The queue goes on outside of the private session.</summary>
+    /// <param name="before">As for <see cref="HandTracks.Outside"/>.</param>
+    public HandTracks DropSession(HandTracks? before = null) => ByHand = ByHand.Outside(before);
 
     /// <summary>The film that opens next is one that waited.</summary>
     public void Resumes(FilmLeft left) => ByHand = left.ByHand ?? new();
@@ -281,7 +306,7 @@ public sealed class FilmTracks
     public void ChoseAudio(long number, IEnumerable<MediaTrack> sounds)
     {
         (Choice, _choseAudio) = (Choice with { Audio = null }, true);
-        ByHand = ByHand with { Audio = new((int)number, Listed(sounds)) };
+        ByHand = ByHand with { Audio = new((int)number, Listed(sounds), OfSession: Private) };
     }
 
     /// <summary>The viewer chooses a subtitle, or -1 for none. No other is chosen or added for them any more. The sound stays
@@ -294,7 +319,7 @@ public sealed class FilmTracks
         MediaTrack[] all = [.. texts];
         // The next episode does not have a file of the viewer.
         _adds &= second;
-        HandTrack? chosen = all.Any(track => track.Number == number && IsAdded(track)) ? null : new((int)number, Listed(all));
+        HandTrack? chosen = all.Any(track => track.Number == number && IsAdded(track)) ? null : new((int)number, Listed(all), OfSession: Private);
         ByHand = second ? ByHand with { SecondSubtitle = chosen } : ByHand with { Subtitle = chosen };
     }
 

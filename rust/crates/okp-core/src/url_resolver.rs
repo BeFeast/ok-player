@@ -3064,16 +3064,18 @@ mv where.part where
     fn discover_yt_dlp_in_requires_executable_regular_file() {
         let root = tempfile::tempdir().expect("tempdir");
         let bin = root.path().join("bin");
-        let fallback = root.path().join("homebrew/bin");
+        let fallback = root.path().join("homebrew").join("bin");
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&fallback).unwrap();
 
+        // Windows tells a program by its name, the others by its permissions.
+        let program = format!("{YOUTUBE_RESOLVER}{}", std::env::consts::EXE_SUFFIX);
         let non_exec = bin.join(YOUTUBE_RESOLVER);
         fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
 
-        let exec_tool = fallback.join(YOUTUBE_RESOLVER);
+        let exec_tool = fallback.join(program);
         fs::write(&exec_tool, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         fs::set_permissions(&exec_tool, fs::Permissions::from_mode(0o755)).unwrap();

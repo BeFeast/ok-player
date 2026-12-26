@@ -16,11 +16,12 @@ status=0
 env __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run -a --server-args='-screen 0 1600x1000x24 -nolisten tcp' \
-  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE' || status=$?
+  dbus-run-session -- bash -s -- "$BINARY" "$OUT_DIR" "$ROOT/scripts/smoke-wait.sh" >"$OUT_DIR/session.log" 2>&1 <<'SMOKE' || status=$?
 set -euo pipefail
 
 BINARY="$1"
 OUT_DIR="$2"
+source "$3"
 export GDK_BACKEND=x11
 export GTK_USE_PORTAL=0
 export NO_AT_BRIDGE=1
@@ -72,12 +73,23 @@ geometry() {
   xwininfo -id "$window_id" | awk '/Width:/ { w=$2 } /Height:/ { h=$2 } END { print w, h }'
 }
 
-# The size once it is another one than "$1 $2". A busy machine takes its time for the next
-# frame; a size that never changes is returned as it is.
+now_ms() {
+  local micro="${EPOCHREALTIME/[.,]/}"
+  echo "$((micro / 1000))"
+}
+
+# The size once it is another one than "$1 $2". A busy machine takes its time for the next frame,
+# but a window that follows after more than 10 s is broken for a viewer: the size is then returned
+# as it was.
 next_geometry() {
-  local size
-  for _ in $(seq 1 60); do
+  local size started
+  started="$(now_ms)"
+  while true; do
     size="$(geometry)"
+    if (($(now_ms) - started > 10000)); then
+      size="$1 $2"
+      break
+    fi
     [[ "$size" == "$1 $2" ]] || break
     sleep 0.05
   done
@@ -91,15 +103,25 @@ sleep 0.2
 xdotool keydown Shift_L
 sleep 0.1
 xdotool mousedown 1
-sleep 0.2
+# The player measures from where the pointer is when it takes the press. A move that comes before
+# that is not part of the resize.
+smoke_wait "the player takes the corner (resize session begin)" "$app_pid" \
+  smoke_file_has "$OUT_DIR/app.log" 'resize session begin ' || {
+  xdotool mouseup 1
+  exit 1
+}
 
 previous_w=$start_w
 previous_h=$start_h
 : >"$OUT_DIR/locked-samples.txt"
+steps_ms=()
 # Not along the diagonal of the window: there a resize without the lock keeps the shape too.
 for _ in 1 2 3 4; do
+  moved_at="$(now_ms)"
   xdotool mousemove_relative --sync -- -40 -8
   read -r width height < <(next_geometry "$previous_w" "$previous_h")
+  steps_ms+=("$(($(now_ms) - moved_at))")
+  echo "steps_ms=${steps_ms[*]}"
   printf '%s %s\n' "$width" "$height" >>"$OUT_DIR/locked-samples.txt"
   (( width < previous_w && height < previous_h )) || {
     echo "Locked resize was not monotonic: ${previous_w}x${previous_h} -> ${width}x${height}" >&2
@@ -115,12 +137,14 @@ for _ in 1 2 3 4; do
 done
 
 xdotool keyup Shift_L
+moved_at="$(now_ms)"
 xdotool mousemove_relative --sync -- 0 40
 read -r released_w released_h < <(next_geometry "$previous_w" "$previous_h")
+steps_ms+=("$(($(now_ms) - moved_at))")
 xdotool mouseup 1
-printf 'start=%sx%s\nlocked=%sx%s\nreleased=%sx%s\n' \
+printf 'start=%sx%s\nlocked=%sx%s\nreleased=%sx%s\nsteps_ms=%s\n' \
   "$start_w" "$start_h" "$previous_w" "$previous_h" "$released_w" "$released_h" \
-  >"$OUT_DIR/geometry.txt"
+  "${steps_ms[*]}" | tee "$OUT_DIR/geometry.txt"
 
 (( released_w == previous_w && released_h > previous_h )) || {
   echo "Shift release did not continue freeform from the reached size: locked=${previous_w}x${previous_h} released=${released_w}x${released_h}" >&2
@@ -133,4 +157,5 @@ if (( status != 0 )); then
   exit "$status"
 fi
 
+grep '^steps_ms=' "$OUT_DIR/geometry.txt"
 echo "Shift-resize X11 smoke passed: $OUT_DIR"

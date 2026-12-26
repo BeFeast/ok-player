@@ -1255,10 +1255,13 @@ pub struct PreparedSave {
 
 /// Windows refuses to move or replace a file that another program has open, as a virus scanner does
 /// with a new one for a moment. Waits, and says whether to try again.
+///
+/// `tries` starts at 0, or at [`TRIED`] when nobody shall wait: it was refused before, and is tried
+/// again later.
 pub(crate) fn refused_for_now(error: &io::Error, tries: &mut u32) -> bool {
     const SHARING_VIOLATION: i32 = 32;
     let again = cfg!(windows)
-        && *tries < 8
+        && *tries < TRIED
         && (error.kind() == ErrorKind::PermissionDenied
             || error.raw_os_error() == Some(SHARING_VIOLATION));
     if again {
@@ -1268,12 +1271,22 @@ pub(crate) fn refused_for_now(error: &io::Error, tries: &mut u32) -> bool {
     again
 }
 
+pub(crate) const TRIED: u32 = 8;
+
 impl PreparedSave {
     pub fn commit(self) -> io::Result<()> {
-        let (mut staged, mut tries) = (self.staged, 0);
+        self.commit_with(0)
+    }
+
+    fn commit_with(self, mut tries: u32) -> io::Result<()> {
+        let mut staged = self.staged;
         loop {
             match staged.persist(&self.path) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    #[cfg(test)]
+                    tests::HELD.set(tests::HELD.get() || tests::HELD_ONCE_WRITTEN.get());
+                    return Ok(());
+                }
                 Err(refusal) if refused_for_now(&refusal.error, &mut tries) => {
                     staged = refusal.file;
                 }
@@ -1384,11 +1397,12 @@ pub fn take(config_dir: &Path) -> io::Result<Option<ResumeQueue>> {
 /// - it is taken away when its queue is shown, before anything of it opens: a file that ends the
 ///   player is not opened again by the next launch;
 /// - it goes when something else really opens outside of a private session, when History is cleared
-///   or loses a row of it, and when resuming is switched off;
+///   or loses a row of it, and when resuming is switched off. What such a session opened is not that,
+///   also when it is closed, ends or moves on after the session, and closing an empty window is not;
 /// - a file that went to the Trash is taken out of it, and the rest stays.
 ///
 /// Whoever takes it first has the queue, and nobody takes a document that was saved since.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Unshown {
     path: PathBuf,
     slot: Slot,
@@ -1441,7 +1455,7 @@ const SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
 /// worker does that.
 pub fn claim(config_dir: &Path) -> io::Result<Option<(Unshown, WaitingQueue)>> {
     sweep_taken(config_dir);
-    let found = unshown(config_dir, Slot::Shared)?;
+    let found = unshown(config_dir, Slot::Shared, 0)?;
     if found.is_none() {
         let path = state_path(config_dir, Slot::Shared)?;
         if path.is_symlink() {
@@ -1451,8 +1465,12 @@ pub fn claim(config_dir: &Path) -> io::Result<Option<(Unshown, WaitingQueue)>> {
     Ok(found)
 }
 
-fn unshown(config_dir: &Path, slot: Slot) -> io::Result<Option<(Unshown, WaitingQueue)>> {
-    let Some(stored) = waiting(config_dir, slot)? else {
+fn unshown(
+    config_dir: &Path,
+    slot: Slot,
+    tries: u32,
+) -> io::Result<Option<(Unshown, WaitingQueue)>> {
+    let Some(stored) = waiting_with(config_dir, slot, tries)? else {
         return Ok(None);
     };
     let document = Unshown {
@@ -1485,8 +1503,19 @@ pub fn all_unshown(config_dir: &Path) -> Vec<Unshown> {
 
 /// Take the rows of the local file `gone` out of one of the documents.
 pub fn leave_out(config_dir: &Path, slot: Slot, gone: &Path) -> io::Result<()> {
-    if let Some((document, _)) = unshown(config_dir, slot)? {
-        document.without_file(gone)?;
+    leave_all_out(config_dir, slot, &[gone.to_owned()], 0)
+}
+
+/// [`leave_out`] for several files at once. For `tries` see [`refused_for_now`].
+pub(crate) fn leave_all_out(
+    config_dir: &Path,
+    slot: Slot,
+    gone: &[PathBuf],
+    tries: u32,
+) -> io::Result<()> {
+    if let Some((document, stored)) = unshown(config_dir, slot, tries)? {
+        drop(stored); // Windows replaces no file that is open, also here
+        document.without_files(gone, tries)?;
     }
     Ok(())
 }
@@ -1494,10 +1523,22 @@ pub fn leave_out(config_dir: &Path, slot: Slot, gone: &Path) -> io::Result<()> {
 impl Unshown {
     /// Remove this document. False when another launch has it, or a newer one is at its place.
     pub fn take_away(&self) -> io::Result<bool> {
+        self.take_away_with(0)
+    }
+
+    /// [`Self::take_away`]. For `tries` see [`refused_for_now`].
+    pub(crate) fn take_away_with(&self, tries: u32) -> io::Result<bool> {
         self.take_away_by(
             |from, to| fs::rename(from, to),
             |path| fs::remove_file(path),
+            tries,
         )
+    }
+
+    /// Whether it is the one of `slot`.
+    #[must_use]
+    pub fn is_in(&self, slot: Slot) -> bool {
+        self.slot == slot
     }
 
     /// An error leaves the document at its place, for the next launch or another try.
@@ -1505,16 +1546,15 @@ impl Unshown {
         &self,
         mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
         mut remove: impl FnMut(&Path) -> io::Result<()> + Send + 'static,
+        first: u32,
     ) -> io::Result<bool> {
         #[cfg(test)]
-        if tests::HELD.get() {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
+        tests::ask(first)?;
         let folder = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
         // Two launches cannot both rename it.
         let taken = tempfile::Builder::new().prefix(TAKEN).tempfile_in(folder)?;
         let taken = taken.into_temp_path();
-        let mut tries = 0;
+        let mut tries = first;
         loop {
             match rename(&self.path, &taken) {
                 Ok(()) => break,
@@ -1539,7 +1579,7 @@ impl Unshown {
             Err(e) if e.error.kind() == ErrorKind::NotFound => return Ok(false),
             taken => taken.map_err(|e| e.error)?,
         };
-        let mut tries = 0;
+        let mut tries = first;
         loop {
             match remove(&taken) {
                 Ok(()) => return Ok(true),
@@ -1566,7 +1606,14 @@ impl Unshown {
 
     /// The local file `gone` is in the Trash: take its rows out, without asking the disk of the
     /// other files. `None` when the document went with it, as the queue stopped in that file.
+    ///
+    /// The document stays as old as it is: which one was saved last does not change ([`latest`]).
     pub fn without_file(&self, gone: &Path) -> io::Result<Option<Self>> {
+        self.without_files(&[gone.to_owned()], 0)
+    }
+
+    /// [`Self::without_file`] for several files at once. For `tries` see [`refused_for_now`].
+    pub(crate) fn without_files(&self, gone: &[PathBuf], tries: u32) -> io::Result<Option<Self>> {
         let folder = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
         let same = |generation| Self {
             path: self.path.clone(),
@@ -1574,8 +1621,8 @@ impl Unshown {
             generation,
         };
         let now = |stored: &WaitingQueue| Generation::of(&stored.1);
-        let Some(stored) = waiting(folder, self.slot)?.filter(|it| now(it) == self.generation)
-        else {
+        let stored = waiting_with(folder, self.slot, tries)?;
+        let Some(stored) = stored.filter(|it| now(it) == self.generation) else {
             return Ok(None); // it is not this one any more
         };
         let generation = now(&stored);
@@ -1584,16 +1631,24 @@ impl Unshown {
             return Ok(Some(same(generation)));
         };
         let rows = queue.entries.len();
-        let Some(queue) = queue.without_file(gone) else {
-            self.take_away()?;
+        let left = gone
+            .iter()
+            .try_fold(queue, |queue, gone| queue.without_file(gone));
+        let Some(queue) = left else {
+            self.take_away_with(tries)?;
             return Ok(None);
         };
         if queue.entries.len() == rows {
             return Ok(Some(same(generation)));
         }
-        stage(folder, self.slot, &queue, current)?.commit()?;
-        let written = waiting(folder, self.slot)?;
-        Ok(written.map(|stored| same(now(&stored))))
+        let staged = stage(folder, self.slot, &queue, current)?;
+        if let Some(saved) = self.generation.modified {
+            staged.staged.as_file().set_modified(saved)?;
+        }
+        staged.commit_with(tries)?;
+        // Not opened: another program may have it open by now, and this launch has to know its own
+        // document again.
+        Ok(at_its_place(folder, self.slot))
     }
 }
 
@@ -1602,11 +1657,13 @@ impl Unshown {
 pub struct WaitingQueue(File, fs::Metadata, Slot);
 
 pub fn waiting(config_dir: &Path, slot: Slot) -> io::Result<Option<WaitingQueue>> {
+    waiting_with(config_dir, slot, 0)
+}
+
+fn waiting_with(config_dir: &Path, slot: Slot, mut tries: u32) -> io::Result<Option<WaitingQueue>> {
     #[cfg(test)]
-    if tests::HELD.get() {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    let (path, mut tries) = (state_path(config_dir, slot)?, 0);
+    tests::ask(tries)?;
+    let path = state_path(config_dir, slot)?;
     loop {
         match open_regular(&path) {
             Ok(opened) => return Ok(opened.map(|(file, meta)| WaitingQueue(file, meta, slot))),
@@ -1743,7 +1800,16 @@ pub fn clear(config_dir: &Path) -> io::Result<()> {
 
 /// [`clear`] for one of the documents.
 pub fn clear_in(config_dir: &Path, slot: Slot) -> io::Result<()> {
-    let (path, mut tries) = (state_path(config_dir, slot)?, 0);
+    clear_with(config_dir, slot, 0)
+}
+
+/// [`clear_in`]. For `tries` see [`refused_for_now`].
+pub(crate) fn clear_with(config_dir: &Path, slot: Slot, mut tries: u32) -> io::Result<()> {
+    let path = state_path(config_dir, slot)?;
+    #[cfg(test)]
+    if path.exists() {
+        tests::ask(tries)?;
+    }
     loop {
         match fs::remove_file(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1761,6 +1827,20 @@ pub(crate) mod tests {
     thread_local! {
         /// Another program has the document open, and Windows lets nobody remove it.
         pub(crate) static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// It opens the next one as soon as that is written.
+        pub(crate) static HELD_ONCE_WRITTEN: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// How often Windows would have waited for it.
+        pub(crate) static WAITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The refusal of a document that is held, once every try is used up.
+    pub(super) fn ask(tries: u32) -> io::Result<()> {
+        if !HELD.get() {
+            return Ok(());
+        }
+        WAITS.set(WAITS.get() + TRIED - tries);
+        Err(ErrorKind::PermissionDenied.into())
     }
 
     fn fixture(root: &Path) -> ResumeQueue {
@@ -2769,7 +2849,11 @@ pub(crate) mod tests {
 
         // It stays at its place, and nothing beside it.
         let (document, _) = claim(config).unwrap().unwrap();
-        assert!(document.take_away_by(|_, _| refused(), |_| Ok(())).is_err());
+        assert!(
+            document
+                .take_away_by(|_, _| refused(), |_| Ok(()), 0)
+                .is_err()
+        );
         assert!(config.join(STATE).exists() && taken().is_empty());
 
         // It is off its place, and only cannot be deleted yet: its queue is shown once.
@@ -2785,6 +2869,7 @@ pub(crate) mod tests {
                 }
                 fs::remove_file(path)
             },
+            0,
         );
         assert!(taken_away.unwrap() && !config.join(STATE).exists());
         while tries.recv_timeout(Duration::from_secs(20)).unwrap() > 0 {}
@@ -3023,7 +3108,9 @@ pub(crate) mod tests {
         let mut queue = fixture(dir.path());
         let gone = dir.path().join("gone.flac");
         queue.entries.insert(0, Entry::Local(gone.clone()));
-        queue.entries.push(Entry::Local("/other.flac".into()));
+        queue
+            .entries
+            .push(Entry::Local(dir.path().join("other.flac")));
         queue.index = 1;
         save(&config, &queue).unwrap();
         let (document, _) = claim(&config).unwrap().unwrap();
