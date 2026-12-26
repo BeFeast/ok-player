@@ -202,6 +202,7 @@ public sealed partial class HistoryView : UserControl
                 When = HistoryFormat.WhenLabel(opened, now),
                 StateKind = state.Kind,
                 StateLabel = state.Label,
+                Duration = rec.Duration,
                 Percent = state.Percent,
                 PlaceholderGradient = AccentManager.PosterPlaceholderBrush(_allRows.Count),
                 AllowFind = !_history.Private,

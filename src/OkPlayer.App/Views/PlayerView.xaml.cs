@@ -1589,7 +1589,7 @@ public sealed partial class PlayerView : UserControl
             {
                 Path = path,
                 Title = string.IsNullOrEmpty(rec.Title) ? System.IO.Path.GetFileNameWithoutExtension(path) : rec.Title!,
-                Meta = rec.Duration > 0 ? FormatRuntime(rec.Duration) : string.Empty,
+                Meta = OkPlayer.Core.RecentsShelf.IsDurationKnown(rec.Duration) ? FormatRuntime(rec.Duration) : string.Empty,
                 TimeLeft = chip,
                 Progress = progress,
                 PlaceholderGradient = AccentManager.PosterPlaceholderBrush(Recents.Count),

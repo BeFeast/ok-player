@@ -308,6 +308,7 @@ public sealed class YouTubeBrowserTests : IDisposable
         Assert.Equal(("2:05", "", "2 days ago · 1K views"),
             (YouTubeText.Length(card), YouTubeText.Badge(card), YouTubeText.Detail(card)));
         Assert.Equal("1:02:03", YouTubeText.Length(card with { Duration = 3723 }));
+        Assert.Equal(("", ""), (YouTubeText.Length(card with { Duration = 0 }), YouTubeText.Length(card with { Duration = -1 })));
         Assert.Equal(("", "LIVE"), (YouTubeText.Length(card with { Duration = null }), YouTubeText.Badge(card with { Live = true })));
         Assert.Equal("Video a, Channel, SHORT, 2:05, 1K views, 40% watched, In Watch Later",
             YouTubeText.Spoken(card with { Short = true, Published = null, Percent = 40, Later = true }));
