@@ -9170,10 +9170,12 @@ impl State {
         }
         match command {
             Command::Open {
+                source,
                 audio_track,
                 subtitle_track,
                 ..
             } => {
+                self.opened_film(source);
                 self.load = load;
                 self.pending_tracks = [
                     (TrackKind::Audio, *audio_track),

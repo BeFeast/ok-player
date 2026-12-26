@@ -13,9 +13,11 @@ final class SavedPlaylistController {
     private var profile: String?
     /// A film goes on under a new content policy. It still ends with the account and in a private session.
     private var keepsFilm = false
+    /// The profile is gone only until the server answers the new content policy.
+    private var awaitsPolicy = false
     private var preview: Task<Void, Never>?
     private var action: Task<Void, Never>?
-    private weak var saveSheet: NSWindow?
+    weak var saveSheet: NSWindow?
 
     func connect(_ app: PlayerApp, directory: URL) {
         self.app = app
@@ -63,7 +65,9 @@ final class SavedPlaylistController {
         let library = app.jellyfinLibrary
         let active = guest || library.applyingVisibility || library.user == nil ? nil : library.playlistProfile
         let stays = !guest && library.user != nil
-        let revokes = (profile != nil && profile != active) || (keepsFilm && !stays)
+        // Once another title plays, the row of that film goes with the next policy of the viewer.
+        let anew = library.applyingVisibility || library.payingPolicy
+        let revokes = (profile != nil && profile != active) || (keepsFilm && (anew || !stays))
         if revokes { keepsFilm = stays }
         if revokes, let queue = app.upNext.revokeJellyfinStreams(keepsFilm: stays, onStop: app.navigation.clear) {
             app.client?.store.replace(playlist: queue)
@@ -78,8 +82,16 @@ final class SavedPlaylistController {
             else { model.save = nil }
         }
         app.upNext.panel.librarySavingAllowed = !guest && !guestQueue
+        if !stays { awaitsPolicy = false }
         guard guest != model.isPrivate || active != profile else { return }
+        let isBack = awaitsPolicy && active != nil
+        awaitsPolicy = stays && active == nil
         profile = active
+        if isBack {
+            // The same account, and nobody touched the player: only what is listed changes.
+            if presented { load() }
+            return
+        }
         action?.cancel()
         preview?.cancel()
         if let saveSheet { saveSheet.sheetParent?.endSheet(saveSheet, returnCode: .cancel) }

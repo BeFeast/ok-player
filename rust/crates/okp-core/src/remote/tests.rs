@@ -771,7 +771,8 @@ fn a_player_whose_policy_did_not_get_through_does_not_ask_for_a_sign_in() {
         ],
     );
     let (player, token) = Player::with_library(&client);
-    let policy = json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]});
+    let policy =
+        json!({"action":"visibility","libraries":true,"show_adult":true,"private_libraries":[]});
     let failed = window(&mut client.lock().unwrap(), policy.clone());
     assert!(failed["error"].is_string() && failed["expired"] == false);
     let answer = player.get("/v1/browse?node=jellyfin.movies", &token);

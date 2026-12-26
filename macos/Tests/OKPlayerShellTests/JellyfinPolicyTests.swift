@@ -21,6 +21,7 @@ final class JellyfinPolicyTests: XCTestCase {
     private var holds = false
     private var held: [() -> Void] = []
     private var stops = 0
+    private var places: [Double] = []
     /// What the library put off, and for how long.
     private var later: [(after: TimeInterval, work: () -> Void)] = []
     private var folder: JellyfinNode!
@@ -38,7 +39,9 @@ final class JellyfinPolicyTests: XCTestCase {
             reply(JellyfinReply(items: [JellyfinTitle(
                 id: "found", title: request["query"] as? String ?? "", kind: "Movie", series: nil, overview: nil, year: 2026,
                 season: nil, episode: nil, duration: 7200, position: 0, progress: 0, artwork: false)]))
-        case "observe": reply(JellyfinReply(saved: true))
+        case "observe":
+            places.append(request["position"] as? Double ?? -1)
+            reply(JellyfinReply(saved: true))
         case "playlistentries": reply(JellyfinReply(playlistEntries: []))
         default: reply(JellyfinReply(items: []))
         }
@@ -281,6 +284,62 @@ final class JellyfinPolicyTests: XCTestCase {
         XCTAssertEqual(policies.count, 2)
         XCTAssertFalse(library.policyOwed)
         XCTAssertEqual(library.items.map(\.title), ["sea"])
+    }
+
+    /// The film ends at once, whatever the answer on its way will be, and the new list goes out behind it.
+    func testALibraryHiddenWhileThePolicyIsOnItsWayStopsTheFilmBeforeTheAnswer() throws {
+        owe()
+        library.setShowAdult(false)
+        XCTAssertEqual(stops, 0)
+        holds = true
+        policies = []
+        later.removeFirst(later.count - 1)
+        try passTime()
+        XCTAssertEqual(policies.count, 1)
+        library.refresh()
+        XCTAssertEqual(stops, 0)
+        library.privateLibraries = { ["films"] }
+        library.refresh()
+        XCTAssertEqual(stops, 1)
+        XCTAssertEqual(policies.count, 1)
+        try answerHeld() // the server is still away
+        XCTAssertEqual(policies.count, 2, "at once, not in 30 s")
+        XCTAssertEqual(policies.last?["private_libraries"] as? [String], ["films"])
+        XCTAssertTrue(later.isEmpty)
+        try answerHeld()
+        XCTAssertEqual(policies.count, 2)
+        XCTAssertEqual(later.count, 1)
+    }
+
+    func testAFilmPausedBeforeItsPolicyGotThroughKeepsItsPlace() throws {
+        signIn()
+        play(at: 100)
+        policy = away
+        library.setShowAdult(true)
+        play(at: 200)
+        play(.paused, at: 210)
+        XCTAssertEqual(places, [100])
+        policy = there
+        try passTime()
+        XCTAssertEqual(places, [100, 210], "also when the player says nothing more while it is paused")
+        library.observePlayback(SessionSnapshot(), privateSession: false)
+        XCTAssertEqual(places, [100, 210, 210])
+
+        // One that is over by then, or that nobody has started, is not followed.
+        for never in [false, true] {
+            library = JellyfinLibrary(send: server)
+            policy = there
+            signIn()
+            if never { play(.paused, at: 50) } else { play(at: 100) }
+            policy = away
+            library.setShowAdult(true)
+            if never { play(.paused, at: 50) } else { library.observePlayback(SessionSnapshot(), privateSession: false) }
+            places = []
+            policy = there
+            try passTime()
+            play(.paused, at: 60)
+            XCTAssertEqual(places, [], "never: \(never)")
+        }
     }
 
     func testTryAgainInAPrivateSessionAsksAlsoWhileAFilmIsOpen() {

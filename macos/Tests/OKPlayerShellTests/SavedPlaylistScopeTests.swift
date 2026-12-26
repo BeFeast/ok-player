@@ -108,6 +108,66 @@ final class SavedPlaylistScopeTests: XCTestCase {
         }
     }
 
+    /// The film is over, and its library is hidden while the server is away.
+    @MainActor
+    func testTheRowOfAFilmGoesWithItsHiddenLibraryOnceAnotherTitlePlays() throws {
+        for switches in [true, false] {
+            let fixture = try Fixture(current: 2)
+            defer { fixture.close() }
+            let library = fixture.app.jellyfinLibrary
+            library.later = { _, _ in }
+            fixture.answers = false
+            library.setShowAdult(true)
+            if !switches { library.setShowAdult(false) }
+            XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Film", "Clip", "Song"])
+            fixture.live.currentIndex = 2
+            library.privateLibraries = { ["films"] }
+            if switches { library.setShowAdult(false) } else { library.refresh() }
+            XCTAssertEqual(fixture.live.items.map(\.title), ["Song", "Clip", "Song"], "switches: \(switches)")
+            XCTAssertFalse(fixture.commands.contains(.close))
+            fixture.assertCachesFollowQueue()
+        }
+    }
+
+    /// The server comes back by itself while the viewer types a name or reads a playlist.
+    @MainActor
+    func testThePolicyThatGotThroughLeavesTheSheetAndThePageAlone() async throws {
+        let fixture = try Fixture(current: 3)
+        defer { fixture.close() }
+        let library = fixture.app.jellyfinLibrary, playlists = fixture.app.browser.playlists
+        let model = fixture.app.browser.chrome.saved
+        library.later = { _, _ in }
+        let store = SavedPlaylistStore(configDirectory: fixture.root)
+        let film = SavedPlaylistEntry(label: "Film", source: .jellyfin(profile: Fixture.adult, item: UUID(), edition: "cut"))
+        let clip = SavedPlaylistEntry(label: "Clip", source: .youtube(url: "https://www.youtube.com/watch?v=fixture0001"))
+        _ = try await store.saveSnapshot(label: "Evening", entries: [film])
+        _ = try await store.saveSnapshot(label: "Clips", entries: [clip])
+        fixture.answers = false
+        library.setShowAdult(true)
+        playlists.present()
+        for _ in 0..<500 where model.playlists.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let read = try XCTUnwrap(model.playlists.first)
+        XCTAssertEqual(read.label, "Clips")
+        model.select(read)
+        model.query = "Clips"
+        model.anchor = read.id
+        let parent = SheetParent(), sheet = Sheet()
+        sheet.attachedTo = parent
+        playlists.saveSheet = sheet
+        fixture.answers = true
+        library.refresh()
+        for _ in 0..<500 where model.playlists.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(Set(model.playlists.map(\.label)), ["Evening", "Clips"])
+        XCTAssertEqual(model.selection, read)
+        XCTAssertEqual(model.query, "Clips")
+        XCTAssertEqual(model.anchor, read.id)
+        XCTAssertEqual(parent.ended, 0)
+        // With the account they go.
+        library.signOut()
+        XCTAssertEqual(parent.ended, 1)
+        XCTAssertNil(model.selection)
+    }
+
     /// A song is withdrawn by the core with the policy it was given under.
     @MainActor
     func testASongOfTheLibraryEndsWithItsPolicy() throws {
@@ -140,6 +200,17 @@ final class SavedPlaylistScopeTests: XCTestCase {
         XCTAssertEqual(model.playlists.map(\.label), ["Evening"])
         XCTAssertNil(model.problem)
     }
+}
+
+/// Stands in for the window of the player. Neither is ever shown.
+private final class SheetParent: NSWindow {
+    var ended = 0
+    override func endSheet(_ sheetWindow: NSWindow, returnCode: NSApplication.ModalResponse) { ended += 1 }
+}
+
+private final class Sheet: NSWindow {
+    weak var attachedTo: NSWindow?
+    override var sheetParent: NSWindow? { attachedTo }
 }
 
 /// A real controller and hidden AppKit panel. Only server replies and the

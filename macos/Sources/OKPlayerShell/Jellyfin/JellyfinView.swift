@@ -260,8 +260,12 @@ struct JellyfinView: View {
                 // The bar above stays: a search or another shelf asks the server again too.
                 VStack(spacing: 12) {
                     Text(library.policyProblem ?? "").textSelection(.enabled).multilineTextAlignment(.center)
-                    if library.payingPolicy { ProgressView().controlSize(.small) }
-                    else { Button("Try Again", action: library.refresh) }
+                    // The button stays where it is, with the keyboard on it: the player asks by itself too.
+                    Button("Try Again", action: library.refresh)
+                        .overlay(alignment: .trailing) {
+                            ProgressView().controlSize(.small).opacity(library.payingPolicy ? 1 : 0)
+                                .accessibilityHidden(!library.payingPolicy).offset(x: 26)
+                        }
                 }
                 .padding(22).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {

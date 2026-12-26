@@ -629,6 +629,9 @@ final class JellyfinLibrary {
     }
 
     @ObservationIgnored private var armed: String?
+    /// What was followed when a new content policy was sent, and where it is since. It is followed again once the
+    /// policy got through, also when it is paused by then.
+    @ObservationIgnored private var followed: (sample: ViewingSample, moved: Bool)?
     /// What was open when the viewer cleared the places or switched the private session, or what the
     /// core refused: it is not followed again until it is opened anew.
     @ObservationIgnored private var clearedStream: String?
@@ -934,6 +937,22 @@ final class JellyfinLibrary {
         policyProblem = nil
         applyingVisibility = false
         busy = false
+        guard let film = followed, !privateSession, viewingWritable else { return }
+        followed = nil
+        guard armed == nil, film.sample.stream != clearedStream else { return }
+        armed = film.sample.stream
+        guard film.moved else { return }
+        lastSample = film.sample
+        lastSent = ProcessInfo.processInfo.systemUptime
+        sendSample(film.sample, stopped: false, finished: false)
+    }
+
+    /// A library that was hidden since may hold what plays. Its rows go with it.
+    private func endHidden(_ roots: Set<String>) {
+        guard !showAdult, !roots.isSubset(of: appliedPrivateLibraries) else { return }
+        followed = nil
+        stopDirectPlay()
+        viewingChanged?()
     }
 
     /// The account stays signed in. The old lists may hold what the new policy hides, so they are gone already.
@@ -968,19 +987,19 @@ final class JellyfinLibrary {
             answerWaiting(JellyfinReply(error: policyProblem))
             return
         }
-        // A folder that was hidden since may hold what plays.
-        if !showAdult, !roots.isSubset(of: appliedPrivateLibraries) { stopDirectPlay() }
         payingPolicy = true
+        endHidden(roots)
         transport(policyRequest(showAdult, libraries: Array(roots))) { [weak self, epoch = account] reply in
             guard let self, epoch == account else { return }
             payingPolicy = false
             if reply.expired == true { policyExpired(reply); return }
+            // Whatever this answer is, it is about the list from before.
+            if refreshesAgain { payPolicy(); return }
             if let error = reply.error {
                 policyIsOwed(error)
                 answerWaiting(JellyfinReply(error: policyProblem))
                 return
             }
-            if refreshesAgain { payPolicy(); return }
             policyApplied(reply, showsAdult: showAdult, roots: roots)
             visibilityChanged?()
             if playlistProfile != nil {
@@ -1040,7 +1059,13 @@ final class JellyfinLibrary {
         // A film that plays from its verified copy goes on. The core asks the new policy about it.
         let copy = privateSession ? nil : verifiedFile
         let closed = stop || hides ? lastPlace(besides: copy?.token) : nil
+        var goesOn = followed
+        if goesOn == nil, let stream = lastSample?.stream ?? armed {
+            goesOn = (lastSample ?? ViewingSample(stream: stream, position: 0, duration: 0, playing: false), false)
+        }
         clearCatalogue()
+        let ends = privateSession || ((stop || hides) && goesOn?.sample.stream != copy?.token)
+        followed = ends ? nil : goesOn
         verifiedFile = copy
         // Ahead of the policy, so the one the film was watched under still keeps its place.
         if let closed { sendSample(closed, stopped: true, finished: false) }
@@ -1636,7 +1661,9 @@ final class JellyfinLibrary {
     func refresh() {
         guard let user, !applyingVisibility, !previewing else { return }
         if policyOwed, !privateSession {
-            if payingPolicy { refreshesAgain = true } else { payPolicy() }
+            guard payingPolicy else { payPolicy(); return }
+            refreshesAgain = true
+            if let roots = try? privateLibraries() { endHidden(Set(roots)) }
             return
         }
         // Refresh the core's root membership snapshot before asking for rows.
@@ -2097,6 +2124,7 @@ final class JellyfinLibrary {
         sessionNotice = nil
         let stop = user != nil
         let closed = lastPlace()
+        followed = nil
         clearCatalogue()
         // Still ahead of the end of the login, so its place is kept.
         if let closed { sendSample(closed, stopped: true, finished: false) }
@@ -2351,6 +2379,7 @@ extension JellyfinLibrary {
     }
 
     func clearViewingHistory() {
+        followed = nil
         musicSession.clearRecentAlbums()
         seenPhotos = []
         // The places of every account go at once, before anything a server is still asked for. What is open
@@ -2447,16 +2476,14 @@ extension JellyfinLibrary {
                 reset()
             }
         }
+        if let film = followed { followed = guest ? nil : moved(film, to: snapshot) }
         guard !guest, viewingWritable, user != nil, !applyingVisibility else { return }
         if let source = snapshot.source, let episodeSource, episodeSource.stream != source.location,
            snapshot.status == .opening || snapshot.status == .playing {
             skipNextEpisode()
             self.episodeSource = nil
         }
-        var stream = snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
-        if let verifiedFile, snapshot.source?.kind == .local, snapshot.source?.location == verifiedFile.path {
-            stream = verifiedFile.token
-        }
+        let stream = followedStream(of: snapshot)
         // A decoder error can arrive with mpv's EOF. Preserve the last
         // measured time instead of reporting the duration as watched.
         let failedEnd = batch?.events.contains {
@@ -2507,6 +2534,24 @@ extension JellyfinLibrary {
             lastSent = now
             sendSample(sample, stopped: ended, finished: ended && finished)
         }
+    }
+
+    private func followedStream(of snapshot: SessionSnapshot) -> String? {
+        if let verifiedFile, snapshot.source?.kind == .local, snapshot.source?.location == verifiedFile.path {
+            return verifiedFile.token
+        }
+        return snapshot.source?.isJellyfinStream == true ? snapshot.source?.location : nil
+    }
+
+    /// Where a film is that goes on while its policy is on its way or owed. `nil` once it is over.
+    private func moved(_ film: (sample: ViewingSample, moved: Bool),
+                       to snapshot: SessionSnapshot) -> (sample: ViewingSample, moved: Bool)? {
+        guard followedStream(of: snapshot) == film.sample.stream,
+              snapshot.status == .playing || snapshot.status == .paused else { return nil }
+        guard let position = snapshot.timePos, let duration = snapshot.duration, duration > 0,
+              position.isFinite, duration.isFinite, position >= 0 else { return film }
+        let playing = snapshot.status == .playing && !snapshot.buffering
+        return (ViewingSample(stream: film.sample.stream, position: position, duration: duration, playing: playing), true)
     }
 
     /// A new source was opened by the viewer or came up in the queue, also when the player stays paused over it.
