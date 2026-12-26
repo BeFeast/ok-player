@@ -41,6 +41,16 @@ public static class HistoryFormat
     public static string RemovalLabel(HistoryEditResult result) => result == HistoryEditResult.NotSaved
         ? "Not removed: the history could not be saved. Try again" : "Removed from history";
 
+    /// <summary>What the viewer is told after "Remove" for all missing files. When none of them went, they need not be back:
+    /// their drive may have been taken away while the question was open.</summary>
+    public static string MissingRemovedLabel(HistoryEditResult result) => result switch
+    {
+        HistoryEditResult.Done => "Missing files removed from history",
+        HistoryEditResult.NoAnswer => "Nothing removed: the disk did not answer in time",
+        HistoryEditResult.NotSaved => "Nothing removed: the history could not be saved",
+        _ => "Nothing removed: the files may still be there",
+    };
+
     /// <summary>Whether what plays is written down, for the foot of Home and History.</summary>
     public static string RecordingLabel(bool isPrivate) => isPrivate ? "Private mode" : "Recording history";
 
