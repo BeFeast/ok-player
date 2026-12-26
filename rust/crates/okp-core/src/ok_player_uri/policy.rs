@@ -306,7 +306,7 @@ fn check_share_path(path: &str) -> Result<(), Reason> {
     // Windows drops dots and spaces at the end of a name, and these are no shares but devices.
     let share = share.trim_end_matches(['.', ' ']);
     if server.trim_matches(['.', ' ', '?']).is_empty()
-        || ["pipe", "mailslot"]
+        || ["pipe", "mailslot", "ipc$"]
             .iter()
             .any(|device| share.eq_ignore_ascii_case(device))
     {
@@ -560,6 +560,7 @@ mod tests {
             r"\\nas\pipe\a.mkv",
             r"\\nas\PIPE. \a.mkv",
             r"\\nas\mailslot\a.mkv",
+            r"\\nas\IPC$\a.mkv",
         ] {
             assert_eq!(kept(path), Err(Reason::DevicePath), "{path}");
         }

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using OkPlayer.App.Services;
 using OkPlayer.Core.Ffi;
 
 namespace OkPlayer.Core.Tests.Ffi;

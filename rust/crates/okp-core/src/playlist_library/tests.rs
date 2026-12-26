@@ -305,7 +305,11 @@ fn unsafe_or_incomplete_sources_reject_the_whole_operation() {
     for path in [
         PathBuf::from("relative.flac"),
         PathBuf::from("https://cdn.example/private.mp4"),
-        PathBuf::from("//server/share/song.flac"),
+        PathBuf::from(if cfg!(windows) {
+            "//?/C:/song.flac"
+        } else {
+            "//server/share/song.flac"
+        }),
         PathBuf::from("/music/../dev/stream.mp4"),
         std::env::temp_dir().join("nested.m3u"),
         std::env::temp_dir().join("token=private.mp4"),

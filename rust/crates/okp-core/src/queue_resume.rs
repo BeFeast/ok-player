@@ -2225,7 +2225,12 @@ pub(crate) mod tests {
         clear(config).unwrap();
         for bad in [
             PathBuf::from("relative.mp3"),
-            PathBuf::from("//server/share/song.mp3"),
+            // A list of the viewer may name a share on Windows.
+            PathBuf::from(if cfg!(windows) {
+                "//?/C:/song.mp3"
+            } else {
+                "//server/share/song.mp3"
+            }),
             PathBuf::from("file:///music/song.flac"),
             PathBuf::from("https://cdn.example/song.mp3"),
             PathBuf::from("okpjellyfin://session/song.mp3"),
