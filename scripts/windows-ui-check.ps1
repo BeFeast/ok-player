@@ -6269,6 +6269,7 @@ Scenario 'jellyfin-refused-loading' {
 
 # What the scenarios of the saved queue share. Dot-source it.
 function Use-SavedQueue {
+  $beforeClosing = $null
   $documents = { @(Get-ChildItem $Profiles -Filter 'queue-resume*.json' | ForEach-Object Name) -join ', ' }
   $list = Join-Path $Media 'saved-queue.m3u'
   '#EXTM3U', (Get-FilmPath $Films[1]), (Get-FilmPath $Films[3]) | Set-Content $list
@@ -6290,6 +6291,7 @@ function Use-SavedQueue {
     Send-Key 'Space' # else it plays on until it is closed
     Start-Sleep -Seconds 1
     $script:Left.Time = Get-PlayingTime
+    if ($beforeClosing) { & $beforeClosing }
     Stop-Player
     Write-Line "  left: $($Left.Rows), at $($Left.Time) s; on disk: $(& $documents)"
     Assert (& $documents) 'No document was left.'
@@ -6506,6 +6508,43 @@ Scenario 'silent-disk' {
     $Kept | Set-Content $Document -NoNewline
     Start-Player
     & $assertBack 'the start with the disk back'
+  }
+}
+Scenario 'share-queue' {
+  . Use-SavedQueue
+  foreach ($all in $true, $false) {
+    Step "a queue $($all ? 'from a network share' : 'with one file from a network share') is back at the next start" {
+      $share = { param([string]$Path) '\\localhost\' + $Path[0] + '$' + $Path.Substring(2) }
+      $one = & $share (Get-FilmPath $Films[1]); $two = & $share (Get-FilmPath $Films[3])
+      Assert (Test-Path $one) "There is no share: $one."
+      '#EXTM3U', ($all ? $one : (Get-FilmPath $Films[1])), $two | Set-Content $list
+      & $leave
+      Start-Player
+      & $assertBack 'the next start'
+      Stop-Player
+    }
+  }
+  Step 'a queue whose share goes away before the player is closed is back once the share is' {
+    $folder = Split-Path (Get-FilmPath $Films[1])
+    $connect = { New-SmbShare -Name 'okp-films' -Path $folder -ReadAccess (whoami) | Out-Null }
+    & $connect
+    try {
+      $one = "\\localhost\okp-films\$(Split-Path (Get-FilmPath $Films[1]) -Leaf)"
+      Assert (Test-Path $one) "There is no share: $one."
+      '#EXTM3U', $one, (Get-FilmPath $Films[3]) | Set-Content $list
+      $beforeClosing = { Remove-SmbShare -Name 'okp-films' -Force; Assert (-not (Test-Path $one)) 'The share is still there.' }
+      & $leave
+      $beforeClosing = $null
+      Start-Player
+      Start-Sleep -Seconds 2
+      Stop-Player
+      Write-Line "  after a start without the share, on disk: '$(& $documents)'"
+      & $connect
+      Assert (Test-Path $one) 'The share has not come back.'
+      Start-Player
+      & $assertBack 'the start with the share back'
+      Stop-Player
+    } finally { Remove-SmbShare -Name 'okp-films' -Force -ErrorAction Ignore }
   }
 }
 Scenario 'silent-disk-clear' {

@@ -281,6 +281,43 @@ pub(crate) fn check_path_syntax(path: &OsStr, flavor: PathFlavor) -> Result<(), 
     }
 }
 
+/// [`check_path_syntax`] for a list the viewer has made: Up Next of the last start, or a saved
+/// playlist. A file on a share that they opened belongs in it, so on Windows `\\server\share\…` is
+/// allowed. Nothing else is: a link, a playlist file or a page never gets the player to ask a server.
+pub(crate) fn check_kept_path(path: &OsStr, flavor: PathFlavor) -> Result<(), Reason> {
+    let text = match flavor {
+        PathFlavor::Windows => path.to_str(),
+        PathFlavor::Posix => None,
+    };
+    match check_path_syntax(path, flavor) {
+        Err(Reason::NetworkPath) => text.map_or(Err(Reason::NetworkPath), check_share_path),
+        result => result,
+    }
+}
+
+/// A path that [`check_windows_path`] has called a network path, so it has no NUL and no device prefix.
+fn check_share_path(path: &str) -> Result<(), Reason> {
+    let normalized = path.replace('/', "\\");
+    let mut parts = normalized[2..].splitn(3, '\\');
+    let mut part = || parts.next().filter(|part| !part.is_empty());
+    let (Some(server), Some(share), Some(file)) = (part(), part(), part()) else {
+        return Err(Reason::NetworkPath);
+    };
+    // Windows drops dots and spaces at the end of a name, and these are no shares but devices.
+    let share = share.trim_end_matches(['.', ' ']);
+    if server.trim_matches(['.', ' ', '?']).is_empty()
+        || ["pipe", "mailslot"]
+            .iter()
+            .any(|device| share.eq_ignore_ascii_case(device))
+    {
+        return Err(Reason::DevicePath);
+    }
+    if normalized.contains(':') {
+        return Err(Reason::AlternateDataStream);
+    }
+    check_windows_file_name(file)
+}
+
 fn check_posix_path(path: &[u8]) -> Result<(), Reason> {
     if path.contains(&0) {
         return Err(Reason::NulInPath);
@@ -339,9 +376,13 @@ fn check_windows_path(path: &str) -> Result<(), Reason> {
     if path[2..].contains(':') {
         return Err(Reason::AlternateDataStream);
     }
-    // Win32 drops trailing dots and spaces from the last component, so `list.m3u. ` opens
-    // `list.m3u`: judge the name Windows will open. The original path is still the target.
-    let name = last_component(bytes, b"/\\");
+    check_windows_file_name(path)
+}
+
+/// Win32 drops trailing dots and spaces from the last component, so `list.m3u. ` opens
+/// `list.m3u`: judge the name Windows will open. The original path is still the target.
+fn check_windows_file_name(path: &str) -> Result<(), Reason> {
+    let name = last_component(path.as_bytes(), b"/\\");
     let kept = name
         .iter()
         .rposition(|byte| !matches!(byte, b'.' | b' '))
@@ -496,6 +537,54 @@ mod tests {
         ] {
             assert_eq!(check_windows_path(path), Err(Reason::DevicePath), "{path}");
         }
+    }
+
+    #[test]
+    fn a_list_of_the_viewer_may_name_a_share_and_no_device() {
+        let kept = |path: &str| check_kept_path(OsStr::new(path), PathFlavor::Windows);
+        for path in [
+            r"C:\media\a.mkv",
+            r"\\nas\films\a.mkv",
+            r"\\nas\films\Winter 2024\Part one.MKV",
+            r"\\192.0.2.7\d$\a.mp4",
+            "//nas/films/a.mkv",
+        ] {
+            assert_eq!(kept(path), Ok(()), "{path}");
+        }
+        for path in [
+            r"\\?\C:\a.mkv",
+            r"\\?\UNC\nas\films\a.mkv",
+            r"\\.\PhysicalDrive0\a\a.mkv",
+            r"\??\C:\a.mkv",
+            r"\\. \films\a.mkv",
+            r"\\nas\pipe\a.mkv",
+            r"\\nas\PIPE. \a.mkv",
+            r"\\nas\mailslot\a.mkv",
+        ] {
+            assert_eq!(kept(path), Err(Reason::DevicePath), "{path}");
+        }
+        for path in [
+            r"\\nas",
+            r"\\nas\films",
+            r"\\nas\films\",
+            r"\\nas\\a.mkv",
+            r"\\\nas\a.mkv",
+        ] {
+            assert_eq!(kept(path), Err(Reason::NetworkPath), "{path}");
+        }
+        for (path, reason) in [
+            (r"\\nas\films\a.mkv:hidden", Reason::AlternateDataStream),
+            (r"\\nas\films\list.m3u", Reason::PlaylistTarget),
+            (r"\\nas\films\list.m3u. ", Reason::PlaylistTarget),
+            (r"\\nas\films\a.srt", Reason::SubtitleTarget),
+            (r"\\nas\films\run.exe", Reason::NotMediaFile),
+            (r"\films\a.mkv", Reason::RelativePath),
+            ("C:a.mkv", Reason::DriveRelativePath),
+        ] {
+            assert_eq!(kept(path), Err(reason), "{path}");
+        }
+        let posix = check_kept_path(OsStr::new("//nas/a.mkv"), PathFlavor::Posix);
+        assert_eq!(posix, Err(Reason::NetworkPath));
     }
 
     #[test]

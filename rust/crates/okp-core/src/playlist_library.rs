@@ -3,7 +3,7 @@
 //! Pass display labels and stable identities, never decoder handoffs or
 //! credentials. Resolve unavailable media at playback time, not on load.
 use crate::managed_tools::{ManagedTool, ToolSpec};
-use crate::ok_player_uri::policy::{PathFlavor, check_path_syntax};
+use crate::ok_player_uri::policy::{PathFlavor, check_kept_path};
 use crate::url_resolver::youtube_playlist::{FlatPlaylist, PlaylistPage};
 use crate::url_resolver::{ResolveControl, UrlResolverConfig, discover_yt_dlp};
 use crate::{jellyfin, youtube_access::YoutubeVideo};
@@ -157,9 +157,9 @@ fn preview_entries(playlist: FlatPlaylist) -> Result<Vec<PlaylistEntry>, Preview
 impl PlaylistSource {
     pub fn valid(&self) -> bool {
         match self {
-            // Removable media may be offline. Do not stat, resolve or drop it.
+            // Removable media and servers may be offline. Do not stat, resolve or drop it.
             Self::Local { path } => {
-                check_path_syntax(path.as_os_str(), PathFlavor::native()).is_ok()
+                check_kept_path(path.as_os_str(), PathFlavor::native()).is_ok()
                     && path.to_str().is_some_and(plain_text)
             }
             Self::YouTube { url } => video_page(url).as_ref() == Some(url),

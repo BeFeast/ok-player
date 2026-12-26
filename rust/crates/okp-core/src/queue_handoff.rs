@@ -905,7 +905,9 @@ fn save(
     taken_back: &Mutex<bool>,
 ) -> std::io::Result<()> {
     let slot = queue.slot();
-    let prepared = queue_resume::prepare_in(profile, slot, queue)?;
+    // Half of the time: the document has to be written after that.
+    let wait = deadline.saturating_duration_since(Instant::now()) / 2;
+    let prepared = queue_resume::prepare_within(profile, slot, queue, wait)?;
     let taken_back = lock(taken_back);
     if *taken_back {
         return Ok(());
