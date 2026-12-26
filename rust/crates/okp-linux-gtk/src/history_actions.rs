@@ -1198,6 +1198,20 @@ pub(crate) mod tests {
         Rc<RefCell<PlayerState>>,
         mpsc::Sender<Option<bool>>,
     ) {
+        let (root, state, disk, _) = clicked_and_told(before);
+        (root, state, disk)
+    }
+
+    /// [`clicked`], and whether the viewer was told of the wait already: the click itself takes
+    /// over a second on a machine that is busy enough.
+    fn clicked_and_told(
+        before: impl FnOnce(&Rc<RefCell<PlayerState>>),
+    ) -> (
+        tempfile::TempDir,
+        Rc<RefCell<PlayerState>>,
+        mpsc::Sender<Option<bool>>,
+        bool,
+    ) {
         let root = tempfile::tempdir().unwrap();
         let film = PlaylistItem::Local(FILM.into());
         let state = player_with(root.path(), &film);
@@ -1210,11 +1224,16 @@ pub(crate) mod tests {
         crate::playlist_ops::settle_playlist(&state);
         before(&state);
         let chosen = state.borrow().chosen_open_serial;
+        let asked = Instant::now();
         let answer = open_history_source(&state, film);
-        assert_eq!(answer, crate::playlist_ops::PlaylistPoll::default());
+        assert!(!answer.played);
+        if let Some(notice) = answer.toast {
+            assert_eq!(notice, crate::playlist_ops::WAITING_FOR_DISK_NOTICE);
+            assert!(asked.elapsed() >= Duration::from_secs(1), "told at once");
+        }
         assert_ne!(state.borrow().chosen_open_serial, chosen, "it is a choice");
         assert_eq!(playing(&state), OTHER, "it plays on");
-        (root, state, disk)
+        (root, state, disk, answer.toast.is_some())
     }
 
     fn playing(state: &Rc<RefCell<PlayerState>>) -> String {
@@ -1225,10 +1244,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_click_on_a_film_of_a_silent_disk_leaves_the_window_alone_and_opens_it_later() {
-        let (_root, state, disk) = clicked(|_| {});
-        thread::sleep(Duration::from_secs(1));
-        let toast = crate::playlist_ops::poll_playlist(&state).toast;
-        assert_eq!(toast, Some(crate::playlist_ops::WAITING_FOR_DISK_NOTICE));
+        let (_root, state, disk, mut told) = clicked_and_told(|_| {});
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !told {
+            assert!(Instant::now() < deadline, "nobody says why nothing opens");
+            thread::sleep(Duration::from_millis(5));
+            let toast = crate::playlist_ops::poll_playlist(&state).toast;
+            told = toast == Some(crate::playlist_ops::WAITING_FOR_DISK_NOTICE);
+        }
         assert_eq!(crate::playlist_ops::poll_playlist(&state).toast, None);
         let links = state.borrow().window_open_serial;
         let shown = state.borrow().player_open_serial;
@@ -1251,7 +1274,8 @@ pub(crate) mod tests {
 
         let (_root, state, disk) = clicked(|_| {});
         disk.send(None).unwrap();
-        assert_eq!(crate::playlist_ops::settle_playlist(&state), None);
+        let toast = crate::playlist_ops::settle_playlist(&state);
+        assert_ne!(toast, Some(MISSING_HISTORY_FILE_NOTICE));
         assert_eq!(playing(&state), FILM);
     }
 

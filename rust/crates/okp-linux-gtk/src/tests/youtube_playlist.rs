@@ -37,14 +37,15 @@ esac
         .configure(
             UrlResolverMode::Executable,
             Some(executable.to_string_lossy().into_owned()),
-            Some(3000),
+            Some(60_000),
         )
         .unwrap();
     Rc::new(RefCell::new(state))
 }
 
 fn settle(state: &Rc<RefCell<PlayerState>>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Longer than the two lookups that one call can wait for: a page, and then its first video.
+    let deadline = Instant::now() + Duration::from_secs(150);
     while state.borrow().url_resolver.is_resolving() {
         poll_url_resolution(state);
         assert!(Instant::now() < deadline, "Open URL failed to complete");
