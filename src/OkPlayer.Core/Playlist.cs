@@ -453,6 +453,18 @@ public sealed class Playlist
         return _items[_order[pos]];
     }
 
+    /// <summary>Play as this one does: repeated, shuffled, and in the same order when it has the same entries. Nobody is
+    /// told, because the viewer has not done it.</summary>
+    /// <param name="other">Its entries are those of this list, or there are fewer or more of them.</param>
+    internal void PlayLike(RepeatMode repeat, bool shuffle, Playlist? other)
+    {
+        (_repeat, _shuffle, _steppedTo) = (repeat, shuffle, -1);
+        if (shuffle && other is { _shuffle: true } && other.Count == Count)
+            _order = [.. other._order];
+        else
+            RebuildOrder();
+    }
+
     private void RebuildOrder()
     {
         _order = new List<int>(_items.Count);

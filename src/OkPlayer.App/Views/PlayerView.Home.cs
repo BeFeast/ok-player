@@ -144,6 +144,10 @@ public sealed partial class PlayerView
     {
         if (_queueReturn.ChosenAnew(_lanes.Active))
             _privateQueues.Release(_playlist);
+        if (_playlist is not { } queue || (queue.Repeat, queue.Shuffle) == (_repeat, _shuffle))
+            return;
+        (_repeat, _shuffle) = (queue.Repeat, queue.Shuffle); // without what the private session had set
+        RebuildUpNext(); // and the buttons
     }
 
     /// <summary>Play an item of the playlist, also after a file that has played out and left the player paused.</summary>
