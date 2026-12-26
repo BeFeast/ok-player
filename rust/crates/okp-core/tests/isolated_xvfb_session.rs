@@ -341,15 +341,19 @@ fn portability_media_smokes_use_isolated_sessions_and_wait_for_xfwm() {
 #[test]
 fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
     // Drags 1-3 are the video surface, the cancelled one and the one after it, for which the
-    // smoke has to come back from Home; 4 is the top bar of Home.
+    // smoke comes back from Home; 4 is the top bar of Home.
     for (fault, complaint) in [
         ("", ""),
         // The window manager takes the pointer late, and the button is still down.
         ("late-1", ""),
         ("late-3", ""),
-        // What Escape does is measured, and fails nothing.
-        ("escape-stays", ""),
-        ("escape-unseen", ""),
+        // Escape during the drag is the window manager's, and the one after it the player's.
+        ("escape-stays", "Escape did not put the window back"),
+        ("escape-leaks", "also took the viewer to Home"),
+        (
+            "dies-on-escape",
+            "did not get to this point: Escape with no drag opens Home",
+        ),
         ("stays-1", "video-surface-drag did not move the window"),
         (
             "stays-2",
@@ -378,9 +382,9 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
         assert_eq!(results.exists(), passed, "{fault}");
         if passed {
             let results = run.read("results.txt");
-            let (measured, verdicts): (Vec<_>, Vec<_>) = results.lines().partition(|line| {
-                line.contains("_ms=") || line.contains("_clicks=") || line.starts_with("escape_")
-            });
+            let (measured, verdicts): (Vec<_>, Vec<_>) = results
+                .lines()
+                .partition(|line| line.contains("_ms=") || line.contains("_clicks="));
             let measured: Vec<_> = measured
                 .iter()
                 .map(|line| line.split_once('=').unwrap())
@@ -390,8 +394,6 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
                 [
                     "video_surface_drag_moved_after_ms",
                     "cancelled_drag_moved_after_ms",
-                    "escape_returned_window",
-                    "escape_opened_home",
                     "return_to_video_clicks",
                     "post_cancel_drag_moved_after_ms",
                     "home_top_bar_moved_after_ms",
@@ -403,12 +405,12 @@ fn player_window_drag_smoke_covers_survival_cancel_and_recovery() {
                     number.parse::<u64>().is_ok_and(|number| number <= 10_000)
                 })
             );
-            assert_eq!(measured[2].1 == "0", fault == "escape-stays", "{fault}");
-            assert_eq!(measured[3].1 == "0", fault == "escape-unseen", "{fault}");
             assert_eq!(
                 verdicts.join(" "),
                 "video_surface_handoff_survival=pass video_surface_drag_handoff=observed \
                  compositor_cancel_survival=pass compositor_cancel_drag_handoff=observed \
+                 compositor_cancel_window_returned=observed \
+                 compositor_cancel_kept_the_film=observed plain_escape_opened_home=observed \
                  post_cancel_drag=pass post_cancel_drag_handoff=observed \
                  fresh_drag_begin_boundaries=observed gtk_completion_edge=observed \
                  video_surface_window_moved=observed \
@@ -1028,6 +1030,7 @@ case "$name" in
       *mousedown*)
         drag=$((drag + 1))
         echo "$drag" >"$WORLD/drag"
+        : >"$WORLD/held"
         [[ "$FAULT" == "no-begin-$drag" ]] || event "-begin sequence=$drag" ;;
       mousemove_relative*)
         [[ "$FAULT" == "lost-$drag" || -e "$WORLD/on-home" || -e "$WORLD/moving-$drag" ]] ||
@@ -1038,12 +1041,18 @@ case "$name" in
         [[ "$FAULT" == "late-$drag" && "$(wc -l <"$WORLD/moving-$drag")" -lt 6 ]] && exit 0
         echo "$((drag * 90))" >"$WORLD/left" ;;
       mouseup*)
+        rm -f "$WORLD/held"
         [[ "$FAULT" == no-end ]] || event "-end sequence=$drag"
         [[ "$FAULT" != "dies-in-$drag" ]] || die ;;
       *Escape*)
         [[ "$FAULT" != crash ]] || { die; exit; }
-        [[ "$FAULT" == escape-stays ]] || echo "$(((drag - 1) * 90))" >"$WORLD/left"
-        [[ "$FAULT" != escape-unseen ]] || exit 0
+        # xdotool lets the button go first when it is told to clear the modifiers.
+        [[ "$*" != *--clearmodifiers* ]] || rm -f "$WORLD/held"
+        if [[ -e "$WORLD/held" ]]; then
+          [[ "$FAULT" == escape-stays ]] || echo "$(((drag - 1) * 90))" >"$WORLD/left"
+          [[ "$FAULT" == escape-leaks ]] || exit 0
+        fi
+        [[ "$FAULT" != dies-on-escape ]] || { die; exit; }
         : >"$WORLD/on-home"
         actions='geometry part=idle-actions-0 local-x=150.0 local-y=300.0 w=300.0 h=40.0'
         echo "interaction: $actions" >>"$(<"$WORLD/app-log")"
