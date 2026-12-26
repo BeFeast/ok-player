@@ -6828,6 +6828,8 @@ Scenario 'waiting-queue-kept' {
       & $goesOn
       Copy-Item (Get-FilmPath $Films[1]) (Join-Path $env:RUNNER_TEMP 'kept.mkv') -Force
       try {
+        Get-PlayingTime | Out-Null # the controls come
+        Press (Find 'Home' 'Button' $MainWindow)
         Press (Find 'History' 'Button' $MainWindow)
         Press (Find "More, $($Films[1])" 'Button' $MainWindow)
         Press (Find 'Move to Trash…' 'MenuItem')
