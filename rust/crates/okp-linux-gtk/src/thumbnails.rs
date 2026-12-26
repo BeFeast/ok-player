@@ -1888,9 +1888,11 @@ mod tests {
         cancel.limit = Duration::from_secs(1);
         let mut command = Command::new("sh");
         command
-            .args(["-c", "sleep 60 & echo $! > \"$0\"; wait"])
+            .args(["-c", "sleep 600 & echo $! > \"$0\"; wait"])
             .arg(&note);
+        let begun = Instant::now();
         assert_eq!(run_poster_command_with_output(&mut command, &cancel), None);
+        assert!(begun.elapsed() < PATIENCE, "it has no limit");
         assert!(cancel.is_cancelled() && !cancel.is_superseded());
         assert!(cancel.take_hung().is_none(), "it is gone");
         assert!(cancel.children().is_empty());
