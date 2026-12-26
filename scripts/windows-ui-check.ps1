@@ -7751,6 +7751,44 @@ Scenario 'made-pictures' {
   }
 }
 
+# The pictures are of one colour, so whatever is drawn over them is seen.
+Scenario 'unknown-length' {
+  New-Profile -NoHistory
+  $plain = Join-Path (New-Item -ItemType Directory -Force (Join-Path $Profiles 'posters')) 'ui-check-plain.png'
+  & (Join-Path (Split-Path $App) 'ffmpeg.exe') -hide_banner -loglevel error -y -f lavfi -i 'color=c=0x4080C0:size=640x360' '-frames:v' 1 $plain
+  if ($LASTEXITCODE) { throw 'The picture was not made.' }
+  $history = [ordered]@{}; $n = 0
+  foreach ($film in @('The large card', 600, $false), @('Known length', 600, $false), @('No length', 0, $false), @('Negative length', -1, $false), @('Finished one', 600, $true)) {
+    $history[(Get-FilmPath $Films[$n])] = [ordered]@{ Position = ($film[2] ? 0 : 300); Duration = $film[1]; Finished = $film[2]
+      LastOpenedUtc = [DateTime]::UtcNow.AddMinutes(-1 - $n).ToString('o'); Title = $film[0]; PosterPath = $plain; Bookmarks = @(); UserChapters = @() }
+    $n++
+  }
+  $history | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $Profiles 'history.json')
+  Start-Player
+  Set-Size $MainWindow 1440 900
+  Step 'a card of Home has the dark badge only when there is something to say in it' {
+    Find 'Known length, 5m left' 'Button' $MainWindow | Out-Null
+    Save-Picture 'Home' $MainWindow
+    $wrong = foreach ($card in @('Known length, 5m left', $true), @('No length', $false), @('Negative length', $false), @('Finished one, Finished', $true)) {
+      $box = (Find $card[0] 'Button' $MainWindow).Current.BoundingRectangle
+      # The badge ends 7 from the right and 9 above the lower edge of the picture, which is 110 high.
+      $look = Get-Look ([System.Windows.Rect]::new($box.Right - 24, $box.Top + 82, 20, 20))
+      Write-Line "  $($card[0]): contrast $($look.Contrast)"
+      if (($look.Contrast -gt 25) -ne $card[1]) { "'$($card[0])' has $($card[1] ? 'no badge' : 'a badge')" }
+    }
+    Assert (-not $wrong) "$($wrong -join ', ')."
+  }
+  Step 'so does a card of History' {
+    Press (Find 'History' 'Button' $MainWindow)
+    Press (Find 'Show as grid' 'Button' $MainWindow)
+    Find 'No length' 'Text' $MainWindow | Out-Null
+    Save-Picture 'History as a grid' $MainWindow
+    foreach ($text in '5m left', 'Finished') { Assert (Test-Shown $text 'Text' $MainWindow) "'$text' is not there." }
+    $said = @(Find-All '*m in *' 'Text' $MainWindow | ForEach-Object { $_.Current.Name })
+    Assert (-not $said) "Without a length it says '$($said -join "', '")'."
+  }
+}
+
 Scenario 'closing' { Test-Closings 'a plain close' { } { } }
 
 # The browser of the sign-in window holds its profile a moment longer than the window lives. The page of Google is not

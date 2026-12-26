@@ -114,14 +114,20 @@ public static class HistoryFormat
     {
         if (finished)
             return new HistoryRowState(HistoryStateKind.Finished, 0, "");
-        double pct = duration > 0 ? position / duration : 0;
-        if (!(duration > 0) || position <= OkPlayer.Core.RecentsShelf.OpeningEnd(path, duration))
+        bool known = OkPlayer.Core.RecentsShelf.IsDurationKnown(duration);
+        double pct = known ? position / duration : 0;
+        if (!known || position <= OkPlayer.Core.RecentsShelf.OpeningEnd(path, duration))
         {
             int minIn = Math.Max(1, (int)Math.Round(position / 60));
             return new HistoryRowState(HistoryStateKind.Barely, pct, $"{minIn}m in · {(int)Math.Round(pct * 100)}%");
         }
         return new HistoryRowState(HistoryStateKind.Progress, pct, $"{MinutesLeft(duration - position)}m left");
     }
+
+    /// <summary>Whether a card of the grid has the dark badge over its picture. Without a length there is no time to tell,
+    /// only that the file was finished or is not there.</summary>
+    public static bool HasCardBadge(HistoryStateKind kind, double? duration, bool available) =>
+        !available || kind == HistoryStateKind.Finished || OkPlayer.Core.RecentsShelf.IsDurationKnown(duration);
 
     /// <summary>The same for a card of Home, with the hours by themselves: "1h 52m left". Home and History round alike, so
     /// one film never has two times.</summary>

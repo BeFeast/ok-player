@@ -81,6 +81,38 @@ public class HistoryFormatTests
         Assert.Equal("1m in · 0%", s.Label);
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    public void DeriveState_WithoutALength_CountsNothingDown(double duration)
+    {
+        var s = HistoryFormat.DeriveState(Film, position: 3600, duration, finished: false);
+        Assert.Equal((HistoryStateKind.Barely, 0d), (s.Kind, s.Percent));
+    }
+
+    // ---- HasCardBadge ----
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0d)]
+    [InlineData(-1d)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    public void ACard_WithoutALength_HasNoBadge_UnlessItIsFinishedOrGone(double? duration)
+    {
+        Assert.False(HistoryFormat.HasCardBadge(HistoryStateKind.Barely, duration, available: true));
+        Assert.True(HistoryFormat.HasCardBadge(HistoryStateKind.Finished, duration, available: true));
+        Assert.True(HistoryFormat.HasCardBadge(HistoryStateKind.Barely, duration, available: false));
+    }
+
+    [Theory]
+    [InlineData(HistoryStateKind.Finished)]
+    [InlineData(HistoryStateKind.Progress)]
+    [InlineData(HistoryStateKind.Barely)]
+    public void ACard_WithALength_KeepsItsBadge(HistoryStateKind kind)
+        => Assert.True(HistoryFormat.HasCardBadge(kind, 600, available: true));
+
     // ---- BucketFor ----
 
     [Theory]

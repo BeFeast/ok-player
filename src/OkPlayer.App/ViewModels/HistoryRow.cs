@@ -21,6 +21,7 @@ public sealed partial class HistoryRow : ObservableObject
     public string When { get; init; } = string.Empty;
     public HistoryStateKind StateKind { get; init; }
     public string StateLabel { get; init; } = string.Empty;
+    public double Duration { get; init; } // in seconds, 0 when it is not known
     public double Percent { get; init; } // 0..1 watched fraction, drives the thumbnail fill
 
     public Brush? PlaceholderGradient { get; init; } // shown until/without a poster
@@ -44,7 +45,7 @@ public sealed partial class HistoryRow : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(FinishedVisibility), nameof(ProgressVisibility), nameof(BarelyVisibility),
         nameof(UnavailableVisibility), nameof(UnavailableLabel), nameof(FindVisibility), nameof(LeadOpacity),
-        nameof(KaraokeVisibility))]
+        nameof(KaraokeVisibility), nameof(BadgeVisibility))]
     private FileAvailability? _availability;
 
     /// <summary>A video on YouTube: a link, not a file in a folder.</summary>
@@ -72,6 +73,8 @@ public sealed partial class HistoryRow : ObservableObject
     public Visibility FinishedVisibility => Vis(IsAvailable && IsFinished);
     public Visibility ProgressVisibility => Vis(IsAvailable && StateKind == HistoryStateKind.Progress);
     public Visibility BarelyVisibility => Vis(IsAvailable && StateKind == HistoryStateKind.Barely);
+    /// <summary>The dark badge over the picture of a card, whatever it says.</summary>
+    public Visibility BadgeVisibility => Vis(HistoryFormat.HasCardBadge(StateKind, Duration, IsAvailable));
     public Visibility FillVisibility => Vis(!IsFinished);
     public Visibility StartedVisibility => Vis(StateKind != HistoryStateKind.Finished && Percent > 0);
     // Finished thumbnails read as "done" — dimmed; in-progress ones stay full strength.

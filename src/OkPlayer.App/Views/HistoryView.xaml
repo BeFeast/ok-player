@@ -332,7 +332,8 @@
                                                                 </Grid>
                                                             </Border>
                                                             <Border Grid.Row="0" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,6,8"
-                                                                    CornerRadius="5" Padding="6,2" Background="#99000000">
+                                                                    CornerRadius="5" Padding="6,2" Background="#99000000"
+                                                                    Visibility="{x:Bind BadgeVisibility, Mode=OneWay}">
                                                                 <Grid>
                                                                     <TextBlock Text="Finished" Visibility="{x:Bind FinishedVisibility, Mode=OneWay}"
                                                                                FontSize="10" FontWeight="SemiBold" Foreground="White" />

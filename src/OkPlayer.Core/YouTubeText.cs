@@ -5,8 +5,8 @@ namespace OkPlayer.Core;
 /// <summary>The words on a video in the YouTube window.</summary>
 public static class YouTubeText
 {
-    /// <summary>The length as 4:05 or 1:02:03, or none for a live video.</summary>
-    public static string Length(YouTubeCard card) => card.Duration is not { } seconds ? ""
+    /// <summary>The length as 4:05 or 1:02:03, or none for a live video and for one whose length is not known.</summary>
+    public static string Length(YouTubeCard card) => card.Duration is not { } seconds || !RecentsShelf.IsDurationKnown(seconds) ? ""
         : seconds >= 3600 ? $"{seconds / 3600}:{seconds / 60 % 60:00}:{seconds % 60:00}"
         : $"{seconds / 60}:{seconds % 60:00}";
 
