@@ -2540,6 +2540,7 @@ pub(crate) fn look_at_waiting_choices(state: &mut PlayerState) {
 pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     keep_pictures_with_history(&mut state.borrow_mut());
     look_at_waiting_choices(&mut state.borrow_mut());
+    crate::playback::keep_waiting_after_play_was_taken_back(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);

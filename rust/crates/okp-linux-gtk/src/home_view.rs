@@ -694,12 +694,17 @@ impl LeadModel {
     }
 }
 
-/// Whether the viewer is pressing something in `widget`, with the pointer or a key. A button that
-/// is taken away then loses the click, and the viewer pressed what they saw.
+/// Whether the viewer is pressing something in `widget`, with the pointer or a key, or has a menu of
+/// it open. A button that is taken away then loses the click, or gives it to what is under the menu,
+/// and the viewer pressed what they saw.
 pub(crate) fn is_pressed(widget: &impl IsA<gtk::Widget>) -> bool {
     let widget = widget.upcast_ref::<gtk::Widget>();
     widget.state_flags().contains(gtk::StateFlags::ACTIVE)
         || widget.has_css_class("keyboard-activating")
+        || widget
+            .downcast_ref::<gtk::MenuButton>()
+            .and_then(gtk::MenuButton::popover)
+            .is_some_and(|menu| menu.is_visible())
         || std::iter::successors(widget.first_child(), gtk::Widget::next_sibling)
             .any(|child| is_pressed(&child))
 }
@@ -2348,12 +2353,21 @@ mod tests {
     #[ignore = "needs an X display and xdotool; run via scripts/smoke-linux-toast-behaviour.sh"]
     fn a_lead_that_changes_under_a_press_does_not_lose_the_click() {
         crate::tests::on_gtk_thread(|| {
-            for press in ["the button", "the button with a key", "the title"] {
+            for (listed, press) in [
+                (true, "the button"),
+                (true, "the button with a key"),
+                (true, "the title"),
+                (true, "the menu"),
+                // Nothing is in History: another page of Home, with the same card.
+                (false, "the button"),
+                (false, "the title"),
+            ] {
                 let folder = tempfile::tempdir().unwrap();
                 let films = [("First", 900.0, 1), ("Second", 600.0, 2)];
+                let films = if listed { &films[..] } else { &[] };
                 let state = Rc::new(RefCell::new(PlayerState {
                     settings: settings::SettingsStore::open_at(folder.path().join("settings.json")),
-                    history: crate::tests::history_of(folder.path(), "one", &films),
+                    history: crate::tests::history_of(folder.path(), "one", films),
                     current_file: Some(folder.path().join("First.mkv")),
                     ..PlayerState::default()
                 }));
@@ -2387,16 +2401,20 @@ mod tests {
                 crate::tests::settle_main_loop(40);
                 assert_eq!(title(), "First");
 
-                let target = part(if press == "the title" {
-                    "okp-lead-title"
-                } else {
-                    "okp-lead-primary"
+                let target = part(match press {
+                    "the title" => "okp-lead-title",
+                    "the menu" => "okp-lead-more",
+                    _ => "okp-lead-primary",
                 });
+                let menu = target.downcast_ref::<gtk::MenuButton>();
                 let by_key = press == "the button with a key";
                 if by_key {
                     // GTK holds the button down for a moment, and clicks then.
                     assert!(target.activate());
                     assert!(is_pressed(&part("okp-lead")));
+                } else if let Some(menu) = menu {
+                    menu.popup();
+                    until("the menu opens", || is_pressed(&part("okp-lead")));
                 } else {
                     point_at(&target);
                     xdotool(&["mousedown", "1"]);
@@ -2410,10 +2428,12 @@ mod tests {
                     poll(); // it is still pressed
                 }
                 assert!(target.is_ancestor(&window), "{press}: its widget is gone");
-                if !by_key {
+                if let Some(menu) = menu {
+                    menu.popdown();
+                } else if !by_key {
                     xdotool(&["mouseup", "1"]);
                 }
-                if press != "the title" {
+                if target.has_css_class("okp-lead-primary") {
                     until("the click returns to the video", || {
                         !surface.is_browsing_overlay()
                     });

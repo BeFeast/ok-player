@@ -61,8 +61,67 @@ pub(crate) fn would_start_what_waits(state: &Rc<RefCell<PlayerState>>) -> bool {
 
 /// The viewer pauses, or ends a pause, and the pause is theirs from now on.
 pub(crate) fn switch_pause(state: &Rc<RefCell<PlayerState>>) -> bool {
-    state.borrow_mut().history.release_hold();
+    {
+        let mut state = state.borrow_mut();
+        state.play_taken_back = None;
+        state.history.release_hold();
+    }
     with_mpv(state, Mpv::cycle_pause)
+}
+
+/// What waited for Play before a click that was the first of two, until the engine has surely told
+/// of the pause that is back.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlayTakenBack {
+    source_generation: u64,
+    /// The pause was the player's own.
+    held: bool,
+    at: Instant,
+}
+
+/// The second click of two takes back the Play of the first. What `waited` for Play waits again, and
+/// in the pause of the player when it was `held` there.
+pub(crate) fn take_play_back(state: &Rc<RefCell<PlayerState>>, waited: bool, held: bool) -> bool {
+    let sent = switch_pause(state);
+    if sent && (waited || held) {
+        let mut state = state.borrow_mut();
+        state.play_taken_back = Some(PlayTakenBack {
+            source_generation: state.source_generation,
+            held,
+            at: Instant::now(),
+        });
+        wait_for_play_again(&mut state, held);
+    }
+    sent
+}
+
+fn wait_for_play_again(state: &mut PlayerState, held: bool) {
+    if held {
+        state.history.holds_for_play();
+    } else {
+        state.history.restored_item_loads();
+    }
+}
+
+/// The poll of the window looks at the engine, which tells of a pause a moment after it was asked
+/// for. Until then History hears of a play that is over, and takes it for the Play that was waited
+/// for.
+pub(crate) fn keep_waiting_after_play_was_taken_back(state: &mut PlayerState) {
+    let Some(taken) = state.play_taken_back else {
+        return;
+    };
+    let paused = state
+        .mpv
+        .as_ref()
+        .is_some_and(|mpv| mpv.observed_playback_state().paused);
+    if taken.source_generation != state.source_generation {
+        state.play_taken_back = None;
+    } else if paused {
+        wait_for_play_again(state, taken.held);
+        if taken.at.elapsed() > Duration::from_secs(1) {
+            state.play_taken_back = None;
+        }
+    }
 }
 
 pub(crate) fn has_loaded_media(state: &Rc<RefCell<PlayerState>>) -> bool {
