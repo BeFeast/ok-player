@@ -804,8 +804,11 @@ final class HistoryPosters: @unchecked Sendable {
         let mount = decodes.mountNumber(of: path)
         lock.withLock {
             guard holds(revision) else { return }
-            guard let mount else { return misses[path] = nil }
             var last = misses[path]
+            // By its name a server mounted in a folder of the viewer is on the system's volume
+            // while it is away. Only a file that is there is known to be a local one.
+            if mount == nil, key != nil || last?.mount == 0 { last = nil }
+            guard let mount = mount ?? last?.mount else { return misses[path] = nil }
             // That there is no picture was said of another version of the file.
             if let key, last?.until == .distantFuture, last?.key != key { last = nil }
             guard (last?.until ?? .distantPast) <= Date() else { return }

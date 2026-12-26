@@ -20,9 +20,12 @@ final class NetworkPosterTests: XCTestCase {
         var asked: [String] { lock.withLock { read } }
         var together: Int { lock.withLock { most } }
         func answers(_ sample: PosterSample) { lock.withLock { answer = sample } }
-        private var away = false
-        func isMounted(_ volume: String) -> Bool { !volume.hasSuffix("/server") || lock.withLock { !away } }
-        func eject(_ value: Bool) { lock.withLock { away = value } }
+        private var away: Set<String> = []
+        func isMounted(_ volume: String) -> Bool { lock.withLock { !away.contains((volume as NSString).lastPathComponent) } }
+        func eject(_ value: Bool, disk: Bool = false) { lock.withLock { away = value ? [disk ? "disk" : "server"] : [] } }
+        /// Mounted in a folder of the viewer, so that nothing in the path tells of it while it is away.
+        var inFolder = false
+        func place(_ volume: String) -> String { inFolder && !isMounted(volume) ? "/" : volume }
         func mountAgain() { lock.withLock { number += 1 } }
         func mount(_ volume: String) -> Int64? {
             isMounted(volume) && (volume.hasSuffix("/server") || volume.hasSuffix("/nas")) ? lock.withLock { number } : nil
@@ -64,7 +67,7 @@ final class NetworkPosterTests: XCTestCase {
                          mounts: NotificationCenter = NotificationCenter()) -> HistoryPosters {
         let volumes = ["server", "nas", "disk"].map { root.appendingPathComponent($0).path }
         return HistoryPosters(directory: folder ?? saved, diskLimit: diskLimit, sampler: { path, _ in server.sample(path) }, isTurned: isTurned,
-                              volumes: { { path in volumes.first { path.hasPrefix($0 + "/") } ?? "/" } },
+                              volumes: { { path in volumes.first { path.hasPrefix($0 + "/") }.map(server.place) ?? "/" } },
                               network: { server.mount($0) }, isMounted: { server.isMounted($0) }, pauses: pauses, mounts: mounts)
     }
 
@@ -485,6 +488,36 @@ final class NetworkPosterTests: XCTestCase {
         history.setWelcomeShown(true)
         let home = try await asked()
         XCTAssertGreaterThan(home, 0)
+    }
+
+    func testACardOfAServerInAFolderOfTheViewerWaitsWhileThatIsAway() async throws {
+        let server = Server(), film = try film("server/a.mkv"), posters = posters(server, pauses: (0.1, 600))
+        server.inFolder = true
+        server.answers(.unanswered)
+        _ = await width(posters, film)
+        try await Task.sleep(for: .milliseconds(150))
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: film))
+        try FileManager.default.removeItem(atPath: film)
+        server.eject(true)
+        _ = await width(posters, film)
+        XCTAssertEqual(try XCTUnwrap(posters.nextTry(film)).timeIntervalSinceNow, 600, accuracy: 5)
+
+        // A file that is found on the disk of the Mac is an ordinary one.
+        try bytes.write(to: URL(fileURLWithPath: film))
+        server.answers(.nothing)
+        _ = await width(posters, film)
+        XCTAssertNil(posters.nextTry(film))
+    }
+
+    func testADriveThatIsBackWithoutTheFilmIsNotWaitedFor() async throws {
+        let server = Server(), posters = posters(server)
+        let film = root.appendingPathComponent("disk/gone.mkv").path
+        server.eject(true, disk: true)
+        _ = await width(posters, film)
+        XCTAssertNotNil(posters.nextTry(film))
+        server.eject(false, disk: true)
+        _ = await width(posters, film)
+        XCTAssertNil(posters.nextTry(film))
     }
 
     func testANewVersionOfAFilmWithoutAPictureIsPutOffToo() async throws {
