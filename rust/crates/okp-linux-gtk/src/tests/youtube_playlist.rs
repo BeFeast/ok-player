@@ -583,3 +583,21 @@ fn a_private_page_whose_copy_is_refused_after_the_session_is_looked_up_without_t
     assert!(state.borrow().url_resolver.is_resolving());
     assert!(state.borrow().url_resolver.is_private());
 }
+
+/// The page of a playlist was loaded by nobody's choice, and its first video waits as the page did.
+#[test]
+fn the_first_video_of_a_page_that_waits_for_play_waits_too() {
+    for waits in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let state = player(root.path());
+        assert_eq!(route_open_url_text(&state, PAGE.to_owned()), None);
+        if waits {
+            state.borrow_mut().history.restored_item_loads();
+        }
+        settle(&state);
+        let state = state.borrow();
+        let video = state.current_url.as_deref();
+        assert_eq!(video, Some("https://www.youtube.com/watch?v=fixture0001"));
+        assert_eq!(state.history.awaiting_play(), waits);
+    }
+}
