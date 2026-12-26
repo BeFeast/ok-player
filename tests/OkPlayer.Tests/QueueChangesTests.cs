@@ -77,17 +77,33 @@ public sealed class QueueChangesTests
         Assert.Equal("v c a b", Show(since.Onto(_kept)));
     }
 
+    /// <summary>Only what the viewer moves themselves changes its place, and nothing that the session has moved.</summary>
     [Fact]
-    public void An_order_of_the_viewer_counts_and_one_of_the_session_does_not()
+    public void A_move_of_the_viewer_counts_and_none_of_the_session_goes_along()
     {
         _live.QueueInsert("v", ["secret"], QueueInsertMode.Append);
         _live.Reorder(1, 3); // v b c a secret
         var since = Since();
         _live.QueueInsert("v", ["last"], QueueInsertMode.Append);
         Assert.Equal("v a b c last", Show(since.Onto(_kept)));
-        _live.Reorder(3, 1); // v a b c secret last
-        _live.Reorder(3, 1); // v c a b secret last
-        Assert.Equal("v c a b last", Show(since.Onto(_kept)));
+        _live.Reorder(4, 1); // v secret b c a last
+        Assert.Equal("v a b c last", Show(since.Onto(_kept)));
+        _live.Reorder(5, 2); // v secret last b c a
+        Assert.Equal("v last a b c", Show(since.Onto(_kept)));
+        _live.QueueInsert("v", ["c"], QueueInsertMode.PlayNext); // v c secret last b a
+        Assert.Equal("v c last a b", Show(since.Onto(_kept)));
+    }
+
+    /// <summary>The session has moved d, and the viewer has not.</summary>
+    [Fact]
+    public void What_only_the_session_moved_stays_in_its_place()
+    {
+        Playlist Three() => Playlist.Restore(["d", "a", "b"], 2, [], RepeatMode.Off);
+        var (kept, live) = (Three(), Three());
+        live.QueueInsert("b", ["d"], QueueInsertMode.PlayNext);
+        var since = new QueueChanges(live, row => row);
+        live.QueueInsert("b", ["a"], QueueInsertMode.PlayNext);
+        Assert.Equal("d b a", Show(since.Onto(kept)));
     }
 
     [Fact]
@@ -151,7 +167,8 @@ public sealed class QueueChangesTests
         _live.Shuffle = true;
         Playlist changed = since.Onto(_kept)!;
         Assert.True(changed.Shuffle);
-        Assert.Equal(Played(_live), Played(changed));
+        string[] played = Played(changed).Split(' ');
+        Assert.Equal(("v", 4), (played[0], played.Distinct().Count()));
         Assert.Equal("v a b c", Show(changed));
     }
 
@@ -191,6 +208,7 @@ public sealed class QueueChangesTests
     [InlineData("v a b v", 0, 0, "v a b")]
     [InlineData("v a b v", 0, 3, "v a b")]
     [InlineData("v a b v", 3, 0, "a b v")]
+    [InlineData("v a b v", 3, 3, "v a b")]
     public void Of_two_entries_of_what_waits_the_other_one_keeps_the_queue(string items, int waits, int removed, string expected)
     {
         Playlist Two(int current) => Playlist.Restore(items.Split(' '), current, [], RepeatMode.Off);
@@ -224,7 +242,137 @@ public sealed class QueueChangesTests
         _live.QueueInsert("v", ["secret"], mode);
         Playlist changed = since.Onto(_kept)!;
         Assert.Equal(expected, Show(changed));
-        Assert.False(changed.OfFolder);
+    }
+
+    /// <summary>The queue has only files of one folder, and says so over its entries.</summary>
+    [Fact]
+    public void A_file_of_the_session_changes_the_origin_only_when_the_viewer_chooses_it()
+    {
+        string[] items = ["/films/v.mkv", "/films/a.mkv"];
+        var (kept, live) = (new Playlist(items, items[0], sort: false), new Playlist(items, items[0], sort: false));
+        live.QueueInsert(items[0], ["/other/secret.mkv"], QueueInsertMode.Append);
+        var since = new QueueChanges(live, row => row);
+        live.QueueInsert(items[0], ["/films/after.mkv"], QueueInsertMode.Append);
+        live.Reorder(2, 1); // the one of the session
+        Assert.Equal((3, QueueOrigin.Folder), (since.Onto(kept)!.Count, since.Onto(kept)!.Origin));
+        live.QueueInsert(items[0], ["/other/secret.mkv"], QueueInsertMode.PlayNext);
+        Assert.Equal((4, QueueOrigin.Mixed), (since.Onto(kept)!.Count, since.Onto(kept)!.Origin));
+    }
+
+    /// <summary>"Play Next" of the session's own file, which plays alone.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void What_is_to_play_next_never_comes_before_what_waits(bool shuffled)
+    {
+        Playlist Queue(params string[] items) =>
+            Playlist.Restore(items, Array.IndexOf(items, "v"), shuffled ? [.. Enumerable.Range(0, items.Length)] : [], RepeatMode.Off);
+        var (kept, live) = (Queue("v", "a", "b", "c"), Queue("v", "a", "b", "c"));
+        live.QueueInsert("v", ["s"], QueueInsertMode.PlayNext);
+        live.SetCurrent("s");
+        live.ClearQueue();
+        var since = new QueueChanges(live, row => row);
+        live.QueueInsert("s", ["n"], QueueInsertMode.PlayNext);
+        Playlist changed = since.Onto(kept)!;
+        Assert.Equal(("v n a b c", "v", "n"), (Show(changed), changed.Current, changed.PeekNext));
+
+        // The session went back to an entry before it. The row in Up Next has the command too.
+        foreach (bool row in new[] { false, true })
+        {
+            (kept, live) = (Queue("x", "v", "a", "n"), Queue("x", "v", "a", "n"));
+            live.SetCurrent("x");
+            since = new QueueChanges(live, item => item);
+            if (row)
+                Assert.True(live.PlayNext(3));
+            else
+                live.QueueInsert("x", ["n"], QueueInsertMode.PlayNext);
+            changed = since.Onto(kept)!;
+            Assert.Equal(("x v n a", "v", "n"), (Show(changed), changed.Current, changed.PeekNext));
+        }
+    }
+
+    /// <summary>Shuffle was on before the session, and the viewer takes out the last row, which is the one that waits.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the session has turned it off
+    public void Everything_plays_after_the_other_entry_that_stands_for_what_waits(bool off)
+    {
+        Playlist Two() => Playlist.Restore(["v", "a", "b", "v"], 3, [3, 2, 1, 0], RepeatMode.Off);
+        for (int turn = 0; turn < 10; turn++) // the live order is a matter of chance
+        {
+            var (kept, live) = (Two(), Two());
+            live.SetCurrent("b");
+            if (off)
+                live.Shuffle = false;
+            var since = new QueueChanges(live, row => row);
+            Assert.True(live.Remove(3));
+            Assert.Equal("v b a", Played(since.Onto(kept)!));
+        }
+    }
+
+    /// <summary>"Add to Up Next" of the YouTube window, for a video of the session that has played.</summary>
+    [Fact]
+    public void A_video_of_the_session_that_is_added_once_more_counts_as_chosen()
+    {
+        const string Video = "https://www.youtube.com/watch?v=SameVideo01";
+        _live.QueueInsert("v", [Video], QueueInsertMode.PlayNext);
+        _live.SetCurrent("a");
+        var since = Since();
+        var lanes = new MediaLanes();
+        var added = NextInsertion.Insert(lanes, _live, "a", Video, "A video", QueueInsertMode.Append);
+        Assert.Equal(NextInsertionOutcome.Queued, added.Outcome);
+        Assert.Equal($"v a b c {Video}", Show(since.Onto(_kept)));
+    }
+
+    /// <summary>The session has cleared the queue, also of what waits.</summary>
+    [Theory]
+    [InlineData(QueueInsertMode.Append)]
+    [InlineData(QueueInsertMode.PlayNext)]
+    public void What_waits_stays_first_when_the_viewer_adds_it_once_more(QueueInsertMode mode)
+    {
+        _live.QueueInsert("v", ["s"], QueueInsertMode.PlayNext);
+        _live.SetCurrent("s");
+        _live.ClearQueue();
+        var since = Since();
+        _live.QueueInsert("s", ["v"], mode);
+        Assert.False(since.TookOut(_kept));
+        Assert.Equal("v a b c", Show(since.Onto(_kept)));
+    }
+
+    [Fact]
+    public void What_the_viewer_puts_in_and_takes_out_again_does_not_come_back()
+    {
+        _live.ClearQueue();
+        var since = Since();
+        foreach (string file in new[] { "c", "new" }) // one that the session took out, and one that was never there
+        {
+            _live.QueueInsert("v", [file], QueueInsertMode.PlayNext);
+            Assert.True(_live.RemoveMedia(file));
+        }
+        Assert.Equal("v a b", Show(since.Onto(_kept)));
+    }
+
+    /// <summary>The viewer has let that queue go.</summary>
+    [Fact]
+    public void What_waits_is_gone_once_the_viewer_took_it_out_also_when_they_add_it_again()
+    {
+        _live.SetCurrent("a");
+        var since = Since();
+        Assert.True(_live.RemoveMedia("v"));
+        _live.QueueInsert("a", ["v"], QueueInsertMode.PlayNext);
+        Assert.True(since.TookOut(_kept));
+    }
+
+    /// <summary>The session took out one of two, and the viewer the other one.</summary>
+    [Fact]
+    public void Both_entries_of_a_name_go_when_the_viewer_takes_out_the_last_one()
+    {
+        Playlist Two() => Playlist.Restore(["b", "b", "a"], 2, [], RepeatMode.Off);
+        var (kept, live) = (Two(), Two());
+        live.Remove(1);
+        var since = new QueueChanges(live, row => row);
+        Assert.True(live.ClearQueue());
+        Assert.Equal("a", Show(since.Onto(kept)));
     }
 
     /// <summary>A title of the session is chosen after it, and then the account gives it another location.</summary>

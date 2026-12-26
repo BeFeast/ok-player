@@ -80,7 +80,22 @@ public sealed class Playlist
     public IReadOnlyList<string> Items => _items;
     public int Count => _items.Count;
     public int CurrentIndex { get; private set; } // index into _items, or -1
-    public RepeatMode Repeat { get; set; } = RepeatMode.Off;
+    public RepeatMode Repeat
+    {
+        get => _repeat;
+        set
+        {
+            if (_repeat == value)
+                return;
+            Follower?.Repeats(value);
+            _repeat = value;
+        }
+    }
+
+    private RepeatMode _repeat = RepeatMode.Off;
+
+    /// <summary>Is told whatever is done to the list, before it is. Not what plays.</summary>
+    internal QueueChanges? Follower { get; set; }
 
     /// <summary>What the list was made of. Until somebody who knows says so, only whether one folder has all of
     /// it.</summary>
@@ -90,7 +105,14 @@ public sealed class Playlist
     public bool Shuffle
     {
         get => _shuffle;
-        set { if (_shuffle != value) { _shuffle = value; RebuildOrder(); } }
+        set
+        {
+            if (_shuffle == value)
+                return;
+            Follower?.Shuffles(value);
+            _shuffle = value;
+            RebuildOrder();
+        }
     }
 
     public string? Current => CurrentIndex >= 0 && CurrentIndex < _items.Count ? _items[CurrentIndex] : null;
@@ -132,10 +154,6 @@ public sealed class Playlist
     public string? Next() { var n = PeekNext; if (n is not null) SetCurrent(n); return n; }
     public string? Prev() { var p = PeekPrev; if (p is not null) SetCurrent(p); return p; }
 
-    /// <summary>What has been put in with <see cref="QueueInsert"/> since somebody asks for it by setting a list here, and
-    /// whether it was to play next.</summary>
-    internal List<(string Path, bool Next)>? Inserted { get; set; }
-
     /// <summary>Add media to the queue, either at the end or immediately after the current item. Existing
     /// entries selected for Play Next move to that slot; Append skips entries that are already queued.</summary>
     public int? QueueInsert(string current, IEnumerable<string> additions, QueueInsertMode mode)
@@ -162,6 +180,7 @@ public sealed class Playlist
             selected.RemoveAll(new HashSet<string>(_items, _paths).Contains);
             if (selected.Count == 0)
                 return null;
+            Follower?.PutsIn(selected, next: false, IndexOf(current));
             if (_shuffle && hadCurrent)
             {
                 // Behind the rest, so that what has played does not come again, and shuffled among themselves.
@@ -179,6 +198,7 @@ public sealed class Playlist
             List<string> added = selected.FindAll(path => !queued.Contains(path));
             Origin = Origin.With(added, current);
             OfFolder &= added.Count == 0;
+            Follower?.PutsIn(selected, next: true, IndexOf(current));
             if (_shuffle && hadCurrent)
                 order = OrderWithNext(IndexOf(current), known, selected.Count);
             _items.RemoveAll(known.Contains);
@@ -191,7 +211,6 @@ public sealed class Playlist
             RebuildOrder();
         else
             _order = order;
-        Inserted?.AddRange(selected.ConvertAll(path => (path, mode == QueueInsertMode.PlayNext)));
         return selected.Count;
     }
 
@@ -232,6 +251,7 @@ public sealed class Playlist
         }
         if (from < 0)
             return false;
+        Follower?.PlaysAgain(from);
         _items.Add(_items[from]);
         _items.RemoveAt(from);
         _order.Remove(from);
@@ -249,14 +269,17 @@ public sealed class Playlist
 
     /// <summary>Move the item at <paramref name="from"/> so it sits at <paramref name="to"/> after removal,
     /// keeping the cursor on the same item.</summary>
-    public bool Reorder(int from, int to)
+    public bool Reorder(int from, int to) => Reorder(from, to, next: false);
+
+    private bool Reorder(int from, int to, bool next)
     {
         if (from < 0 || from >= _items.Count || from == to)
             return false;
 
+        int target = Math.Clamp(to, 0, _items.Count - 1);
+        Follower?.Moves(from, target, next);
         string item = _items[from];
         _items.RemoveAt(from);
-        int target = Math.Clamp(to, 0, _items.Count);
         _items.Insert(target, item);
         if (CurrentIndex == from)
             CurrentIndex = target;
@@ -276,7 +299,7 @@ public sealed class Playlist
             index == CurrentIndex || index == CurrentIndex + 1)
             return false;
         int target = index < CurrentIndex ? CurrentIndex : CurrentIndex + 1;
-        return Reorder(index, target);
+        return Reorder(index, target, next: true);
     }
 
     /// <summary>Remove a queued item. The playing item and the last remaining item are protected.</summary>
@@ -284,6 +307,7 @@ public sealed class Playlist
     {
         if (_items.Count <= 1 || index < 0 || index >= _items.Count || index == CurrentIndex)
             return false;
+        Follower?.TakesOut(index);
         _items.RemoveAt(index);
         if (CurrentIndex > index)
             CurrentIndex--;
@@ -323,6 +347,7 @@ public sealed class Playlist
     /// <returns>Whether the queue can go on with the entry that is current now, which had not had its turn.</returns>
     public bool Withdraw(IReadOnlySet<string> gone)
     {
+        Follower?.Withdraws(gone);
         int now = _order.IndexOf(CurrentIndex), current = CurrentIndex;
         bool follows = false;
         if (now >= 0 && gone.Contains(_items[current]))
@@ -355,10 +380,7 @@ public sealed class Playlist
         if (index < 0)
             return false;
         _items[index] = to;
-        if (Inserted is { } inserted)
-            for (int i = 0; i < inserted.Count; i++)
-                if (SamePath(inserted[i].Path, from))
-                    inserted[i] = (to, inserted[i].Next);
+        Follower?.Renames(from, to);
         return true;
     }
 
@@ -367,6 +389,7 @@ public sealed class Playlist
     {
         if (_items.Count <= 1 || CurrentIndex < 0 || CurrentIndex >= _items.Count)
             return false;
+        Follower?.Clears();
         string current = _items[CurrentIndex];
         _items.Clear();
         _items.Add(current);

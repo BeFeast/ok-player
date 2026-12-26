@@ -2184,6 +2184,50 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         Assert.Equal((Loop.Look, Loop.ByHand), (_player.LoadedWith!.Look, _player.LoadedWith.ByHand)); // and as it was left
     });
 
+    /// <summary>In the session the viewer turns the subtitles of another entry off. After it they open the film, change nothing
+    /// and close it, and its queue goes on.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the film had been left with a look of its own
+    public Task Tracks_chosen_in_the_session_reach_neither_the_film_that_waited_nor_History(bool looked) => Ui.RunAsync(async () =>
+    {
+        var tracks = new FilmTracks();
+        FilmLook? look = looked ? new() { Subtitle = 2, SubtitleDelay = 0.8 } : null;
+        Player player = _player;
+        player.Tracks = tracks;
+        SaveSignIn();
+        var waiting = _core.Take([_film, File], 0, Left);
+        (player.Queue, player.Shown, player.Active) = (waiting.Playlist, _film, false);
+        _return.CameBack(waiting);
+        await SettledAsync();
+        player.Left = look is null ? null : new(look, null);
+        SetPrivate(true);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+        player.Opens(File, player.Queue!);
+        Assert.Equal(1, player.LoadTracks(null));
+        tracks.ChoseSubtitle(-1, [new(1), new(2)]);
+        SetPrivate(false);
+        await _app.Service.PrivateChangedAsync();
+        await SettledAsync();
+
+        player.Choice++;
+        _return.Open(player.Queue!.Items[0]);
+        await SettledAsync();
+        Assert.True(player.Active);
+        Assert.Equal((look, (HandTracks?)null), (player.LoadedWith!.Look, player.LoadedWith.ByHand));
+        if (looked)
+            player.Left = player.Left! with { Look = look }; // with its delay, as the engine has it
+        player.Closes();
+        await SettledAsync();
+        Assert.Equal((looked ? 2 : 1, looked ? 0.8 : 0), (player.LoadedWith!.Look!.Subtitle, player.LoadedWith.Look.SubtitleDelay));
+
+        player.Opens(File, player.Queue!);
+        _history.Opened(File, byViewer: false, again: false, fromPrivate: false, reached: false);
+        _history.Record(File, 100, 600, subtitleId: player.LoadTracks(null));
+        Assert.Equal(1, _history.Get(File)!.SubtitleId);
+    });
+
     /// <summary>What was chosen in the session opens after it, over the queue that plays on, and then the account goes with the
     /// locations of its titles.</summary>
     [Fact]
@@ -2219,6 +2263,59 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         _player.Closes();
         Assert.Equal([Page, _film], _player.Queue!.Items);
     });
+
+    /// <summary>A queue tells what is done to it only after a private session, while the one from before it is put away.</summary>
+    [Theory]
+    [InlineData("closed")]
+    [InlineData("another opens")]
+    [InlineData("chosen anew")]
+    [InlineData("a song")]
+    [InlineData("taken out")]
+    public void An_ordinary_queue_and_one_in_a_private_session_remember_nothing(string end)
+    {
+        StartInAVideo();
+        Playlist queue = _player.Queue!;
+        Assert.Null(queue.Follower);
+        Private(true);
+        _return.Open(Page);
+        _return.Plays(300, 600);
+        Assert.Null(queue.Follower);
+        Private(false);
+        Assert.NotNull(queue.Follower);
+        queue.QueueInsert(Page, ["/films/after.mkv"], QueueInsertMode.Append);
+        Private(true); // once more
+        Assert.Null(queue.Follower);
+        Private(false);
+        Assert.NotNull(queue.Follower);
+
+        if (end == "closed")
+        {
+            _player.Closes();
+        }
+        else if (end == "another opens")
+        {
+            _player.Opens(File, new Playlist([File], File, sort: false));
+            _return.QueueOpened(MediaLane.Video);
+        }
+        else if (end == "chosen anew")
+        {
+            Assert.True(_return.ChosenAnew(MediaLane.Video));
+        }
+        else if (end == "a song")
+        {
+            _player.Opens(Song, new Playlist([Song], Song, sort: false), parks: true);
+            _return.QueueOpened(MediaLane.Music);
+        }
+        else
+        {
+            _player.Opens(File, queue);
+            Assert.True(queue.RemoveMedia(Page));
+            _player.Closes();
+        }
+        Assert.Null(Resume.PutAway);
+        Assert.Null(queue.Follower);
+        Assert.Null(_player.Queue?.Follower);
+    }
 
     /// <summary>The queue of the session is another one. What is added to that goes with it.</summary>
     [Fact]
@@ -2581,10 +2678,25 @@ public sealed class JellyfinQueueReturnTests : IDisposable
         public FilmLeft? Left { get; set; }
         public FilmLeft? LoadedWith { get; private set; }
 
+        /// <summary>The real ones, for a test that has the player pass on what was chosen by hand.</summary>
+        public FilmTracks? Tracks { get; set; }
+
+        /// <summary>An entry of the queue is loaded with its tracks, as the player does it.</summary>
+        /// <returns>The subtitles that play, or -1 for none. Without a choice the first ones do.</returns>
+        public int LoadTracks(FilmLeft? left)
+        {
+            if (left is not null)
+                Tracks!.Resumes(left);
+            Tracks!.Opens(Tracks.Next(new(), recorded: false, inQueue: true, left?.Look));
+            return Tracks.Loaded([new(1)], [new(1), new(2)]).Subtitle ?? 1;
+        }
+
         public bool Load(JellyfinPlayback playback, bool paused, bool keepPage, FilmLeft? left)
         {
             LoadedWith = left;
             Opens(playback.Stream, Queue!);
+            if (Tracks is not null)
+                Left = new(new FilmLook { Subtitle = LoadTracks(left) }, Tracks.ByHand);
             (Place, KeptPage) = (playback.Start, keepPage);
             Loads.Add((playback.Stream, playback.Start, paused));
             return true;
