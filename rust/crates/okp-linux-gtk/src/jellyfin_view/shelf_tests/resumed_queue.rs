@@ -664,6 +664,37 @@ fn a_film_the_server_does_not_offer_now_is_kept_under_a_song_with_its_place() {
 
 #[test]
 #[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn retry_of_a_film_the_server_does_not_offer_now_costs_no_place() {
+    on_gtk_thread(|| {
+        let server = server();
+        let folder = tempfile::tempdir().unwrap();
+        let left = Player::watched(&server, folder.path());
+        let film = server.host.items.lock().unwrap().remove(0);
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        server.host.away.store(true, Ordering::SeqCst);
+        player.shows_the_film();
+        player.settle();
+        assert!(player.card().contains("Retry later"));
+        server.host.away.store(false, Ordering::SeqCst);
+        crate::playlist_ops::retry_failed_media(&player.state);
+        player.settle();
+        assert!(player.card().contains("does not offer this title now"));
+        // Once more, now that the row is answered.
+        crate::playlist_ops::retry_failed_media(&player.state);
+        player.settle();
+        player.close();
+
+        server.host.items.lock().unwrap().push(film);
+        let player = Player::plain_start(folder.path());
+        player.shows_the_film();
+        player.sign_in(&server);
+        player.until("the film is back at its place", || player.paused_at(left));
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
 fn a_film_the_server_refuses_to_describe_is_asked_for_once() {
     on_gtk_thread(|| {
         let server = server();

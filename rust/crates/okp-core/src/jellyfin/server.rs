@@ -126,7 +126,7 @@ impl Failure {
             Self::Expired => "Sign in to Jellyfin again.",
             Self::Denied => "This Jellyfin account cannot access that resource.",
             Self::AccountClosed => {
-                "Jellyfin does not let this account in now. Check its allowed hours."
+                "Jellyfin does not let this account in now. Its hours may be limited."
             }
             Self::RateLimited => "Too many Jellyfin requests. Wait a moment and try again.",
             Self::Redirect => "Enter the final Jellyfin server address. Redirects are disabled.",

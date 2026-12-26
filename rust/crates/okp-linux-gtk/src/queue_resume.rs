@@ -1237,13 +1237,16 @@ pub(crate) fn answered(
             let (PlaylistItem::Url(old), PlaylistItem::Url(new)) = (&row, &stream) else {
                 continue;
             };
+            let mut stays = false;
             if state.current_url.as_ref() == Some(old) {
                 state.current_url = Some(new.clone());
                 state.retry_load_source = Some(network_media::LoadFailureSource::url(new.clone()));
-                let gone = okp_core::jellyfin::is_unavailable_playlist_stream(new);
-                put_on_card(state, if gone { &Waits::Gone } else { &Waits::Ready });
+                // It stays on its card also when the viewer asked for it. To open it would fail,
+                // and cost its place and the queue of the next start.
+                stays = okp_core::jellyfin::is_unavailable_playlist_stream(new);
+                put_on_card(state, if stays { &Waits::Gone } else { &Waits::Ready });
             }
-            if chosen.as_ref().is_some_and(|chosen| chosen.row == row) {
+            if !stays && chosen.as_ref().is_some_and(|chosen| chosen.row == row) {
                 plays = Some(stream.clone());
             }
             state.playlist.authorized_row(&row, stream);

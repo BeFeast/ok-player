@@ -1781,7 +1781,10 @@ fn an_account_outside_its_hours_loses_nothing_by_a_search_of_the_phone() {
         let answer = player.get(list, &token);
         assert_eq!(answer.status, 503, "{list}");
         let message = answer.json()["error"]["message"].to_string();
-        assert!(message.contains("allowed hours"), "{list}: {message}");
+        assert!(
+            message.contains("hours may be limited"),
+            "{list}: {message}"
+        );
     }
     let row = json!({"action":"row","id":hex(11)});
     assert!(window(&mut client.lock().unwrap(), row)["error"].is_null());

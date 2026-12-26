@@ -455,3 +455,64 @@ fn reopened(action: &str) {
         2
     );
 }
+
+/// Every answer comes in time, and all of them together would take too long.
+#[test]
+fn a_long_list_is_confirmed_in_parts() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const TITLES: usize = 80;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (asked, over) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (count, end) = (Arc::clone(&asked), Arc::clone(&over));
+    let host = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if end.load(Ordering::SeqCst) {
+                break;
+            }
+            let (mut stream, count) = (stream.unwrap(), Arc::clone(&count));
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let line = lines.next().unwrap_or_default();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let path = line.split(' ').nth(1).unwrap_or_default();
+                let reply = if path == "/Users/Me" {
+                    json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false}})
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(100));
+                    json!({"Id":path.trim_start_matches("/Items/")})
+                };
+                let reply = reply.to_string();
+                let size = reply.len();
+                // Whoever asked may have given up.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{reply}"
+                );
+            });
+        }
+    });
+    let mut server = Server::new(&format!("http://{address}")).unwrap();
+    server.patience = Duration::from_secs(1);
+    let policy = Visibility::default();
+    let confirm = || {
+        let before = asked.load(Ordering::SeqCst);
+        let titles = (1..=TITLES as u128).map(Uuid::from_u128);
+        let missing = policy.confirm_titles(&server, titles).unwrap();
+        assert!(missing.is_empty(), "what was not asked in time is shown");
+        asked.load(Ordering::SeqCst) - before
+    };
+    assert!(confirm() < TITLES);
+    assert!(
+        (0..60).any(|_| confirm() == 0),
+        "what was answered is not asked again"
+    );
+    over.store(true, Ordering::SeqCst);
+    drop(TcpStream::connect(address));
+    host.join().unwrap();
+}

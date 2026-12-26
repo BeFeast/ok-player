@@ -13,6 +13,8 @@ const MAX_ENTRIES: usize = 65_536;
 const MAX_PROBES: usize = 72;
 const MAX_DEPTH: usize = 64;
 const WORKERS: usize = 4;
+/// How long a list waits for its titles to be confirmed one by one.
+const CONFIRMATION: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Visibility {
@@ -300,7 +302,8 @@ impl Visibility {
 
     /// An ids query may include closed titles. Return only definite withdrawals.
     /// A failed optional check leaves the batched answer intact. Playback still
-    /// requires its own PlaybackInfo request.
+    /// requires its own PlaybackInfo request. So a long list on a slow server is
+    /// shown after a while, and the next request goes on with the other titles.
     pub(super) fn confirm_titles(
         &self,
         server: &Server,
@@ -337,7 +340,8 @@ impl Visibility {
         }
 
         let missing = std::sync::Mutex::new(missing);
-        let outcome = Self::probe(&pending, |item| {
+        let limit = server.patience.min(CONFIRMATION);
+        let check = |item| {
             let answer = match server.probe_item(item) {
                 Ok(row) if id(&row).ok() == Some(item) => TitleAccess::Listed,
                 Err(Failure::NotListed) => {
@@ -363,7 +367,11 @@ impl Visibility {
                 cache.titles.insert(item, answer);
             }
             Ok(())
-        });
+        };
+        let outcome = match turn_left() {
+            Some(_) => Self::probe(&pending, check),
+            None => in_turn(limit, || Self::probe(&pending, check)),
+        };
         match outcome {
             Err(error @ (Failure::AccountClosed | Failure::Expired)) => Err(error),
             _ => Ok(missing.into_inner().unwrap_or_else(|e| e.into_inner())),
