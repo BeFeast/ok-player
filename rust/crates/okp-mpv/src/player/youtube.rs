@@ -15,20 +15,20 @@ const GENERIC_ERROR: i64 = -20;
 
 // mpv_stream_cb_info, including cancel_fn from client API 1.106.
 #[repr(C)]
-struct StreamInfo {
-    cookie: *mut c_void,
-    read_fn: unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64,
-    seek_fn: unsafe extern "C" fn(*mut c_void, i64) -> i64,
-    size_fn: unsafe extern "C" fn(*mut c_void) -> i64,
-    close_fn: unsafe extern "C" fn(*mut c_void),
-    cancel_fn: unsafe extern "C" fn(*mut c_void),
+pub(super) struct StreamInfo {
+    pub cookie: *mut c_void,
+    pub read_fn: unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64,
+    pub seek_fn: unsafe extern "C" fn(*mut c_void, i64) -> i64,
+    pub size_fn: unsafe extern "C" fn(*mut c_void) -> i64,
+    pub close_fn: unsafe extern "C" fn(*mut c_void),
+    pub cancel_fn: unsafe extern "C" fn(*mut c_void),
 }
 
 #[cfg_attr(windows, link(name = "libmpv-2", kind = "raw-dylib"))]
 unsafe extern "C" {
     // Identical #[repr(C)] StreamInfo layout to sibling stream_cb protocol registration.
     #[allow(clashing_extern_declarations)]
-    fn mpv_stream_cb_add_ro(
+    pub(super) fn mpv_stream_cb_add_ro(
         ctx: *mut mpv_handle,
         protocol: *const c_char,
         user_data: *mut c_void,

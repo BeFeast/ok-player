@@ -9,6 +9,9 @@ use okp_core::poster_frame::{PosterFrameScorer, PosterVerdict, poster_sample_off
 
 use super::{Mpv, ffi, upright::source_rotation};
 
+mod frugal;
+use frugal::Frugal;
+
 pub const MARKER_THUMB_WIDTH: usize = 160;
 pub const MARKER_THUMB_HEIGHT: usize = 90;
 
@@ -17,8 +20,23 @@ pub fn history_poster_key(path: &str) -> Option<String> {
     Some(LocalPoster::discover(path)?.key())
 }
 
-fn create_headless_decoder() -> Option<Mpv> {
-    let options = [
+/// What came of an attempt to make a poster.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PosterSample {
+    /// A 384×216 native-order RGBx frame.
+    Picture(Vec<u8>),
+    /// The file was read and has no usable frame. It will not have one until it changes.
+    Nothing,
+    /// The file could not be read in time or at all, or asked for too much.
+    Unanswered,
+}
+
+/// All that one picture may take from a network volume.
+const NETWORK_BYTES: u64 = 64 * 1024 * 1024;
+const PATIENCE: Duration = Duration::from_secs(6);
+
+fn create_headless_decoder(frugal: bool) -> Option<Mpv> {
+    let mut options = vec![
         ("aid", "no"),
         ("sid", "no"),
         ("pause", "yes"),
@@ -37,8 +55,15 @@ fn create_headless_decoder() -> Option<Mpv> {
         ("audio-display", "no"),
         ("access-references", "no"),
         ("demuxer-lavf-o", "protocol_whitelist=file"),
-    ]
-    .map(|(name, value)| (name.to_owned(), value.to_owned()));
+    ];
+    if frugal {
+        // One frame needs a tenth of what is read ahead for playback.
+        options.extend([("cache", "no"), ("demuxer-readahead-secs", "0")]);
+    }
+    let options = options
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect::<Vec<_>>();
     // A poster job runs after the primary engine has set LC_NUMERIC.
     // Creating a worker decoder must avoid mutating the process locale.
     let mut decoder = Mpv::create_uninitialized_handle().ok()?;
@@ -72,23 +97,77 @@ fn decoder_source(file: &std::fs::File, path: &str) -> String {
 
 /// Produce a 384×216 native-order RGBx frame, or keep the caller's fallback.
 pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
-    let source = LocalPoster::discover(path)?;
-    if let Some(cover) = source.artwork() {
-        return Some(cover);
+    match sample_history_poster(path, duration) {
+        PosterSample::Picture(frame) => Some(frame),
+        PosterSample::Nothing | PosterSample::Unanswered => None,
     }
-    // fd:// borrows the verified file. Keep it open until the decoder is
-    // destroyed so a replacement at the original path cannot redirect mpv.
-    let file = source.open_video()?;
-    let path = &decoder_source(&file, path);
-    let mut decoder = create_headless_decoder()?;
-    let deadline = Instant::now() + Duration::from_secs(6);
+}
+
+/// [`decode_history_poster`] that tells a video without a usable frame from one that
+/// could not be read now. A file on a network volume is read sparingly.
+pub fn sample_history_poster(path: &str, duration: f64) -> PosterSample {
+    match LocalPoster::discover(path) {
+        Some(source) => sample(&source, path, duration, NETWORK_BYTES, PATIENCE),
+        None => PosterSample::Unanswered,
+    }
+}
+
+fn sample(
+    source: &LocalPoster,
+    path: &str,
+    duration: f64,
+    most: u64,
+    patience: Duration,
+) -> PosterSample {
+    if let Some(cover) = source.artwork() {
+        return PosterSample::Picture(cover);
+    }
+    // An audio file has no frames to look for.
+    if source.is_audio() {
+        return PosterSample::Nothing;
+    }
+    let Some(file) = source.open_video() else {
+        return PosterSample::Unanswered;
+    };
+    let deadline = Instant::now() + patience;
+    // Both the descriptor and `frugal` outlive the decoder that reads through them.
+    let (frame, refused) = if source.is_on_network() {
+        let Some(frugal) = Frugal::new(file, most, deadline) else {
+            return PosterSample::Unanswered;
+        };
+        let frame = create_headless_decoder(true).and_then(|mut decoder| {
+            frugal.serve(&decoder)?;
+            sample_frame(&mut decoder, frugal::LOCATION, duration, deadline)
+        });
+        (frame, frugal.has_refused())
+    } else {
+        // fd:// borrows the verified file. Keep it open until the decoder is
+        // destroyed so a replacement at the original path cannot redirect mpv.
+        let location = decoder_source(&file, path);
+        let frame = create_headless_decoder(false)
+            .and_then(|mut decoder| sample_frame(&mut decoder, &location, duration, deadline));
+        (frame, false)
+    };
+    match frame {
+        Some(frame) => PosterSample::Picture(frame),
+        None if refused || Instant::now() >= deadline => PosterSample::Unanswered,
+        None => PosterSample::Nothing,
+    }
+}
+
+fn sample_frame(
+    decoder: &mut Mpv,
+    path: &str,
+    duration: f64,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     // A new library item has no playback history. Probe on the isolated
     // decoder so the ordinary frame selection also works for short clips.
     let duration = if duration.is_finite() && duration > 0.0 {
         duration
     } else {
         decoder.load_with_file_options(path, &[]).ok()?;
-        if !wait_for_poster_frame(&decoder, deadline) {
+        if !wait_for_poster_frame(decoder, deadline) {
             return None;
         }
         let measured = decoder.reader().get_double("duration").ok().flatten();
@@ -96,7 +175,7 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
             Some(seconds) if seconds.is_finite() && seconds > 0.0 => seconds,
             _ => {
                 // A file with no duration may not seek. Keep a usable first frame.
-                let first = render_upright(&mut decoder, POSTER_WIDTH, POSTER_HEIGHT)?;
+                let first = render_upright(decoder, POSTER_WIDTH, POSTER_HEIGHT)?;
                 let mut scorer = PosterFrameScorer::new();
                 scorer.observe(0.0, mean_bgra(&first, DEFAULT_STRIDE));
                 if matches!(scorer.verdict(), PosterVerdict::Usable { .. }) {
@@ -119,11 +198,11 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
         if decoder
             .load_with_file_options(path, &[("start", offset.to_string())])
             .is_err()
-            || !wait_for_poster_frame(&decoder, deadline)
+            || !wait_for_poster_frame(decoder, deadline)
         {
             break;
         }
-        let Some(candidate) = render_upright(&mut decoder, POSTER_WIDTH, POSTER_HEIGHT) else {
+        let Some(candidate) = render_upright(decoder, POSTER_WIDTH, POSTER_HEIGHT) else {
             break;
         };
         scorer.observe(offset, mean_bgra(&candidate, DEFAULT_STRIDE));
@@ -141,13 +220,18 @@ pub fn decode_history_poster(path: &str, duration: f64) -> Option<Vec<u8>> {
 /// Decode one 160×90 native-order RGBx thumbnail at `time` seconds for a chapter or
 /// bookmark marker, without disturbing the live playback instance.
 pub fn decode_frame_at(path: &str, time: f64) -> Option<Vec<u8>> {
-    if !time.is_finite() || time < 0.0 {
+    frame_of(&LocalPoster::discover(path)?, path, time)
+}
+
+fn frame_of(source: &LocalPoster, path: &str, time: f64) -> Option<Vec<u8>> {
+    // The markers belong to the film that plays, and would take the line from it.
+    if source.is_on_network() || !time.is_finite() || time < 0.0 {
         return None;
     }
-    let file = LocalPoster::discover(path)?.open_video()?;
+    let file = source.open_video()?;
     let path = &decoder_source(&file, path);
-    let mut decoder = create_headless_decoder()?;
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut decoder = create_headless_decoder(false)?;
+    let deadline = Instant::now() + PATIENCE;
     if decoder
         .load_with_file_options(path, &[("start", format!("{time:.3}"))])
         .is_err()
@@ -294,7 +378,13 @@ fn wait_for_poster_frame(decoder: &Mpv, deadline: Instant) -> bool {
             unsafe { &*ffi::mpv_wait_event(decoder.handle.as_ptr(), remaining.as_secs_f64()) };
         match event.event_id {
             ffi::MPV_EVENT_PLAYBACK_RESTART => return true,
-            ffi::MPV_EVENT_END_FILE if event.error < 0 => return false,
+            // The file before this one ends too, though not by an error.
+            ffi::MPV_EVENT_END_FILE
+                if unsafe { event.data.cast::<ffi::mpv_event_end_file>().as_ref() }
+                    .is_some_and(|end| end.reason == ffi::MPV_END_FILE_REASON_ERROR) =>
+            {
+                return false;
+            }
             ffi::MPV_EVENT_NONE | ffi::MPV_EVENT_SHUTDOWN => return false,
             _ => {}
         }
@@ -336,6 +426,126 @@ mod tests {
         assert!(mean_bgra(&marker, DEFAULT_STRIDE) > 100.0);
         assert!(decode_frame_at(bright.to_str().unwrap(), -1.0).is_none());
         assert!(decode_frame_at(bright.to_str().unwrap(), f64::NAN).is_none());
+    }
+
+    /// Forty lit seconds, a key frame every one of them, each second a quarter of a megabyte.
+    fn long_clip(root: &std::path::Path) -> String {
+        let path = root.join("long.mkv");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=white:s=320x180:r=10:d=40,noise=alls=60:allf=t")
+            .args(["-c:v", "mpeg4", "-g", "10", "-b:v", "2M", "-minrate", "2M"])
+            .args(["-maxrate", "2M", "-bufsize", "2M"])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg is required for this test");
+        assert!(made.success());
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn on_network(path: &str) -> LocalPoster<'_> {
+        LocalPoster::discover_on(path, |_| true).unwrap()
+    }
+
+    #[test]
+    fn a_picture_from_a_network_volume_reads_a_part_of_the_film() {
+        let root = unique_temp_dir("okp-network-poster");
+        let clip = long_clip(root.path());
+        let size = std::fs::metadata(&clip).unwrap().len();
+        let source = on_network(&clip);
+        let frugal = Frugal::new(source.open_video().unwrap(), NETWORK_BYTES, soon()).unwrap();
+        let mut decoder = create_headless_decoder(true).unwrap();
+        frugal.serve(&decoder).unwrap();
+        let frame = sample_frame(&mut decoder, frugal::LOCATION, 40.0, soon()).unwrap();
+        assert!(mean_bgra(&frame, DEFAULT_STRIDE) > 100.0);
+        assert!(!frugal.has_refused());
+        let read = frugal.bytes();
+        assert!(read > 0 && read < size / 4, "{read} of {size} bytes");
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + PATIENCE
+    }
+
+    #[test]
+    fn a_film_on_a_network_volume_goes_through_the_frugal_reader() {
+        let root = unique_temp_dir("okp-network-sample");
+        let clip = long_clip(root.path());
+        let local = LocalPoster::discover(&clip).unwrap();
+        // Nothing may be read, which only a file on a network volume notices.
+        assert!(matches!(
+            sample(&local, &clip, 40.0, 0, PATIENCE),
+            PosterSample::Picture(_)
+        ));
+        let network = on_network(&clip);
+        assert_eq!(
+            sample(&network, &clip, 40.0, 0, PATIENCE),
+            PosterSample::Unanswered
+        );
+        assert!(matches!(
+            sample(&network, &clip, 40.0, NETWORK_BYTES, PATIENCE),
+            PosterSample::Picture(_)
+        ));
+    }
+
+    #[test]
+    fn the_reader_stops_at_its_limit_and_at_its_time() {
+        let root = unique_temp_dir("okp-network-limit");
+        let clip = long_clip(root.path());
+        let source = on_network(&clip);
+        let limited = Frugal::new(source.open_video().unwrap(), 100_000, soon()).unwrap();
+        let mut decoder = create_headless_decoder(true).unwrap();
+        limited.serve(&decoder).unwrap();
+        sample_frame(&mut decoder, frugal::LOCATION, 40.0, soon());
+        drop(decoder);
+        assert!(limited.has_refused());
+        assert_eq!(limited.bytes(), 100_000);
+        assert_eq!(
+            sample(&source, &clip, 40.0, NETWORK_BYTES, Duration::ZERO),
+            PosterSample::Unanswered
+        );
+        let late = Frugal::new(source.open_video().unwrap(), NETWORK_BYTES, Instant::now());
+        let late = late.unwrap();
+        let decoder = create_headless_decoder(true).unwrap();
+        late.serve(&decoder).unwrap();
+        decoder
+            .load_with_file_options(frugal::LOCATION, &[])
+            .unwrap();
+        wait_for_poster_frame(&decoder, soon());
+        assert!(late.has_refused());
+        assert_eq!(late.bytes(), 0);
+    }
+
+    #[test]
+    fn a_video_without_a_usable_frame_is_told_from_one_that_is_gone() {
+        let root = unique_temp_dir("okp-network-nothing");
+        let path = root.path().join("broken.mkv");
+        std::fs::write(&path, vec![7; 300_000]).unwrap();
+        let broken = path.to_str().unwrap();
+        for network in [true, false] {
+            let source = LocalPoster::discover_on(broken, |_| network).unwrap();
+            assert_eq!(
+                sample(&source, broken, 0.0, NETWORK_BYTES, PATIENCE),
+                PosterSample::Nothing,
+                "on a network volume: {network}"
+            );
+        }
+        let gone = on_network(broken);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            sample(&gone, broken, 0.0, NETWORK_BYTES, PATIENCE),
+            PosterSample::Unanswered
+        );
+        assert_eq!(sample_history_poster(broken, 0.0), PosterSample::Unanswered);
+    }
+
+    #[test]
+    fn markers_of_a_film_on_a_network_volume_are_not_read() {
+        let root = unique_temp_dir("okp-network-marker");
+        let clip = long_clip(root.path());
+        let local = LocalPoster::discover(&clip).unwrap();
+        assert!(frame_of(&local, &clip, 2.0).is_some());
+        assert!(frame_of(&on_network(&clip), &clip, 2.0).is_none());
     }
 
     #[test]

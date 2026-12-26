@@ -74,11 +74,17 @@ pub struct LocalPoster<'a> {
     file: PathBuf,
     media: Revision,
     audio: bool,
+    on_network: bool,
     sidecars: Vec<(PathBuf, Revision)>,
 }
 
 impl<'a> LocalPoster<'a> {
     pub fn discover(path: &'a str) -> Option<Self> {
+        Self::discover_on(path, on_network)
+    }
+
+    /// [`Self::discover`] with another way to tell a network volume by the folder.
+    pub fn discover_on(path: &'a str, on_network: impl Fn(&Path) -> bool) -> Option<Self> {
         let source = classify_source(path);
         let file = PathBuf::from(path);
         if source == PosterSource::Remote
@@ -99,11 +105,13 @@ impl<'a> LocalPoster<'a> {
             Err(_) => file,
         };
         let parent = file.parent()?;
-        if !local_directory(parent) {
+        let audio = source == PosterSource::Audio;
+        // Asked before anything on the volume is. The covers of music stay with local files.
+        let on_network = on_network(parent);
+        if (audio && on_network) || !real_directory(parent) {
             return None;
         }
         let media = Revision::from(file.symlink_metadata().ok()?)?;
-        let audio = source == PosterSource::Audio;
         let stem = file.file_stem()?.to_str()?;
         let mut sidecars = Vec::new();
         let mut consider = |name: &str| {
@@ -143,8 +151,15 @@ impl<'a> LocalPoster<'a> {
             file,
             media,
             audio,
+            on_network,
             sidecars,
         })
+    }
+
+    /// Whether the file is on a network volume, as only macOS tells: reading it takes the
+    /// line from a film that plays, so a picture should ask for little.
+    pub fn is_on_network(&self) -> bool {
+        self.on_network
     }
 
     pub fn key(&self) -> String {
@@ -269,7 +284,7 @@ pub fn embedded_picture_bytes(path: &Path) -> Option<Vec<u8>> {
     #[cfg(not(target_os = "macos"))]
     let resolved = path.to_path_buf();
     let parent = resolved.parent()?;
-    if !local_directory(parent) {
+    if on_network(parent) || !real_directory(parent) {
         return None;
     }
     let meta = resolved.symlink_metadata().ok()?;
@@ -278,11 +293,17 @@ pub fn embedded_picture_bytes(path: &Path) -> Option<Vec<u8>> {
     embedded::picture(file)
 }
 
-fn local_directory(parent: &Path) -> bool {
+fn on_network(folder: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    if !local_mount(parent) {
-        return false;
+    return !local_mount(folder);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = folder;
+        false
     }
+}
+
+fn real_directory(parent: &Path) -> bool {
     // Check ancestors in order so an intermediate link cannot redirect even
     // the candidate metadata probes outside the selected folder.
     let mut part = PathBuf::new();

@@ -24,6 +24,21 @@ fn network_mount_aliases_are_excluded_at_a_component_boundary() {
 }
 
 #[test]
+fn a_film_on_a_network_volume_has_a_poster_and_music_there_has_none() {
+    let root = unique_temp_dir("local-art-network");
+    let (film, song) = (root.path().join("Film.mkv"), root.path().join("Song.mp3"));
+    fs::write(&film, b"film").unwrap();
+    fs::write(&song, b"song").unwrap();
+    let (film, song) = (film.to_str().unwrap(), song.to_str().unwrap());
+    let network = LocalPoster::discover_on(film, |_| true).expect("a film is looked at");
+    assert!(network.is_on_network());
+    assert!(!lookup(Path::new(film)).is_on_network());
+    assert_eq!(network.key(), lookup(Path::new(film)).key());
+    assert!(LocalPoster::discover_on(song, |_| true).is_none());
+    assert!(LocalPoster::discover_on(song, |_| false).is_some());
+}
+
+#[test]
 fn remote_unrelated_hidden_and_traversing_paths_are_ineligible() {
     let root = unique_temp_dir("local-art");
     for path in [
