@@ -149,10 +149,11 @@ pub(crate) fn m3u_titled_items(text: &str, playlist_file: &Path) -> (Vec<Playlis
             Some(item)
         })
         .collect();
-    parent_steps::drop_parent_steps(items.iter_mut().filter_map(|item| match item {
+    let local = items.iter_mut().filter_map(|item| match item {
         PlaylistItem::Local(path) => Some(path),
         PlaylistItem::Url(_) => None,
-    }));
+    });
+    parent_steps::drop_parent_steps(local, parent_steps::wait(cfg!(test)));
     (items, titles)
 }
 

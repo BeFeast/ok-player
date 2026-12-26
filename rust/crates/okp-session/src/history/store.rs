@@ -1067,7 +1067,8 @@ fn drop_parent_steps(data: &mut History) -> bool {
         })
         .collect();
     let written: Vec<PathBuf> = paths.iter().map(|(_, path)| path.clone()).collect();
-    okp_core::parent_steps::drop_parent_steps(paths.iter_mut().map(|(_, path)| path));
+    let wait = okp_core::parent_steps::wait(cfg!(test));
+    okp_core::parent_steps::drop_parent_steps(paths.iter_mut().map(|(_, path)| path), wait);
     let mut moved = false;
     for ((old, path), written) in paths.into_iter().zip(written) {
         if path == written {
