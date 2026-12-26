@@ -32,6 +32,15 @@ impl Queue {
         assert_eq!(state.borrow().media_load_state, failed);
     }
 
+    /// The row has failed. A pause that was the player's own is over with it, before anything else is
+    /// chosen: `of_the_viewer` alone lasts.
+    fn has_no_pause_but(&self, of_the_viewer: bool) {
+        assert!(!self.player.state.borrow().history.is_held());
+        let is_paused = || self.player.playback().paused;
+        self.player
+            .until("the pause is over", || is_paused() == of_the_viewer);
+    }
+
     /// Put a file of [`SHORT`] after the song in front.
     fn add_short(&self) -> PathBuf {
         let file = self.player.folder.join("short.wav");
@@ -307,6 +316,7 @@ fn a_row_that_waited_and_did_not_open_leaves_only_the_pause_of_the_viewer() {
                 }
                 assert_eq!(state.borrow().history.is_held(), !paused);
                 queue.breaks_off();
+                queue.has_no_pause_but(paused);
                 queue.next_is(&file, paused);
             }
         }
@@ -344,6 +354,7 @@ fn a_page_that_is_not_found_leaves_only_the_pause_of_the_viewer() {
                 crate::playlist_ops::poll_url_resolution(state);
                 state.borrow().media_load_state == network_media::MediaLoadState::Failed
             });
+            queue.has_no_pause_but(paused);
             queue.next_is(&file, paused);
         }
     });
