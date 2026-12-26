@@ -653,6 +653,7 @@ struct AppRuntime {
     window: gtk::ApplicationWindow,
     state: Rc<RefCell<PlayerState>>,
     launch_delivery: LaunchDeliveryGate,
+    closing: Rc<Cell<bool>>,
 }
 
 /// One launch waiting in the ordered delivery queue. The cold-start command line, every command
@@ -2827,6 +2828,26 @@ fn main() -> glib::ExitCode {
         VelopackApp::build().set_auto_apply_on_startup(false).run();
     }
 
+    // The old instance can still own the bus name while its window is closed and
+    // its workers finish. Keep the launching process (and its own arguments/cwd)
+    // alive until it can open a fresh player or forward to another live one.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = run_player_application();
+        if result != RETRY_CLOSING_PRIMARY {
+            return result;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("Could not open the player: the previous instance is still closing");
+            return glib::ExitCode::FAILURE;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const RETRY_CLOSING_PRIMARY: glib::ExitCode = glib::ExitCode::new(75);
+
+fn run_player_application() -> glib::ExitCode {
     let app = gtk::Application::builder()
         .application_id(APP_APPLICATION_ID)
         .flags(gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
@@ -2834,6 +2855,15 @@ fn main() -> glib::ExitCode {
 
     let runtime = Rc::new(RefCell::new(None::<AppRuntime>));
     app.connect_command_line(move |app, command_line| {
+        // Do not present the dying window or put a new request into its queue.
+        // Presenting can even realize another engine before the scheduled quit.
+        if runtime
+            .borrow()
+            .as_ref()
+            .is_some_and(|runtime| runtime.closing.get())
+        {
+            return RETRY_CLOSING_PRIMARY;
+        }
         let args = command_line.arguments().into_iter().skip(1).collect();
         let cwd = command_line.cwd();
         let platform_data = command_line.platform_data();
@@ -2848,7 +2878,43 @@ fn main() -> glib::ExitCode {
 
         glib::ExitCode::SUCCESS
     });
-    run_with_os_args(&app)
+    // Registration contacts the existing primary before forwarding any command.
+    // It can disappear between those D-Bus calls while its shutdown completes.
+    // Retrying here is safe: no launch has been delivered by this attempt yet.
+    if let Err(error) = app.register(None::<&gtk::gio::Cancellable>) {
+        if primary_has_gone(&error) {
+            return RETRY_CLOSING_PRIMARY;
+        }
+        eprintln!("Could not register the player: {error}");
+        return glib::ExitCode::FAILURE;
+    }
+    // run() unregisters the application, after which is_remote() is unavailable.
+    let remote = app.is_remote();
+    let result = run_with_os_args(&app);
+    // The primary can also disconnect after registration, during forwarding.
+    // Our command-line handler returns only success or retry, never failure.
+    if remote && result == glib::ExitCode::FAILURE {
+        RETRY_CLOSING_PRIMARY
+    } else {
+        result
+    }
+}
+
+/// Whether a registration failed because the player that had the name is leaving. It takes
+/// its object off the bus first and gives the name up after that, so for a moment the name
+/// answers that there is no such object.
+fn primary_has_gone(error: &glib::Error) -> bool {
+    use gtk::gio::DBusError;
+    [
+        DBusError::NoReply,
+        DBusError::ServiceUnknown,
+        DBusError::NameHasNoOwner,
+        DBusError::UnknownMethod,
+        DBusError::UnknownObject,
+        DBusError::UnknownInterface,
+    ]
+    .into_iter()
+    .any(|gone| error.matches(gone))
 }
 
 /// Run `app` with the process's raw arguments. `ApplicationExtManual::run` collects

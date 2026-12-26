@@ -783,7 +783,7 @@ impl MpvEngine {
         };
         self.cancel_active_youtube_streams(true);
         self.mpv
-            .load_with_file_options(&target, &options)
+            .load_with_file_options_sync(&target, &options)
             .map_err(|error| error.to_string())
     }
 
@@ -1262,7 +1262,7 @@ impl Engine for MpvEngine {
         self.set_tracked_media_source(Some(video.to_path_buf()));
         self.cancel_active_youtube_streams(true);
         self.mpv
-            .load_with_file_options(&video.to_string_lossy(), &options)
+            .load_with_file_options_sync(&video.to_string_lossy(), &options)
             .map_err(|error| error.to_string())
     }
 
@@ -1278,7 +1278,7 @@ impl Engine for MpvEngine {
                 resume_from,
                 ..
             } => return self.open(source, *resume_from, false),
-            // `load_with_file_options` runs `loadfile` synchronously, so `Close`
+            // `load_with_file_options_sync` runs `loadfile` synchronously, so `Close`
             // must also stop synchronously or a queued async `stop` races an
             // immediate reopen (for example reopening a cached replay after close).
             Command::Close {} => {
@@ -1462,7 +1462,7 @@ impl Engine for MpvEngine {
             self.replace_active_youtube_streams(registered_uris, stream_urls);
         }
         okp_core::open_trace::mark("mpv loadfile");
-        match self.mpv.load_with_file_options(&target, &options) {
+        match self.mpv.load_with_file_options_sync(&target, &options) {
             Ok(entry) => Ok((entry, target, held)),
             Err(error) => {
                 self.cancel_active_youtube_streams(false);
@@ -1603,7 +1603,7 @@ impl Engine for MpvEngine {
             .clone();
         mpv.set_observation_listener(listener);
         let file_options = crate::local_handoff::build_file_local_options(req);
-        mpv.load_with_file_options(&req.local_path.to_string_lossy(), &file_options)
+        mpv.load_with_file_options_sync(&req.local_path.to_string_lossy(), &file_options)
             .map_err(|error| format!("staged headless load failed: {error}"))?;
         *self
             .staged_handoff
@@ -1910,7 +1910,7 @@ impl Engine for MpvEngine {
         self.set_tracked_media_source(Some(req.local_path.clone()));
         match self
             .mpv
-            .load_with_file_options(&req.local_path.to_string_lossy(), &options)
+            .load_with_file_options_sync(&req.local_path.to_string_lossy(), &options)
         {
             Ok(entry) => Ok(entry),
             Err(error) => {

@@ -232,6 +232,17 @@ private struct LibraryScreen: View {
     @State private var lastPlayed: String?
 
     private var contents: some View {
+        ScrollViewReader { proxy in
+            rows
+                .onChange(of: session.returnFocusID, initial: true) { _, id in
+                    if let id { proxy.scrollTo(id, anchor: .center) }
+                }
+        }
+        .id(session.path.last?.id)
+        .focusSection()
+    }
+
+    private var rows: some View {
         ScrollView {
             LazyVStack(spacing: 18) {
                 ForEach(session.entries) { item in
@@ -267,6 +278,12 @@ private struct LibraryScreen: View {
                     .buttonStyle(.card)
                     .disabled(!item.folder && item.video == nil)
                     .focused($focusedEntry, equals: item.id)
+                    // An offscreen button only exists after the lazy stack scrolls to it.
+                    .onChange(of: session.returnFocusID, initial: true) { _, id in
+                        guard id == item.id else { return }
+                        focusedEntry = item.id
+                        session.didFocusEntry(item.id)
+                    }
                 }
                 if let offset = session.nextOffset {
                     Button("Load More") { Task { await session.open(session.path, offset: offset) } }
@@ -274,8 +291,6 @@ private struct LibraryScreen: View {
             }
             .padding(18)
         }
-        .id(session.path.last?.id)
-        .focusSection()
     }
 
     private func episodeLabel(_ series: String, _ video: TVVideo) -> String {

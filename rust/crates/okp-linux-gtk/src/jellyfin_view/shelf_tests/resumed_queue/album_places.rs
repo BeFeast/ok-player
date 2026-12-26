@@ -620,3 +620,83 @@ fn covers_that_waited_at_a_refusal_are_asked_for_again() {
         }
     });
 }
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_shared_album_keeps_its_songs_when_one_library_is_refused() {
+    on_gtk_thread(|| {
+        let server = three_libraries();
+        {
+            let mut folders = server.host.folders.lock().unwrap();
+            let shared = folders[MUSIC][0].clone();
+            folders.get_mut(RECORDS).unwrap().push(shared);
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        let (music, _given) = content_switch::music_page(&player);
+        player.library.set_show_adult(true);
+        player.sign_in(&server);
+        let album = player.album(ALBUM).unwrap();
+        assert_eq!(player.albums_on_page(), 3);
+        music.play_remote_album(&album, 0, false, false);
+        player.settle();
+        let song = player.stream();
+        player.is_on_screen(&song);
+        refuse(&server, &[&album.root_id]);
+        player.library.open_root(&album.root_id);
+        player.settle();
+        music.update();
+        assert_eq!(player.stream(), song);
+        assert_eq!(music.chip().unwrap().title, "A Song");
+        let remaining = player.album(ALBUM).unwrap();
+        assert_ne!(remaining.root_id, album.root_id);
+        assert!(content_switch::found(&music).contains(&"An Album".to_owned()));
+        player.open_local("between.mkv");
+        music.play_remote_album(&remaining, 0, false, false);
+        player.settle();
+        assert_eq!(player.stream(), song);
+        player.is_on_screen(&player.stream());
+        refuse(&server, &[&album.root_id, &remaining.root_id]);
+        player.library.open_root(&remaining.root_id);
+        player.settle();
+        assert!(player.album(ALBUM).is_none());
+    });
+}
+
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_waiting_queue_title_keeps_the_library_chosen_after_an_outage() {
+    on_gtk_thread(|| {
+        let server = three_libraries();
+        let folder = tempfile::tempdir().unwrap();
+        let player = Player::plain_start(folder.path());
+        player.sign_in(&server);
+        let profile = player.library.playlist_profile.borrow().clone().unwrap();
+        let rows = [FILM, OTHER].map(|id| {
+            let reference = okp_core::queue_resume::JellyfinRef {
+                profile: profile.clone(),
+                item: id.parse().unwrap(),
+                edition: "edit1".to_owned(),
+            };
+            PlaylistItem::Url(reference.unavailable_row())
+        });
+        let list = okp_core::playlist::Playlist::from_items(rows.to_vec(), Some(&rows[0]), false);
+        player.state.borrow_mut().playlist = SessionPlaylist::from(list);
+        server.host.away.store(true, Ordering::SeqCst);
+        player.library.set_show_adult(true);
+        player.settle();
+        server.host.away.store(false, Ordering::SeqCst);
+        let policies = asked(&server, "/UserViews");
+        player.library.open_root(MUSIC);
+        assert_eq!(player.library.policy_sent.get(), Some(false));
+        crate::playlist_ops::jump_playlist_index(&player.state, 1);
+        player.settle();
+        assert_eq!(player.path(), ["Music"]);
+        assert_eq!(player.listed(), 2);
+        assert_eq!(asked(&server, "/UserViews"), policies + 1);
+        assert_eq!(
+            player.library.playing_item(&player.stream()).as_deref(),
+            Some(OTHER)
+        );
+    });
+}

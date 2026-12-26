@@ -193,7 +193,7 @@ fn sample_frame(
     let duration = if duration.is_finite() && duration > 0.0 {
         duration
     } else {
-        decoder.load_with_file_options(path, &[]).ok()?;
+        decoder.load_with_file_options_sync(path, &[]).ok()?;
         if !wait_for_poster_frame(decoder, deadline) {
             return None;
         }
@@ -235,7 +235,7 @@ fn sample_frame(
         if exact {
             options.push(("hr-seek", "yes".to_owned()));
         }
-        if decoder.load_with_file_options(path, &options).is_err()
+        if decoder.load_with_file_options_sync(path, &options).is_err()
             || !wait_for_poster_frame(decoder, deadline)
         {
             break;
@@ -272,7 +272,7 @@ fn frame_of(source: &LocalPoster, path: &str, time: f64) -> Option<Vec<u8>> {
     let mut decoder = create_headless_decoder(false)?;
     let deadline = Instant::now() + PATIENCE;
     if decoder
-        .load_with_file_options(path, &[("start", format!("{time:.3}"))])
+        .load_with_file_options_sync(path, &[("start", format!("{time:.3}"))])
         .is_err()
         || !wait_for_poster_frame(&decoder, deadline)
     {
@@ -617,7 +617,7 @@ mod tests {
         let decoder = create_headless_decoder(true).unwrap();
         late.serve(&decoder).unwrap();
         decoder
-            .load_with_file_options(frugal::LOCATION, &[])
+            .load_with_file_options_sync(frugal::LOCATION, &[])
             .unwrap();
         wait_for_poster_frame(&decoder, soon());
         assert!(late.has_refused());

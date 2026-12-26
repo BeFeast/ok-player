@@ -37,9 +37,11 @@ class FakeCore(scope: CoroutineScope, val store: MemoryGrants = MemoryGrants()) 
         },
         "tvplay" to { Reply(stream = "http://127.0.0.1:4810/test/master.m3u8", copied = true) },
     )
+    var beforeReply: suspend (JSONObject) -> Unit = {}
     var tv = JSONObject().put("aac", 8)
     val session = Session(store, scope, { tv }) { request ->
         requests += request
+        beforeReply(request)
         replies[request.getString("action")]?.invoke(request) ?: Reply()
     }
 

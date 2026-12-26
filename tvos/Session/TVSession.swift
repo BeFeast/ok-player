@@ -59,11 +59,23 @@ final class TVSession {
     private(set) var path: [TVItem] = []
     private(set) var entries: [TVItem] = []
     private(set) var nextOffset: Int?
+    private(set) var returnFocusID: String?
+    private struct FolderChoice {
+        let id: String
+        let index: Int
+        let pages: Int
+    }
+    private var choices: [[String]: FolderChoice] = [:]
+    private var pages = 0
+
     /// Whether `entries` are what the server listed for `path`.
     private var loaded = false
+    private typealias Page = (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool)
+    /// A repeated choice must not replace the original page with its loading screen.
+    private var returnPage: Page?
     /// What refusals have closed since the libraries were loaded, until it is listed again. The core
     /// names a folder only once, also when nobody waits for that answer any more.
-    private var refused: Set<TVClosedFolder> = []
+    private var refused: [TVClosedFolder: String] = [:]
     /// Another account or a new list of libraries. An older answer says nothing about it.
     private var policy = 0
     private(set) var presentation: TVPresentation? {
@@ -204,11 +216,19 @@ final class TVSession {
         entries = []
         nextOffset = nil
         loaded = false
+        resetNavigation()
+    }
+
+    private func resetNavigation() {
+        choices = [:]
+        returnFocusID = nil
+        pages = 0
         forgetRefusals()
     }
 
     private func forgetRefusals() {
-        refused = []
+        returnPage = nil
+        refused = [:]
         policy &+= 1
     }
 
@@ -231,7 +251,7 @@ final class TVSession {
         entries = []
         nextOffset = nil
         loaded = false
-        forgetRefusals()
+        resetNavigation()
         let result = await send([
             "action": "visibility", "private_libraries": privateLibraries,
             "show_adult": false, "libraries": true,
@@ -261,7 +281,33 @@ final class TVSession {
     }
 
     func open(_ destination: [TVItem], offset: Int = 0) async {
-        _ = await load(destination, offset: offset)
+        returnFocusID = nil
+        if loaded, destination.dropLast().elementsEqual(path), let child = destination.last,
+           let index = entries.firstIndex(of: child) {
+            choices[path.map(\.id)] = FolderChoice(id: child.id, index: index, pages: pages)
+        }
+        guard await load(destination, offset: offset) else { return }
+
+        // A refusal can land us several levels above the requested folder.
+        let current = path.map(\.id)
+        let choice = choices[current]
+        choices = choices.filter { $0.key.count < current.count && current.starts(with: $0.key) }
+        guard let choice, loaded else { return }
+
+        // Back reloads page one. Follow fresh cursors only as far as the old list.
+        // A refused child already restored the parent's rows and error in goBack.
+        while error == nil, pages < choice.pages, let next = nextOffset, next > 0,
+              !entries.contains(where: { $0.id == choice.id }) {
+            guard await load(path, offset: next), path.map(\.id) == current else { return }
+        }
+        let selectable = entries.indices.filter { entries[$0].folder || entries[$0].video != nil }
+        let target = selectable.first { entries[$0].id == choice.id }
+            ?? selectable.min { abs($0 - choice.index) < abs($1 - choice.index) }
+        returnFocusID = target.map { entries[$0].id }
+    }
+
+    func didFocusEntry(_ id: String) {
+        if returnFocusID == id { returnFocusID = nil }
     }
 
     /// Returns whether nothing else was asked for in the meantime.
@@ -269,7 +315,9 @@ final class TVSession {
         guard let root = destination.first, let parent = destination.last,
               libraries.contains(root), parent.folder else { return false }
         let asked = policy
-        let previous = (path: path, entries: entries, next: nextOffset, loaded: loaded)
+        let previous = (destination == path ? returnPage : nil)
+            ?? (path: path, entries: entries, next: nextOffset, loaded: loaded)
+        returnPage = previous
         let current = begin("Loading \(parent.title)…")
         let music = root.collection?.lowercased() == "music"
         path = destination
@@ -280,23 +328,25 @@ final class TVSession {
             "action": "children", "root": root.id, "parent": parent.id,
             "offset": offset, "music": music,
         ])
-        let denied = reply.accessDenied == true && reply.expired != true
-        if denied, asked == policy {
-            refused.formUnion(reply.closed ?? [])
-            refused.insert(TVClosedFolder(root: root.id, id: parent.id))
+        let folder = TVClosedFolder(root: root.id, id: parent.id)
+        if asked == policy, reply.accessDenied == true, reply.expired != true, let message = reply.error {
+            for closed in (reply.closed ?? []) + [folder] { refused[closed] = message }
         }
+        guard current == epoch else { return false }
+        returnPage = nil
         guard accept(reply, current) else {
-            guard current == epoch else { return false }
-            guard denied else { return true }
-            return await goBack(to: previous, message: reply.error)
+            guard let message = refused[folder] else { return true }
+            error = message
+            return await goBack(to: previous, message: message)
         }
         guard let page = reply.entries else {
             error = "Jellyfin did not return the folder contents."
             return true
         }
-        refused.subtract(([parent] + page).map { TVClosedFolder(root: root.id, id: $0.id) })
+        for item in page + [parent] { refused[TVClosedFolder(root: root.id, id: item.id)] = nil }
         var seen = Set(entries.map(\.id))
         entries.append(contentsOf: page.filter { seen.insert($0.id).inserted })
+        pages = offset == 0 ? 1 : pages + 1
         nextOffset = reply.nextOffset
         loaded = true
         return true
@@ -304,10 +354,9 @@ final class TVSession {
 
     /// The server refused a folder. Only what the core has closed with it goes. The viewer is again
     /// where they chose it, and the library is asked for again when it is opened.
-    private func goBack(to page: (path: [TVItem], entries: [TVItem], next: Int?, loaded: Bool),
-                        message: String?) async -> Bool {
+    private func goBack(to page: Page, message: String) async -> Bool {
         let root = page.path.first?.id ?? ""
-        let gone = { (item: TVItem) in self.refused.contains(TVClosedFolder(root: root, id: item.id)) }
+        let gone = { (item: TVItem) in self.refused[TVClosedFolder(root: root, id: item.id)] != nil }
         let open = Array(page.path.prefix { !gone($0) })
         if open.count == page.path.count, page.loaded || open.isEmpty {
             path = open

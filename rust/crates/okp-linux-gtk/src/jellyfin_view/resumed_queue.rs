@@ -17,6 +17,14 @@ impl LibrarySurface {
         let Some(user) = user.filter(|_| !self.state.borrow().private_session) else {
             return;
         };
+        // The public policy already in flight will call us again. Starting
+        // another one here would invalidate the page chosen in the meantime.
+        if self.policy_sent.get() == Some(false) {
+            if chosen.is_some() {
+                *self.chosen_title.borrow_mut() = chosen;
+            }
+            return;
+        }
         // What the viewer chose goes ahead of what a policy would end.
         if (self.private_policy.get() || self.policy_owed.get())
             && (chosen.is_some() || self.takes_a_policy())

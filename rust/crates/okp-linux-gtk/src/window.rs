@@ -766,7 +766,8 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         &status_toast,
         Arc::clone(&mpris_controller.snapshot),
     );
-    connect_progress_persistence(app, &window, Rc::clone(&state), Rc::clone(&launch_delivery));
+    let closing =
+        connect_progress_persistence(app, &window, Rc::clone(&state), Rc::clone(&launch_delivery));
     // Visual smoke hook: render the Chapters/Up Next side panel with representative
     // fixture rows so its layout can be screenshot-tested without loaded media.
     // `OKP_OPEN_SIDE_PANEL_ON_STARTUP=up-next` previews the queue; `=bookmarks`
@@ -1185,6 +1186,7 @@ pub(crate) fn build_window(app: &gtk::Application, launch: CommandLineLaunch) ->
         window,
         state,
         launch_delivery,
+        closing,
     }
 }
 

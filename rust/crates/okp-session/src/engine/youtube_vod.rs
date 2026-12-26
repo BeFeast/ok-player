@@ -802,7 +802,7 @@ fn split_vod_rejects_playlist_edl_payloads_and_never_leaks_load_unsafe_playlists
         "edl://!no_clip;!no_chapters;%{}%{direct_uri}",
         direct_uri.len()
     );
-    let _ = engine.mpv.load_with_file_options(&plain_edl, &[]);
+    let _ = engine.mpv.load_with_file_options_sync(&plain_edl, &[]);
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut callback_opened = false;
     let mut saw_refusal = false;
