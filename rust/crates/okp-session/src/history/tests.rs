@@ -2842,6 +2842,25 @@ fn an_open_of_the_waiting_row_ends_the_wait() {
     history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
     history.defer_restored_open();
     assert!(history.awaiting_play());
-    history.open_dispatched(film, true, HistoryOpenIntent::Automatic);
+    let mut queue = Coalescer::new();
+    let now = Instant::now();
+    let loaded = || waiting_report(true, PlaybackStatus::Paused);
+    history.observe(loaded(), &mut queue, now);
+    let faster = Preferences {
+        speed: Some(1.5),
+        ..Preferences::default()
+    };
+    history.record_choice(faster.clone(), now);
+    let remembered = history.open_dispatched(film.clone(), true, HistoryOpenIntent::Automatic);
     assert!(!history.awaiting_play());
+    assert_eq!(remembered, Some(faster.clone()), "it goes on as chosen");
+    assert!(
+        history
+            .store()
+            .playback_preferences_for_source(&film)
+            .is_none()
+    );
+    history.observe(loaded(), &mut queue, now);
+    let stored = history.store().playback_preferences_for_source(&film);
+    assert_eq!(stored, Some(faster));
 }

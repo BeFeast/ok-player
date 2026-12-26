@@ -2420,10 +2420,23 @@ pub(crate) fn save_current_progress(state: &Rc<RefCell<PlayerState>>) {
     state.borrow_mut().history.save_progress();
 }
 
+/// The engine shows what the viewer chose a moment later, and what waits for Play is not looked at
+/// as what plays is. The choices of the file itself come first, once they are applied.
+pub(crate) fn look_at_waiting_choices(state: &mut PlayerState) {
+    if state.history.waits_with_choices()
+        && state.pending_preferences.is_none()
+        && let Some(mpv) = state.mpv.as_ref()
+    {
+        let choices = read_current_playback_preferences(mpv);
+        state.history.observe_choices(choices);
+    }
+}
+
 /// What the engine shows of the open media, for the session history: its status, position
 /// and title. Runs on every engine poll; the history decides when to save.
 pub(crate) fn refresh_history(state: &Rc<RefCell<PlayerState>>) {
     keep_pictures_with_history(&mut state.borrow_mut());
+    look_at_waiting_choices(&mut state.borrow_mut());
     let (report, jellyfin) = {
         let state = state.borrow();
         let source = current_history_source(&state);

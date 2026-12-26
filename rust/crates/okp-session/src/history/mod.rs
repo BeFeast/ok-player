@@ -354,6 +354,13 @@ impl SessionHistory {
         self.store.records(source) && (!waits || self.store.knows(source))
     }
 
+    /// Whether the viewer has chosen something for what is loaded and waits for Play.
+    pub(crate) fn waits_with_choices(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|item| item.awaiting_play && item.loaded && !item.choices.is_empty())
+    }
+
     pub(crate) fn awaiting_play(&self) -> bool {
         self.current.as_ref().is_some_and(|item| item.awaiting_play)
     }
@@ -531,16 +538,26 @@ impl SessionHistory {
         } else {
             self.store.begin_source_open(&source, intent);
         }
+        let replaced = replaced.filter(|replaced| replaced.source == source);
+        // The viewer clicked the row that waited. What they had chosen for it goes with it.
+        let choices = replaced
+            .as_ref()
+            .filter(|replaced| replaced.awaiting_play && !self.private_session)
+            .map_or_else(Preferences::default, |waited| waited.choices.clone());
         let reached = !self.private_session
-            && match replaced.filter(|replaced| replaced.source == source) {
+            && match replaced {
                 // Not another entry: only one that is still on its way goes on being reached.
                 Some(replaced) => replaced.reached && intent != HistoryOpenIntent::Explicit,
                 None => intent == HistoryOpenIntent::QueueAdvance,
             };
-        let remembered = self
+        let mut remembered = self
             .store
             .restore_for_open(&source, self.private_session, self.resume_enabled)
             .choices;
+        if !choices.is_empty() {
+            let remembered = remembered.get_or_insert_default();
+            remembered.merge(choices.clone());
+        }
         let known = !self.private_session && self.store.knows(&source);
         self.current = Some(Current {
             preview: PreviewGuard::new(if self.private_session {
@@ -551,7 +568,7 @@ impl SessionHistory {
             source,
             loaded: false,
             awaiting_play: false,
-            choices: Preferences::default(),
+            choices,
             duration: None,
             resumed_at,
             file_choices: remembered.clone(),

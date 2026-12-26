@@ -161,6 +161,11 @@ impl HistoryStore {
         self.0.observe_choices(choices);
     }
 
+    /// See [`ShellHistory::waits_with_choices`].
+    pub fn waits_with_choices(&self) -> bool {
+        self.0.waits_with_choices()
+    }
+
     /// Save the progress of the open media now; see [`ShellHistory::save_progress`].
     pub fn save_progress(&mut self) {
         self.0.save_progress();

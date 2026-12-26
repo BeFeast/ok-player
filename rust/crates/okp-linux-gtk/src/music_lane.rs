@@ -703,6 +703,7 @@ fn snapshot_loaded(state: &mut PlayerState) -> Option<ParkedLane<SessionPlaylist
     let title = display_title(&crate::nfo_title::current_media_title(state));
     let lane = state.lanes.active();
     state.remote.source_parked(state.source_generation);
+    crate::playlist_ops::look_at_waiting_choices(state);
     state.parked_opened_as = state.history.opened_as();
     let queue = std::mem::take(&mut state.playlist);
     Some(ParkedLane {

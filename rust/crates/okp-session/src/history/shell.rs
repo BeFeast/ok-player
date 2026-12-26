@@ -258,6 +258,10 @@ impl ShellHistory {
     /// that looks every few seconds remembers them without a write each time.
     /// They are written with the next save.
     pub fn observe_choices(&mut self, choices: Preferences) {
+        if self.waits_with_choices() {
+            self.choose(choices);
+            return;
+        }
         if !self.follows_loaded() || self.observed_choices.as_ref() == Some(&choices) {
             return;
         }
@@ -289,6 +293,14 @@ impl ShellHistory {
             .current
             .as_ref()
             .is_some_and(|current| current.loaded && !current.ended && !current.awaiting_play)
+    }
+
+    /// Whether the viewer has chosen something for a loaded item that waits for Play. An engine can
+    /// tell the choice later than it was made, so the shell then reports
+    /// [`ShellHistory::observe_choices`] on every look, and before it sets the item aside.
+    #[must_use]
+    pub fn waits_with_choices(&self) -> bool {
+        self.history.waits_with_choices()
     }
 
     /// The store, for reads.
@@ -943,6 +955,36 @@ mod tests {
             !history.poll().contains(&HistoryEvent::Changed {}),
             "unchanged choices are not written again"
         );
+    }
+
+    /// #1655: the engine shows the choice a moment after the viewer made it.
+    #[test]
+    fn the_last_look_at_what_waits_for_play_tells_what_was_chosen() {
+        let speed = |speed: f64| Preferences {
+            speed: Some(speed),
+            ..Preferences::default()
+        };
+        let mut history = ShellHistory::in_memory();
+        let movie = local("/media/movie.mkv");
+        history.prepare(&movie, None);
+        history.dispatched(movie.clone(), true, HistoryOpenIntent::QueueAdvance);
+        history.restored_item_loads();
+        let _ = history.refresh(EngineReport {
+            status: PlaybackStatus::Paused,
+            ..loaded()
+        });
+        history.observe_choices(speed(1.25));
+        assert!(!history.waits_with_choices(), "the viewer chose nothing");
+        history.choose(speed(1.0));
+        assert!(history.waits_with_choices());
+        history.observe_choices(speed(1.5));
+        assert_eq!(history.store().entry_count(), 0, "nobody has played it");
+        let _ = history.refresh(EngineReport {
+            status: PlaybackStatus::Playing,
+            ..loaded()
+        });
+        let stored = history.store().playback_preferences_for_source(&movie);
+        assert_eq!(stored, Some(speed(1.5)));
     }
 
     /// #1059: a path that is not UTF-8 keeps its exact bytes through the writer thread.

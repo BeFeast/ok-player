@@ -394,6 +394,11 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
             if what == "private before" {
                 assert!(state.borrow().history.is_source_suppressed(&item));
             }
+            crate::playback::set_playback_speed_from_ui(state, 1.5);
+            queue.player.until("the engine is faster", || {
+                let state = state.borrow();
+                state.mpv.as_ref().unwrap().observed_speed() == 1.5
+            });
             if away {
                 queue.player.open_local("film.mkv");
                 let lanes = (MediaLane::Video, Some(MediaLane::Music));
@@ -409,12 +414,10 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
                     "{what}: still nobody"
                 );
                 assert_eq!(queue.in_history(&item), before, "{what}: it was only away");
+                let applied = state.borrow_mut().pending_preferences.take();
+                let speed = applied.and_then(|(_, choices)| choices.speed);
+                assert_eq!(speed, Some(1.5), "{what}: as the viewer left it");
             }
-            let faster = okp_core::history::Preferences {
-                speed: Some(1.5),
-                ..Default::default()
-            };
-            state.borrow_mut().history.choose(faster);
             crate::playlist_ops::refresh_history(state);
             assert!(!crate::playlist_ops::may_capture_url_poster(
                 &state.borrow()
@@ -441,6 +444,9 @@ fn what_waits_after_a_refusal_is_not_in_history_before_it_plays() {
             crate::playlist_ops::save_current_progress(state);
             let after = queue.in_history(&item);
             assert!(after.is_some() && after != before, "{what}: {after:?}");
+            let kept = state.borrow();
+            let kept = kept.history.playback_preferences_for_source(&item);
+            assert_eq!(kept.and_then(|kept| kept.speed), Some(1.5), "{what}");
             crate::playlist_ops::refresh_history(state);
             assert_eq!(state.borrow().kept_pictures.is_some(), local, "{what}");
         }
