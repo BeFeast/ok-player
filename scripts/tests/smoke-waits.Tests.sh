@@ -36,9 +36,10 @@ silent="$TEST_ROOT/player"
 printf '#!/bin/sh\nexec sleep 600\n' >"$silent"
 chmod +x "$silent"
 wrong=0
+# A check reads nothing: ffmpeg in it would take the rest of the list.
 while IFS='|' read -r check reason; do
   if OKP_SMOKE_LIMIT=2 "$ROOT/scripts/$check" "$silent" "$TEST_ROOT/$check" \
-    >"$TEST_ROOT/$check.out" 2>&1; then
+    </dev/null >"$TEST_ROOT/$check.out" 2>&1; then
     echo "$check passes with a player that does nothing" >&2
     wrong=1
     continue
