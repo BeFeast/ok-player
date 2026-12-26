@@ -299,11 +299,20 @@ pub(crate) fn current_row(state: &PlayerState, source: &PlaylistItem) -> Option<
     same_row(row, source).then(|| row.clone())
 }
 
+/// The viewer plays the page now: a film they had chosen before, whose disk has not answered, does
+/// not come over it. A folder that is still being read opens all the same.
+fn give_up_the_file_looked_for(state: &Rc<RefCell<PlayerState>>) {
+    let looks = state.borrow().playlist.looks_for().is_some();
+    if looks {
+        crate::playlist_ops::drop_earlier_open(state);
+    }
+}
+
 /// Open the page `row`, the current one of the queue, and play it from `place`. `chosen`: the
 /// viewer asked for it. Otherwise its saved copy failed, and it goes on from the network.
 fn open_page(state: &Rc<RefCell<PlayerState>>, row: PlaylistItem, place: f64, chosen: bool) {
     if chosen {
-        crate::playlist_ops::drop_earlier_open(state);
+        give_up_the_file_looked_for(state);
     }
     {
         let mut state = state.borrow_mut();
@@ -393,7 +402,7 @@ pub(crate) fn plays_waiting_page(
     if !in_front && !parked && !back {
         return false;
     }
-    crate::playlist_ops::drop_earlier_open(state); // this is the later choice
+    give_up_the_file_looked_for(state);
     // The second a link names comes with the launch.
     let named = {
         let state = state.borrow();
