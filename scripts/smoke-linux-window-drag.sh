@@ -297,7 +297,8 @@ if [[ "${1:-}" == "--inner" ]]; then
     exit 1
   }
   measured cancelled_drag_moved_after_ms "$took"
-  xdotool key --clearmodifiers Escape
+  # Not with --clearmodifiers: that lets the button go first, and there is no move left to cancel.
+  xdotool key Escape
   xdotool mouseup 1
   sleep 0.8
   assert_alive compositor-cancel
