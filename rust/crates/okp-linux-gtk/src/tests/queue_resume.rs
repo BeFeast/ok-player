@@ -3891,3 +3891,53 @@ fn a_song_that_moved_up_under_a_film_is_in_history_once_it_plays() {
         run.stop();
     }
 }
+
+/// #1663: a double click for the full screen on the queue of the last start. The window tells History
+/// that it plays between the two clicks, and what is paused again still waits for Play.
+#[test]
+#[ignore = "needs a display server; run via scripts/smoke-linux-toast-behaviour.sh"]
+fn a_restored_row_waits_for_play_again_after_a_double_click() {
+    on_gtk_thread(|| {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        run.until_loaded();
+        run.plays_on(false);
+        let waits = || run.state.borrow().history.awaiting_play();
+        assert!(waits());
+
+        let window = gtk::ApplicationWindow::builder().build();
+        let picture = gtk::DrawingArea::new();
+        window.set_child(Some(&picture));
+        crate::mpv_bridge::connect_video_clicks(
+            picture.upcast_ref(),
+            &window,
+            Rc::clone(&run.state),
+            Rc::new(Cell::new(false)),
+        );
+        let click = picture
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(Result::ok)
+            .find_map(|controller| controller.downcast::<gtk::GestureClick>().ok())
+            .expect("the picture takes clicks");
+        for count in [1, 2] {
+            click.emit_by_name::<()>("pressed", &[&count, &0.0, &0.0]);
+            click.emit_by_name::<()>("released", &[&count, &0.0, &0.0]);
+            run.plays_on(count == 1);
+            if count == 1 {
+                run.until("History hears that it plays", |_| !waits());
+            }
+        }
+        click.emit_by_name::<()>("stopped", &[]);
+        assert!(waits(), "the viewer has only asked for the full screen");
+        window.destroy();
+
+        let _disk = run.looks_for(folder.item(4));
+        crate::playback::toggle_play_pause(&run.state);
+        assert!(
+            run.state.borrow().playlist.looks_for().is_none(),
+            "Play is the last choice"
+        );
+    });
+}

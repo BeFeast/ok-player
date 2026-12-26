@@ -347,6 +347,12 @@ impl EmptySurface {
             page.update(self, parent, state, status_toast, items);
             return;
         }
+        if hold && crate::home_view::is_pressed(&self.welcome_host) {
+            // The next poll of the window comes back to it.
+            self.model.borrow_mut().take();
+            self.mark_stale();
+            return;
+        }
         let content = welcome_content(self, parent, state, status_toast, model);
         // Between the start page and Home nothing is shared, but the view on screen still
         // does not scroll by itself.

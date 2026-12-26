@@ -2942,8 +2942,10 @@ pub(crate) fn connect_video_clicks(
     // A single click toggles play/pause at once; the second click of a
     // double-click undoes it before toggling fullscreen (#1182).
     let arbiter = Cell::new(video_click::ClickArbiter::new());
-    // Whether the first click has ended a pause that was the player's own.
+    // Whether the first click has ended a pause that was the player's own, and whether what it
+    // played had waited for Play. The window can have told History of the play between the two.
     let was_held = Cell::new(false);
+    let had_waited = Cell::new(false);
     click.connect_released(move |_, press_count, _, _| {
         let debug = env::var_os("OKP_DEBUG_INTERACTIONS").is_some();
         if suppress_video_click.replace(false) {
@@ -2968,6 +2970,7 @@ pub(crate) fn connect_video_clicks(
             video_click::ClickAction::Ignore => {}
             video_click::ClickAction::TogglePlayPause => {
                 was_held.set(click_state.borrow().history.is_held());
+                had_waited.set(click_state.borrow().history.awaiting_play());
                 let starts = crate::playback::would_start_what_waits(&click_state);
                 if !crate::playback::switch_pause(&click_state) {
                     arbiter.set(video_click::ClickArbiter::new());
@@ -2993,6 +2996,8 @@ pub(crate) fn connect_video_clicks(
                     if sent && was_held.get() {
                         // The viewer wanted the full screen, and has paused nothing.
                         click_state.borrow_mut().history.holds_for_play();
+                    } else if sent && had_waited.get() {
+                        click_state.borrow_mut().history.restored_item_loads();
                     }
                     if debug {
                         if sent {
