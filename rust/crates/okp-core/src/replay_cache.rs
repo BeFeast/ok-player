@@ -2745,6 +2745,39 @@ mod tests {
         assert!(!a.exists());
     }
     #[test]
+    fn download_admitted_while_the_previous_replay_is_pinned_cannot_evict_it_after_unpin() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ReplayCache::open(dir.path(), 6).unwrap();
+        let clip_a = "https://example.com/clip-a.mp4";
+        let clip_b = "https://example.com/clip-b.mp4";
+        let first = complete(&cache, clip_a, 1, None);
+        let reader = cache.acquire(clip_a, 2).unwrap().unwrap();
+
+        let staging = cache.begin_download(clip_b, DownloadJobId(3)).unwrap();
+        assert_eq!(staging.max_bytes(), 2);
+        // Releasing A does not expand a download's already allocated budget.
+        drop(reader);
+        let path = staging
+            .download_target()
+            .staging_directory
+            .join("media.mp4");
+        fs::write(&path, [5, 6, 7, 8]).unwrap();
+        let Err(error) =
+            cache.complete_download(staging, DownloadedMedia::new(path, 4).unwrap(), 3)
+        else {
+            panic!("download exceeded its admission budget");
+        };
+        assert_eq!(error.to_string(), "completed media size is invalid");
+        assert_eq!(cache.stats().unwrap().entry_count, 1);
+        assert!(first.exists());
+
+        let second = complete(&cache, clip_b, 4, None);
+        assert!(second.exists());
+        assert!(!first.exists());
+        assert_eq!(cache.stats().unwrap().entry_count, 1);
+    }
+
+    #[test]
     fn retains_multiple_replays_and_evicts_oldest_only_when_capacity_requires_it() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ReplayCache::open(dir.path(), 8).unwrap();
