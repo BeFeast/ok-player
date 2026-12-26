@@ -4,6 +4,9 @@
 use super::super::album_places::RECORDS;
 use super::*;
 
+/// Another length than that of the songs: the engine tells a pause before it, so what it says once it
+/// has this file is no longer about the row before.
+const SHORT: f64 = 90.0;
 const PAGE: &str = "https://www.youtube.com/watch?v=SameVideo01";
 
 impl Queue {
@@ -26,6 +29,31 @@ impl Queue {
         crate::playlist_ops::apply_endfile_error(state, -13, entry, Some(&path), &[]);
         let failed = network_media::MediaLoadState::Failed;
         assert_eq!(state.borrow().media_load_state, failed);
+    }
+
+    /// Put a file of [`SHORT`] after the song in front.
+    fn add_short(&self) -> PathBuf {
+        let file = self.player.folder.join("short.wav");
+        fs::write(&file, wav(SHORT as u32)).unwrap();
+        self.add_next(PlaylistItem::Local(file.clone()));
+        file
+    }
+
+    /// Next goes to that file, and it plays or is paused.
+    fn next_is(&self, file: &Path, paused: bool) {
+        let state = &self.player.state;
+        assert!(crate::playlist_ops::navigate_playlist(state, 1));
+        assert!(self.player.plays(file));
+        self.player.until("the short file is loaded", || {
+            let playback = self.player.playback();
+            let is_it = |length: f64| (length - SHORT).abs() < 1.0;
+            playback.time_pos.is_some() && playback.duration.is_some_and(is_it)
+        });
+        if !paused {
+            let is_paused = || self.player.playback().paused;
+            self.player.until("it plays", || !is_paused());
+        }
+        assert_eq!(self.player.playback().paused, paused);
     }
 
     fn without_yt_dlp(&self) {
@@ -186,6 +214,7 @@ fn a_row_that_waited_and_did_not_open_leaves_only_the_pause_of_the_viewer() {
             for away in [false, true] {
                 let queue = Queue::of([REFUSED, SECOND, THIRD]);
                 let state = &queue.player.state;
+                let file = queue.add_short();
                 queue.add_next(PlaylistItem::Url(queue.clip()));
                 state.borrow_mut().playlist.set_auto_advance(false);
                 if paused {
@@ -206,9 +235,7 @@ fn a_row_that_waited_and_did_not_open_leaves_only_the_pause_of_the_viewer() {
                 }
                 assert_eq!(state.borrow().history.is_held(), !paused);
                 queue.breaks_off();
-                assert!(crate::playlist_ops::navigate_playlist(state, 1));
-                assert_eq!(queue.current().as_deref(), Some(SECOND));
-                queue.is_in_front(!paused);
+                queue.next_is(&file, paused);
             }
         }
     });
@@ -239,9 +266,8 @@ fn next_ends_the_pause_that_is_the_players_own() {
                 switches_to(false);
                 switches_to(true);
             }
-            assert!(crate::playlist_ops::navigate_playlist(state, 1));
-            assert_eq!(queue.current().as_deref(), Some(THIRD));
-            queue.is_in_front(whose == "the player");
+            let file = queue.add_short();
+            queue.next_is(&file, whose != "the player");
         }
     });
 }
@@ -315,9 +341,7 @@ fn a_failure_in_the_place_of_a_waiting_row_leaves_only_the_pause_of_the_viewer()
                 queue.refuse();
                 queue.is_loaded(true);
                 // They follow the row that waits, the page first.
-                let file = queue.player.folder.join("a file.wav");
-                fs::write(&file, wav(LENGTH as u32)).unwrap();
-                queue.add_next(PlaylistItem::Local(file.clone()));
+                let file = queue.add_short();
                 queue.add_next(PlaylistItem::Url(PAGE.to_owned()));
                 queue.without_yt_dlp();
                 if away {
@@ -334,9 +358,7 @@ fn a_failure_in_the_place_of_a_waiting_row_leaves_only_the_pause_of_the_viewer()
                     crate::playlist_ops::advance_playlist_on_eof(state);
                 }
                 assert_eq!(queue.current().as_deref(), Some(PAGE), "{away}");
-                assert!(crate::playlist_ops::navigate_playlist(state, 1));
-                assert!(queue.player.plays(&file));
-                queue.is_loaded(paused);
+                queue.next_is(&file, paused);
             }
         }
     });
