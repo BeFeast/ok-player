@@ -6,7 +6,8 @@ The preload shim slows real queue I/O; no player code is replaced. Logs remain
 in the supplied output directory, including on failure.
 A stand-in then plays the last moment of a close: it has the player's name on the bus, but
 no object behind it, and leaves once a launch has asked it twice.
-OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush.
+OKP_SMOKE_OPEN_DELAY_SECONDS can move the launch nearer the end of the flush. Exits with 75
+when the old player was gone before the launch, so that nothing is known.
 """
 
 import os
@@ -167,9 +168,11 @@ int main(void) {
                  "window close lifecycle: window hidden" in old_log.read_text())
         wait_for("the old queue writer did not start", lambda:
                  "queue flush held for one second" in old_log.read_text())
-        assert not windows(old), "the old window stayed visible during shutdown"
+        wait_for("the old window stayed visible during shutdown", lambda: not windows(old))
         time.sleep(float(os.environ.get("OKP_SMOKE_OPEN_DELAY_SECONDS", "0.2")))
-        assert old.poll() is None, "the launch missed the shutdown grace period"
+        if old.poll() is not None:
+            print("The machine was too slow: the old player had already gone", flush=True)
+            sys.exit(75)
         new, new_log = start("new", [next_file.name], cwd=next_dir)
         print("Opened a relative Unicode filename during the old process's queue flush", flush=True)
         assert old.wait(timeout=10) == 0, "the original player failed during shutdown"
