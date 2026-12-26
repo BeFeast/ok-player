@@ -3721,6 +3721,69 @@ fn play_of_the_page_that_waits_wins_over_a_film_chosen_before_it() {
 }
 
 impl Run {
+    /// The viewer clicks `film` in History, and its disk does not answer while the result lives.
+    fn looks_for(&self, film: PlaylistItem) -> std::sync::mpsc::Sender<Option<bool>> {
+        use crate::history_actions::tests::SilentDisk;
+
+        let (disk, answers) = std::sync::mpsc::channel();
+        let reader = std::sync::Arc::new(SilentDisk(std::sync::Mutex::new(answers)));
+        {
+            let mut state = self.state.borrow_mut();
+            let row = state.playlist.list().current().cloned().unwrap();
+            state.playlist = SessionPlaylist::with_reader(std::sync::Arc::new(|| {}), reader);
+            let opened = okp_session::playlist::OpenOutcome::Opened;
+            state.playlist.followed_open(row, opened);
+        }
+        crate::history_view::open_history_source(&self.state, film);
+        assert!(self.state.borrow().playlist.looks_for().is_some());
+        disk
+    }
+}
+
+/// #1663: what waits for Play and the film that was chosen after it, whose disk is silent. Play
+/// that starts something is the last choice. A pause is not, and neither is a press over a failure.
+#[test]
+fn only_play_that_starts_something_gives_up_a_film_whose_disk_is_silent() {
+    type Press = fn(&Rc<RefCell<PlayerState>>);
+    let key: Press = crate::playback::toggle_play_pause;
+    let play: Press = |state| set_playback_paused(state, false);
+    let pause: Press = |state| set_playback_paused(state, true);
+    for (what, press, plays_already, failed, given_up) in [
+        ("Play", key, false, false, true),
+        ("Play of the phone", play, false, false, true),
+        ("a pause while it loads", key, true, false, false),
+        ("a pause of the phone", pause, true, false, false),
+        ("Play over a failure", key, false, true, false),
+    ] {
+        let folder = Folder::new();
+        folder.playing().stop();
+        let run = folder.start();
+        run.until("the row is back", |run| has_loaded_media(&run.state));
+        // From here on nobody polls: History has not heard that it is loaded.
+        let paused_is = |paused: bool| {
+            let deadline = Instant::now() + LIMIT;
+            while run.playback().paused != paused {
+                assert!(Instant::now() < deadline, "{what}: paused is not {paused}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        paused_is(true);
+        if plays_already {
+            crate::playback::toggle_play_pause(&run.state);
+            paused_is(false);
+        }
+        if failed {
+            run.state.borrow_mut().media_load_state = network_media::MediaLoadState::Failed;
+        }
+        let _disk = run.looks_for(folder.item(4));
+        assert!(run.state.borrow().history.awaiting_play(), "{what}");
+        press(&run.state);
+        let looks = run.state.borrow().playlist.looks_for().is_some();
+        assert_eq!(looks, !given_up, "{what}");
+    }
+}
+
+impl Run {
     /// The engine plays on, or is paused where it is.
     fn plays_on(&self, plays: bool) {
         self.until("the engine says so", |run| run.playback().paused != plays);

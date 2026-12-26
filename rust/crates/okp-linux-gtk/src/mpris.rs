@@ -233,7 +233,7 @@ pub(crate) fn set_playback_paused(state: &Rc<RefCell<PlayerState>>, paused: bool
     };
 
     if should_toggle {
-        crate::playback::switch_pause(state);
+        crate::playback::play_or_pause(state);
     } else if paused {
         state.borrow_mut().history.release_hold(); // it is paused as the viewer wants it
     }
