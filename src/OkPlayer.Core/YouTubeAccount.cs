@@ -802,7 +802,9 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
 
     /// <summary>The player closes: stop the runs that hold the sign-in, wait for their cookies files to go, and
     /// remove what is left of them.</summary>
-    public bool Shutdown(TimeSpan? wait = null)
+    /// <param name="endTools">Ends the programs of those runs from this thread. The runs do that too, each when it gets a
+    /// thread, which may be too late.</param>
+    public bool Shutdown(TimeSpan? wait = null, Action? endTools = null)
     {
         ActiveRun[] runs;
         lock (_gate)
@@ -814,7 +816,10 @@ public sealed class YouTubeAccount : IYouTubeSignIn, IYouTubeFeedSignIn, IDispos
             _attempt = null;
             runs = Withdraw();
         }
-        bool inTime = Wait(Stop(runs), wait ?? TimeSpan.FromSeconds(5));
+        Task stopping = Stop(runs);
+        if (runs.Length > 0)
+            endTools?.Invoke();
+        bool inTime = Wait(stopping, wait ?? TimeSpan.FromSeconds(5));
         return YouTubeCookieFile.RemoveLeftovers(CookieFolder, TimeSpan.Zero) && inTime;
     }
 

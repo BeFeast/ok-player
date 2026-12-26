@@ -420,6 +420,7 @@ internal static class BoundedProcess
         using var process = new Process { StartInfo = start };
         cancellation.ThrowIfCancellationRequested(); // a run that was called off does not start at all
         process.Start();
+        PlayerTools.Join(process);
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(timeout);
         try
