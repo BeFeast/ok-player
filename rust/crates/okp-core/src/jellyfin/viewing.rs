@@ -239,6 +239,7 @@ impl Viewing {
         visibility: &Visibility,
         mut withdrawn: impl FnMut(Uuid),
     ) -> Result<Value, Failure> {
+        visibility.retry_absent();
         let profile = self.pages().ok_or(Failure::InvalidRequest)?;
         let mut result = Vec::new();
         let mut seen = HashSet::new();
@@ -293,6 +294,7 @@ impl Viewing {
         // A local Direct Play without sync is absent from DatePlayed. Recheck
         // membership and permissions instead of caching artwork or metadata.
         let missing = profile.missing(&seen);
+        let mut candidates = Vec::new();
         for chunk in missing.chunks(PAGE) {
             let ids = chunk
                 .iter()
@@ -325,20 +327,17 @@ impl Viewing {
                         withdrawn(id);
                         continue;
                     }
-                    // An ids query returns names even outside the account's libraries.
-                    let current = match server.item(id) {
-                        Err(Failure::NotListed) => {
-                            withdrawn(id);
-                            continue;
-                        }
-                        other => other?,
-                    };
-                    if uuid(&current, "Id") == Some(id)
-                        && let Some(item) = profile.project(&current, visibility, id)
-                    {
-                        result.push(item);
-                    }
+                    candidates.push((id, row.clone()));
                 }
+            }
+        }
+        let confirmed =
+            visibility.confirm_titles(server, candidates.iter().map(|(id, _)| *id), true)?;
+        for (id, row) in candidates {
+            match confirmed.get(&id) {
+                Some(true) => result.extend(profile.project(&row, visibility, id)),
+                Some(false) => withdrawn(id),
+                None => {}
             }
         }
         for row in &mut result {

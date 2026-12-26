@@ -607,7 +607,7 @@ impl Server {
             .iter()
             .filter(|s| s["SupportsTranscoding"] == true || s["SupportsDirectStream"] == true)
             .find_map(|s| super::direct::file_source_id(s).map(|id| (s, id)))
-            .ok_or(Failure::Denied)?;
+            .ok_or(Failure::NoDirectPlay)?;
         let tv = tv.unwrap_or_else(|| super::tv_format::Tv::apple(hdr));
         let format = super::tv_format::choose(source, &tv, safe);
         let session = Uuid::new_v4().simple();
@@ -835,7 +835,7 @@ impl Server {
         self.account_details().map(drop)
     }
 
-    fn account_details(&self) -> Result<Value, Failure> {
+    pub(super) fn account_details(&self) -> Result<Value, Failure> {
         let response = self
             .agent()
             .get(format!("{}{ACCOUNT}", self.base))

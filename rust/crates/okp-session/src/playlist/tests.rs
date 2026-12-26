@@ -814,6 +814,10 @@ fn check_saved_queue(closed: bool) {
         )];
         if closed {
             responses.push((200,json!({"Items":[{"Id":"00000000000000000000000000000003","Name":"Film","Type":"Movie","MediaSources":[{"Id":"cut","Protocol":"File","Container":"mkv"}]}]})));
+            responses.push((
+                200,
+                json!({"Id":"00000000000000000000000000000001","Policy":{"EnableAllFolders":true}}),
+            ));
             responses.push((403, json!({})));
         } else {
             responses.push((200, json!({"Items":[]})));

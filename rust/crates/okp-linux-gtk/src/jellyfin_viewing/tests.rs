@@ -117,6 +117,8 @@ fn answer(mut stream: &TcpStream, lines: &Mutex<Vec<String>>, away: bool, gone: 
         let json = if route.ends_with("/Users/AuthenticateByName") {
             json!({"User":{"Id":"00000000-0000-0000-0000-000000000011","Name":"Viewer"},
                 "ServerId":"00000000-0000-0000-0000-000000000801","AccessToken":"private-token"})
+        } else if route.ends_with("/Users/Me") {
+            json!({"Id":"00000000-0000-0000-0000-000000000011","Policy":{"EnableAllFolders":true}})
         } else if route.ends_with(&format!("/Items/{ID}/PlaybackInfo")) {
             json!({"MediaSources":[{"Id":"edit","Protocol":"File","SupportsDirectPlay":true,
                 "Container":"mkv","RunTimeTicks":RUNTIME_TICKS,"Size":LENGTH}]})

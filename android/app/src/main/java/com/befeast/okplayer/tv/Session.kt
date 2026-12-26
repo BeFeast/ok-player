@@ -82,6 +82,7 @@ class Session(
 
     var presentation by mutableStateOf<Presentation?>(null); private set
     var phase by mutableStateOf(Phase.LOADING); private set
+    var refusal by mutableStateOf<String?>(null); private set
     var failure by mutableStateOf<Failure?>(null); private set
 
     /** Counts every video that opens or closes. */
@@ -241,6 +242,8 @@ class Session(
         val parent = destination.last()
         if (root !in libraries || !parent.folder) return false
         val asked = policy
+        val folder = ClosedFolder(root.id, parent.id)
+        val alreadyClosed = folder in refused
         val previous = returnPage?.takeIf { destination == path } ?: Page(path, entries, nextOffset, loaded)
         returnPage = previous
         val current = begin("Loading ${parent.title}…")
@@ -254,13 +257,14 @@ class Session(
                 "music" to (root.collection?.lowercase() == "music"),
             ),
         )
-        val folder = ClosedFolder(root.id, parent.id)
         if (asked == policy && reply.accessDenied && !reply.expired && reply.error != null) {
             for (closed in reply.closed + folder) refused[closed] = reply.error
         }
         if (current != epoch) return false
         returnPage = null
         if (!accept(reply, current)) {
+            // An overtaken parent request can close this child while it loads.
+            if (!reply.accessDenied && alreadyClosed) return true
             val message = refused[folder] ?: return true
             error = message
             return goBack(previous, message)
@@ -334,6 +338,7 @@ class Session(
         presentation?.let(::closeVideo)
         phase = Phase.LOADING
         failure = null
+        refusal = null
         change(Presentation(item, start))
     }
 
@@ -359,14 +364,17 @@ class Session(
         val reply = if (request.returning) askUntilTheNetworkIsBack(request, ::ask) else ask()
         if (presentation !== request) return null
         request.copied = reply.copied
-        if (reply.expired || reply.accessDenied || reply.policyRefusal) {
+        if (reply.expired || reply.accessDenied) {
             closeVideo(request)
             // Only this video is closed to the account, not the list that it is in.
             if (reply.expired) accept(reply, epoch) else error = reply.error
             return null
         }
         val url = if (reply.error == null) loopbackManifest(reply.stream) else null
-        if (url == null) fail(request, Failure.OPEN)
+        if (url == null) {
+            refusal = reply.error.takeIf { reply.policyRefusal }
+            fail(request, Failure.OPEN)
+        }
         return url
     }
 

@@ -762,6 +762,7 @@ fn closed_library_in_a_mixed_saved_list_only_hides_its_row() {
         body(&rows.to_string()),
         (404, vec![]),
         body(&views["Items"].to_string()),
+        body(&json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":true}}).to_string()),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &address);
@@ -785,4 +786,184 @@ fn closed_library_in_a_mixed_saved_list_only_hides_its_row() {
         Some("A Night at Sea")
     );
     calls.join().unwrap();
+}
+
+#[test]
+fn review_1667_private_queue_cannot_cross_the_policy_boundary() {
+    held_after_failure(true, 200);
+}
+
+#[test]
+fn review_1667_a_bad_held_row_does_not_close_the_library() {
+    held_after_failure(false, 503);
+}
+
+#[test]
+fn review_1667_a_later_outage_replaces_the_hours_message() {
+    held_after_failure(false, 0);
+}
+
+fn held_after_failure(private: bool, status: u16) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies = vec![
+        (200, account()),
+        (200, item_page()),
+        (200, playback_info("cut")),
+        (403, vec![]),
+    ];
+    if status == 0 {
+        replies.push((503, vec![]));
+    } else {
+        replies.push(body(r#"{"Items":[]}"#));
+        if !private {
+            replies.push((status, vec![]));
+        }
+    }
+    let (address, _) = serve(replies);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    request(&mut client, policy(&dir, private));
+    request(&mut client, json!({"action":"recent","browse":true}));
+    let queued = request(&mut client, json!({"action":"enqueue","id":ID}));
+    assert_eq!(queued["queued"][0]["id"], ID, "{queued}");
+    let mut settings = policy(&dir, private);
+    settings["libraries"] = true.into();
+    assert_eq!(
+        request(&mut client, settings.clone())["error"],
+        Failure::AccountClosed.message()
+    );
+    settings["private_session"] = false.into();
+    let reply = request(&mut client, settings);
+    if status == 0 {
+        let reply = request(&mut client, json!({"action":"resume"}));
+        assert_eq!(reply["error"], Failure::Unavailable.message());
+    } else {
+        assert!(reply["error"].is_null(), "{reply}");
+        assert!(client.queue.entries().is_empty());
+    }
+}
+
+#[test]
+fn review_1667_saved_list_with_no_hidden_libraries_still_checks_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, calls) = serve(vec![
+        (200, account()),
+        (200, page("cut")),
+        body(&json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false}}).to_string()),
+        (404, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
+    let batch = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[pin]}),
+    );
+    let stream = batch["playlistStreams"][0].as_str().unwrap();
+    assert_eq!(direct_play_title(stream), None);
+    assert!(is_unavailable_playlist_stream(stream));
+    assert!(
+        calls.join().unwrap()[3]
+            .line
+            .contains(&format!("/Items/{ID} "))
+    );
+}
+
+#[test]
+fn review_1667_chosen_missing_title_reports_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, _) = serve(vec![
+        (200, account()),
+        body(r#"{"Items":[]}"#),
+        body(r#"{"Items":[]}"#),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
+    let batch = request(
+        &mut client,
+        json!({"action":"prepareplaylist","sources":[pin]}),
+    );
+    let stream = batch["playlistStreams"][0].as_str().unwrap();
+    assert!(DirectStream::open(stream).is_none());
+    assert!(is_unavailable_playlist_stream(stream));
+    assert_eq!(
+        saved_open_failure(stream).unwrap().message,
+        Failure::NotListed.message()
+    );
+}
+
+#[test]
+fn review_1667_failed_streams_other_than_hours_are_skippable() {
+    for status in [401, 429, 503, 200] {
+        let dir = tempfile::tempdir().unwrap();
+        let (address, _) = serve(vec![(200, account()), (200, page("cut")), (status, vec![])]);
+        let mut client = Jellyfin::default();
+        login(&mut client, &address);
+        let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+        let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
+        let batch = request(
+            &mut client,
+            json!({"action":"prepareplaylist","sources":[pin]}),
+        );
+        let stream = batch["playlistStreams"][0].as_str().unwrap();
+        assert!(DirectStream::open(stream).is_none());
+        assert!(is_unavailable_playlist_stream(stream), "{status}");
+    }
+}
+
+#[test]
+fn a_saved_title_is_proved_once_until_the_account_policy_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = |root: u128| {
+        body(
+            &json!({"Id":Uuid::from_u128(1),"Policy":{"EnableAllFolders":false,
+            "EnabledFolders":[Uuid::from_u128(root)]}})
+            .to_string(),
+        )
+    };
+    let (address, calls) = serve(vec![
+        (200, account()),
+        (200, page("cut")),
+        folders(2),
+        body(&json!({"Id":ID,"Name":"A Night at Sea","Type":"Movie"}).to_string()),
+        (200, page("cut")),
+        folders(2),
+        (200, page("cut")),
+        folders(3),
+        (404, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    login(&mut client, &address);
+    let profile = request(&mut client, policy(&dir, false))["playlistProfile"].clone();
+    let pin = json!({"kind":"jellyfin","profile":profile,"item":ID,"edition":"cut"});
+    for closed in [false, false, true] {
+        let batch = request(
+            &mut client,
+            json!({"action":"prepareplaylist","sources":[pin,pin]}),
+        );
+        for stream in batch["playlistStreams"].as_array().unwrap() {
+            assert_eq!(
+                is_unavailable_playlist_stream(stream.as_str().unwrap()),
+                closed
+            );
+        }
+    }
+    let calls = calls.join().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r.line.contains("/Users/Me "))
+            .count(),
+        3
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r.line.contains(&format!("/Items/{ID} ")))
+            .count(),
+        2
+    );
 }

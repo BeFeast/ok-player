@@ -75,7 +75,7 @@ impl Jellyfin {
                 let page = open.and_then(|()| {
                     catalogue(server, policy, Some(root), true, None, true, &me.viewing)
                 });
-                let page = match me.of_library(server, root, page)? {
+                let page = match me.of_library(server, root, page, false)? {
                     Ok((page, _)) => page,
                     Err(why) => {
                         missing = Some(why);
@@ -146,7 +146,7 @@ impl Jellyfin {
             let mut missing = None;
             for root in library_ids(policy, "tvshows") {
                 let shows = me.libraries.find_series(server, policy, root, query.trim());
-                match me.of_library(server, root, shows)? {
+                match me.of_library(server, root, shows, true)? {
                     Ok(shows) => found.extend(shows.into_iter().map(|show| (root, show))),
                     Err(why) => missing = Some(why.message()),
                 }
@@ -358,9 +358,13 @@ impl Jellyfin {
         server: &Server,
         root: Uuid,
         answer: Result<T, Failure>,
+        direct: bool,
     ) -> Result<Result<T, Failure>, Failure> {
         match &answer {
-            Err(Failure::Denied) => self.libraries.refuse(root, &*server.visibility()?),
+            Err(Failure::Denied) => {
+                self.libraries
+                    .close_library(root, &*server.visibility()?, direct)
+            }
             // It hangs. It is not asked for anything else now, and what was found is shown.
             Err(Failure::Unavailable) if turn_is_over() => {}
             // When it is away, the others would not answer either.
@@ -382,7 +386,7 @@ impl Jellyfin {
         match self.scope {
             Scope::Configured => {}
             // The policy did not get through. The account is still signed in.
-            Scope::Closed if self.held_queue.is_some() => return Err(Failure::AccountClosed.into()),
+            Scope::Closed if self.policy_refused => return Err(Failure::AccountClosed.into()),
             Scope::Closed => return Err(Failure::Unavailable.into()),
             _ => return Err(RemoteFailure::SignedOut),
         }

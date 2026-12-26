@@ -135,6 +135,7 @@ fn serve_with_writer(
         };
         // After a refusal the client asks for the account, once for each. That is answered here, and
         // is not among the replies or the requests.
+        let mut saved_lookup = false;
         let mut questions = 0;
         let mut asked_again = None;
         let mut account = (200, String::new());
@@ -146,6 +147,18 @@ fn serve_with_writer(
         for (status, body, headers) in replies {
             let (mut stream, request) = loop {
                 let (stream, request) = accept();
+                // Saved queues ask for folder permissions independently of
+                // the scripted media responses. Tests may supply their own policy.
+                if saved_lookup
+                    && request.line.contains("/Users/Me ")
+                    && !body.windows(8).any(|part| part == br#""Policy""#)
+                {
+                    let mut viewer = user.clone();
+                    viewer["Policy"] = json!({"EnableAllFolders":true});
+                    answer(stream, &(200, viewer.to_string()));
+                    saved_lookup = false;
+                    continue;
+                }
                 if questions == 0 || !request.line.contains("/Users/Me ") {
                     break (stream, request);
                 }
@@ -171,6 +184,9 @@ fn serve_with_writer(
                     _ => (401, String::new()),
                 };
             }
+            saved_lookup = request.line.contains("fields=MediaSources")
+                && request.line.contains("ids=")
+                || saved_lookup && request.line.contains("/Ancestors");
             before_response(&request);
             requests.push(request);
             let location = if status == 307 {
@@ -1086,6 +1102,7 @@ fn closed_accounts_do_not_get_password_or_pairing_retry_advice() {
             body(r#"{"Authenticated":true}"#),
             body(LOGIN),
             (status, vec![]),
+            (204, vec![]),
         ]);
         let mut client = Jellyfin::default();
         let failed = login(&mut client, &url);
@@ -1095,6 +1112,23 @@ fn closed_accounts_do_not_get_password_or_pairing_retry_advice() {
         assert_eq!(failed["error"], Failure::AccountClosed.message());
         assert_eq!(failed["expired"], false);
         assert!(failed["user"].is_null());
-        assert!(calls.join().unwrap()[4].line.contains("/Users/Me"));
+        let calls = calls.join().unwrap();
+        assert!(calls[4].line.contains("/Users/Me"));
+        assert!(calls[5].line.contains("/Sessions/Logout"));
     }
+}
+
+#[test]
+fn review_1667_quick_connect_keeps_an_approval_during_an_outage() {
+    let (url, calls) = serve(vec![
+        body(CODE),
+        body(r#"{"Authenticated":true}"#),
+        body(LOGIN),
+        (503, vec![]),
+    ]);
+    let mut client = Jellyfin::default();
+    request(&mut client, json!({"action":"connect","server":url}));
+    let reply = request(&mut client, json!({"action":"poll"}));
+    assert!(reply["user"].is_string(), "{reply}");
+    calls.join().unwrap();
 }

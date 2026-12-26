@@ -128,6 +128,8 @@ pub(super) struct Libraries {
     inside: HashMap<(Uuid, Uuid), HashMap<Listing, Listed>>,
     /// What refusals have closed for the window and for phones since [`Libraries::take_refused`].
     refused: HashSet<(Uuid, Uuid)>,
+    // A sibling or a background listing can withdraw rows, but not a running stream.
+    direct: HashSet<(Uuid, Uuid)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -336,17 +338,28 @@ impl Libraries {
     /// and the server is asked again when it is opened. The caller closes the rest: see
     /// [`super::Jellyfin::close_refused`].
     pub(super) fn refuse(&mut self, parent: Uuid, policy: &Visibility) {
-        for id in policy.take_revoked().into_iter().chain([parent]) {
+        self.close_library(parent, policy, true);
+    }
+
+    pub(super) fn take_direct(&mut self) -> HashSet<(Uuid, Uuid)> {
+        std::mem::take(&mut self.direct)
+    }
+
+    pub(super) fn close_library(&mut self, parent: Uuid, policy: &Visibility, direct: bool) {
+        for id in std::iter::once(parent).chain(policy.take_revoked()) {
             policy.forget_root(id);
-            self.refuse_folder(id);
+            self.refuse_folder(id, direct && id == parent);
         }
     }
 
-    fn refuse_folder(&mut self, parent: Uuid) {
+    fn refuse_folder(&mut self, parent: Uuid, direct: bool) {
         let keys = self.folders.keys().filter(|(_, folder)| *folder == parent);
         let roots: Vec<_> = keys.map(|(root, _)| *root).collect();
         for root in roots {
             let closed = self.close(root, parent);
+            if direct {
+                self.direct.extend(&closed);
+            }
             self.refused.extend(closed);
         }
     }

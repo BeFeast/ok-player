@@ -270,7 +270,7 @@ fn reply(host: &Host, route: &str, query: &str) -> Value {
     let id = |item: &Value| item["Id"].as_str().unwrap().to_owned();
     let rows: Vec<Value> = if route.ends_with("/Users/Me") {
         let user = host.account.load(Ordering::SeqCst);
-        return json!({"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),"Name":"Viewer"});
+        return json!({"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),"Name":"Viewer","Policy":{"EnableAllFolders":true}});
     } else if route.ends_with("/Users/AuthenticateByName") {
         let user = host.account.load(Ordering::SeqCst);
         return json!({"User":{"Id":format!("00000000-0000-0000-0000-0000000000{user:02}"),

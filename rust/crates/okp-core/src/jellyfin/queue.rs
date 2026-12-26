@@ -26,7 +26,9 @@ impl Queue {
         let policy = server.visibility()?;
         let mut allowed = HashSet::new();
         for entry in &self.0 {
-            let id = Uuid::parse_str(&entry.id).map_err(|_| Failure::InvalidRequest)?;
+            let Ok(id) = Uuid::parse_str(&entry.id) else {
+                continue;
+            };
             match server
                 .item(id)
                 .and_then(|row| super::allowed(server, &policy, id, &row))
@@ -34,8 +36,9 @@ impl Queue {
                 Ok(_) => {
                     allowed.insert(id);
                 }
-                Err(Failure::NotListed) => {}
-                Err(error) => return Err(error),
+                Err(error @ (Failure::Expired | Failure::AccountClosed)) => return Err(error),
+                Err(Failure::Unavailable | Failure::RateLimited) => break,
+                Err(_) => {}
             }
         }
         self.0

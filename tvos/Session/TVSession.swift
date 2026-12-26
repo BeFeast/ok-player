@@ -332,6 +332,8 @@ final class TVSession {
         guard let root = destination.first, let parent = destination.last,
               libraries.contains(root), parent.folder else { return false }
         let asked = policy
+        let folder = TVClosedFolder(root: root.id, id: parent.id)
+        let alreadyClosed = refused[folder] != nil
         let previous = (destination == path ? returnPage : nil)
             ?? (path: path, entries: entries, next: nextOffset, loaded: loaded)
         returnPage = previous
@@ -347,14 +349,14 @@ final class TVSession {
             "action": "children", "root": root.id, "parent": parent.id,
             "offset": offset, "music": music,
         ])
-        let folder = TVClosedFolder(root: root.id, id: parent.id)
         if asked == policy, reply.accessDenied == true, reply.expired != true, let message = reply.error {
             for closed in (reply.closed ?? []) + [folder] { refused[closed] = message }
         }
         guard current == epoch else { return false }
         returnPage = nil
         guard accept(reply, current) else {
-            guard let message = refused[folder] else {
+            // An overtaken parent request can close this child while it loads.
+            guard reply.accessDenied == true || !alreadyClosed, let message = refused[folder] else {
                 if offset > 0, user != nil { loaded = previous.loaded }
                 return true
             }

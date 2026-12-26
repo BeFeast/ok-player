@@ -278,10 +278,19 @@ fn a_place_cleared_while_the_policy_is_on_its_way_is_not_written_again() {
 
 #[test]
 fn a_server_that_is_away_for_a_moment_costs_no_place() {
+    temporary_policy_failure(503);
+}
+
+#[test]
+fn review_1667_closed_hours_cost_no_place() {
+    temporary_policy_failure(403);
+}
+
+fn temporary_policy_failure(status: u16) {
     let dir = tempfile::tempdir().unwrap();
     let mut answers = opened();
     answers.extend([
-        (503, vec![], ""), // the policy does not get through
+        (status, vec![], ""), // the policy does not get through
         rows(&json!([])),
         (503, vec![], ""), // nor the question about the film
         rows(&json!([])),  // the policy once more
@@ -329,6 +338,7 @@ fn a_saved_row_ends_with_its_policy_and_a_library_film_does_not() {
         rows(&json!([row])),
         (200, original(&["edit"]), ""),
         rows(&json!([row])),
+        all_folders(),
     ]);
     let mut client = Jellyfin::default();
     login(&mut client, &url);

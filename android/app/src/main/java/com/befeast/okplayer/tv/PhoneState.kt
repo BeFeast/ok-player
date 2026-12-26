@@ -114,7 +114,7 @@ fun Session.hostState(): HostState {
     val state = HostState(title = shown.item.title, item = shown.item.video?.id)
     val transport = transport
     return when {
-        phase == Phase.FAILED -> state.copy(status = HostState.Status.ERROR, message = failure?.message)
+        phase == Phase.FAILED -> state.copy(status = HostState.Status.ERROR, message = refusal ?: failure?.message)
         phase == Phase.AWAY -> state.copy(
             status = HostState.Status.PAUSED, position = shown.start, duration = shown.duration,
         )

@@ -1061,7 +1061,10 @@ impl Catalogue {
     /// not put it back in the same reply through Home.
     pub(super) fn withdraw_title(&mut self, id: &str) {
         self.copies.remove(id);
-        for page in self.pages.values_mut() {
+        for (shelf, page) in &mut self.pages {
+            if matches!(shelf, Shelf::Children(..)) {
+                continue;
+            }
             page.rows.retain(|row| row["id"] != id);
             page.identities.remove(id);
         }

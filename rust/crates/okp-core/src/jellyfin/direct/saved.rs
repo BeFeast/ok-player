@@ -221,6 +221,12 @@ enum State {
     Restored,
 }
 
+#[derive(Clone, Copy)]
+enum OpenError {
+    Closed,
+    Missing,
+}
+
 #[derive(Clone)]
 struct Ticket {
     profile: String,
@@ -228,7 +234,7 @@ struct Ticket {
     artwork: Option<Arc<Value>>,
     music: bool,
     state: State,
-    open_error: Option<&'static str>,
+    open_error: Option<OpenError>,
     server: Weak<Server>,
     scope: Weak<()>,
 }
@@ -250,12 +256,16 @@ pub fn is_saved_playlist_stream(location: &str) -> bool {
 /// Only a live, unresolved occurrence may be skipped by automatic advance.
 pub fn is_unavailable_playlist_stream(location: &str) -> bool {
     is_direct_play(location)
-        && (ticket(location)
-            .is_some_and(|t| t.state == State::Unavailable && t.open_error.is_none())
+        && (ticket(location).is_some_and(|t| t.state == State::Unavailable)
             || super::is_resume_placeholder(location))
 }
 
-/// A failed decoder request that should stop automatic advance.
+/// Only the account schedule stops automatic advance through a saved queue.
+pub fn saved_account_closed(location: &str) -> bool {
+    ticket(location).is_some_and(|entry| matches!(entry.open_error, Some(OpenError::Closed)))
+}
+
+/// A failed decoder request, including a missing row explicitly chosen by the viewer.
 pub fn saved_open_failure(
     location: &str,
 ) -> Option<crate::playback_failure::PlaybackFailureDiagnostic> {
@@ -263,7 +273,10 @@ pub fn saved_open_failure(
     if !is_direct_play(location) {
         return None;
     }
-    let reason = ticket(location)?.open_error?;
+    let reason = match ticket(location)?.open_error? {
+        OpenError::Closed => Failure::AccountClosed.message(),
+        OpenError::Missing => Failure::NotListed.message(),
+    };
     Some(PlaybackFailureDiagnostic {
         message: reason.into(),
         ..PlaybackFailureDiagnostic::application(reason)
@@ -404,7 +417,11 @@ impl Playlists {
             }
             pins.push((*item, edition));
         }
-        let rows = visible_rows(server, &pins.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+        let mut rows = visible_rows(server, &pins.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
+        let confirmed = server
+            .visibility()?
+            .confirm_titles(server, rows.keys().copied(), false)?;
+        rows.retain(|id, _| confirmed.get(id) == Some(&true));
         let mut batch = Batch {
             id: Uuid::new_v4(),
             scope: Arc::new(()),
@@ -560,13 +577,13 @@ pub(super) fn open(location: &str) -> Option<Pending> {
         Err(error) => error,
     };
     if let Some(entry) = registry().get_mut(location) {
-        match error {
-            Failure::NotListed | Failure::NoDirectPlay | Failure::DiscImage | Failure::Denied => {
+        entry.open_error = match error {
+            Failure::AccountClosed => Some(OpenError::Closed),
+            _ => {
                 entry.withdraw();
-                entry.open_error = None;
+                matches!(error, Failure::NotListed).then_some(OpenError::Missing)
             }
-            _ => entry.open_error = Some(error.message()),
-        }
+        };
     }
     None
 }

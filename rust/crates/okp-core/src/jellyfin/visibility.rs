@@ -27,6 +27,13 @@ pub(super) struct Visibility {
     // Unlike invalid ancestry, a server 404 may change when a library reopens.
     absent: RwLock<HashSet<Uuid>>,
     revoked: RwLock<HashSet<Uuid>>,
+    confirmed: RwLock<Confirmed>,
+}
+
+#[derive(Default)]
+struct Confirmed {
+    policy: Value,
+    titles: HashSet<Uuid>,
 }
 
 fn explicit(value: &str) -> bool {
@@ -282,9 +289,90 @@ impl Visibility {
                 .take(MAX_PROBES.min(MAX_ENTRIES.saturating_sub(known.len())))
                 .collect::<Vec<_>>()
         };
+        Self::probe(&pending, |item| self.check(server, item))
+    }
+
+    /// An ids query ignores folder permissions. Only confirmed titles can
+    /// supply names. A missing answer is distinct from a confirmed withdrawal.
+    pub(super) fn confirm_titles(
+        &self,
+        server: &Server,
+        ids: impl Iterator<Item = Uuid>,
+        history: bool,
+    ) -> Result<HashMap<Uuid, bool>, Failure> {
+        let mut pending = ids.collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let account = match server.account_details() {
+            Ok(account) => account,
+            Err(error @ (Failure::AccountClosed | Failure::Expired)) => return Err(error),
+            Err(_) if history => return Ok(HashMap::new()),
+            Err(error) => return Err(error),
+        };
+        let policy = &account["Policy"];
+        let mut result = HashMap::new();
+        {
+            let mut cache = self.confirmed.write().map_err(|_| Failure::Unavailable)?;
+            if cache.policy != *policy {
+                cache.policy = policy.clone();
+                cache.titles.clear();
+            }
+            pending.retain(|item| {
+                if policy["EnableAllFolders"] == true || cache.titles.contains(item) {
+                    result.insert(*item, true);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let answers = std::sync::Mutex::new(result);
+        let outcome = Self::probe(&pending, |item| {
+            let allowed = match server.item(item) {
+                Ok(row) if id(&row).ok() == Some(item) => self.permits(&row),
+                Ok(_) if history => return Ok(()),
+                Ok(_) => return Err(Failure::InvalidReply),
+                Err(Failure::NotListed) => false,
+                Err(
+                    error @ (Failure::Expired
+                    | Failure::AccountClosed
+                    | Failure::RateLimited
+                    | Failure::Unavailable),
+                ) => return Err(error),
+                Err(_) if history => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            answers
+                .lock()
+                .map_err(|_| Failure::Unavailable)?
+                .insert(item, allowed);
+            Ok(())
+        });
+        match outcome {
+            Err(Failure::Unavailable | Failure::RateLimited) if history => {}
+            other => other?,
+        }
+        let answers = answers.into_inner().map_err(|_| Failure::Unavailable)?;
+        let mut cache = self.confirmed.write().map_err(|_| Failure::Unavailable)?;
+        if cache.policy == *policy {
+            for (&item, &allowed) in &answers {
+                if allowed && cache.titles.len() < MAX_ENTRIES {
+                    cache.titles.insert(item);
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    fn probe(
+        pending: &[Uuid],
+        check: impl Fn(Uuid) -> Result<(), Failure> + Sync,
+    ) -> Result<(), Failure> {
+        let check = &check;
         if pending.len() <= WORKERS {
-            for item in pending {
-                self.check(server, item)?;
+            for &item in pending {
+                check(item)?;
             }
             return Ok(());
         }
@@ -303,7 +391,7 @@ impl Visibility {
                                     if failed.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    if let Err(error) = self.check(server, item) {
+                                    if let Err(error) = check(item) {
                                         failed.store(true, Ordering::Release);
                                         return Err(error);
                                     }
@@ -326,7 +414,11 @@ impl Visibility {
             let mut outcome = Ok(());
             for worker in workers {
                 let result = worker.join().unwrap_or(Err(Failure::Unavailable));
-                if outcome.is_ok() || matches!(result, Err(Failure::Expired)) {
+                if outcome.is_ok()
+                    || matches!(result, Err(Failure::Expired))
+                    || matches!(result, Err(Failure::AccountClosed))
+                        && !matches!(outcome, Err(Failure::Expired))
+                {
                     outcome = result;
                 }
             }
@@ -364,6 +456,9 @@ impl Visibility {
     }
 
     pub(super) fn forget_root(&self, root: Uuid) {
+        if let Ok(mut cache) = self.confirmed.write() {
+            cache.titles.clear();
+        }
         if let Ok(mut known) = self.membership.write() {
             known.retain(|_, parent| *parent != Some(root));
         }
